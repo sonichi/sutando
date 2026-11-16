@@ -54,6 +54,8 @@ EVENT_PLAYBOOKS = {
     "email.received": "email",
     "onboarding.welcome": "guided-setup",
     "onboarding.step": "guided-setup",
+    "owner.mentioned_by_human": "owner-mention",
+    "owner.mentioned_by_agent": "owner-mention",
 }
 EVENT_TYPES = frozenset(EVENT_PLAYBOOKS)
 # A well-formed event type: two to four dotted lowercase segments, e.g. "commons.summon".
