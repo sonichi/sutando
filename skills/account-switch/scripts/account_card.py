@@ -28,7 +28,8 @@ desktop): "Account", a menu of the account in use (marked), each other saved acc
 (card:runtime:core:<rt>), which `reply` hands to skills/runtime-switch/scripts/runtime_card.py. A Claude
 core's saved sign-ins are the desktop's Keychain copies, which only the desktop switches. When the desktop
 says it reads requests in the core's Claude folder (its marker `.ag2-switch-consumer.json` there is
-{"v":2,"runtimes":["claude"],"target":"core"}; ag2space-cinny-desktop#1348), the menu lists the desktop's
+{"v":2,"runtimes":["claude"],"at":<unix s>,"target":"core"}, its `at` at most 300 s old and at most 30 s
+ahead; ag2space-cinny-desktop#1348, #1351), the menu lists the desktop's
 saved Claude accounts (`<app support>/accounts/claude/index.json`, key → label) and a "Use" pick leaves
 the request `.ag2-switch-request.json` ({"v":2,"key","nonce","at","target":"core"}, 0600, created
 exclusively) there; a detached `await-core` tells the desktop's answer (`.ag2-switch-result-<nonce>.json`)
@@ -76,12 +77,13 @@ from typing import Optional
 
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parents[2]
-for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")):
+for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts"), str(_REPO / "packages" / "ag2-sparrow")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
 import issued_cards  # noqa: E402
+from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -459,12 +461,10 @@ def claude_core_dir() -> Optional[Path]:
 
 
 def core_consumer(cdir: Optional[Path]) -> bool:
-    """Whether the desktop says it switches the core from `cdir`: its marker there is exactly v 2, for
-    Claude, for the core."""
+    """Whether the desktop says it switches the core from `cdir`: its marker there is live
+    (ag2_sparrow.account_request.consumer_live) for Claude, and for the core."""
     data = _read_json(cdir / CONSUMER) if cdir else {}
-    v, runtimes = data.get("v"), data.get("runtimes")
-    return (type(v) is int and v == 2 and isinstance(runtimes, list) and "claude" in runtimes
-            and data.get("target") == "core")
+    return consumer_live(data, "claude") and data.get("target") == "core"
 
 
 def claude_index() -> Optional[Path]:

@@ -2,8 +2,9 @@
 
   request  `.ag2-switch-request.json` {"v": 2, "key", "nonce", "at"}, 0600, created exclusively (a temp file linked in).
   claimed  the app renames the request to `.ag2-switch-claimed-<nonce>.json` while it switches.
-  consumer `.ag2-switch-consumer.json` {"v": 2, "runtimes": [...]}: the app writes it once it watches this dir;
-           a pick is offered only for a runtime it lists.
+  consumer `.ag2-switch-consumer.json` {"v": 2, "runtimes": [...], "at": <unix s>}: the app writes it once it
+           watches this dir and rewrites it at least every 60 s; a pick is offered only for a runtime it lists,
+           and only while `at` is live (consumer_live; desktop ag2space-cinny-desktop#1351).
   result   then writes `.ag2-switch-result-<nonce>.json` {"v": 2, "nonce", "ok", "label" | "error", "verified",
            "unknown"} and removes the claimed file.
 
@@ -26,6 +27,8 @@ RESULT = ".ag2-switch-result-%s.json"
 FILE_MAX = 16 << 10
 VERSION = 2
 CONSUMER = ".ag2-switch-consumer.json"
+# A marker a crashed or older app left behind is absent: `at` at most this old, at most this far ahead.
+CONSUMER_LIVE_S, CONSUMER_AHEAD_S = 300, 30
 NONCE_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
@@ -145,15 +148,27 @@ def one_line(text, limit: int = 300) -> str:
     return " ".join(str(text or "").split())[:limit]
 
 
-def consumer_takes(config_dir, runtime: str) -> bool:
-    """Whether the app says it watches `config_dir` for requests of `runtime` (its consumer marker, v2)."""
+def consumer_live(data, runtime: str, now=None) -> bool:
+    """Whether a parsed consumer marker says the app watches for `runtime` now: v 2, `runtime` among its
+    `runtimes`, and an integer `at` at most CONSUMER_LIVE_S old and at most CONSUMER_AHEAD_S ahead of `now`.
+    A marker without `at` (desktop #1344's) is absent."""
+    if not isinstance(data, dict) or type(data.get("v")) is not int or data["v"] != VERSION:
+        return False
+    runtimes, at = data.get("runtimes"), data.get("at")
+    if not isinstance(runtimes, list) or runtime not in runtimes or type(at) is not int:
+        return False
+    now = time.time() if now is None else now
+    return now - at <= CONSUMER_LIVE_S and at <= now + CONSUMER_AHEAD_S
+
+
+def consumer_takes(config_dir, runtime: str, now=None) -> bool:
+    """Whether the app says it watches `config_dir` for requests of `runtime` (its live consumer marker)."""
     text, _ = read_regular(str(Path(config_dir) / CONSUMER), FILE_MAX, follow=False)
     try:
         data = json.loads(text) if text else None
     except ValueError:
         return False
-    runtimes = data.get("runtimes") if isinstance(data, dict) and data.get("v") == VERSION else None
-    return isinstance(runtimes, list) and runtime in runtimes
+    return consumer_live(data, runtime, now)
 
 
 def consumer_removes(config_dir, runtime: str) -> bool:
