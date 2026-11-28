@@ -952,6 +952,58 @@ class SavedAccountsTest(unittest.TestCase):
         self.assertIn(agy_account.SWITCH_BUSY, [c["text"] for c in self.posted("$card7")])
         self.assertEqual(self.request()["key"], desktop_accounts.saved_key(BOB), "the first request stays")
 
+    def test_what_cannot_be_read_or_written_fails_closed(self):
+        data = self.app(BOB, ALICE)
+        accounts = agy_account.AgyAccount(str(self.state), None, "Antigravity", AGENT, None, None, lambda *a: None,
+                                          marker=lambda: "saved v=1", root=str(self.w.root), app_dirs=[data])
+        boom = mock.Mock(side_effect=OSError("unreadable"))
+        with mock.patch.object(desktop_accounts, "agy_saved", boom), mock.patch.object(desktop_accounts, "agy_switch_marker", boom):
+            self.assertIsNone(accounts.listed(), "no list: the card keeps its Switch account button")
+            self.assertEqual(accounts.auth_marker(), "saved v=1")
+        (data / "accounts" / "agy-signin.json").write_text("not json")
+        self.assertEqual(desktop_accounts.agy_saved([data]), {})
+        # A request that cannot be written is said so, and nothing waits.
+        (data / "accounts" / "agy-signin.json").write_text(json.dumps({"emails": [BOB, ALICE]}))
+        card = self.menu(event="$card1")
+        self.pick("task-pick", card, BOB, "$card1")
+        (confirm,) = self.posted("$card2")
+        with mock.patch.object(account_request, "write_request", side_effect=OSError("read-only")):
+            self.tap("task-all", confirm, agy_account.ALL_LABEL, event="$card2")
+        self.assertIn("could not be written", self.posted("$card3")[0]["text"])
+        self.assertEqual(self.connector.accounts.switch_waiting(), {})
+
+    def test_a_tap_from_a_room_or_for_an_account_since_removed_asks_nothing(self):
+        data = self.app(BOB, ALICE)
+        card = self.menu(event="$card1")
+        accounts, key = self.connector.accounts, desktop_accounts.saved_key(BOB)
+        owner = {"channel_id": DM, "channel_kind": "dm", "user_id": "@alice:s.space", "access_tier": "owner",
+                 "reply_to_event": "$card1"}
+        out = self.w.root / "results" / "direct.txt"
+        self.assertFalse(accounts.offered(dict(owner, access_tier="guest"), key), "only the owner")
+        self.assertEqual(accounts.pick(key, dict(owner, access_tier="guest"), str(out)), "account-unknown")
+        self.assertEqual(accounts.switch_all("not-a-key", owner, str(out)), "account-unknown")
+        (data / "accounts" / "agy-signin.json").write_text(json.dumps({"emails": [ALICE]}))
+        self.pick("task-gone", card, BOB, "$card1")
+        self.assertEqual([c["text"] for c in self.posted("$card2")], [agy_account.NOT_SAVED])
+        self.assertIsNone(self.request())
+
+    def test_an_answer_that_cannot_be_read_or_never_comes_is_said_as_unknown(self):
+        self.app(BOB, ALICE)
+        _, _, asked = self.confirm()
+        accounts, nonce = self.connector.accounts, asked["nonce"]
+        (self.state / account_request.REQUEST).rename(self.state / (account_request.CLAIMED % nonce))   # claimed
+        self.assertEqual(accounts.tick(now=time.time() + agy_account.SWITCH_UNCLAIMED_S + 1), "", "the app has it")
+        with mock.patch.object(accounts, "post", return_value=False):
+            self.assertEqual(accounts.tick(now=time.time() + agy_account.SWITCH_GIVE_UP_S + 1), "", "told on a later look")
+        (self.state / (account_request.CLAIMED % nonce)).write_text("{}")
+        self.assertEqual(accounts.tick(now=time.time() + agy_account.SWITCH_GIVE_UP_S + 1), agy_account.SWITCH_UNTOLD % BOB)
+        self.assertFalse((self.state / (account_request.CLAIMED % nonce)).exists(), "it no longer holds later picks back")
+        # A receipt that says the app restarted mid-switch.
+        accounts.keep_switch({"nonce": nonce, "email": BOB, "room": DM, "edit": "", "at": time.time()})
+        (self.state / (account_request.RESULT % nonce)).write_text(json.dumps(
+            {"v": 2, "nonce": nonce, "ok": False, "unknown": True, "error": "the app restarted during the switch"}))
+        self.assertEqual(accounts.tick(), agy_account.SWITCH_RESTARTED)
+
     def test_the_list_is_keyed_as_the_app_keys_it_and_the_marker_moves_with_a_switch(self):
         data = self.app("Bob@Example.org", "not an address", 7)
         self.assertEqual(desktop_accounts.agy_saved([data]), {desktop_accounts.saved_key(BOB): "Bob@Example.org"})
