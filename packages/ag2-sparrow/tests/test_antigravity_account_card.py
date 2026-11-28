@@ -826,7 +826,7 @@ class SavedAccountsTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         if watched:
-            (self.state / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["antigravity"]}))
+            (self.state / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["antigravity"], "at": int(time.time())}))
         return data
 
     def pick(self, tid, card, email, event):
@@ -865,7 +865,7 @@ class SavedAccountsTest(unittest.TestCase):
         card = self.menu(event="$card1")
         self.assertEqual([b["label"] for b in card["buttons"]], ["Switch account", "Use API key"])
         self.assertEqual(account_switch.menu_items(card), [])
-        (self.state / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"]}))
+        (self.state / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"], "at": int(time.time())}))
         self.assertEqual(account_switch.menu_items(self.menu(event="$card2")), [], "another runtime's marker")
         self.app()
         self.assertEqual(account_switch.menu_items(self.menu(event="$card3")), [], "nothing remembered")
