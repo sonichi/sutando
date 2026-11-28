@@ -43,6 +43,7 @@ RETRYABLE = {"unsent text": "your message box in the session held unsent text",
              "unconfirmed": "Claude Code did not confirm the switch"}
 BUSY = "the session stayed busy with a turn for 5 minutes"
 NOT_APPLIED = "the switch was never applied"
+TAP_PENDING = "That card is still being posted, so I haven't done anything yet. Tap it again in a moment."
 # The detached apply's pid and start, kept in the card's own record (model.json): a pick with none alive is dead.
 APPLY_KEY = "apply"
 APPLY_LOCK = "model-apply.lock"
@@ -182,8 +183,13 @@ def card_matter(root, task_id: str, cfg: dict, popen=subprocess.Popen, environ=N
         log("absorb failed:", "%s: %s" % (type(e).__name__, e))
     remember_owner_dm(root, path)
     said: dict = {}
-    outcome = desk(root, cfg, lambda result_file, body: said.update(body=body)).task(
-        path, os.path.join(root, "results", task_id + ".txt"))
+    try:
+        outcome = desk(root, cfg, lambda result_file, body: said.update(body=body)).task(
+            path, os.path.join(root, "results", task_id + ".txt"))
+    except card_desk.TapPending as e:
+        # A claim is answered once: the tap is told to come again, never handed to the session or acted on.
+        log("tap pending:", str(e))
+        return "card-pending", quoted(TAP_PENDING) + "\n"
     if not outcome:
         return "", ""
     if outcome == "model-picked" and start_apply(root, popen, environ) is False:
@@ -214,7 +220,7 @@ def desk(root, cfg: dict, publish) -> card_desk.Desk:
     return card_desk.Desk(root, publish, quoted, [switcher(root, cfg, publish=publish)]
                           + account_card.cards(root, cfg, publish, log),
                           lambda sent, result_file: quota_card.asked(root, cfg, sent, result_file, publish, log),
-                          lambda: quota_card.asked_in_room(root))
+                          lambda: quota_card.asked_in_room(root), bridge_state=str(cb.bridge_state(cfg)))
 
 
 MARKED_DIR = "card-marks"

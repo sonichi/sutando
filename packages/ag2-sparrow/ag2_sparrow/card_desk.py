@@ -8,6 +8,7 @@ names; a tap no card claims gets the fixed line, and never reaches the model.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from . import card_ask, card_words, connector_cards
@@ -28,14 +29,25 @@ class Undelivered(OSError):
     never the model's; the connector serves the task again later."""
 
 
+class TapPending(Undelivered):
+    """The owner tapped a card that is posted but not recorded yet (connector_cards.in_flight) and its
+    record did not come within PENDING_TAP_S: not done, never refused, served again later."""
+
+
+PENDING_TAP_S, PENDING_POLL_S = 25.0, 0.5     # past the bridge's post timeout (20 s) and its next sweep
+
+
 class Desk:
     """`cards` each carry KIND (the tap's kind), CARD_ID (the id of the card with its buttons), ASK (the
     slash command), MARK, HINT and IN_DM, and answer `tapped(verb, sent, result_file)`,
     `asked_for(words, sent, result_file)`, `offer(sent, result_file)`, `expired(sent, result_file)`
     and `usable()`."""
 
-    def __init__(self, root, publish, quoted, cards, limit=None, room_limit=None):
+    def __init__(self, root, publish, quoted, cards, limit=None, room_limit=None, bridge_state=None,
+                 clock=time.monotonic, pause=time.sleep):
         self.root, self.publish, self.quoted, self.cards = root, publish, quoted, list(cards)
+        # Where this agent's bridge keeps the cards it posts: a tap on one not recorded yet waits for it.
+        self.bridge_state, self.clock, self.pause = bridge_state, clock, pause
         # `room_limit()`: the limit in force as said in a shared room, '' for none; it answers before IN_ROOM.
         self.room_limit = room_limit
         # `limit(sent, result_file)`: out of usage, the owner's ask for any card is answered by the limit's
@@ -55,7 +67,7 @@ class Desk:
         # The card rules read the task as the core does (the trusted header parse), not the connector's.
         with open(path, encoding="utf-8") as f:
             sent, said = agent_card.reply_words(f.read())
-        verdict = connector_cards.click(sent, said, self.root)
+        verdict = self.judged(sent, said)
         if verdict.verdict == agent_card.COMMAND:
             for card in self.cards:
                 if card.KIND == verdict.command.kind:
@@ -105,6 +117,35 @@ class Desk:
             card = next(iter(asking.values()))
             return self.drawn(card, result_file, lambda: card.offer(sent, result_file))
         return self.offered_all(list(asking.values()), sent, result_file) if asking else ""
+
+    def judged(self, sent, said):
+        """The click's verdict. The owner's tap on a card this agent has queued but not yet recorded is waited
+        for (absorbing what the bridge posts meanwhile) and judged once its record is in, never before; still
+        unrecorded after PENDING_TAP_S it raises TapPending, so the task is served again instead of refused."""
+        agent_card, issued_cards = connector_cards._core()
+        verdict = connector_cards.click(sent, said, self.root)
+        click = agent_card.card_click(sent)
+        if verdict.verdict != agent_card.FORGED or click is None or not self.bridge_state \
+                or agent_card.owner_may_act(sent) is not None:
+            return verdict
+        room, event = str(sent.get("channel_id") or ""), tapped_event(sent)
+        deadline = self.clock() + PENDING_TAP_S
+        self.absorbed()     # posted since the connector last looked
+        while event and not issued_cards.issued(Path(self.root), event, room) \
+                and connector_cards.in_flight(self.bridge_state, room, click["card_id"]):
+            if self.clock() >= deadline:
+                raise TapPending("the tapped card %s is posted but not recorded yet" % event)
+            self.pause(PENDING_POLL_S)
+            self.absorbed()
+        # The queue may have cleared after the last absorb: its record is on disk, maybe not yet in the ledger.
+        self.absorbed()
+        return connector_cards.click(sent, said, self.root)
+
+    def absorbed(self) -> None:
+        try:
+            connector_cards.absorb(self.bridge_state, self.root)
+        except Exception:  # noqa: BLE001 - a ledger that cannot take it leaves the tap waiting, then refused
+            pass
 
     def in_room(self, ask, said, result_file) -> str:
         """A room is no place for a switch: the owner's slash command, named pick or card question there
@@ -270,15 +311,16 @@ def usable(bridge_state) -> bool:
     return bool(bridge_state) and os.path.isdir(bridge_state)
 
 
-def post(bridge_state, room, built, log, key: str = "", at_ns: int = 0, edit: str = "") -> bool:
+def post(bridge_state, room, built, log, key: str = "", at_ns: int = 0, edit: str = "", below: bool = False) -> bool:
     """Queue a built card for the bridge to post in `room`; False when it cannot be. With `key` the
     call may be repeated after a restart without a second card (connector_cards.queue). With `edit` (the
-    event id of the card being answered) it is shown in place of that card, not as a second one."""
+    event id of the card being answered) it is shown in place of that card, not as a second one; with
+    `below` (a tap's answer) it is posted under the tap and the tapped card points to it."""
     if not usable(bridge_state):
         return False
     try:
         connector_cards.queue(bridge_state, str(room or ""), *built, key=key, at_ns=at_ns,
-                              edit=edit if str(edit or "").startswith("$") else "")
+                              edit=edit if str(edit or "").startswith("$") else "", below=below)
         return True
     except (OSError, ValueError) as e:
         log("card not queued:", "%s: %s" % (type(e).__name__, e))
