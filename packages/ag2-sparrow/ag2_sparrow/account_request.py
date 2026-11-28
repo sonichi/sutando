@@ -149,7 +149,9 @@ def consumer_takes(config_dir, runtime: str) -> bool:
 
 def retire_claims(config_dir, older_than: float, now=None) -> int:
     """Remove the claims the app left unanswered for `older_than` seconds (a switch it never finished), so they no
-    longer hold every later request back; how many."""
+    longer hold every later request back; how many. A deliberate exception to "only the app releases a claim": an
+    app still working past `older_than` may then see a second request start, which beats one lost claim blocking
+    every later pick."""
     gone = 0
     for nonce in claims(config_dir):
         age = claim_age(config_dir, nonce, now)

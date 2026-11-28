@@ -690,7 +690,10 @@ class Connector:
             else:
                 why = account_request.one_line(data.get("error") or "the app refused")
                 said = ("error", SWITCH_REFUSED % (email, why.rstrip(".")))
-        elif email and (signin_watch.codex_identity(home) or (None, ""))[1:2] == (email,):
+        elif email and not account_request.claimed(home, nonce) \
+                and (signin_watch.codex_identity(home) or (None, ""))[1:2] == (email,):
+            # Only with no claim of this pick held: the app installs the login before its own check, which may
+            # still roll it back, so while it holds the claim only its receipt says how the switch ended.
             said = ("done", NOW_USING % email)
         elif account_request.request_nonce(home) == nonce and now - float(rec.get("at") or 0) >= SWITCH_UNCLAIMED_S:
             if account_request.withdraw(home, nonce):

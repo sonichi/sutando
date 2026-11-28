@@ -6,6 +6,7 @@ CODEX_HOME and the stand-in live in a temp dir, and the stand-in's "login" is a 
 token. HOME itself is left alone: the stub app-server (run under coverage in CI) needs the real one. Run:
     python3 packages/ag2-sparrow/tests/test_codex_device_login.py
 """
+import base64
 import errno
 import json
 import os
@@ -1123,6 +1124,34 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.assertEqual((told["state"], told["text"]), ("error", cc.SWITCH_UNCLAIMED))
         self.assertFalse((self.home / account_request.REQUEST).exists(), "taken back: nothing switches later")
         self.assertFalse((self.work / "state" / cc.SWITCH_FILE).exists())
+
+    def signed_in_as(self, email):
+        claims = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+        (self.home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "acct-1",
+                                                                    "id_token": "e30." + claims + ".sig"}}))
+
+    def test_auth_json_on_the_pick_while_the_app_holds_the_claim_waits_for_its_receipt(self):
+        # Review on #6927: the app copies the login in before its turn probe, which can still roll it back.
+        nonce = self.waiting()
+        claim = self.home / (account_request.CLAIMED % nonce)
+        (self.home / account_request.REQUEST).rename(claim)        # the app took it and is switching
+        self.signed_in_as("bob@example.org")
+        self.assertEqual(self.look(), [], "the login matches, but the app has not answered: nothing told")
+        self.assertTrue((self.work / "state" / cc.SWITCH_FILE).exists(), "still waiting for the receipt")
+        claim.unlink()      # the probe failed: rolled back, and answered
+        (self.home / "auth.json").unlink()
+        (self.home / (account_request.RESULT % nonce)).write_text(json.dumps(
+            {"v": 2, "nonce": nonce, "ok": False, "error": "the new sign-in failed its check; rolled back"}))
+        (told,) = self.look("$card4")
+        self.assertEqual((told["state"], told["text"]), ("error", cc.SWITCH_REFUSED % (
+            "bob@example.org", "the new sign-in failed its check; rolled back")))
+        self.assertNotIn("Now using", told["text"])
+
+    def test_auth_json_already_on_the_pick_with_no_claim_held_is_now_using(self):
+        self.waiting()
+        self.signed_in_as("bob@example.org")
+        (told,) = self.look()
+        self.assertEqual((told["state"], told["text"]), ("done", cc.NOW_USING % "bob@example.org"))
 
     def test_a_claim_never_answered_is_said_as_unknown_and_released(self):
         nonce = self.waiting()
