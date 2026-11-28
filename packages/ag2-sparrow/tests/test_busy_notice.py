@@ -16,6 +16,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before the imports below: the connectors reach the agent's token file (the room tools' exchange).
+isolate_os_environ()
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_antigravity_adapter as ta  # noqa: E402  (its hermetic env and Work)
 
