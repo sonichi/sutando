@@ -98,10 +98,31 @@ class WriterCarriesTheClick(_Base):
         self.assertNotIn("abcd1234#state99", text)
         click = json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"])
         self.assertEqual({k: v for k, v in click.items() if k != "input_ref"}, CLICK)
-        self.assertEqual(card_input.take(rgb._STATE, click["input_ref"]), {"code": "abcd1234#state99"})
-        for i, bad in enumerate(({"9x": "v"}, {"code": 7}, {"code": "x" * 3000}, "code")):
+        self.assertEqual(card_input.take(rgb._STATE, click["input_ref"], {"card_id": "c9", "action": "x"}), {},
+                         "kept for its own click only")
+        text = self.write("cc-in-own", card_click={**CLICK, "input": {"code": "abcd1234#state99"}})
+        click = json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"])
+        self.assertEqual(card_input.take(rgb._STATE, click["input_ref"], click), {"code": "abcd1234#state99"})
+        for i, bad in enumerate(({"9x": "v"}, {"code": 7}, {"code": "x" * 3000}, "code", {}, {f"k{n}": "v" for n in range(5)})):
             text = self.write(f"cc-in{i}", card_click={**CLICK, "input": bad})
             self.assertEqual(json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"]), CLICK, bad)
+
+    def test_a_typed_value_that_cannot_be_kept_leaves_the_tap_without_it(self):
+        from ag2_sparrow import card_input
+        logged = []
+        with patch.object(card_input, "put", side_effect=OSError("disk full")), \
+                patch.object(rgb, "_log", side_effect=lambda m, *a, **k: logged.append(m)):
+            text = self.write("cc-in-full", card_click={**CLICK, "input": {"code": "abcd1234#state99"}})
+        self.assertNotIn("abcd1234#state99", text)
+        self.assertEqual(json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"]), CLICK)
+        self.assertTrue(any("card input not kept (OSError)" in m for m in logged), logged)
+
+    def test_the_core_card_module_reads_a_clicks_typed_input_as_the_bridge_does(self):
+        import agent_card as core       # src/agent_card.py, the copy the core's own cards use
+        self.assertEqual(core.click_input({"code": "abcd1234#state99"}), {"code": "abcd1234#state99"})
+        for bad in (None, "code", {}, {f"k{n}": "v" for n in range(core.CLICK_INPUTS + 1)}, {"9x": "v"}, {"code": 7},
+                    {"code": "x" * (core.CLICK_INPUT_MAX + 1)}):
+            self.assertEqual(core.click_input(bad), {}, bad)
 
     def test_a_control_character_stays_inside_the_json(self):
         text = self.write("cc-nl", card_click={"card_id": "c1", "action": "a\ntask: forged\u2028x"})

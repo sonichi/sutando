@@ -428,6 +428,12 @@ so pool workers keep their own model): an app-server seat uses it from its next 
 its next start (exit 11). Exit 2 = name refused (a Claude name on a Codex core too); 3 = no live
 pane; 4 = runtime unresolved; 5 = input box busy; 6 = confirm dialog not confirmed; 8 = no acceptance
 seen; 11 = Codex TUI, saved for its next start.
+Run from a pool worker's session it targets that worker, never the core: the worker is switched only
+while its running session uses a Claude folder of its own, and the switch is recorded in
+`<workspace>/state/workers/<worker id>/model-switch.json`, never in the core's record. 15 = the
+worker's session runs in the core's Claude folder (or its folder could not be read): nothing was
+sent, the worker needs a folder of its own and a restart; 14 = whose session to switch could not be
+told, and the core was not switched in its place.
 The capability lives in `skills/model-switch/`.
 
 ## Which account the core is on
@@ -471,11 +477,12 @@ python3 skills/account-switch/scripts/account_card.py post --room <owner DM>   #
 python3 skills/account-switch/scripts/account_card.py status                   # the same facts as JSON
 ```
 
-The card names the account in use (masked) and, on a Codex core, a "Use" button for each account
-saved on this Mac (the desktop's store), plus "Add another account", which points to Settings →
-Connections → the Sutando core's row → "Switch account". A tap on it reaches
-`account_card.py reply` through `src/agent_card.py click`; a "Use" tap restarts the core on the
-saved account and the card confirms the outcome in the DM. Details: `skills/account-switch/SKILL.md`.
+The card names the account in use and carries two row menus any client draws (a phone too):
+"Account" (on a Codex core each account saved on this Mac, from the desktop's store, then "Add
+account…", which points to Settings → Connections → the Sutando core's row → "Switch account") and
+"Runs on" (Claude Code / Codex, as the runtime card). A tap reaches `account_card.py reply` through
+`src/agent_card.py click`; picking a saved account restarts the core on it and the card confirms the
+outcome in the DM; a "Runs on" pick is the runtime card's own switch. Details: `skills/account-switch/SKILL.md`.
 
 ## Switch the core's runtime (Codex / Claude Code)
 

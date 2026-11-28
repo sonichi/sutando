@@ -261,6 +261,15 @@ class Apply(Base):
         with mock.patch.object(connector_cards, "absorb", side_effect=OSError("ledger")):
             self.assertEqual(model_card.card_matter(self.root, self.task("task-z", "hello"), cfg), ("", ""))
 
+    def test_a_tap_on_a_card_still_being_posted_is_told_to_come_again_never_handed_to_the_session(self):
+        # Review on #6925: a claim is answered once, so a tap still unrecorded after the wait is neither acted on nor the model's.
+        cfg = cli.read_config(cli.config_path())
+        with mock.patch.object(card_desk.Desk, "task", side_effect=card_desk.TapPending("not recorded yet")):
+            outcome, body = model_card.card_matter(self.root, self.task("task-p", "hello"), cfg)
+        self.assertEqual(outcome, "card-pending")
+        self.assertIn(model_card.TAP_PENDING, body)
+        self.assertEqual(model_card.desk(self.root, cfg, lambda f, b: None).bridge_state, str(model_card.cb.bridge_state(cfg)))
+
     def clock(self):
         now = [0.0]
         return now, (lambda: now[0]), (lambda secs: now.__setitem__(0, now[0] + secs))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""claude-local's account card: "Use <address>" for each account the app saved, a tap's 0600 switch request,
+"""claude-local's account card: one "Account" menu of the accounts the app saved, a tap's 0600 switch request,
 and the app's answer (or silence) shown in place of the card. Stub CLI and a fake app only."""
 from __future__ import annotations
 
@@ -27,6 +27,22 @@ from ag2_sparrow.adapters.claude_code import account as accounts, account_card a
 AGENT = "@bot:s.space"
 A, B, SARAH = "ann@example.com", "bob@example.com", "sarah@example.com"
 CARD = ac.account_switch.CARD
+ADD = ac.ADD_LABEL
+CURRENT = SARAH + " (current)"
+
+
+def menu(card):
+    """The card's "Account" menu as [(label, reply, command, disabled)]; [] for none."""
+    rows = [r for g in card.get("groups") or [] for r in g["rows"] if r["title"] == "Account"]
+    if not rows:
+        return []
+    act, = rows[0]["actions"]
+    assert act["kind"] == "menu"
+    return [(i["label"], i["reply"], i.get("command", ""), i.get("disabled", False)) for i in act["items"]]
+
+
+def labels(card):
+    return [i[0] for i in menu(card)]
 
 
 class Remote(Base):
@@ -106,28 +122,106 @@ class Remote(Base):
 
 
 class Offer(Remote):
-    def test_the_card_offers_each_other_saved_account_by_address_sorted_and_not_the_one_in_use(self):
-        card = self.posted()
-        self.assertEqual([b["label"] for b in card["buttons"]], ["Use " + A, "Use " + B, "Switch account", ac.SIGN_IN_LABEL])
-        self.assertEqual(card["buttons"][0]["command"], "card:account:agent:" + ac.saved_key(A))
-        self.assertEqual(card["buttons"][0]["reply"], "Use " + A, "the plan suffix is never shown")
+    def test_with_only_the_account_in_use_saved_the_card_says_none_and_offers_none(self):
+        # Review of #6905: the words and the buttons come from one reading, taken after the account in use.
+        self.index(self.appdata, {ac.saved_key(SARAH): SARAH})
+        self.posted()
+        rc, out = self.tap("task-s1", "Switch account")
+        self.assertIn("(account-none-here)", out["refused"])
+        card = self.queued()[-1]["card"]
+        self.assertIn(ac.NONE_HERE, card["text"])
+        self.assertNotIn(ac.PICK, card["text"])
+        self.assertEqual(labels(card), [CURRENT, ADD], "only the one in use and Add account")
+        self.assertEqual([b["label"] for b in card["buttons"]], ["Switch account"])
 
-    def test_at_most_five_accounts_are_offered_and_all_when_the_account_in_use_is_unknown(self):
+    def test_switch_account_from_the_phone_offers_the_saved_accounts_in_place(self):
+        # Owner 11-27 (claude-code-2 on her phone): "Switch account" only said to open the computer, though
+        # this Mac had other accounts saved for it. With accounts to offer, the card shows them in place.
+        self.posted()
+        rc, out = self.tap("task-s", "Switch account")
+        self.assertIn("(account-picks)", out["refused"])
+        queued, = self.queued()
+        self.assertEqual(queued.get("edit"), "$acct", "in place of the card tapped")
+        card = queued["card"]
+        self.assertEqual([b["label"] for b in card["buttons"]], ["Switch account"])
+        self.assertEqual(labels(card), [CURRENT, A, B, ADD])
+        self.assertIn(ac.PICK, card["text"])
+        self.assertNotIn("Open this on the computer", card["text"])
+        self.assertNotIn(ac.account_switch.elsewhere(ac.NAME), card["text"])
+        self.assertFalse(self.request().exists(), "nothing is switched until an account is tapped")
+
+    def test_the_card_has_one_account_row_its_value_the_one_in_use_and_a_change_menu(self):
+        # One dropdown in place of "Use <address>" buttons, in the row every account card uses: the account
+        # in use is the row's value, and the menu is "Change".
+        card = self.posted()
+        self.assertEqual([b["label"] for b in card["buttons"]], ["Switch account"], "no Use buttons")
+        row, = [r for g in card["groups"] for r in g["rows"]]
+        self.assertEqual((row["title"], row["subtitle"], row["actions"][0]["label"]), ("Account", SARAH, "Change"))
+        self.assertEqual(menu(card), [
+            (CURRENT, ac.IN_USE_WORDS + SARAH, "", True),
+            (A, "Use " + A, "card:account:agent:" + ac.saved_key(A), False),
+            (B, "Use " + B, "card:account:agent:" + ac.saved_key(B), False),
+            (ADD, ADD, "card:account:agent:add", False)])
+        self.assertIsNone(ac.connector_cards._core()[0].problem(card))
+        _, issued = connector_cards._core()
+        offers = issued.offered(card)
+        self.assertEqual(offers["Use " + A], "card:account:agent:" + ac.saved_key(A), "menu items are offered")
+        self.assertEqual(offers[ADD], "card:account:agent:add")
+
+    def test_a_saved_address_sharing_the_cut_words_of_the_one_in_use_keeps_its_command(self):
+        # Review on #6932: cut to the label cap, "Use <in use>" and "Use <other>" were one text, and the
+        # in use item's empty command made issued_cards drop the other's (a tap on it then did nothing).
+        cap = ac.connector_cards._core()[0].LIMITS["label"]
+        stem = "a" * (cap - len("Use ") + 5)
+        using, other = stem + "1@example.com", stem + "2@example.com"
+        self.assertEqual(("Use " + using)[:cap], ("Use " + other)[:cap], "the same words once cut")
+        self.answer = {"loggedIn": True, "email": using, "authMethod": "claude.ai"}
+        self.index(self.appdata, {ac.saved_key(using): using, ac.saved_key(other): other})
+        card = self.posted()
+        (_, in_use_reply, in_use_cmd, off), (_, reply, command, _), _ = menu(card)
+        self.assertEqual((in_use_cmd, off), ("", True))
+        self.assertNotEqual(in_use_reply, reply)
+        self.assertEqual(command, "card:account:agent:" + ac.saved_key(other))
+        _, issued = connector_cards._core()
+        self.assertEqual(issued.offered(card)[reply], command, "the pick keeps its command")
+        rc, out = self.tap("task-p", reply)
+        self.assertIn("(account-switching)", out["refused"])
+        self.assertEqual(json.loads(self.request().read_text())["key"], ac.saved_key(other))
+
+    def test_with_no_account_read_the_row_has_no_value_and_no_current_item(self):
+        self.answer = {"loggedIn": False}
+        card = self.posted()
+        row, = [r for g in card["groups"] for r in g["rows"]]
+        self.assertNotIn("subtitle", row, "an unknown account is not named")
+        self.assertEqual(row["actions"][0]["label"], "Change")
+        self.assertEqual([(i[0], i[3]) for i in menu(card)], [(A, False), (B, False), (SARAH, False), (ADD, False)])
+        self.assertIsNone(ac.connector_cards._core()[0].problem(card))
+
+    def test_a_tap_on_a_menu_account_switches_as_the_use_button_did(self):
+        self.posted()
+        rc, out = self.tap("task-m", "Use " + B)
+        self.assertIn("(account-switching)", out["refused"])
+        self.assertEqual(json.loads(self.request().read_text())["key"], ac.saved_key(B))
+        queued = self.queued()[-1]
+        self.assertEqual((queued.get("edit"), queued["card"]["text"]), ("$acct", "Switching to %s…" % B))
+
+    def test_at_most_six_accounts_are_offered_and_all_when_the_account_in_use_is_unknown(self):
         many = {ac.saved_key("u%d@example.com" % i): "u%d@example.com" % i for i in range(8)}
         self.index(self.appdata, many)
         self.answer = {"loggedIn": False}
         card = self.posted()
-        # Six buttons at most: "Switch account" and "Sign in to another account" leave room for four.
-        self.assertEqual([b["label"] for b in card["buttons"]][:-2], ["Use u%d@example.com" % i for i in range(4)])
+        self.assertEqual(labels(card), ["u%d@example.com" % i for i in range(6)] + [ADD])
 
     def test_no_buttons_when_a_switch_here_would_be_refused(self):
         for over in ({"CLAUDE_CONFIG_DIR": ""}, {"CLAUDE_CONFIG_DIR": str(self.home / ".claude-sutando")}):
             self.configure(BRIDGE_STATE_DIR=str(self.bridge), AGENT_ID=AGENT, **over)
             card = self.posted()
             self.assertEqual([b["label"] for b in card["buttons"]], ["Switch account"], over)
+            self.assertEqual(menu(card), [], over)
         with mock.patch.dict(ac.os.environ, {accounts.PROXY_VAR: "http://localhost:7846"}):
             self.configure(BRIDGE_STATE_DIR=str(self.bridge), AGENT_ID=AGENT, CLAUDE_CONFIG_DIR=str(self.config))
-            self.assertEqual([b["label"] for b in self.posted()["buttons"]], ["Switch account"])
+            card = self.posted()
+            self.assertEqual(([b["label"] for b in card["buttons"]], menu(card)), (["Switch account"], []))
 
     def test_where_the_app_keeps_its_data(self):
         cfg = {"AGENT_ID": AGENT, "CLAUDE_CONFIG_DIR": str(self.config)}
@@ -280,7 +374,7 @@ class Tap(Remote):
         with mock.patch("ag2_sparrow.adapters.claude_code.cli.other_agents_dirs", side_effect=RuntimeError("x")):
             self.assertEqual(self.use_directly(CLAUDE_CONFIG_DIR=str(self.config)), "account-refused")
             self.assertEqual(self.queued()[-1]["card"]["text"], "Could not switch: " + ac.OTHERS_UNKNOWN)
-            self.assertNotIn("Use " + A, [b["label"] for b in self.posted("$x")["buttons"]], "fail closed: no buttons")
+            self.assertEqual(menu(self.posted("$x")), [], "fail closed: no menu")
         self.assertFalse(self.request().exists())
         from ag2_sparrow.adapters.claude_code import cli as cc
         with mock.patch.object(cc.os, "scandir", side_effect=OSError("x")), self.assertRaises(OSError):
@@ -296,7 +390,7 @@ class Tap(Remote):
             peer = root / "peers" / name
             peer.parent.mkdir(parents=True, exist_ok=True)
             make(peer)
-            self.assertEqual([b["label"] for b in self.posted("$p" + name)["buttons"]], ["Switch account"], name)
+            self.assertEqual(menu(self.posted("$p" + name)), [], name)
             self.assertEqual(self.use_directly("$u" + name, CLAUDE_CONFIG_DIR=str(self.config)), "account-refused", name)
             self.assertEqual(self.queued()[-1]["card"]["text"], "Could not switch: " + ac.OTHERS_UNKNOWN)
             self.assertFalse(self.request().exists())
@@ -319,7 +413,7 @@ class Tap(Remote):
         with self.assertRaises(PermissionError):
             cc.other_agents_dirs(cc.LOCAL, strict=True)
         self.assertEqual(cc.other_agents_dirs(cc.LOCAL), [str(self.home / "elsewhere")], "lenient: what it can")
-        self.assertEqual([b["label"] for b in self.posted("$h")["buttons"]], ["Switch account"])
+        self.assertEqual(menu(self.posted("$h")), [])
         self.assertEqual(self.use_directly("$hu", CLAUDE_CONFIG_DIR=str(self.config)), "account-refused")
         self.assertEqual(self.queued()[-1]["card"]["text"], "Could not switch: " + ac.OTHERS_UNKNOWN)
         self.assertFalse(self.request().exists())
@@ -415,6 +509,47 @@ class Tap(Remote):
         with mock.patch.object(rm, "_popen", side_effect=OSError("no fork")):
             self.assertEqual(self.use_directly(CLAUDE_CONFIG_DIR=str(self.config)), "account-switching")
         self.assertIn("won't confirm here", self.queued()[-1]["card"]["text"])
+
+
+class OwnJob(Remote):
+    """Owner 11-27: every "Switch account" was refused as "shares its Claude config dir with another agent". An
+    agent's own job keeps its config under agents/<key>/, and that config was read as another agent's."""
+
+    def own(self, agent, config_dir):
+        """`agent` installed as its own job, on `config_dir`: the config that job runs with."""
+        from ag2_sparrow.adapters.claude_code import cli as cc
+        path = cc.cm.config_path(cc.cm.for_key(cc.LOCAL, cc.cm.agent_key(agent)))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(cli.render_config(dict(self.base, AGENT_ID=agent, CLAUDE_CONFIG_DIR=str(config_dir))))
+        return cli.read_config(path)
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.cfg()
+        cli.config_path().unlink()      # no single-agent job: every agent here has its own
+
+    def test_an_agent_installed_as_its_own_job_switches_in_its_own_folder(self):
+        cfg = self.own(AGENT, self.config)
+        self.assertEqual(ac.config_dir_for_switch(cfg), str(self.config), "its own config is not another agent's")
+        # Another agent on a folder of its own changes nothing.
+        elsewhere = self.home / "another-agents-claude"
+        elsewhere.mkdir()
+        self.own("@other:s.space", elsewhere)
+        self.assertEqual(ac.config_dir_for_switch(cfg), str(self.config))
+
+    def test_two_agents_that_really_share_one_folder_are_refused(self):
+        cfg = self.own(AGENT, self.config)
+        self.own("@other:s.space", self.config)
+        with self.assertRaises(accounts.Refused) as refused:
+            ac.config_dir_for_switch(cfg)
+        self.assertEqual(str(refused.exception), accounts.ANOTHER_AGENTS)
+
+    def test_an_agent_served_by_two_jobs_is_refused_as_not_known(self):
+        cfg = self.own(AGENT, self.config)
+        cli.config_path().write_text(cli.render_config(self.base))      # the older single job names it too
+        with self.assertRaises(accounts.Refused) as refused:
+            ac.config_dir_for_switch(cfg)
+        self.assertEqual(str(refused.exception), ac.OTHERS_UNKNOWN, "which config is its own cannot be told")
 
 
 class Watch(Remote):
@@ -916,38 +1051,45 @@ class Watch(Remote):
 
 
 
-
 LINK = "https://claude.ai/oauth/authorize?code=true&client_id=x&state=s"
 CODE = "abcdEFGH1234#stateXYZ987"
+SUBMIT = {"card_id": ac.account_switch.NOTE, "action": "Submit code"}
 
 
 class PhoneSignIn(Remote):
-    """Owner 11-27: a new Claude account signed in from the phone. The card starts Claude Code's two-step
-    sign-in here and shows its link; the code comes back typed into the card (the tap carries it, never the
-    chat's text) or as the owner's own DM message. Never the model's to start or finish."""
+    """Owner 11-27: a new Claude account signed in from the phone. "Add account…" starts Claude Code's two-step
+    sign-in here and shows its link; the code comes back typed into the card (the bridge keeps it in its
+    one-time store, the task carries only a reference), never as chat. Never the model's to start or finish."""
 
     def setUp(self):
         super().setUp()
-        self.started, self.given, self.waiting = [], [], False
+        self.started, self.given, self.waiting, self.cancelled = [], [], False, []
+        self.link = LINK
 
         def start(cfg, env, state_dir, **kw):
             self.started.append((env.get("CLAUDE_CONFIG_DIR"), str(state_dir)))
+            Path(state_dir).mkdir(parents=True, exist_ok=True)      # as Claude Code's own start leaves it
             self.waiting = True
-            return LINK
+            return self.link
 
         def give(state_dir, code, **kw):
             self.given.append(code)
             self.waiting = False
-            return True, ""
+            return self.give_answer
 
-        for name, fake in (("start", start), ("give_code", give), ("waiting", lambda d: self.waiting)):
+        self.give_answer = (True, "")
+        for name, fake in (("start", start), ("give_code", give), ("waiting", lambda d: self.waiting),
+                           ("cancel", lambda d: self.cancelled.append(str(d)) or True)):
             p = mock.patch.object(accounts, name, fake)
             p.start()
             self.addCleanup(p.stop)
 
+    def store(self):
+        return self.bridge / "card-input"
+
     def started_card(self):
         self.posted()
-        rc, out = self.tap("task-si", ac.SIGN_IN_LABEL)
+        rc, out = self.tap("task-si", ADD)
         self.assertIn("(account-signin-started)", out["refused"])
         card = self.queued()[-1]["card"]
         _, issued = connector_cards._core()
@@ -955,9 +1097,12 @@ class PhoneSignIn(Remote):
         self.clear_outbox()
         return card
 
-    def test_sign_in_shows_the_page_and_a_code_box_whose_button_carries_the_code(self):
+    def sign_in_dir(self):
+        return Path(self.root) / "state" / "account-sign-in"
+
+    def test_add_account_shows_the_page_and_a_code_box_bound_to_this_sign_in(self):
         card = self.started_card()
-        self.assertEqual(self.started, [(str(self.config), str(Path(self.root) / "state" / "account-sign-in"))])
+        self.assertEqual(self.started, [(str(self.config), str(self.sign_in_dir()))])
         self.assertEqual(card["input"]["name"], ac.CODE_INPUT)
         self.assertNotIn("message", card["text"].replace("don't send it as a message", ""))
         self.assertEqual([(b["kind"], b["label"]) for b in card["buttons"]],
@@ -965,13 +1110,15 @@ class PhoneSignIn(Remote):
         self.assertEqual(card["buttons"][0]["url"], LINK)
         self.assertTrue(card["buttons"][1]["uses_input"])
         self.assertNotIn("on the computer", card["text"])
+        nonce = (self.sign_in_dir() / "card").read_text()
+        self.assertEqual(card["buttons"][1]["command"], "card:account:agent:code." + nonce)
+        self.assertEqual(oct((self.sign_in_dir() / "card").stat().st_mode & 0o777), "0o600")
 
-    def tap_code(self, tid, code):
+    def tap_code(self, tid, code, click=SUBMIT):
         """The bridge's side of a Submit tap: the typed value kept one-time, only its reference in the task."""
         from ag2_sparrow import card_input
-        ref = card_input.put(self.bridge, {"code": code})
-        return self.claim(self.task(tid, "Submit code", reply_to="$acct",
-                                    click={"card_id": ac.account_switch.NOTE, "action": "Submit code", "input_ref": ref}))
+        ref = card_input.put(self.bridge, {"code": code}, click)
+        return self.claim(self.task(tid, "Submit code", reply_to="$acct", click=dict(SUBMIT, input_ref=ref)))
 
     def test_the_code_typed_into_the_card_signs_in_and_is_never_in_the_task_or_the_card(self):
         self.started_card()
@@ -982,7 +1129,45 @@ class PhoneSignIn(Remote):
         self.assertNotIn(CODE, json.dumps(self.queued()))
         archived = [p.read_text() for p in Path(self.root).rglob("task-code*.txt")]
         self.assertTrue(archived and all(CODE not in t for t in archived), "the task file carries a reference only")
-        self.assertEqual(list((self.bridge / "card-input").glob("*.json")), [], "taken once, then gone")
+        self.assertEqual(list(self.store().iterdir()), [], "taken once, then gone")
+
+    def test_a_code_from_an_earlier_sign_ins_card_is_dropped_and_the_waiting_one_left_alone(self):
+        # Review of #6907 (Dot): the handoff is bound to the exact pending sign-in.
+        self.started_card()
+        (self.sign_in_dir() / "card").write_text("0123456789abcdef")     # a newer sign-in is the one waiting now
+        rc, out = self.tap_code("task-old", CODE)
+        self.assertIn("(account-signin-stale)", out["refused"])
+        self.assertEqual((self.given, self.cancelled), ([], []))
+        self.assertIn(ac.STALE_CODE, self.queued()[-1]["card"]["text"])
+        self.assertEqual(list(self.store().iterdir()), [], "the value is taken and dropped")
+        self.assertTrue(self.waiting)
+
+    def test_a_code_with_no_sign_in_waiting_is_dropped(self):
+        self.started_card()
+        (self.sign_in_dir() / "card").unlink()
+        rc, out = self.tap_code("task-none", CODE)
+        self.assertIn("(account-signin-stale)", out["refused"])
+        self.assertEqual(self.given, [])
+
+    def test_a_value_kept_for_another_click_is_not_handed_over(self):
+        self.started_card()
+        rc, out = self.tap_code("task-other", CODE, click={"card_id": "other", "action": "Submit code"})
+        self.assertIn("(account-signin-no-code)", out["refused"])
+        self.assertEqual(self.given, [])
+        self.assertEqual(list(self.store().iterdir()), [], "gone after its one take")
+
+    def test_a_submit_with_no_value_asks_for_the_code(self):
+        self.started_card()
+        rc, out = self.claim(self.task("task-empty", "Submit code", reply_to="$acct", click=SUBMIT))
+        self.assertIn("(account-signin-no-code)", out["refused"])
+        self.assertEqual(self.given, [])
+
+    def test_a_refused_code_says_why_and_the_sign_in_is_over(self):
+        self.started_card()
+        self.give_answer = (False, "Couldn't log in: bad code")
+        rc, out = self.tap_code("task-no", CODE)
+        self.assertIn("(account-signin-failed)", out["refused"])
+        self.assertIn("Couldn't log in: bad code", self.queued()[-1]["card"]["text"])
 
     def test_a_code_sent_as_a_dm_message_is_never_taken(self):
         # Review of #6907: no DM fallback; a waiting sign-in does not turn chat into a code.
@@ -995,15 +1180,34 @@ class PhoneSignIn(Remote):
 
     def test_a_typed_value_that_is_not_a_code_ends_the_sign_in(self):
         self.started_card()
-        with mock.patch.object(accounts, "cancel", lambda d: self.cancelled.append(str(d)) or True):
-            self.cancelled = []
-            rc, out = self.tap_code("task-bad", "sonichi/sutando#6907")
+        rc, out = self.tap_code("task-bad", "sonichi/sutando#6907")
         self.assertIn("(account-signin-bad-code)", out["refused"])
         self.assertEqual((self.given, len(self.cancelled)), ([], 1))
 
     def test_the_box_takes_only_a_whole_code(self):
         card = self.started_card()
         self.assertTrue(card["input"]["pattern"].startswith("^(?:") and card["input"]["pattern"].endswith(")$"))
+
+    def test_no_sign_in_starts_where_a_switch_here_is_refused(self):
+        self.posted()
+        self.configure(BRIDGE_STATE_DIR=str(self.bridge), AGENT_ID=AGENT, CLAUDE_CONFIG_DIR="")
+        rc, out = self.tap("task-ref", ADD)
+        self.assertIn("(account-signin-refused)", out["refused"])
+        self.assertEqual(self.started, [])
+        self.assertIn("I could not start a sign-in", self.queued()[-1]["card"]["text"])
+
+    def test_a_sign_in_page_that_cannot_be_shown_is_ended(self):
+        self.link = "-open file:///etc/passwd"
+        self.posted()
+        rc, out = self.tap("task-link", ADD)
+        self.assertIn("(account-signin-refused)", out["refused"])
+        self.assertEqual(len(self.cancelled), 1)
+
+    def test_a_sign_in_whose_card_cannot_be_bound_is_not_shown(self):
+        self.posted()
+        with mock.patch.object(accounts, "start", lambda *a, **kw: LINK):     # leaves no sign-in folder
+            rc, out = self.tap("task-nodir", ADD)
+        self.assertIn("(account-signin-refused)", out["refused"])
 
     def test_a_click_carries_a_reference_never_the_value(self):
         from ag2_sparrow import agent_card
@@ -1014,23 +1218,66 @@ class PhoneSignIn(Remote):
             self.assertNotIn("input_ref", agent_card.card_click({"card_click": json.dumps(dict(click, input_ref=bad))}))
         self.assertNotIn("input", agent_card.card_click({"card_click": json.dumps(dict(click, input={"code": CODE}))}))
 
-    def test_the_one_time_store_is_private_taken_once_and_swept(self):
+
+class OneTimeStore(Remote):
+    """card_input: the bridge's one-time 0600 store of a card's typed value (review of #6907)."""
+
+    def setUp(self):
+        super().setUp()
         from ag2_sparrow import card_input
-        ref = card_input.put(self.bridge, {"code": CODE}, now=1000.0)
-        f = self.bridge / "card-input" / (ref + ".json")
-        self.assertEqual((oct(f.stat().st_mode & 0o777), oct(f.parent.stat().st_mode & 0o777)), ("0o600", "0o700"))
-        self.assertEqual(card_input.take(self.bridge, ref, now=1001.0), {"code": CODE})
-        self.assertEqual(card_input.take(self.bridge, ref, now=1001.0), {}, "once")
-        late = card_input.put(self.bridge, {"code": CODE}, now=1000.0)
-        self.assertEqual(card_input.take(self.bridge, late, now=1000.0 + card_input.TTL_S + 1), {}, "expired")
-        self.assertFalse((self.bridge / "card-input" / (late + ".json")).exists())
-        self.assertEqual(card_input.take(self.bridge, "../../etc/passwd"), {})
-        # Swept with no further click (the bridge's heartbeat), and of two takers only one gets the value.
-        orphan = card_input.put(self.bridge, {"code": CODE}, now=1000.0)
-        os.utime(self.bridge / "card-input" / (orphan + ".json"), (1000.0, 1000.0))
-        self.assertEqual(card_input.sweep(self.bridge, now=1000.0 + card_input.TTL_S + 1), 1)
-        once = card_input.put(self.bridge, {"code": CODE})
-        self.assertEqual([card_input.take(self.bridge, once), card_input.take(self.bridge, once)], [{"code": CODE}, {}])
+        self.ci = card_input
+        self.d = self.bridge / card_input.DIR
+
+    def test_private_taken_once_by_its_own_click_and_expired(self):
+        ci = self.ci
+        ref = ci.put(self.bridge, {"code": CODE}, SUBMIT, now=1000.0)
+        f = self.d / (ref + ".json")
+        self.assertEqual((oct(f.stat().st_mode & 0o777), oct(self.d.stat().st_mode & 0o777)), ("0o600", "0o700"))
+        self.assertEqual(ci.take(self.bridge, ref, dict(SUBMIT, input_ref=ref), now=1001.0), {"code": CODE})
+        self.assertEqual(ci.take(self.bridge, ref, SUBMIT, now=1001.0), {}, "once")
+        late = ci.put(self.bridge, {"code": CODE}, SUBMIT, now=1000.0)
+        self.assertEqual(ci.take(self.bridge, late, SUBMIT, now=1000.0 + ci.TTL_S + 1), {}, "expired")
+        self.assertFalse((self.d / (late + ".json")).exists())
+        other = ci.put(self.bridge, {"code": CODE}, SUBMIT)
+        self.assertEqual(ci.take(self.bridge, other, {"card_id": "x", "action": "Submit code"}), {}, "another click")
+        self.assertFalse((self.d / (other + ".json")).exists(), "gone after its one take")
+        self.assertEqual(ci.take(self.bridge, "../../etc/passwd", SUBMIT), {})
+        once = ci.put(self.bridge, {"code": CODE}, SUBMIT)
+        self.assertEqual([ci.take(self.bridge, once, SUBMIT), ci.take(self.bridge, once, SUBMIT)], [{"code": CODE}, {}])
+
+    def test_the_sweep_removes_an_orphan_and_an_abandoned_claim_with_no_further_click(self):
+        # Review of #6907 (Dot): a claim a crashed taker left behind is swept too. No real credential here.
+        ci = self.ci
+        orphan = ci.put(self.bridge, {"code": "not-a-real-code"}, SUBMIT, now=1000.0)
+        claim = ci.put(self.bridge, {"code": "not-a-real-code"}, SUBMIT, now=1000.0)
+        crashed = self.d / (claim + ".json" + ci.CLAIMED + "99999")
+        os.rename(self.d / (claim + ".json"), crashed)                 # a taker that died mid-read
+        fresh = ci.put(self.bridge, {"code": "not-a-real-code"}, SUBMIT)
+        for p in (self.d / (orphan + ".json"), crashed):
+            os.utime(p, (1000.0, 1000.0))
+        self.assertEqual(ci.sweep(self.bridge, now=1000.0 + ci.TTL_S + 1), 2)
+        self.assertEqual(sorted(p.name for p in self.d.iterdir()), [fresh + ".json"], "the fresh one stays")
+        self.assertEqual(ci.sweep(self.home / "nowhere"), 0)
+
+    def test_a_broken_value_gives_nothing_and_is_removed(self):
+        ci = self.ci
+        ref = ci.put(self.bridge, {"code": CODE}, SUBMIT)
+        (self.d / (ref + ".json")).write_text("{not json")
+        self.assertEqual(ci.take(self.bridge, ref, SUBMIT), {})
+        self.assertEqual(list(self.d.iterdir()), [])
+        ref = ci.put(self.bridge, {"code": CODE}, SUBMIT)
+        with mock.patch.object(Path, "unlink", side_effect=OSError("busy")):
+            self.assertEqual(ci.take(self.bridge, ref, SUBMIT), {"code": CODE}, "a failed removal does not block")
+
+    def test_the_sweep_never_raises(self):
+        ci = self.ci
+        ci.put(self.bridge, {"code": CODE}, SUBMIT)
+        (self.d / "gone.json").symlink_to(self.d / "missing")
+        with mock.patch.object(Path, "lstat", side_effect=OSError("gone")):
+            self.assertEqual(ci.sweep(self.bridge, now=time.time() + ci.TTL_S + 1), 0)
+        with mock.patch.object(Path, "iterdir", side_effect=OSError("denied")):
+            self.assertEqual(ci.sweep(self.bridge), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
