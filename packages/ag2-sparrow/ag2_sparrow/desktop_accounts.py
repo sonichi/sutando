@@ -1,8 +1,9 @@
 """The accounts the desktop app saved on this computer for one local agent, as its own account menu lists them.
 
 The app keeps them under `<app data>/accounts/<store>/<16 hex of the agent id>/` (agent_account.rs `Scope::subdir`):
-Claude Code's as an `index.json` of key -> label, Codex's as one `<key>.json` per account. Only labels are read
-here (an address); nothing else in those files is looked at, kept or logged. Stdlib only.
+Claude Code's as an `index.json` of key -> label, Codex's as one `<key>.json` per account. Antigravity's are one
+list for the whole computer, `<app data>/accounts/agy-signin.json` (agy keeps one Google sign-in per Mac). Only
+labels are read here (an address); nothing else in those files is looked at, kept or logged. Stdlib only.
 """
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ from .bounded_file_read import read_regular
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 CODEX_STORE = ("accounts", "codex-local")
 CODEX_FILE_MAX = 256 << 10
+AGY_SEEN = ("accounts", "agy-signin.json")
+AGY_FILE_MAX = 64 << 10
 
 
 def saved_key(text: str) -> str:
@@ -96,3 +99,30 @@ def codex_saved(agent: str, codex_home: str, dirs=None) -> dict:
                 out[key] = email
         return out
     return {}
+
+
+def _agy_seen(dirs=None):
+    """The desktop's list of the Google accounts agy signed in with here, as read; None when no app has one."""
+    for d in (app_data_dirs("", "", "") if dirs is None else dirs):
+        text, _ = read_regular(str(Path(d).joinpath(*AGY_SEEN)), AGY_FILE_MAX, follow=False)
+        try:
+            data = json.loads(text) if text else None
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def agy_saved(dirs=None) -> dict:
+    """{key: address} of the Google accounts the desktop remembers agy signed in with on this computer (the
+    key is the desktop's: 16 hex of the lowercased address); {} for none."""
+    seen = (_agy_seen(dirs) or {}).get("emails")
+    found = [address(e) for e in seen] if isinstance(seen, list) else []
+    return {saved_key(e.lower()): e for e in found if e}
+
+
+def agy_switch_marker(dirs=None) -> str:
+    """A marker that moves each time the desktop switches agy's sign-in (the list's `active_at`); '' for none."""
+    at = (_agy_seen(dirs) or {}).get("active_at")
+    return "%r" % at if isinstance(at, (int, float)) and not isinstance(at, bool) else ""

@@ -26,7 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_antigravity_adapter as ta  # noqa: E402  (its hermetic env and Work)
 
-from ag2_sparrow import account_switch, connector_cards, model_switch  # noqa: E402
+from ag2_sparrow import account_request, account_switch, connector_cards, desktop_accounts, model_switch  # noqa: E402
 from ag2_sparrow.adapters.antigravity import agy_account, agy_usage, antigravity_connector as gc, gemini_key as gk  # noqa: E402
 
 CODE = "4/0A" + "d" * 40                # shaped like a Google sign-in code; not a real one
@@ -789,6 +789,180 @@ class PartsTest(unittest.TestCase):
         self.assertEqual(gk.clear_key(AGENT, run=boom, platform="darwin"), gk.FAILED)
         self.assertEqual(gk.clear_key(AGENT, run=answers(0), platform="linux"), gk.FAILED)
         self.assertEqual(gk.clear_key("", run=answers(0), platform="darwin"), gk.FAILED)
+
+ALICE, BOB = "alice@example.com", "bob@example.org"
+
+
+class SavedAccountsTest(unittest.TestCase):
+    """The desktop's remembered Google accounts on the card (the phone's switch): a pick is confirmed as a
+    switch of every Antigravity agent on the Mac before the app is asked, and the app's receipt ends it."""
+    setUp, tearDown, fake_clear = AccountCardTest.setUp, AccountCardTest.tearDown, AccountCardTest.fake_clear
+    serve, dm, tap = AccountCardTest.serve, AccountCardTest.dm, AccountCardTest.tap
+    asks = 0
+
+    def posted(self, event="$card1"):
+        """The cards posted, without the "Answered below" a tapped card becomes."""
+        return [c for c in AccountCardTest.posted(self, event) if c.get("id") != connector_cards.POINTER_CARD]
+
+    def menu(self, event="$card1"):
+        self.asks += 1
+        self.dm("task-ask%d" % self.asks, "/account")
+        self.serve()
+        (card,) = self.posted(event)
+        return card
+
+    @property
+    def state(self):
+        path = self.w.root / "state"
+        path.mkdir(exist_ok=True)
+        return path
+
+    def app(self, *emails, watched=True, **more):
+        """The app's data folder with its list of `emails`, and (watched) its marker in the agent's folder."""
+        data = Path(self.tmp.name) / "app-data"
+        (data / "accounts").mkdir(parents=True, exist_ok=True)
+        (data / "accounts" / "agy-signin.json").write_text(json.dumps(dict({"emails": list(emails)}, **more)))
+        p = mock.patch.object(desktop_accounts, "app_data_dirs", lambda *a, **k: [data])
+        p.start()
+        self.addCleanup(p.stop)
+        if watched:
+            (self.state / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["antigravity"]}))
+        return data
+
+    def pick(self, tid, card, email, event):
+        said = next(i["reply"] for i in account_switch.menu_items(card) if i["label"].endswith(email))
+        self.dm(tid, said, reply_to=event, click=said)
+        self.serve()
+
+    def request(self):
+        path = self.state / account_request.REQUEST
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def confirm(self):
+        """Ask, pick Bob, and tap "Switch all agents": the request the app would read."""
+        card = self.menu(event="$card1")
+        self.pick("task-pick", card, BOB, "$card1")
+        (confirm,) = self.posted("$card2")
+        self.tap("task-all", confirm, agy_account.ALL_LABEL, event="$card2")
+        (waiting,) = self.posted("$card3")
+        return confirm, waiting, self.request()
+
+    def answer(self, nonce, **body):
+        (self.state / (account_request.RESULT % nonce)).write_text(json.dumps(dict({"v": 2, "nonce": nonce}, **body)))
+        self.dm("task-hello-" + nonce[:4], "hello")
+        self.serve()
+
+    def test_the_card_lists_the_remembered_accounts_and_says_a_switch_moves_every_agent(self):
+        self.app(BOB, ALICE)
+        card = self.menu()
+        self.assertEqual([i["label"] for i in account_switch.menu_items(card)], [ALICE, BOB, account_switch.ADD_ITEM])
+        self.assertEqual([b["label"] for b in card["buttons"]], ["Use API key"])
+        self.assertIn(agy_account.SHARED, card["text"])
+        self.assertEqual(card["account_controls"], {"runtime": "antigravity", "agent": AGENT})
+
+    def test_without_the_apps_marker_or_with_no_account_the_card_stays_as_it_was(self):
+        self.app(BOB, watched=False)
+        card = self.menu(event="$card1")
+        self.assertEqual([b["label"] for b in card["buttons"]], ["Switch account", "Use API key"])
+        self.assertEqual(account_switch.menu_items(card), [])
+        (self.state / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"]}))
+        self.assertEqual(account_switch.menu_items(self.menu(event="$card2")), [], "another runtime's marker")
+        self.app()
+        self.assertEqual(account_switch.menu_items(self.menu(event="$card3")), [], "nothing remembered")
+
+    def test_a_pick_asks_first_and_only_switch_all_writes_the_request(self):
+        self.app(BOB, ALICE)
+        card = self.menu(event="$card1")
+        self.pick("task-pick", card, BOB, "$card1")
+        (confirm,) = self.posted("$card2")
+        self.assertEqual(confirm["text"], agy_account.CONFIRM % BOB)
+        self.assertIn("every Antigravity agent on this Mac", confirm["text"])
+        self.assertEqual([b["label"] for b in confirm["buttons"]], [agy_account.ALL_LABEL, agy_account.KEEP_LABEL])
+        self.assertIsNone(self.request(), "a pick alone asks nothing of the app")
+        self.tap("task-all", confirm, agy_account.ALL_LABEL, event="$card2")
+        (waiting,) = self.posted("$card3")
+        self.assertEqual(waiting["text"], agy_account.SWITCH_ASKED % BOB)
+        asked = self.request()
+        self.assertEqual((asked["v"], asked["key"]), (2, desktop_accounts.saved_key(BOB)))
+        self.assertTrue(account_request.NONCE_RE.fullmatch(asked["nonce"]))
+        self.assertEqual(os.stat(self.state / account_request.REQUEST).st_mode & 0o777, 0o600)
+
+    def test_cancel_changes_nothing(self):
+        self.app(BOB, ALICE)
+        card = self.menu(event="$card1")
+        self.pick("task-pick", card, BOB, "$card1")
+        (confirm,) = self.posted("$card2")
+        self.tap("task-keep", confirm, agy_account.KEEP_LABEL, event="$card2")
+        (kept,) = self.posted("$card3")
+        self.assertTrue(kept["text"].startswith(agy_account.KEPT), kept["text"])
+        self.assertIsNone(self.request())
+
+    def test_the_apps_receipt_ends_the_switch_and_names_the_account(self):
+        self.app(BOB, ALICE)
+        _, _, asked = self.confirm()
+        (self.state / account_request.REQUEST).unlink()        # the app claimed and answered it
+        self.answer(asked["nonce"], ok=True, label=BOB, verified=False)
+        told = [c for c in self.posted("$card4") if c["header"]["title"] == "Antigravity account"]
+        self.assertEqual([c["text"] for c in told], [agy_account.SWITCHED % BOB])
+        self.assertFalse((self.state / (account_request.RESULT % asked["nonce"])).exists())
+        self.assertEqual(self.connector.accounts.switch_waiting(), {})
+        self.assertEqual(self.connector.accounts.record()["account"], account_switch.masked(BOB))
+
+    def test_a_refusal_is_said_with_the_apps_reason(self):
+        self.app(BOB, ALICE)
+        _, _, asked = self.confirm()
+        (self.state / account_request.REQUEST).unlink()
+        self.answer(asked["nonce"], ok=False, error="sign in to this account once to switch to it")
+        told = [c["text"] for c in self.posted("$card4") if c["header"]["title"] == "Antigravity account"]
+        self.assertEqual(told, [agy_account.SWITCH_REFUSED % (BOB, "sign in to this account once to switch to it")])
+
+    def test_a_request_no_app_picked_up_is_taken_back(self):
+        self.app(BOB, ALICE)
+        _, _, asked = self.confirm()
+        accounts = self.connector.accounts
+        self.assertEqual(accounts.tick(now=time.time() + 30), "", "still waiting")
+        self.assertEqual(accounts.tick(now=time.time() + agy_account.SWITCH_UNCLAIMED_S + 1), agy_account.SWITCH_UNCLAIMED)
+        self.assertIsNone(self.request(), "withdrawn: a late app cannot switch after the card said nothing changed")
+        self.assertEqual(accounts.switch_waiting(), {})
+
+    def test_a_switch_that_was_never_offered_or_is_no_longer_listed_asks_nothing(self):
+        data = self.app(BOB, ALICE)
+        card = self.menu(event="$card1")
+        key = desktop_accounts.saved_key(BOB)
+        forged = "card:account:agent:%s%s" % (agy_account.ALL, key)
+        self.dm("task-forged", forged, reply_to="$card1", click=forged)     # the menu never offered "all-<key>"
+        self.serve()
+        self.assertIsNone(self.request())
+        self.assertNotIn(agy_account.SWITCH_ASKED % BOB, [c["text"] for c in self.posted("$card9")])
+        card = self.menu(event="$card5")
+        self.pick("task-pick", card, BOB, "$card5")
+        (confirm,) = self.posted("$card2")
+        (data / "accounts" / "agy-signin.json").write_text(json.dumps({"emails": [ALICE]}))   # removed meanwhile
+        self.tap("task-all", confirm, agy_account.ALL_LABEL, event="$card2")
+        self.assertIn(agy_account.NOT_SAVED, [c["text"] for c in self.posted("$card3")])
+        self.assertIsNone(self.request())
+
+    def test_one_switch_at_a_time(self):
+        self.app(BOB, ALICE)
+        self.confirm()
+        card = self.menu(event="$card5")
+        self.pick("task-pick2", card, ALICE, "$card5")
+        (confirm,) = self.posted("$card6")
+        self.tap("task-all2", confirm, agy_account.ALL_LABEL, event="$card6")
+        self.assertIn(agy_account.SWITCH_BUSY, [c["text"] for c in self.posted("$card7")])
+        self.assertEqual(self.request()["key"], desktop_accounts.saved_key(BOB), "the first request stays")
+
+    def test_the_list_is_keyed_as_the_app_keys_it_and_the_marker_moves_with_a_switch(self):
+        data = self.app("Bob@Example.org", "not an address", 7)
+        self.assertEqual(desktop_accounts.agy_saved([data]), {desktop_accounts.saved_key(BOB): "Bob@Example.org"})
+        self.assertEqual(desktop_accounts.agy_saved([Path(self.tmp.name) / "none"]), {})
+        accounts = agy_account.AgyAccount(self.tmp.name, None, "Antigravity", AGENT, None, None, lambda *a: None,
+                                          marker=lambda: "saved v=1", app_dirs=[data])
+        self.assertEqual(accounts.auth_marker(), "saved v=1", "no switch yet: the key's marker alone")
+        self.app(BOB, active=BOB, active_at=1795000000.5)
+        self.assertEqual(accounts.auth_marker(), "saved v=1|1795000000.5")
+        accounts.marker = lambda: None
+        self.assertIsNone(accounts.auth_marker(), "a key that could not be told is never a change")
 
 
 if __name__ == "__main__":
