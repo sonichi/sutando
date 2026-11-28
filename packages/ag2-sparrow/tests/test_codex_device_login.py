@@ -127,6 +127,10 @@ class Home:
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(lambda: dl.cancel(self.dir, str(self.codex), self.env))     # first: cleanups run last-in first-out
 
+    def live(self):
+        """The agent's home as device_login checks and writes it: resolved once (a temp dir may sit under a link)."""
+        return os.path.realpath(self.home)
+
     def mode(self, how):
         (self.bin / "mode").write_text(how)
 
@@ -184,7 +188,7 @@ class ParseTest(unittest.TestCase):
 
 class OwnHomeTest(Home, unittest.TestCase):
     def test_only_the_agents_own_home_is_signed_in(self):
-        self.assertEqual(dl.own_home(self.env, [str(self.home)]), str(self.home))
+        self.assertEqual(dl.own_home(self.env, [str(self.home)]), os.path.realpath(self.home))
         with self.assertRaises(dl.Refused) as e:
             dl.own_home(dict(self.env, CODEX_HOME=""))
         self.assertEqual(str(e.exception), dl.SHARED)
@@ -202,6 +206,37 @@ class OwnHomeTest(Home, unittest.TestCase):
         with self.assertRaises(dl.Refused) as e:
             dl.own_home(self.env)
         self.assertEqual(str(e.exception), dl.CORES)
+        self.assertEqual(dl.own_home(self.env, unshare=True), os.path.realpath(self.home), "Add account may end the sharing")
+        self.assertEqual(dl.login_state(self.env), {"home": os.path.realpath(self.home), "linked": str(core / "auth.json")})
+        self.assertEqual(dl.login_state(dict(self.env, CODEX_HOME="")), {"home": "", "linked": ""})
+
+    def test_every_spelling_of_the_home_is_checked_and_returned_as_one_folder(self):
+        one = os.path.realpath(self.home)
+        for spelling in (str(self.home), str(self.home) + "/", str(self.home) + "/.", str(self.home) + "//",
+                         str(self.home / ".." / self.home.name)):
+            self.assertEqual(dl.own_home(dict(self.env, CODEX_HOME=spelling)), one, spelling)
+
+    def test_a_home_that_is_a_link_to_another_folder_is_refused_even_to_unshare(self):
+        elsewhere = Path(self.tmp.name) / "core-home"
+        elsewhere.mkdir()
+        linked = Path(self.tmp.name) / "linked-home"
+        os.symlink(elsewhere, linked)
+        for home in (str(linked), str(linked) + "/", str(linked) + "/.", str(linked / ".." / linked.name)):
+            with self.assertRaises(dl.Refused) as e:
+                dl.own_home(dict(self.env, CODEX_HOME=home), unshare=True)
+            self.assertEqual(str(e.exception), dl.LINKED_HOME, home)
+        self.assertEqual(dl.login_state(dict(self.env, CODEX_HOME=str(linked))), {"home": "", "linked": ""})
+        # A ".." after a link: read as written it is the agent's home, but the file system resolves it elsewhere.
+        far = Path(self.tmp.name) / "far"
+        (far / "inner").mkdir(parents=True)
+        (far / self.home.name).mkdir()
+        os.symlink(far / "inner", Path(self.tmp.name) / "via")
+        with self.assertRaises(dl.Refused) as e:
+            dl.own_home(dict(self.env, CODEX_HOME=str(Path(self.tmp.name) / "via" / ".." / self.home.name)), unshare=True)
+        self.assertEqual(str(e.exception), dl.LINKED_HOME)
+        with self.assertRaises(dl.Refused):
+            dl.start(str(self.codex), dict(self.env, CODEX_HOME=str(linked)), self.dir)
+        self.assertEqual(self.calls(), [], "no sign-in started")
 
     def test_the_homes_of_the_installed_jobs_are_read_from_their_configs(self):
         self.assertEqual(dl.installed_homes(), [])
@@ -239,7 +274,7 @@ class SignInTest(Home, unittest.TestCase):
         dl.note_card(self.dir, "!dm:s.space", "$card1")
         self.finished()
         self.assertEqual(self.over(), {"phase": "confirm", "email": "bob@example.org", "room": "!dm:s.space", "cards": ["$card1"],
-                                       "edit": "$card1"})
+                                       "edit": "$card1", "home": self.live(), "linked": ""})
         meta = json.loads((self.dir / "meta.json").read_text())
         self.assertNotIn("code", meta, "the code is dropped once Codex is done")
         self.assertFalse((self.dir / "out.log").exists())
@@ -266,6 +301,136 @@ class SignInTest(Home, unittest.TestCase):
         self.assertEqual(self.calls()[-1], [staging, "logout"])
         self.assertFalse(self.dir.exists())
         self.assertFalse((self.home / "auth.json").exists())
+
+    def link_to_core(self):
+        """The agent's auth.json a link to the core's login, as on a desktop install; the core's bytes."""
+        core = Path(self.tmp.name) / "core"
+        core.mkdir()
+        (core / "auth.json").write_bytes(b'{"tokens": {"account_id": "core"}}')
+        os.symlink(core / "auth.json", self.home / "auth.json")
+        return core / "auth.json", (core / "auth.json").read_bytes()
+
+    def staged_and_asked(self):
+        self.mode("ok bob@example.org")
+        self.start()
+        dl.note_card(self.dir, "!dm:s.space", "$card1")
+        self.finished()
+        self.assertEqual(self.over()["phase"], "confirm")
+
+    def test_yes_on_a_login_linked_to_the_cores_replaces_the_link_and_leaves_the_cores_login(self):
+        core, before = self.link_to_core()
+        self.staged_and_asked()
+        self.assertTrue((self.home / "auth.json").is_symlink(), "the link stays until Yes")
+        self.assertEqual(self.calls(), [[self.staging(), "login", "--device-auth"]], "never through the link")
+        self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env), ("used", "bob@example.org", ["$card1"]))
+        live = self.home / "auth.json"
+        self.assertFalse(live.is_symlink())
+        self.assertTrue(live.is_file())
+        self.assertEqual(oct(live.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.live_email(), "bob@example.org")
+        self.assertEqual(core.read_bytes(), before, "the core's login is byte for byte as it was")
+        self.assertFalse(core.is_symlink())
+        self.assertEqual(core.stat().st_nlink, 1, "no other name was ever given to the core's login")
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["auth.json"])
+        self.assertEqual(dl.login_state(self.env)["linked"], "")
+
+    def test_no_or_no_answer_on_a_linked_login_leaves_the_link_as_it_was(self):
+        core, before = self.link_to_core()
+        for late in (False, True):
+            self.staged_and_asked()
+            outcome = dl.answer(self.dir, "$card1", False, str(self.codex), self.env,
+                                now=time.time() + dl.LOGIN_WAIT_S + 1 if late else None)[0]
+            self.assertEqual(outcome, "expired" if late else "discarded")
+            self.assertTrue((self.home / "auth.json").is_symlink())
+            self.assertEqual(os.readlink(self.home / "auth.json"), str(core))
+            self.assertEqual(core.read_bytes(), before)
+            self.assertFalse(self.dir.exists())
+        with self.assertRaises(dl.Refused) as e:
+            dl.sign_out(str(self.codex), self.env)
+        self.assertEqual(str(e.exception), dl.CORES, "signing out never goes through the link")
+
+    def test_yes_on_a_dangling_link_replaces_only_the_link_and_creates_nothing_at_its_target(self):
+        missing = Path(self.tmp.name) / "core" / "auth.json"
+        os.symlink(missing, self.home / "auth.json")
+        self.staged_and_asked()
+        self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env)[0], "used")
+        self.assertFalse((self.home / "auth.json").is_symlink())
+        self.assertEqual(self.live_email(), "bob@example.org")
+        self.assertFalse(os.path.lexists(missing))
+        self.assertFalse(missing.parent.exists(), "nothing made where the link pointed")
+
+    def test_yes_on_a_link_to_an_unexpected_file_replaces_only_the_link(self):
+        other = Path(self.tmp.name) / "other-agent"
+        other.mkdir()
+        for target in (other / "auth.json", other / "notes.txt"):
+            target.write_bytes(b"not this agent's: " + target.name.encode())
+            before = target.read_bytes()
+            if os.path.lexists(self.home / "auth.json"):
+                os.unlink(self.home / "auth.json")
+            os.symlink(target, self.home / "auth.json")
+            self.staged_and_asked()
+            self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env)[0], "used")
+            self.assertFalse((self.home / "auth.json").is_symlink())
+            self.assertEqual(target.read_bytes(), before, "byte for byte as it was")
+            self.assertEqual(target.stat().st_nlink, 1)
+        self.assertEqual(sorted(p.name for p in other.iterdir()), ["auth.json", "notes.txt"])
+
+    def test_a_home_or_link_that_changed_after_the_question_is_asked_again_and_nothing_is_written(self):
+        core, before = self.link_to_core()
+        elsewhere = Path(self.tmp.name) / "elsewhere.json"
+        elsewhere.write_text("{}")
+        moved = Path(self.tmp.name) / "moved-home"
+
+        def unlinked():
+            os.unlink(self.home / "auth.json")
+
+        def retargeted():
+            os.unlink(self.home / "auth.json")
+            os.symlink(elsewhere, self.home / "auth.json")
+
+        def home_now_a_link():
+            self.home.rename(moved)
+            os.symlink(moved, self.home)
+
+        for change in (unlinked, retargeted, home_now_a_link):
+            if os.path.lexists(self.home / "auth.json"):
+                os.unlink(self.home / "auth.json")
+            os.symlink(core, self.home / "auth.json")
+            self.staged_and_asked()
+            change()
+            listed = sorted(os.listdir(self.home))
+            outcome, said, _ = dl.answer(self.dir, "$card1", True, str(self.codex), self.env)
+            if change is home_now_a_link:
+                self.assertEqual((outcome, said), ("not-used", dl.LINKED_HOME))
+            else:
+                self.assertEqual((outcome, said), ("changed", "bob@example.org"), change.__name__)
+            self.assertEqual(sorted(os.listdir(self.home)), listed, "nothing written in the home")
+            self.assertNotEqual(self.live_email(), "bob@example.org")
+            self.assertEqual(self.calls()[-1][1:], ["logout"], "the staged login signed out")
+            self.assertFalse(self.dir.exists())
+            self.assertEqual(core.read_bytes(), before)
+            self.assertEqual(elsewhere.read_text(), "{}")
+        self.assertEqual(sorted(os.listdir(moved)), ["auth.json"])
+        self.assertEqual(os.readlink(moved / "auth.json"), str(core))
+
+    def test_a_home_that_was_not_recorded_with_the_question_is_asked_again(self):
+        self.staged_and_asked()
+        meta = json.loads((self.dir / "meta.json").read_text())
+        meta.pop("home")
+        (self.dir / "meta.json").write_text(json.dumps(meta))
+        self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env)[0], "changed")
+        self.assertFalse((self.home / "auth.json").exists())
+
+    def test_a_yes_that_cannot_replace_the_link_keeps_it(self):
+        core, before = self.link_to_core()
+        self.staged_and_asked()
+        real = os.replace
+        with mock.patch.object(dl.os, "replace", side_effect=lambda a, b: real(a, b) if b != os.path.join(self.live(), "auth.json")
+                               else (_ for _ in ()).throw(OSError(errno.EACCES, "no"))):
+            self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env)[0], "not-used")
+        self.assertEqual(os.readlink(self.home / "auth.json"), str(core))
+        self.assertEqual(core.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["auth.json"])
 
     def test_no_answer_in_time_signs_the_staged_account_out(self):
         self.mode("ok bob@example.org")
@@ -328,7 +493,7 @@ class SignInTest(Home, unittest.TestCase):
         self.finished()
         self.over()
         real = os.replace
-        with mock.patch.object(dl.os, "replace", side_effect=lambda a, b: real(a, b) if b != str(self.home / "auth.json")
+        with mock.patch.object(dl.os, "replace", side_effect=lambda a, b: real(a, b) if b != os.path.join(self.live(), "auth.json")
                                else (_ for _ in ()).throw(OSError(errno.EACCES, "no"))):
             outcome, why, _ = dl.answer(self.dir, "$card1", True, str(self.codex), self.env)
         self.assertEqual((outcome, why), ("not-used", "the login could not be moved (PermissionError)"))
@@ -436,7 +601,7 @@ class SignInTest(Home, unittest.TestCase):
                          (False, "codex logout did not run (OSError)"))
         with self.assertRaises(dl.Refused):
             dl.sign_out(str(self.codex), dict(self.env, CODEX_HOME=str(self.user / ".codex")))
-        self.assertEqual(self.calls(), [[str(self.home), "logout"]] * 2)
+        self.assertEqual(self.calls(), [[self.live(), "logout"]] * 2)
 
 
 class RemoteCardTest(Home, CardWorld, unittest.TestCase):
@@ -529,7 +694,7 @@ class RemoteCardTest(Home, CardWorld, unittest.TestCase):
         ((_, out),) = self.posted("$out1")
         self.assertEqual(out["text"], "Signed out. I'm not signed in. " + account_switch.BELOW)
         self.assertFalse((self.home / "auth.json").exists())
-        self.assertEqual(self.calls()[-1], [str(self.home), "logout"])
+        self.assertEqual(self.calls()[-1], [self.live(), "logout"])
 
     def test_no_keeps_the_account_in_use_and_a_later_answer_does_nothing(self):
         asked = self.confirm()
@@ -539,7 +704,7 @@ class RemoteCardTest(Home, CardWorld, unittest.TestCase):
                          + account_switch.BELOW)
         self.assertEqual(metrics(self.work)[-1]["card"], "account-device-discarded")
         self.assertEqual(self.calls()[-1][1:], ["logout"])
-        self.assertNotEqual(self.calls()[-1][0], str(self.home), "the staged login is signed out, never the live one")
+        self.assertNotEqual(self.calls()[-1][0], self.live(), "the staged login is signed out, never the live one")
         # A second answer on a card that is no longer asking changes nothing.
         self.assertEqual(dl.answer(self.dir, "$code1", True, str(self.codex), self.env), ("stale", "", []))
         self.assertFalse((self.home / "auth.json").exists())
@@ -809,6 +974,23 @@ class RemoteUnitTest(Home, unittest.TestCase):
         self.assertEqual(r.tapped(dl.SIGN_OUT, self.OWNER, "out"), "account-not-signed-out")
         r.accounts.card.assert_called_with("error", "I could not sign out: %s." % dl.SHARED, ask=True)
 
+    def test_the_cards_say_plainly_that_a_linked_login_stops_being_shared(self):
+        r = self.remote()
+        meta = {"link": LINK, "code": CODE, "at": time.time()}
+        with mock.patch.object(r, "card", side_effect=lambda state, text, *a, **k: text):
+            self.assertNotIn(dl.UNSHARE, r.code_card(meta))
+            self.assertNotIn(dl.UNSHARE, r.confirm_card("b@x.org"))
+            core = Path(self.tmp.name) / "core-auth.json"
+            core.write_text("{}")
+            os.symlink(core, self.home / "auth.json")
+            self.assertTrue(r.code_card(meta).endswith(" " + dl.UNSHARE))
+            self.assertNotIn(dl.UNSHARE, r.confirm_card("b@x.org"), "the question says what was recorded with it")
+            self.assertEqual(r.confirm_card("b@x.org", str(core)), "Signed in as b@x.org. Use this account for Codex? "
+                             "I'm using a. " + dl.UNSHARE)
+        with mock.patch.object(dl, "answer", return_value=("changed", "b@x.org", ["$e"])):
+            self.assertEqual(r.tapped(dl.USE, self.OWNER, "out"), "account-device-changed")
+        r.accounts.card.assert_called_with("pending", dl.CHANGED % "b@x.org", ask=True)
+
     def test_a_withdrawal_that_cannot_be_queued_is_retried_on_the_next_upkeep(self):
         self.mode("fail")
         r = self.remote(posted=False)
@@ -968,7 +1150,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         (self.home / "stub-account").write_text("alice@example.com")
         self.CARD = account_switch.CARD
         self.consumer = self.home / account_request.CONSUMER      # the app watches this home (desktop #1344)
-        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"]}))
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"], "at": int(time.time())}))
         self.appdata = Path(self.tmp.name) / "appdata"
         self.store = self.appdata.joinpath(*desktop_accounts.CODEX_STORE) / desktop_accounts.saved_key(self.AGENT)
         patch = mock.patch.object(desktop_accounts, "app_data_dirs", lambda *a, **k: [self.appdata])
@@ -1005,11 +1187,16 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
 
     def test_without_the_apps_consumer_marker_for_codex_the_card_stays_as_it_was(self):
         self.save("bob@example.org", "alice@example.com")
-        for i, marker in enumerate((None, {"v": 2, "runtimes": ["claude"]}, {"v": 1, "runtimes": ["codex"]})):
+        # `at` as an offset from the write: each ask is a connector run of a few seconds, so a fixed `at` drifts.
+        # Wide margins here; the exact 300 s / 30 s edges are test_the_consumer_marker_..._without_trusting_them's.
+        for i, marker in enumerate((None, {"v": 2, "runtimes": ["claude"], "at": 0}, {"v": 1, "runtimes": ["codex"], "at": 0},
+                                    {"v": 2, "runtimes": ["codex"]}, {"v": 2, "runtimes": ["codex"], "at": -400},
+                                    {"v": 2, "runtimes": ["codex"], "at": 120})):
             if marker is None:
                 self.consumer.unlink()
             else:
-                self.consumer.write_text(json.dumps(marker))
+                dated = dict(marker, at=int(time.time()) + marker["at"]) if "at" in marker else marker
+                self.consumer.write_text(json.dumps(dated))
             card = self.ask("$card%d" % (i + 1))
             self.assertNotIn("groups", card, marker)
             self.assertEqual([b["label"] for b in card["buttons"]],
@@ -1202,6 +1389,14 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         ((_, shown),) = self.posted("$card4")
         self.assertEqual((shown["state"], shown["text"]), ("error", cc.NOT_SAVED))
         self.assertFalse((self.home / account_request.REQUEST).exists())
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time())}))
+        self.ask("$card5")
+        # The app crashed after the card was shown: its marker stays, its `at` no longer moves (desktop #1351).
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time()) - 400}))
+        self.pick("task-stale", "Use bob@example.org", "$card5")
+        ((_, shown),) = self.posted("$card6")
+        self.assertEqual((shown["state"], shown["text"]), ("error", cc.NOT_SAVED))
+        self.assertFalse((self.home / account_request.REQUEST).exists())
 
     def test_a_request_that_cannot_be_written_is_said_and_nothing_waits(self):
         self.save("bob@example.org", "alice@example.com")
@@ -1287,6 +1482,15 @@ class DesktopAccountsTest(unittest.TestCase):
         home.mkdir()
         (home / account_request.CONSUMER).write_text("not json")
         self.assertFalse(account_request.consumer_takes(home, "codex"))
+        live = account_request.consumer_live
+        for at, ok in ((1000, True), (700, True), (699, False), (1030, True), (1031, False)):
+            self.assertIs(live({"v": 2, "runtimes": ["codex"], "at": at}, "codex", now=1000), ok, at)
+        for bad in (None, [], {"v": 2, "runtimes": ["codex"]}, {"v": 2.0, "runtimes": ["codex"], "at": 1000},
+                    {"v": 2, "runtimes": ["codex"], "at": 1000.0}, {"v": 2, "runtimes": ["codex"], "at": True},
+                    {"v": 2, "runtimes": "codex", "at": 1000}, {"v": 2, "runtimes": ["claude"], "at": 1000}):
+            self.assertFalse(live(bad, "codex", now=1000), bad)
+        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time())}))
+        self.assertTrue(account_request.consumer_takes(home, "codex"))
         claim = home / (account_request.CLAIMED % "0f3c5a9e-5b1d-4c2e-9a7b-1234567890ab")
         claim.write_text("{}")
         old = time.time() - 700

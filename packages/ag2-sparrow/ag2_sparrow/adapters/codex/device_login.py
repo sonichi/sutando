@@ -27,8 +27,10 @@ tree by then is not found. The code is kept only in the sign-in's owner-only sta
 card, and dropped when Codex exits.
 
 Refused, as Claude Code's remote sign-in is, for an agent whose Codex home is not its own: none set
-(Codex then uses ~/.codex), ~/.codex itself, a login file that is a link into another home (the core's,
-on a desktop install), or a home another installed agent names. Stdlib only.
+(Codex then uses ~/.codex), ~/.codex itself, a home that is a link to another folder, or a home another
+installed agent names. A login file that is a link into another home (the core's, on a desktop install)
+is never written through: Yes replaces the link itself with the agent's own login, so the two stop
+sharing one; signing out there is refused. Stdlib only.
 """
 from __future__ import annotations
 
@@ -70,6 +72,11 @@ PERSONAL = ("this agent's Codex home is your own Codex login (~/.codex): signing
             "by hand, so nothing was done; give the agent a home of its own (install --codex-home)")
 CORES = ("this agent's Codex login is linked to another home's (the core's): signing in here would change that "
          "login too, so nothing was done")
+LINKED_HOME = ("this agent's Codex home is a link to another folder: signing in here would change the login there too, "
+               "so nothing was done")
+UNSHARE = "This agent will get its own sign-in and stop sharing the core's."
+CHANGED = ("Not added: this agent's Codex home or login changed after I asked, so I signed %s out again. Tap Add "
+           "account to be asked again.")
 ANOTHER_AGENTS = ("this agent shares its Codex home with another agent: signing in here would change that agent's "
                   "account too, so nothing was done")
 NOT_OWNER = "Only the owner can add an account, and only from our direct message."
@@ -116,19 +123,53 @@ def installed_homes() -> list:
     return found
 
 
-def own_home(env: dict, homes=()) -> str:
+def own_home(env: dict, homes=(), unshare=False) -> str:
     """The agent's own CODEX_HOME; Refused when signing in there would change a login that is not this
-    agent's alone. `homes` are the homes of every installed job: this one names its home once."""
+    agent's alone. `homes` are the homes of every installed job: this one names its home once. With
+    `unshare`, a login file that is a link into another home is allowed: the new login replaces the link
+    itself (`swap`), never what it points to. Returns the checked folder (`checked_home`), the one every
+    later step uses, never the configured spelling."""
     if not env.get("CODEX_HOME"):
         raise Refused(SHARED)
-    mine = _real(env["CODEX_HOME"])
+    mine = checked_home(env["CODEX_HOME"])
     if mine == _real(_user_home() / ".codex"):
         raise Refused(PERSONAL)
-    if os.path.islink(os.path.join(mine, signin_watch.CODEX_AUTH)):
+    if not unshare and login_link(mine):
         raise Refused(CORES)
     if sum(1 for h in homes if _real(h) == mine) > 1:
         raise Refused(ANOTHER_AGENTS)
-    return env["CODEX_HOME"]
+    return mine
+
+
+def checked_home(configured: str) -> str:
+    """The Codex home as one checked folder: its spelling normalised (".", "..", a trailing "/"), the
+    folder itself not a link, resolved once. Refused when it is a link, or when the normalised and the
+    resolved spellings would name different folders."""
+    norm = os.path.abspath(os.path.expanduser(configured))
+    if os.path.islink(norm):
+        raise Refused(LINKED_HOME)
+    mine = os.path.realpath(norm)
+    if mine != _real(configured):
+        raise Refused(LINKED_HOME)
+    return mine
+
+
+def login_link(home: str) -> str:
+    """Where the login file in `home` links to (the core's, on a desktop install); "" when it is no link."""
+    try:
+        return os.readlink(os.path.join(home, signin_watch.CODEX_AUTH))
+    except OSError:
+        return ""
+
+
+def login_state(env: dict) -> dict:
+    """What the Yes/No card states about the agent's login: its checked home and where its login links to.
+    Yes installs only while both are still the same."""
+    try:
+        home = checked_home(env["CODEX_HOME"]) if env.get("CODEX_HOME") else ""
+    except Refused:
+        home = ""
+    return {"home": home, "linked": login_link(home) if home else ""}
 
 
 def link_ok(url) -> bool:
@@ -212,8 +253,9 @@ def current(state_dir) -> dict:
 def start(codex: str, env: dict, state_dir, popen=subprocess.Popen, run=subprocess.run, wait_s: float = LINK_WAIT_S,
           sleep=time.sleep, homes=(), login_wait_s=None) -> "tuple[dict, bool]":
     """(the sign-in's meta, whether it was already running) of Codex's device-code sign-in into a staging
-    home. Refused as `own_home` is, and when Codex printed no usable link and code."""
-    own_home(env, homes)
+    home. Refused as `own_home` is (a linked login allowed: Yes ends the sharing), and when Codex printed
+    no usable link and code."""
+    own_home(env, homes, unshare=True)
     with locked(state_dir):
         d = Path(state_dir)
         now = current(d)
@@ -338,9 +380,11 @@ def over(state_dir, codex: str, env: dict, run=subprocess.run, now=None, wait_s=
         if email:
             # The question goes on the newest card only: every other copy of the code is owed its withdrawal.
             _journal(d, where["room"], [c for c in where["cards"] if c != where["edit"]])
+            state = login_state(env)
             write_private(d / "meta.json", {"id": meta.get("id"), "phase": CONFIRM_PHASE, "email": email,
-                                            "asked_at": now, **dict(where, cards=[where["edit"]] if where["edit"] else [])})
-            return dict(where, phase=CONFIRM_PHASE, email=email)
+                                            "asked_at": now, **state,
+                                            **dict(where, cards=[where["edit"]] if where["edit"] else [])})
+            return dict(where, phase=CONFIRM_PHASE, email=email, **state)
         _discard(d, codex, env, run)
     why = _why(said, meta.get("code") or "", meta.get("link") or "") if code != 0 else \
         "Codex finished, but I could not read which account it signed in"
@@ -359,7 +403,7 @@ def answer(state_dir, event: str, use: bool, codex: str, env: dict, run=subproce
     """The owner's Yes or No to the staged account, from the card `event` that asked; only the first answer
     counts, and only within LOGIN_WAIT_S of the question, checked here whatever the connector's loop has
     done. (outcome, the email or why not, every card that showed this sign-in): "used", "discarded",
-    "not-used", "expired" or "stale"."""
+    "not-used", "changed" (the home or its login link is not what the card said), "expired" or "stale"."""
     d = Path(state_dir)
     now = time.time() if now is None else now
     with locked(d):
@@ -377,7 +421,10 @@ def answer(state_dir, event: str, use: bool, codex: str, env: dict, run=subproce
             _discard(d, codex, env, run)
             return "discarded", meta["email"], cards
         try:
-            live = own_home(env, homes)
+            live = own_home(env, homes, unshare=True)
+            if {"home": live, "linked": login_link(live)} != {"home": meta.get("home"), "linked": meta.get("linked")}:
+                _discard(d, codex, env, run)        # not what the card said: nothing installed, asked again
+                return "changed", meta["email"], cards
             swap(_staged_auth(d), live)
         except (Refused, OSError) as e:
             _discard(d, codex, env, run)
@@ -389,8 +436,8 @@ def answer(state_dir, event: str, use: bool, codex: str, env: dict, run=subproce
 
 def swap(staged: Path, live_home) -> None:
     """Move the staged login into `live_home` in one rename; the earlier login is kept beside it until that
-    rename has succeeded. The login is moved as a file, never read here. Raises OSError, the live login
-    left as it was."""
+    rename has succeeded. A live login that is a link is replaced itself, its target left untouched. The
+    login is moved as a file, never read here. Raises OSError, the live login left as it was."""
     if staged.is_symlink() or not staged.is_file():
         raise OSError(errno.ENOENT, "no staged login")
     live = Path(live_home) / signin_watch.CODEX_AUTH
@@ -404,7 +451,7 @@ def swap(staged: Path, live_home) -> None:
         _copy_private(staged, tmp)      # another file system: copied, then renamed into place
     try:
         os.chmod(str(tmp), 0o600)
-        if live.exists():
+        if live.exists() and not live.is_symlink():
             if previous.exists():
                 previous.unlink()
             os.link(str(live), str(previous))
@@ -439,10 +486,10 @@ def cancel(state_dir, codex: str = "codex", env=None, run=subprocess.run) -> dic
 
 def sign_out(codex: str, env: dict, run=subprocess.run, homes=(), wait_s: float = LOGOUT_WAIT_S) -> "tuple[bool, str]":
     """`codex logout` for the agent's own home. (ok, why not). Refused as `own_home` is."""
-    own_home(env, homes)
+    home = own_home(env, homes)
     try:
         r = run([codex, "logout"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=env, timeout=wait_s)
+                env=dict(env, CODEX_HOME=home), timeout=wait_s)
     except (OSError, subprocess.SubprocessError) as e:
         return False, "codex logout did not run (%s)" % type(e).__name__
     return (True, "") if r.returncode == 0 else (False, "codex logout ended with exit code %d" % r.returncode)
@@ -542,15 +589,20 @@ class Remote:
         return self.card("pending", "To switch to another account, open the sign-in page at %s on this phone or any "
                                     "device, sign in with that account, then enter this one-time code: %s. It works "
                                     "for %d minutes. I'll ask you here "
-                                    "before I use the account; until then I keep using the one I have."
-                         % (host, meta["code"], int(LOGIN_WAIT_S // 60)),
+                                    "before I use the account; until then I keep using the one I have.%s"
+                         % (host, meta["code"], int(LOGIN_WAIT_S // 60),
+                            self._unshare(login_state(self.env)["linked"])),
                          [agent_card.button("Open %s" % host, "url", url=meta["link"])],
                          expires_at=float(meta["at"]) + LOGIN_WAIT_S)
 
-    def confirm_card(self, email):
-        return self.card("pending", "Signed in as %s. Use this account for %s? %s" % (email, self.accounts.name,
-                                                                                    self.accounts.using()),
+    def confirm_card(self, email, linked=""):
+        return self.card("pending", "Signed in as %s. Use this account for %s? %s%s" % (
+            email, self.accounts.name, self.accounts.using(), self._unshare(linked)),
                          [self._reply("Yes", USE), self._reply("No", DISCARD)])
+
+    @staticmethod
+    def _unshare(linked) -> str:
+        return " " + UNSHARE if linked else ""
 
     def fresh(self, sent) -> bool:
         """Whether the tapped account card was posted within TAP_FRESH_S."""
@@ -576,7 +628,7 @@ class Remote:
             self.accounts.say(room, self.accounts.card("error", "I could not start a sign-in: %s." % e, ask=True),
                               result_file, tapped)
             return "account-not-started"
-        built = self.confirm_card(meta["email"]) if meta["phase"] == CONFIRM_PHASE else self.code_card(meta)
+        built = self.confirm_card(meta["email"], meta.get("linked")) if meta["phase"] == CONFIRM_PHASE else self.code_card(meta)
         before = note_card(self.dir, room, tapped)      # on record before the edit is queued: a stop between leaves no orphan
         if before is None or not self.accounts.post(room, built, edit=tapped, below=True):
             if before is not None:
@@ -607,6 +659,8 @@ class Remote:
             built = self.card("done", "Now using %s for %s." % (said, self.accounts.name), [self._reply("Sign out", SIGN_OUT)])
         elif outcome == "expired":
             built = self.accounts.card("error", UNANSWERED % (int(LOGIN_WAIT_S // 60), self.accounts.using()), ask=True)
+        elif outcome == "changed":
+            built = self.accounts.card("pending", CHANGED % said, ask=True)
         elif outcome == "discarded":
             built = self.accounts.card("pending", "Not added: I signed %s out again. %s" % (said, self.accounts.using()),
                                        ask=True)
@@ -644,7 +698,7 @@ class Remote:
         if not done:
             return ""
         if done.get("phase") == CONFIRM_PHASE:
-            built, outcome = self.confirm_card(done["email"]), "account-device-confirm"
+            built, outcome = self.confirm_card(done["email"], done.get("linked")), "account-device-confirm"
         elif done["exit"] == "unanswered":
             built = self.accounts.card("error", UNANSWERED % (int(LOGIN_WAIT_S // 60), self.accounts.using()), ask=True)
             outcome = "account-device-unanswered"
