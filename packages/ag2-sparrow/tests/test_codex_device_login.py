@@ -17,7 +17,6 @@ import sys
 import tempfile
 import time
 import unittest
-import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -1364,7 +1363,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.tearDown()
         self.setUp()
         self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
-        account_request.write_request(self.home, desktop_accounts.saved_key("alice@example.com"), str(uuid.uuid4()), time.time())
+        account_request.write_request(self.home, desktop_accounts.saved_key("alice@example.com"), "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", time.time())
         self.pick("task-rm-ok", "Remove", "$card3")
         ((_, busy),) = self.posted("$card4")
         self.assertEqual(busy["text"], cc.SWITCH_BUSY)
