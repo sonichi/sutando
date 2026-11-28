@@ -283,10 +283,17 @@ class TwoSteps(Base):
         self.wait.mkdir()
         os.mkfifo(str(self.wait / "code"))
         (self.wait / "out.log").touch()
+        (self.wait / account.SEAL_FILE).write_bytes(b"k" * 32)      # a card's key for this sign-in (card_seal)
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(account.supervise(str(self.wait), self.cfg["CLAUDE"], "claudeai", wait_s=0.5), 0)
         self.assertEqual(json.loads((self.wait / "result.json").read_text()), {"exit": "timeout"})
+        self.assertFalse((self.wait / account.SEAL_FILE).exists(), "the key goes when the sign-in times out")
         self.assertEqual(account.give_code(self.wait, "good-code#s1"), (False, account.NOT_WAITING))
+        self.assertFalse(self.wait.exists(), "a late code ends what was left, the key with it")
+        self.wait.mkdir()
+        (self.wait / account.SEAL_FILE).write_bytes(b"k" * 32)
+        account.cancel(self.wait)
+        self.assertFalse(self.wait.exists(), "and with the sign-in's folder")
 
     def test_the_command_runs_both_steps_and_takes_the_code_from_standard_input(self):
         cmd = Command("run_")

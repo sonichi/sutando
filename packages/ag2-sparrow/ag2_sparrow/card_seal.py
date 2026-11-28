@@ -1,0 +1,126 @@
+"""A card field's value sealed for this agent alone (owner 11-28, option B): what is typed into a card's box (a
+sign-in code) travels and rests in the room only as ciphertext that the holder of the card's private key opens.
+
+The card's `input.seal` carries `{"alg": ALG, "key": <P-256 public key, SEC1 uncompressed, base64url>}`. The
+client makes a key pair for the one click, does ECDH with the card's key, derives an AES-256-GCM key with
+HKDF-SHA-256 (salt: its public key then the card's, both raw; info: INFO) and seals the value with
+`binding(card_id, action)` as the additional data. It sends `s1.<its public key>.<iv>.<ciphertext+tag>`, each
+unpadded base64url (as ag2-space/cinny-webclient#5161's sealField.ts). The shared vector is
+tests/fixtures/seal-vector-v1.json.
+
+The private key is one file, 0600, made exclusively beside the sign-in it belongs to, and gone after one
+`open_value` (whatever it gave), past TTL_S, and with the sign-in's folder. It is never logged. A value
+that is not sealed, or does not open, gives None: the caller never sees plaintext that came unsealed.
+`cryptography` is imported only here, and only when a key is made or used.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import re
+import time
+from pathlib import Path
+from typing import Optional
+
+ALG = "p256-hkdf-aesgcm-v1"
+INFO = b"space.ag2.card.seal.v1"
+PREFIX = "s1"
+TTL_S = 600.0       # the sign-in's own wait (account.LOGIN_WAIT_S): a key never outlives it
+KEY_RE = re.compile(r"B[A-Za-z0-9_-]{86}")     # 65 bytes, leading 0x04: an uncompressed point
+VALUE_RE = re.compile(r"s1\.(B[A-Za-z0-9_-]{86})\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{22,})")
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def unb64url(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def binding(card_id: str, action: str) -> bytes:
+    """The additional data a sealed value is bound to: the card it was typed into and the action tapped."""
+    return ("%s\n%s" % (card_id, action)).encode("utf-8")
+
+
+def _ec():
+    from cryptography.hazmat.primitives.asymmetric import ec
+    return ec
+
+
+def _raw(public) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+    return public.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+
+
+def _aead(shared: bytes, sender: bytes, agent: bytes):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return AESGCM(HKDF(algorithm=hashes.SHA256(), length=32, salt=sender + agent, info=INFO).derive(shared))
+
+
+def _private(scalar: bytes):
+    ec = _ec()
+    return ec.derive_private_key(int.from_bytes(scalar, "big"), ec.SECP256R1())
+
+
+def new_key(path, scalar: Optional[bytes] = None) -> dict:
+    """Make the key pair of one sign-in: its private half written to `path` (0600, created exclusively),
+    the card's `seal` returned. Raises OSError when the file cannot be made, ImportError without
+    `cryptography`."""
+    ec = _ec()
+    key = _private(scalar) if scalar is not None else ec.generate_private_key(ec.SECP256R1())
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(key.private_numbers().private_value.to_bytes(32, "big"))
+    return {"alg": ALG, "key": b64url(_raw(key.public_key()))}
+
+
+def seal(card_key: str, value: str, bound: bytes, scalar: Optional[bytes] = None, iv: Optional[bytes] = None) -> str:
+    """`value` sealed for the card whose public key is `card_key`, as a client does (tests, the vector)."""
+    ec = _ec()
+    agent = unb64url(card_key)
+    mine = _private(scalar) if scalar is not None else ec.generate_private_key(ec.SECP256R1())
+    sender = _raw(mine.public_key())
+    shared = mine.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), agent))
+    iv = os.urandom(12) if iv is None else iv
+    locked = _aead(shared, sender, agent).encrypt(iv, value.encode("utf-8"), bound)
+    return ".".join((PREFIX, b64url(sender), b64url(iv), b64url(locked)))
+
+
+def forget(path) -> None:
+    try:
+        os.unlink(str(path))
+    except OSError:
+        pass
+
+
+def open_value(path, value, bound: bytes, now: Optional[float] = None) -> Optional[str]:
+    """The value sealed for the key at `path` and bound to `bound`; None for anything else (not sealed, another
+    key or binding, tampered, the key past TTL_S or gone). The key is removed first, so it opens at most one."""
+    p = Path(path)
+    try:
+        fresh = (time.time() if now is None else now) - p.stat().st_mtime <= TTL_S
+        scalar = p.read_bytes()
+    except OSError:
+        return None
+    finally:
+        forget(p)
+    found = VALUE_RE.fullmatch(value) if isinstance(value, str) else None
+    if not fresh or len(scalar) != 32 or not found:
+        return None
+    try:
+        ec = _ec()
+        from cryptography.exceptions import InvalidTag
+    except ImportError:
+        return None
+    try:
+        key = _private(scalar)
+        agent = _raw(key.public_key())
+        sender = unb64url(found.group(1))
+        shared = key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), sender))
+        plain = _aead(shared, sender, agent).decrypt(unb64url(found.group(2)), unb64url(found.group(3)), bound)
+        return plain.decode("utf-8")
+    except (ValueError, InvalidTag, UnicodeDecodeError):
+        return None

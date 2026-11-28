@@ -12,9 +12,11 @@ The card also has one "Account" row, in the one shape cards give a setting (`age
 account in use as its value, and a "Change" menu of the account in use (marked "(current)", not
 tappable), each other account the desktop app already saved for this agent on this computer (its
 non-secret `index.json`, key -> label; only labels are read), and "Add account…", so the owner can
-switch from a phone. "Add account…" starts Claude Code's sign-in here and shows its page and a code box;
-the code typed there reaches this card through the bridge's one-time store (`card_input`), never the task
-file, the chat or the model, and only the sign-in that card was made for takes it. A tap on a saved account (its reply "Use <address>") asks the app to switch (`account_remote`, one switch at a time) and
+switch from a phone. "Add account…" starts Claude Code's sign-in here and shows its page and a code box
+that carries a public key made for this sign-in (`card_seal`, owner 11-28): the client seals the code to it,
+so the code travels and rests only as ciphertext that this card alone opens, once. It reaches this card
+through the bridge's one-time store (`card_input`), never the task file, the chat or the model, and only the
+sign-in that card was made for takes it. A value that is not sealed is dropped: sign in on the computer. A tap on a saved account (its reply "Use <address>") asks the app to switch (`account_remote`, one switch at a time) and
 shows "Switching to <address>…" in place of the card; how it ended is told in that same card. The
 session's restart on the new account is signin_watch's, not this card's.
 
@@ -33,7 +35,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ... import (account_switch, card_desk, card_input, connect_bridge as cb, connect_common as cm, connector_cards,
+from ... import (account_switch, card_desk, card_input, card_seal, connect_bridge as cb, connect_common as cm, connector_cards,
                  claude_local_records as records)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
@@ -62,6 +64,14 @@ CODE_WORDS = re.compile(r"[A-Za-z0-9_\-.~+/=]{8,1024}#[A-Za-z0-9_\-.~+/=]{8,1024
 SIGN_IN_TEXT = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
                 "box below and tap Submit code. The code works once. Please don't send it as a message.")
 STALE_CODE = "That sign-in is no longer the one waiting; start again with Add account…."
+# Option B (owner 11-28): a code that did not come sealed for this sign-in is never used, and never kept.
+UNSEALED = ("That code did not come sealed for this sign-in, so I dropped it and ended the sign-in. Update the app "
+            "and start again with Add account…, or sign in on the computer that runs this agent.")
+NO_CODE = ("Paste the code from the sign-in page into the box first. If the card shows no box, this app can't send "
+           "the code sealed: sign in on the computer that runs this agent instead.")
+# What a client that cannot draw the card shows: never an invitation to send the code as text.
+SIGN_IN_FALLBACK = "Sign in on the computer that runs this agent: this app can't send a sign-in code sealed."
+NO_SEAL = "this sign-in's key could not be made, so a code could not be sent sealed; sign in on the computer instead"
 _run = subprocess.run       # Claude Code's own `auth status`, the one command this card runs
 
 # The desktop app's saved accounts for this agent, and the request/answer files it watches in the config dir.
@@ -321,15 +331,21 @@ class AccountCard(account_switch.AccountSwitch):
             fd = os.open(str(self.sign_in_dir() / "card"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(nonce)
+            try:
+                seal = card_seal.new_key(self.sign_in_dir() / accounts.SEAL_FILE)
+            except (ImportError, OSError, ValueError) as e:
+                accounts.cancel(self.sign_in_dir())
+                self.log("sign-in key not made:", type(e).__name__)
+                raise accounts.Refused(NO_SEAL)
         except (accounts.Refused, OSError) as e:
             self.say(room, self.card("error", "I could not start a sign-in: %s" % e), result_file, tapped)
             return "account-signin-refused"
         agent_card, _ = connector_cards._core()
-        built = agent_card.build(account_switch.NOTE, "pending", title="Account", body="Account of %s" % self.name,
+        built = agent_card.build(account_switch.NOTE, "pending", title="Account", body=SIGN_IN_FALLBACK,
                                  text=SIGN_IN_TEXT,
                                  input_={"name": CODE_INPUT, "label": "Sign-in code",
                                          "hint": "The code the sign-in page shows",
-                                         "pattern": "^(?:%s)$" % CODE_WORDS.pattern},
+                                         "pattern": "^(?:%s)$" % CODE_WORDS.pattern, "seal": seal},
                                  buttons=[agent_card.button("Open sign-in page", "url", url=link),
                                           agent_card.button("Submit code", "reply", reply="Submit code", uses_input=True,
                                                             command=agent_card.reply(self.KIND, "agent",
@@ -346,18 +362,25 @@ class AccountCard(account_switch.AccountSwitch):
 
     def code_tapped(self, verb, sent, result_file) -> str:
         """"Submit code": the value typed into the card, taken once from the bridge's store for this very click,
-        and handed only to the sign-in that card was made for."""
+        opened with this sign-in's key (bound to the card and the action tapped) and handed only to the sign-in
+        that card was made for. A value that does not open ends the sign-in; it never reaches `give_code`."""
         agent_card, _ = connector_cards._core()
         click = agent_card.card_click(sent) or {}
         code = str(card_input.take(cb.bridge_state(self.cfg), click.get("input_ref"), click).get(CODE_INPUT) or "")
         if not code.strip():
-            self.publish(result_file, self.quoted("Paste the code from the sign-in page into the box first.") + "\n")
+            self.publish(result_file, self.quoted(NO_CODE) + "\n")
             return "account-signin-no-code"
         bound = CODE_VERB_RE.fullmatch(str(verb))
         if not bound or bound.group(1) != self.waiting_nonce():
             # A card of an earlier sign-in: the value is dropped, and the sign-in waiting now is left alone.
             self.say(sent.get("channel_id"), self.card("error", STALE_CODE), result_file, card_desk.tapped_event(sent))
             return "account-signin-stale"
+        code = card_seal.open_value(self.sign_in_dir() / accounts.SEAL_FILE, code.strip(),
+                                    card_seal.binding(click.get("card_id", ""), click.get("action", "")))
+        if code is None:
+            accounts.cancel(self.sign_in_dir())
+            self.say(sent.get("channel_id"), self.card("error", UNSEALED), result_file, card_desk.tapped_event(sent))
+            return "account-signin-unsealed"
         return self.finish(code.strip(), sent, result_file)
 
     def finish(self, code: str, sent, result_file) -> str:

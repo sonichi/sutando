@@ -221,6 +221,27 @@ class Check(unittest.TestCase):
                     {**good, "value": "x" * 201}, {**good, "pattern": "a" * 301}):
             self.assertIsNotNone(ac.problem({**self.card, "input": bad}), bad)
 
+    def test_a_sealed_input_names_its_algorithm_and_a_p256_key_in_both_copies(self):
+        # Option B (owner 11-28): src/agent_card.py and the sparrow copy check the seal alike.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "sparrow_agent_card", ROOT / "packages" / "ag2-sparrow" / "ag2_sparrow" / "agent_card.py")
+        sparrow = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"sparrow_agent_card": sparrow}):
+            spec.loader.exec_module(sparrow)
+        key = "B" + "A" * 86
+        good = {"name": "code", "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key}}
+        for mod in (ac, sparrow):
+            self.assertEqual(mod.SEAL_ALG, "p256-hkdf-aesgcm-v1")
+            self.assertIsNone(mod.problem({**self.card, "input": good}), mod)
+            for bad in ({**good, "seal": "x"}, {**good, "seal": {"alg": "ecdh-p256-a256gcm", "key": key}},
+                        {**good, "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": "A" * 87}},
+                        {**good, "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key[:-1]}},
+                        {**good, "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key, "x": 1}}):
+                self.assertIn("input.seal must be", mod.problem({**self.card, "input": bad}), (mod, bad))
+            self.assertEqual(mod.problem({**self.card, "input": {**good, "value": "filled"}}),
+                             "input.value must be empty on a sealed input")
+
     def test_the_client_limits(self):
         c = self.card
         reply = {"label": "x", "kind": "reply", "reply": "r"}

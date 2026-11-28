@@ -192,7 +192,7 @@ jobs:
       # was pure indirection. Still required after the test:ts split: the out-of-tree
       # Python step below needs these deps, even though this job no longer runs test:py.
       - name: Install Python test deps
-        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3'
+        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
 
       - name: Typecheck
         run: npm run typecheck
@@ -262,7 +262,7 @@ jobs:
         run: npm ci
 
       - name: Install Python test deps
-        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3'
+        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
 
       # TypeScript only. `npm test` also chains `npm run test:py`, and the
       # dedicated `python-standalone-tests` job below runs the identical
@@ -332,7 +332,7 @@ jobs:
         run: npm ci
 
       - name: Install Python test deps
-        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3'
+        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
 
       # The claude-local Mod tests run only under the CLI engine harness (`claude plugin
       # test`), which needs no login. The CLI version is pinned so a release cannot move the harness.
@@ -382,7 +382,7 @@ jobs:
         run: npm ci
 
       - name: Install Python test deps
-        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3'
+        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
 
       # Run standalone shell tests (*.test.sh). Fixes issue #1934: these suites
       # existed but were never wired into CI (the discovery glob only covered
@@ -410,7 +410,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install Python test deps
-        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3'
+        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
       - name: Run shell standalone tests (serial tail)
         run: bash scripts/run-shell-suites.sh tail 6 ${{ matrix.shard }}
 
@@ -481,7 +481,7 @@ jobs:
 
 
       - name: Install Python test deps
-        run: python3 -m pip install coverage 'detect-secrets>=1.5.0' 'discord.py>=2.3'
+        run: python3 -m pip install coverage 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
 
       # watch-tasks-stream-config-hot-reload.test.py exercises the real
       # live-streaming fswatch path (no stub) -- ubuntu-24.04 does not ship

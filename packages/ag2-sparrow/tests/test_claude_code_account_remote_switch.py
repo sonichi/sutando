@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_claude_code_account_card import Base, DM  # noqa: E402
 from claude_code_fixtures import cli  # noqa: E402
 
-from ag2_sparrow import connector_cards  # noqa: E402
+from ag2_sparrow import card_seal, connector_cards  # noqa: E402
 from ag2_sparrow.adapters.claude_code import account as accounts, account_card as ac, account_remote as rm  # noqa: E402
 
 AGENT = "@bot:s.space"
@@ -1087,14 +1087,16 @@ class PhoneSignIn(Remote):
     def store(self):
         return self.bridge / "card-input"
 
-    def started_card(self):
+    def started_card(self, tid="task-si"):
         self.posted()
-        rc, out = self.tap("task-si", ADD)
+        rc, out = self.tap(tid, ADD)
         self.assertIn("(account-signin-started)", out["refused"])
+        self.started_body = self.queued()[-1].get("body")
         card = self.queued()[-1]["card"]
         _, issued = connector_cards._core()
         issued.record(Path(self.root), "$acct", card, room=DM, lane="")    # posted in place, as the bridge records it
         self.clear_outbox()
+        self.seal_key = card["input"]["seal"]["key"]
         return card
 
     def sign_in_dir(self):
@@ -1113,11 +1115,28 @@ class PhoneSignIn(Remote):
         nonce = (self.sign_in_dir() / "card").read_text()
         self.assertEqual(card["buttons"][1]["command"], "card:account:agent:code." + nonce)
         self.assertEqual(oct((self.sign_in_dir() / "card").stat().st_mode & 0o777), "0o600")
+        # Option B (owner 11-28): the box carries this sign-in's own public key; its private half is 0600 beside it.
+        self.assertEqual(card["input"]["seal"]["alg"], card_seal.ALG)
+        self.assertTrue(card_seal.KEY_RE.fullmatch(card["input"]["seal"]["key"]))
+        self.assertEqual(oct((self.sign_in_dir() / accounts.SEAL_FILE).stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.started_body, ac.SIGN_IN_FALLBACK, "a client without the card is told the computer")
 
-    def tap_code(self, tid, code, click=SUBMIT):
-        """The bridge's side of a Submit tap: the typed value kept one-time, only its reference in the task."""
+    def sealed(self, code, key=None, bound=None):
+        """`code` as a sealing client sends it: locked to the card's key, bound to the card and the action."""
+        return card_seal.seal(key or self.seal_key, code, bound or card_seal.binding(SUBMIT["card_id"], SUBMIT["action"]))
+
+    @staticmethod
+    def tampered(value):
+        """A sealed value with one bit of its ciphertext flipped."""
+        head, locked = value.rsplit(".", 1)
+        raw = card_seal.unb64url(locked)
+        return head + "." + card_seal.b64url(bytes([raw[0] ^ 1]) + raw[1:])
+
+    def tap_code(self, tid, code, click=SUBMIT, raw=False):
+        """The bridge's side of a Submit tap: the typed value kept one-time, only its reference in the task. The
+        value goes sealed as a client seals it, or `raw` as given."""
         from ag2_sparrow import card_input
-        ref = card_input.put(self.bridge, {"code": code}, click)
+        ref = card_input.put(self.bridge, {"code": code if raw else self.sealed(code)}, click)
         return self.claim(self.task(tid, "Submit code", reply_to="$acct", click=dict(SUBMIT, input_ref=ref)))
 
     def test_the_code_typed_into_the_card_signs_in_and_is_never_in_the_task_or_the_card(self):
@@ -1125,6 +1144,7 @@ class PhoneSignIn(Remote):
         rc, out = self.tap_code("task-code", CODE)
         self.assertIn("(account-signed-in)", out["refused"])
         self.assertEqual(self.given, [CODE])
+        self.assertFalse((self.sign_in_dir() / accounts.SEAL_FILE).exists(), "the key opened one value, then went")
         self.assertIn("Signed in.", self.queued()[-1]["card"]["text"])
         self.assertNotIn(CODE, json.dumps(self.queued()))
         archived = [p.read_text() for p in Path(self.root).rglob("task-code*.txt")]
@@ -1160,7 +1180,51 @@ class PhoneSignIn(Remote):
         self.started_card()
         rc, out = self.claim(self.task("task-empty", "Submit code", reply_to="$acct", click=SUBMIT))
         self.assertIn("(account-signin-no-code)", out["refused"])
+        self.assertIn("sign in on the computer", (self.results / "task-empty.txt").read_text())
         self.assertEqual(self.given, [])
+
+    def test_a_code_that_did_not_come_sealed_for_this_sign_in_never_reaches_the_sign_in(self):
+        # Option B (owner 11-28): plaintext, another key, another binding, a tampered or replayed value: dropped, the
+        # sign-in ended, the card says to sign in on the computer; give_code never sees any of them.
+        from ag2_sparrow import card_input
+        other = card_seal.new_key(Path(self.home) / "other-seal")["key"]
+        for tid, value in (("task-plain", lambda: CODE), ("task-key", lambda: self.sealed(CODE, key=other)),
+                           ("task-bind", lambda: self.sealed(CODE, bound=card_seal.binding("other-card", "Submit code"))),
+                           ("task-tag", lambda: self.tampered(self.sealed(CODE)))):
+            self.started_card(tid + "-si")
+            rc, out = self.tap_code(tid, value(), raw=True)
+            self.assertIn("(account-signin-unsealed)", out["refused"], tid)
+            self.assertIn(ac.UNSEALED, self.queued()[-1]["card"]["text"])
+            self.assertIn("sign in on the computer", self.queued()[-1]["card"]["text"])
+            self.assertFalse((self.sign_in_dir() / accounts.SEAL_FILE).exists(), tid)
+            self.assertNotIn(CODE, json.dumps(self.queued()))
+        self.assertEqual(self.given, [])
+        self.assertEqual(len(self.cancelled), 4)
+        self.started_card("task-once-si")
+        good = self.sealed(CODE)
+        ref = card_input.put(self.bridge, {"code": good}, SUBMIT)
+        self.claim(self.task("task-once", "Submit code", reply_to="$acct", click=dict(SUBMIT, input_ref=ref)))
+        ref = card_input.put(self.bridge, {"code": good}, SUBMIT)      # the same sealed value sent again
+        rc, out = self.claim(self.task("task-again", "Submit code", reply_to="$acct", click=dict(SUBMIT, input_ref=ref)))
+        self.assertIn("(account-signin-unsealed)", out["refused"])
+        self.assertEqual(self.given, [CODE], "a replay finds the key gone")
+
+    def test_a_key_past_the_sign_ins_wait_opens_nothing(self):
+        self.started_card()
+        key = self.sign_in_dir() / accounts.SEAL_FILE
+        os.utime(key, (time.time() - card_seal.TTL_S - 5,) * 2)
+        rc, out = self.tap_code("task-late", CODE)
+        self.assertIn("(account-signin-unsealed)", out["refused"])
+        self.assertEqual(self.given, [])
+        self.assertFalse(key.exists())
+
+    def test_no_sign_in_is_shown_when_its_key_cannot_be_made(self):
+        self.posted()
+        with mock.patch.object(card_seal, "new_key", side_effect=ImportError("no cryptography")):
+            rc, out = self.tap("task-nokey", ADD)
+        self.assertIn("(account-signin-refused)", out["refused"])
+        self.assertIn(ac.NO_SEAL, self.queued()[-1]["card"]["text"])
+        self.assertEqual(len(self.cancelled), 1)
 
     def test_a_refused_code_says_why_and_the_sign_in_is_over(self):
         self.started_card()

@@ -41,6 +41,7 @@ CODE_WAIT_S = 90.0          # how long it may take to accept or refuse a code
 LINK_RE = re.compile(r"https://[^\s\x07\x1b]+/oauth/authorize\?[^\s\x07\x1b]+")
 CODE_RE = re.compile(r"[A-Za-z0-9_\-#.~+/=]{8,2048}")
 NOT_WAITING = "no sign-in is waiting for a code; start one first"
+SEAL_FILE = "seal"          # a card's private key for this sign-in's code (card_seal): gone when the sign-in ends
 PROXY_VAR = "ANTHROPIC_BASE_URL"
 SHARED = ("this agent has no Claude config dir of its own (install --claude-config-dir): signing in here would "
           "change your own Claude Code login, so nothing was done")
@@ -254,6 +255,10 @@ def supervise(state_dir: str, claude: str, how: str, wait_s: float = LOGIN_WAIT_
             p.wait()
             code = "timeout"
     os.close(fifo)
+    try:
+        os.unlink(str(d / SEAL_FILE))        # the code can no longer be used: nor can the key that opens it
+    except OSError:
+        pass
     if d.exists():
         (d / "result.json.tmp").write_text(json.dumps({"exit": code}))
         os.replace(str(d / "result.json.tmp"), str(d / "result.json"))

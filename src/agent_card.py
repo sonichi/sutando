@@ -174,6 +174,8 @@ LIMITS = {"id": 200, "title": 120, "subtitle": 300, "text": 4000, "badges": 8, "
           "initial": 8, "avatar_url": 512, "url": 4096, "input_label": 200, "affix": 60, "hint": 300}
 _APP_RE = re.compile(r"[a-z0-9_]{1,64}")
 _INPUT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+SEAL_ALG = "p256-hkdf-aesgcm-v1"
+_SEAL_KEY_RE = re.compile(r"B[A-Za-z0-9_-]{86}")     # 65 bytes, leading 0x04
 _USER_RE = re.compile(r"@[^\s:]+:\S+")
 _ROOM_RE = re.compile(r"![^\s:]+:\S+")
 _MXC_RE = re.compile(r"mxc://[^/\s?#]+/[^/\s?#]+")
@@ -291,6 +293,14 @@ def _input_problem(inp: object) -> Optional[str]:
             re.compile(inp["pattern"])
         except re.error:
             return "input.pattern does not compile"
+    seal = inp.get("seal")
+    if seal is not None:
+        # A sealed box (card_seal, v1): the client locks the typed value to this key; it never comes filled in.
+        if not isinstance(seal, dict) or set(seal) != {"alg", "key"} or seal["alg"] != SEAL_ALG \
+                or not _is(seal["key"], _SEAL_KEY_RE):
+            return f"input.seal must be {{alg: {SEAL_ALG}, key: an uncompressed P-256 key in base64url}}"
+        if value:
+            return "input.value must be empty on a sealed input"
     return None
 
 
