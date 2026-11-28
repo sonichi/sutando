@@ -277,6 +277,23 @@ SWITCH_UNCLAIMED = ("The app on this computer did not pick this up: it is not ru
                     "switch Codex accounts from the phone yet. Nothing was changed.")
 SWITCH_UNTOLD = ("The app on this computer has not said how the switch to %s ended. Send /account to see which "
                  "account I'm on.")
+# Removing a saved account (the app forgets it; the one in use is moved off first, or signed out).
+REMOVE_WHICH = "Which saved account should I remove from this computer?"
+REMOVE_NONE = "No account is saved on this computer, so there is none to remove."
+REMOVE_OTHER = "Remove %s from this computer? It is not the account in use: %s"
+REMOVE_MOVES = "Remove %s from this computer? It is the account I'm using, so I switch to %s first."
+REMOVE_STOPS = ("Remove %s from this computer? It is the account I'm using and no other account is saved, so I will "
+                "be signed out and cannot answer until you add an account.")
+REMOVE_KEPT = "Nothing was removed. %s"
+REMOVE_ASKED = "Removing %s… The app on this computer does it. Send /account to see which account I'm on."
+REMOVED = "Removed %s from this computer."
+REMOVED_MOVED = "Removed %s from this computer. Now using %s."
+REMOVED_STOPPED = "Removed %s from this computer. I'm signed out: send /account to add an account."
+REMOVE_REFUSED = "Could not remove %s: %s."
+REMOVE_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
+                    "remove Codex accounts from the phone yet. Nothing was removed.")
+REMOVE_UNTOLD = ("The app on this computer has not said whether %s was removed. Send /account to see the accounts "
+                 "saved here.")
 
 
 def usage_state(answer, now=None) -> "dict | None":
@@ -597,6 +614,7 @@ class Connector:
             if getattr(self.args, "agent_id", None):
                 # The desktop's dropdown on the phone: the accounts the app saved for this agent, a pick switched by it.
                 self._accounts.saved, self._accounts.pick = self.saved_accounts, self.pick_saved
+                self._accounts.removal, self._accounts.removes = self.remove_saved, self.app_removes
         return self._accounts
 
     def saved_accounts(self):
@@ -650,6 +668,74 @@ class Connector:
         accounts.say(room, accounts.card("pending", SWITCH_ASKED % email), result_file, tapped)
         return "account-switching"
 
+    def app_removes(self) -> bool:
+        """Whether the app on this computer removes a saved Codex account on request (its consumer marker)."""
+        home = os.environ.get("CODEX_HOME") or ""
+        return bool(home) and account_request.consumer_removes(home, "codex")
+
+    def remove_saved(self, verb, sent, result_file) -> str:
+        """The owner's taps that remove a saved account: "Remove an account…" (which one), an account (a card that
+        says what removing it does, and asks), "Remove" (the request for the app) and "Cancel". Removing the
+        one in use moves to another saved account first; with none, the card says the agent will be signed out."""
+        accounts, agent_card = self.accounts, connector_cards._core()[0]
+        room, tapped, verb = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent), str(verb or "")
+        if agent_card.owner_may_act(sent) is not None or card_desk.in_room(sent) \
+                or not account_switch.offered_on(self.root, tapped, verb):
+            accounts.publish(result_file, quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        using, _ = accounts.status()
+        if verb == account_switch.RM_KEEP:
+            accounts.say(room, accounts.choice("info", REMOVE_KEPT % using), result_file, tapped)
+            return "account-remove-kept"
+        saved = (accounts.menu_accounts() or {}) if self.app_removes() else {}
+        current = accounts.menu_current().strip().lower()
+        if verb == account_switch.REMOVE:
+            if not saved:
+                accounts.say(room, accounts.choice("info", REMOVE_NONE), result_file, tapped)
+                return "account-remove-none"
+            accounts.say(room, accounts.choice("pending", REMOVE_WHICH, [(account_switch.KEEP_LABEL, account_switch.RM_KEEP)],
+                                               account_switch.remove_menu(saved, current)), result_file, tapped)
+            return "account-remove-which"
+        confirmed = verb.startswith(account_switch.RM_OK)
+        key = verb[len(account_switch.RM_OK if confirmed else account_switch.RM):]
+        email = saved.get(key) if account_switch.KEY_RE.fullmatch(key) else ""
+        if not email:
+            accounts.say(room, accounts.card("error", NOT_SAVED), result_file, tapped)
+            return "account-not-saved"
+        # The one in use moves to another saved account first (the first by address); None: it is signed out.
+        in_use = bool(current) and email.lower() == current
+        others = sorted(((e.lower(), k, e) for k, e in saved.items() if k != key))
+        then = others[0] if in_use and others else None
+        if not confirmed:
+            text = (REMOVE_MOVES % (email, then[2]) if then else REMOVE_STOPS % email) if in_use \
+                else REMOVE_OTHER % (email, using)
+            accounts.say(room, accounts.choice("pending", text, [(account_switch.REMOVE_LABEL, account_switch.RM_OK + key),
+                                                                 (account_switch.KEEP_LABEL, account_switch.RM_KEEP)]),
+                         result_file, tapped)
+            return "account-remove-confirm"
+        try:
+            home = device_login.own_home(child_env(), device_login.installed_homes())
+        except device_login.Refused as e:
+            accounts.say(room, accounts.card("error", "Could not remove: %s" % e), result_file, tapped)
+            return "account-refused"
+        account_request.retire_claims(home, SWITCH_GIVE_UP_S)
+        if account_request.request_nonce(home) is not None or account_request.claimed_any(home):
+            accounts.say(room, accounts.card("info", SWITCH_BUSY), result_file, tapped)
+            return "account-busy"
+        nonce = str(uuid.uuid4())
+        try:
+            account_request.write_removal(home, key, then[1] if then else None, nonce, time.time())
+        except OSError as e:
+            log("removal request not written:", "%s: %s" % (type(e).__name__, str(e)[:200]))
+            accounts.say(room, accounts.card("error", "Could not remove: the request for the app could not be "
+                                                      "written."), result_file, tapped)
+            return "account-not-asked"
+        self.keep_switch({"nonce": nonce, "email": email, "room": room, "edit": tapped, "home": home, "at": time.time(),
+                          "remove": "moved" if then else "stopped" if in_use else "other",
+                          "then": then[2] if then else ""})
+        accounts.say(room, accounts.card("pending", REMOVE_ASKED % email), result_file, tapped)
+        return "account-removing"
+
     def keep_switch(self, rec) -> None:
         path = os.path.join(self.args.state, SWITCH_FILE)
         if rec:
@@ -680,11 +766,17 @@ class Connector:
         home, nonce, email = str(rec.get("home") or ""), rec["nonce"], str(rec.get("email") or "")
         receipt = os.path.join(home, account_request.RESULT % nonce)
         text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
-        said = None
+        said, removal = None, str(rec.get("remove") or "")
         if text is not None:
             data = account_request._parsed(text, nonce)
             if data.get("unknown") is True or data.get("unreadable"):
                 said = ("info", SWITCH_RESTARTED)
+            elif removal and data.get("ok"):
+                said = ("done", REMOVED_MOVED % (email, rec.get("then")) if removal == "moved"
+                        else REMOVED_STOPPED % email if removal == "stopped" else REMOVED % email)
+            elif removal:
+                why = account_request.one_line(data.get("error") or "the app refused")
+                said = ("error", REMOVE_REFUSED % (email, why.rstrip(".")))
             elif data.get("ok"):
                 name = account_switch.shown(desktop_accounts.email_only(data["label"])) or email
                 verified = data.get("verified") is True
@@ -694,13 +786,13 @@ class Connector:
                 said = ("error", SWITCH_REFUSED % (email, why.rstrip(".")))
         elif account_request.request_nonce(home) == nonce and now - float(rec.get("at") or 0) >= SWITCH_UNCLAIMED_S:
             if account_request.withdraw(home, nonce):
-                said = ("error", SWITCH_UNCLAIMED)
+                said = ("error", REMOVE_UNCLAIMED if removal else SWITCH_UNCLAIMED)
         elif now - float(rec.get("at") or 0) >= SWITCH_GIVE_UP_S:
             try:        # this pick's claim, never answered: it no longer holds later picks back
                 os.unlink(os.path.join(home, account_request.CLAIMED % nonce))
             except OSError:
                 pass
-            said = ("info", SWITCH_UNTOLD % email)
+            said = ("info", (REMOVE_UNTOLD if removal else SWITCH_UNTOLD) % email)
         if said is None:
             return ""
         if not self.accounts.post(rec.get("room"), self.accounts.card(*said), key="codex-switch:" + nonce,

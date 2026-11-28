@@ -50,6 +50,10 @@ ANSWERED = "[no-send] the account card answers\n"
 # The account dropdown (owner 11-27: the phone works as the desktop's menu does): the saved accounts, the one in
 # use checked, then "Add account…"; a saved account's tap verb is its 16-hex key.
 MENU_ROW, ADD_ITEM, ADD_WORDS, CHECK = "Account", "Add account…", "Add account", "✓ "
+# Removing a saved account: the menu's item, then the account to remove, then a card that asks before anything is.
+REMOVE, RM, RM_OK, RM_KEEP = "remove", "rm-", "rmok-", "rmkeep"
+REMOVE_ITEM, REMOVE_WORDS, REMOVE_ROW = "Remove an account…", "Remove an account", "Remove"
+REMOVE_LABEL, KEEP_LABEL = "Remove", "Cancel"
 NO_ACCOUNT = "Choose an account"
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 UNMATCHED = "I couldn't match that button. Send /account for a new card."
@@ -107,15 +111,33 @@ def use_words(email: str) -> str:
     return ("Use " + email)[:agent_card.LIMITS["label"]]
 
 
-def account_menu(saved: dict, current: str, add_verb: str = "add") -> list:
+def remove_words(email: str) -> str:
+    """What a pick of `email` in the remove menu sends as the owner's reply."""
+    agent_card, _ = connector_cards._core()
+    return ("Remove " + email)[:agent_card.LIMITS["label"]]
+
+
+def remove_menu(saved: dict, current: str) -> list:
+    """The groups of the card that asks which saved account to remove: one "Remove" row whose menu lists
+    `saved` by address, the one in use checked and tappable too (removing it is asked about first)."""
+    agent_card, _ = connector_cards._core()
+    cap, using = agent_card.LIMITS["label"], (current or "").strip().lower()
+    listed = sorted(saved.items(), key=lambda kv: kv[1].lower())[:agent_card.LIMITS["menu_items"]]
+    items = [agent_card.button(((CHECK if using and email.lower() == using else "") + email)[:cap], "reply",
+                               reply=remove_words(email), command=agent_card.reply("account", "agent", RM + key))
+             for key, email in listed]
+    return [{"rows": [agent_card.row(REMOVE_ROW, actions=[agent_card.button(NO_ACCOUNT, "menu", items=items)])]}]
+
+
+def account_menu(saved: dict, current: str, add_verb: str = "add", remove: bool = False) -> list:
     """The card's groups for the account dropdown: one "Account" row whose menu lists `saved` (key -> address)
-    by address, the one in use (`current`) checked and not tappable, then "Add account…" (`add_verb`). At most
-    one item short of the menu's limit are listed, the one in use always among them."""
+    by address, the one in use (`current`) checked and not tappable, then "Add account…" (`add_verb`) and, with
+    `remove` and an account to remove, "Remove an account…". The one in use is always among those listed."""
     agent_card, _ = connector_cards._core()
     cap, using = agent_card.LIMITS["label"], (current or "").strip().lower()
     ranked = sorted(saved.items(), key=lambda kv: (kv[1].lower() != using, kv[1].lower()))
-    items = []
-    for key, email in sorted(ranked[:agent_card.LIMITS["menu_items"] - 1], key=lambda kv: kv[1].lower()):
+    items, remove = [], remove and bool(saved)
+    for key, email in sorted(ranked[:agent_card.LIMITS["menu_items"] - (2 if remove else 1)], key=lambda kv: kv[1].lower()):
         here = bool(using) and email.lower() == using
         # The one in use is checked and acts as nothing: no command, so no tap on it can switch.
         items.append(agent_card.button(((CHECK if here else "") + email)[:cap], "reply", reply=use_words(email),
@@ -123,6 +145,9 @@ def account_menu(saved: dict, current: str, add_verb: str = "add") -> list:
                                           {"command": agent_card.reply("account", "agent", key)})))
     items.append(agent_card.button(ADD_ITEM, "reply", reply=ADD_WORDS,
                                    command=agent_card.reply("account", "agent", add_verb)))
+    if remove:
+        items.append(agent_card.button(REMOVE_ITEM, "reply", reply=REMOVE_WORDS,
+                                       command=agent_card.reply("account", "agent", REMOVE)))
     menu = agent_card.button((current or NO_ACCOUNT)[:cap], "menu", items=items)
     return [{"rows": [agent_card.row(MENU_ROW, actions=[menu])]}]
 
@@ -164,6 +189,9 @@ class AccountSwitch:
         # `saved()`: {key: address} of the accounts the desktop app saved for this agent that a pick can switch to;
         # set, the card is the dropdown (`account_menu`) and a key's tap goes to `pick(key, sent, result_file)`.
         self.saved = self.pick = None
+        # `removal(verb, sent, result_file)`: a connector's removal of a saved account (the "Remove an account…"
+        # item and the cards after it), offered while `removes()` says the app does it; None offers none.
+        self.removal = self.removes = None
         self.in_use = ""
         self.state_dir, self.bridge_state, self.name, self.runtime = state_dir, bridge_state, name, runtime
         # `lapsed()`: the runtime itself refused this login (unauthorized even after a restart), not merely read
@@ -249,7 +277,7 @@ class AccountSwitch:
         buttons, groups = [], None
         menu = self.menu_accounts(saved) if ask else None
         if menu is not None:
-            groups = account_menu(menu, self.menu_current())
+            groups = account_menu(menu, self.menu_current(), remove=self.can_remove())
             if self.remote is not None and self.switch_anywhere:
                 buttons.append(agent_card.button(HERE_LABEL, "reply", reply=HERE_LABEL,
                                                  command=agent_card.reply("account", "agent", HERE)))
@@ -269,6 +297,23 @@ class AccountSwitch:
                                  text="%s %s" % (text, BELOW) if ask else text,
                                  **({"buttons": buttons} if buttons else {}), **({"groups": groups} if groups else {}))
         return with_controls(built, self.runtime, signed_out=signed_out) if ask else built
+
+    def can_remove(self) -> bool:
+        """Whether a saved account can be removed from the card (a connector's `removal`, where the app does it)."""
+        try:
+            return self.removal is not None and bool(self.removes())
+        except Exception as e:  # noqa: BLE001 - fail closed: the menu without "Remove an account…"
+            self.log("removal not checked:", type(e).__name__)
+            return False
+
+    def choice(self, state: str, text: str, buttons=(), groups=None):
+        """A card of the account card's own kind that asks one thing (which account, or yes or no): its taps are
+        the account card's, so they are judged as such."""
+        agent_card, _ = connector_cards._core()
+        made = [agent_card.button(label, "reply", reply=label, command=agent_card.reply("account", "agent", verb))
+                for label, verb in buttons]
+        return agent_card.build(CARD, state, title="Account", body="Account of %s" % self.name, text=text,
+                                **({"buttons": made} if made else {}), **({"groups": groups} if groups else {}))
 
     def say(self, room, built, result_file=None, edit: str = "") -> None:
         """Post the card (in place of the card `edit` names, when given); where it cannot be posted, a
@@ -307,6 +352,8 @@ class AccountSwitch:
         is checked, and its card built, before anything is opened or kept: a page that is not a plain
         https address is given up at once, so a retry cannot open a browser again and again."""
         room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if self.removal is not None and (verb in (REMOVE, RM_KEEP) or str(verb or "").startswith((RM, RM_OK))):
+            return self.removal(verb, sent, result_file)
         if self.saved is not None and KEY_RE.fullmatch(str(verb or "")):
             return self.pick(verb, sent, result_file)
         if self.saved is not None and verb == "switch":
