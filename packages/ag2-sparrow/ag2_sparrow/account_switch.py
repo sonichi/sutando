@@ -52,6 +52,8 @@ ANSWERED = "[no-send] the account card answers\n"
 MENU_ROW, ADD_ITEM, ADD_WORDS, CHECK = "Account", "Add account…", "Add account", "✓ "
 # Removing a saved account: the menu's item, then the account to remove, then a card that asks before anything is.
 REMOVE, RM, RM_OK, RM_KEEP = "remove", "rm-", "rmok-", "rmkeep"
+# After the key in a confirm verb: nothing (the card said it is not in use), ".<key>" (it moves there first) or this.
+RM_SIGNS_OUT = ".-"
 REMOVE_ITEM, REMOVE_WORDS, REMOVE_ROW = "Remove an account…", "Remove an account", "Remove"
 REMOVE_LABEL, KEEP_LABEL = "Remove", "Cancel"
 NO_ACCOUNT = "Choose an account"

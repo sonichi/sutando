@@ -99,10 +99,12 @@ def usable(data: dict) -> bool:
 REMOVE_VERSION = 3      # {"v": 3, "op": "remove", "key", "then"}: an app that reads only v2 refuses it unread
 
 
-def write_removal(config_dir, key: str, then, nonce: str, now: float) -> None:
-    """The request to remove saved account `key`; `then` is the saved account to move to first when `key` is the
-    one in use (None: the agent is signed out instead)."""
-    write_request(config_dir, key, nonce, now, {"v": REMOVE_VERSION, "op": "remove", "then": then or None})
+def write_removal(config_dir, key: str, then, nonce: str, now: float, signs_out: bool = False) -> None:
+    """The request to remove saved account `key`, saying what its card said: `then` is the saved account to move
+    to first (the card said `key` is in use), `signs_out` that the agent is signed out instead (in use, no other
+    saved). With neither the card said `key` is not in use, and the app signs nothing out."""
+    more = {"v": REMOVE_VERSION, "op": "remove", "then": then or None}
+    write_request(config_dir, key, nonce, now, dict(more, signs_out=True) if signs_out and not then else more)
 
 
 def write_request(config_dir, key: str, nonce: str, now: float, more=None) -> None:

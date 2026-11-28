@@ -1460,6 +1460,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         req = self.removal()
         self.assertEqual((req["v"], req["op"], req["key"], req["then"]),
                          (3, "remove", desktop_accounts.saved_key("bob@example.org"), None))
+        self.assertNotIn("signs_out", req, "not in use: the app is never told to sign out")
 
     def test_removing_the_account_in_use_moves_to_another_saved_one_first(self):
         confirm = self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
@@ -1480,7 +1481,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.assertEqual(confirm["text"], cc.REMOVE_STOPS % "alice@example.com")
         self.assertIn("signed out and cannot answer", confirm["text"])
         req = self.removal()
-        self.assertEqual((req["op"], req["then"]), ("remove", None))
+        self.assertEqual((req["op"], req["then"], req["signs_out"]), ("remove", None, True))
         (self.home / account_request.REQUEST).unlink()
         (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
             {"v": 2, "nonce": req["nonce"], "ok": False, "error": "could not remove the account (permission denied)"}))
@@ -1612,7 +1613,26 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.setUp()
         self.asked_to_remove("alice@example.com", "alice@example.com")
         self.save("bob@example.org")
-        self.assertIsNone(self.removal()["then"])
+        req = self.removal()
+        self.assertEqual((req["then"], req["signs_out"]), (None, True))
+
+    def test_an_account_the_card_called_not_in_use_is_never_signed_out(self):
+        # The card said bob is only forgotten; the agent moved to bob before "Remove": nothing is asked of the app.
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        (self.home / "stub-account").write_text("bob@example.org")
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, changed),) = self.posted("$card4")
+        self.assertEqual(changed["text"], cc.REMOVE_CHANGED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        # And the other way: the card said it is in use, and it no longer is.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        (self.home / "stub-account").write_text("bob@example.org")
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, changed),) = self.posted("$card4")
+        self.assertEqual(changed["text"], cc.REMOVE_CHANGED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
 
     def test_the_removal_request_is_one_an_older_app_refuses(self):
         home = Path(self.tmp.name) / "rm-home"

@@ -698,7 +698,7 @@ class Connector:
                                                account_switch.remove_menu(saved, current)), result_file, tapped)
             return "account-remove-which"
         confirmed = verb.startswith(account_switch.RM_OK)
-        # The confirm card's verb names the account it said the agent moves to: "rmok-<key>.<then>".
+        # The confirm card's verb says what the card said: "rmok-<key>" (not in use), ".<then>" (moves there), ".-".
         key, _, named = verb[len(account_switch.RM_OK if confirmed else account_switch.RM):].partition(".")
         email = saved.get(key) if account_switch.KEY_RE.fullmatch(key) else ""
         if not email:
@@ -711,14 +711,15 @@ class Connector:
         if not confirmed:
             text = (REMOVE_MOVES % (email, then[2]) if then else REMOVE_STOPS % email) if in_use \
                 else REMOVE_OTHER % (email, using)
-            ok = account_switch.RM_OK + key + ("." + then[1] if then else "")
+            ok = account_switch.RM_OK + key + (("." + then[1] if then else account_switch.RM_SIGNS_OUT) if in_use else "")
             accounts.say(room, accounts.choice("pending", text, [(account_switch.REMOVE_LABEL, ok),
                                                                  (account_switch.KEEP_LABEL, account_switch.RM_KEEP)]),
                          result_file, tapped)
             return "account-remove-confirm"
-        # Only what the card said is done: the move it named, or the sign-out it warned of.
-        then = next((o for o in others if o[1] == named), None) if in_use and named else None
-        if in_use and bool(named) != bool(then):
+        # Only what the card said is done: forgetting one not in use, the move it named, or the sign-out it warned of.
+        signs_out = "." + named == account_switch.RM_SIGNS_OUT
+        then = next((o for o in others if o[1] == named), None) if in_use and named and not signs_out else None
+        if in_use != bool(named) or (in_use and not signs_out and not then):
             accounts.say(room, accounts.card("error", REMOVE_CHANGED), result_file, tapped)
             return "account-remove-changed"
         try:
@@ -732,7 +733,7 @@ class Connector:
             return "account-busy"
         nonce = str(uuid.uuid4())
         try:
-            account_request.write_removal(home, key, then[1] if then else None, nonce, time.time())
+            account_request.write_removal(home, key, then[1] if then else None, nonce, time.time(), signs_out=signs_out)
         except OSError as e:
             log("removal request not written:", "%s: %s" % (type(e).__name__, str(e)[:200]))
             accounts.say(room, accounts.card("error", "Could not remove: the request for the app could not be "
