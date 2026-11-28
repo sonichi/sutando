@@ -435,6 +435,10 @@ jobs:
         with:
           python-version: '3.11'
 
+      # The package's one runtime dep (card_seal), as pip would install it with the wheel.
+      - name: Install ag2-sparrow runtime deps
+        run: python3 -m pip install 'cryptography>=42'
+
       - name: Test before publish (package suites + src-drift guard)
         run: bash packages/ag2-sparrow/tools/publish_gate.sh 3 ${{ matrix.shard }}
 

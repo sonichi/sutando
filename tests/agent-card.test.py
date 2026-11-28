@@ -223,12 +223,8 @@ class Check(unittest.TestCase):
 
     def test_a_sealed_input_names_its_algorithm_and_a_p256_key_in_both_copies(self):
         # Option B (owner 11-28): src/agent_card.py and the sparrow copy check the seal alike.
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "sparrow_agent_card", ROOT / "packages" / "ag2-sparrow" / "ag2_sparrow" / "agent_card.py")
-        sparrow = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {"sparrow_agent_card": sparrow}):
-            spec.loader.exec_module(sparrow)
+        sys.path.insert(0, str(ROOT / "packages" / "ag2-sparrow"))
+        from ag2_sparrow import agent_card as sparrow
         key = "B" + "A" * 86
         good = {"name": "code", "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key}}
         for mod in (ac, sparrow):
