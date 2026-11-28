@@ -285,6 +285,7 @@ REMOVE_MOVES = "Remove %s from this computer? It is the account I'm using, so I 
 REMOVE_STOPS = ("Remove %s from this computer? It is the account I'm using and no other account is saved, so I will "
                 "be signed out and cannot answer until you add an account.")
 REMOVE_KEPT = "Nothing was removed. %s"
+REMOVE_CHANGED = "The saved accounts changed since that card, so nothing was removed. Send /account for a new card."
 REMOVE_ASKED = "Removing %s… The app on this computer does it. Send /account to see which account I'm on."
 REMOVED = "Removed %s from this computer."
 REMOVED_MOVED = "Removed %s from this computer. Now using %s."
@@ -697,7 +698,8 @@ class Connector:
                                                account_switch.remove_menu(saved, current)), result_file, tapped)
             return "account-remove-which"
         confirmed = verb.startswith(account_switch.RM_OK)
-        key = verb[len(account_switch.RM_OK if confirmed else account_switch.RM):]
+        # The confirm card's verb names the account it said the agent moves to: "rmok-<key>.<then>".
+        key, _, named = verb[len(account_switch.RM_OK if confirmed else account_switch.RM):].partition(".")
         email = saved.get(key) if account_switch.KEY_RE.fullmatch(key) else ""
         if not email:
             accounts.say(room, accounts.card("error", NOT_SAVED), result_file, tapped)
@@ -709,10 +711,16 @@ class Connector:
         if not confirmed:
             text = (REMOVE_MOVES % (email, then[2]) if then else REMOVE_STOPS % email) if in_use \
                 else REMOVE_OTHER % (email, using)
-            accounts.say(room, accounts.choice("pending", text, [(account_switch.REMOVE_LABEL, account_switch.RM_OK + key),
+            ok = account_switch.RM_OK + key + ("." + then[1] if then else "")
+            accounts.say(room, accounts.choice("pending", text, [(account_switch.REMOVE_LABEL, ok),
                                                                  (account_switch.KEEP_LABEL, account_switch.RM_KEEP)]),
                          result_file, tapped)
             return "account-remove-confirm"
+        # Only what the card said is done: the move it named, or the sign-out it warned of.
+        then = next((o for o in others if o[1] == named), None) if in_use and named else None
+        if in_use and bool(named) != bool(then):
+            accounts.say(room, accounts.card("error", REMOVE_CHANGED), result_file, tapped)
+            return "account-remove-changed"
         try:
             home = device_login.own_home(child_env(), device_login.installed_homes())
         except device_login.Refused as e:

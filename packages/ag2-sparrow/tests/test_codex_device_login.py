@@ -1223,7 +1223,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
 
     # ── removing a saved account (owner 11-28: "remove account" was not understood, and the card had no way) ──
     def removes(self):
-        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"], "remove": ["codex"]}))
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"], "remove": ["codex"], "at": int(time.time())}))
 
     def asked_to_remove(self, email, *saved):
         """/account, "Remove an account…", then `email`: the card that asks before anything is removed."""
@@ -1369,6 +1369,56 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.assertEqual(busy["text"], cc.SWITCH_BUSY)
         self.assertEqual(json.loads((self.home / account_request.REQUEST).read_text())["v"], 2, "the waiting request stays")
 
+    def test_a_removal_that_cannot_be_asked_is_said_and_nothing_waits(self):
+        waiting = lambda: (self.work / "state" / cc.SWITCH_FILE).exists()  # noqa: E731
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        with mock.patch.object(account_request, "write_request", side_effect=OSError(28, "No space left on device")):
+            self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, shown),) = self.posted("$card4")
+        self.assertIn("the request for the app could not be written", shown["text"])
+        self.assertFalse(waiting())
+        # A home that is not this agent's own by the time of "Remove": refused, nothing written.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        real, calls = dl.own_home, []
+
+        def own_home(*a, **k):
+            calls.append(1)
+            if len(calls) > 1:
+                raise dl.Refused("this agent shares its Codex login with another")
+            return real(*a, **k)
+        with mock.patch.object(dl, "own_home", own_home):
+            self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, shown),) = self.posted("$card4")
+        self.assertIn("Could not remove: this agent shares its Codex login", shown["text"])
+        self.assertFalse((self.home / account_request.REQUEST).exists() or waiting())
+        # A tap the issued card does not carry is not matched, whatever the desk let through.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        with mock.patch.object(account_switch, "offered_on", return_value=False):
+            self.assertIn(account_switch.UNMATCHED, self.pick("task-rm-ok", "Remove", "$card3"))
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        # A marker that cannot be checked leaves the menu without the item.
+        with mock.patch.object(account_request, "consumer_removes", side_effect=RuntimeError("unreadable")):
+            self.assertNotIn(account_switch.REMOVE_ITEM, [i["label"] for i in account_switch.menu_items(self.ask("$card6"))])
+
+    def test_remove_does_only_what_its_card_said(self):
+        # The card said "I switch to bob first"; bob is gone by the time of "Remove": nothing is removed.
+        self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        (self.store / (desktop_accounts.saved_key("bob@example.org") + ".json")).unlink()
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, changed),) = self.posted("$card4")
+        self.assertEqual(changed["text"], cc.REMOVE_CHANGED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        # The card said "I will be signed out"; an account saved since is not moved to unasked.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("alice@example.com", "alice@example.com")
+        self.save("bob@example.org")
+        self.assertIsNone(self.removal()["then"])
+
     def test_the_removal_request_is_one_an_older_app_refuses(self):
         home = Path(self.tmp.name) / "rm-home"
         home.mkdir()
@@ -1377,10 +1427,12 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.assertEqual(req, {"v": 3, "op": "remove", "key": "0123456789abcdef", "then": None,
                                "nonce": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", "at": 1795000000})
         self.assertFalse(account_request.consumer_removes(home, "codex"))
-        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "remove": ["claude"]}))
+        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "remove": ["claude"], "at": int(time.time())}))
         self.assertFalse(account_request.consumer_removes(home, "codex"))
-        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "remove": ["codex"]}))
+        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "remove": ["codex"], "at": int(time.time())}))
         self.assertTrue(account_request.consumer_removes(home, "codex"))
+        (home / account_request.CONSUMER).write_text("not json")
+        self.assertFalse(account_request.consumer_removes(home, "codex"))
 
 
 class DesktopAccountsTest(unittest.TestCase):
