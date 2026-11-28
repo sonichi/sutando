@@ -579,7 +579,7 @@ class ClaudeCoreSwitch(Base):
         for body in (None, "not json", live(v=1), live(v=True), live(v="2"),
                      live(runtimes=["codex"]), live(runtimes="claude"),
                      {"v": 2, "runtimes": ["claude", "codex"], "at": t}, live(target="worker"),
-                     MARKER, live(at=t - 301), live(at=t + 31), live(at=float(t)), live(at=str(t)), live(at=True)):
+                     MARKER, live(at=t - 400), live(at=t + 120), live(at=float(t)), live(at=str(t)), live(at=True)):
             with self.subTest(body=body):
                 self.mark(live())
                 # A card from while the desktop watched; its marker then gone or wrong.

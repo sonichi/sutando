@@ -1005,14 +1005,16 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
 
     def test_without_the_apps_consumer_marker_for_codex_the_card_stays_as_it_was(self):
         self.save("bob@example.org", "alice@example.com")
-        t = int(time.time())
-        for i, marker in enumerate((None, {"v": 2, "runtimes": ["claude"], "at": t}, {"v": 1, "runtimes": ["codex"], "at": t},
-                                    {"v": 2, "runtimes": ["codex"]}, {"v": 2, "runtimes": ["codex"], "at": t - 301},
-                                    {"v": 2, "runtimes": ["codex"], "at": t + 31})):
+        # `at` as an offset from the write: each ask is a connector run of a few seconds, so a fixed `at` drifts.
+        # Wide margins here; the exact 300 s / 30 s edges are test_the_consumer_marker_..._without_trusting_them's.
+        for i, marker in enumerate((None, {"v": 2, "runtimes": ["claude"], "at": 0}, {"v": 1, "runtimes": ["codex"], "at": 0},
+                                    {"v": 2, "runtimes": ["codex"]}, {"v": 2, "runtimes": ["codex"], "at": -400},
+                                    {"v": 2, "runtimes": ["codex"], "at": 120})):
             if marker is None:
                 self.consumer.unlink()
             else:
-                self.consumer.write_text(json.dumps(marker))
+                dated = dict(marker, at=int(time.time()) + marker["at"]) if "at" in marker else marker
+                self.consumer.write_text(json.dumps(dated))
             card = self.ask("$card%d" % (i + 1))
             self.assertNotIn("groups", card, marker)
             self.assertEqual([b["label"] for b in card["buttons"]],
@@ -1208,7 +1210,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time())}))
         self.ask("$card5")
         # The app crashed after the card was shown: its marker stays, its `at` no longer moves (desktop #1351).
-        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time()) - 301}))
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time()) - 400}))
         self.pick("task-stale", "Use bob@example.org", "$card5")
         ((_, shown),) = self.posted("$card6")
         self.assertEqual((shown["state"], shown["text"]), ("error", cc.NOT_SAVED))
