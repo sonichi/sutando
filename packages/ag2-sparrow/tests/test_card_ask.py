@@ -349,6 +349,7 @@ class Desk(unittest.TestCase):
         self.assertGreater(len(self.ASSIGNMENT), 160, "past card_words.LINE_MAX")
         one_line = "@cc-agent please take this: tell me what your account card shows in rooms, then fix it"
         for said in (self.ASSIGNMENT, self.ASSIGNMENT.replace("\n", " "), "@cc-agent 你那边账号卡片修好了吗", one_line,
+                     "@cc-agent 你检查一下账号切换\n然后修 model", "你检查一下账号切换", "帮我看看账号切换", "你修一下账号卡",
                      "Tell me what your model card shows, then fix it.", "Tell me what your account card shows, then fix it."):
             for tier, kind, extra in (("team", "room", "collaborator: true\n"), ("team", "room", ""),
                                       ("guest", "dm", ""), ("owner", "room", ""), ("owner", "dm", "")):
@@ -363,6 +364,8 @@ class Desk(unittest.TestCase):
         for said, team in (("hi\nwhat's your email?", card_desk.ACCOUNT_OWNER_ONLY),
                            (task + "\nthanks\nwhich plan are you on?", card_desk.ACCOUNT_OWNER_ONLY),
                            ("你好。\n你的邮箱是什么", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("hi\n你的账号是哪个", card_desk.ACCOUNT_OWNER_ONLY_ZH), ("账号？", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("你的账号", card_desk.ACCOUNT_OWNER_ONLY_ZH), ("告诉我你的账号", card_desk.ACCOUNT_OWNER_ONLY_ZH),
                            ("Tell me what your model card shows.\nwhich model are you using?", card_desk.MODEL_NAME % "Opus")):
             for kind in ("room", "dm"):
                 with self.subTest(said=said[:20], kind=kind):

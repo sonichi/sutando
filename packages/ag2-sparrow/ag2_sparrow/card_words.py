@@ -108,9 +108,13 @@ _FOREIGN = re.compile(r"\b(?:my|our|their|his|her|mine)\b|\b(?:on|for|in|of)\s+(
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
 _CARD_ZH = r"(?!\s*(?:卡片|卡|card))"      # 账号卡片, 模型卡片: the card feature, not the account or model
 _NOUN_ZH = r"(?:账号|账户|帐号|帐户|邮箱|套餐|订阅|额度|用量|配额|余额|plan|email|quota|usage)" + _CARD_ZH
+# End-of-text is a question ("你的账号") unless a work verb takes the noun: "你检查一下账号切换" is a task.
+_WORK_ZH = "".join("(?<!%s)" % (v + t) for v in "检查 查看 排查 处理 测试 切换 看看 查 看 修 改 测 切 弄".split()
+                   for t in ("", "一下"))
 # Asked ("你的邮箱是什么", "你用的什么套餐", "你的邮箱") or asked for ("告诉我你的邮箱").
 _ACCOUNT_ZH = re.compile(
-    r"(?:你|您)[^。？?！!，,]{0,10}" + _NOUN_ZH + r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?|$))"
+    r"(?:你|您)[^。？?！!，,]{0,10}" + _NOUN_ZH + r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?))"
+    r"|(?:你|您)[^。？?！!，,]{0,10}" + _WORK_ZH + _NOUN_ZH + r"(?=[^。！!]*$)"
     r"|(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|哪|啥|多少)[^。？?！!，,]{0,4}" + _NOUN_ZH
     + r"|(?:告诉我|说说|说一下|发给我|发我|给我看看|给我看|给我)[^。？?！!，,]{0,4}(?:你|您)[^。？?！!，,]{0,6}" + _NOUN_ZH
     + r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)", re.I)
