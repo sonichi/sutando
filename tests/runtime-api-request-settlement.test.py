@@ -4,7 +4,8 @@
 Run: python3 tests/runtime-api-request-settlement.test.py
 
 SQL trace handshakes pause the real writer before COMMIT; a separate writer's
-lock rejection proves contention. Process death with the host running is covered,
+lock rejection proves contention. These handshakes rely on RequestStore's single
+shared SQLite connection. Process death with the host running is covered,
 not power loss, daemon recovery, lazy-expiry reply races or backend execution.
 """
 from __future__ import annotations
