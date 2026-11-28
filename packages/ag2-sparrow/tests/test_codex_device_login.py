@@ -202,6 +202,22 @@ class OwnHomeTest(Home, unittest.TestCase):
         with self.assertRaises(dl.Refused) as e:
             dl.own_home(self.env)
         self.assertEqual(str(e.exception), dl.CORES)
+        self.assertEqual(dl.own_home(self.env, unshare=True), str(self.home), "Add account may end the sharing")
+        self.assertTrue(dl.linked_login(self.env))
+        self.assertFalse(dl.linked_login(dict(self.env, CODEX_HOME="")))
+
+    def test_a_home_that_is_a_link_to_another_folder_is_refused_even_to_unshare(self):
+        elsewhere = Path(self.tmp.name) / "core-home"
+        elsewhere.mkdir()
+        linked = Path(self.tmp.name) / "linked-home"
+        os.symlink(elsewhere, linked)
+        for home in (str(linked), str(linked) + "/"):
+            with self.assertRaises(dl.Refused) as e:
+                dl.own_home(dict(self.env, CODEX_HOME=home), unshare=True)
+            self.assertEqual(str(e.exception), dl.LINKED_HOME)
+        with self.assertRaises(dl.Refused):
+            dl.start(str(self.codex), dict(self.env, CODEX_HOME=str(linked)), self.dir)
+        self.assertEqual(self.calls(), [], "no sign-in started")
 
     def test_the_homes_of_the_installed_jobs_are_read_from_their_configs(self):
         self.assertEqual(dl.installed_homes(), [])
@@ -266,6 +282,64 @@ class SignInTest(Home, unittest.TestCase):
         self.assertEqual(self.calls()[-1], [staging, "logout"])
         self.assertFalse(self.dir.exists())
         self.assertFalse((self.home / "auth.json").exists())
+
+    def link_to_core(self):
+        """The agent's auth.json a link to the core's login, as on a desktop install; the core's bytes."""
+        core = Path(self.tmp.name) / "core"
+        core.mkdir()
+        (core / "auth.json").write_bytes(b'{"tokens": {"account_id": "core"}}')
+        os.symlink(core / "auth.json", self.home / "auth.json")
+        return core / "auth.json", (core / "auth.json").read_bytes()
+
+    def staged_and_asked(self):
+        self.mode("ok bob@example.org")
+        self.start()
+        dl.note_card(self.dir, "!dm:s.space", "$card1")
+        self.finished()
+        self.assertEqual(self.over()["phase"], "confirm")
+
+    def test_yes_on_a_login_linked_to_the_cores_replaces_the_link_and_leaves_the_cores_login(self):
+        core, before = self.link_to_core()
+        self.staged_and_asked()
+        self.assertTrue((self.home / "auth.json").is_symlink(), "the link stays until Yes")
+        self.assertEqual(self.calls(), [[self.staging(), "login", "--device-auth"]], "never through the link")
+        self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env), ("used", "bob@example.org", ["$card1"]))
+        live = self.home / "auth.json"
+        self.assertFalse(live.is_symlink())
+        self.assertTrue(live.is_file())
+        self.assertEqual(oct(live.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.live_email(), "bob@example.org")
+        self.assertEqual(core.read_bytes(), before, "the core's login is byte for byte as it was")
+        self.assertFalse(core.is_symlink())
+        self.assertEqual(core.stat().st_nlink, 1, "no other name was ever given to the core's login")
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["auth.json"])
+        self.assertFalse(dl.linked_login(self.env))
+
+    def test_no_or_no_answer_on_a_linked_login_leaves_the_link_as_it_was(self):
+        core, before = self.link_to_core()
+        for late in (False, True):
+            self.staged_and_asked()
+            outcome = dl.answer(self.dir, "$card1", False, str(self.codex), self.env,
+                                now=time.time() + dl.LOGIN_WAIT_S + 1 if late else None)[0]
+            self.assertEqual(outcome, "expired" if late else "discarded")
+            self.assertTrue((self.home / "auth.json").is_symlink())
+            self.assertEqual(os.readlink(self.home / "auth.json"), str(core))
+            self.assertEqual(core.read_bytes(), before)
+            self.assertFalse(self.dir.exists())
+        with self.assertRaises(dl.Refused) as e:
+            dl.sign_out(str(self.codex), self.env)
+        self.assertEqual(str(e.exception), dl.CORES, "signing out never goes through the link")
+
+    def test_a_yes_that_cannot_replace_the_link_keeps_it(self):
+        core, before = self.link_to_core()
+        self.staged_and_asked()
+        real = os.replace
+        with mock.patch.object(dl.os, "replace", side_effect=lambda a, b: real(a, b) if b != str(self.home / "auth.json")
+                               else (_ for _ in ()).throw(OSError(errno.EACCES, "no"))):
+            self.assertEqual(dl.answer(self.dir, "$card1", True, str(self.codex), self.env)[0], "not-used")
+        self.assertEqual(os.readlink(self.home / "auth.json"), str(core))
+        self.assertEqual(core.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["auth.json"])
 
     def test_no_answer_in_time_signs_the_staged_account_out(self):
         self.mode("ok bob@example.org")
@@ -808,6 +882,19 @@ class RemoteUnitTest(Home, unittest.TestCase):
         r.env = dict(self.env, CODEX_HOME="")
         self.assertEqual(r.tapped(dl.SIGN_OUT, self.OWNER, "out"), "account-not-signed-out")
         r.accounts.card.assert_called_with("error", "I could not sign out: %s." % dl.SHARED, ask=True)
+
+    def test_the_cards_say_plainly_that_a_linked_login_stops_being_shared(self):
+        r = self.remote()
+        meta = {"link": LINK, "code": CODE, "at": time.time()}
+        with mock.patch.object(r, "card", side_effect=lambda state, text, *a, **k: text):
+            self.assertNotIn(dl.UNSHARE, r.code_card(meta))
+            self.assertNotIn(dl.UNSHARE, r.confirm_card("b@x.org"))
+            core = Path(self.tmp.name) / "core-auth.json"
+            core.write_text("{}")
+            os.symlink(core, self.home / "auth.json")
+            self.assertTrue(r.code_card(meta).endswith(" " + dl.UNSHARE))
+            self.assertEqual(r.confirm_card("b@x.org"), "Signed in as b@x.org. Use this account for Codex? I'm using a. "
+                             + dl.UNSHARE)
 
     def test_a_withdrawal_that_cannot_be_queued_is_retried_on_the_next_upkeep(self):
         self.mode("fail")
