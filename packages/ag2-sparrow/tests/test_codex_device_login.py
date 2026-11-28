@@ -1150,7 +1150,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         (self.home / "stub-account").write_text("alice@example.com")
         self.CARD = account_switch.CARD
         self.consumer = self.home / account_request.CONSUMER      # the app watches this home (desktop #1344)
-        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"]}))
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"], "at": int(time.time())}))
         self.appdata = Path(self.tmp.name) / "appdata"
         self.store = self.appdata.joinpath(*desktop_accounts.CODEX_STORE) / desktop_accounts.saved_key(self.AGENT)
         patch = mock.patch.object(desktop_accounts, "app_data_dirs", lambda *a, **k: [self.appdata])
@@ -1187,11 +1187,16 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
 
     def test_without_the_apps_consumer_marker_for_codex_the_card_stays_as_it_was(self):
         self.save("bob@example.org", "alice@example.com")
-        for i, marker in enumerate((None, {"v": 2, "runtimes": ["claude"]}, {"v": 1, "runtimes": ["codex"]})):
+        # `at` as an offset from the write: each ask is a connector run of a few seconds, so a fixed `at` drifts.
+        # Wide margins here; the exact 300 s / 30 s edges are test_the_consumer_marker_..._without_trusting_them's.
+        for i, marker in enumerate((None, {"v": 2, "runtimes": ["claude"], "at": 0}, {"v": 1, "runtimes": ["codex"], "at": 0},
+                                    {"v": 2, "runtimes": ["codex"]}, {"v": 2, "runtimes": ["codex"], "at": -400},
+                                    {"v": 2, "runtimes": ["codex"], "at": 120})):
             if marker is None:
                 self.consumer.unlink()
             else:
-                self.consumer.write_text(json.dumps(marker))
+                dated = dict(marker, at=int(time.time()) + marker["at"]) if "at" in marker else marker
+                self.consumer.write_text(json.dumps(dated))
             card = self.ask("$card%d" % (i + 1))
             self.assertNotIn("groups", card, marker)
             self.assertEqual([b["label"] for b in card["buttons"]],
@@ -1384,6 +1389,14 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         ((_, shown),) = self.posted("$card4")
         self.assertEqual((shown["state"], shown["text"]), ("error", cc.NOT_SAVED))
         self.assertFalse((self.home / account_request.REQUEST).exists())
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time())}))
+        self.ask("$card5")
+        # The app crashed after the card was shown: its marker stays, its `at` no longer moves (desktop #1351).
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time()) - 400}))
+        self.pick("task-stale", "Use bob@example.org", "$card5")
+        ((_, shown),) = self.posted("$card6")
+        self.assertEqual((shown["state"], shown["text"]), ("error", cc.NOT_SAVED))
+        self.assertFalse((self.home / account_request.REQUEST).exists())
 
     def test_a_request_that_cannot_be_written_is_said_and_nothing_waits(self):
         self.save("bob@example.org", "alice@example.com")
@@ -1469,6 +1482,15 @@ class DesktopAccountsTest(unittest.TestCase):
         home.mkdir()
         (home / account_request.CONSUMER).write_text("not json")
         self.assertFalse(account_request.consumer_takes(home, "codex"))
+        live = account_request.consumer_live
+        for at, ok in ((1000, True), (700, True), (699, False), (1030, True), (1031, False)):
+            self.assertIs(live({"v": 2, "runtimes": ["codex"], "at": at}, "codex", now=1000), ok, at)
+        for bad in (None, [], {"v": 2, "runtimes": ["codex"]}, {"v": 2.0, "runtimes": ["codex"], "at": 1000},
+                    {"v": 2, "runtimes": ["codex"], "at": 1000.0}, {"v": 2, "runtimes": ["codex"], "at": True},
+                    {"v": 2, "runtimes": "codex", "at": 1000}, {"v": 2, "runtimes": ["claude"], "at": 1000}):
+            self.assertFalse(live(bad, "codex", now=1000), bad)
+        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "at": int(time.time())}))
+        self.assertTrue(account_request.consumer_takes(home, "codex"))
         claim = home / (account_request.CLAIMED % "0f3c5a9e-5b1d-4c2e-9a7b-1234567890ab")
         claim.write_text("{}")
         old = time.time() - 700
