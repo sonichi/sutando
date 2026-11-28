@@ -1043,7 +1043,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.dm("task-hello", "hello")
         self.assertEqual(run_connector(self.work, once=1, extra=["--codex", str(self.codex), "--agent-id", self.AGENT]), 0)
         ((_, told),) = self.posted("$card3")
-        self.assertEqual(self.ops(), [("edit", "$card1")], "in place of the card tapped")
+        self.assertEqual(self.ops(), [("edit", "$card2")], "in place of the answer posted under the tap")
         self.assertFalse(receipt.exists(), "the receipt is taken once told")
         self.assertFalse((self.work / "state" / cc.SWITCH_FILE).exists())
         return told
