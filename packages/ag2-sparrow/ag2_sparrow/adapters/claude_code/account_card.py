@@ -48,6 +48,8 @@ PICK = ("Pick an account in the Account menu below to switch to it. Another acco
         "computer that runs %s." % NAME)
 # "Add account…" in the menu: a new account is one sign-in, in the card's account controls on that computer.
 ADD_LABEL = "Add account…"
+# The account in use's words in the menu: none of the "Use <address>" picks can share them, even cut short.
+IN_USE_WORDS = "In use: "
 ADD = ("Adding an account takes one sign-in for this agent on the computer that runs %s, in this card's account "
        "controls there." % NAME)
 _run = subprocess.run       # Claude Code's own `auth status`, the one command this card runs
@@ -269,8 +271,8 @@ class AccountCard(account_switch.AccountSwitch):
         agent_card, _ = connector_cards._core()
         cap = agent_card.LIMITS["label"]
         using = "" if self.seen.get("proxy") else str(self.seen.get("email") or "")
-        # The reply stays "Use <address>" with the same command as the old buttons, so a tap acts as before.
-        items = [agent_card.current_item(using, ("Use " + using)[:cap])] if using else []
+        # A pick's reply stays "Use <address>" with the same command as the old buttons, so a tap acts as before.
+        items = [agent_card.current_item(using, (IN_USE_WORDS + using)[:cap])] if using else []
         items += [agent_card.button(email[:cap], "reply", reply=("Use " + email)[:cap],
                                     command=agent_card.reply(self.KIND, "agent", key)) for key, email in offered.items()]
         items.append(agent_card.button(ADD_LABEL, "reply", reply=ADD_LABEL,

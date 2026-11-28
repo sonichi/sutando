@@ -158,7 +158,7 @@ class Offer(Remote):
         row, = [r for g in card["groups"] for r in g["rows"]]
         self.assertEqual((row["title"], row["subtitle"], row["actions"][0]["label"]), ("Account", SARAH, "Change"))
         self.assertEqual(menu(card), [
-            (CURRENT, "Use " + SARAH, "", True),
+            (CURRENT, ac.IN_USE_WORDS + SARAH, "", True),
             (A, "Use " + A, "card:account:agent:" + ac.saved_key(A), False),
             (B, "Use " + B, "card:account:agent:" + ac.saved_key(B), False),
             (ADD, ADD, "card:account:agent:add", False)])
@@ -167,6 +167,26 @@ class Offer(Remote):
         offers = issued.offered(card)
         self.assertEqual(offers["Use " + A], "card:account:agent:" + ac.saved_key(A), "menu items are offered")
         self.assertEqual(offers[ADD], "card:account:agent:add")
+
+    def test_a_saved_address_sharing_the_cut_words_of_the_one_in_use_keeps_its_command(self):
+        # Review on #6932: cut to the label cap, "Use <in use>" and "Use <other>" were one text, and the
+        # in use item's empty command made issued_cards drop the other's (a tap on it then did nothing).
+        cap = ac.connector_cards._core()[0].LIMITS["label"]
+        stem = "a" * (cap - len("Use ") + 5)
+        using, other = stem + "1@example.com", stem + "2@example.com"
+        self.assertEqual(("Use " + using)[:cap], ("Use " + other)[:cap], "the same words once cut")
+        self.answer = {"loggedIn": True, "email": using, "authMethod": "claude.ai"}
+        self.index(self.appdata, {ac.saved_key(using): using, ac.saved_key(other): other})
+        card = self.posted()
+        (_, in_use_reply, in_use_cmd, off), (_, reply, command, _), _ = menu(card)
+        self.assertEqual((in_use_cmd, off), ("", True))
+        self.assertNotEqual(in_use_reply, reply)
+        self.assertEqual(command, "card:account:agent:" + ac.saved_key(other))
+        _, issued = connector_cards._core()
+        self.assertEqual(issued.offered(card)[reply], command, "the pick keeps its command")
+        rc, out = self.tap("task-p", reply)
+        self.assertIn("(account-switching)", out["refused"])
+        self.assertEqual(json.loads(self.request().read_text())["key"], ac.saved_key(other))
 
     def test_with_no_account_read_the_row_has_no_value_and_no_current_item(self):
         self.answer = {"loggedIn": False}
