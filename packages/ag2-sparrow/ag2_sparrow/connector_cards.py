@@ -18,6 +18,8 @@ each tapped card went, so a later edit of it (a sign-in that ends, a code withdr
 card instead of on the line left behind. The answer's event is noted in its queue entry as soon as it is
 posted, and the move and both cards' records are written before the tapped card is edited: a tap on the
 answer acts while that edit is still on its way, and a sweep that stopped part-way is finished by the next.
+A tap that comes before even the answer's record (the room shows the card while the send's answer is on
+its way, or after one that was lost and is sent again under its key) is held, not refused (`in_flight`).
 
 What became of a queued card outlives both files: the bridge leaves `outcomes/<queue id>` saying
 `posted`, `dropped` (expired with no send ever tried) or `unsure` (expired after a send that failed or
@@ -190,6 +192,20 @@ def withdraw(bridge_state, qid: str) -> bool:
     except OSError:
         return False        # left queued: the bridge posts it or drops it as before
     return True
+
+
+def in_flight(bridge_state, room: str, card_id: str) -> bool:
+    """Whether a card `card_id` for `room` is still queued here: posted perhaps (the room may show it before
+    the send's answer is in, or after an answer that was lost) but not yet recorded, so a tap on it cannot
+    be judged yet. Only a sign to wait for its record: a tap still acts only once that record is absorbed."""
+    if not card_id:
+        return False
+    for path in _entries(Path(bridge_state).joinpath(*OUTBOX)):
+        record = _read(path) or {}
+        card = record.get("card")
+        if record.get("room") == room and isinstance(card, dict) and str(card.get("id") or "") == card_id:
+            return True
+    return False
 
 
 def _moved_path(bridge_state, event: str) -> Path:

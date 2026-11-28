@@ -262,6 +262,67 @@ class ConnectorCards(unittest.TestCase):
         self.assertEqual([p["op"] for p in self.sent[-2:]], ["message", "edit"])
         self.assertEqual(during, {"tap": ac.COMMAND, "moved": "$answer1", "old": ac.FORGED})
 
+    def desk(self, pause, clock=None):
+        from ag2_sparrow import card_desk
+        return card_desk.Desk(str(self.root), lambda f, b: None, lambda t: t, [], bridge_state=self.state,
+                              clock=clock or (lambda: 0.0), pause=pause)
+
+    def answer_tap(self, event="$answer1"):
+        return headers("Undo", event=event, card_click=json.dumps({"card_id": "model-switch-status", "action": "Undo"}))
+
+    def test_a_tap_on_the_answer_before_its_send_is_answered_waits_for_its_record_and_acts_once(self):
+        # Review on #6925: the room shows the new card while the send's answer is still on its way; a tap
+        # then must not be refused (no record yet) and must act only once that record is in.
+        ac, _ = cc._core()
+        self.below_answer()
+        self.sent.clear()
+        self.assertEqual(cc.click(self.answer_tap(), "Undo", self.root).verdict, ac.FORGED, "unrecorded: not a command")
+        poster, sweeps = self.poster({"ok": True, "event_id": "$answer1"}), []
+
+        def pause(_s):
+            sweeps.append(poster.sweep())    # the bridge's own thread: the send's answer comes in meanwhile
+        verdict = self.desk(pause).judged(self.answer_tap(), "Undo")
+        self.assertEqual((verdict.verdict, verdict.command.verb), (ac.COMMAND, "undo"))
+        self.assertEqual(sweeps, [1], "judged once the answer was recorded, not before")
+        self.assertEqual([p["op"] for p in self.sent], ["message", "edit"])
+        # A tap on an id that is not the posted card is still refused once the card is recorded: waited for, never trusted.
+        self.assertEqual(self.desk(pause).judged(self.answer_tap("$other"), "Undo").verdict, ac.FORGED)
+
+    def test_a_tap_after_a_lost_send_answer_is_held_until_the_resend_records_it_and_never_acts_twice(self):
+        # Review on #6925: the send went through but its answer was lost; the card is sent again under its
+        # key (one message at the server), and a tap on it meanwhile waits for that record.
+        from ag2_sparrow import card_desk
+        ac, _ = cc._core()
+        qid = self.below_answer()
+        self.sent.clear()
+        now, answers = [1000.0], [TimeoutError("answer lost"), {"ok": True, "event_id": "$answer1"}]
+
+        def post(payload):
+            self.sent.append(payload)
+            got = answers.pop(0) if payload["op"] == "message" else {"ok": True, "event_id": "$card1"}
+            if isinstance(got, Exception):
+                raise got
+            return got
+        poster = cc.Poster(self.state, post, log=self.logs.append, clock=lambda: now[0])
+        self.assertEqual(poster.sweep(), 0)     # posted at the server, but this side never heard so
+
+        def pause(_s):
+            now[0] += cc.RETRY_BASE_S       # the retry's wait passes on the bridge's thread
+            poster.sweep()
+        verdict = self.desk(pause).judged(self.answer_tap(), "Undo")
+        self.assertEqual(verdict.verdict, ac.COMMAND)
+        messages = [p for p in self.sent if p["op"] == "message"]
+        self.assertEqual({p["dedupe_key"] for p in messages}, {"agent-card:" + qid}, "the resend is the same message")
+        self.assertEqual(len(messages), 2)
+        # The same task served again (a connector restart before it was done) is judged the same, once more, at once.
+        self.assertEqual(self.desk(lambda s: self.fail("no wait")).judged(self.answer_tap(), "Undo").verdict, ac.COMMAND)
+        # A card that stays unrecorded past the wait is not refused: the task is served again later.
+        self.setUp()
+        self.below_answer()
+        clock = iter(range(0, 1000, 5))
+        with self.assertRaises(card_desk.TapPending), mock.patch.object(cc, "absorb", side_effect=OSError("ledger")):
+            self.desk(lambda s: None, clock=lambda: float(next(clock))).judged(self.answer_tap(), "Undo")
+
     def test_a_sweep_stopped_while_recording_an_answer_below_is_finished_by_the_next(self):
         ac, _ = cc._core()
 

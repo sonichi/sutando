@@ -617,7 +617,7 @@ class Connector:
     @property
     def desk(self):
         return card_desk.Desk(self.root, self.card_answer, quoted, [self.models, self.accounts], self.limit_first,
-                              lambda: self.quota.says_in_room())
+                              lambda: self.quota.says_in_room(), bridge_state=getattr(self.args, "bridge_state", None))
 
     def limit_first(self, sent, result_file) -> str:
         """Out of usage, the owner's ask for a card is answered by the limit's card (the account card, which says it).
