@@ -508,7 +508,7 @@ class Connector:
                                                publish, quoted, log)
         self.accounts = agy_account.AgyAccount(
             args.state, getattr(args, "bridge_state", None), NAME, getattr(args, "agent_id", None) or "", publish,
-            quoted, log)
+            quoted, log, root=self.root)
         self.key_outcome = None   # the last authenticate_with_app_key outcome (gemini_key.USED, UNREAD, ...)
         self.agy_pid = None   # the owner turn's agy process, whose own log names the account it used
         # agy's own usage, as the desktop app reads it for this agent (agy_usage.read); None: not now.
@@ -535,7 +535,7 @@ class Connector:
                 lambda *a, **k: self.client_factory(*a, **k), self.args, STDERR_NAME, NOT_SIGNED_IN, log,
                 os.path.join(state, acp_host.SHARED_NAME), on_initialized=self.use_app_gemini_key,
                 mcp_servers=lambda init: self.sspace_servers(init, mcp_auth.OWNER_TOOLS), on_models=self.models_seen,
-                auth_probe=self.accounts.key_marker, turn_cap=getattr(self.args, "shared_session_turns", 0),
+                auth_probe=self.accounts.auth_marker, turn_cap=getattr(self.args, "shared_session_turns", 0),
                 media_root=os.path.realpath(os.path.join(state, acp_host.MEDIA_ROOT_NAME)),
                 auth_settled=lambda: self.key_outcome != UNREAD)
         return self.host
@@ -909,6 +909,8 @@ class Connector:
                 connector_cards.absorb(self.args.bridge_state, self.root)
             with contextlib.suppress(Exception):   # a quota card the bridge dropped is queued again
                 self.quota.tick()
+            with contextlib.suppress(Exception):   # the app's answer to a saved-account pick, when one waits
+                self.accounts.tick()
             names = self.pending_tasks(seen)
             if not names:
                 if self.args.once and done >= self.args.once:

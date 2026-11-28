@@ -290,6 +290,15 @@ Anywhere else the client shows "Open this on the computer that runs <agent> to s
 - **Switch account** (a client without the in-card controls) says to open the card on the computer that
   runs the agent, where the desktop runs `agy acp --login` headless (`agent_account_switch`). agy keeps one
   Google sign-in per Mac, so this moves every Antigravity agent here; the card says so.
+- **A saved account, from any device.** Where the desktop app on this computer reads switch requests
+  (its `.ag2-switch-consumer.json` in the agent's `state/` names `antigravity`), the card lists the Google
+  accounts the app remembers agy signed in with (`<app data>/accounts/agy-signin.json`; addresses only are
+  read) in place of "Switch account". A pick asks first: "Switch to <address>? This changes the account of
+  every Antigravity agent on this Mac, not only this one". Only "Switch all agents" writes the request
+  (`.ag2-switch-request.json`, as Claude Code's and Codex's); the app puts that account's kept sign-in back
+  and its receipt is shown in place of the card. Without the app, or with an older one, the request is taken
+  back after 90 s and the card says nothing changed. The long-lived agy starts afresh on the next turn
+  after any switch the app made.
 - **The turn after a switch says so.** Each owner turn reads the account agy authenticated as from agy's own
   log (`~/.gemini/antigravity-cli/log/acp-server-*-<pid>.log`, `applyAuthResult: email=...`); when it differs
   from the last one seen the answer starts with (Switched to the <a…@domain> account.). Only the shortened address is kept
