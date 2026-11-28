@@ -669,8 +669,10 @@ class Connector:
         return rec if isinstance(rec, dict) and account_request.NONCE_RE.fullmatch(str(rec.get("nonce") or "")) else {}
 
     def switch_tick(self, now=None) -> str:
-        """The pick waiting for the app: its answer (account_request's v2 receipt in CODEX_HOME), or auth.json now on
-        the account picked, shown in place of the "Switching to …" card; what was told, '' while it still waits."""
+        """The pick waiting for the app: its answer (account_request's v2 receipt in CODEX_HOME), shown in place of the
+        "Switching to …" card; what was told, '' while it still waits. Only that receipt says how it ended: the app
+        installs the login before its own check, which may still roll it back, so auth.json on the account picked
+        never says "Now using" by itself."""
         rec = self.switch_waiting()
         if not rec:
             return ""
@@ -690,11 +692,6 @@ class Connector:
             else:
                 why = account_request.one_line(data.get("error") or "the app refused")
                 said = ("error", SWITCH_REFUSED % (email, why.rstrip(".")))
-        elif email and not account_request.claimed(home, nonce) \
-                and (signin_watch.codex_identity(home) or (None, ""))[1:2] == (email,):
-            # Only with no claim of this pick held: the app installs the login before its own check, which may
-            # still roll it back, so while it holds the claim only its receipt says how the switch ended.
-            said = ("done", NOW_USING % email)
         elif account_request.request_nonce(home) == nonce and now - float(rec.get("at") or 0) >= SWITCH_UNCLAIMED_S:
             if account_request.withdraw(home, nonce):
                 said = ("error", SWITCH_UNCLAIMED)

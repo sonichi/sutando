@@ -1147,11 +1147,21 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
             "bob@example.org", "the new sign-in failed its check; rolled back")))
         self.assertNotIn("Now using", told["text"])
 
-    def test_auth_json_already_on_the_pick_with_no_claim_held_is_now_using(self):
-        self.waiting()
+    def test_auth_json_on_the_pick_before_any_receipt_never_says_now_using(self):
+        # Review on #6927: the claim, the receipt and auth.json are read apart, so the app can claim and install
+        # the login between those reads; only a verified receipt for this pick says "Now using".
+        nonce = self.waiting()
         self.signed_in_as("bob@example.org")
-        (told,) = self.look()
-        self.assertEqual((told["state"], told["text"]), ("done", cc.NOW_USING % "bob@example.org"))
+        self.assertEqual(self.look(), [], "the request is not even claimed yet: nothing told")
+        claim = self.home / (account_request.CLAIMED % nonce)
+        (self.home / account_request.REQUEST).rename(claim)        # claimed, and bob installed before its check
+        self.assertEqual(self.look("$card4"), [], "the login matches, the app has not answered: nothing told")
+        claim.unlink()
+        (self.home / (account_request.RESULT % nonce)).write_text(json.dumps(
+            {"v": 2, "nonce": nonce, "ok": True, "label": "bob@example.org", "verified": False}))
+        (told,) = self.look("$card5")
+        self.assertEqual((told["state"], told["text"]), ("info", cc.SWITCHED_UNVERIFIED % "bob@example.org"))
+        self.assertNotIn("Now using", told["text"])
 
     def test_a_claim_never_answered_is_said_as_unknown_and_released(self):
         nonce = self.waiting()
