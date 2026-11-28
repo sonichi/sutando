@@ -1908,8 +1908,6 @@ def build_parser():
     ap.add_argument("--codex", default="codex", help="the codex executable the app-server is started from (default: "
                                                      "codex on PATH; a launcher passes the exact path it checked)")
     ap.add_argument("--model", default=None)
-    ap.add_argument("--agent-id", default=None, help="the agent's id, by which the desktop app keeps the accounts it "
-                                                     "saved for it (the account card lists them to switch to)")
     ap.add_argument("--bridge-state", default=None, help="the bridge's state dir, where the model card is queued for "
                                                          "posting (default: <work>.bridge/state)")
     ap.add_argument("--sandbox", default=NON_OWNER_SANDBOX, choices=["read-only", "workspace-write", "danger-full-access"],
@@ -1940,7 +1938,8 @@ def build_parser():
     ap.add_argument("--token-env-file", default=None,
                     help="the agent's own token .env (its bridge's): with --mcp-proxy-command, the owner's DM thread "
                          "(owner-only) gets the ag2-space MCP tools as this agent")
-    ap.add_argument("--agent-id", default=None, help="the agent's Matrix ID, which its token file must name")
+    ap.add_argument("--agent-id", default=None, help="the agent's Matrix ID, which its token file must name and by "
+                                                     "which the desktop app keeps the accounts it saved for it")
     ap.add_argument("--mcp-proxy-command", default=None,
                     help="the stdio ag2-mcp-proxy command line (node and the desktop app's ag2-mcp-proxy.mjs) "
                          "(default: none, no AG2 Space tools)")

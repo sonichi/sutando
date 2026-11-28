@@ -99,8 +99,7 @@ def connector_argv(cfg: dict, root: str, root_fd: int) -> list:
         argv += ["--resume-thread", cfg["RESUME_THREAD"]]
     # The AG2 Space tools as the agent itself: only with both its own token file and the desktop's proxy.
     if cfg.get("MCP_PROXY_COMMAND") and cfg.get("TOKEN_ENV_FILE"):
-        argv += ["--token-env-file", cfg["TOKEN_ENV_FILE"], "--agent-id", cfg.get("AGENT_ID", ""),
-                 "--mcp-proxy-command", cfg["MCP_PROXY_COMMAND"]]
+        argv += ["--token-env-file", cfg["TOKEN_ENV_FILE"], "--mcp-proxy-command", cfg["MCP_PROXY_COMMAND"]]
     return argv
 
 
