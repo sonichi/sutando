@@ -348,13 +348,28 @@ class Desk(unittest.TestCase):
     def test_a_long_work_assignment_naming_the_cards_reaches_the_model(self):
         self.assertGreater(len(self.ASSIGNMENT), 160, "past card_words.LINE_MAX")
         one_line = "@cc-agent please take this: tell me what your account card shows in rooms, then fix it"
-        for said in (self.ASSIGNMENT, self.ASSIGNMENT.replace("\n", " "), "@cc-agent 你检查一下账号切换\n然后修 model",
-                     "@cc-agent 你那边账号卡片修好了吗", one_line):
+        for said in (self.ASSIGNMENT, self.ASSIGNMENT.replace("\n", " "), "@cc-agent 你那边账号卡片修好了吗", one_line,
+                     "Tell me what your model card shows, then fix it.", "Tell me what your account card shows, then fix it."):
             for tier, kind, extra in (("team", "room", "collaborator: true\n"), ("team", "room", ""),
                                       ("guest", "dm", ""), ("owner", "room", ""), ("owner", "dm", "")):
                 with self.subTest(said=said[:20], tier=tier, kind=kind):
                     self.assertEqual(self.task(said, tier=tier, kind=kind, extra=extra), "")
         self.assertEqual((self.offers(), self.written, self.by_card), ((0, [0, 0]), [], []))
+
+    def test_anyone_else_asking_on_any_line_of_a_long_message_gets_the_line(self):
+        # Review on #6940: only showing a card needs a short ask; the account is never the model's to tell.
+        self.model.current_name = lambda: "Opus"
+        task = "please look at the room card today. " * 5
+        for said, team in (("hi\nwhat's your email?", card_desk.ACCOUNT_OWNER_ONLY),
+                           (task + "\nthanks\nwhich plan are you on?", card_desk.ACCOUNT_OWNER_ONLY),
+                           ("你好。\n你的邮箱是什么", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("Tell me what your model card shows.\nwhich model are you using?", card_desk.MODEL_NAME % "Opus")):
+            for kind in ("room", "dm"):
+                with self.subTest(said=said[:20], kind=kind):
+                    self.assertEqual(self.answered(said, "team", kind=kind), team)
+                    self.assertEqual(self.answered(said, "guest", kind=kind),
+                                     card_desk.ASK_OWNER_ZH if card_words.is_zh(said) else card_desk.ASK_OWNER)
+        self.assertEqual(self.offers(), (0, [0, 0]))
 
     def test_a_short_ask_after_the_mention_is_still_one(self):
         self.model.current_name = lambda: "Opus"

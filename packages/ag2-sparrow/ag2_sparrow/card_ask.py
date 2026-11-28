@@ -14,7 +14,7 @@ import re
 
 from . import card_words
 
-ASK_MAX = card_words.ASK_MAX     # the longest table phrase is ~40; twice that leaves room
+ASK_MAX = 80     # the longest table phrase is 41; twice that leaves room
 ACCOUNT, MODEL = "account", "model"
 
 _TOPIC = {
