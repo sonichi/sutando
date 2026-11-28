@@ -656,13 +656,14 @@ class ClaudeCoreSwitch(Base):
     def watch(self, answer=None, *, claim=False, write_at=0.0):
         """`await-core` against a fake clock: the desktop's `answer` appears at `write_at` s."""
         acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
-        clock = [0.0]
+        clock, written = [0.0], []
 
         def sleep(s):
             clock[0] += s
             if claim and (self.cdir / acc.REQUEST).exists():
                 os.rename(self.cdir / acc.REQUEST, self.cdir / (acc.CLAIMED % NONCE))
-            if answer is not None and clock[0] >= write_at:
+            if answer is not None and clock[0] >= write_at and not written:
+                written.append(1)       # the desktop answers once
                 (self.cdir / (acc.RESULT % NONCE)).write_text(json.dumps({"v": 2, "nonce": NONCE, **answer}))
                 (self.cdir / (acc.CLAIMED % NONCE)).unlink(missing_ok=True)
         out = io.StringIO()
@@ -726,6 +727,41 @@ class ClaudeCoreSwitch(Base):
         self.launch = Launch()
         rc, out = self.tap("Use bob@work.io")
         self.assertEqual(out["status"], "started", "the same tap may act once the start failed")
+
+    def test_a_watcher_that_cannot_start_after_the_app_claimed_says_not_known_and_leaves_the_claim(self):
+        # Review on #6929: "Nothing changed" only after a confirmed withdrawal; a claimed request stays the app's.
+        self.post()
+
+        def claimed_then_broken(argv, **kw):
+            os.rename(self.cdir / acc.REQUEST, self.cdir / (acc.CLAIMED % self.request_nonce))
+            raise OSError("no fork")
+        real_write = acc.write_core_request
+
+        def write(cdir, key, nonce, now):
+            self.request_nonce = nonce
+            real_write(cdir, key, nonce, now)
+        self.launch = claimed_then_broken
+        with mock.patch.object(acc, "write_core_request", write):
+            rc, out = self.tap("Use bob@work.io")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "unknown", acc.WATCH_UNKNOWN))
+        self.assertNotIn("Nothing changed", out["say"])
+        self.assertTrue((self.cdir / (acc.CLAIMED % self.request_nonce)).exists(), "the app's claim is left to it")
+        self.launch = Launch()
+        rc, out = self.tap("Use bob@work.io")
+        self.assertEqual(out["say"], acc.ACTED, "the tap stays taken: the switch may be under way")
+
+    def test_a_final_notice_that_could_not_be_posted_keeps_the_receipt(self):
+        # Review on #6929: the receipt is the only record of how the switch ended; it goes only once told.
+        receipt = self.cdir / (acc.RESULT % NONCE)
+        with mock.patch.object(acc, "_post", return_value={"status": "failed", "why": "relay down"}):
+            rc, out, _ = self.watch({"ok": True, "label": "bob@work.io", "verified": True}, claim=True, write_at=5.0)
+        self.assertEqual((out["status"], out["say"]), ("failed", "Now using bob@work.io."))
+        self.assertTrue(receipt.exists(), "kept: the outcome was not told")
+        self.assertEqual(acc.await_core(self.cdir, NONCE, "bob@work.io", sleep=lambda s: None),
+                         ("done", "Now using bob@work.io."), "read again, the same answer")
+        rc, out, _ = self.watch({"ok": True, "label": "bob@work.io", "verified": True}, claim=True, write_at=5.0)
+        self.assertEqual(out["status"], "posted")
+        self.assertFalse(receipt.exists(), "taken once told")
 
     def test_an_answer_the_app_could_not_finish_knowing_is_told_as_not_switched(self):
         rc, out, _ = self.watch({"ok": False, "unknown": True, "error": "the app restarted during the switch"},
@@ -1081,7 +1117,8 @@ class ChoiceRows(Base):
         menu = account_menu(card)
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in menu],
                          [("alice@example.com (current)", True), ("Add account…", False)])
-        self.assertEqual(menu[0]["command"], f"card:account:core:{key_of('acct-a')}")
+        # Review on #6929: the account in use is information on Codex too, as on Claude: no switch command.
+        self.assertNotIn("command", menu[0])
 
     def test_codex_with_one_and_three_other_saved_accounts(self):
         self.signed_in(A)
@@ -1096,8 +1133,8 @@ class ChoiceRows(Base):
                          ["alice@example.com (current)", "bob@work.io", "carol@example.org", "dave@example.com",
                           "Add account…"])
         self.assertEqual([i["reply"] for i in account_menu(card)],
-                         ["Use alice@example.com", "Use bob@work.io", "Use carol@example.org", "Use dave@example.com",
-                          "Add another account"])
+                         ["In use: alice@example.com", "Use bob@work.io", "Use carol@example.org",
+                          "Use dave@example.com", "Add another account"])
         self.assertNotIn("not listed", card["text"])
 
     def test_the_menu_holds_eight_items_and_says_how_many_are_left_out(self):
@@ -1144,6 +1181,9 @@ class ChoiceRows(Base):
         card = self.card()
         rtc = acc.runtime_card()
         for item in account_menu(card):
+            if item.get("disabled"):
+                self.assertNotIn("command", item, "the account in use switches nothing")
+                continue
             cmd = ac.parse_reply(item["command"])
             self.assertEqual((cmd.kind, cmd.target, cmd.confirmed), (acc.KIND, acc.TARGET, False), item)
             self.assertTrue(cmd.verb == acc.ADD or acc.KEY_RE.fullmatch(cmd.verb), item)
@@ -1158,16 +1198,15 @@ class ChoiceRows(Base):
         import issued_cards
         offers = issued_cards.offered(card)
         for item in account_menu(card) + self.runtime_menu(card):
-            self.assertEqual(offers[item["reply"]], item["command"], "each pick's words name one command")
+            self.assertEqual(offers[item["reply"]], item.get("command", ""), "each pick's words name one command")
 
     def test_picks_act_through_the_existing_handlers(self):
         self.signed_in(A)
         self.keep(B)
         self.card()
-        # The account in use (a client that ignores `disabled`): told so, nothing starts.
-        rc, out = self.tap("Use alice@example.com")
-        self.assertEqual(out["status"], "say")
-        self.assertIn("Already using alice@example.com", out["say"])
+        # The account in use (a client that ignores `disabled`): plain words, nothing starts.
+        rc, out = self.tap("In use: alice@example.com")
+        self.assertEqual((rc, out["status"]), (1, ac.WORDS))
         # The runtime in use: the runtime card's handler answers, from the account card's tap.
         rtc = acc.runtime_card()
         with mock.patch.object(rtc, "runtime", lambda: "codex"):

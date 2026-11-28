@@ -111,6 +111,7 @@ SETTLE_TRIES, SETTLE_PAUSE_S = 4, 15
 MENU_ITEMS = ac.LIMITS["menu_items"]
 ADD_ITEM, ADD_WORDS = "Add account…", "Add another account"
 CURRENT_TAG = " (current)"
+IN_USE_WORDS = "In use: "
 ACCOUNT_ROW, RUNTIME_ROW, MENU_LABEL = "Account", "Runs on", "Change"
 # The core runtime card's own commands and words (skills/runtime-switch/scripts/runtime_card.py), so a pick
 # in the "Runs on" row is that card's tap: `reply` hands it to that card's handler.
@@ -140,6 +141,9 @@ UNCLAIMED_S, CLAIMED_GIVE_UP_S, WATCH_POLL_S = 90.0, 900.0, 1.0
 WAITING = "A switch is already waiting for the app on the computer. I'll confirm here when it has finished."
 UNCLAIMED = "The app on the computer didn't pick this up. Nothing changed."
 UNTOLD = "The app on the computer hasn't said how the switch ended. Ask me for the account card to check."
+# The watcher did not start and the request could not be taken back: the app may have it, so nothing is promised.
+WATCH_UNKNOWN = ("I couldn't keep watch on the switch, and the app on the computer may already be making it. "
+                 "Ask me for the account card in a few minutes to see which account the core is on.")
 # graceful-restart.sh's exit codes, as one short reason the owner reads.
 RESTART_REASONS = {3: "the core could not get ready to restart",
                    4: "the core was busy, so the restart was put off",
@@ -573,11 +577,12 @@ def account_items(cur: dict, others: list, names: dict, signed_out: bool = False
         name = names.get(s["key"]) or masked_label(s["label"])
         tag = name[len(masked_label(s["label"])):]   # the " #N" kept whole when the label is cut
         mine = in_use and i == 0
-        # A Claude core's account in use carries no command: only the desktop could act on it.
-        command = "" if mine and cur.get("remote") else ac.reply(KIND, TARGET, s["key"])
+        # The account in use is information: no command, and words no "Use …" pick can share, so a pick whose
+        # cut words would match it never loses its command to it (issued_cards.offered keeps one per text).
         items.append(ac.button(_fit(name, tag, CURRENT_TAG if mine else ""), "reply",
-                               reply=("Use " + name)[: ac.LIMITS["reply"]],
-                               command=command, **({"disabled": True} if mine else {})))
+                               reply=((IN_USE_WORDS if mine else "Use ") + name)[: ac.LIMITS["reply"]],
+                               command="" if mine else ac.reply(KIND, TARGET, s["key"]),
+                               **({"disabled": True} if mine else {})))
     items.append(ac.button(ADD_ITEM, "reply", reply=ADD_WORDS, command=ac.reply(KIND, TARGET, ADD)))
     return items
 
@@ -1017,7 +1022,10 @@ def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, cor
     try:
         pid = start_watch(ws, room, verb, nonce, popen)
     except OSError as e:
-        withdraw_core_request(cdir, nonce)
+        if not withdraw_core_request(cdir, nonce):
+            # Claimed (or answered) already: the request stays for the app and the tap stays taken.
+            audit(ws, headers, key, "unknown:watch_failed", t)
+            return _emit({"status": "unknown", "say": WATCH_UNKNOWN, "why": f"{type(e).__name__}: {e}"}, 1)
         release_tap(ws, tap)
         audit(ws, headers, key, "failed", t)
         return _emit({"status": "failed", "say": "I couldn't start the switch. Nothing changed.",
@@ -1054,14 +1062,14 @@ def told(result: dict, label: str) -> tuple:
 
 
 def await_core(cdir: Path, nonce: str, label: str, *, sleep=time.sleep, clock=time.time) -> tuple:
-    """(state, words): the desktop's answer to request `nonce` in `cdir`. A request still unclaimed after
-    UNCLAIMED_S is withdrawn; a claim unanswered after CLAIMED_GIVE_UP_S is told as not known."""
+    """(state, words): the desktop's answer to request `nonce` in `cdir`, its receipt left in place for the
+    caller to remove once that answer is told. A request still unclaimed after UNCLAIMED_S is withdrawn; a
+    claim unanswered after CLAIMED_GIVE_UP_S is told as not known."""
     result, claim = cdir / (RESULT % nonce), cdir / (CLAIMED % nonce)
     start, seen = clock(), False
     while True:
         answer = _read_json(result)
         if answer.get("nonce") == nonce and isinstance(answer.get("ok"), bool):
-            result.unlink(missing_ok=True)
             return told(answer, label)
         seen = seen or claim.exists()
         waited = clock() - start
@@ -1086,6 +1094,8 @@ def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep,
     for i in range(SETTLE_TRIES):
         out = _post(ws, args.room, body, card, f"account-card:{args.nonce}:outcome", core=core, execute=execute)
         if out["status"] == "posted":
+            # Only a told answer is let go: one not posted keeps its receipt, the record of how the switch ended.
+            (cdir / (RESULT % args.nonce)).unlink(missing_ok=True)
             break
         if i + 1 < SETTLE_TRIES:
             sleep(SETTLE_PAUSE_S)
