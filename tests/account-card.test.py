@@ -41,6 +41,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -533,6 +534,11 @@ def ckey(email: str) -> str:
 
 
 MARKER = {"v": 2, "runtimes": ["claude"], "target": "core"}
+
+
+def live(**kw):
+    """The core's marker as a running desktop keeps it (#1351): MARKER, dated now."""
+    return {**MARKER, "at": int(time.time()), **kw}
 NONCE = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 
@@ -542,7 +548,7 @@ class ClaudeCoreSwitch(Base):
 
     def setUp(self):
         super().setUp()
-        self.mark(MARKER)
+        self.mark(live())
         index = self.app / "accounts" / "claude" / "index.json"
         index.parent.mkdir(parents=True)
         index.write_text(json.dumps({ckey("susan@example.com"): "susan@example.com (max)",
@@ -569,11 +575,13 @@ class ClaudeCoreSwitch(Base):
         self.assertNotIn("(pro)", json.dumps(card))
 
     def test_without_the_cores_marker_the_card_is_as_before(self):
-        for body in (None, "not json", {**MARKER, "v": 1}, {**MARKER, "v": True}, {**MARKER, "v": "2"},
-                     {**MARKER, "runtimes": ["codex"]}, {**MARKER, "runtimes": "claude"},
-                     {"v": 2, "runtimes": ["claude", "codex"]}, {**MARKER, "target": "worker"}):
+        t = int(time.time())
+        for body in (None, "not json", live(v=1), live(v=True), live(v="2"),
+                     live(runtimes=["codex"]), live(runtimes="claude"),
+                     {"v": 2, "runtimes": ["claude", "codex"], "at": t}, live(target="worker"),
+                     MARKER, live(at=t - 301), live(at=t + 31), live(at=float(t)), live(at=str(t)), live(at=True)):
             with self.subTest(body=body):
-                self.mark(MARKER)
+                self.mark(live())
                 # A card from while the desktop watched; its marker then gone or wrong.
                 self.run_(["post", "--room", DM, "--reply-to", f"$ask-{len(self.outputs)}"])
                 event = f"$card{len(self.fake.calls)}"
