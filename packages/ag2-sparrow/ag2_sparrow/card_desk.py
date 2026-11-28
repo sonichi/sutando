@@ -137,6 +137,8 @@ class Desk:
                 raise TapPending("the tapped card %s is posted but not recorded yet" % event)
             self.pause(PENDING_POLL_S)
             self.absorbed()
+        # The queue may have cleared after the last absorb: its record is on disk, maybe not yet in the ledger.
+        self.absorbed()
         return connector_cards.click(sent, said, self.root)
 
     def absorbed(self) -> None:

@@ -288,6 +288,25 @@ class ConnectorCards(unittest.TestCase):
         # A tap on an id that is not the posted card is still refused once the card is recorded: waited for, never trusted.
         self.assertEqual(self.desk(pause).judged(self.answer_tap("$other"), "Undo").verdict, ac.FORGED)
 
+    def test_a_tap_whose_card_is_recorded_between_the_last_absorb_and_the_queue_check_acts(self):
+        # Review on #6925: the bridge posts and removes the queue entry after the desk's absorb but before its
+        # queue check; the record is on disk, not in the ledger, and the tap must still be judged on it.
+        ac, _ = cc._core()
+        self.below_answer()
+        poster, real, handed = self.poster({"ok": True, "event_id": "$answer1"}), cc.in_flight, []
+
+        def in_flight(*a):
+            if not handed:
+                handed.append(poster.sweep())       # the handoff: posted, recorded, dequeued, right here
+            return real(*a)
+        with mock.patch.object(cc, "in_flight", in_flight):
+            verdict = self.desk(lambda s: self.fail("the queue is clear: no wait")).judged(self.answer_tap(), "Undo")
+        self.assertEqual(handed, [1])
+        self.assertEqual(verdict.verdict, ac.COMMAND)
+        with mock.patch.object(cc, "in_flight", lambda *a: False):
+            self.assertEqual(self.desk(lambda s: None).judged(self.answer_tap("$other"), "Undo").verdict, ac.FORGED,
+                             "still checked against the record: another event is refused")
+
     def test_a_tap_after_a_lost_send_answer_is_held_until_the_resend_records_it_and_never_acts_twice(self):
         # Review on #6925: the send went through but its answer was lost; the card is sent again under its
         # key (one message at the server), and a tap on it meanwhile waits for that record.
