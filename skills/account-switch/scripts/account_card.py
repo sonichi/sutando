@@ -138,6 +138,8 @@ CLAIMED, RESULT = ".ag2-switch-claimed-%s.json", ".ag2-switch-result-%s.json"
 CLAUDE_SUB = ("accounts", "claude", "index.json")
 NONCE_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
 UNCLAIMED_S, CLAIMED_GIVE_UP_S, WATCH_POLL_S = 90.0, 900.0, 1.0
+# After "not known": the watch goes on this long, slower, so an answer the app gives late is still told.
+LATE_WATCH_S, LATE_POLL_S = 3600.0, 5.0
 WAITING = "A switch is already waiting for the app on the computer. I'll confirm here when it has finished."
 UNCLAIMED = "The app on the computer didn't pick this up. Nothing changed."
 UNTOLD = "The app on the computer hasn't said how the switch ended. Ask me for the account card to check."
@@ -1065,11 +1067,11 @@ def await_core(cdir: Path, nonce: str, label: str, *, sleep=time.sleep, clock=ti
     """(state, words): the desktop's answer to request `nonce` in `cdir`, its receipt left in place for the
     caller to remove once that answer is told. A request still unclaimed after UNCLAIMED_S is withdrawn; a
     claim unanswered after CLAIMED_GIVE_UP_S is told as not known."""
-    result, claim = cdir / (RESULT % nonce), cdir / (CLAIMED % nonce)
+    claim = cdir / (CLAIMED % nonce)
     start, seen = clock(), False
     while True:
-        answer = _read_json(result)
-        if answer.get("nonce") == nonce and isinstance(answer.get("ok"), bool):
+        answer = receipt(cdir, nonce)
+        if answer:
             return told(answer, label)
         seen = seen or claim.exists()
         waited = clock() - start
@@ -1082,24 +1084,59 @@ def await_core(cdir: Path, nonce: str, label: str, *, sleep=time.sleep, clock=ti
         sleep(WATCH_POLL_S)
 
 
+def receipt(cdir: Path, nonce: str) -> dict:
+    """The desktop's answer to request `nonce`, {} while there is none of the contract's shape."""
+    answer = _read_json(cdir / (RESULT % nonce))
+    return answer if answer.get("nonce") == nonce and isinstance(answer.get("ok"), bool) else {}
+
+
+def _tell(ws: Path, room: str, state: str, words: str, op: str, *, core, execute, sleep) -> dict:
+    status = {"done": "Switched", "info": "Switched" if words != UNTOLD else "Not known"}.get(state, "Not switched")
+    body, card = notice_card(state, status, words)
+    out = {"status": "failed"}
+    for i in range(SETTLE_TRIES):
+        out = _post(ws, room, body, card, op, core=core, execute=execute)
+        if out["status"] == "posted" or i + 1 == SETTLE_TRIES:
+            return out
+        sleep(SETTLE_PAUSE_S)
+    return out
+
+
 def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time) -> int:
     cdir = claude_core_dir()
     if cdir is None:
         return _emit({"status": "refused", "why": "the core's Claude folder is not known"}, 2)
     label = shown_names(claude_saved()).get(args.key) or "that account"
+    path = cdir / (RESULT % args.nonce)
     state, words = await_core(cdir, args.nonce, label, sleep=sleep, clock=clock)
-    status = {"done": "Switched", "info": "Switched" if words != UNTOLD else "Not known"}.get(state, "Not switched")
-    body, card = notice_card(state, status, words)
-    out = {"status": "failed"}
-    for i in range(SETTLE_TRIES):
-        out = _post(ws, args.room, body, card, f"account-card:{args.nonce}:outcome", core=core, execute=execute)
-        if out["status"] == "posted":
-            # Only a told answer is let go: one not posted keeps its receipt, the record of how the switch ended.
-            (cdir / (RESULT % args.nonce)).unlink(missing_ok=True)
-            break
-        if i + 1 < SETTLE_TRIES:
-            sleep(SETTLE_PAUSE_S)
-    return _emit({**out, "outcome": state, "say": words}, 0 if state == "done" else 1)
+    told_from = receipt(cdir, args.nonce) if words not in (UNTOLD, UNCLAIMED) else {}
+    out = _tell(ws, args.room, state, words, f"account-card:{args.nonce}:outcome", core=core, execute=execute,
+                sleep=sleep)
+    if out["status"] == "posted" and told_from and receipt(cdir, args.nonce) == told_from:
+        # Only the receipt this notice told is let go; one not told yet stays, the record of how the switch ended.
+        path.unlink(missing_ok=True)
+    result = {**out, "outcome": state, "say": words}
+    if words == UNTOLD:
+        late = late_answer(cdir, args.nonce, label, sleep=sleep, clock=clock)
+        if late:
+            state, words = late[0], f"After all: {late[1]}"
+            lout = _tell(ws, args.room, state, words, f"account-card:{args.nonce}:late", core=core, execute=execute,
+                         sleep=sleep)
+            if lout["status"] == "posted":
+                path.unlink(missing_ok=True)
+            result.update(late={**lout, "outcome": state, "say": words})
+    return _emit(result, 0 if state == "done" else 1)
+
+
+def late_answer(cdir: Path, nonce: str, label: str, *, sleep=time.sleep, clock=time.time) -> tuple:
+    """(state, words) of an answer the desktop gives within LATE_WATCH_S after "not known"; () for none."""
+    start = clock()
+    while clock() - start < LATE_WATCH_S:
+        answer = receipt(cdir, nonce)
+        if answer:
+            return told(answer, label)
+        sleep(LATE_POLL_S)
+    return ()
 
 
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────

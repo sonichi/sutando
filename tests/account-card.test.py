@@ -708,6 +708,35 @@ class ClaudeCoreSwitch(Base):
         self.assertEqual((out["outcome"], out["say"]), ("info", acc.UNTOLD))
         self.assertTrue((self.cdir / (acc.CLAIMED % NONCE)).exists(), "only the desktop removes its claim")
 
+    def test_a_receipt_written_while_not_known_is_posted_is_told_after_all_and_only_then_taken(self):
+        # Review on #6929: the "not known" notice said nothing of a receipt that came during its post, so that
+        # post must not remove it; the late answer is told, and taken only once told.
+        receipt = self.cdir / (acc.RESULT % NONCE)
+        real, seen = acc._post, []
+
+        def post(ws, room, body, card, op, **kw):
+            seen.append((card["text"], receipt.exists()))
+            if op.endswith(":outcome"):
+                receipt.write_text(json.dumps({"v": 2, "nonce": NONCE, "ok": True, "label": "bob@work.io",
+                                               "verified": True}))
+            return real(ws, room, body, card, op, **kw)
+        with mock.patch.object(acc, "_post", post):
+            rc, out, _ = self.watch(claim=True)
+        self.assertEqual(out["say"], acc.UNTOLD)
+        self.assertEqual(seen, [(acc.UNTOLD, False), ("After all: Now using bob@work.io.", True)])
+        self.assertEqual((out["late"]["status"], rc), ("posted", 0))
+        self.assertFalse(receipt.exists(), "taken once its own outcome was told")
+
+    def test_a_receipt_after_not_known_is_told_after_all(self):
+        rc, out, waited = self.watch({"ok": False, "error": "the sign-in was refused"}, claim=True,
+                                     write_at=acc.CLAIMED_GIVE_UP_S + 120)
+        self.assertEqual(out["say"], acc.UNTOLD)
+        self.assertEqual(out["late"]["say"], "After all: Could not switch: the sign-in was refused")
+        self.assertEqual([c["text"] for c in self.fake.cards()][-2:],
+                         [acc.UNTOLD, "After all: Could not switch: the sign-in was refused"])
+        self.assertFalse((self.cdir / (acc.RESULT % NONCE)).exists())
+        self.assertLess(waited, acc.CLAIMED_GIVE_UP_S + acc.LATE_WATCH_S)
+
     def test_a_withdraw_leaves_a_newer_request_alone(self):
         acc.write_core_request(self.cdir, ckey("bob@work.io"), "other-nonce-1", 100.0)
         self.assertFalse(acc.withdraw_core_request(self.cdir, NONCE))
