@@ -497,7 +497,9 @@ class CardWords(unittest.TestCase):
                              ("which model do you use", {"model"}), ("what's your current model?", {"model"}),
                              ("what LLM are you running on", {"model"}), ("你是什么模型", {"model"}),
                              ("你的模型是什么", {"model"}), ("你的邮箱是什么", {"account"}), ("额度还剩多少", {"account"}),
-                             ("which email are you on, and what model are you using?", {"account", "model"})):
+                             ("which email are you on, and what model are you using?", {"account", "model"}),
+                             ("@cc-agent 告诉我你的邮箱", {"account"}), ("你用的什么套餐", {"account"}),
+                             ("@cc-agent, what's your email? I need it for the onboarding doc, thanks!", {"account"})):
             self.assertEqual(card_words.owner_only_kinds(words), kinds, words)
 
     def test_other_words_are_not(self):
@@ -505,7 +507,13 @@ class CardWords(unittest.TestCase):
                       "can you email me the report", "which model is best for coding", "what model of iPhone do I have?",
                       "what's your plan for today?", "what's your account of what happened?", "how much of my quota is left",
                       "how much usage is left on the GCP project", "which model should you use for this",
-                      "我的账号余额还剩多少", "reply to the email from Bob", "", None):
+                      "我的账号余额还剩多少", "reply to the email from Bob", "", None,
+                      # 11-28: work for the model that names the account card, the plan or the model.
+                      "你检查一下账号切换卡片，看 model 卡片是否也有同样问题", "你那边账号卡片修好了吗",
+                      "tell me what your account card shows", "你来接一下：\n你的邮箱是什么",
+                      "please fix the account card in rooms today. " * 3 + "What's your email?",
+                      "fix the room card, then the bell and then the panel and then the sidebar, and after that "
+                      "tell me what's your email"):
             self.assertEqual(card_words.owner_only_kinds(words), frozenset(), words)
 
     def test_tiers(self):

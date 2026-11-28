@@ -24,6 +24,26 @@ ASK_OWNER_ZH = "请问我的主人。"
 
 CJK = re.compile(r"[㐀-鿿]")
 PICK_MAX = 80
+# An ask is one line, its question in a first sentence of <= ASK_MAX; LINE_MAX leaves one sentence of why
+# (117 in the tests). Longer or multi-line is work for the model (11-28: a PM bot's assignment naming 账号卡片).
+ASK_MAX, LINE_MAX = 80, 160
+_MENTIONS = re.compile(r"^(?:@[\w.\-:]+[\s,，:：]*)+")
+_SENTENCE = re.compile(r"[.?!](?=\s)|[。？！]")
+
+
+def bare(text) -> str:
+    """The sender's words, curly quote made plain, with the leading @mention(s) of the agent dropped."""
+    return _MENTIONS.sub("", (text or "").replace("’", "'").strip()).strip()
+
+
+def lead(text) -> str:
+    """The first sentence of a one-line message short enough to be an ask about this agent, '' otherwise."""
+    said = bare(text)
+    if not said or "\n" in said or len(said) > LINE_MAX:
+        return ""
+    end = _SENTENCE.search(said)
+    first = said[:end.end()] if end else said
+    return first if len(first) <= ASK_MAX else ""
 
 
 def is_zh(words) -> bool:
@@ -82,7 +102,7 @@ def names_a_pick(text) -> bool:
 # the plan, the usage left) or its model. Each needs the agent ("you", "你") or a remaining-usage phrase.
 _Q = r"(?:what|which|whose|what's|whats|tell me|share|show me|give me)"
 _ACCOUNT_NOUN = (r"(?:accounts?|e-?mails?(?:\s+address(?:es)?)?|subscriptions?|billing|login|plan\s+tier|"
-                 r"usage(?:\s+limits?)?|quotas?|credits?|rate\s+limits?)")
+                 r"usage(?:\s+limits?)?|quotas?|credits?|rate\s+limits?)(?!\s+cards?\b)")     # the account card: a feature
 _ACCOUNT_EN = re.compile(
     r"\b" + _Q + r"\b[^.?!\n]{0,25}\b(?:your|ur)\s+(?:\w+\s+){0,2}?" + _ACCOUNT_NOUN + r"(?!\s+(?:of|for)\b)(?![\w-])"
     r"|\b(?:what|which)\s+(?:\w+\s+)?(?:accounts?|e-?mail(?:\s+address)?|plan|subscription|tier)\s+"
@@ -100,10 +120,13 @@ _ACCOUNT_EN = re.compile(
 # Someone else's usage or account ("how much of my quota is left", "usage left on the GCP project").
 _FOREIGN = re.compile(r"\b(?:my|our|their|his|her|mine)\b|\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
+_NOUN_ZH = r"(?:账号|账户|帐号|帐户|邮箱|套餐|订阅|额度|用量|配额|余额|plan|email|quota|usage)(?!\s*(?:卡片|卡|card))"
+# Asked ("你的邮箱是什么", "你用的什么套餐") or asked for ("告诉我你的邮箱"); "你检查一下账号切换" is a task.
 _ACCOUNT_ZH = re.compile(
-    r"(?:你|您)[^。？?！!，,]{0,10}(?:账号|账户|帐号|帐户|邮箱|套餐|订阅|额度|用量|配额|余额|plan|email|quota|usage)"
-    r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?|$))"
-    r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)", re.I)
+    r"(?:你|您)[^。？?！!，,]{0,10}" + _NOUN_ZH + r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?))"
+    r"|(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|哪|啥|多少)[^。？?！!，,]{0,4}" + _NOUN_ZH
+    + r"|(?:告诉我|说说|说一下|发给我|发我|给我看看|给我看|给我)[^。？?！!，,]{0,4}(?:你|您)[^。？?！!，,]{0,6}" + _NOUN_ZH
+    + r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)", re.I)
 _MODEL_EN = re.compile(
     r"\b(?:what|which)\s+(?:\w+\s+){0,2}?(?:models?|llms?)\s+(?:(?:are|r)\s+(?:you|u)|(?:do|does|did)\s+(?:you|u)\s+"
     r"(?:use|run|have)|(?:is|'s)\s+(?:powering|behind|running)\s+(?:you|u|this\s+agent))\b"
@@ -118,10 +141,10 @@ _MINE_ZH = re.compile(r"我的|我们的")
 
 
 def owner_only_kinds(text) -> frozenset:
-    """{"account"} / {"model"} / both, when a message of any length asks about this agent's account
+    """{"account"} / {"model"} / both, when a one-line message (`lead`) asks about this agent's account
     (signed-in user, email, plan, usage) or its model; empty for anything else ("email me the report",
-    "what's the usage of this API", "which model is best for coding")."""
-    said = (text or "").replace("’", "'").strip()
+    "what's the usage of this API", "which model is best for coding", a multi-line work assignment)."""
+    said = lead(text)
     if not said:
         return frozenset()
     kinds = set()
