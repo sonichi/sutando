@@ -10,7 +10,7 @@ same with no rate-limit window; `[[limit-words]]` fails it on another error whos
 `[[noaccess]]` fails a turn that names no model as one the account cannot run; `[[fail]]` fails it on another error. A refused turn ends with no item, unless `[[worked]]` is there too: then a
 reasoning item and part of a reply come first.
 
-`thread/resume` fails for a thread id starting `stale-`, never answers for `hang-`, and fails for `nomcp-` only
+`thread/resume` fails for a thread id starting `stale-`, never answers for `hang-` (nor for `mcphang-` while the config adds mcp_servers), and fails for `nomcp-` only
 when its config adds `mcp_servers` (a runtime refusing that override at resume). `[[toolcall]]` records an
 ag2-space tool call and its result on the turn's thread; `[[history]]` echoes the thread's id and recorded items.
 
@@ -169,6 +169,8 @@ for line in sys.stdin:
         if meth == "thread/resume" and tid.startswith("nomcp-") and (p.get("config") or {}).get("mcp_servers"):
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "invalid config: mcp_servers"}})
             continue
+        if meth == "thread/resume" and tid.startswith("mcphang-") and (p.get("config") or {}).get("mcp_servers"):
+            continue   # never answers while the config adds mcp_servers
         if meth == "thread/resume" and tid.startswith("hang-"):
             continue   # never answers: the client's timeout must fall back
         THREADS[tid] = {"cwd": p.get("cwd", "/"), "params": p, "emptied": THREADS.get(tid, {}).get("emptied"),

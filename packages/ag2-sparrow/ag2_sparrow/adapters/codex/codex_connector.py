@@ -63,6 +63,22 @@ ROOM_TOOLS = mcp_auth.OWNER_TOOLS
 ROOM_TOOLS_STARTUP_S = 30       # the proxy discovers and mints before it lists; Codex's default (10 s) is tight
 
 
+# How this connector's turn_policy serves an attested collaborator (None: refused), read once at import.
+COLLABORATOR_TURN = turn_policy({"access_tier": "team", "collaborator": "true"}, allow_non_owner=True).capabilities
+
+
+def grant_protected(args, caps=COLLABORATOR_TURN):
+    """(True, '') when no collaborator turn can write the per-turn grant: attested collaborators are served on
+    no writable turn (refused, or run read-only). Else (False, why): workspace-write's full write scope (cwd,
+    /tmp, TMPDIR, config writable_roots) is not provable, and danger-full-access writes anywhere."""
+    if caps is None:
+        return True, ""
+    sandbox = getattr(args, "sandbox", None) if caps.writes else NON_OWNER_SANDBOX
+    if sandbox == "read-only":
+        return True, ""
+    return False, "attested collaborators run with --sandbox %s, which can write the grant" % (sandbox,)
+
+
 class IntegrationsUnknown(RuntimeError):
     """The effective config could not be read, so a turn without integrations is not started."""
 
@@ -486,6 +502,9 @@ class Connector:
         self.live = {}            # channel key -> owner thread id open on the current server
         self.launches = {}        # thread id -> its ag2-space server's launch id, which a turn's grant must name
         self.owner_only_keys = set()
+        self.room_tools_ok, why = grant_protected(args)    # decided once: a turn never re-decides it
+        if not self.room_tools_ok and getattr(args, "mcp_proxy_command", None):
+            log("ag2-space MCP tools off for this run:", why)
         self.scratch_cwd = None
         self.declined = []
         self.turn_id = None       # the turn now running, once turn/start has named it
@@ -780,7 +799,7 @@ class Connector:
         turn without integrations, without --mcp-proxy-command or the agent's own token file, when the token
         exchange fails, or when the effective config already names a server `ag2-space` (an override would merge
         into it, never replace it). The relay token is in none of it: the proxy reads a 0600 descriptor."""
-        if not caps.integrations:
+        if not caps.integrations or not self.room_tools_ok:
             return {}
         proxy, token_file = getattr(self.args, "mcp_proxy_command", None), getattr(self.args, "token_env_file", None)
         if not proxy:
@@ -829,7 +848,8 @@ class Connector:
         integrations and is the owner's; else any grant is retired. True when written. A collaborator's turn gets
         none until the room tools enforce its rooms and actions downstream (review on #6915)."""
         state = getattr(self.args, "state", None)
-        launch = self.launches.get(self.thread_id) if caps.integrations and tier == "owner" and state else None
+        launch = self.launches.get(self.thread_id) if (caps.integrations and tier == "owner" and state
+                                                       and self.room_tools_ok) else None
         if not launch:
             if state:
                 mcp_stdio.retire_grant(state)
@@ -845,11 +865,11 @@ class Connector:
             try:
                 return self.rpc.request("thread/resume", dict(params, config=tools),
                                         timeout=self.args.turn_timeout), tools
-            except RuntimeError as e:
+            except (RuntimeError, TimeoutError) as e:
                 if "server pipe closed" in str(e):
                     raise
-                log("thread/resume with the ag2-space MCP tools refused (%s); resuming the same thread without them"
-                    % str(e)[:200])
+                log("thread/resume with the ag2-space MCP tools refused or timed out (%s); resuming the same thread "
+                    "without them" % str(e)[:200])
         return self.rpc.request("thread/resume", params, timeout=self.args.turn_timeout), {}
 
     def start_thread(self, caps, ephemeral, tools=None):

@@ -240,6 +240,16 @@ class RoomToolsTest(World, unittest.TestCase):
         self.assertNotIn("starting a new thread", err)
         self.assertEqual(self.grants, [None], "a thread without the tools gets no grant")
 
+    def test_a_resume_that_times_out_with_the_tools_keeps_the_same_conversation_without_them(self):
+        self.save_thread("mcphang-0001")    # the stub never answers this resume while the config adds mcp_servers
+        write_task(self.work, "task-chat-1", "[[config]] owner", **DM)
+        err = self.serve(1, "--turn-timeout", "1")
+        self.assertTrue(result(self.work, "task-chat-1").rstrip().endswith(" config=null"), "runs without the tools")
+        saved = (self.work / "state" / "threads" / cc.channel_key(DM["channel"])).read_text().split()[0]
+        self.assertEqual(saved, "mcphang-0001", "the same conversation is kept after the timeout")
+        self.assertIn("refused or timed out", err)
+        self.assertNotIn("starting a new thread", err)
+
     def test_a_resume_refused_with_and_without_the_tools_falls_back_to_a_new_thread(self):
         self.save_thread("stale-0001")
         write_task(self.work, "task-chat-1", "[[config]] owner", **DM)
@@ -285,6 +295,34 @@ class RoomToolsTest(World, unittest.TestCase):
         self.assertTrue(result(self.work, "task-chat-2").rstrip().endswith(" config=null"))
         self.assertIn("no --token-env-file", err)
         self.assertEqual(self.runs, [])
+
+    def test_tools_only_when_no_collaborator_turn_can_write_the_grant(self):
+        """A writable collaborator sandbox (workspace-write: its full write scope is not provable) turns them off."""
+        for i, sandbox in enumerate(("danger-full-access", "workspace-write")):
+            self.runs, self.grants, self.prompts = [], [], []
+            write_task(self.work, "task-chat-%d" % i, "[[config]] owner", channel="!dm%d:s.space" % i, kind="dm")
+            err = self.serve(1, "--sandbox", sandbox)
+            self.assertTrue(result(self.work, "task-chat-%d" % i).rstrip().endswith(" config=null"), sandbox)
+            self.assertEqual(err.count("ag2-space MCP tools off for this run"), 1, sandbox)
+            self.assertIn("--sandbox %s" % sandbox, err)
+            self.assertEqual((self.runs, self.grants), ([], [None]), "no exchange, no grant")
+            self.assertNotIn(mcp_stdio.ROOM_TOOLS_HINT, self.prompts[0])
+        write_task(self.work, "task-chat-ro", "[[config]] owner", **DM)
+        err = self.serve(1, "--sandbox", "read-only")
+        self.assertIn("ag2-space", json.dumps(config_of(result(self.work, "task-chat-ro"))))
+        self.assertNotIn("tools off for this run", err)
+
+    def test_the_predicate_trusts_only_a_read_only_or_refused_collaborator_turn(self):
+        args = lambda sandbox: mock.Mock(sandbox=sandbox)  # noqa: E731
+        self.assertEqual(cc.grant_protected(args("read-only")), (True, ""))
+        for sandbox in ("workspace-write", "danger-full-access", None, "something-new"):
+            ok, why = cc.grant_protected(args(sandbox))
+            self.assertFalse(ok, sandbox)
+            self.assertIn(str(sandbox), why)
+        self.assertEqual(cc.grant_protected(args("danger-full-access"), None), (True, ""), "collaborators refused")
+        read_only = task_io.COLLABORATOR_CAPABILITIES._replace(writes=False)
+        self.assertEqual(cc.grant_protected(args("danger-full-access"), read_only), (True, ""))
+        self.assertEqual(cc.COLLABORATOR_TURN, task_io.COLLABORATOR_CAPABILITIES, "this connector serves them")
 
     def test_a_failed_exchange_runs_the_turn_without_the_tools(self):
         self.desc = dict(self.desc, env_file="/other/agent.env")    # not the agent's own token file
@@ -360,6 +398,15 @@ class RoomToolsUnitTest(World, unittest.TestCase):
         self.assertFalse(c.grant_room_tools(restricted, "guest"))
         self.assertFalse((Path(c.args.state) / mcp_stdio.GRANT_NAME).exists(), "a turn without integrations retires it")
         c.args.state = None
+        self.assertFalse(c.grant_room_tools(task_io.OWNER_CAPABILITIES, "owner"))
+
+    def test_a_run_whose_collaborators_can_write_the_grant_offers_and_grants_nothing(self):
+        c, calls = self.connector({"config/read": {"config": {"mcp_servers": {}}}}, "--sandbox", "workspace-write")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(c.room_tools(task_io.OWNER_CAPABILITIES, "/w"), {})
+        self.assertEqual((calls, self.runs), ([], []), "no config read, no exchange")
+        c.thread_id = "th-1"
+        c.bind_launch(self.tools)
         self.assertFalse(c.grant_room_tools(task_io.OWNER_CAPABILITIES, "owner"))
 
     def test_a_thread_start_refused_with_the_tools_starts_without_them(self):

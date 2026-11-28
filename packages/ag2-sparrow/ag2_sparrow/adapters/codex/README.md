@@ -196,6 +196,10 @@ With `--mcp-proxy-command` and the agent's own `--token-env-file`, the owner's D
 room tools: the desktop's stdio proxy under the name shim, acting as the agent. They, and every tool result,
 live only on a thread no collaborator's turn is ever routed to:
 
+- Only in a run where no collaborator turn can write the grant (`grant_protected`, decided once at start):
+  attested collaborators are refused or run `read-only` (the default `--sandbox`). With `--sandbox
+  workspace-write` (its whole write scope, /tmp, TMPDIR and config `writable_roots` included, is not provable)
+  or `danger-full-access`, the run logs one "tools off" line and gets no entry, exchange, grant or hint.
 - Tools are attached only when an owner turn (`turn_policy`'s `owner_dm`) arrives with `channel_kind: dm` in
   the attested headers, and the channel's thread is `owner-only`. A new DM thread is written `owner-only`, so
   a collaborator turn in that channel gets `<key>.shared` instead.
