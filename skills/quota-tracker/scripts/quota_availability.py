@@ -45,6 +45,9 @@ points_at_credential_proxy = _authority.points_at_credential_proxy
 resolve_available = _authority.resolve_available
 availability_decision = _authority.availability_decision
 trusted_record = _authority.trusted_record
+account_display = _authority.account_display
+account_rows = _authority.account_rows
 
 __all__ = ["PROXY_PORT", "PROXY_SCHEME", "PROXY_HOSTS", "points_at_credential_proxy",
-           "resolve_available", "availability_decision", "trusted_record"]
+           "resolve_available", "availability_decision", "trusted_record",
+           "account_display", "account_rows"]

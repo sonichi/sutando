@@ -44,6 +44,12 @@ What it gives up compared with the proxy:
 - nothing for API-key, Bedrock or Vertex logins (Claude Code sends no `rate_limits` there);
 - a refresh only when a session on that login gets a reply; between replies the record ages and goes stale as usual.
 
+## Which account a record is
+
+A record's `account` is an opaque digest (status line) or its `acct_` label (proxy), which is what decisions match on. Beside it each record carries `identity`: `email`, `organization`, `organization_type`, `organization_role` (each only when the CLI's `oauthAccount` has it) and `label`, the text to show a person. The label is `<email> · <organisation name>`; without an organisation name it uses a short form of the organisation id (`<email> · org 1a2b3c4d`), so two organisations under one sign-in address never share a label. One function owns the rule, `account_identity` in `src/claude_account.py`; `src/quota_record.py` stamps it on the live record and on that login's entry under `accounts`, and the proxy stamps the same fields by the same rule (both run `tests/fixtures/account-identity.parity.json`). Only those identity fields are read; no token is.
+
+A record written before identities existed has no `identity`: it stays valid, reads as `unnamed`, and is named the next time its own login writes. No name is guessed for it. People are shown `<label> (acct_xxxxxx)` (`quota_availability.account_display`): in `read-quota.py` (`Account:` line, `account_name` in `--json`, one line per login with `--accounts`), on the dashboard's quota tile, and in the status line recorder's own short line. The digest, the `acct_` label and what `record_for_account` matches on are unchanged, and the `quota_status.v1` block sent to s.space still carries no identity.
+
 ## Sessions call Anthropic directly
 
 This is the default after upgrading, for new and existing installs alike, and there is no fallback to the proxy. A session that worked through the proxy may have no login of its own, because the proxy injected the credential. If so, you are asked to sign in: health-check's `claude-sign-in` row fails, naming the config dir, and your DM gets one message a day until it is signed in. The message carries the exact command to run in a terminal on this computer, for example:
@@ -150,6 +156,7 @@ Or add to your voice agent's launchd plist:
 python3 "$SKILL_DIR/scripts/read-quota.py"           # human readable
 python3 "$SKILL_DIR/scripts/read-quota.py" --json     # machine readable
 python3 "$SKILL_DIR/scripts/read-quota.py" --gate     # exit 1 if exhausted, not routed, OR stale
+python3 "$SKILL_DIR/scripts/read-quota.py" --accounts # every recorded login, named by email and organisation
 ```
 
 ## Requirements

@@ -509,7 +509,9 @@ or refused core turn. Read `<workspace>/state/quota-state.json` (written by the 
 `resets_at_5h` / `resets_at_7d` (ISO times), `last_checked` (ISO). A `last_checked` older than
 6 hours, or no file, means the quota is **unknown**: say so, do not quote stale numbers.
 `python3 skills/quota-tracker/scripts/read-quota.py` prints the same with remaining percentages and
-`--gate` exits non-zero when the core is not routed through the proxy or the state is stale. A
+`--gate` exits non-zero when the core is not routed through the proxy or the state is stale. Its
+`Account:` line names the login and organisation the numbers are for, and `--accounts` lists every
+recorded login that way, so two organisations under one sign-in address are told apart. A
 core paused on "usage limit reached" resumes on its own at `resets_at_5h`; switching to a smaller
 model (above) is the way to keep going before then. A core that died on a limit is not relaunched
 until the reset (or a backoff of 5 to 60 minutes when none is given), and the owner gets one DM

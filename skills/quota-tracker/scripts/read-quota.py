@@ -6,6 +6,7 @@ Usage:
   python3 read-quota.py              # human readable
   python3 read-quota.py --json       # machine readable
   python3 read-quota.py --gate       # exit 1 if exhausted, not routed, OR stale
+  python3 read-quota.py --accounts   # every recorded login, named by email and organisation
 
 Burn-rate tracking (closes #1087):
   On each human/json read, tracks per-5min utilization delta via an EWMA
@@ -46,6 +47,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from quota_availability import (  # noqa: E402
     PROXY_PORT as _PROXY_PORT,
     PROXY_SCHEME as _PROXY_SCHEME,
+    account_display,
+    account_rows,
     availability_decision,
     points_at_credential_proxy,
     trusted_record,
@@ -257,8 +260,29 @@ def resolve_available(status: str, proxy_available) -> bool:
     return _resolve_available(status, proxy_available)
 
 
+def _row_line(display: str, entry: dict, live: bool) -> str:
+    def pct(short: str) -> str:
+        used = entry.get(f"utilization_{short}")
+        ok = isinstance(used, (int, float)) and not isinstance(used, bool)
+        return f"{short} {int(used * 100)}%" if ok else f"{short} ?"
+    checked = entry.get("last_checked") if isinstance(entry.get("last_checked"), str) else "never"
+    return f"{'*' if live else ' '} {display}: {pct('5h')}, {pct('7d')} used, checked {checked}"
+
+
+def print_accounts(data: dict) -> None:
+    """One line per account the record holds; `*` marks the core's. Display only, nothing gated."""
+    rows = account_rows(data)
+    for display, entry, live in rows:
+        print(_row_line(display, entry, live))
+    if not rows:
+        print("No account recorded.")
+
+
 def main():
     data = json.loads(QUOTA_FILE.read_text())
+    if "--accounts" in sys.argv:
+        print_accounts(data)
+        return
     if trusted_record(data) is None:
         print("quota-state.json holds another login's status line record, not this core's. Nothing guessed.")
         sys.exit(1)
@@ -311,6 +335,7 @@ def main():
         # Three unavailable states, three different remedies; not-routed outranks
         # stale because a foreign file's age says nothing about this session.
         "unavailable_reason": decision["unavailable_reason"],
+        "account_name": account_display(data),
     }
 
     if reset_5h:
@@ -366,6 +391,7 @@ def main():
     elif stale:
         hrs = age_s / 3600
         print(f"⚠ STALE: quota state is {hrs:.1f}h old — proxy not feeding it; numbers below are historical, not current")
+    print(f"Account: {result['account_name']}")
     print(f"Status: {status}")
     print(f"5h window: {int(util_5h * 100)}% used, {result['remaining_5h_pct']}% remaining")
     if reset_5h:
