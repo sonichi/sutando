@@ -1095,6 +1095,11 @@ class EmailCodeTest(Home, unittest.TestCase):
         meta = detached_login.read_json(r.dir / "meta.json")
         connector_cards._write_text(self.bridge.joinpath(*connector_cards.THEN_RESULTS) / connector_cards.queue_id(*dl.email_key(meta)), word)
 
+    def test_a_poll_with_no_sign_in_takes_no_lock(self):
+        r = self.remote()
+        self.assertEqual(r.email_line(), "")
+        self.assertFalse(r.dir.parent.joinpath(r.dir.name + ".lock").exists(), "an idle poll leaves no lock file")
+
     def test_only_the_first_code_card_asks_the_bridge_and_names_no_recipient(self):
         r = self.add()
         meta = detached_login.read_json(r.dir / "meta.json")

@@ -674,6 +674,8 @@ class Remote:
     def email_line(self) -> str:
         """Once the bridge has left the email's result word for this sign-in's code card, note it, and for a word
         in EMAIL_LINES add its line to that card in place. The word, '' while there is none."""
+        if not (self.dir / "meta.json").exists():
+            return ""       # asked on every poll, like over(): no lock taken while no sign-in is open
         with locked(self.dir):
             meta = read_json(self.dir / "meta.json")
             if meta.get("phase") != CODE_PHASE or "emailed" in meta or not meta.get("id") or not meta.get("edit"):
