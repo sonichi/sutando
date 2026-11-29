@@ -6767,6 +6767,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
     task.pop(QUESTION_REDACTED, None)
+    # Before any durable writer (the reserve, the task file, the one-time store): a card's typed value
+    # that did not come sealed for the agent is dropped here, where the task arrives.
+    task = _sealed_click_only(task)
     if type(task.get("execution_generation")) is int and task["execution_generation"] > 0:
         task["task_id"] = broker_tid
     question_found: tuple = ()
@@ -7127,12 +7130,25 @@ QUESTION_REDACTED = "room_question_redacted"
 _RESENT_VAULT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
 
 
+def _sealed_click_only(task: dict) -> dict:
+    """`task` with its card click's typed `input` kept only when every value has the sealed shape
+    (card_seal.sealed); anything else is removed, so no plaintext a client sent is stored anywhere."""
+    click = task.get("card_click")
+    typed = click.get("input") if isinstance(click, dict) else None
+    if typed is None:
+        return task
+    if isinstance(typed, dict) and typed and all(card_seal.sealed(v) for v in typed.values()):
+        return task
+    _log("card input dropped unread: it did not come sealed")
+    return {**task, "card_click": {k: v for k, v in click.items() if k != "input"}}
+
+
 def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     """(the copy of a held serve that may be saved, what its redaction found): its body, media
     markers included, and its wake redacted, never storing a vault command (the owner's is told to
     resend); its room question was redacted as the task came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
-    out = {k: v for k, v in task.items() if k not in (RESERVE_CLEANED, QUESTION_REDACTED)}
+    out = {k: v for k, v in _sealed_click_only(task).items() if k not in (RESERVE_CLEANED, QUESTION_REDACTED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)

@@ -1195,12 +1195,23 @@ class PhoneSignIn(Remote):
         self.assertEqual(self.given, [])
         self.assertEqual(list(self.store().iterdir()), [], "gone after its one take")
 
-    def test_a_submit_with_no_value_asks_for_the_code(self):
+    def test_a_submit_that_carries_no_sealed_value_ends_the_sign_in_and_says_to_update_or_use_the_computer(self):
+        # Review of #6907: an older app shows the card's "encrypted" box but sends nothing sealed.
         self.started_card()
         rc, out = self.claim(self.task("task-empty", "Submit code", reply_to="$acct", click=SUBMIT))
+        self.assertIn("(account-signin-no-sealed-value)", out["refused"])
+        said = self.queued()[-1]["card"]["text"]
+        self.assertEqual(said, ac.NO_SEALED_VALUE)
+        self.assertIn("Update the app", said)
+        self.assertIn("sign in on the computer", said)
+        self.assertIn("don't send the code as a message", said)
+        self.assertEqual((self.given, len(self.cancelled)), ([], 1), "the sign-in is ended, and nothing was given")
+        # From the card of an earlier sign-in, the one waiting now is left alone.
+        self.started_card("task-again-si")
+        (self.sign_in_dir() / "card").write_text("0123456789abcdef")
+        rc, out = self.claim(self.task("task-old", "Submit code", reply_to="$acct", click=SUBMIT))
         self.assertIn("(account-signin-no-code)", out["refused"])
-        self.assertIn("sign in on the computer", (self.results / "task-empty.txt").read_text())
-        self.assertEqual(self.given, [])
+        self.assertEqual(len(self.cancelled), 1, "not ended by an old card")
 
     def test_a_code_that_did_not_come_sealed_for_this_sign_in_never_reaches_the_sign_in(self):
         # Option B (owner 11-28): plaintext, another key, another binding, a tampered or replayed value: dropped, the

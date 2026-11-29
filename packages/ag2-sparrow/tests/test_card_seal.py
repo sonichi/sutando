@@ -48,23 +48,45 @@ class Seal(unittest.TestCase):
             cs.new_key(self.key)
 
     def test_another_key_binding_or_a_tampered_value_never_opens(self):
+        code = "00000000#00000000"
+        other_key = cs.new_key(self.tmp / "other")["key"]
+
+        def part(value, at, change):
+            parts = value.split(".")
+            parts[at] = change(parts[at])
+            return ".".join(parts)
+
+        def flipped(text):
+            raw = cs.unb64url(text)
+            return cs.b64url(bytes([raw[0] ^ 1]) + raw[1:])
+        # Each case is sealed afresh for the very key it is then opened with, so only the one thing named
+        # is wrong: (what is wrong, the value from a good one, the binding it is opened under).
+        cases = (
+            ("sealed for another key", lambda good: cs.seal(other_key, code, BOUND), BOUND),
+            ("another action", lambda good: good, cs.binding(VECTOR["card_id"], "Another")),
+            ("another card", lambda good: good, cs.binding("another-card", VECTOR["action"])),
+            ("a flipped ciphertext bit", lambda good: part(good, 3, flipped), BOUND),
+            ("a flipped tag bit", lambda good: part(good, 3, lambda t: cs.b64url(cs.unb64url(t)[:-1] + bytes([cs.unb64url(t)[-1] ^ 1]))), BOUND),
+            ("another iv", lambda good: part(good, 2, lambda t: "A" * 16), BOUND),
+            ("another client key", lambda good: part(good, 1, lambda t: VECTOR["client_public_key"]), BOUND),
+            ("plain text", lambda good: code, BOUND),
+            ("another version", lambda good: "s2" + good[2:], BOUND),
+            ("nothing", lambda good: None, BOUND),
+            ("a client key off the curve", lambda good: part(good, 1, lambda t: "B" + "A" * 86), BOUND),
+            ("not base64url whole", lambda good: good + "A", BOUND),
+        )
+        for what, wrong, bound in cases:
+            seal = cs.new_key(self.key)
+            good = cs.seal(seal["key"], code, BOUND)
+            value = wrong(good)
+            self.assertNotEqual(value, good) if bound == BOUND else self.assertEqual(value, good)
+            self.assertIsNone(cs.open_value(self.key, value, bound), what)
+            self.assertFalse(self.key.exists(), "any try uses the key up: " + what)
+            # The control: with the same fresh key, the untouched value under its own binding does open.
+            seal = cs.new_key(self.key)
+            self.assertEqual(cs.open_value(self.key, cs.seal(seal["key"], code, BOUND), BOUND), code, what)
         seal = cs.new_key(self.key)
-        good = cs.seal(seal["key"], "00000000#00000000", BOUND)
-        self.assertNotEqual(cs.seal(seal["key"], "00000000#00000000", BOUND), good, "a new key per click")
-        other = cs.seal(cs.new_key(self.tmp / "other")["key"], "00000000#00000000", BOUND)
-        head, sender, iv, locked = good.split(".")
-        flipped = cs.b64url(bytes([cs.unb64url(locked)[0] ^ 1]) + cs.unb64url(locked)[1:])
-        for value, bound in ((other, BOUND), (good, cs.binding(VECTOR["card_id"], "Another")),
-                             (good, cs.binding("another-card", VECTOR["action"])),
-                             (".".join((head, sender, iv, flipped)), BOUND),
-                             (".".join((head, sender, "A" * 16, locked)), BOUND),
-                             (".".join((head, VECTOR["client_public_key"], iv, locked)), BOUND),
-                             ("00000000#00000000", BOUND), ("s2" + good[2:], BOUND), (None, BOUND),
-                             (".".join((head, "B" + "A" * 86, iv, locked)), BOUND),     # not a point on the curve
-                             (good + "A", BOUND)):                                      # not base64url whole
-            cs.new_key(self.key) if not self.key.exists() else None
-            self.assertIsNone(cs.open_value(self.key, value, bound), value)
-            self.assertFalse(self.key.exists(), "any try uses the key up")
+        self.assertNotEqual(cs.seal(seal["key"], code, BOUND), cs.seal(seal["key"], code, BOUND), "a new key per click")
 
     def test_a_key_past_its_time_or_broken_or_missing_opens_nothing(self):
         seal = cs.new_key(self.key)
