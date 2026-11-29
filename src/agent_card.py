@@ -513,9 +513,19 @@ def reply_words(task_text: str) -> Tuple[dict, str]:
     return dict(parsed.headers), said.strip()
 
 
+# A v2 click's other fields as the bridge bounds them; one that fails is left out, the click kept.
+_CLICK_V2 = {
+    "v": lambda x: type(x) is int and x == 2,
+    "revision": lambda x: type(x) is int and 0 <= x < 2 ** 53,
+    "interaction_id": lambda x: isinstance(x, str) and bool(re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", x)),
+    "value": lambda x: isinstance(x, str) and len(x) <= 255 and "\r" not in x and "\n" not in x,
+}
+
+
 def card_click(headers: Mapping[str, str]) -> Optional[dict]:
-    """The message's `space.ag2.card_click` as the bridge passed it on ({card_id, action}), or None when
-    the task carries none or one that cannot be used (`click_tagged` tells those apart)."""
+    """The message's `space.ag2.card_click` as the bridge passed it on ({card_id, action}, and a v2 click's
+    v, revision, interaction_id and value), or None when the task carries none or one that cannot be used
+    (`click_tagged` tells those apart)."""
     import json
     try:
         click = json.loads(str(headers.get("card_click") or ""))
@@ -523,7 +533,9 @@ def card_click(headers: Mapping[str, str]) -> Optional[dict]:
         return None
     if not isinstance(click, dict) or not _text(click.get("card_id"), "id") or not _text(click.get("action"), "reply"):
         return None
-    return {"card_id": click["card_id"], "action": click["action"]}
+    kept = {"card_id": click["card_id"], "action": click["action"]}
+    kept.update((k, click[k]) for k, ok in _CLICK_V2.items() if k in click and ok(click[k]))
+    return kept
 
 
 def click_tagged(headers: Mapping[str, str]) -> bool:

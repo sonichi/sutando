@@ -137,6 +137,62 @@ class WriterCarriesTheClick(_Base):
         self.assertLess(rgb._TASK_FIELDS.index("card_click"), rgb._TASK_FIELDS.index("task"))
 
 
+V2 = {**CLICK, "v": 2, "revision": 7, "interaction_id": "ix_0123456789ab", "value": "pylon-eu \u00e9 | 42"}
+
+
+def _header(text):
+    return json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"])
+
+
+class WriterCarriesTheV2Click(_Base):
+    def test_a_v2_click_and_its_value_arrive_verbatim(self):
+        self.assertEqual(_header(self.write("cc-v2", card_click=V2)), V2)
+        self.assertEqual(_header(self.write("cc-v2max", card_click={**V2, "value": "x" * 255}))["value"], "x" * 255)
+
+    def test_a_bad_v2_field_drops_only_itself(self):
+        for i, (k, bad) in enumerate((("value", "a\nb"), ("value", "a\rb"), ("value", "x" * 256), ("value", 5),
+                                      ("revision", -1), ("revision", "7"), ("revision", True), ("v", 3),
+                                      ("interaction_id", "two words"), ("interaction_id", "i" * 129))):
+            got = _header(self.write(f"cc-v2bad{i}", card_click={**V2, k: bad}))
+            self.assertEqual(got, {kk: vv for kk, vv in V2.items() if kk != k}, (k, bad))
+
+    def test_a_v1_click_is_unchanged(self):
+        text = self.write("cc-v1", card_click=CLICK)
+        self.assertEqual(_header(text), CLICK)
+        import agent_card as ac
+        self.assertEqual(ac.card_click(ltp.parse_task_headers_trusted(text).headers), CLICK)
+
+    def test_card_click_returns_the_v2_fields(self):
+        import agent_card as ac
+        headers = ltp.parse_task_headers_trusted(self.write("cc-v2read", card_click=V2)).headers
+        self.assertEqual(ac.card_click(headers), V2)
+        bad = {"card_click": json.dumps({**V2, "value": "a\nb", "revision": None})}
+        self.assertEqual(ac.card_click(bad), {k: v for k, v in V2.items() if k not in ("value", "revision")})
+
+    def test_the_value_is_never_logged_or_recorded(self):
+        import contextlib
+        import io
+        import agent_card as ac
+        secret = "VALUE-must-not-leak-9f3a"
+        logged, out = [], io.StringIO()
+        activity = TMP / "state" / "owner-activity-leak.json"
+        with patch.object(rgb, "_log", side_effect=logged.append), \
+                patch.object(rgb, "OWNER_ACTIVITY_FILE", activity), contextlib.redirect_stdout(out):
+            task = _task("cc-leak", card_click={**V2, "value": secret}, channel_kind="dm")
+            rgb._receive_round([task])
+            text = self.write("cc-leak", card_click={**V2, "value": secret}, channel_kind="dm")
+            path = TMP / "cc-leak.txt"
+            path.write_text(text)
+            ac.main(["click", "--task-file", str(path), "--workspace", str(TMP)])
+        self.assertIn(secret, text, "the task file carries it")
+        self.assertTrue(logged and activity.exists())
+        for where, got in (("log", "\n".join(logged)), ("stdout", out.getvalue()), ("activity", activity.read_text())):
+            self.assertNotIn(secret, got, where)
+        for f in (TMP / "state").rglob("*"):
+            if f.is_file():
+                self.assertNotIn(secret, f.read_text(errors="replace"), f)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)
