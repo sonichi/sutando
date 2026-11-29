@@ -6,7 +6,7 @@
     room_ops.py action execute  <room> <action> [--args JSON | --args-file PATH]
                                 (--task-file TASK | --no-task) [--operation-id ID]
 
-Only `room.commons.*` Actions are sent. The session's relay credential is exchanged for a
+Only `room.commons.*` Actions and the two named `room.member_access` Actions are sent. The session's relay credential is exchanged for a
 short-lived delegation and the Action runs on the server's MCP endpoint
 (`pool_provision.Actions`, the one client for that exchange); both tokens stay in this process's
 memory and are scrubbed from everything returned.
@@ -34,6 +34,8 @@ from typing import Callable, Mapping, Optional, Tuple
 import _gateway
 
 ACTION_RE = re.compile(r"room\.commons\.[a-z0-9_]+(?:\.[a-z0-9_]+)*")
+# Named one by one, never by pattern: the server holds each change for the room owner's approval.
+MEMBER_ACCESS_ACTIONS = frozenset({"room.member_access.read", "room.member_access.set"})
 TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute"}
 # The server's own rule for `asked_by`.
 ASKED_BY_RE = re.compile(r"@[^\s:]+:[^\s]+")
@@ -47,6 +49,11 @@ _NOT_OWN = ("a post from this worker's session in this room goes out as the core
 _NO_RECORD = ("this checkout's workspace records no connection of this worker's own, so its agent is "
               "unknown; run the command from the install's own checkout, whose workspace holds the "
               "connections record")
+
+
+def sendable(action) -> bool:
+    """Whether this command sends `action`: a room.commons.* name or one of MEMBER_ACCESS_ACTIONS."""
+    return isinstance(action, str) and (bool(ACTION_RE.fullmatch(action)) or action in MEMBER_ACCESS_ACTIONS)
 
 
 class Refused(Exception):
@@ -133,7 +140,14 @@ def _outcome(verb: str, env: Mapping[str, object], pp) -> dict:
     if code:
         out["code"] = code
     said = env.get("message") if isinstance(env.get("message"), str) else ""
+    error = env.get("error") if isinstance(env.get("error"), dict) else {}
+    details = env.get("details") if isinstance(env.get("details"), dict) else error.get("details")
+    if isinstance(details, dict) and details:
+        out["details"] = details
     if state == "held":
+        approval = pp.find(env, "approval_id")
+        if isinstance(approval, str) and approval:
+            out["approval_id"] = approval
         out["reason"] = ("waiting for its approval; do NOT run it again (it runs once approved): "
                          "check it with operation.inspect")
     else:
@@ -148,15 +162,16 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         agent_mxid: Optional[str] = None, operation_id: Optional[str] = None, workspace=None,
         environ: Optional[Mapping[str, str]] = None, vault=None,
         request: Optional[Callable[..., tuple]] = None, gate=None) -> dict:
-    """One `room.commons.*` Action as this session's agent. Returns {ok, state, verb, room_id,
+    """One sendable Action (`sendable`) as this session's agent. Returns {ok, state, verb, room_id,
     action, acting_as, ...}: `result` when it completed, else `reason` (and the server's `code`)."""
     out = {"ok": False, "state": "not_sent", "verb": verb, "room_id": room_id, "action": action}
     known: list = []
     try:
         if verb not in TOOLS:
             raise Refused(f"unknown verb {verb!r}; one of {', '.join(sorted(TOOLS))}")
-        if not isinstance(action, str) or not ACTION_RE.fullmatch(action):
-            raise Refused("only room.commons.* Actions go through this command; nothing was sent")
+        if not sendable(action):
+            raise Refused("only room.commons.* Actions and room.member_access.read / room.member_access.set "
+                          "go through this command; nothing was sent")
         if not room_id:
             raise Refused("room_id required")
         arguments = {} if arguments is None else arguments

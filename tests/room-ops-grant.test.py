@@ -1,241 +1,285 @@
 #!/usr/bin/env python3
-"""room-ops `grant` — authoritative room-grant client (#429 slice-2).
+"""`room_ops.py grant`: a change to room members' access goes through the member-access Actions.
 
-The room-ops suite lives under `skills/agent-room-ops/`, but the diff-coverage gate
-discovers only `tests/*.test.py` (`scripts/coverage-gate.sh` -> `find tests -name
-'*.test.py'`). So changed lines in `grant.py` are RUN by the functional job and
-INVISIBLE to the coverage job unless a `tests/*.test.py` imports them — same
-reachability trap and remedy as `tests/room_ops_read_limit.test.py`.
+The policy is read with `room.member_access.read` and the change is sent with
+`room.member_access.set`, carrying the read's `event_id`. A change held for the room owner's
+approval is reported as waiting and exits 0; a refusal carries the server's reason and any ids
+to add; a server without the Actions is reported as such. The room's policy state is never
+written directly, and the Action allow-list admits exactly those two names beside room.commons.*.
 
-What is pinned here:
-- `build_grant_content` is a read-modify-write: it preserves non-grant fields
-  (respond/rate/read) so setting a grant never clobbers the room's other policy.
-- `--revoke` disables the grant (authoritative=false) without touching other keys.
-- `grant_room` reads the CURRENT `space.ag2.policy` (op:get_state) then writes the
-  full merged event (op:state) to `space.ag2.policy` / state_key "".
-- `parse_tier_pairs` only accepts owner|guest tiers.
+The connections record, the vault, the task files and the server are fixtures; no network.
 
 Run: python3 tests/room-ops-grant.test.py
 """
-import pathlib
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+
+import contextlib
+import io
+import json
+import shutil
 import sys
+import tempfile
+import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "skills" / "agent-room-ops")]
 
-# Before anything below reads the environment: no outer credential selector survives.
-isolate_os_environ()
-
-_ROOM_OPS = pathlib.Path(__file__).resolve().parents[1] / "skills" / "agent-room-ops"
-sys.path.insert(0, str(_ROOM_OPS))
-import grant as gr  # noqa: E402
-
-ROOM = "!r:ag2.space"
+_FAKE_VI = types.ModuleType("vault_intercept")
 
 
-class BuildGrantContentTests(unittest.TestCase):
-    def test_sets_authoritative_and_preserves_other_fields(self):
-        cur = {"respond": "always", "read": "all"}
-        out = gr.build_grant_content(cur, tiers={"@u:hs": "owner"},
-                                     default_tier="guest")
-        self.assertTrue(out["authoritative"])
-        self.assertEqual(out["tiers"], {"@u:hs": "owner"})
-        self.assertEqual(out["default_tier"], "guest")
-        # non-grant fields survive the write (no clobber)
-        self.assertEqual(out["respond"], "always")
-        self.assertEqual(out["read"], "all")
-        # input dict not mutated
-        self.assertNotIn("authoritative", cur)
-
-    def test_merges_into_existing_tiers(self):
-        cur = {"authoritative": True, "tiers": {"@a:hs": "owner"}}
-        out = gr.build_grant_content(cur, tiers={"@b:hs": "guest"})
-        self.assertEqual(out["tiers"], {"@a:hs": "owner", "@b:hs": "guest"})
-
-    def test_revoke_disables_without_touching_other_fields(self):
-        cur = {"authoritative": True, "tiers": {"@a:hs": "owner"},
-               "respond": "always"}
-        out = gr.build_grant_content(cur, revoke=True)
-        self.assertFalse(out["authoritative"])
-        self.assertEqual(out["tiers"], {"@a:hs": "owner"})  # untouched
-        self.assertEqual(out["respond"], "always")
-
-    def test_none_current_and_no_tiers(self):
-        out = gr.build_grant_content(None)
-        self.assertEqual(out, {"authoritative": True})
+def _no_vault(var):
+    raise KeyError(var)
 
 
-class CurrentPolicyTests(unittest.TestCase):
-    def test_picks_room_level_policy_event(self):
-        events = [
-            {"type": "space.ag2.agent_policy", "state_key": "", "content": {"x": 1}},
-            {"type": "space.ag2.policy", "state_key": "", "content": {"respond": "always"}},
-        ]
-        self.assertEqual(gr.current_policy(events), {"respond": "always"})
+_FAKE_VI.get_vault_key = _no_vault
+sys.modules["vault_intercept"] = _FAKE_VI
 
-    def test_ignores_non_empty_state_key_and_absent(self):
-        self.assertEqual(gr.current_policy([
-            {"type": "space.ag2.policy", "state_key": "x", "content": {"a": 1}}]), {})
-        self.assertEqual(gr.current_policy([]), {})
-        self.assertEqual(gr.current_policy(None), {})
+import action
+import connections as C  # noqa: E402
+import grant
+import room_ops
 
-    def test_non_dict_content(self):
-        self.assertEqual(gr.current_policy([
-            {"type": "space.ag2.policy", "state_key": "", "content": None}]), {})
-
-
-class ParseTierPairsTests(unittest.TestCase):
-    def test_valid(self):
-        self.assertEqual(gr.parse_tier_pairs(["@u:hs=owner", "@v:hs=guest"]),
-                         {"@u:hs": "owner", "@v:hs": "guest"})
-
-    def test_none(self):
-        self.assertEqual(gr.parse_tier_pairs(None), {})
-
-    def test_rejects_missing_eq(self):
-        with self.assertRaises(ValueError):
-            gr.parse_tier_pairs(["@u:hs"])
-
-    def test_rejects_unknown_tier(self):
-        with self.assertRaises(ValueError):
-            gr.parse_tier_pairs(["@u:hs=admin"])
+SERVER = "alpha-fixture.net"
+RELAY = f"https://chat.{SERVER}/relay"
+MINT = f"https://chat.{SERVER}/api/v1/mcp/agent-access-tokens"
+MCP = f"https://mcp.{SERVER}/mcp"
+ROOM = f"!members:{SERVER}"
+OWN_AGENT, OWNER = f"@helper:{SERVER}", f"@owner:{SERVER}"
+MEMBER, OTHER_ID, GONE = f"@member:{SERVER}", f"@member-phone:{SERVER}", f"@gone:{SERVER}"
+W = "7c700e11" + "0" * 24
+OWN = C.worker_instance_for(SERVER, W)
+SECRET, MINTED = "own-secret-0002", "minted-delegation-0003"
+READ, SET = "room.member_access.read", "room.member_access.set"
 
 
-class GrantRoomTests(unittest.TestCase):
-    def _patch(self, get_reply, write_reply):
-        calls = []
-
-        def fake_http_json(method, url, headers, payload):
-            calls.append(payload)
-            if payload.get("op") == "get_state":
-                return 200, get_reply
-            return 200, write_reply
-
-        return calls, fake_http_json
-
-    def test_read_merge_write_envelope(self):
-        get_reply = {"events": [{"type": "space.ag2.policy", "state_key": "",
-                                 "content": {"respond": "always"}}]}
-        calls, fake = self._patch(get_reply, {"event_id": "$e1"})
-        with mock.patch.object(gr, "gateway", return_value=("https://gw", {})), \
-             mock.patch.object(gr, "http_json", fake):
-            res = gr.grant_room(ROOM, tiers={"@u:hs": "owner"}, default_tier="guest")
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["event_id"], "$e1")
-        # two ops: get_state then state-write
-        self.assertEqual([c["op"] for c in calls], ["get_state", "state"])
-        write = calls[1]
-        self.assertEqual(write["type"], "space.ag2.policy")
-        self.assertEqual(write["state_key"], "")
-        self.assertTrue(write["content"]["authoritative"])
-        self.assertEqual(write["content"]["tiers"], {"@u:hs": "owner"})
-        self.assertEqual(write["content"]["default_tier"], "guest")
-        # preserved from current
-        self.assertEqual(write["content"]["respond"], "always")
-
-    def test_no_gateway(self):
-        with mock.patch.object(gr, "gateway", return_value=("", {})):
-            res = gr.grant_room(ROOM, tiers={"@u:hs": "owner"})
-        self.assertFalse(res["ok"])
-        self.assertIn("no gateway", res["reason"])
-
-    def test_read_error_aborts_before_write(self):
-        calls, _ = self._patch({}, {})
-
-        def fake(method, url, headers, payload):
-            calls.append(payload)
-            return 200, {"error": "denied — agent not a joined member (403)"}
-
-        with mock.patch.object(gr, "gateway", return_value=("https://gw", {})), \
-             mock.patch.object(gr, "http_json", fake):
-            res = gr.grant_room(ROOM, tiers={"@u:hs": "owner"})
-        self.assertFalse(res["ok"])
-        self.assertIn("403", res["reason"])
-        # only the read was attempted; no write after a failed read
-        self.assertEqual([c["op"] for c in calls], ["get_state"])
-
-    def test_write_error_surfaced(self):
-        get_reply = {"events": []}
-        _calls, fake = self._patch(get_reply, {"error": "state write failed: 403"})
-        with mock.patch.object(gr, "gateway", return_value=("https://gw", {})), \
-             mock.patch.object(gr, "http_json", fake):
-            res = gr.grant_room(ROOM, revoke=True, agent_mxid="@me:hs")
-        self.assertFalse(res["ok"])
-        self.assertIn("write failed", res["reason"])
-        # revoke content still returned for legibility
-        self.assertFalse(res["content"]["authoritative"])
-
-    def test_read_exception_degrades(self):
-        def boom(*a, **k):
-            raise RuntimeError("net down")
-
-        with mock.patch.object(gr, "gateway", return_value=("https://gw", {})), \
-             mock.patch.object(gr, "http_json", boom):
-            res = gr.grant_room(ROOM, tiers={"@u:hs": "owner"})
-        self.assertFalse(res["ok"])
-        self.assertIn("read current policy failed", res["reason"])
-
-    def test_write_exception_degrades(self):
-        seq = [(200, {"events": []})]
-
-        def fake(method, url, headers, payload):
-            if payload.get("op") == "get_state":
-                return seq[0]
-            raise RuntimeError("net down")
-
-        with mock.patch.object(gr, "gateway", return_value=("https://gw", {})), \
-             mock.patch.object(gr, "http_json", fake):
-            res = gr.grant_room(ROOM, tiers={"@u:hs": "owner"})
-        self.assertFalse(res["ok"])
-        self.assertIn("policy write failed", res["reason"])
+def _error(code, message, **more):
+    return {"isError": True, "content": [{"type": "text", "text": json.dumps(
+        {"code": code, "message": message, **more})}]}
 
 
-class CliDispatchTests(unittest.TestCase):
-    """Covers room_ops.py's `grant` subparser + dispatch branch."""
+class FakeServer:
+    """The relay, the mint and the MCP endpoint, with the member-access Actions' answers."""
 
-    def _run(self, argv):
-        import room_ops as ro
-        with mock.patch("builtins.print"):
-            return ro._main(argv)
+    def __init__(self, mode="held", event_id="$policy-1", absent=False):
+        self.calls, self.mode, self.event_id, self.absent = [], mode, event_id, absent
 
-    def test_grant_dispatch_calls_grant_room(self):
-        captured = {}
+    def __call__(self, method, url, *, bearer="", payload=None, headers=None, **_):
+        self.calls.append({"method": method, "url": url, "payload": payload})
+        if url == RELAY + "/v1/mcp/discovery":
+            return 200, {}, {"mint_url": MINT, "mcp_url": MCP}
+        if url == MINT:
+            return 200, {}, {"access_token": MINTED}
+        if url != MCP or bearer != MINTED:
+            return 401, {}, {}
+        return 200, {}, {"jsonrpc": "2.0", "id": 1, "result": self.tool(payload["params"])}
 
-        def fake_grant_room(room_id, **kw):
-            captured["room_id"] = room_id
-            captured["kw"] = kw
-            return {"ok": True}
+    def tool(self, params):
+        args = params["arguments"]
+        if self.absent:
+            return _error("NOT_FOUND", "Action is not available in this context")
+        if params["name"] == "room.action.read":
+            return {"structuredContent": {"status": "completed", "result": {
+                "authoritative": True, "default_tier": "none", "tiers": {GONE: "guest"},
+                "event_id": self.event_id}}}
+        if self.mode == "identity":
+            return _error("FORBIDDEN", "name every id of this person in the same call",
+                          details={"reason": "identity_not_whole", "missing_ids": [OTHER_ID]})
+        if self.mode == "room_only_limits":
+            return _error("FORBIDDEN", "this room's policy only limits access",
+                          details={"reason": "room_only_limits"})
+        if self.mode == "done":
+            return {"structuredContent": {"status": "completed", "result": {"event_id": "$policy-2"}}}
+        return {"structuredContent": {"status": "approval_required", "approval_id": "ap-1",
+                                      "operation_id": args["operation_id"]}}
 
-        with mock.patch.object(gr, "grant_room", fake_grant_room):
-            rc = self._run(["grant", ROOM, "--tier", "@u:hs=owner",
-                            "--default-tier", "guest"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(captured["room_id"], ROOM)
-        self.assertEqual(captured["kw"]["tiers"], {"@u:hs": "owner"})
-        self.assertEqual(captured["kw"]["default_tier"], "guest")
-        self.assertFalse(captured["kw"]["revoke"])
+    def sent(self, tool):
+        return [c["payload"]["params"]["arguments"] for c in self.calls
+                if c["url"] == MCP and c["payload"]["params"]["name"] == tool]
 
-    def test_grant_dispatch_revoke(self):
-        seen = {}
-        with mock.patch.object(gr, "grant_room",
-                               lambda room_id, **kw: seen.update(kw) or {"ok": True}):
-            rc = self._run(["grant", ROOM, "--revoke"])
-        self.assertEqual(rc, 0)
-        self.assertTrue(seen["revoke"])
 
-    def test_grant_dispatch_bad_tier_never_calls_grant_room(self):
-        called = {"n": 0}
+class FakeVault:
+    def get(self, key):
+        return {C.token_ref_for(OWN): f"{RELAY}|{SECRET}"}[key]
 
-        def boom(*a, **k):
-            called["n"] += 1
-            return {}
 
-        with mock.patch.object(gr, "grant_room", boom):
-            rc = self._run(["grant", ROOM, "--tier", "@u:hs=admin"])
-        self.assertEqual(rc, 0)          # bad input is a clean result, not a crash
-        self.assertEqual(called["n"], 0)  # never reached the network call
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="room-ops-grant-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.ws = self.root / "workspace"
+        (self.ws / "state").mkdir(parents=True)
+        (self.ws / "tasks").mkdir()
+        (self.root / "config" / "channels").mkdir(parents=True)
+        C.record_path(self.ws).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": [{
+            "server": SERVER, "instance": OWN, "gateway_url": RELAY, "token_ref": C.token_ref_for(OWN),
+            "primary": False, "added_by": "owner", "added_at": "2026-10-01T00:00:00Z", "verified": True,
+            "server_source": "identity", "agent_mxid": OWN_AGENT, "worker": W}]}))
+        patcher = mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.root / "config")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Any direct room write from this command would go through here.
+        raw = mock.patch("_gateway.http_json", side_effect=AssertionError("a direct room write was attempted"))
+        raw.start()
+        self.addCleanup(raw.stop)
+        self.server = FakeServer()
+
+    def task(self):
+        path = self.ws / "tasks" / "task-1.txt"
+        path.write_text("\n".join(("id: task-1", "source: ag2space", f"channel_id: {ROOM}",
+                                   f"user_id: {OWNER}", "task: let the member work with you", "")),
+                        encoding="utf-8")
+        return path
+
+    def grant(self, tiers=None, **kw):
+        if "task_file" not in kw:
+            kw.setdefault("no_task", True)
+        return grant.set_member_access(ROOM, tiers or {MEMBER: "team"}, workspace=self.ws,
+                                       environ={C.SESSION_WORKER_ENV: W}, vault=FakeVault(),
+                                       request=self.server, **kw)
+
+    def assert_only_actions_were_called(self):
+        self.assertEqual({c["url"] for c in self.calls()} - {RELAY + "/v1/mcp/discovery", MINT, MCP}, set())
+
+    def calls(self):
+        return self.server.calls
+
+
+class ReadThenSet(Base):
+    def test_the_set_carries_the_event_id_the_read_returned(self):
+        res = self.grant({MEMBER: "team", GONE: None}, task_file=self.task(), operation_id="op-7")
+        self.assertEqual(self.server.sent("room.action.read"),
+                         [{"room_id": ROOM, "action": READ, "arguments": {}}])
+        self.assertEqual(self.server.sent("room.action.execute"), [{
+            "room_id": ROOM, "action": SET, "operation_id": "op-7", "asked_by": OWNER,
+            "arguments": {"expected_event_id": "$policy-1", "tiers": {MEMBER: "team", GONE: None}}}])
+        self.assertEqual(res["acting_as"], OWN_AGENT)
+        self.assert_only_actions_were_called()
+
+    def test_a_room_with_no_policy_yet_sends_a_null_event_id(self):
+        self.server = FakeServer(event_id=None)
+        self.grant()
+        self.assertIsNone(self.server.sent("room.action.execute")[0]["arguments"]["expected_event_id"])
+
+    def test_a_completed_change_is_done(self):
+        self.server = FakeServer(mode="done")
+        res = self.grant()
+        self.assertEqual((res["ok"], res["state"], res["result"]), (True, "done", {"event_id": "$policy-2"}))
+
+    def test_a_change_that_names_nobody_it_is_for_sends_nothing(self):
+        res = grant.set_member_access(ROOM, {MEMBER: "team"}, request=self.server)
+        self.assertEqual((res["ok"], res["state"]), (False, "not_sent"))
+        self.assertEqual(self.calls(), [])
+
+
+class Held(Base):
+    def test_a_held_change_is_waiting_for_the_owner_and_is_sent_once(self):
+        res = self.grant()
+        self.assertEqual((res["ok"], res["state"], res["applied"], res["waiting_for"]),
+                         (True, "held", False, "owner_approval"))
+        self.assertEqual(res["approval_id"], "ap-1")
+        self.assertIn("waiting for the room owner's approval", res["reason"])
+        self.assertEqual(len(self.server.sent("room.action.execute")), 1)
+        self.assert_only_actions_were_called()
+
+
+class Refusal(Base):
+    def test_a_refusal_carries_the_reason_and_the_ids_to_add(self):
+        self.server = FakeServer(mode="identity")
+        res = self.grant()
+        self.assertEqual((res["ok"], res["state"], res["code"]), (False, "refused", "identity_not_whole"))
+        self.assertIn("every id of this person", res["reason"])
+        self.assertEqual(res["add_ids"], [OTHER_ID])
+        self.assertEqual(len(self.server.sent("room.action.execute")), 1)
+        self.assert_only_actions_were_called()
+
+    def test_a_refusal_without_ids_carries_its_code(self):
+        self.server = FakeServer(mode="room_only_limits")
+        res = self.grant()
+        self.assertEqual((res["ok"], res["code"]), (False, "room_only_limits"))
+        self.assertNotIn("add_ids", res)
+
+
+class Unavailable(Base):
+    def test_a_server_without_the_action_fails_plainly_and_writes_nothing(self):
+        self.server = FakeServer(absent=True)
+        res = self.grant()
+        self.assertEqual((res["ok"], res["state"]), (False, "unavailable"))
+        self.assertIn("does not have the member-access Action yet", res["reason"])
+        self.assertEqual(self.server.sent("room.action.execute"), [])
+        self.assert_only_actions_were_called()
+
+    def test_the_module_has_no_direct_state_write(self):
+        source = (ROOT / "skills" / "agent-room-ops" / "grant.py").read_text(encoding="utf-8")
+        for gone in ("space.ag2.policy", "http_json", '"op"', "get_state"):
+            self.assertNotIn(gone, source)
+
+
+class AllowList(Base):
+    def test_exactly_the_two_member_access_actions_are_added(self):
+        self.assertEqual(action.MEMBER_ACCESS_ACTIONS, {READ, SET})
+        for name in (READ, SET, "room.commons.pages.create"):
+            self.assertTrue(action.sendable(name), name)
+        for name in ("room.member_access", "room.member_access.", "room.member_access.delete",
+                     "room.member_access.set.all", "room.member_accessx.set", "xroom.member_access.set",
+                     "room.member_access.set\n", "room.agent_policy.set", "room.state.write",
+                     "room.message.send", "", None):
+            self.assertFalse(action.sendable(name), name)
+
+    def test_another_member_access_name_is_refused_before_any_request(self):
+        res = action.run("execute", ROOM, "room.member_access.delete", {}, no_task=True, workspace=self.ws,
+                         environ={C.SESSION_WORKER_ENV: W}, vault=FakeVault(), request=self.server)
+        self.assertEqual((res["ok"], res["state"]), (False, "not_sent"))
+        self.assertEqual(self.calls(), [])
+
+
+class Arguments(unittest.TestCase):
+    def test_tiers_and_removals_become_one_map(self):
+        self.assertEqual(grant.build_tiers([f"{MEMBER}=team", f"{OWNER}= none"], [GONE]),
+                         {MEMBER: "team", OWNER: "none", GONE: None})
+
+    def test_bad_input_is_rejected(self):
+        for pairs, revoke in (([f"{MEMBER}=owner"], None), ([MEMBER], None), (["=team"], None), (None, None),
+                              ([f"{MEMBER}=team"], [MEMBER]), (None, [" "])):
+            with self.assertRaises(ValueError):
+                grant.build_tiers(pairs, revoke)
+
+
+class Cli(unittest.TestCase):
+    def cli(self, *argv, result=None):
+        out = io.StringIO()
+        with mock.patch.object(grant, "set_member_access", return_value=result or {}) as called, \
+                contextlib.redirect_stdout(out):
+            rc = room_ops._main(list(argv))
+        return rc, json.loads(out.getvalue()), called
+
+    def test_a_held_change_exits_zero_with_its_state(self):
+        rc, printed, called = self.cli("grant", ROOM, "--tier", f"{MEMBER}=team", "--revoke", GONE, "--no-task",
+                                       result={"ok": True, "state": "held", "applied": False})
+        self.assertEqual((rc, printed["state"]), (0, "held"))
+        called.assert_called_once_with(ROOM, {MEMBER: "team", GONE: None}, task_file=None, no_task=True,
+                                       agent_mxid=mock.ANY, operation_id=None)
+
+    def test_an_unfinished_change_exits_nonzero(self):
+        rc, printed, _ = self.cli("grant", ROOM, "--tier", f"{MEMBER}=guest", "--no-task",
+                                  result={"ok": False, "state": "unavailable", "reason": "x"})
+        self.assertEqual((rc, printed["state"]), (1, "unavailable"))
+
+    def test_a_bad_tier_sends_nothing(self):
+        rc, printed, called = self.cli("grant", ROOM, "--tier", f"{MEMBER}=owner", "--no-task")
+        self.assertEqual((rc, printed["state"]), (1, "not_sent"))
+        called.assert_not_called()
+
+    def test_capabilities_names_the_two_actions(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            room_ops._main(["capabilities"])
+        self.assertEqual(json.loads(out.getvalue())["action"]["member_access_actions"], [READ, SET])
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()
