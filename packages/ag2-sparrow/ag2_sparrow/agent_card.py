@@ -16,6 +16,7 @@ the command. Standard library only, plus local_task_protocol, issued_cards and c
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from dataclasses import dataclass
@@ -101,6 +102,21 @@ def group(label: str, rows: list) -> dict:
     return {"label": label, "rows": list(rows)}
 
 
+# A setting drawn the same on every client: its value in the row, one menu of choices to change it.
+MENU_LABEL, CURRENT_TAG = "Change", " (current)"
+
+
+def current_item(label: str, reply: str, command: str = "") -> dict:
+    """A choice row's item for the value in use: marked, and not tappable (a tap would change nothing)."""
+    return button(label[: LIMITS["label"] - len(CURRENT_TAG)] + CURRENT_TAG, "reply", reply=reply,
+                  command=command, disabled=True)
+
+
+def choice_row(title: str, value: str, items: list) -> dict:
+    """The row of one setting: `value`, what is in use, in words ('' for unknown), and a menu of `items`."""
+    return row(title, subtitle=value, actions=[button(MENU_LABEL, "menu", items=items)])
+
+
 _MD_SPECIAL = re.compile(r"([\\`*_\[\]<>])")
 
 
@@ -158,6 +174,8 @@ LIMITS = {"id": 200, "title": 120, "subtitle": 300, "text": 4000, "badges": 8, "
           "initial": 8, "avatar_url": 512, "url": 4096, "input_label": 200, "affix": 60, "hint": 300}
 _APP_RE = re.compile(r"[a-z0-9_]{1,64}")
 _INPUT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+SEAL_ALG = "p256-hkdf-aesgcm-v1"
+_SEAL_KEY_RE = re.compile(r"B[A-Za-z0-9_-]{86}")     # 65 bytes, leading 0x04
 _USER_RE = re.compile(r"@[^\s:]+:\S+")
 _ROOM_RE = re.compile(r"![^\s:]+:\S+")
 _MXC_RE = re.compile(r"mxc://[^/\s?#]+/[^/\s?#]+")
@@ -275,6 +293,14 @@ def _input_problem(inp: object) -> Optional[str]:
             re.compile(inp["pattern"])
         except re.error:
             return "input.pattern does not compile"
+    seal = inp.get("seal")
+    if seal is not None:
+        # A sealed box (card_seal, v1): the client locks the typed value to this key; it never comes filled in.
+        if not isinstance(seal, dict) or set(seal) != {"alg", "key"} or seal["alg"] != SEAL_ALG \
+                or not _is(seal["key"], _SEAL_KEY_RE):
+            return f"input.seal must be {{alg: {SEAL_ALG}, key: an uncompressed P-256 key in base64url}}"
+        if value:
+            return "input.value must be empty on a sealed input"
     return None
 
 
@@ -406,6 +432,15 @@ def _event_id(answer: Mapping[str, object]) -> str:
     return ""
 
 
+def send_key(room_id: str, answering: str, now: Callable[[], float]) -> str:
+    """The part of a card's `room.message.send` operation id that names the send. A card answering a
+    message (`answering`: its event id) gets a key derived from room and message, so a retry of that
+    answer reuses the id and the platform returns the earlier post; with nothing to answer, the second."""
+    if not answering:
+        return str(int(now()))
+    return hashlib.sha256(f"{room_id}|{answering}".encode()).hexdigest()[:16]
+
+
 def send_card(execute: Execute, room_id: str, body: str, card: dict, *, operation_id: str,
               reply_to: str = "", thread_root: str = "", owner_dm: Optional[str] = None) -> str:
     """Post `card` in `room_id` with `room.message.send`; the new event's id. With `owner_dm` (the
@@ -498,7 +533,26 @@ def card_click(headers: Mapping[str, str]) -> Optional[dict]:
         return None
     if not isinstance(click, dict) or not _text(click.get("card_id"), "id") or not _text(click.get("action"), "reply"):
         return None
-    return {"card_id": click["card_id"], "action": click["action"]}
+    out = {"card_id": click["card_id"], "action": click["action"]}
+    ref = click.get("input_ref")
+    return dict(out, input_ref=ref) if isinstance(ref, str) and _INPUT_REF_RE.fullmatch(ref) else out
+
+
+# A tap's typed value travels in the click, never in the message's text (a sign-in code, say): at most
+# CLICK_INPUTS named values of CLICK_INPUT_MAX characters each.
+CLICK_INPUTS, CLICK_INPUT_MAX = 4, 2048
+# The bridge keeps a typed value out of the task file (card_input) and passes only this reference to it.
+_INPUT_REF_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def click_input(given) -> dict:
+    """`{name: value}` a card click carried for the card's input, {} when there is none or it is not one."""
+    if not isinstance(given, dict) or not 0 < len(given) <= CLICK_INPUTS:
+        return {}
+    if not all(isinstance(k, str) and _INPUT_NAME_RE.fullmatch(k) and isinstance(v, str) and len(v) <= CLICK_INPUT_MAX
+               for k, v in given.items()):
+        return {}
+    return dict(given)
 
 
 def click_tagged(headers: Mapping[str, str]) -> bool:
@@ -546,13 +600,17 @@ class Click:
 
 
 def lane_owner(workspace, default: str = "") -> Callable[[str], str]:
-    """lane -> its owner's mxid, from this machine's core connections; `default` for a card with no lane."""
+    """lane -> its owner's mxid, from this machine's core connections. A card with no lane was posted on
+    the legacy connection (the core row whose `instance` is ""), so it is that row's owner; `default`
+    when this machine has no such row or that row names no owner."""
     def owner(lane: str) -> str:
-        if not lane:
-            return default
-        import connections
-        return next((str(r.get("owner_mxid") or "") for r in connections.read_rows(workspace)
-                     if r.get("instance") == lane and not r.get("worker")), "")
+        try:
+            import connections
+        except ImportError:  # a copy without the core's connection record (ag2-sparrow's bundle)
+            return "" if lane else default
+        found = next((str(r.get("owner_mxid") or "") for r in connections.read_rows(workspace)
+                      if r.get("instance") == lane and not r.get("worker")), "")
+        return found or ("" if lane else default)
     return owner
 
 

@@ -45,6 +45,7 @@ ALLOWED = {
     "skills/model-switch/scripts/switch-model.sh": (1, "a refusal message telling the owner the command"),
     "skills/worker-pool/scripts/pool_remedy.py": (1, "the pool tool's own --restart option for a worker, not the core"),
     "src/Sutando/main.swift": (1, "the standalone macOS menu-bar app's Force Restart; never runs in the desktop bundle"),
+    "src/agent/codex/app-server/seat-launch.sh": (1, "a refusal message telling the owner the command"),
 }
 
 #: path -> (direct launcher invocations, why it may).
@@ -57,6 +58,8 @@ ALLOWED_LAUNCH = {
     "src/health-check.py": (3, "core_restart's existence check, and the task-notifier repair of a LIVE core"),
     "skills/model-switch/scripts/switch-model.sh": (1, "a refusal message telling the owner the command"),
     "src/agent/graceful-restart.sh": (1, "dry-run log text naming the command; the call goes through core_restart"),
+    "src/agent/codex/app-server/seat-launch.sh": (1, "a refusal message telling the owner the command"),
+    "src/core_held_inbox.py": (2, "the limit-hold inbox relaunching the core it stands in for; not yet routed via core_restart"),
 }
 
 

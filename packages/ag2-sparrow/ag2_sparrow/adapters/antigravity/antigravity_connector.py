@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """Wake Antigravity CLI (`agy`) over ACP for each task file Sparrow queues.
 
-Transport: the Agent Client Protocol over the stdio of `agy acp`, through acp_host's turn: per task, spawn
-the command, `initialize`, resume the task's Session with `session/load` (else `session/new`), send one
-`session/prompt` and wait for it to stop.
+Transport: the Agent Client Protocol over the stdio of `agy acp`. The owner's and attested collaborators' turns,
+from every room, go to one long-lived `agy acp` process (acp_host.AcpHost: started once, `initialize`, the app
+key's `authenticate`) and one shared Session, as local Claude Code keeps one session: opened once with the AG2
+Space MCP server attached, its id kept in `state/shared-session.json` (0600) and resumed with `session/load` after
+a restart; each turn is one `session/prompt` whose first paragraph names the room, the sender and that the reply
+goes back to that room (acp_host.shared_session_lead); a collaborator's turn carries the same non-owner note.
+The process is restarted when it exited, a request timed out, the turn hit a sign-in or quota error, or the
+app's Gemini API key was saved, replaced or removed (its Keychain item's dates, never the key); a turn whose prompt was not sent yet is tried once more. A shared
+Session opened under the other authentication, or whose load agy refuses, is replaced by a new one (logged).
+`--shared-session-turns N` starts a new shared Session after N turns (default 0: never; agy reports no context
+compaction over ACP). Turns still run one at a time. The per-room Sessions of earlier releases
+(`sessions.json`) are no longer used, and left in place.
 
 `<dir>/tasks/task-*.txt` in, `<dir>/results/<task>.txt` out. The turn's final message is the answer (there is
 no reply command). The owner's text keeps its delivery markers, as a Claude Code or Codex result does
@@ -15,18 +24,22 @@ failed gets a line saying so; an event that failed posts nothing. The gateway's 
 
 The task's own attachments (acp_host.task_media) go with the turn: images as prompt image blocks, for every
 served tier; on the owner's turn (an attested collaborator's included) also a read-only copy of each file in a
-folder of the turn's own, which the policy lets agy read and never change. An isolated turn gets no folder,
+folder of the turn's own (inside `state/acp-media`, the shared Session's additional directory), which the policy
+lets agy read and never change. An isolated turn gets no folder,
 and only the sender's own attachments (`own_attachment_headers`): never a replied-to member's.
 
 Sessions, the permission policy and the framing are acp_host's: the owner may read or edit under the working
 directory, no command is granted; with --allow-owner-shell-web the owner's turns, and an attested collaborator's,
 may also run commands and fetch or search the web (SHELL_AND_WEB_KINDS; never plain team or a guest).
 The tier is task_io.turn_policy's alone, mapped by TURNS: the owner and an attested collaborator (Team) get
-the owner's turn (the working directory, agy's own home, the owner's permission policy, a Session of their
-own per room); a restricted sender (a guest, plain team, any unknown tier) is always served, as Sutando
+the owner's turn (the working directory, agy's own home, the owner's permission policy, the shared Session); a
+restricted sender (a guest, plain team, any unknown tier; an attested collaborator too when the install opted
+out with --no-allow-collaborator) is always served, as Sutando
 answers every non-owner in a read-only sandbox, in an isolated turn: a fresh temporary directory per task
 holds its working directory and its own agy home (`--gemini-dir`, with deny-all permission rules and no
-global context), its Session is new and never stored, and it is refused unless agy offers a read-only (plan)
+global context), run by a short `agy acp` process of its own (never the long-lived one: agy's permission rules,
+plan mode and home are per process, and the owner's process may run on the owner's API key), its Session is
+new and never stored, it gets no MCP server, and it is refused unless agy offers a read-only (plan)
 session mode and accepts it; a refused verdict is refused. --allow-non-owner still parses and changes
 nothing. The gateway's Sutando tier
 block is written for a core that writes results/<task>.txt and can run `codex exec`; `tier_block_lines` says
@@ -36,7 +49,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -49,23 +61,33 @@ import time
 import uuid
 from pathlib import Path
 
-from ... import (acp_host, connector_cards, held_start, local_task_protocol, mcp_auth, result_labels,
-                 result_publish)
+from ... import (account_switch, acp_host, card_desk, connector_cards, held_start, live_view, local_task_protocol,
+                 mcp_auth, model_switch, quota_notice, result_labels, result_publish)
 from ...bounded_file_read import read_regular_bytes
 from ...acp_host import MESSAGE_EVENT, SESSIONS_NAME, TASK_NAME_RE, SessionStore, quoted, trigger_of  # noqa: F401
 from ...acp_client import AcpClient as _SharedClient
+# The stdio entry and its helpers are shared with the Codex connector; their names stay importable from here.
+from ...mcp_stdio import (DESCRIPTOR_NAME, MINT_ENV_KEEP, MINT_TIMEOUT_S, PROXY_LOG_NAME, ROOM_TOOLS_HINT,  # noqa: F401
+                          SHIM_NAME, STATUS_NAME, _descriptor_file, _exchange, mint_argv, mint_env, shim_args,
+                          stdio_entry, write_launcher)
 from ...relay_loop import count_arg
+from .gemini_key import API_KEY_AUTH, UNREAD, authenticate_with_app_key
+from . import agy_account, agy_usage
 from ...team_guardrail import SANDBOXED_DELEGATION_CODEX
-from ...task_io import (COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, RESTRICTED, LockRefused,
-                        acquire_lock, exit_code, exit_on_sigterm, holder_consumer, load_done, make_dirs, parse_task,
-                        record_done, release_lock, root_path, stop_requested, turn_policy)
+from ...task_io import (ALLOW_COLLABORATOR_FLAG, COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, RESTRICTED,
+                        LockRefused, acquire_lock, exit_code, exit_on_sigterm, holder_consumer, load_done, make_dirs,
+                        parse_task, record_done, release_lock, root_path, stop_requested, turn_policy)
 
 NAME = "Antigravity"
+LIMITED_NO_SEND = "[no-send] Antigravity is at its usage limit; the owner was sent the account card\n"
+LIMITED_FOR_OTHERS = "Antigravity has reached its usage limit, so I can't answer right now. Its owner has been told."
 DEFAULT_ACP_COMMAND = "agy acp"
 NO_REPLY = "NO_REPLY"
 HELD_WAIT_S = held_start.WAIT_S
 RETRY_S = 60.0
 STDERR_NAME = "agy-acp.stderr"
+# Said in the owner's model card when the pick is not among the models the shared Session lists.
+MODEL_NOT_OFFERED = "this Antigravity session does not offer it"
 NOT_SIGNED_IN = ("Antigravity is not signed in on this computer (%s): run `agy` once in a terminal and sign in, "
                  "or run `agy acp --login`")
 
@@ -113,102 +135,9 @@ def sspace_grant(headers, kind=None):
     return mcp_auth.OWNER_TOOLS if sspace_tools_for(headers, kind) else frozenset()
 
 
-MINT_TIMEOUT_S = 30.0
-# What the token exchange's child keeps of this process's (already allowlisted) environment.
-MINT_ENV_KEEP = ("PATH", "HOME", "USER", "LANG", "TMPDIR")
-
-
-def mint_argv(*command):
-    """`ag2-sparrow-mcp <command...>` (default `acp`) from this very package (a source tree or the zipapp),
-    isolated (-I) so neither the child's directory nor PYTHONPATH can put another module first."""
-    root = str(Path(mcp_auth.__file__).resolve().parents[1])
-    code = ("import sys; sys.path.insert(0, %r); from ag2_sparrow.mcp_auth import main; "
-            "raise SystemExit(main(%r))" % (root, list(command or ("acp",))))
-    return [sys.executable, "-I", "-c", code]
-
-
-def mint_env(token_env_file, agent_id, environ=None):
-    """(the exchange's environment, '') or ({}, why): the agent's own token file as its bridge reads it
-    (`connect_bridge.credential_env`) and MINT_ENV_KEEP, nothing else."""
-    from ... import connect_bridge
-    cred, problem = connect_bridge.credential_env(token_env_file, agent_id)
-    if problem:
-        return {}, problem
-    source = os.environ if environ is None else environ
-    env = {k: source[k] for k in MINT_ENV_KEEP if k in source}
-    env.update(cred)
-    return env, ""
-
-
-def _exchange(command, token_env_file, agent_id, run, extra=()):
-    """(the JSON object `ag2-sparrow-mcp <command>` printed, '') or (None, why), run as `mint_env` says."""
-    env, problem = mint_env(token_env_file, agent_id)
-    if problem:
-        return None, problem
-    try:
-        done = run(mint_argv(command, *extra), env=env, cwd=os.path.dirname(token_env_file) or "/", capture_output=True,
-                   text=True, timeout=MINT_TIMEOUT_S, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return None, "the token exchange did not run (%s)" % type(e).__name__
-    if done.returncode != 0:
-        lines = (done.stderr or "").strip().splitlines()
-        return None, (lines[-1][:200] if lines else "the token exchange exited %s" % done.returncode)
-    try:
-        out = json.loads(done.stdout)
-    except ValueError:
-        out = None
-    return (out, "") if isinstance(out, dict) else (None, "the token exchange printed no JSON object")
-
-
-DESCRIPTOR_NAME = "ag2-mcp-descriptor.json"
-PROXY_LOG_NAME = "ag2-mcp-proxy.log"
-
-
-SHIM_NAME = "ag2-mcp-shim"
-
-
-def shim_args(argv):
-    """The arguments that run `argv` (the proxy) under `mcp_name_shim`, from this very package, isolated: agy
-    drops every tool whose name has a dot, so the shim offers `room_action_execute` for `room.action.execute`."""
-    root = str(Path(mcp_auth.__file__).resolve().parents[1])
-    code = ("import sys; sys.path.insert(0, %r); from ag2_sparrow.mcp_name_shim import main; "
-            "raise SystemExit(main(sys.argv[1:]))" % root)
-    return ["-I", "-c", code, "--"] + list(argv)
-
-
-STATUS_NAME = "ag2-mcp-status.json"
 LAUNCHES_NAME = "ag2-mcp-launches.json"
 # What a room is told when the tools did not come up: fixed words only; codes, argv and paths stay local.
 TOOLS_DOWN = "S.space tools didn't start this turn (%s), so I couldn't use Room Commons."
-
-
-def write_launcher(state, turn="", tools=frozenset()):
-    """`<state>/ag2-mcp-shim` (0700): a plain executable that runs the shim, so agy's stdio entry is a file and
-    its args are only the proxy's command line (agy started no process for a `python -I -c <code>` entry). It
-    hands the shim this turn's id, `<state>/ag2-mcp-status.json`, where the shim says how far it got, and the
-    server tools it may list and call (`tools`; none by default)."""
-    path = os.path.join(state, SHIM_NAME)
-    env = {"AG2_MCP_SHIM_TURN": turn, "AG2_MCP_SHIM_STATUS": os.path.join(state, STATUS_NAME),
-           "AG2_MCP_SHIM_TOOLS": ",".join(sorted(tools))}
-    text = "#!/bin/sh\n%s exec %s \"$@\"\n" % (" ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env.items()),
-                                              " ".join(shlex.quote(a) for a in [sys.executable] + shim_args([])))
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, 0o700)
-    os.replace(tmp, path)
-    return path
-
-
-def _descriptor_file(desc, token_env_file):
-    """The file a descriptor must name: the .env itself, or for `token_format: "raw"` (no env_key) the raw
-    token file that seat .env points at; None for any other shape."""
-    if desc.get("token_format") == "raw" and "env_key" not in desc:
-        return mcp_auth.seat_token_file(token_env_file) or None
-    if "token_format" not in desc and isinstance(desc.get("env_key"), str):
-        return os.path.realpath(token_env_file)
-    return None
 
 
 def tools_down(status_path, turn_id, resumed):
@@ -267,39 +196,6 @@ class LaunchLog:
                 os.unlink(tmp)
 
 
-def stdio_entry(proxy_command, token_env_file, agent_id, state_dir, run=subprocess.run, turn="", tools=frozenset()):
-    """(the ACP stdio `McpServer` running the desktop's `ag2-mcp-proxy` as this agent, '') or (None, why). The
-    proxy gets only the path of a non-secret descriptor (written 0600 in `state_dir`) naming the agent's own
-    token file, as Claude Code's `ag2-space` stdio entry does; the relay token never enters agy's environment."""
-    argv = shlex.split(proxy_command or "")
-    if not argv:
-        return None, "no --mcp-proxy-command"
-    desc, why = _exchange("descriptor", token_env_file, agent_id, run, ("--env-file", token_env_file))
-    if desc is None:
-        return None, why
-    try:
-        for k in ("mint_url", "mcp_url"):
-            mcp_auth._safe_url(k, desc.get(k))
-        ok = desc.get("version") == 1 and isinstance(desc.get("env_file"), str) \
-            and os.path.realpath(desc["env_file"]) == _descriptor_file(desc, token_env_file)
-    except mcp_auth.McpAuthError:
-        ok = False
-    if not ok:
-        return None, "the token exchange printed no proxy descriptor"
-    if isinstance(agent_id, str) and agent_id.startswith("@") and ":" in agent_id:
-        desc["agent_id"] = agent_id   # who a re-mint must turn out to be
-    state = os.path.abspath(state_dir)
-    path = os.path.join(state, DESCRIPTOR_NAME)
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(desc, f)
-    os.replace(tmp, path)
-    return {"name": mcp_auth.SERVER_NAME, "command": write_launcher(state, turn, tools), "args": list(argv),
-            "env": [{"name": "AG2_MCP_DESCRIPTOR", "value": path},
-                    {"name": "AG2_MCP_LOG", "value": os.path.join(state, PROXY_LOG_NAME)}]}, ""
-
-
 def declares_http_mcp(init):
     caps = (init.get("agentCapabilities") or {}) if isinstance(init, dict) else {}
     mcp = caps.get("mcpCapabilities") if isinstance(caps, dict) else None
@@ -308,6 +204,7 @@ def declares_http_mcp(init):
 
 class AcpClient(_SharedClient):
     client_info = {"name": "ag2-sparrow-antigravity", "version": "0.1.0"}
+    redact_stderr = True    # agy may be handed the owner's Gemini API key (gemini_key): never into its log
 
 
 def log(*a):
@@ -421,10 +318,12 @@ def guest_turn(args, headers=None, message=""):
         shutil.rmtree(base, ignore_errors=True)
 
 
-def turn_for(headers):
+def turn_for(headers, allow_collaborator=True):
     """(turn_policy's kind, the turn to run: OWNER_TURN, ISOLATED_TURN or None for refused), from the attested
-    headers only. Every non-owner who is not a collaborator is served restricted (allow_non_owner=True)."""
-    kind = turn_policy(headers, allow_non_owner=True).kind
+    headers only. Every non-owner who is not a collaborator is served restricted (allow_non_owner=True); with
+    the install's opt-out (allow_collaborator False) an attested collaborator is too, never the shared Session."""
+    policy = turn_policy(headers, allow_non_owner=True, allow_collaborator=allow_collaborator)
+    kind = RESTRICTED if policy.unlock == ALLOW_COLLABORATOR_FLAG else policy.kind
     return kind, TURNS.get(kind)
 
 
@@ -537,24 +436,49 @@ def tier_block_lines(operator_lines):
     return out
 
 
+# How this Session reads what was said before: the core's own step (a shell command on a file of its
+# skills folder) is never passed on, and this is what agy has instead.
+ROOM_HISTORY = ("When the message refers to something said earlier in the room and you do not have it, read the "
+                "room's recent messages with room_action_read (the server's room.action.read): Action "
+                "room.context.read, room_id %s. Answer from what you read, not from a guess.")
+
+
+def bridge_text_apart(headers, message, operator_lines):
+    """(the sender's message, the bridge-written lines) for any task layout. `task_layout: mid` already has
+    them apart and is returned untouched: its message is the sender's alone, whatever it quotes. In any other
+    layout the bridge's blocks follow the message inside the body; they begin at the first line that opens
+    with ===, which only a writer can produce (local_task_protocol.BRIDGE_FENCE_RE: task_body_guard defangs
+    such a line typed by a sender). From there on the lines are the bridge's, and are filtered as such."""
+    if operator_lines or (headers.get("task_layout") or "").strip() == "mid":
+        return message, operator_lines
+    fence = local_task_protocol.BRIDGE_FENCE_RE.search(message or "")
+    if fence is None:
+        return message, operator_lines
+    return message[:fence.start()].rstrip(), [ln for ln in message[fence.start():].split("\n") if ln.strip()]
+
+
 def wake_prompt(task_id, headers, message, operator_lines, cwd, note=NON_OWNER_NOTE, shell_web=False,
-                readable=(), kind=None):
+                readable=(), kind=None, shared=False):
     """The turn's prompt. `cwd` is the working directory the turn may read and edit, None for an isolated turn;
     `shell_web` also grants commands and the web; `readable`, an isolated turn's copies of the sender's own
-    attachments, the only files it may read."""
+    attachments, the only files it may read; `shared`, a turn of the shared Session, which opens with the room,
+    the sender and where the reply goes (acp_host.shared_session_lead)."""
     event, _ = trigger_of(headers)
+    message, operator_lines = bridge_text_apart(headers, message, operator_lines)
     out = acp_host.task_framing(task_id, headers, message, tier_block_lines(session_lines(operator_lines)),
                                 "post in your final message", note)
+    if shared:
+        out.insert(0, acp_host.shared_session_lead(headers, task_id))
     out.append("Answer through Sparrow, exactly once for this task: your final message in this turn is what Sparrow "
                "posts%s. Write it as the post itself, with no preamble about tools or steps. To post nothing (an "
                "acknowledgement, thanks or FYI that needs no answer, or an event whose body asks for no post), make "
                "your final message exactly %s and nothing else."
                % (" as the reply" if event in (None, MESSAGE_EVENT) else "", NO_REPLY))
     if sspace_tools_for(headers, kind):
-        out.append("When this session has the %s MCP tools, they act in AG2 Space as you, this agent: use "
-                   "room_action_execute (the server's room.action.execute; find Actions with room_actions_search and "
-                   "room_actions_describe) to create or edit Room Commons pages and for other room actions, and put "
-                   "the page link in your reply." % mcp_auth.SERVER_NAME)
+        out.append(ROOM_TOOLS_HINT)
+        room = (headers.get("channel_id") or "").strip()
+        if room:
+            out.append(ROOM_HISTORY % room)
     if shell_web:
         out.append("You may run shell commands and fetch and search the web. You may read and edit files under %s." % cwd)
     else:
@@ -569,41 +493,6 @@ def wake_prompt(task_id, headers, message, operator_lines, cwd, note=NON_OWNER_N
     return "\n\n".join(out)
 
 
-MODEL_FILE, MODEL_CARD, MODEL_ASK = "model.json", "model-switch", "/model"
-# What a pick came to is a card of its own: recorded under the menu's id it would retire the menu
-# (one live card per id and room), whose buttons the owner still sees and may tap again.
-MODEL_NOTE = "model-switch-status"
-MODEL_EXPIRED = "That card has expired, so nothing changed. Here's a new one."
-MODEL_EXPIRED_NO_CARD = "That card has expired, so nothing changed. Send /model for a new one."
-MODEL_BUTTONS = 6          # the card's button limit
-# How the owner asks in their own words: agy answers with the mark alone, and the connector shows the card.
-MODEL_MARK = "[model-card]"
-MODEL_HINT = ("If the person asks to change, switch or choose the model you run on, or which models you have, "
-              "reply with exactly %s and nothing else: they are then shown a card with the choices. Do not "
-              "list or switch models yourself." % MODEL_MARK)
-MODEL_IN_DM = "I can switch models from our direct message. Ask me there."
-MODEL_UNKNOWN = ("I don't know my models yet: I learn them when a turn starts. Send me any message, then "
-                 "send /model again.")
-
-
-UNTOLD_KEEP = 5      # outcome notices kept while their cards cannot be queued
-
-
-def model_verb(model_id: str) -> str:
-    """What a model's button carries. A card reply takes a short plain token, and an id may hold a
-    slash, a colon or a space ("models/gemini-pro"): such an id travels as a digest of itself."""
-    agent_card, _ = connector_cards._core()
-    digest = "id." + hashlib.sha256(model_id.encode("utf-8")).hexdigest()[:24]
-    # An id that itself starts "id." is digested too, so no id can be another id's digest.
-    if model_id.startswith("id."):
-        return digest
-    try:
-        agent_card.reply("model", "agent", model_id)
-        return model_id
-    except ValueError:
-        return digest
-
-
 class Connector:
     def __init__(self, args, client_factory=AcpClient, note=None, proxy_entry=stdio_entry):
         self.args = args
@@ -615,192 +504,119 @@ class Connector:
         self.store = SessionStore(args.session_store)
         self.name = NAME
         self.retry_at = {}
+        self.models = model_switch.ModelSwitch(args.state, self.root, getattr(args, "bridge_state", None), NAME,
+                                               publish, quoted, log)
+        self.accounts = agy_account.AgyAccount(
+            args.state, getattr(args, "bridge_state", None), NAME, getattr(args, "agent_id", None) or "", publish,
+            quoted, log, root=self.root)
+        self.key_outcome = None   # the last authenticate_with_app_key outcome (gemini_key.USED, UNREAD, ...)
+        self.agy_pid = None   # the owner turn's agy process, whose own log names the account it used
+        # agy's own usage, as the desktop app reads it for this agent (agy_usage.read); None: not now.
+        self.usage_reader = lambda agent_id: agy_usage.read(self.args.state, agent_id)
+        # Out of quota: the account card, unasked, in the owner's DM, on each of their messages (quota_notice).
+        self.quota = quota_notice.QuotaNotice(args.state, getattr(args, "bridge_state", None), NAME,
+                                              self.accounts.quota_card, self.accounts.using, log,
+                                              note=lambda text: self.accounts.card("pending", text),
+                                              account=self.quota_account)
+        self.desk = card_desk.Desk(self.root, card_desk.led(publish, self.models.unsaid, quoted), quoted,
+                                   [self.models, self.accounts], self.limit_first,
+                                   lambda: self.quota.says_in_room(), bridge_state=getattr(args, "bridge_state", None))
+        # What a person opening this agent's terminal panel follows (`ag2-sparrow-antigravity-local view`).
+        # Written off the ACP reader thread, which also answers permission requests.
+        self.view = live_view.Writer(live_view.path_of(self.root), background=True)
+        self.host = None      # the long-lived agy and its shared Session (shared_host), started on the first turn
 
-    # ── the model: what agy offers, what the owner picked, and the card that picks ──
-
-    def model_state(self) -> dict:
-        try:
-            with open(os.path.join(self.args.state, MODEL_FILE), encoding="utf-8") as f:
-                state = json.load(f)
-        except (OSError, ValueError):
-            return {}
-        return state if isinstance(state, dict) else {}
-
-    def save_model_state(self, **changes):
-        state = dict(self.model_state(), **changes)
-        path = os.path.join(self.args.state, MODEL_FILE)
-        with open(path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(state, f, sort_keys=True)
-        os.replace(path + ".tmp", path)
+    def shared_host(self):
+        """The one long-lived agy process and shared Session for the owner's and attested collaborators' turns.
+        Its MCP servers are the AG2 Space tools both get (OWNER_TOOLS: the same grant for the two)."""
+        if self.host is None:
+            state = os.path.abspath(self.args.state)
+            self.host = acp_host.AcpHost(
+                lambda *a, **k: self.client_factory(*a, **k), self.args, STDERR_NAME, NOT_SIGNED_IN, log,
+                os.path.join(state, acp_host.SHARED_NAME), on_initialized=self.use_app_gemini_key,
+                mcp_servers=lambda init: self.sspace_servers(init, mcp_auth.OWNER_TOOLS), on_models=self.models_seen,
+                auth_probe=self.accounts.auth_marker, turn_cap=getattr(self.args, "shared_session_turns", 0),
+                media_root=os.path.realpath(os.path.join(state, acp_host.MEDIA_ROOT_NAME)),
+                auth_settled=lambda: self.key_outcome != UNREAD)
+        return self.host
 
     def models_seen(self, models: dict):
-        """Remember what a Session offered (ACP `models`), for the card; only ids and names are kept."""
-        offered = [{"id": str(m.get("modelId") or "")[:200], "name": str(m.get("name") or m.get("modelId") or "")[:80]}
-                   for m in (models.get("availableModels") or []) if isinstance(m, dict) and m.get("modelId")]
-        seen = {"available": offered, "current": str(models.get("currentModelId") or "")[:200]}
-        if {k: self.model_state().get(k) for k in seen} != seen:
-            self.save_model_state(**seen)
+        """Remember what a Session offered (ACP `models`), for the card."""
+        self.models.seen([(m.get("modelId"), m.get("name")) for m in (models.get("availableModels") or [])
+                          if isinstance(m, dict)], models.get("currentModelId"))
 
-    def model_card(self, state: dict, picked: str = "", ran: "str | None" = None, same: bool = False):
-        """(body, card): one reply button per model agy offered. After a pick (`picked`) the card has no
-        buttons: it says the switch is coming, then, with `ran` (the model the next turn ran on), that
-        it happened or that it did not; with `same`, that the pick is the model already in use."""
-        agent_card, issued_cards = connector_cards._core()
-        names = {m["id"]: m["name"] for m in state.get("available") or []}
-        now = state.get("current") or ""
-        if picked:
-            name = names.get(picked, picked)
-            if same:
-                return agent_card.build(MODEL_NOTE, "done", title="Model", body="Model: already %s" % name,
-                                        text="I'm already using %s. Nothing changed." % name)
-            if ran is None:
-                return agent_card.build(MODEL_NOTE, "info", title="Model", body="Model: switching to %s" % name,
-                                        text="Switching to %s on your next message. I'll confirm here once it has "
-                                             "switched." % name)
-            if ran == picked:
-                return agent_card.build(MODEL_NOTE, "done", title="Model", body="Model: now %s" % name,
-                                        status="Switched", text="Switched. I'm now using %s." % name)
-            return agent_card.build(MODEL_NOTE, "error", title="Model", body="Model: could not switch to %s" % name,
-                                    text="I could not switch to %s. I'm still using %s. Send /model to try again."
-                                         % (name, names.get(ran, ran or "my default model")))
-        buttons = [agent_card.button(name, "reply", reply="Use %s" % name,
-                                     command=agent_card.reply("model", "agent", model_verb(mid)))
-                   for mid, name in list(names.items())[:MODEL_BUTTONS]]
-        # The menu says when it stops acting (the time its record is kept), so the app can show it expired.
-        return agent_card.build(MODEL_CARD, "pending", title="Model", body="Pick a model for %s" % self.name,
-                                text="Now using %s." % names.get(now, now or "the default model"), buttons=buttons,
-                                expires_at_ms=int((time.time() + issued_cards.TTL_S) * 1000))
+    def quota_account(self) -> str:
+        """The account a limit is kept for: this agent's own Gemini API key, or the computer's Google sign-in. A
+        switch between the two leaves the old limit behind; another Google account is only known from agy's next
+        turn, which clears the limit (it answered) or records it again."""
+        return "api-key" if self.accounts.keyed() else "google"
 
-    def post_card(self, room, built) -> bool:
-        if built is None:
-            return False
-        try:
-            connector_cards.queue(self.args.bridge_state, str(room or ""), *built)
-            return True
-        except (OSError, ValueError) as e:
-            log("model card not queued:", "%s: %s" % (type(e).__name__, e))
-            return False
+    def limit_first(self, sent, result_file) -> str:
+        """Out of quota, the owner's ask for a card is answered by the limit's card, with the account in use."""
+        said = self.quota.says()
+        if not said:
+            return ""
+        text = " ".join(w for w in (said, self.accounts.using()) if w)
+        self.accounts.say(sent.get("channel_id"), account_switch.limited(self.accounts.quota_card(text)), result_file)
+        self.quota.shown()
+        return "quota-card-asked"
 
     def card_task(self, task_id, headers, path, result_file):
-        """The record of a task that was a card matter (a tap, or the owner's /model in their DM), else
-        None: a tap never reaches the model, and a tap this agent cannot match gets the fixed line."""
-        agent_card, _ = connector_cards._core()
-        # The card rules read the task as the core does (the trusted header parse), not this connector's.
-        with open(path, encoding="utf-8") as f:
-            sent, said = agent_card.reply_words(f.read())
-        verdict = connector_cards.click(sent, said, self.root)
-        state, outcome = self.model_state(), ""
-        if verdict.verdict == agent_card.COMMAND and verdict.command.kind == "model":
-            verb = verdict.command.verb
-            named = {m["id"] for m in state.get("available") or [] if model_verb(m["id"]) == verb}
-            # One model per button: a verb that names none, or more than one, picks nothing.
-            picked = named.pop() if len(named) == 1 else ""
-            if picked not in [m["id"] for m in state.get("available") or []]:
-                publish(result_file, quoted("That model is not one I can use now. Send /model for the current list.") + "\n")
-                outcome = "model-unknown"
-            elif picked == str(state.get("wanted") or state.get("current") or ""):
-                # Nothing new to switch. Only a model a turn has run on is "in use": a pick no turn has
-                # applied yet is still coming, and may yet be refused.
-                applied = not state.get("wanted") or state.get("told") == picked
-                room, card = str(sent.get("channel_id") or ""), self.model_card(state, picked=picked, same=applied)
-                publish(result_file, "[no-send] the model card answers\n" if self.post_card(room, card)
-                        else quoted(card[1]["text"]) + "\n")
-                outcome = "model-same" if applied else "model-pending"
-            else:
-                room = str(sent.get("channel_id") or "")
-                self.save_model_state(wanted=picked, asked_in=room, told="")
-                coming = self.model_card(state, picked=picked)
-                publish(result_file, "[no-send] the model card answers\n" if self.post_card(room, coming)
-                        else quoted(coming[1]["text"]) + "\n")
-                outcome = "model-picked"
-        elif (verdict.verdict == agent_card.FORGED and agent_card.owner_may_act(sent) is None
-              and (agent_card.card_click(sent) or {}).get("card_id") == MODEL_CARD):
-            # The owner tapped a model card this agent no longer keeps (a newer one replaced it, it is
-            # past its time, or an earlier install posted it): say so and show the current one.
-            outcome = self.expired_card(sent, state, result_file)
-        elif verdict.verdict in (agent_card.COMMAND, agent_card.FORGED):
-            publish(result_file, quoted(verdict.say) + "\n")
-            outcome = "card-refused"
-        elif said.lower() == MODEL_ASK and agent_card.owner_may_act(sent) is None:
-            outcome = self.offer_models(sent, result_file)
+        """The record of a task that was a card matter (a tap, or the owner's /model in their DM), else None."""
+        outcome = self.desk.task(path, result_file)
         if not outcome:
             return None
         log("card ->", task_id, outcome)
         return {"task": task_id, "status": "completed", "detail": outcome, "tier": headers["access_tier"], "card": outcome}
 
-    def menu(self, state):
-        """The card with the buttons, or None when it cannot be built (a name the card rules refuse):
-        the ask is then answered in words, never left to raise and be retried."""
-        try:
-            return self.model_card(state)
-        except ValueError as e:
-            log("model card not built:", str(e)[:200])
-            return None
-
-    def expired_card(self, sent, state, result_file) -> str:
-        """Answer a tap on a model card that no longer acts: the words, and a fresh card when one can be shown."""
-        try:
-            fresh = bool(state.get("available")) and self.post_card(sent.get("channel_id"), self.menu(state))
-        except ValueError:
-            fresh = False
-        publish(result_file, quoted(MODEL_EXPIRED if fresh else MODEL_EXPIRED_NO_CARD) + "\n")
-        return "model-card-expired"
-
-    def offer_models(self, sent, result_file) -> str:
-        """Answer the owner's ask with the model card (or the line saying why there is none)."""
-        state = self.model_state()
-        if not state.get("available"):
-            publish(result_file, quoted(MODEL_UNKNOWN) + "\n")
-        elif self.post_card(sent.get("channel_id"), self.menu(state)):
-            publish(result_file, "[no-send] the model card answers\n")
-        else:
-            publish(result_file, quoted("I could not post the model card. Try again in a moment.") + "\n")
-        return "model-card"
-
-    def asked_for_models(self, headers, path, status, text, result_file) -> str:
-        """agy answered the owner with the mark alone: show the card in their DM, or say where to ask.
-        '' for any other answer, and for any sender but the owner, whose mark is then ordinary text."""
-        if status != "completed" or (text or "").strip() != MODEL_MARK or headers.get("access_tier") != "owner":
-            return ""
+    def usage_task(self, task_id, headers, task_text, result_file):
+        """The owner asking how much of agy's own usage is left (agy_usage.asks), answered here and never by the
+        model; else None. Out of usage: the limit's card, as any card ask gets (in a room, the limit's room line).
+        Else, in a room, only to ask in the DM (usage is account data); in the DM the usage as read, or that it
+        cannot be read now."""
         agent_card, _ = connector_cards._core()
-        with open(path, encoding="utf-8") as f:
-            sent, _ = agent_card.reply_words(f.read())
-        if agent_card.owner_may_act(sent) is None:
-            return self.offer_models(sent, result_file)
-        publish(result_file, quoted(MODEL_IN_DM) + "\n")
-        return "model-card-elsewhere"
+        sent, said = agent_card.reply_words(task_text or "")
+        if not agy_usage.asks(said):
+            return None
+        if agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent):
+            return None     # anyone else's words, or a tap: as before
+        room = card_desk.in_room(sent)
+        if self.quota.says():
+            if room:
+                publish(result_file, quoted(self.quota.says_in_room()) + "\n")
+                outcome = "usage-limit-in-room"
+            else:
+                outcome = self.limit_first(sent, result_file)
+        elif room:
+            publish(result_file, quoted(agy_usage.ASK_IN_DM) + "\n")
+            outcome = "usage-ask-in-dm"
+        else:
+            text, outcome = self.usage_words()
+            # The account card, led by the usage: what is left, the account it is, and the switch, as one card.
+            self.accounts.say(sent.get("channel_id"), self.accounts.quota_card(text), result_file)
+        log("usage ->", task_id, outcome)
+        return {"task": task_id, "status": "completed", "detail": outcome, "tier": headers["access_tier"],
+                "card": outcome}
 
-    def tell_model_outcome(self, turn) -> str:
-        """After an owner turn that opened a Session: settle the pick it ran with, then say in the DM each
-        outcome not yet told, oldest first. The model state is settled whatever happens to the telling
-        (a switch agy refused is dropped, never asked for again); a notice whose card cannot be queued
-        stays owed, the newest UNTOLD_KEEP of them. '' when there was nothing to settle or tell."""
-        state = self.model_state()
-        kept = state.get("untold")
-        owed = [o for o in (kept if isinstance(kept, list) else [kept]) if isinstance(o, dict)]
-        wanted, outcome, changes = str(state.get("wanted") or ""), "", {}
-        if wanted and state.get("told") != wanted and turn.live:
-            ran = turn.model or ""
-            outcome = "switched" if ran == wanted else "not-switched"
-            owed.append({"picked": wanted, "ran": ran, "room": state.get("asked_in")})
-            # The model the turn ran on is the one in use, whatever a resumed Session reports of itself.
-            changes = dict(told=wanted, current=ran or state.get("current") or "",
-                           **({} if outcome == "switched" else {"wanted": ""}))
-        told = ""
-        while owed:
-            first = owed[0]
-            try:
-                card = self.model_card(state, picked=str(first.get("picked") or ""), ran=str(first.get("ran") or ""))
-            except ValueError:
-                card = None         # a notice that cannot be drawn is dropped, not kept in the way
-            if card is not None and not self.post_card(first.get("room"), card):
-                break
-            owed.pop(0)
-            told = "switched" if first.get("picked") == first.get("ran") else "not-switched"
-        owed = owed[-UNTOLD_KEEP:]
-        if changes or owed != ([] if kept is None else kept):
-            self.save_model_state(untold=owed, **changes)
-        return "untold" if owed else (outcome or told)
+    def usage_words(self) -> "tuple[str, str]":
+        """(the answer to a usage ask, its outcome): the windows as read, or why they cannot be shown."""
+        if self.accounts.keyed():
+            return agy_usage.ON_API_KEY, "usage-api-key"
+        agent = getattr(self.args, "agent_id", None) or ""
+        try:
+            got = self.usage_reader(agent)
+            if isinstance(got, dict) and got.get("stale") and self.renew_sign_in():
+                got = self.usage_reader(agent)
+        except Exception as e:  # noqa: BLE001 - a read that failed is a usage not available
+            log("usage not read:", "%s: %s" % (type(e).__name__, str(e)[:120]))
+            got = None
+        rows = agy_usage.rows_of(got.get("rows")) if isinstance(got, dict) else []
+        if not rows:
+            return agy_usage.UNAVAILABLE, "usage-unavailable"
+        # Only the sign-in the same read used is named (never the last one a turn saw).
+        who = account_switch.shown(str(got.get("account") or ""))
+        return agy_usage.words(rows, "this computer's Google sign-in%s" % (", " + who if who else "")), "usage"
+
     def sspace_servers(self, init, tools=frozenset()):
         """An owner's or team turn's MCP servers: AG2 Space as this agent, over stdio through --mcp-proxy-command
         under the shim, which lists and forwards only `tools`. Never over HTTP, where nothing filters the
@@ -829,25 +645,22 @@ class Connector:
 
     def run_turn(self, task_id, headers, prompt, owner, isolated=None, kind=None, message=""):
         """(status, text, detail, turn): status is completed | cancelled | timeout | gone | failed | refused.
-        With `owner` (TURNS' owner turn: the owner's or a collaborator's) it resumes the sender's Session for the
-        room in the working directory, under the owner's policy; any other runs `isolated` (guest_turn's pair),
-        opening one when not given, where only reads of the staged attachments are granted."""
+        With `owner` (TURNS' owner turn: the owner's or a collaborator's) it runs on the shared Session of the
+        long-lived agy (shared_host), in the working directory, under the owner's policy; any other runs
+        `isolated` (guest_turn's pair) in a short agy process of its own, opening one when not given, where only
+        reads of the staged attachments are granted."""
         if owner:
             cwd, tools = self.args.cwd, shell_web_on(self.args, headers, kind)
-            # The owner's pick is applied on the owner's own turn, never on a collaborator's, which
-            # shares this turn mode: "on your next message" is the owner's next message.
-            picked = self.model_state().get("wanted") if (kind or turn_for(headers)[0]) == OWNER else ""
-            with acp_host.task_media(headers, readable=True, log=log) as media:
+            host = self.shared_host()
+            with acp_host.task_media(headers, readable=True, log=log, parent=host.media_root) as media:
                 read_only = (media.folder,) if media.folder else ()
-                return acp_host.run_prompt(self.client_factory, self.args, headers, task_id, prompt,
-                                           lambda params: acp_host.decide_permission(params, True, cwd, tools=tools,
+                out = host.run_turn(prompt, lambda params: acp_host.decide_permission(params, True, cwd, tools=tools,
                                                                                       extra_keys=AGY_KEYS,
                                                                                       read_only=read_only,
                                                                                       **self.mcp_grant(headers, kind)),
-                                           self.store, STDERR_NAME, NOT_SIGNED_IN, log, media=media,
-                                           model=str(picked or "") or None,
-                                           on_models=self.models_seen,
-                                           mcp_servers=self.mcp_servers_for(headers, kind))
+                                    media=media, model=self.models.wanted(), view=self.view)
+            self.agy_pid = host.pid or self.agy_pid
+            return out
         if isolated is None:
             with guest_turn(self.args, headers, message) as pair:
                 return self.run_turn(task_id, headers, prompt, False, pair, message=message)
@@ -862,17 +675,80 @@ class Connector:
         # Images only: the prompt already lists the staged copies this turn may read.
         with acp_host.task_media(own_attachment_headers(headers, message), readable=False) as media:
             return acp_host.run_prompt(self.client_factory, self.args, headers, task_id, prompt, decide,
-                                       self.store, STDERR_NAME, NOT_SIGNED_IN, log, isolated=turn,
-                                       media=acp_host.Media(images=media.images))
+                                       self.store, STDERR_NAME, NOT_SIGNED_IN, log, isolated=turn, view=self.view,
+                                       media=acp_host.Media(images=media.images), model=self.models.wanted())
+
+    def renew_sign_in(self) -> bool:
+        """Start agy and open a Session, with no prompt (acp_host.start_only): agy renews its Google sign-in as it
+        starts, which a usage read alone never does, so the first ask after a long idle is answered too. Nothing
+        reaches the model. True when agy started and opened the Session."""
+        renewed = acp_host.start_only(self.client_factory, self.args, STDERR_NAME, log)
+        log("usage: agy started to renew its sign-in" if renewed else "usage: sign-in not renewed")
+        return renewed
+
+    def use_app_gemini_key(self, client, init, argv):
+        """Owner and collaborator turns only: agy on the Gemini API key saved in the app (gemini_key). The auth
+        mode is saved with the Session: a Session opened on the Google sign-in is not resumed on the key (its
+        session/load still bills that account's quota), nor the other way round."""
+        self.agy_pid, self.key_outcome = getattr(getattr(client, "p", None), "pid", None), None
+        keyed = authenticate_with_app_key(client, init, self.args.rpc_timeout, argv,
+                                  agent_id=getattr(self.args, "agent_id", None) or "", log=log,
+                                  report=lambda outcome: setattr(self, "key_outcome", outcome))
+        return API_KEY_AUTH if keyed else acp_host.SIGNED_IN_AUTH
+
+    @staticmethod
+    def in_owner_dm(path) -> bool:
+        """Whether the task is the owner's own, in their DM (the card rules' owner_may_act): the only place an
+        account notice is said. Elsewhere it is not said, and not marked seen, so the DM is told later."""
+        agent_card, _ = connector_cards._core()
+        try:
+            with open(path, encoding="utf-8") as f:
+                sent, _ = agent_card.reply_words(f.read())
+        except (OSError, ValueError):
+            return False
+        return agent_card.owner_may_act(sent) is None
+
+    def account_seen(self) -> str:
+        """Which account this owner turn's agy authenticated as (its own log's applyAuthResult): the line
+        saying so when it changed since the last turn (agy_account.saw), else ''. Best effort."""
+        try:
+            who = agy_account.signed_in_as(agy_account.agy_log_dir(getattr(self.args, "child_env", None)),
+                                           self.agy_pid) if self.agy_pid else ""
+            return self.accounts.saw(who)
+        except Exception as e:  # noqa: BLE001 - never fails the turn
+            log("account not read:", type(e).__name__)
+            return ""
+
+    def quota_hit(self, text, detail, task="", task_text="") -> str:
+        """agy is out of quota: tell the owner on each of their messages (quota_notice), with the reset time
+        when agy said one."""
+        try:
+            done = self.quota.hit(quota_notice.reset_from_text("%s %s" % (detail or "", text or "")),
+                                  task=task, task_text=task_text)
+        except Exception as e:  # noqa: BLE001 - a notice that cannot be sent never stops task service
+            done = "quota-failed (%s: %s)" % (type(e).__name__, str(e)[:120])
+        if done:
+            log("quota:", done)
+        return done
+
+    def account_task(self, task_id, headers, path, status_kind, result_file):
+        """A message carrying a sign-in code, an API key or its redaction marker, from anyone: it is never
+        passed to agy (no secret is taken in chat). Else None. The owner's words asking for the account card
+        are the card desk's (card_task), as every card's ask is."""
+        agent_card, _ = connector_cards._core()
+        with open(path, encoding="utf-8") as f:
+            _, said = agent_card.reply_words(f.read())
+        if agy_account.carries_secret(said):
+            log("not passed on ->", task_id, "(it carries a sign-in code, an API key or its redaction marker)")
+            publish(result_file, quoted(agy_account.KEY_IN_CHAT) + "\n")
+            return {"task": task_id, "status": "refused", "tier": headers["access_tier"], "policy": status_kind,
+                    "detail": "api-key-in-chat"}
+        return None
 
     @staticmethod
     def mcp_grant(headers, kind=None):
         """The policy's MCP grant for this sender: the AG2 Space tools for the owner and Team, else none."""
         return {"mcp_tool_ok": mcp_auth.owner_tool_ok} if sspace_tools_for(headers, kind) else {}
-
-    def mcp_servers_for(self, headers, kind=None):
-        tools = sspace_grant(headers, kind)
-        return (lambda init: self.sspace_servers(init, tools)) if tools else None
 
     def answer_body(self, headers, status, text, detail, turn=None):
         """What Sparrow posts: the turn's own text, the owner's with its markers acting (`acp_host.owner_text`),
@@ -907,36 +783,86 @@ class Connector:
         path = os.path.join(self.args.inbox, name)
         result_file = os.path.join(self.args.results, name)
         headers, message, operator_lines = parse_task(path)
-        kind, turn_kind = turn_for(headers)
+        self.quota.remember(path=path)     # the owner's DM, where a quota notice goes
+        task_text = card_desk.read_task(path)   # read now: the bridge may archive the file while the turn runs
+        kind, turn_kind = turn_for(headers, not getattr(self.args, "no_allow_collaborator", False))
         if turn_kind is None:
             log("refused (non-owner) ->", task_id, headers["access_tier"])
             publish(result_file, NON_OWNER_REFUSED)
             return {"task": task_id, "status": "refused", "tier": headers["access_tier"], "policy": kind}
         owner_turn = turn_kind == OWNER_TURN
+        owned = self.account_task(task_id, headers, path, status_kind=kind, result_file=result_file)
+        if owned:
+            return owned
         carded = self.card_task(task_id, headers, path, result_file)
         if carded:
             return carded
+        used = self.usage_task(task_id, headers, task_text, result_file)
+        if used:
+            return used
         event, _ = trigger_of(headers)
         log("wake ->", task_id, headers["access_tier"], event or "message")
+        self.view.turn("%s, %s" % (headers.get("sender_name") or headers["access_tier"], kind), message)
         t0 = time.time()
         self.launch = None
+        switched = ""
         if owner_turn:
             prompt = wake_prompt(task_id, headers, message, operator_lines, self.args.cwd, self.note,
-                                 shell_web=shell_web_on(self.args, headers, kind), kind=kind)
-            if headers.get("access_tier") == "owner":
-                prompt += "\n\n" + MODEL_HINT
+                                 shell_web=shell_web_on(self.args, headers, kind), kind=kind, shared=True)
+            if headers.get("access_tier") == "owner" and self.models.usable():
+                prompt += "\n\n" + model_switch.HINT
+            if headers.get("access_tier") == "owner" and self.accounts.usable():
+                prompt += "\n\n" + self.accounts.HINT
             status, text, detail, turn = self.run_turn(task_id, headers, prompt, True, kind=kind)
+            switched = self.account_seen() if kind == OWNER and self.in_owner_dm(path) else ""
         else:
             with guest_turn(self.args, headers, message) as pair:
                 prompt = wake_prompt(task_id, headers, message, operator_lines, None, self.note, readable=pair[1],
                                      kind=kind)
                 status, text, detail, turn = self.run_turn(task_id, headers, prompt, False, pair, message=message)
+        self.view.done(status)
         # The outcome of an earlier pick goes first: a menu asked for in this turn then stays the card in force.
-        told = self.tell_model_outcome(turn) if kind == OWNER else ""
-        asked = self.asked_for_models(headers, path, status, text, result_file)
-        body = self.answer_body(headers, status, text, detail, turn)
+        # The owner's pick runs on every turn, whoever sends it; the outcome is told in the owner's DM only,
+        # and only the owner's own turn may settle it as failed (another runtime's refusal is not theirs).
+        told = self.models.tell(turn.live, turn.model, headers.get("channel_id"), may_fail=kind == OWNER,
+                                **({"why": MODEL_NOT_OFFERED} if turn.model_skipped else {}))
+        if turn.model_skipped and told and kind == OWNER:
+            # The owner was told once; the pick is kept, and applies on a Session that offers it.
+            self.models.save(wanted=turn.model_skipped)
+        asked = self.desk.marked(headers.get("access_tier"), path, status, text, result_file)
+        # Out of quota: the owner is told by the account card, on each message; the card is the notice, so the room gets
+        # no error line while agy is out (or the limit's own words when no card could be sent).
+        limited = not asked and agy_account.quota_error(status, text, detail)
+        if owner_turn and limited and self.host is not None:
+            self.host.close()     # the owner may switch account for the limit: the next turn starts agy again
+        quota = self.quota_hit(text, detail, task_id, task_text) if limited else (self.quota.cleared() if status == "completed" else "")
+        unsaid = "" if asked else quoted(self.models.unsaid()).strip()
+        body = self.answer_body(headers, status, text, detail, turn) + (unsaid and unsaid + "\n")
+        if owner_turn and switched and not body.startswith("[no-send]"):
+            body = quoted(switched).strip() + "\n" + body
+        if limited and (self.quota.limited() or self.quota.answered(task_id)):
+            # The card is the owner's notice; anyone else who asked is told why there is no answer.
+            body = LIMITED_NO_SEND if kind == OWNER else quoted(LIMITED_FOR_OTHERS) + "\n"
+        elif limited:
+            body = quoted(quota_notice.words(
+                NAME, quota_notice.reset_from_text("%s %s" % (detail or "", text or "")), "")) + "\n"
+        signin = ""
+        if (owner_turn and not asked and agy_account.signed_out_error(status, detail) and acp_host.is_message(headers)
+                and self.in_owner_dm(path) and self.accounts.usable()):
+            # Signed out: the sign-in card in place of the error line; the line stays when it cannot be queued.
+            signin = "sign-in-card" if self.accounts.post(headers.get("channel_id"), self.accounts.signed_out_card()) \
+                else "sign-in-card-not-queued"
+            if signin == "sign-in-card":
+                # Only the error line gives way to the card: what this turn settled about a model or account stays.
+                kept = "\n".join(x for x in (quoted(switched).strip() if switched else "", unsaid) if x)
+                body = kept + "\n" if kept else account_switch.ANSWERED
         reason = ""
-        if self.launch is not None:
+        if self.launch is None and owner_turn and turn.session_id and sspace_tools_for(headers, kind):
+            # The shared Session was already open: its tools are the ones its own launch left it with.
+            reason = LaunchLog(self.args.session_store).get(turn.session_id)
+            if reason:
+                log("ag2-space MCP tools: the shared Session's launch:", reason)
+        elif self.launch is not None:
             launches = LaunchLog(self.args.session_store)
             reason, seen = tools_down(self.launch[0], self.launch[1], turn.resumed)
             if reason is None:
@@ -953,7 +879,8 @@ class Connector:
                 "tier": headers["access_tier"], "policy": kind, "isolated": not owner_turn, "turn_s": round(time.time() - t0, 3),
                 "permissions": turn.decisions, "updates": dict(turn.updates), "answer_chars": len(text or ""),
                 "sspace_tools_down": reason,
-                "model": turn.model, **({"model_switch": told} if told else {}), **({"card": asked} if asked else {})}
+                "model": turn.model, **({"model_switch": told} if told else {}), **({"card": asked} if asked else {}),
+                **({"quota": quota} if quota else {}), **({"sign_in": signin} if signin else {})}
 
     def pending_tasks(self, seen):
         now = time.time()
@@ -964,6 +891,14 @@ class Connector:
         return names
 
     def serve(self):
+        try:
+            self._serve()
+        finally:
+            if self.host is not None:
+                self.host.close()   # the long-lived agy ends with the connector
+            self.view.drain()   # lines still queued for the live view reach it before the process ends
+
+    def _serve(self):
         done_path = os.path.join(self.args.state, "done")
         metrics = os.path.join(self.args.state, "metrics.jsonl")
         seen = set(load_done(done_path))
@@ -972,6 +907,10 @@ class Connector:
         while not stop_requested():
             with contextlib.suppress(Exception):   # a card's ledger entry never stops task service
                 connector_cards.absorb(self.args.bridge_state, self.root)
+            with contextlib.suppress(Exception):   # a quota card the bridge dropped is queued again
+                self.quota.tick()
+            with contextlib.suppress(Exception):   # the app's answer to a saved-account pick, when one waits
+                self.accounts.tick()
             names = self.pending_tasks(seen)
             if not names:
                 if self.args.once and done >= self.args.once:
@@ -1021,9 +960,13 @@ def build_parser():
     ap.add_argument("--allow-non-owner", action="store_true",
                     help="no effect, kept so existing configs parse: an attested collaborator always gets the "
                          "owner's turn, any other non-owner an isolated read-only one (all on the owner's agy sign-in)")
+    ap.add_argument("--no-allow-collaborator", action="store_true",
+                    help="serve an attested collaborator as a guest is (isolated, read-only), never the shared Session")
     ap.add_argument("--allow-owner-shell-web", action="store_true",
                     help="let the owner's turns, and an attested collaborator's, run shell commands and fetch or "
                          "search the web (never plain Team's or a guest's; default: off)")
+    ap.add_argument("--shared-session-turns", type=count_arg, default=0,
+                    help="start a new shared Session after this many turns (default 0: never)")
     ap.add_argument("--once", type=count_arg, default=0, help="exit after N tasks")
     ap.add_argument("--idle-exit", type=float, default=0, help="exit after S idle seconds")
     ap.add_argument("--poll", type=float, default=0.2)
