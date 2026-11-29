@@ -151,5 +151,39 @@ class SwitchRace(unittest.TestCase):
         self.assertEqual(rt.holders(self.ws, "task-t1") + rt.holders(self.ws, "task-t2"), [])
 
 
+    def migrate(self):
+        import pool_route_handler as prh
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(prh.migrate_dirs(str(self.ws), self.wid), 0)
+        return json.loads(out.getvalue())
+
+    def test_a_switch_after_publication_moves_the_pending_wake_with_its_seat(self):
+        self.assertEqual(self.tick()["outcome"], "redelivered")
+        tid = self.wake()
+        self.assertTrue(pd.find(self.ws, self.wid, tid).name.endswith(pd.PENDING_SUFFIX), "not still pending")
+        other = self.ws / "tasks" / "task-ordinary1.txt"
+        other.write_text(f"id: task-ordinary1\nrequested_worker: {self.wid}\ntask: x\n")
+        rt.route(self.ws, {"id": "task-ordinary1", "source": "room", "requested_worker": self.wid})
+        self.record("migrating")
+        moved = self.migrate()
+        self.assertEqual((moved["moved"], moved["returned"]), ([tid], ["task-ordinary1"]))
+        self.record("own")
+        self.assert_core_never_got_it()
+        self.assertTrue((C.worker_dirs(self.wid, self.ws)[0] / f"{tid}.txt").is_file())
+        self.assertEqual(self.tick()["outcome"], "redelivered")
+        self.assert_core_never_got_it()
+
+    def test_only_headers_above_task_mark_a_task_target_only(self):
+        f = self.ws / "probe.txt"
+        f.write_text(f"id: task-x\ntask: x\ntarget_only: {self.wid}\n")
+        self.assertFalse(pd.target_only_for(f, self.wid))
+        f.write_text(f"id: task-x\ntarget_only: {self.wid}\ntask: x\n")
+        self.assertEqual((pd.target_only_for(f, self.wid), pd.target_only_for(f, "other")), (True, False))
+        f.write_text("id: task-x\n")
+        self.assertFalse(pd.target_only_for(f, self.wid))
+        self.assertFalse(pd.target_only_for(self.ws / "absent.txt", self.wid))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

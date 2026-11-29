@@ -50,6 +50,7 @@ from local_task_protocol import valid_archive_lookup_id  # noqa: E402
 pr = _sibling("pool_roster")
 rt = _sibling("pool_router")
 sup = _sibling("pool_supervise")
+pd = _sibling("pool_delivery")
 
 SOURCE = "pool-ask"
 NO_SEND = "[no-send]"
@@ -128,8 +129,10 @@ def resolve_in(roster, name: str) -> str:
 
 def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
             tier: str = "team", relayed_from: "str | None" = None,
-            parent_task: "str | None" = None, parent_generation: "int | None" = None) -> str:
-    """The task file. `task:` is the LAST header: everything below it is body."""
+            parent_task: "str | None" = None, parent_generation: "int | None" = None,
+            target_only: bool = False) -> str:
+    """The task file. `task:` is the LAST header: everything below it is body. `target_only` marks it
+    for `to` alone, which a folder switch honours by moving it with that worker."""
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}: {tier!r}")
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -150,6 +153,8 @@ def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
         lines.append("collaborator: true")
     if to != pr.CORE:
         lines.append(f"requested_worker: {to}")
+        if target_only:
+            lines.append(f"{pd.TARGET_ONLY_HEADER}: {header_safe_value(to)}")
     if parent_task:
         lines.append(f"parent_task: {header_safe_value(parent_task)}")
         if parent_generation is not None:
@@ -193,7 +198,7 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     tmp = tasks / f".{task_id}.txt.tmp"
     tmp.write_text(compose(task_id, rid, question, sender=sender, wait=wait_s > 0, tier=tier,
                            relayed_from=relayed_from, parent_task=parent_task,
-                           parent_generation=parent_generation), encoding="utf-8")
+                           parent_generation=parent_generation, target_only=target_only), encoding="utf-8")
     task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
     if target_only and not own:
         try:

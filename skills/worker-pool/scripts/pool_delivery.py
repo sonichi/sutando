@@ -386,8 +386,8 @@ def _hand_off_pass(ws: Path, recipient: str, out: dict) -> set:
 
 def migrate_to_own_dirs(workspace, recipient: str, own_tasks, own_origin) -> dict:
     """Empty `recipient`'s deliveries folder into its own tasks folder, for a worker switched to its own
-    folders. Under each task's lock and the folder lock: a task its own lane queued (`own_origin(id)`) has
-    its payload moved into `own_tasks` and its sentinel archived. Any other task still `pending` (never
+    folders. Under each task's lock and the folder lock: a task its own lane queued (`own_origin(id)`), or one
+    marked for it alone (`target_only_for`), has its payload moved into `own_tasks` and its sentinel archived. Any other task still `pending` (never
     accepted) is handed back as `hand_off_to_core` does: attribution revoked first, then sentinel and `.pending`
     record withdrawn, payload touched so the core's watcher picks it up. One the worker accepted, or answered,
     stays the worker's: its session may still be running it, so only a hand-off after that session is gone
@@ -422,7 +422,8 @@ def migrate_to_own_dirs(workspace, recipient: str, own_tasks, own_origin) -> dic
                 if find_in(dfd, task_id) is None:
                     continue
                 payload = payload_path(ws, task_id)
-                if not own_origin(task_id):
+                # A target-only task moves with its seat: handed back, the core would take it.
+                if not (own_origin(task_id) or target_only_for(payload, recipient)):
                     state = _residue_state(ws, recipient, task_id, find_in(dfd, task_id))
                     if state != "pending":
                         out["kept"][task_id] = "accepted" if state == "died-mid-work" else state
@@ -454,6 +455,25 @@ def migrate_to_own_dirs(workspace, recipient: str, own_tasks, own_origin) -> dic
                     os.close(afd)
                 out["moved"].append(task_id)
     return out
+
+
+# A task carrying `target_only: <recipient>` above `task:` is for that recipient alone (pool_ask).
+TARGET_ONLY_HEADER = "target_only"
+
+
+def target_only_for(payload, recipient: str) -> bool:
+    """Whether the task at `payload` is marked for `recipient` alone; only headers above `task:` count."""
+    try:
+        with open(payload, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("task:"):
+                    return False
+                key, sep, value = line.partition(":")
+                if sep and key.strip() == TARGET_ONLY_HEADER:
+                    return value.strip() == recipient
+    except OSError:
+        return False
+    return False
 
 
 def writer_path() -> Path:
