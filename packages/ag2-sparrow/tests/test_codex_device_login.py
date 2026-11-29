@@ -659,7 +659,9 @@ class RemoteCardTest(Home, CardWorld, unittest.TestCase):
         self.assertEqual((pointer["text"], pointer.get("buttons")), (connector_cards.ANSWERED_BELOW, None))
         self.assertEqual((room, shown["id"], shown["state"]), (self.DM, dl.DEVICE_CARD, "pending"))
         self.assertIn("open the sign-in page at auth.openai.com", shown["text"])
-        self.assertIn("enter this one-time code: %s. It works for 5 minutes." % CODE, shown["text"])
+        self.assertIn("enter this one-time code:\n\n%s\n\nIt works for 14 minutes." % CODE, shown["text"])
+        self.assertIn(CODE, shown["text"].split("\n"), "the code alone on its own line: a long press selects just it")
+        self.assertEqual(dl.LOGIN_WAIT_S, 840.0, "just inside the 15 minutes OpenAI's device code lasts")
         self.assertEqual([(b["kind"], b["label"], b["url"]) for b in shown["buttons"]],
                          [("url", "Open auth.openai.com", LINK)])
         self.assertAlmostEqual(shown["expires_at"] / 1000, time.time() + dl.LOGIN_WAIT_S, delta=30)
@@ -747,10 +749,15 @@ class RemoteCardTest(Home, CardWorld, unittest.TestCase):
         ((_, expired),) = self.posted("$card1")
         self.assertEqual(self.ops(), [("edit", "$card1")])
         self.assertEqual((expired["id"], expired["state"]), (account_switch.CARD, "error"))
-        self.assertEqual(expired["text"], "The sign-in code expired before it was used, so I stopped it. "
+        self.assertEqual(expired["text"], "The code expired before it was used. Tap Add account for a new one. "
                                           + account_switch.BELOW, "one way on: the buttons below")
+        self.assertIn(("Add account", "card:account:agent:add"),
+                      [(b["label"], b.get("command")) for b in expired["buttons"]], "a new code is one tap away")
         self.assertNotIn(CODE, json.dumps(expired))
         self.assertTrue(self.stub_gone())
+        self.mode("")
+        self.assertEqual(self.tap("task-again", expired, "Add account", "$card1"), account_switch.ANSWERED)
+        self.assertEqual(metrics(self.work)[-1]["card"], "account-device-started", "the expired card's tap starts afresh")
 
     def test_a_question_nobody_answers_is_withdrawn_and_the_staged_account_signed_out(self):
         self.confirm()
@@ -965,7 +972,7 @@ class RemoteUnitTest(Home, unittest.TestCase):
         r.accounts.card.assert_called_with("error", "I could not use that account: why. I'm using a.", ask=True)
         with mock.patch.object(dl, "answer", return_value=("expired", "b@x.org", ["$old", "$e"])):
             self.assertEqual(r.tapped(dl.USE, self.OWNER, "out"), "account-device-expired")
-        r.accounts.card.assert_called_with("error", dl.UNANSWERED % (5, "I'm using a."), ask=True)
+        r.accounts.card.assert_called_with("error", dl.UNANSWERED % (14, "I'm using a."), ask=True)
         self.assertEqual([c.kwargs["edit"] for c in r.accounts.post.call_args_list], ["$e", "$e"], "the outcome, on the card answered")
         self.mode("logout-fail")
         self.assertEqual(r.tapped(dl.SIGN_OUT, self.OWNER, "out"), "account-not-signed-out")
