@@ -1062,6 +1062,96 @@ class RemoteUnitTest(Home, unittest.TestCase):
         self.assertEqual(r.tick(), "")
 
 
+class EmailCodeTest(Home, unittest.TestCase):
+    """The code also emailed through S.space's owner sign-in-code action (stubbed: nothing is sent): one call
+    after the card is queued, bound to that card, never naming a recipient; its line, or none, on the card."""
+
+    OWNER = dict(RemoteUnitTest.OWNER, task_id="t-1")
+
+    def remote(self, answer):
+        self.calls_made, self.logged = [], []
+
+        def execute(action, arguments, timeout):
+            self.calls_made.append((action, arguments, timeout))
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        accounts = mock.Mock(name="accounts", publish=lambda path, body: None, quoted=lambda t: t,
+                             pending=lambda: {}, post=mock.Mock(return_value=True), using=lambda: "I'm using a.")
+        accounts.name = "Codex"
+        r = dl.Remote(accounts, self.state, Path(self.tmp.name), str(self.codex), self.env,
+                      lambda *a: self.logged.append(" ".join(map(str, a))), homes=lambda: [], execute=execute,
+                      background=lambda work: work())
+        r.fresh = lambda sent: True
+        return r
+
+    def texts(self, r):
+        return [(c.kwargs.get("edit"), c.kwargs.get("below", False), c.args[1][1]["text"])
+                for c in r.accounts.post.call_args_list]
+
+    def add(self, answer):
+        self.mode("hang")
+        r = self.remote(answer)
+        self.assertEqual(r.tapped(dl.ADD, self.OWNER, "out"), "account-device-started")
+        return r
+
+    def test_each_result_puts_its_one_line_on_the_code_card(self):
+        for word, line in dl.EMAIL_LINES.items():
+            with self.subTest(word=word):
+                r = self.add({"result": word})
+                (first_edit, first_below, first), (edit, below, text) = self.texts(r)
+                self.assertEqual((first_edit, first_below, edit, below), ("$e", True, "$e", False), "the same card, in place")
+                self.assertNotIn(line, first, "the card is queued before the email is asked for")
+                self.assertTrue(text.endswith("\n\n" + line) and CODE in text, text)
+                self.assertEqual(r.tapped(dl.ADD, self.OWNER, "out"), "account-device-again")
+                self.assertIn(line, self.texts(r)[-1][2], "shown again with its line, and not emailed again")
+                self.assertEqual(len(self.calls_made), 1)
+                self.assertFalse(any(CODE in ln for ln in self.logged), self.logged)
+                r.stop()
+
+    def test_disabled_unknown_or_failed_says_nothing_and_logs_no_code(self):
+        for answer in ({"result": "disabled_by_owner"}, {"result": "ACTION_NOT_FOUND"}, {"is_error": True,
+                       "code": "NOT_FOUND"}, "something " + CODE, None, LookupError("no action " + CODE),
+                       TimeoutError(CODE)):
+            with self.subTest(answer=answer):
+                r = self.add(answer)
+                self.assertEqual(len(self.texts(r)), 1, "the code card only, no line")
+                self.assertEqual(len(self.calls_made), 1)
+                self.assertTrue(any("sign-in code email" in ln for ln in self.logged), self.logged)
+                self.assertFalse(any(CODE in ln for ln in self.logged), self.logged)
+                r.stop()
+
+    def test_the_call_names_no_recipient_and_is_bound_to_the_tapped_card(self):
+        r = self.add({"status": "sent"})
+        [(action, args, timeout)] = self.calls_made
+        self.assertEqual((action, timeout), (dl.EMAIL_ACTION, dl.EMAIL_TIMEOUT_S))
+        self.assertFalse({"to", "email", "recipient", "address"} & set(args), args)
+        self.assertEqual(args["binding"], {"room_id": "!dm:s", "event_id": "$e", "task_id": "t-1"})
+        meta = detached_login.read_json(r.dir / "meta.json")
+        self.assertEqual((args["template"], args["agent_display_name"], args["code"], args["sign_in_url"]),
+                         ("sign_in_code", "Codex", CODE, LINK))
+        self.assertEqual(args["expires_at_ms"], int((meta["at"] + dl.LOGIN_WAIT_S) * 1000))
+
+    def test_a_sign_in_that_moved_on_before_the_answer_keeps_its_card(self):
+        held = []
+        self.mode("hang")
+        r = self.remote({"result": "sent"})
+        r.background = held.append
+        r.tapped(dl.ADD, self.OWNER, "out")
+        r.stop()
+        posted = len(self.texts(r))
+        self.assertEqual(held[0](), "sent")
+        self.assertEqual(len(self.texts(r)), posted, "no line put on a card that no longer shows this code")
+
+    def test_without_an_action_client_nothing_is_asked_and_the_card_is_as_before(self):
+        self.mode("hang")
+        r = self.remote({"result": "sent"})
+        r.execute = None
+        r.tapped(dl.ADD, self.OWNER, "out")
+        self.assertEqual(len(self.texts(r)), 1)
+        self.assertEqual(self.calls_made, [])
+
+
 class CardInvariantTest(Home, unittest.TestCase):
     """Every card ever queued with a code stays in exactly one of {the running sign-in's live cards, the
     withdrawal journal} until a code-free edit of it is queued, whatever happens in between: random,

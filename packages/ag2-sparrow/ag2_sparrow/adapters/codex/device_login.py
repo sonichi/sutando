@@ -41,6 +41,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -86,6 +87,34 @@ UNANSWERED = "You didn't answer within %d minutes, so I signed that account out 
 CODE_EXPIRED = "The code expired before it was used. Tap Add account for a new one."
 NO_CARD_AGAIN = "I couldn't show the sign-in on this card; the earlier sign-in card still works."
 ANSWERED_ALREADY = "That sign-in was already answered or is over, so nothing changed."
+
+# The owner's sign-in-code email, an S.space server action still being built: its names are all in this
+# block (EMAIL_*, email_arguments, email_result), so a rename on the server is a rename here only.
+EMAIL_ACTION, EMAIL_TEMPLATE, EMAIL_TIMEOUT_S = "account.owner.signin_code.email", "sign_in_code", 10.0
+EMAIL_LINES = {
+    "sent": "I also emailed this code to you.",
+    "owner_has_no_verified_email": "I couldn't email it: no verified email on your S.space account.",
+    "rate_limited": "I couldn't email it right now (too many codes); copy it from here.",
+}
+EMAIL_OFF = "disabled_by_owner"     # like any other answer, an error or none: nothing on the card
+
+
+def email_arguments(agent: str, meta: dict, room: str, card_event: str, task_id: str) -> dict:
+    """What the server action is sent: no recipient (the server mails the agent's owner, if anyone), and the
+    card it is bound to (the tapped card's event and its task)."""
+    return {"template": EMAIL_TEMPLATE, "agent_display_name": agent, "code": meta["code"],
+            "expires_at_ms": int((float(meta["at"]) + LOGIN_WAIT_S) * 1000), "sign_in_url": meta["link"],
+            "binding": {"room_id": room, "event_id": card_event, "task_id": task_id}}
+
+
+def email_result(answer) -> str:
+    """The action's result word ("sent", "rate_limited", ...) from its answer; '' for an error or no word."""
+    if isinstance(answer, str):
+        return answer
+    if not isinstance(answer, dict) or answer.get("is_error") or answer.get("error"):
+        return ""
+    word = answer.get("result", answer.get("status"))
+    return word if isinstance(word, str) else ""
 
 
 class Refused(Exception):
@@ -522,10 +551,13 @@ class Remote:
     executable, `env` the CLI's environment (its live CODEX_HOME)."""
 
     def __init__(self, accounts, state_dir, root, codex, env, log, homes=None, popen=subprocess.Popen,
-                 run=subprocess.run):
+                 run=subprocess.run, execute=None, background=None):
         self.accounts, self.dir, self.root = accounts, Path(state_dir) / STATE, Path(root)
         self.codex, self.env, self.log = codex, env, log
         self.homes, self.popen, self.run = homes or (lambda: installed_homes()), popen, run
+        # `execute(action, arguments, timeout)`: an S.space action call, None where this connector has none.
+        self.execute = execute
+        self.background = background or (lambda work: threading.Thread(target=work, daemon=True).start())
 
     def busy(self) -> bool:
         return bool(current(self.dir))
@@ -584,6 +616,7 @@ class Remote:
                                  command=agent_card.reply("account", "agent", verb))
 
     def code_card(self, meta):
+        """The link and code, and the line saying whether the code was also emailed (`email_code`)."""
         host = urllib.parse.urlsplit(meta["link"]).hostname
         agent_card, _ = connector_cards._core()
         # Codex keeps one sign-in, so there is no saved account to pick: switching is signing in to the other one.
@@ -593,7 +626,8 @@ class Remote:
                                     "works for %d minutes. I'll ask you here "
                                     "before I use the account; until then I keep using the one I have.%s"
                          % (host, meta["code"], int(LOGIN_WAIT_S // 60),
-                            self._unshare(login_state(self.env)["linked"])),
+                            self._unshare(login_state(self.env)["linked"]))
+                         + (("\n\n" + EMAIL_LINES[meta["emailed"]]) if meta.get("emailed") in EMAIL_LINES else ""),
                          [agent_card.button("Open %s" % host, "url", url=meta["link"])],
                          expires_at=float(meta["at"]) + LOGIN_WAIT_S)
 
@@ -648,7 +682,35 @@ class Remote:
         self.retry()        # a sign-in replaced by this one owes its cards' withdrawals
         self.accounts.publish(result_file, account_switch.ANSWERED)
         self.log("device sign-in", "shown again" if again else "started")
+        if not again and meta["phase"] == CODE_PHASE:
+            self.background(lambda: self.email_code(meta, room, tapped, str(sent.get("task_id") or "")))
         return "account-device-again" if again else "account-device-started"
+
+    def email_code(self, meta, room, tapped, task_id) -> str:
+        """Ask S.space once to email the owner this sign-in's code, after its card is queued; its line goes on
+        that card while it still shows this code. The result word, '' for none. The code is never logged."""
+        if self.execute is None:
+            self.log("sign-in code email: no S.space action client here")
+            return ""
+        try:
+            said = email_result(self.execute(EMAIL_ACTION, email_arguments(self.accounts.name, meta, room, tapped,
+                                                                           task_id), EMAIL_TIMEOUT_S))
+        except Exception as e:  # noqa: BLE001 - not emailed is said nowhere: the card already has the code
+            self.log("sign-in code email failed:", type(e).__name__)
+            return ""
+        if said not in EMAIL_LINES:
+            # Only a word this block knows is logged: an unknown answer could carry anything.
+            self.log("sign-in code email not sent:", said if said == EMAIL_OFF else "no or unknown result")
+            return said if said == EMAIL_OFF else ""
+        with locked(self.dir):
+            now = read_json(self.dir / "meta.json")
+            if now.get("id") != meta["id"] or now.get("phase") != CODE_PHASE or now.get("edit") != tapped:
+                return said     # answered, ended or moved on meanwhile: that card no longer shows this code
+            now = dict(now, emailed=said)
+            write_private(self.dir / "meta.json", now)
+            shown = self.accounts.post(room, self.code_card(now), edit=tapped)
+        self.log("sign-in code email:", said if shown else said + " (card line not shown)")
+        return said
 
     def answer(self, use, sent, result_file) -> str:
         room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
