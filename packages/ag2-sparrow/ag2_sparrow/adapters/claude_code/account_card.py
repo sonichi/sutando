@@ -253,6 +253,7 @@ class AccountCard(account_switch.AccountSwitch):
 
     def status(self) -> tuple:
         """The shared card's reading, keeping what it read of the account in use for `offers`."""
+        self.sweep_sign_in()
         SEEN.pop(str(self.cfg.get("CLAUDE_CONFIG_DIR") or ""), None)
         try:
             return super().status()
@@ -315,6 +316,14 @@ class AccountCard(account_switch.AccountSwitch):
     def sign_in_dir(self) -> Path:
         return Path(records.state_dir(self.root)) / "account-sign-in"
 
+    def sweep_sign_in(self) -> None:
+        """What a sign-in that ended without its code left behind (its key above all) is deleted."""
+        try:
+            if accounts.sweep(self.sign_in_dir(), card_seal.TTL_S):
+                self.log("an ended sign-in's files were removed")
+        except OSError as e:
+            self.log("ended sign-in not removed:", type(e).__name__)
+
     def sign_in(self, sent, result_file) -> str:
         """"Add account…": start Claude Code's sign-in here and show its page and the code box in place of the
         card tapped. The code card's command names this sign-in's own nonce (kept beside it, gone with it)."""
@@ -325,21 +334,25 @@ class AccountCard(account_switch.AccountSwitch):
             if why:
                 raise accounts.Refused(why)
             env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.cfg.get("CLAUDE_CONFIG_DIR") or ""))
+            made = {}
+
+            def ready(link, d):
+                """Under the sign-in's own lock: this sign-in's nonce and key, or it is ended there."""
+                if not account_switch.page_ok(link):
+                    raise accounts.Refused("the sign-in page I was given is not one I can show")
+                made["nonce"] = secrets.token_hex(8)
+                fd = os.open(str(d / "card"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(made["nonce"])
+                try:
+                    made["seal"] = card_seal.new_key(d / accounts.SEAL_FILE)
+                except (ImportError, OSError, ValueError) as e:
+                    self.log("sign-in key not made:", type(e).__name__)
+                    raise accounts.Refused(NO_SEAL)
+
             link = accounts.start(dict(self.cfg, CLAUDE=self.cfg.get("CLAUDE") or "claude"), env, self.sign_in_dir(),
-                                  **({"popen": self.popen} if self.popen else {}))
-            if not account_switch.page_ok(link):
-                accounts.cancel(self.sign_in_dir())
-                raise accounts.Refused("the sign-in page I was given is not one I can show")
-            nonce = secrets.token_hex(8)
-            fd = os.open(str(self.sign_in_dir() / "card"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(nonce)
-            try:
-                seal = card_seal.new_key(self.sign_in_dir() / accounts.SEAL_FILE)
-            except (ImportError, OSError, ValueError) as e:
-                accounts.cancel(self.sign_in_dir())
-                self.log("sign-in key not made:", type(e).__name__)
-                raise accounts.Refused(NO_SEAL)
+                                  ready=ready, **({"popen": self.popen} if self.popen else {}))
+            nonce, seal = made["nonce"], made["seal"]
         except (accounts.Refused, OSError) as e:
             self.say(room, self.card("error", "I could not start a sign-in: %s" % e), result_file, tapped)
             return "account-signin-refused"
@@ -384,8 +397,9 @@ class AccountCard(account_switch.AccountSwitch):
             opened = card_seal.open_value(self.sign_in_dir() / accounts.SEAL_FILE, code.strip(),
                                           card_seal.binding(click.get("card_id", ""), click.get("action", "")))
             if opened is None or not CODE_WORDS.fullmatch(opened.strip()):
+                # Ended here, under the lock: a sign-in started after this one is never the one ended.
                 why["said"] = "unsealed" if opened is None else "bad"
-                return None
+                return accounts.END
             return opened
 
         room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
@@ -395,7 +409,6 @@ class AccountCard(account_switch.AccountSwitch):
             self.say(room, self.card("error", STALE_CODE), result_file, tapped)
             return "account-signin-stale"
         if why:
-            accounts.cancel(self.sign_in_dir())
             words = UNSEALED if why["said"] == "unsealed" else ("That is not the code the sign-in page shows; start "
                                                                  "again with Add account….")
             self.say(room, self.card("error", words), result_file, tapped)

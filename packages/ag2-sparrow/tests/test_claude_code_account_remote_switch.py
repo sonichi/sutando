@@ -1070,6 +1070,13 @@ class PhoneSignIn(Remote):
             self.started.append((env.get("CLAUDE_CONFIG_DIR"), str(state_dir)))
             Path(state_dir).mkdir(parents=True, exist_ok=True)      # as Claude Code's own start leaves it
             self.waiting = True
+            if kw.get("ready"):
+                try:
+                    kw["ready"](self.link, Path(state_dir))         # under the real start's lock
+                except BaseException:
+                    self.cancelled.append(str(state_dir))
+                    self.waiting = False
+                    raise
             return self.link
 
         def give(state_dir, code, **kw):
@@ -1081,6 +1088,10 @@ class PhoneSignIn(Remote):
         def give_checked(state_dir, check, **kw):
             """The real lock, with the stand-in sign-in behind it: `check` decides, then the code is given."""
             code = check()
+            if code is accounts.END:                                # ended under the same lock
+                self.cancelled.append(str(state_dir))
+                self.waiting = False
+                return False, ""
             return (False, "") if code is None else give(state_dir, code.strip())
 
         for name, fake in (("start", start), ("give_code", give), ("give_checked", give_checked),
@@ -1214,7 +1225,9 @@ class PhoneSignIn(Remote):
         self.claim(self.task("task-once", "Submit code", reply_to="$acct", click=dict(SUBMIT, input_ref=ref)))
         ref = card_input.put(self.bridge, {"code": good}, SUBMIT)      # the same sealed value sent again
         rc, out = self.claim(self.task("task-again", "Submit code", reply_to="$acct", click=dict(SUBMIT, input_ref=ref)))
-        self.assertIn("(account-signin-unsealed)", out["refused"])
+        # The sign-in it was sealed for is over, key and folder gone: the replay opens nothing and reaches nobody.
+        self.assertIn("(account-signin-stale)", out["refused"])
+        self.assertFalse(self.sign_in_dir().exists())
         self.assertEqual(self.given, [CODE], "a replay finds the key gone")
 
     def test_a_key_past_the_sign_ins_wait_opens_nothing(self):
@@ -1283,7 +1296,10 @@ class PhoneSignIn(Remote):
 
     def test_a_sign_in_whose_card_cannot_be_bound_is_not_shown(self):
         self.posted()
-        with mock.patch.object(accounts, "start", lambda *a, **kw: LINK):     # leaves no sign-in folder
+        def start(*a, **kw):                                    # leaves no sign-in folder to write into
+            kw["ready"](LINK, Path(self.home) / "no-such-folder")
+            return LINK
+        with mock.patch.object(accounts, "start", start):
             rc, out = self.tap("task-nodir", ADD)
         self.assertIn("(account-signin-refused)", out["refused"])
 
