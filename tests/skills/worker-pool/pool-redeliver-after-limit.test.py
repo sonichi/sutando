@@ -416,6 +416,33 @@ if callable(redeliver):
         check("and is redelivered to once its switch settles",
               redeliver(ws, REPO, WID, runner=Tmux(IDLE)).get("outcome"), "redelivered")
 
+    # On its own folders the wake lands in the worker's own inbox, never under deliveries/.
+    own = Path(tempfile.mkdtemp(prefix="pool-redeliver-own-"))
+    own_tasks, own_results = own / "tasks", own / "results"
+    (own_results / "archive").mkdir(parents=True)
+    own_tasks.mkdir()
+
+    def own_inbox(workspace, to, question, **kw):
+        (own_tasks / f"{kw['task_id']}.txt").write_text(f"id: {kw['task_id']}\ntask: wake\n")
+        return {"task_id": kw["task_id"], "to": to}
+
+    def answered_only(workspace, to, question, **kw):
+        (own_results / "archive" / f"{kw['task_id']}.txt").write_text("[no-send]\n")
+        return {"task_id": kw["task_id"], "to": to}
+
+    for n, (dirs, fake, want) in enumerate((
+            (None, own_inbox, "not-reached"),
+            ((own_tasks, own_results), lambda *a, **k: {"task_id": k["task_id"]}, "not-reached"),
+            ((own_tasks, own_results), own_inbox, "redelivered"),
+            ((own_tasks, own_results), answered_only, "redelivered"))):
+        hold(ws, status="cleared", released_at=RELEASED + 20 + n, cleared_by="cli-pane")
+        with mock.patch.object(connections, "worker_dirs_state", return_value="own"), \
+                mock.patch.object(connections, "worker_dirs", return_value=dirs), \
+                mock.patch.object(ask_mod, "ask", side_effect=fake):
+            out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
+        check(f"own folders case {n}: served only when its own inbox or results hold the task",
+              out.get("outcome"), want)
+
     with mock.patch.object(sup, "limit_released_at", return_value=None):
         check("no release to serve: nothing is sent", redeliver(ws, REPO, WID, runner=Tmux(IDLE)).get("outcome"),
               "no-release")
