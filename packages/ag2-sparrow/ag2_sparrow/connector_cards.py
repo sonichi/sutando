@@ -31,7 +31,8 @@ an outcome; a connector never removes one, so it cannot erase what a sweep has j
 requeued entry stays `attempted`: `unsure` stands until the bridge records `posted`.
 
 A card queued with `then` asks the bridge, which holds the S.space login, for one follow-up action once the
-card is posted: only an action in THEN_ALLOWED, bound to the event the card was just posted at. The entry is
+card is posted: only an action in THEN_ALLOWED, bound to the event that carries the card (its own post, or
+the edit it arrived as). The entry is
 rewritten without `then` before the call starts, so the call is made at most once, and a repost or a later
 edit of the card makes none. The call runs off the posting path, and its result word alone (THEN_WORDS) is
 left in `then/<queue id>` for the connector to read on its next poll (`then_result`).
@@ -50,6 +51,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 # The S.space action a queued card may ask the bridge to call once it is posted, and its argument names:
@@ -62,24 +64,27 @@ EMAIL_WORDS = {"sent": "sent", "owner_has_no_verified_email": "no_verified_email
 THEN_WORDS = frozenset(EMAIL_WORDS.values()) | {"error"}
 
 
-def email_then(agent: str, code: str, expires_at_ms: int, link: str, task_id: str) -> dict:
+def email_then(code: str, expires_at_ms: int, link: str, task_id: str) -> dict:
     """A queued card's `then` asking the bridge to email the owner this sign-in code (no recipient named)."""
-    return {"action": EMAIL_ACTION, "agent": agent, "code": code, "expires_at_ms": int(expires_at_ms), "link": link,
+    return {"action": EMAIL_ACTION, "code": code, "expires_at_ms": int(expires_at_ms), "link": link,
             "task_id": task_id}
 
 
-def email_arguments(then: dict, room: str, card_event: str) -> dict:
-    """The action's arguments: no recipient (the server mails the agent's owner, if anyone), and the card it
-    is bound to (the event the card was posted at, its room and task)."""
-    return {"template": EMAIL_TEMPLATE, "agent_display_name": str(then["agent"]), "code": str(then["code"]),
-            "expires_at_ms": int(then["expires_at_ms"]), "sign_in_url": str(then["link"]),
-            "binding": {"room_id": room, "card_event_id": card_event, "task_id": str(then.get("task_id") or "")}}
+def email_arguments(then: dict, card_event: str) -> dict:
+    """The action's arguments: no recipient (the server mails the agent's owner, if anyone), and the one
+    thing it is bound to: the event that carries the code, or the card's task when there is no event id."""
+    expires = datetime.fromtimestamp(int(then["expires_at_ms"]) / 1000, timezone.utc).isoformat(timespec="seconds")
+    bound = {"card_event_id": card_event} if card_event else {"card_task_id": str(then.get("task_id") or "")}
+    return dict({"template": EMAIL_TEMPLATE, "code": str(then["code"]), "expires_at": expires,
+                 "link": str(then["link"])}, **bound)
 
 
 def email_word(answer) -> str:
-    """The word for the connector from the action's answer: an EMAIL_WORDS value, or "error"."""
+    """The word for the connector from the action's answer (its result's `status`): an EMAIL_WORDS value, or
+    "error" for a refusal, a failure or any status not known here."""
     if isinstance(answer, dict) and not (answer.get("is_error") or answer.get("error")):
-        answer = answer.get("result", answer.get("status"))
+        result = answer.get("result", answer.get("status"))
+        answer = result.get("status") if isinstance(result, dict) else result
     return EMAIL_WORDS.get(answer, "error") if isinstance(answer, str) else "error"
 
 
@@ -357,7 +362,7 @@ class Poster:
             payload = {"op": "message", "room_id": record["room"], "body": str(record.get("body") or ""),
                        "extra_content": {CARD_KEY: card}, "dedupe_key": "agent-card:" + path.stem}
             try:
-                _, event_id = self.send(payload, "" if below else target)
+                answer, event_id = self.send(payload, "" if below else target)
             except Exception as e:  # noqa: BLE001 - stays queued, retried under the same key
                 self.log("agent-card: post failed (will retry): %s" % type(e).__name__)
                 code = getattr(e, "code", None)
@@ -373,11 +378,14 @@ class Poster:
                 held |= same
                 continue
             then = record.get("then")
+            # The event the card's content arrived in: an edit's own id, not the card it is shown at.
+            carried = str(answer.get("event_id") or "") if isinstance(answer, dict) else ""
+            carried = carried if carried.startswith("$") else event_id
             if below and event_id != target:
                 # Noted in the entry before anything else: whatever stops this sweep, the next one finishes the move.
                 record = dict({k: v for k, v in record.items() if k != "then"}, answer=event_id)
                 _write(path, record)
-                self.follow(path.stem, then, record["room"], event_id)
+                self.follow(path.stem, then, carried)
                 self.finish_below(path, record, card, event_id)
                 posted += 1
                 continue
@@ -385,7 +393,7 @@ class Poster:
                 # Cleared before the call: whatever stops this sweep, a repost of this card calls nothing.
                 record = {k: v for k, v in record.items() if k != "then"}
                 _write(path, record)
-                self.follow(path.stem, then, record["room"], event_id)
+                self.follow(path.stem, then, carried)
             _write(self.state.joinpath(*POSTED) / path.name,
                    dict({"event_id": event_id, "room": record["room"], "card": card, "posted_at": self.clock()},
                         **({"edited": True} if target and event_id == target else {})))
@@ -394,23 +402,22 @@ class Poster:
             posted += 1
         return posted
 
-    def follow(self, qid: str, then, room: str, event_id: str) -> None:
+    def follow(self, qid: str, then, event_id: str) -> None:
         """Start a posted card's `then` off the posting path: only an action in THEN_ALLOWED, else nothing."""
         if then is None:
             return
         if not isinstance(then, dict) or then.get("action") not in THEN_ALLOWED or self.act is None:
             self.log("agent-card: a follow-up action was ignored (not allowed here)")
             return
-        self.background(lambda: self.run_then(qid, then, room, event_id))
+        self.background(lambda: self.run_then(qid, then, event_id))
 
-    def run_then(self, qid: str, then: dict, room: str, event_id: str) -> str:
-        """The action call, bound to the card's event; its word left in `then/<qid>`. Neither the code nor the
-        answer is ever logged or kept: only the word, which says nothing more."""
+    def run_then(self, qid: str, then: dict, event_id: str) -> str:
+        """The account action call, bound to the card's event; its word left in `then/<qid>`. Neither the code
+        nor the answer is ever logged or kept: only the word, which says nothing more."""
         try:
-            payload = {"action": EMAIL_ACTION, "target_kind": "room", "room_id": room,
-                       "arguments": email_arguments(then, room, event_id)}
-            if then.get("task_id"):
-                payload["task_id"] = str(then["task_id"])
+            # An account target names no room; the queue id is the card's own, so a repeat is the same operation.
+            payload = {"action": EMAIL_ACTION, "target_kind": "account", "operation_id": "signin-code-email:" + qid,
+                       "arguments": email_arguments(then, event_id)}
             word = email_word(self.act(payload, EMAIL_TIMEOUT_S))
         except Exception as e:  # noqa: BLE001 - a failure is the word "error"; its message may quote the code
             self.log("agent-card: %s failed (%s)" % (EMAIL_ACTION, type(e).__name__))

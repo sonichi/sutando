@@ -649,8 +649,7 @@ class Remote:
         before = note_card(self.dir, room, tapped)      # on record before the edit is queued: a stop between leaves no orphan
         # Only a new sign-in's code card asks the bridge to email the code: a card shown again never does.
         first = not again and meta["phase"] == CODE_PHASE
-        then = connector_cards.email_then(self.accounts.name, meta["code"],
-                                          int((float(meta["at"]) + LOGIN_WAIT_S) * 1000), meta["link"],
+        then = connector_cards.email_then(meta["code"], int((float(meta["at"]) + LOGIN_WAIT_S) * 1000), meta["link"],
                                           str(sent.get("task_id") or "")) if first else None
         key, at_ns = email_key(meta) if first else ("", 0)
         if before is None or not self.accounts.post(room, built, edit=tapped, below=True, key=key, at_ns=at_ns,

@@ -1099,7 +1099,7 @@ class EmailCodeTest(Home, unittest.TestCase):
         r = self.add()
         meta = detached_login.read_json(r.dir / "meta.json")
         first = r.accounts.post.call_args_list[0].kwargs
-        self.assertEqual(first["then"], {"action": connector_cards.EMAIL_ACTION, "agent": "Codex", "code": CODE, "link": LINK,
+        self.assertEqual(first["then"], {"action": connector_cards.EMAIL_ACTION, "code": CODE, "link": LINK,
                                          "expires_at_ms": int((meta["at"] + dl.LOGIN_WAIT_S) * 1000),
                                          "task_id": "t-1"})
         self.assertEqual((first["key"], first["at_ns"]), dl.email_key(meta))

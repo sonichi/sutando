@@ -690,7 +690,7 @@ class ConnectorCards(unittest.TestCase):
                                   "hello", self.root).verdict, "not_a_card", "ordinary chat")
 
 
-CODE = "WXYZ-98765"
+CODE, LINK = "WXYZ-98765", "https://auth.openai.com/codex/device?user_code=WXYZ-98765"
 
 
 class ThenFollowUp(unittest.TestCase):
@@ -714,29 +714,32 @@ class ThenFollowUp(unittest.TestCase):
             self.seen.append([cc._read(e) for e in cc._entries(self.state.joinpath(*cc.OUTBOX))])
             if isinstance(answer, BaseException):
                 raise answer
-            return {"result": "sent"} if answer is None else answer
+            return {"result": {"status": "sent"}} if answer is None else answer
         return cc.Poster(self.state, post, log=self.logs.append, clock=lambda: 1000.0,
                          act=call if act is None else act, background=lambda work: work())
 
     def then(self, **over):
-        return dict(cc.email_then("Codex", CODE, 2_000_000, "https://auth.openai.com/codex/device", "t-1"), **over)
+        return dict(cc.email_then(CODE, 2_000_000, LINK, "t-1"), **over)
 
     def queue(self, then=None, **kw):
         body, card = model_card()
         return cc.queue(self.state, ROOM, body, card, now=1000.0, then=self.then() if then is None else then, **kw)
 
-    def test_the_bridge_calls_once_with_the_event_the_card_was_posted_at(self):
-        qid = self.queue()
+    def test_the_bridge_calls_the_account_action_once_bound_to_the_event_the_card_was_posted_at(self):
+        qid = self.queue(key="codex-device-email:s1", at_ns=7)
         self.assertEqual(self.poster(event="$posted9").sweep(), 1)
         [(payload, timeout)] = self.calls
-        self.assertEqual((payload["action"], payload["target_kind"], payload["room_id"], payload["task_id"], timeout),
-                         (cc.EMAIL_ACTION, "room", ROOM, "t-1", cc.EMAIL_TIMEOUT_S))
-        args = payload["arguments"]
-        self.assertEqual(args["binding"], {"room_id": ROOM, "card_event_id": "$posted9", "task_id": "t-1"})
-        self.assertEqual((args["template"], args["code"], args["expires_at_ms"], args["agent_display_name"]),
-                         (cc.EMAIL_TEMPLATE, CODE, 2_000_000, "Codex"))
-        self.assertFalse({"to", "email", "recipient", "address"} & set(args), args)
+        self.assertEqual(qid, cc.queue_id("codex-device-email:s1", 7))
+        self.assertEqual((payload, timeout), ({
+            "action": cc.EMAIL_ACTION, "target_kind": "account", "operation_id": "signin-code-email:" + qid,
+            "arguments": {"template": cc.EMAIL_TEMPLATE, "code": CODE, "expires_at": "1970-01-01T00:33:20+00:00",
+                          "link": LINK, "card_event_id": "$posted9"}}, cc.EMAIL_TIMEOUT_S))
         self.assertEqual(cc.then_result(self.state, qid), "sent")
+
+    def test_without_an_event_id_the_call_is_bound_to_the_cards_task_alone(self):
+        self.assertEqual(cc.email_arguments(self.then(), ""), {
+            "template": cc.EMAIL_TEMPLATE, "code": CODE, "expires_at": "1970-01-01T00:33:20+00:00", "link": LINK,
+            "card_task_id": "t-1"})
 
     def test_an_answer_below_is_bound_to_the_answer_not_the_tapped_card(self):
         body, card = model_card()
@@ -745,8 +748,20 @@ class ThenFollowUp(unittest.TestCase):
         self.queue(edit="$card1", below=True)
         self.assertEqual(self.poster(event="$answer1").sweep(), 1)
         [(payload, _)] = self.calls
-        self.assertEqual(payload["arguments"]["binding"]["card_event_id"], "$answer1")
+        self.assertEqual(payload["arguments"]["card_event_id"], "$answer1")
         self.assertNotIn("then", json.dumps(self.seen))
+
+    def test_a_card_that_arrives_as_an_edit_is_bound_to_the_edit_event_not_the_card_it_replaces(self):
+        body, card = model_card()
+        cc.queue(self.state, ROOM, body, card, now=1000.0)
+        self.poster(event="$card1").sweep()
+        self.queue(edit="$card1")
+        p = self.poster()
+        p.post = lambda payload: {"ok": True, "event_id": "$edit7" if payload["op"] == "edit" else "$new"}
+        self.assertEqual(p.sweep(), 1)
+        [(payload, _)] = self.calls
+        self.assertEqual((payload["arguments"]["card_event_id"], "card_task_id" in payload["arguments"]),
+                         ("$edit7", False))
 
     def test_then_is_cleared_before_the_call_and_a_repost_or_edit_never_calls_again(self):
         qid = self.queue()
@@ -790,9 +805,12 @@ class ThenFollowUp(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_the_result_file_holds_only_the_word_and_no_log_has_the_code(self):
-        answers = [({"result": "sent"}, "sent"), ({"status": "owner_has_no_verified_email"}, "no_verified_email"),
+        answers = [({"result": {"status": "sent"}}, "sent"), ({"status": "owner_has_no_verified_email"}, "no_verified_email"),
+                   ({"result": {"status": "rate_limited", "limit": "agent_hourly", "retry_after_s": 60}}, "rate_limited"),
                    ("rate_limited", "rate_limited"), ({"result": "disabled_by_owner"}, "disabled"),
-                   ({"result": "something " + CODE}, "error"), ({"is_error": True, "message": CODE}, "error"),
+                   ({"result": {"status": "card_not_found", "why": "too_old"}}, "error"),
+                   ({"is_error": True, "code": "card_not_found", "why": "not_yours"}, "error"),
+                   ({"result": {"status": "something " + CODE}}, "error"), ({"is_error": True, "message": CODE}, "error"),
                    (None, "error"), (TimeoutError(CODE), "error"), (LookupError("no endpoint " + CODE), "error")]
         for answer, word in answers:
             with self.subTest(answer=answer):
@@ -821,7 +839,7 @@ class ThenFollowUp(unittest.TestCase):
         with mock.patch.object(cc, "_write_text", side_effect=OSError("disk full")):
             p = self.poster()
             p.act = lambda payload, timeout: {"result": "sent"}
-            word = p.run_then("2" * 32, self.then(), ROOM, "$card1")
+            word = p.run_then("2" * 32, self.then(), "$card1")
         self.assertEqual(word, "sent")
         self.assertTrue(any("result not kept" in ln for ln in self.logs), self.logs)
 
