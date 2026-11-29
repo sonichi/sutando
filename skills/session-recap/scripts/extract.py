@@ -126,7 +126,7 @@ def is_worker_transcript(path: Path) -> bool:
                     d = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if d.get("type") == "user":
+                if d.get("type") == "user" and not d.get("isMeta"):
                     txt = d.get("message", {}).get("content")
                     txt = txt if isinstance(txt, str) else text_of(txt)
                     return ("<command-name>/startup</command-name>" in txt

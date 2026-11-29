@@ -129,6 +129,15 @@ class TestPickSkipsWorker(unittest.TestCase):
                 sys.argv = argv
             self.assertEqual(out.getvalue().strip(), "prev-core")
 
+    def test_a_meta_user_event_before_the_command_is_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "w.jsonl"
+            path.write_text("\n".join([
+                json.dumps({"type": "user", "isMeta": True, "message": {"content": "caveat"}}),
+                json.dumps({"type": "user", "message": {"content":
+                    STARTUP + "\n<command-args>--worker</command-args>"}})]) + "\n")
+            self.assertTrue(self.mb.is_worker_transcript(path))
+
 
 if __name__ == "__main__":
     unittest.main()
