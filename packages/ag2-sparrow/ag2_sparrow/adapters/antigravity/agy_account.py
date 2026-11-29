@@ -668,6 +668,10 @@ class AgyAccount:
     def end_stale_sign_in(self) -> None:
         """A sign-in nobody finished in time, or whose process went away, is ended and said so once."""
         login = self.login
+        if not login:
+            # No sign-in runs in this process: a key on disk is one a killed connector left, and it is deleted
+            # (past its time it would open nothing, which is not the same as being gone).
+            card_seal.forget(os.path.join(self.state_dir, SEAL_FILE))
         if login and (login["run"].expired() or not login["run"].alive()):
             undelivered = bool(self.held and self.held[2] == login["nonce"])
             self.end_sign_in()

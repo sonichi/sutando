@@ -323,6 +323,24 @@ class AddAccountTest(unittest.TestCase):
         with self.assertRaises(OSError):
             desktop_accounts.agy_change_lock([self.data / "nowhere"])
 
+    def test_a_key_a_killed_connector_left_behind_is_deleted_on_the_next_look(self):
+        self.app(ALICE)
+        self.dm("task-ask", "/account")
+        self.serve()
+        left = self.state / agy_account.SEAL_FILE
+        left.write_bytes(b"k" * 32)                 # as a connector killed mid sign-in leaves it
+        (self.state / account_request.CONSUMER).touch()
+        self.look()
+        self.assertFalse(left.exists())
+        # A sign-in that is running keeps its key.
+        self.tearDown()
+        self.setUp()
+        self.asks = 0
+        self.app(ALICE)
+        self.sign_in_card()
+        self.look()
+        self.assertTrue((self.state / agy_account.SEAL_FILE).exists())
+
     def test_without_a_lock_nothing_is_started(self):
         self.app(ALICE)
         self.dm("task-ask", "/account")
