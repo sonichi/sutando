@@ -784,31 +784,36 @@ def update_desktop_runtime_json(path: Path, mutate, check: bool = False) -> str:
 
 def restore_desktop_runtime_selection(expected: str, previous: str,
                                       repo_root: Optional[Path] = None) -> str:
-    """Undo a switch that did not take: put ``previous`` back (no ``coreRuntime`` key when
-    it is empty) only while the file still says ``expected``, so a newer choice survives.
+    """Undo a switch that did not take: set ``coreRuntime`` back to ``previous`` (drop the key
+    when it is empty) only while it still says ``expected``; every other key is kept as read.
 
-    Returns ``"restored"``, ``"superseded"`` (it no longer says ``expected``) or
-    ``"no-desktop"``; raises ValueError/OSError like the writer above.
+    Goes through ``update_desktop_runtime_json``, so the file is re-read under its lock and replaced
+    only while it holds those bytes: a setting another writer saved meanwhile survives. Returns
+    ``"restored"``, ``"superseded"`` (it no longer says ``expected``), ``"missing"``,
+    ``"unreadable"`` (left as it is) or ``"no-desktop"``.
     """
     path = desktop_runtime_selection_path(repo_root)
     if path is None or not path.parent.is_dir():
         return "no-desktop"
+    if not path.exists():
+        print(f"sutando config: {path} is gone; runtime rollback skipped", file=sys.stderr)
+        return "missing"
+
+    def mutate(body: Dict[str, Any]) -> bool:
+        if body.get("coreRuntime") != expected:
+            return False
+        if previous:
+            body["coreRuntime"] = previous
+        else:
+            body.pop("coreRuntime", None)
+        return True
+
     try:
-        body = json.loads(path.read_text())
-    except FileNotFoundError:
-        return "superseded"
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"cannot read {path}: {exc}") from exc
-    if not isinstance(body, dict):
-        raise ValueError(f"{path} is not a JSON object")
-    if body.get("coreRuntime") != expected:
-        return "superseded"
-    if previous:
-        body["coreRuntime"] = previous
-    else:
-        body.pop("coreRuntime", None)
-    _replace_json_atomically(path, body)
-    return "restored"
+        result = update_desktop_runtime_json(path, mutate)
+    except ValueError as exc:
+        print(f"sutando config: runtime rollback skipped, file left as it is: {exc}", file=sys.stderr)
+        return "unreadable"
+    return "restored" if result == "updated" else "superseded"
 
 
 def resolve_core_runtime(repo_root: Optional[Path] = None) -> str:

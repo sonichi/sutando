@@ -188,7 +188,9 @@ def run_ctl(ctl: Path, workspace: Path, caller: str, *, hitl_id: str = "", revis
     held = None
     try:
         if runtime or start:
-            app = env.get("SUTANDO_APP_SUPPORT") or str(sutando_config.desktop_app_support(repo) or "")
+            app = (env.get("SUTANDO_APP_SUPPORT") or "").strip() or str(sutando_config.desktop_app_support(repo) or "")
+            if not app:
+                return end("refused", REFUSED_EXIT, "app-support-unknown")  # never a cwd-relative lock
             env["SUTANDO_APP_SUPPORT"] = app
             lock = os.path.join(app, "run", LAUNCH_LOCK_FILE)
             wait = float(env.get(LOCK_WAIT_ENV) or DEFAULT_LOCK_WAIT_S) if lock_wait_s is None else lock_wait_s
