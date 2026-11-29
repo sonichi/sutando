@@ -199,9 +199,9 @@ class AgyAccount:
                  marker=None, root=None, app_dirs=None, acp_argv=None, child_env=None, signin=None):
         # The agent's own agy command and environment: its sign-in is run with them (agy_signin).
         self.acp_argv, self.child_env, self.signin = acp_argv, child_env, signin or agy_signin.SignIn
-        self.login = None       # the sign-in running now: {"run", "nonce", "room", "marker"}
-        self.held = None        # (keep nonce, card, sign-in nonce): the card of a sign-in, until it is delivered
-        self.change = None      # the Mac-wide lock's descriptor while this agent changes agy's sign-in
+        # login: the sign-in running now. held: (keep nonce, card, sign-in nonce) until that card is delivered.
+        # change: the Mac-wide lock's descriptor while this agent changes agy's sign-in.
+        self.login, self.held, self.change = None, None, None
         # `root`: the agent's folder (its issued cards); the app reads a switch request in `state_dir`.
         self.root, self.app_dirs = root, app_dirs
         self.state_dir, self.bridge_state, self.name, self.agent_id = state_dir, bridge_state, name, agent_id or ""

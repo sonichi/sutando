@@ -20,9 +20,9 @@ import termios
 import time
 import urllib.parse
 
-WAIT_S = 600.0          # the code is good for about this long; the card's key lives as long (card_seal.TTL_S)
-LINK_WAIT_S = 30.0      # agy prints the link at once; longer than this and it is not going to
-EXIT_WAIT_S = 90.0      # agy exchanges the code with Google before it exits
+# WAIT_S: how long the code is good for, as the card's key (card_seal.TTL_S). LINK_WAIT_S: agy prints the link
+# at once. EXIT_WAIT_S: agy exchanges the code with Google before it exits.
+WAIT_S, LINK_WAIT_S, EXIT_WAIT_S = 600.0, 30.0, 90.0
 LINK_RE = re.compile(r"https://[^\s\x1b\"'<>]+")
 # What Google's page shows, as agy takes it: one line, no spaces. Never a URL.
 CODE_RE = re.compile(r"[A-Za-z0-9/_\-.%~+=]{8,512}")
