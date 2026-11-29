@@ -270,7 +270,8 @@ SWITCH_ASKED = ("Switching to %s… The app on this computer makes the switch; I
 SWITCH_FILE = "codex-switch.json"      # under state/: the pick waiting for the app's answer (one at a time)
 SWITCH_UNCLAIMED_S, SWITCH_GIVE_UP_S = 90.0, 600.0
 NOW_USING = "Now using %s."
-SWITCHED_UNVERIFIED = "Switched to %s on this computer; not yet confirmed. The next message runs on it."
+SWITCHED_UNVERIFIED = ("Switched to %s on this computer. Its sign-in has not been checked yet: send a message to "
+                       "check it.")
 SWITCH_REFUSED = "Could not switch to %s: %s."
 SWITCH_RESTARTED = "The app restarted during the switch. Send /account to see which account I'm on."
 SWITCH_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
@@ -290,8 +291,8 @@ REMOVE_ASKED = "Removing %s… The app on this computer does it. Send /account t
 REMOVED = "Removed %s from this computer."
 REMOVED_MOVED = "Removed %s from this computer. Now using %s."
 # The app switched but its check of the new sign-in did not answer: said as applied, never as working.
-REMOVED_MOVED_UNVERIFIED = ("Removed %s from this computer. Switched to %s on this computer; not yet confirmed. The "
-                            "next message runs on it.")
+REMOVED_MOVED_UNVERIFIED = ("Removed %s from this computer. Switched to %s on this computer. Its sign-in has not "
+                            "been checked yet: send a message to check it.")
 REMOVED_STOPPED = "Removed %s from this computer. I'm signed out: send /account to add an account."
 REMOVE_REFUSED = "Could not remove %s: %s."
 REMOVE_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
