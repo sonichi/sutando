@@ -289,6 +289,9 @@ REMOVE_CHANGED = "The saved accounts changed since that card, so nothing was rem
 REMOVE_ASKED = "Removing %s… The app on this computer does it. Send /account to see which account I'm on."
 REMOVED = "Removed %s from this computer."
 REMOVED_MOVED = "Removed %s from this computer. Now using %s."
+# The app switched but its check of the new sign-in did not answer: said as applied, never as working.
+REMOVED_MOVED_UNVERIFIED = ("Removed %s from this computer. Switched to %s on this computer; not yet confirmed. The "
+                            "next message runs on it.")
 REMOVED_STOPPED = "Removed %s from this computer. I'm signed out: send /account to add an account."
 REMOVE_REFUSED = "Could not remove %s: %s."
 REMOVE_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
@@ -780,9 +783,12 @@ class Connector:
             data = account_request._parsed(text, nonce)
             if data.get("unknown") is True or data.get("unreadable"):
                 said = ("info", SWITCH_RESTARTED)
+            elif removal == "moved" and data.get("ok"):
+                # Only a receipt that says the new sign-in answered a test turn is "Now using".
+                said = ("done", REMOVED_MOVED % (email, rec.get("then"))) if data.get("verified") is True \
+                    else ("info", REMOVED_MOVED_UNVERIFIED % (email, rec.get("then")))
             elif removal and data.get("ok"):
-                said = ("done", REMOVED_MOVED % (email, rec.get("then")) if removal == "moved"
-                        else REMOVED_STOPPED % email if removal == "stopped" else REMOVED % email)
+                said = ("done", REMOVED_STOPPED % email if removal == "stopped" else REMOVED % email)
             elif removal:
                 why = account_request.one_line(data.get("error") or "the app refused")
                 said = ("error", REMOVE_REFUSED % (email, why.rstrip(".")))

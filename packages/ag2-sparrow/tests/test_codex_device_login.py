@@ -1476,6 +1476,36 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         ((_, told),) = self.posted("$card5")
         self.assertEqual((told["state"], told["text"]), ("done", cc.REMOVED_MOVED % ("alice@example.com", "bob@example.org")))
 
+    def test_a_move_the_app_did_not_verify_is_said_as_applied_never_as_now_using(self):
+        # Dot's review: switched but `verified` false (or not said, by an older app) is not "Now using".
+        for i, answer in enumerate(({"verified": False}, {})):
+            with self.subTest(answer=answer):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+                req = self.removal()
+                (self.home / account_request.REQUEST).unlink()
+                (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
+                    dict({"v": 2, "nonce": req["nonce"], "ok": True, "label": "alice@example.com"}, **answer)))
+                told = self.hello("$card5")
+                self.assertEqual((told["state"], told["text"]),
+                                 ("info", cc.REMOVED_MOVED_UNVERIFIED % ("alice@example.com", "bob@example.org")))
+                self.assertNotIn("Now using", told["text"])
+
+    def test_a_removal_the_app_refuses_because_the_account_in_use_changed_says_so_and_claims_nothing(self):
+        # The app found the account no longer in use (or newly in use) when it applied the request.
+        self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        req = self.removal()
+        why = "the account in use changed since that card; nothing was removed, so confirm again"
+        (self.home / account_request.REQUEST).unlink()
+        (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
+            {"v": 2, "nonce": req["nonce"], "ok": False, "error": why}))
+        told = self.hello("$card5")
+        self.assertEqual((told["state"], told["text"]), ("error", cc.REMOVE_REFUSED % ("alice@example.com", why)))
+        for claim in ("Now using", "signed out", "Switched to"):
+            self.assertNotIn(claim, told["text"])
+
     def test_removing_the_only_account_says_the_agent_stops_and_asks(self):
         confirm = self.asked_to_remove("alice@example.com", "alice@example.com")
         self.assertEqual(confirm["text"], cc.REMOVE_STOPS % "alice@example.com")
