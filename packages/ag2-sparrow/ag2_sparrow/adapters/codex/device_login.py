@@ -91,7 +91,7 @@ ANSWERED_ALREADY = "That sign-in was already answered or is over, so nothing cha
 # The line the bridge's email result word (connector_cards.THEN_WORDS) adds to the code card; any other word, none.
 EMAIL_LINES = {
     "sent": "I also emailed this code to you.",
-    "no_verified_email": "I couldn't email it: no verified email on your S.space account.",
+    "no_verified_email": "I couldn't email it: no verified email on your account.",
     "rate_limited": "I couldn't email it right now (too many codes); copy it from here.",
 }
 
