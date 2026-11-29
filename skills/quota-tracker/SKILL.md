@@ -48,7 +48,15 @@ What it gives up compared with the proxy:
 
 A record's `account` is an opaque digest (status line) or its `acct_` label (proxy), which is what decisions match on. Beside it each record carries `identity`: `email`, `organization`, `organization_type`, `organization_role` (each only when the CLI's `oauthAccount` has it) and `label`, the text to show a person. The label is `<email> · <organisation name>`; without an organisation name it uses a short form of the organisation id (`<email> · org 1a2b3c4d`), so two organisations under one sign-in address never share a label. One function owns the rule, `account_identity` in `src/claude_account.py`; `src/quota_record.py` stamps it on the live record and on that login's entry under `accounts`, and the proxy stamps the same fields by the same rule (both run `tests/fixtures/account-identity.parity.json`). Only those identity fields are read; no token is.
 
-A record written before identities existed has no `identity`: it stays valid, reads as `unnamed`, and is named the next time its own login writes. No name is guessed for it. People are shown `<label> (acct_xxxxxx)` (`quota_availability.account_display`): in `read-quota.py` (`Account:` line, `account_name` in `--json`, one line per login with `--accounts`), on the dashboard's quota tile, and in the status line recorder's own short line. The digest, the `acct_` label and what `record_for_account` matches on are unchanged, and the `quota_status.v1` block sent to s.space still carries no identity.
+A record written before identities existed has no `identity`: it stays valid, reads as `unnamed`, and is named the next time its own login writes. No name is guessed for it. The digest, the `acct_` label and what `record_for_account` matches on are unchanged.
+
+Who is shown a name. A name is an email address and an organisation, so it is shown only where the reader is the owner at their own machine, as `<label> (acct_xxxxxx)` (`quota_availability.account_display`):
+
+- `read-quota.py --accounts`: one line per recorded login. `*` marks only the row of the login the core is signed in to now (`claude_account.core_account`, the source `trusted_record` uses). After a login change and before the new login's first reading, no row is marked and a line says the current login has no reading yet; the earlier logins stay listed.
+- The status line recorder's own short line, in the session's terminal.
+- The dashboard's quota tile and JSON, only when the dashboard is bound to loopback and the request named a loopback host. Otherwise (a network bind, another host name, or a bind the code cannot tell) `get_quota_status` strips every `identity`, top level and under `accounts`, and the tile shows the `acct_` label alone.
+
+Not named, on purpose: `read-quota.py`'s default and `--json` output (the self-diagnose bundle and the proactive loop capture it), the `quota_status.v1` block sent to s.space, the recovery record, and health-check details.
 
 ## Sessions call Anthropic directly
 

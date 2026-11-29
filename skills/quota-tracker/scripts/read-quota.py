@@ -6,7 +6,8 @@ Usage:
   python3 read-quota.py              # human readable
   python3 read-quota.py --json       # machine readable
   python3 read-quota.py --gate       # exit 1 if exhausted, not routed, OR stale
-  python3 read-quota.py --accounts   # every recorded login, named by email and organisation
+  python3 read-quota.py --accounts   # every recorded login, named by email and organisation; the
+                                     # only output here that carries a name, so run it on request
 
 Burn-rate tracking (closes #1087):
   On each human/json read, tracks per-5min utilization delta via an EWMA
@@ -47,7 +48,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from quota_availability import (  # noqa: E402
     PROXY_PORT as _PROXY_PORT,
     PROXY_SCHEME as _PROXY_SCHEME,
-    account_display,
     account_rows,
     availability_decision,
     points_at_credential_proxy,
@@ -269,19 +269,31 @@ def _row_line(display: str, entry: dict, live: bool) -> str:
     return f"{'*' if live else ' '} {display}: {pct('5h')}, {pct('7d')} used, checked {checked}"
 
 
-def print_accounts(data: dict) -> None:
-    """One line per account the record holds; `*` marks the core's. Display only, nothing gated."""
-    rows = account_rows(data)
+def _current_account():
+    """The digest of the login the core is signed in to now, by the source `trusted_record` uses."""
+    try:
+        from claude_account import core_account
+        return core_account()
+    except Exception:  # noqa: BLE001 -- unreadable is unknown, and then no row is marked
+        return None
+
+
+def print_accounts(data: dict, current=None) -> None:
+    """One line per recorded login, named; `*` only on the row of the login the core is on now."""
+    rows = account_rows(data, current)
     for display, entry, live in rows:
         print(_row_line(display, entry, live))
     if not rows:
         print("No account recorded.")
+    if not any(live for _d, _e, live in rows):
+        print("The login the core is on now has no reading yet; the rows above are earlier logins."
+              if current else "The login the core is on now could not be read, so no row is marked.")
 
 
 def main():
     data = json.loads(QUOTA_FILE.read_text())
     if "--accounts" in sys.argv:
-        print_accounts(data)
+        print_accounts(data, _current_account())
         return
     if trusted_record(data) is None:
         print("quota-state.json holds another login's status line record, not this core's. Nothing guessed.")
@@ -358,8 +370,6 @@ def main():
         if burn:
             result["burn"] = burn
 
-    if "--gate" not in sys.argv:  # the gate never depends on a display name
-        result["account_name"] = account_display(data)
     if "--json" in sys.argv:
         print(json.dumps(result, indent=2))
         return
@@ -392,7 +402,6 @@ def main():
     elif stale:
         hrs = age_s / 3600
         print(f"⚠ STALE: quota state is {hrs:.1f}h old — proxy not feeding it; numbers below are historical, not current")
-    print(f"Account: {result['account_name']}")
     print(f"Status: {status}")
     print(f"5h window: {int(util_5h * 100)}% used, {result['remaining_5h_pct']}% remaining")
     if reset_5h:

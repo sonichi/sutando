@@ -117,7 +117,7 @@ class Display(unittest.TestCase):
         self.assertIsNone(qa.record_for_account(rec, ca.account_digest(ORG_B)))
 
 
-class Writer(unittest.TestCase):
+class Workspace(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -144,6 +144,8 @@ class Writer(unittest.TestCase):
     def rec(self):
         return json.loads(self.path.read_text())
 
+
+class Writer(Workspace):
     def test_the_live_account_is_named_and_the_other_organisation_keeps_its_own_name(self):
         self.assertTrue(self.sl(self.other, five=90))
         self.assertTrue(self.sl(self.core))
@@ -223,7 +225,7 @@ class Writer(unittest.TestCase):
                          {self.a: EMAIL + " · Org A", self.b: EMAIL + " · Org B"})
 
 
-class Surfaces(Writer):
+class Surfaces(Workspace):
     def test_the_status_line_names_the_login_and_organisation(self):
         mod = _load("statusline_record_identity", SCRIPTS / "statusline-record.py")
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.other}):
@@ -245,36 +247,134 @@ class Surfaces(Writer):
                     pass
         return out.getvalue()
 
-    def test_read_quota_names_the_account(self):
+    def test_read_quota_default_and_json_output_carry_no_name(self):
         self.sl(self.other, five=90)
         self.sl(self.core)
-        shown = f"{EMAIL} · Org A (acct_{self.a[:6]})"
-        self.assertIn(f"Account: {shown}\n", self._read_quota(["read-quota.py"]))
-        self.assertEqual(json.loads(self._read_quota(["read-quota.py", "--json"]))["account_name"], shown)
+        for argv in (["read-quota.py"], ["read-quota.py", "--json"]):
+            out = self._read_quota(argv)
+            self.assertIn("42", out)
+            for private in (EMAIL, "Org A", "Org B"):
+                self.assertNotIn(private, out, argv)
 
-    def test_read_quota_accounts_lists_both_organisations(self):
+    def test_read_quota_accounts_lists_both_organisations_and_marks_the_current_one(self):
         self.sl(self.other, five=90)
         self.sl(self.core)
         lines = self._read_quota(["read-quota.py", "--accounts"]).splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0].startswith(f"* {EMAIL} · Org A (acct_{self.a[:6]}): 5h 42%, 7d 7% used"), lines)
-        self.assertTrue(lines[1].startswith(f"  {EMAIL} · Org B (acct_{self.b[:6]}): 5h 90%, 7d 7% used"), lines)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(lines[0].startswith(f"* {EMAIL} \u00b7 Org A (acct_{self.a[:6]}): 5h 42%, 7d 7% used"), lines)
+        self.assertTrue(lines[1].startswith(f"  {EMAIL} \u00b7 Org B (acct_{self.b[:6]}): 5h 90%, 7d 7% used"), lines)
 
-    def test_read_quota_shows_a_legacy_record_as_unnamed(self):
+    def test_a_former_login_is_listed_but_never_marked_current(self):
+        self.sl(self.core)
+        self._login(Path(self.core), ORG_B)  # the core signs in to the other organisation; no reading yet
+        lines = self._read_quota(["read-quota.py", "--accounts"]).splitlines()
+        self.assertEqual(lines[0][:2], "  ", lines)
+        self.assertIn(f"{EMAIL} \u00b7 Org A (acct_{self.a[:6]})", lines[0])
+        self.assertFalse(any(line.startswith("*") for line in lines), lines)
+        self.assertEqual(lines[-1], "The login the core is on now has no reading yet; the rows above are earlier logins.")
+        self.assertTrue(self.sl(self.core, now=T0 + 60, five=5))
+        lines = self._read_quota(["read-quota.py", "--accounts"]).splitlines()
+        self.assertEqual([line for line in lines if line.startswith("*")],
+                         [line for line in lines if "Org B" in line])
+        self.assertEqual(len(lines), 2, lines)
+
+    def test_a_proxy_record_is_marked_only_for_the_current_login(self):
+        rec = {"account": f"acct_{self.a[:6]}", "identity": CASES["org A"]["identity"], "utilization_5h": 0.1}
+        self.assertEqual([live for _d, _e, live in qa.account_rows(rec, self.a)], [True])
+        self.assertEqual([live for _d, _e, live in qa.account_rows(rec, self.b)], [False])
+        self.assertEqual([live for _d, _e, live in qa.account_rows(rec, None)], [False])
+        self.assertEqual([live for _d, _e, live in qa.account_rows(rec)], [False])
+
+    def test_an_unreadable_current_login_marks_no_row(self):
+        self.sl(self.core)
+        with mock.patch.object(ca, "core_account", return_value=None):
+            lines = self._read_quota(["read-quota.py", "--accounts"]).splitlines()
+        self.assertFalse(any(line.startswith("*") for line in lines), lines)
+        self.assertEqual(lines[-1], "The login the core is on now could not be read, so no row is marked.")
+
+    def test_read_quota_lists_a_legacy_record_as_unnamed(self):
         self.path.write_text(json.dumps({"account": "acct_ab12cd", "headers": {
             "anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-unified-5h-utilization": "0.1",
             "anthropic-ratelimit-unified-7d-utilization": "0.2"}}))
-        self.assertIn("Account: unnamed (acct_ab12cd)\n", self._read_quota(["read-quota.py"]))
-        self.assertIn("* unnamed (acct_ab12cd): 5h ?, 7d ? used, checked never",
+        self.assertIn("  unnamed (acct_ab12cd): 5h ?, 7d ? used, checked never",
                       self._read_quota(["read-quota.py", "--accounts"]))
 
-    def test_the_dashboard_tile_names_the_account_escaped(self):
+
+class Dashboard(Workspace):
+    PRIVATE = (EMAIL, "Org A", "Org B", "claude_team", "claude_max")
+
+    def setUp(self):
+        super().setUp()
         with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}):
-            dash = _load("dashboard_identity", ROOT / "src" / "dashboard.py")
-        named = {"account": "acct_ab12cd", "identity": {"label": EMAIL + " · <Org A>"}}
-        self.assertEqual(dash._quota_account_label(named), EMAIL + " · &lt;Org A&gt; (acct_ab12cd)")
-        self.assertEqual(dash._quota_account_label({"account": "acct_ab12cd"}), "unnamed (acct_ab12cd)")
-        self.assertEqual(dash._quota_account_label({"available": True}), "")
+            self.dash = _load("dashboard_identity", ROOT / "src" / "dashboard.py")
+        self.dash.WORKSPACE_DIR = self.ws
+        self.sl(self.other, five=90)
+        self.sl(self.core)
+        self.addCleanup(lambda: self.dash._REQUEST.__dict__.pop("host", None))
+
+    def _outputs(self, bind, host):
+        """(the rendered page, the JSON response's system block) through the production reader."""
+        self.dash._SERVED_BIND = bind
+        if host is None:
+            self.dash._REQUEST.__dict__.pop("host", None)
+        else:
+            self.dash._REQUEST.host = host
+        stats = lambda: {"disk_free": "1GB", "battery": "1%", "charging": False,  # noqa: E731
+                         "quota": self.dash.get_quota_status()}
+        with mock.patch.object(self.dash, "get_system_stats", stats), \
+                mock.patch.object(self.dash, "get_health", lambda: []), \
+                mock.patch.object(self.dash.quota_projection, "record_sample", lambda *a, **k: None):
+            page = self.dash.render_dashboard()
+            body = json.dumps({"system": self.dash.get_system_stats()})
+            _code, chart = self.dash.quota_chart_response()
+        return page, body + chart.decode()
+
+    def test_a_loopback_dashboard_names_the_account(self):
+        page, body = self._outputs("127.0.0.1", "localhost:7844")
+        self.assertIn(f"{EMAIL} \u00b7 Org A (acct_{self.a[:6]})", page)
+        self.assertIn("Org B", body)
+
+    def test_a_network_served_dashboard_carries_no_identity_anywhere(self):
+        cases = (("0.0.0.0", "198.51.100.7:7844"), ("0.0.0.0", "localhost:7844"), ("198.51.100.7", "198.51.100.7:7844"),
+                 ("127.0.0.1", "rebound.example:7844"), ("127.0.0.1", None), (None, "localhost:7844"), (None, None))
+        for bind, host in cases:
+            with self.subTest(bind=bind, host=host):
+                page, body = self._outputs(bind, host)
+                for private in self.PRIVATE:
+                    self.assertNotIn(private, page)
+                    self.assertNotIn(private, body)
+                self.assertNotIn("identity", body)
+                self.assertIn(f">acct_{self.a[:6]}<", page)
+                self.assertNotIn("unnamed", page)
+                self.assertIn(self.b, body, "the other login's row stays, without its name")
+
+    def test_the_default_is_stripped_until_a_server_says_it_bound_loopback(self):
+        fresh = _load("dashboard_fresh", ROOT / "src" / "dashboard.py")
+        self.assertIsNone(fresh._SERVED_BIND)
+        fresh._REQUEST.host = "localhost:7844"
+        self.assertFalse(fresh._owner_only_audience())
+        fresh._SERVED_BIND = "127.0.0.1"
+        self.assertTrue(fresh._owner_only_audience())
+
+    def test_the_handler_records_the_request_host_before_any_response(self):
+        seen = []
+
+        class Probe(self.dash.Handler):
+            def __init__(self):  # no socket: only do_GET's own first step is exercised
+                self.headers, self.path = {"Host": "rebound.example"}, "/api/quota-chart"
+
+            def send_response(self, *_a):
+                seen.append(getattr(type(self).dash._REQUEST, "host", None))
+                raise RuntimeError("stop")
+        Probe.dash = self.dash
+        with self.assertRaises(RuntimeError):
+            Probe().do_GET()
+        self.assertEqual(seen, ["rebound.example"])
+
+    def test_the_tile_escapes_the_label(self):
+        named = {"account": "acct_ab12cd", "identity": {"label": EMAIL + " \u00b7 <Org A>"}}
+        self.assertEqual(self.dash._quota_account_label(named), EMAIL + " \u00b7 &lt;Org A&gt; (acct_ab12cd)")
+        self.assertEqual(self.dash._quota_account_label({"available": True}), "")
 
 
 if __name__ == "__main__":
