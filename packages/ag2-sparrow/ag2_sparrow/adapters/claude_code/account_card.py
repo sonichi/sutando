@@ -388,9 +388,8 @@ class AccountCard(account_switch.AccountSwitch):
         code = str(card_input.take(cb.bridge_state(self.cfg), click.get("input_ref"), click).get(CODE_INPUT) or "")
         bound = CODE_VERB_RE.fullmatch(str(verb))
         if not code.strip() and not click.get("input_ref") and bound:
-            # The click carried no sealed value at all: an app that cannot seal (or whose plain value the bridge
-            # dropped). The card's "encrypted box" is not true there, so this sign-in ends rather than leave the
-            # owner looking for another way to send the code.
+            # No sealed value at all (an app that cannot seal, or a plain value the bridge dropped): the card's
+            # "encrypted box" is not true there, so this sign-in ends and says where to sign in instead.
             room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
             mine = []
             accounts.give_checked(self.sign_in_dir(), lambda: mine.append(1) or accounts.END
