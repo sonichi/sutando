@@ -49,9 +49,9 @@ from pathlib import Path
 from ... import account_switch, card_desk, connector_cards, detached_login, signin_watch
 from ...detached_login import ANSI_RE, born, locked, read_json, write_private
 
-# The owner's time to finish signing in, and then to answer Yes or No; "Add account" acts only on a card
-# posted within TAP_FRESH_S; past LOGIN_WAIT_S + GRACE_S with no word from the supervisor it is taken as gone.
-LOGIN_WAIT_S, TAP_FRESH_S, GRACE_S = 300.0, 300.0, 30.0
+# Time to sign in, then to answer: 14 min, inside OpenAI's 15-min code. "Add account" acts only on a card posted
+# within TAP_FRESH_S; past LOGIN_WAIT_S + GRACE_S with no word from the supervisor it is taken as gone.
+LOGIN_WAIT_S, TAP_FRESH_S, GRACE_S = 840.0, 300.0, 30.0
 LINK_WAIT_S, LOGOUT_WAIT_S, STOP_WAIT_S = 20.0, 30.0, 5.0
 STATE = "codex-device-login"
 # Card edits still owed (room, event, the replacement's kind), kept apart from the sign-in: never a code or link.
@@ -83,6 +83,7 @@ NOT_OWNER = "Only the owner can add an account, and only from our direct message
 STALE_CARD = "That card is too old to start a sign-in, so nothing changed. Send /account for a new one."
 NO_CARD = "I couldn't show the sign-in card here, so I stopped the sign-in. Send /account in our direct message."
 UNANSWERED = "You didn't answer within %d minutes, so I signed that account out again. %s"
+CODE_EXPIRED = "The code expired before it was used. Tap Add account for a new one."
 NO_CARD_AGAIN = "I couldn't show the sign-in on this card; the earlier sign-in card still works."
 ANSWERED_ALREADY = "That sign-in was already answered or is over, so nothing changed."
 
@@ -586,9 +587,10 @@ class Remote:
         host = urllib.parse.urlsplit(meta["link"]).hostname
         agent_card, _ = connector_cards._core()
         # Codex keeps one sign-in, so there is no saved account to pick: switching is signing in to the other one.
+        # The code stands alone on its own line, so a long press on a phone selects just the code.
         return self.card("pending", "To switch to another account, open the sign-in page at %s on this phone or any "
-                                    "device, sign in with that account, then enter this one-time code: %s. It works "
-                                    "for %d minutes. I'll ask you here "
+                                    "device, sign in with that account, then enter this one-time code:\n\n%s\n\nIt "
+                                    "works for %d minutes. I'll ask you here "
                                     "before I use the account; until then I keep using the one I have.%s"
                          % (host, meta["code"], int(LOGIN_WAIT_S // 60),
                             self._unshare(login_state(self.env)["linked"])),
@@ -703,7 +705,7 @@ class Remote:
             built = self.accounts.card("error", UNANSWERED % (int(LOGIN_WAIT_S // 60), self.accounts.using()), ask=True)
             outcome = "account-device-unanswered"
         elif done["exit"] == "timeout":
-            built = self.accounts.card("error", "The sign-in code expired before it was used, so I stopped it.", ask=True)
+            built = self.accounts.card("error", CODE_EXPIRED, ask=True)     # its buttons offer Add account again
             outcome = "account-device-expired"
         else:
             why = done["why"] or "Codex's sign-in ended with exit code %s" % done["exit"]
