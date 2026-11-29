@@ -375,6 +375,7 @@ async function confirmOffer($: any, s: State, offer: Offer): Promise<boolean> {
   // The claim stays CALLING with no answer and the CLI refuses to claim it again: the offer is kept, never
   // re-claimed, marked stuck until the CLI reads it resolved (the next start's interrupted answer).
   offer.unconfirmed = true
+  s.apiErrors.delete(c.turnId)
   return r.hard
 }
 
