@@ -1112,6 +1112,8 @@ class PhoneSignIn(Remote):
         self.assertEqual(card["buttons"][0]["url"], LINK)
         self.assertTrue(card["buttons"][1]["uses_input"])
         self.assertNotIn("on the computer", card["text"])
+        # The card says what the box is: encrypted for this agent, never in the chat.
+        self.assertIn("The box is encrypted: only this agent can read the code", card["text"])
         nonce = (self.sign_in_dir() / "card").read_text()
         self.assertEqual(card["buttons"][1]["command"], "card:account:agent:code." + nonce)
         self.assertEqual(oct((self.sign_in_dir() / "card").stat().st_mode & 0o777), "0o600")
@@ -1223,8 +1225,14 @@ class PhoneSignIn(Remote):
         with mock.patch.object(card_seal, "new_key", side_effect=ImportError("no cryptography")):
             rc, out = self.tap("task-nokey", ADD)
         self.assertIn("(account-signin-refused)", out["refused"])
-        self.assertIn(ac.NO_SEAL, self.queued()[-1]["card"]["text"])
+        refused = self.queued()[-1]["card"]
+        self.assertIn(ac.NO_SEAL, refused["text"])
         self.assertEqual(len(self.cancelled), 1)
+        # No box, no button, and no word that a code may be sent any other way: a code is never taken unencrypted.
+        self.assertNotIn("input", refused)
+        self.assertNotIn("buttons", refused)
+        self.assertNotIn("message", refused["text"])
+        self.assertIn("update the app", refused["text"])
 
     def test_a_refused_code_says_why_and_the_sign_in_is_over(self):
         self.started_card()

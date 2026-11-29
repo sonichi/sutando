@@ -62,7 +62,8 @@ CODE_INPUT = "code"
 # Claude Code's sign-in page shows "<code>#<state>"; the box takes only that, whole.
 CODE_WORDS = re.compile(r"[A-Za-z0-9_\-.~+/=]{8,1024}#[A-Za-z0-9_\-.~+/=]{8,1024}")
 SIGN_IN_TEXT = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
-                "box below and tap Submit code. The code works once. Please don't send it as a message.")
+                "box below and tap Submit code. The box is encrypted: only this agent can read the code, and it "
+                "never appears in the chat. The code works once. Please don't send it as a message.")
 STALE_CODE = "That sign-in is no longer the one waiting; start again with Add account…."
 # Option B (owner 11-28): a code that did not come sealed for this sign-in is never used, and never kept.
 UNSEALED = ("That code did not come sealed for this sign-in, so I dropped it and ended the sign-in. Update the app "
@@ -71,7 +72,8 @@ NO_CODE = ("Paste the code from the sign-in page into the box first. If the card
            "the code sealed: sign in on the computer that runs this agent instead.")
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs this agent: this app can't send a sign-in code sealed."
-NO_SEAL = "this sign-in's key could not be made, so a code could not be sent sealed; sign in on the computer instead"
+NO_SEAL = ("this install cannot encrypt a sign-in code (its `cryptography` package is missing: update the app), and "
+           "a code is never taken unencrypted; sign in on the computer instead")
 _run = subprocess.run       # Claude Code's own `auth status`, the one command this card runs
 
 # The desktop app's saved accounts for this agent, and the request/answer files it watches in the config dir.
