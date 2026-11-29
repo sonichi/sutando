@@ -1056,10 +1056,8 @@ CODE = "abcdEFGH1234#stateXYZ987"
 SUBMIT = {"card_id": ac.account_switch.NOTE, "action": "Submit code"}
 
 
-class PhoneSignIn(Remote):
-    """Owner 11-27: a new Claude account signed in from the phone. "Add account…" starts Claude Code's two-step
-    sign-in here and shows its link; the code comes back typed into the card (the bridge keeps it in its
-    one-time store, the task carries only a reference), never as chat. Never the model's to start or finish."""
+class SignInBase(Remote):
+    """A sign-in started from the card, with Claude Code's own start, code and cancel stubbed."""
 
     def setUp(self):
         super().setUp()
@@ -1087,9 +1085,9 @@ class PhoneSignIn(Remote):
     def store(self):
         return self.bridge / "card-input"
 
-    def started_card(self, tid="task-si"):
+    def started_card(self, tid="task-si", **kw):
         self.posted()
-        rc, out = self.tap(tid, ADD)
+        rc, out = self.tap(tid, ADD, **kw)
         self.assertIn("(account-signin-started)", out["refused"])
         self.started_body = self.queued()[-1].get("body")
         card = self.queued()[-1]["card"]
@@ -1101,6 +1099,12 @@ class PhoneSignIn(Remote):
 
     def sign_in_dir(self):
         return Path(self.root) / "state" / "account-sign-in"
+
+
+class PhoneSignIn(SignInBase):
+    """Owner 11-27: a new Claude account signed in from the phone. "Add account…" starts Claude Code's two-step
+    sign-in here and shows its link; the code comes back typed into the card (the bridge keeps it in its
+    one-time store, the task carries only a reference), or pasted in the owner's DM (dm_code). Never the model's."""
 
     def test_add_account_shows_the_page_and_a_code_box_bound_to_this_sign_in(self):
         card = self.started_card()
@@ -1233,8 +1237,8 @@ class PhoneSignIn(Remote):
         self.assertIn("(account-signin-failed)", out["refused"])
         self.assertIn("Couldn't log in: bad code", self.queued()[-1]["card"]["text"])
 
-    def test_a_code_sent_as_a_dm_message_is_never_taken(self):
-        # Review of #6907: no DM fallback; a waiting sign-in does not turn chat into a code.
+    def test_a_code_sent_as_a_dm_message_is_never_taken_here(self):
+        # Review of #6907: the card never reads chat as a code; only the bridge's dm_code takes one out.
         self.started_card()
         for tid, said in (("task-m1", CODE), ("task-m2", "sonichi/sutando#6907 is ready")):
             rc, out = self.claim(self.task(tid, said))

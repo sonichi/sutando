@@ -325,7 +325,7 @@ from ._dirs import task_dir as _task_dir, result_dir as _result_dir, state_dir a
 from .chat_secret_filter import filter_chat_secrets, secret_handling_instruction
 from .task_archive import find_task_file
 from .local_task_protocol import find_archived_task
-from . import (agent_card, agent_identity, card_input, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
+from . import (agent_card, agent_identity, card_input, dm_code, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
                gateway_credentials, gateway_instance, local_task_protocol, routing_migrations,
                setup_fetch)
 from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_regular_text
@@ -6766,6 +6766,11 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             task.pop("requested_worker")
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
+        # The owner's sign-in code pasted in their DM: out of the body before any writer sees it.
+        try:
+            dm_code.intercept(_STATE, task, broker_tid, _reenroll_identity, lambda: _sender_tier_and_collaborator(task))
+        except Exception as e:  # noqa: BLE001 - the message stays an ordinary one
+            _log(f"sign-in code check skipped for {tid} ({type(e).__name__})")
     task.pop(QUESTION_REDACTED, None)
     if type(task.get("execution_generation")) is int and task["execution_generation"] > 0:
         task["task_id"] = broker_tid
