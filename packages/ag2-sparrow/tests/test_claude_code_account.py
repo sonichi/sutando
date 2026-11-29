@@ -206,6 +206,74 @@ class TwoSteps(Base):
         self.assertIn("does not look like", account.give_checked(self.wait, lambda: "two words here")[1])
         self.assertFalse(account.waiting(self.wait))
 
+    def test_a_failed_tap_ends_only_the_sign_in_it_looked_at_never_one_started_since(self):
+        # Review of #6907 (Dot, 11-29): the bad-code path cancelled after the lock, so it could end a newer sign-in.
+        import threading
+        account.start(self.cfg, self.env, self.wait)
+        first = json.loads((self.wait / "pids.json").read_text())
+        newer, order = [], []
+
+        def restart():
+            account.start(self.cfg, self.env, self.wait)       # the owner taps "Add account…" again
+            order.append("started")
+
+        def check():
+            newer.append(threading.Thread(target=restart))
+            newer[0].start()
+            time.sleep(0.3)
+            order.append("ended")
+            return account.END                                  # this tap's value did not open
+        self.assertEqual(account.give_checked(self.wait, check), (False, ""))
+        newer[0].join()
+        self.assertEqual(order, ["ended", "started"], "the new sign-in waited for the old one's end")
+        second = json.loads((self.wait / "pids.json").read_text())
+        self.assertNotEqual(first["supervisor"], second["supervisor"])
+        self.assertTrue(account.waiting(self.wait), "the sign-in started since is untouched")
+
+    def test_what_belongs_to_a_sign_in_is_written_before_anyone_else_can_see_it(self):
+        import threading
+        seen, other = [], []
+
+        def ready(link, d):
+            other.append(threading.Thread(target=lambda: seen.append(account.cancel(self.wait))))
+            other[0].start()
+            time.sleep(0.3)
+            self.assertEqual(seen, [], "a cancel waits for the sign-in's own files")
+            (d / "card").write_text("nonce")
+        self.assertTrue(account.start(self.cfg, self.env, self.wait, ready=ready).startswith("https://"))
+        other[0].join()
+        self.assertEqual(seen, [True])
+        # A sign-in whose files cannot be made is ended before the lock is let go.
+        def broken(link, d):
+            raise account.Refused("no key")
+        with self.assertRaises(account.Refused):
+            account.start(self.cfg, self.env, self.wait, ready=broken)
+        self.assertFalse(self.wait.exists())
+
+    def test_what_an_ended_sign_in_left_behind_is_deleted(self):
+        # A connector killed mid sign-in leaves its folder, key included: past its time is not the same as gone.
+        self.assertFalse(account.sweep(self.wait, 600))
+        account.start(self.cfg, self.env, self.wait)
+        (self.wait / account.SEAL_FILE).write_bytes(b"k" * 32)
+        self.assertFalse(account.sweep(self.wait, 600), "a sign-in still waiting, within its time, is left alone")
+        self.assertTrue(account.waiting(self.wait))
+        pids = json.loads((self.wait / "pids.json").read_text())
+        old = time.time() - 601
+        os.utime(self.wait / account.SEAL_FILE, (old, old))
+        self.assertTrue(account.sweep(self.wait, 600), "past its time: ended and deleted")
+        self.assertFalse(self.wait.exists())
+        for _ in range(50):
+            if not account.born(pids["claude"][0]):
+                break
+            time.sleep(0.1)
+        self.assertEqual(account.born(pids["claude"][0]), "", "its process is ended too")
+        # The process went away without anyone ending it (a restart of the Mac): the folder and key go.
+        self.wait.mkdir(parents=True)
+        (self.wait / account.SEAL_FILE).write_bytes(b"k" * 32)
+        (self.wait / (account.SEAL_FILE + ".taken-1-abc")).write_bytes(b"k" * 32)
+        self.assertTrue(account.sweep(self.wait, 600))
+        self.assertFalse(self.wait.exists())
+
     def test_a_second_start_replaces_the_first_and_cancel_ends_it(self):
         account.start(self.cfg, self.env, self.wait)
         first = json.loads((self.wait / "pids.json").read_text())

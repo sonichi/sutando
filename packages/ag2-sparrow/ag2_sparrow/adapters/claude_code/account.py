@@ -167,14 +167,43 @@ def cancel(state_dir) -> bool:
 
 
 def start(cfg: dict, env: dict, state_dir, console: bool = False, popen=subprocess.Popen, wait_s: float = LINK_WAIT_S,
-          sleep=time.sleep, others=()) -> str:
+          sleep=time.sleep, others=(), ready=None) -> str:
     """Leave Claude Code's sign-in for the agent's config dir waiting for its code, and return the link
-    of its sign-in page. An earlier waiting sign-in is ended first. Refused as `sign_in` is."""
+    of its sign-in page. An earlier waiting sign-in is ended first. Refused as `sign_in` is.
+
+    `ready(link, dir)` runs before the lock is let go: what belongs to this one sign-in (its card's nonce, its
+    key) is written there, so no tap, cancel or later start ever sees the sign-in without them. If it raises,
+    the sign-in is ended and the error goes on."""
     own_dir(cfg, others)
     if env.get(PROXY_VAR):
         raise Refused(PROXIED)
-    with _locked(state_dir):
-        return _start(cfg, env, Path(state_dir), console, popen, wait_s, sleep)
+    d = Path(state_dir)
+    with _locked(d):
+        link = _start(cfg, env, d, console, popen, wait_s, sleep)
+        if ready is not None:
+            try:
+                ready(link, d)
+            except BaseException:
+                _end(d)
+                raise
+        return link
+
+
+def sweep(state_dir, ttl_s: float, now=None) -> bool:
+    """Remove what an ended sign-in left behind (the connector was killed, the Mac restarted): a sign-in folder
+    whose process no longer waits, or whose key is past `ttl_s`, is ended and deleted, key and all. Whether
+    anything was removed. A waiting sign-in within its time is left alone."""
+    d = Path(state_dir)
+    if not d.exists():
+        return False
+    with _locked(d):
+        if not d.exists():
+            return False
+        try:
+            aged = (time.time() if now is None else now) - (d / SEAL_FILE).stat().st_mtime > ttl_s
+        except OSError:
+            aged = False
+        return _end(d) if aged or not waiting(d) else False
 
 
 def _start(cfg, env, d, console, popen, wait_s, sleep) -> str:
@@ -212,14 +241,20 @@ def give_code(state_dir, code: str, wait_s: float = CODE_WAIT_S, sleep=time.slee
         return _give_code(d, code, wait_s, sleep)
 
 
+END = object()      # what `give_checked`'s check returns to end the sign-in it looked at, under the same lock
+
+
 def give_checked(state_dir, check, wait_s: float = CODE_WAIT_S, sleep=time.sleep) -> "tuple[bool, str]":
     """`give_code` with the code decided under the sign-in's own lock: `check()` runs while no other tap, no
     new sign-in and no cancel can touch this folder, and returns the code for this very sign-in or None (then
-    nothing is given and (False, "") comes back). So checking which sign-in waits, taking its key and handing
-    the code over are one step."""
+    nothing is given and (False, "") comes back), or END to end that sign-in there and then. So checking which
+    sign-in waits, taking its key, handing the code over and ending it on a bad value are one step."""
     d = Path(state_dir)
     with _locked(d):
         code = check()
+        if code is END:
+            _end(d)         # this very sign-in, before anyone else can start another in its place
+            return False, ""
         if code is None:
             return False, ""
         code = code.strip()
