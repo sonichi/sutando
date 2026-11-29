@@ -8,6 +8,8 @@ instead of the core's previous session.
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,6 +79,55 @@ class TestPickSkipsWorker(unittest.TestCase):
             _write(d / "worker.jsonl", STARTUP + "\n<command-args>--worker</command-args>", 2000)
             with self.assertRaises(SystemExit):
                 self.mb.pick(self._sorted(d), "last")
+
+    def test_classifier_unreadable_empty_and_malformed(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            self.assertFalse(self.mb.is_worker_transcript(d / "missing.jsonl"))
+            (d / "meta-only.jsonl").write_text('{"type": "custom-title"}\n')
+            self.assertFalse(self.mb.is_worker_transcript(d / "meta-only.jsonl"))
+            (d / "torn.jsonl").write_text(
+                "{not json\n" + json.dumps({"type": "user", "message": {"content":
+                    STARTUP + "\n<command-args>--worker</command-args>"}}) + "\n")
+            self.assertTrue(self.mb.is_worker_transcript(d / "torn.jsonl"))
+
+    def test_cli_resolve_list_and_dump_agree_past_many_workers(self):
+        # 15 newer workers fill list's whole window; resolve and dump must still name the core.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write(d / "prev-core.jsonl", STARTUP + " prev-core-marker", 1000)
+            _write(d / "cur-core.jsonl", STARTUP, 2000)
+            for i in range(15):
+                _write(d / f"worker-{i:02d}.jsonl",
+                       STARTUP + "\n<command-args>--worker</command-args>", 3000 + i)
+
+            def run(*a):
+                return subprocess.run([sys.executable, str(EXTRACT), *a, "--root", str(d)],
+                                      capture_output=True, text=True, check=True).stdout
+
+            self.assertEqual(run("resolve", "--session", "last").strip(), "prev-core")
+            self.assertEqual(run("resolve", "--session", "current").strip(), "cur-core")
+            self.assertIn("prev-core-marker", run("dump", "--session", "last", "--filter", "user"))
+            rows = [json.loads(line) for line in run("list").splitlines()]
+            self.assertEqual({r["kind"] for r in rows}, {"worker"})
+            self.assertEqual(len(rows), 15)
+
+    def test_resolve_in_process(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write(d / "prev-core.jsonl", STARTUP, 1000)
+            _write(d / "cur-core.jsonl", STARTUP, 2000)
+            _write(d / "worker.jsonl", STARTUP + "\n<command-args>--worker</command-args>", 3000)
+            out, argv = io.StringIO(), sys.argv
+            sys.argv = ["extract.py", "resolve", "--session", "last", "--root", str(d)]
+            try:
+                with contextlib.redirect_stdout(out):
+                    self.mb.main()
+            finally:
+                sys.argv = argv
+            self.assertEqual(out.getvalue().strip(), "prev-core")
 
 
 if __name__ == "__main__":

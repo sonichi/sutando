@@ -2,7 +2,8 @@
 """Extract a readable event stream from Claude Code session transcripts.
 
 Modes:
-  list                    — table of sessions (file, start, end, msgs, first user line)
+  list                    — table of sessions (file, kind, start, end, msgs, first user line)
+  resolve --session <uuid|last|current> — print the session uuid dump would read
   dump --session <uuid|last|current> [--filter user|dialog|all] [--max-chars N]
   Both take --root DIR to read another project dir (e.g. a <slug> dir under the stock
   Claude Code projects dir, claude_home_path("projects", vanilla=True)).
@@ -81,7 +82,9 @@ def session_meta(path: Path) -> dict:
                         first_user = " ".join(txt.split())[:100]
             elif t == "assistant":
                 assistants += 1
-    return {"file": path.name, "start": start, "end": end,
+    kind = ("subagent" if is_sidechain_transcript(path)
+            else "worker" if is_worker_transcript(path) else "core")
+    return {"file": path.name, "kind": kind, "start": start, "end": end,
             "user_msgs": users, "assistant_msgs": assistants,
             "size_kb": path.stat().st_size // 1024, "first_user": first_user}
 
@@ -156,7 +159,7 @@ def pick(sessions: list, which: str) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["list", "dump"])
+    ap.add_argument("mode", choices=["list", "resolve", "dump"])
     ap.add_argument("--session", default="last")
     ap.add_argument("--filter", default="dialog",
                     choices=["user", "dialog", "all"],
@@ -181,6 +184,9 @@ def main() -> None:
         return
 
     path = pick(sessions, args.session)
+    if args.mode == "resolve":
+        print(path.stem)
+        return
     out: list = []
     total = 0
     with open(path, errors="replace") as f:
