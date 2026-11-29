@@ -72,8 +72,8 @@ NO_CODE = ("Paste the code from the sign-in page into the box first. If the card
            "the code sealed: sign in on the computer that runs this agent instead.")
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs this agent: this app can't send a sign-in code sealed."
-NO_SEAL = ("this sign-in's key could not be made on this computer, and a code is never taken unencrypted; sign in "
-           "on the computer instead")
+NO_SEAL = ("this install cannot encrypt a sign-in code (its `cryptography` package is missing: update the app), and "
+           "a code is never taken unencrypted; sign in on the computer instead")
 _run = subprocess.run       # Claude Code's own `auth status`, the one command this card runs
 
 # The desktop app's saved accounts for this agent, and the request/answer files it watches in the config dir.
