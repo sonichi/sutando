@@ -513,10 +513,7 @@ class AgyAccount:
     def settle(self) -> None:
         """Let the lock go once nothing of this agent's change is left: no sign-in, no request waiting."""
         if self.change is not None and not self.login and not self.switch_waiting():
-            try:
-                os.close(self.change)
-            except OSError:
-                pass
+            desktop_accounts.agy_change_unlock(self.change)
             self.change = None
 
     def switch_mark(self) -> str:
@@ -660,11 +657,22 @@ class AgyAccount:
                      agent_card.button("Submit code", "reply", reply="Submit code", uses_input=True,
                                        command=agent_card.reply("account", "agent", "%s.%s" % (CODE, nonce)))])
 
+    def forget_seal(self) -> None:
+        """Delete the sign-in key, and any claim of it a killed connector left mid-open (card_seal renames the
+        key to `<name>.taken-…` before reading it): either would still open the sealed code in the room."""
+        card_seal.forget(os.path.join(self.state_dir, SEAL_FILE))
+        try:
+            left = [n for n in os.listdir(self.state_dir) if n.startswith(SEAL_FILE + ".taken-")]
+        except OSError:
+            left = []
+        for name in left:
+            card_seal.forget(os.path.join(self.state_dir, name))
+
     def end_sign_in(self) -> None:
         if self.login:
             self.login["run"].end()
         self.login = None
-        card_seal.forget(os.path.join(self.state_dir, SEAL_FILE))
+        self.forget_seal()
 
     def end_stale_sign_in(self) -> None:
         """A sign-in nobody finished in time, or whose process went away, is ended and said so once."""
@@ -672,7 +680,7 @@ class AgyAccount:
         if not login:
             # No sign-in runs in this process: a key on disk is one a killed connector left, and it is deleted
             # (past its time it would open nothing, which is not the same as being gone).
-            card_seal.forget(os.path.join(self.state_dir, SEAL_FILE))
+            self.forget_seal()
         if login and (login["run"].expired() or not login["run"].alive()):
             undelivered = bool(self.held and self.held[2] == login["nonce"])
             self.end_sign_in()

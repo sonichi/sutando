@@ -317,9 +317,14 @@ class AddAccountTest(unittest.TestCase):
         self.submit("task-code", card, self.sealed(card, GOOD))
         self.assertIsNone(desktop_accounts.agy_change_lock([self.data]), "and while the app lists the new account")
         self.answer(ok=True, label=BOB, verified=False)
-        free = desktop_accounts.agy_change_lock([self.data])
+        lock = self.data / "accounts" / desktop_accounts.AGY_CHANGE_LOCK
+        self.assertEqual(lock.read_text(), "", "the holder's name is cleared when the lock is let go")
+        free = desktop_accounts.agy_change_lock([self.data], "@next:s.example")
         self.assertIsNotNone(free, "let go once the change is over")
-        os.close(free)
+        self.assertEqual(json.loads(lock.read_text()), {"agent": "@next:s.example"})
+        desktop_accounts.agy_change_unlock(free)
+        self.assertEqual(lock.read_text(), "")
+        desktop_accounts.agy_change_unlock(free)        # a descriptor already closed is not an error
         with self.assertRaises(OSError):
             desktop_accounts.agy_change_lock([self.data / "nowhere"])
 
@@ -329,9 +334,15 @@ class AddAccountTest(unittest.TestCase):
         self.serve()
         left = self.state / agy_account.SEAL_FILE
         left.write_bytes(b"k" * 32)                 # as a connector killed mid sign-in leaves it
+        claim = self.state / (agy_account.SEAL_FILE + ".taken-4242-0a1b2c3d4e5f")
+        claim.write_bytes(b"k" * 32)                # and one killed between claiming the key and reading it
+        other = self.state / "agy-sign-in.sealed-note"
+        other.write_text("not a key")
         (self.state / account_request.CONSUMER).touch()
         self.look()
         self.assertFalse(left.exists())
+        self.assertFalse(claim.exists(), "a claimed key opens the sealed code as well: it goes too")
+        self.assertTrue(other.exists(), "nothing else is touched")
         # A sign-in that is running keeps its key.
         self.tearDown()
         self.setUp()

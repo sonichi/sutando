@@ -156,6 +156,19 @@ def agy_change_lock(dirs=None, holder: str = ""):
     raise FileNotFoundError("no app folder to lock in")
 
 
+def agy_change_unlock(fd) -> None:
+    """Let the lock go. The holder's name is cleared first, while the lock is still held, so nobody who takes
+    it next is read as this agent and no late request of this agent's is let through on a stale name."""
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def agy_switch_marker(dirs=None) -> str:
     """A marker that moves each time the desktop switches agy's sign-in (the list's `active_at`); '' for none."""
     at = (_agy_seen(dirs) or {}).get("active_at")
