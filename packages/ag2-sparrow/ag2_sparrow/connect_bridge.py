@@ -29,7 +29,23 @@ STATUS_MAX_AGE_S = 180
 DECLARATION = "worker.json"
 BRIDGE_MODULE = "ag2_sparrow.remote_gateway_bridge"
 # The config keys every shape that wires a bridge records, in this order.
-CONFIG_KEYS = ("AGENT_ID", "BRIDGE", "TOKEN_ENV_FILE", "TOKEN_VAULT_KEY", "BRIDGE_STATE_DIR")
+CONFIG_KEYS = ("AGENT_ID", "BRIDGE", "TOKEN_ENV_FILE", "TOKEN_VAULT_KEY", "BRIDGE_STATE_DIR", "TURN_TIMEOUT")
+# TURN_TIMEOUT: how long one turn may run, in seconds. Unset, each connector keeps its own default.
+TURN_TIMEOUT_MIN_S, TURN_TIMEOUT_MAX_S = 60, 6 * 60 * 60
+
+
+def turn_timeout_argv(cfg: dict) -> list:
+    """`--turn-timeout <seconds>` for a connector, from the job's TURN_TIMEOUT; [] when it is unset. One place
+    for every connector that takes the flag. A value that is not whole seconds within the limits is not
+    passed on (the connector keeps its default) and a line on stderr says so: the job still starts."""
+    said = str(cfg.get("TURN_TIMEOUT") or "").strip()
+    if not said:
+        return []
+    if not (said.isascii() and said.isdigit()) or not TURN_TIMEOUT_MIN_S <= int(said) <= TURN_TIMEOUT_MAX_S:
+        print("WARN TURN_TIMEOUT must be whole seconds from %d to %d, not %r: the default is used"
+              % (TURN_TIMEOUT_MIN_S, TURN_TIMEOUT_MAX_S, said[:40]), file=sys.stderr)
+        return []
+    return ["--turn-timeout", said]
 
 
 bridge_shape = cm.bridge_shape
