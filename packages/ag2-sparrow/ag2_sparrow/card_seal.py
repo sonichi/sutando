@@ -96,17 +96,45 @@ def forget(path) -> None:
         pass
 
 
+def _destroy(path) -> None:
+    """Remove a claimed key; where it cannot be removed, its bytes are overwritten so it opens nothing."""
+    try:
+        os.unlink(str(path))
+    except OSError:
+        try:
+            with open(str(path), "r+b") as f:
+                f.write(b"\0" * 32)
+                f.truncate(0)
+        except OSError:
+            pass
+
+
+def sealed(value) -> bool:
+    """Whether `value` has the shape of a sealed value (`s1.<key>.<iv>.<ciphertext+tag>`). The shape only: it
+    says nothing of whether any key opens it. For a gate that must not hold plaintext."""
+    return isinstance(value, str) and bool(VALUE_RE.fullmatch(value))
+
+
 def open_value(path, value, bound: bytes, now: Optional[float] = None) -> Optional[str]:
     """The value sealed for the key at `path` and bound to `bound`; None for anything else (not sealed, another
-    key or binding, tampered, the key past TTL_S or gone). The key is removed first, so it opens at most one."""
+    key or binding, tampered, the key past TTL_S or gone).
+
+    The key opens at most one value: it is claimed by an atomic rename before it is read, so of two callers
+    only one gets it, and it is gone from `path` whatever happens next (a claim that cannot then be deleted
+    is overwritten, and is no longer where any caller looks)."""
     p = Path(path)
+    claimed = p.with_name("%s.taken-%d-%s" % (p.name, os.getpid(), os.urandom(6).hex()))
     try:
-        fresh = (time.time() if now is None else now) - p.stat().st_mtime <= TTL_S
-        scalar = p.read_bytes()
+        os.rename(str(p), str(claimed))
+    except OSError:
+        return None
+    try:
+        fresh = (time.time() if now is None else now) - claimed.stat().st_mtime <= TTL_S
+        scalar = claimed.read_bytes()
     except OSError:
         return None
     finally:
-        forget(p)
+        _destroy(claimed)
     found = VALUE_RE.fullmatch(value) if isinstance(value, str) else None
     if not fresh or len(scalar) != 32 or not found:
         return None

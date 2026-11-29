@@ -1078,7 +1078,13 @@ class PhoneSignIn(Remote):
             return self.give_answer
 
         self.give_answer = (True, "")
-        for name, fake in (("start", start), ("give_code", give), ("waiting", lambda d: self.waiting),
+        def give_checked(state_dir, check, **kw):
+            """The real lock, with the stand-in sign-in behind it: `check` decides, then the code is given."""
+            code = check()
+            return (False, "") if code is None else give(state_dir, code.strip())
+
+        for name, fake in (("start", start), ("give_code", give), ("give_checked", give_checked),
+                           ("waiting", lambda d: self.waiting),
                            ("cancel", lambda d: self.cancelled.append(str(d)) or True)):
             p = mock.patch.object(accounts, name, fake)
             p.start()

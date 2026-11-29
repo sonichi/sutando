@@ -39,7 +39,9 @@ STATUS_WAIT_S = 30.0
 LINK_WAIT_S = 20.0          # how long Claude Code may take to print its sign-in link
 CODE_WAIT_S = 90.0          # how long it may take to accept or refuse a code
 LINK_RE = re.compile(r"https://[^\s\x07\x1b]+/oauth/authorize\?[^\s\x07\x1b]+")
-CODE_RE = re.compile(r"[A-Za-z0-9_\-#.~+/=]{8,2048}")
+# At most 1401 characters: sealed for a card, that is 1997 of the 2048 a click's input may carry
+# (agent_card.CLICK_INPUT_MAX), so a code this accepts is never dropped on its way here.
+CODE_RE = re.compile(r"[A-Za-z0-9_\-#.~+/=]{8,1401}")
 NOT_WAITING = "no sign-in is waiting for a code; start one first"
 SEAL_FILE = "seal"          # a card's private key for this sign-in's code (card_seal): gone when the sign-in ends
 PROXY_VAR = "ANTHROPIC_BASE_URL"
@@ -207,6 +209,23 @@ def give_code(state_dir, code: str, wait_s: float = CODE_WAIT_S, sleep=time.slee
     if not CODE_RE.fullmatch(code):
         return False, "that does not look like a sign-in code; copy the whole code from the sign-in page"
     with _locked(d):
+        return _give_code(d, code, wait_s, sleep)
+
+
+def give_checked(state_dir, check, wait_s: float = CODE_WAIT_S, sleep=time.sleep) -> "tuple[bool, str]":
+    """`give_code` with the code decided under the sign-in's own lock: `check()` runs while no other tap, no
+    new sign-in and no cancel can touch this folder, and returns the code for this very sign-in or None (then
+    nothing is given and (False, "") comes back). So checking which sign-in waits, taking its key and handing
+    the code over are one step."""
+    d = Path(state_dir)
+    with _locked(d):
+        code = check()
+        if code is None:
+            return False, ""
+        code = code.strip()
+        if not CODE_RE.fullmatch(code):
+            _end(d)
+            return False, "that does not look like a sign-in code; copy the whole code from the sign-in page"
         return _give_code(d, code, wait_s, sleep)
 
 

@@ -92,5 +92,65 @@ class Seal(unittest.TestCase):
         self.assertFalse(self.key.exists())
 
 
+class OneUse(unittest.TestCase):
+    """Review of #6907 (Dot): a key opens one value however the callers race, and a transport-sized code fits."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.key = self.tmp / "seal"
+
+    def test_of_many_callers_at_once_exactly_one_opens_the_value(self):
+        import threading
+        seal = cs.new_key(self.key)
+        value = cs.seal(seal["key"], "ABCD-12345", BOUND)
+        opened, go = [], threading.Event()
+
+        def take():
+            go.wait()
+            opened.append(cs.open_value(self.key, value, BOUND))
+        threads = [threading.Thread(target=take) for _ in range(16)]
+        for t in threads:
+            t.start()
+        go.set()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(o for o in opened if o), ["ABCD-12345"], "one caller, and only one")
+        self.assertEqual(list(self.tmp.iterdir()), [], "no key and no claim is left behind")
+
+    def test_a_claim_that_cannot_be_deleted_is_emptied_and_never_opens_again(self):
+        seal = cs.new_key(self.key)
+        value = cs.seal(seal["key"], "ABCD-12345", BOUND)
+        with mock.patch.object(os, "unlink", side_effect=PermissionError("held open")):
+            self.assertEqual(cs.open_value(self.key, value, BOUND), "ABCD-12345")
+        self.assertFalse(self.key.exists(), "the key is gone from where any caller looks")
+        left = list(self.tmp.iterdir())
+        self.assertTrue(left and all(p.stat().st_size == 0 for p in left), "what could not be deleted holds no key")
+        self.assertIsNone(cs.open_value(self.key, value, BOUND))
+        # Nothing to claim, or nothing readable after the claim: nothing opens.
+        self.assertIsNone(cs.open_value(self.tmp / "none", value, BOUND))
+        cs.new_key(self.key, bytes.fromhex(VECTOR["agent_private_scalar_hex"]))
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("unreadable")):
+            self.assertIsNone(cs.open_value(self.key, VECTOR["value"], BOUND))
+        self.assertFalse(self.key.exists())
+
+    def test_the_longest_code_a_card_accepts_fits_what_a_click_may_carry(self):
+        from ag2_sparrow.adapters.claude_code import account, account_card
+        longest = "a" * 700 + "#" + "b" * 700
+        self.assertTrue(account_card.CODE_WORDS.fullmatch(longest) and account.CODE_RE.fullmatch(longest))
+        self.assertFalse(account_card.CODE_WORDS.fullmatch("a" * 701 + "#" + "b" * 700))
+        self.assertFalse(account.CODE_RE.fullmatch("a" * 1402))
+        seal = cs.new_key(self.key)
+        value = cs.seal(seal["key"], longest, BOUND)
+        self.assertLessEqual(len(value), agent_card.CLICK_INPUT_MAX, "never dropped on its way to the agent")
+        self.assertEqual(agent_card.click_input({"code": value}), {"code": value})
+        self.assertTrue(cs.sealed(value))
+        self.assertEqual(cs.open_value(self.key, value, BOUND), longest)
+
+    def test_only_the_sealed_shape_counts_as_sealed(self):
+        self.assertTrue(cs.sealed(VECTOR["value"]))
+        for plain in ("abcd1234#state99", "", None, 7, "s1.x.y.z", VECTOR["value"] + " ", VECTOR["value"].upper()):
+            self.assertFalse(cs.sealed(plain), plain)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -182,6 +182,30 @@ class TwoSteps(Base):
             self.assertIn("does not look like", account.give_code(self.wait, bad)[1], bad)
         self.assertTrue(account.waiting(self.wait))
 
+    def test_a_code_checked_under_the_sign_ins_lock_goes_only_to_the_sign_in_it_was_checked_for(self):
+        # Review of #6907 (Dot): which sign-in waits, its key and the handoff are one step under one lock.
+        import threading
+        account.start(self.cfg, self.env, self.wait)
+        self.assertEqual(account.give_checked(self.wait, lambda: None), (False, ""), "the check gave no code")
+        self.assertTrue(account.waiting(self.wait), "and the sign-in still waits")
+        order, other = [], []
+
+        def check():
+            # A cancel (or a new sign-in) from elsewhere waits until this handoff is over.
+            other.append(threading.Thread(target=lambda: (account.cancel(self.wait), order.append("cancelled"))))
+            other[0].start()
+            time.sleep(0.3)
+            order.append("checked")
+            return "  good-code#s1\n"
+        self.assertEqual(account.give_checked(self.wait, check), (True, ""))
+        other[0].join()
+        self.assertEqual(order, ["checked", "cancelled"])
+        self.assertEqual(account.status(self.cfg, self.env)["account"], "b\u2026@example.org")
+        # What the check returns is still held to a code's shape, and anything else ends the sign-in.
+        account.start(self.cfg, self.env, self.wait)
+        self.assertIn("does not look like", account.give_checked(self.wait, lambda: "two words here")[1])
+        self.assertFalse(account.waiting(self.wait))
+
     def test_a_second_start_replaces_the_first_and_cancel_ends_it(self):
         account.start(self.cfg, self.env, self.wait)
         first = json.loads((self.wait / "pids.json").read_text())

@@ -91,18 +91,40 @@ class WriterCarriesTheClick(_Base):
         self.assertLess(text.index("card_click:"), text.index("\ntask:"))
         self.assertEqual(json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"]), CLICK)
 
+    # Shaped as a client seals a value for the agent (card_seal): the bridge keeps nothing else.
+    SEALED = "s1.B" + "A" * 86 + "." + "A" * 16 + "." + "A" * 40
+
+    def test_a_typed_value_that_is_not_sealed_is_never_written_anywhere(self):
+        # Review of #6907 (Dot): the bridge must not stage a value before knowing it is sealed.
+        from ag2_sparrow import card_input, card_seal
+        logged, kept = [], []
+        for plain in ("abcd1234#state99", "s1.short.x.y", self.SEALED + " ", "S1" + self.SEALED[2:]):
+            self.assertFalse(card_seal.sealed(plain), plain)
+            with patch.object(card_input, "put", side_effect=lambda *a, **k: kept.append(a)), \
+                    patch.object(rgb, "_log", side_effect=lambda m, *a, **k: logged.append(m)):
+                text = self.write("cc-plain%d" % len(logged), card_click={**CLICK, "input": {"code": plain}})
+            self.assertNotIn(plain.strip(), text)
+            self.assertEqual(json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"]), CLICK, plain)
+        self.assertEqual(kept, [], "nothing unsealed is ever handed to the store")
+        self.assertTrue(all("did not come sealed" in m for m in logged if "card input" in m) and logged, logged)
+        self.assertTrue(card_seal.sealed(self.SEALED))
+        # One unsealed value among sealed ones drops them all.
+        with patch.object(card_input, "put", side_effect=lambda *a, **k: kept.append(a)):
+            self.write("cc-mixed", card_click={**CLICK, "input": {"code": self.SEALED, "other": "plain"}})
+        self.assertEqual(kept, [])
+
     def test_a_cards_typed_input_is_kept_one_time_and_only_its_reference_rides_in_the_task(self):
         # A sign-in code typed into a card (owner 11-27) never goes in the durable task file (review of #6907).
         from ag2_sparrow import card_input
-        text = self.write("cc-in", card_click={**CLICK, "input": {"code": "abcd1234#state99"}})
-        self.assertNotIn("abcd1234#state99", text)
+        text = self.write("cc-in", card_click={**CLICK, "input": {"code": self.SEALED}})
+        self.assertNotIn(self.SEALED, text)
         click = json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"])
         self.assertEqual({k: v for k, v in click.items() if k != "input_ref"}, CLICK)
         self.assertEqual(card_input.take(rgb._STATE, click["input_ref"], {"card_id": "c9", "action": "x"}), {},
                          "kept for its own click only")
-        text = self.write("cc-in-own", card_click={**CLICK, "input": {"code": "abcd1234#state99"}})
+        text = self.write("cc-in-own", card_click={**CLICK, "input": {"code": self.SEALED}})
         click = json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"])
-        self.assertEqual(card_input.take(rgb._STATE, click["input_ref"], click), {"code": "abcd1234#state99"})
+        self.assertEqual(card_input.take(rgb._STATE, click["input_ref"], click), {"code": self.SEALED})
         for i, bad in enumerate(({"9x": "v"}, {"code": 7}, {"code": "x" * 3000}, "code", {}, {f"k{n}": "v" for n in range(5)})):
             text = self.write(f"cc-in{i}", card_click={**CLICK, "input": bad})
             self.assertEqual(json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"]), CLICK, bad)
@@ -112,8 +134,8 @@ class WriterCarriesTheClick(_Base):
         logged = []
         with patch.object(card_input, "put", side_effect=OSError("disk full")), \
                 patch.object(rgb, "_log", side_effect=lambda m, *a, **k: logged.append(m)):
-            text = self.write("cc-in-full", card_click={**CLICK, "input": {"code": "abcd1234#state99"}})
-        self.assertNotIn("abcd1234#state99", text)
+            text = self.write("cc-in-full", card_click={**CLICK, "input": {"code": self.SEALED}})
+        self.assertNotIn(self.SEALED, text)
         self.assertEqual(json.loads(ltp.parse_task_headers_trusted(text).headers["card_click"]), CLICK)
         self.assertTrue(any("card input not kept (OSError)" in m for m in logged), logged)
 
