@@ -318,9 +318,12 @@ class FlagOn(unittest.TestCase):
         f = Fixture(self, seat_tmux=True)
         f.core("codex")
         result = f.run(**self.ON)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("not the Codex app-server seat", result.stderr)
-        self.assertIn("--restart", result.stderr)
+        # The code and the single reason line are what the desktop reads; 3 means missing Python there.
+        self.assertEqual(result.returncode, 13, result.stderr)
+        reasons = [l for l in result.stderr.splitlines() if l.startswith("start-cli: refusing to launch: ")]
+        self.assertEqual(len(reasons), 1, result.stderr)
+        self.assertIn("not the Codex app-server seat", reasons[0])
+        self.assertIn("--restart", reasons[0])
         self.assertNotIn("new-window", f.calls())
         self.assertNotIn("new-session", f.calls())
 

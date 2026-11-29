@@ -240,8 +240,8 @@ seat_heal_core_window() {
   local idx low others
   seat_note_stop
   if others="$(sutando_unidentified_live_windows "$TMUX_SOCKET" "$SESSION" "$SEAT_NAME")" && [ -n "$others" ]; then
-    echo "  ⚠ $SESSION has live windows ($(echo $others)) that are not the Codex app-server seat — not healing, a second core would double-poll. To move a running core onto the seat, run this launcher with --restart from outside the core." >&2
-    return 3
+    echo "start-cli: refusing to launch: $SESSION has live windows ($(echo $others)) that are not the Codex app-server seat — not healing, a second core would double-poll. To move a running core onto the seat, run this launcher with --restart from outside the core." >&2
+    return "$SUTANDO_EXIT_CORE_UNIDENTIFIED"
   fi
   echo "  ⚠ $SESSION exists but its Codex app-server seat is gone — healing the core window (sibling windows preserved)" >&2
   seat_core_prepare || return 1

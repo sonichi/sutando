@@ -3146,6 +3146,13 @@ class CoreWindowRestartTests(unittest.TestCase):
         self.assertEqual(len(cores), 1, self.panes())
         return cores[0]
 
+    def assert_refused_to_heal(self, result):
+        # The code and the single reason line are what the desktop reads; 3 means missing Python there.
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        reasons = [l for l in result.stderr.splitlines() if l.startswith("start-cli: refusing to launch: ")]
+        self.assertEqual(len(reasons), 1, result.stderr)
+        self.assertIn("not healing", reasons[0])
+
     def assert_core_is_the_lowest_window(self, core):
         self.assertEqual(int(core["idx"]), min(int(p["idx"]) for p in self.panes()), self.panes())
 
@@ -3181,7 +3188,7 @@ class CoreWindowRestartTests(unittest.TestCase):
         self.session_with(("work", ["sleep", "300"]), ("gateway-x", ["sleep", "300"]))
         before = self.panes()
         result = self.case.run_launcher(env_extra={"SUTANDO_TMUX_SOCKET": self.sock})
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assert_refused_to_heal(result)
         self.assertIn("not healing", result.stderr)
         self.assertNotIn("healing core window", result.stderr)
         self.assertEqual(self.panes(), before, "a second core must not be created")
@@ -3190,7 +3197,7 @@ class CoreWindowRestartTests(unittest.TestCase):
         self.session_with(("work", ["sleep", "300"]), ("gateway-x", ["sleep", "300"]))
         before = self.panes()
         result = self.case.run_launcher("--restart", env_extra={"SUTANDO_TMUX_SOCKET": self.sock})
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assert_refused_to_heal(result)
         self.assertEqual(self.panes(), before)
 
     def test_a_core_cli_under_a_sibling_name_still_blocks_the_heal(self):
@@ -3200,7 +3207,7 @@ class CoreWindowRestartTests(unittest.TestCase):
         self.session_with(("monitor", ["sleep", "300"]), ("gateway-x", [str(fake), "300"]))
         before = self.panes()
         result = self.case.run_launcher(env_extra={"SUTANDO_TMUX_SOCKET": self.sock})
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assert_refused_to_heal(result)
         self.assertEqual(self.panes(), before, "a second core must not be created")
 
     def test_restart_keeps_a_bare_gateway_window_as_a_sibling(self):
@@ -3222,7 +3229,7 @@ class CoreWindowRestartTests(unittest.TestCase):
         self.session_with(("monitor", ["sleep", "300"]), ("gateway", [str(fake), "300"]))
         before = self.panes()
         result = self.case.run_launcher(env_extra={"SUTANDO_TMUX_SOCKET": self.sock})
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assert_refused_to_heal(result)
         self.assertEqual(self.panes(), before, "a second core must not be created")
 
     def test_a_live_core_is_reused_not_healed(self):

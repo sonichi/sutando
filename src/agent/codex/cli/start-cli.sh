@@ -815,8 +815,8 @@ heal_core_window() {
   # <<< codex-app-server-seat
   # Empty "live codex" also means a core the command match cannot see: a second core would poll the same workspace.
   if others="$(sutando_unidentified_live_windows "$TMUX_SOCKET" "$SESSION" codex)" && [ -n "$others" ]; then
-    echo "  ⚠ $SESSION has live windows ($(echo $others)) that are not a known sibling and not identifiable as the Codex core — not healing, a second core would double-poll. Stop the core or kill the session, then relaunch." >&2
-    return 3
+    echo "start-cli: refusing to launch: $SESSION has live windows ($(echo $others)) that are not a known sibling and not identifiable as the Codex core — not healing, a second core would double-poll. Stop the core or kill the session, then relaunch." >&2
+    return "$SUTANDO_EXIT_CORE_UNIDENTIFIED"
   fi
   echo "  ⚠ $SESSION exists but its Codex core is gone — healing core window (sibling windows preserved)" >&2
   prepare_codex_bootstrap || return 1
