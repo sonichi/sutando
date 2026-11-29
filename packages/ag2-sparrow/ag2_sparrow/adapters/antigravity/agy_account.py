@@ -72,6 +72,11 @@ ADD_NOT_KEPT = "The app on this computer could not save the account in use (%s),
 ADD_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
                  "add an Antigravity account from the phone yet. Nothing was changed.")
 ADD_NOT_STARTED = "I could not start a sign-in: %s. Nothing was changed."
+ADD_ELSEWHERE = ("Another Antigravity agent on this Mac is changing the account right now. Send /account again in a "
+                 "minute.")
+ADD_NO_LOCK = "this computer's account list could not be locked for the change"
+ADD_CHANGED = ("The account on this Mac was changed while this sign-in waited, so I ended it before it replaced "
+               "anything. Send /account to see the account in use, then start again with Add account….")
 ADD_STALE = "That sign-in is no longer the one waiting; start again with Add account…."
 ADD_NO_CODE = "Paste the code from the sign-in page into the box first."
 ADD_UNSEALED = ("That code did not come encrypted for this sign-in, so I dropped it and ended the sign-in. Update "
@@ -194,7 +199,9 @@ class AgyAccount:
                  marker=None, root=None, app_dirs=None, acp_argv=None, child_env=None, signin=None):
         # The agent's own agy command and environment: its sign-in is run with them (agy_signin).
         self.acp_argv, self.child_env, self.signin = acp_argv, child_env, signin or agy_signin.SignIn
-        self.login = None       # the sign-in running now: {"run", "nonce", "room"}
+        self.login = None       # the sign-in running now: {"run", "nonce", "room", "marker"}
+        self.held = None        # (keep nonce, card, sign-in nonce): the card of a sign-in, until it is delivered
+        self.change = None      # the Mac-wide lock's descriptor while this agent changes agy's sign-in
         # `root`: the agent's folder (its issued cards); the app reads a switch request in `state_dir`.
         self.root, self.app_dirs = root, app_dirs
         self.state_dir, self.bridge_state, self.name, self.agent_id = state_dir, bridge_state, name, agent_id or ""
@@ -402,10 +409,16 @@ class AgyAccount:
         if account_request.request_nonce(self.state_dir) is not None or account_request.claimed_any(self.state_dir):
             self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
             return "account-busy"
+        # Another agent adding an account on this Mac holds the lock: a switch waits for it. Where there is
+        # nothing to lock, a switch goes on as before (the app makes it, one at a time).
+        if self.hold_change() == "busy":
+            self.say(room, self.card("info", ADD_ELSEWHERE), result_file, tapped)
+            return "account-busy"
         nonce = str(uuid.uuid4())
         try:
             account_request.write_request(self.state_dir, key, nonce, time.time())
         except OSError as e:
+            self.settle()
             self.log("switch request not written:", type(e).__name__)
             self.say(room, self.card("error", "Could not switch: the request for the app could not be written."),
                      result_file, tapped)
@@ -437,6 +450,7 @@ class AgyAccount:
         self.end_stale_sign_in()
         rec = self.switch_waiting()
         if not rec or not self.root:
+            self.settle()
             return ""
         now = time.time() if now is None else now
         if rec.get("op") == "keep":
@@ -471,6 +485,7 @@ class AgyAccount:
         if switched:
             self.keep(account=account_switch.masked(switched))      # the card said it; the next turn need not
         self.keep_switch({})
+        self.settle()
         self.log("account switch ->", said[0])
         return said[1]
 
@@ -481,6 +496,33 @@ class AgyAccount:
         return bool(account_request.request_nonce(self.state_dir) is not None
                     or account_request.claimed_any(self.state_dir) or self.switch_waiting()
                     or (self.login and self.login["run"].alive()))
+
+    def hold_change(self) -> str:
+        """Take the Mac-wide lock for a change to agy's one sign-in: "" once held, else why not ("busy": another
+        agent holds it; "none": there is nothing to lock). Held until the change is over (`settle`)."""
+        if self.change is not None:
+            return ""
+        try:
+            self.change = desktop_accounts.agy_change_lock(self.app_dirs)
+        except Exception as e:  # noqa: BLE001 - no lock is no change
+            self.log("account change lock not taken:", type(e).__name__)
+            return "none"
+        return "" if self.change is not None else "busy"
+
+    def settle(self) -> None:
+        """Let the lock go once nothing of this agent's change is left: no sign-in, no request waiting."""
+        if self.change is not None and not self.login and not self.switch_waiting():
+            try:
+                os.close(self.change)
+            except OSError:
+                pass
+            self.change = None
+
+    def switch_mark(self) -> str:
+        try:
+            return desktop_accounts.agy_switch_marker(self.app_dirs)
+        except Exception:  # noqa: BLE001 - an unreadable list is its own answer
+            return "?"
 
     def ask_keep(self, stage: str, room: str, edit: str) -> bool:
         """Ask the app to keep the account agy is signed in with; False when the request could not be written."""
@@ -511,7 +553,14 @@ class AgyAccount:
         if self.busy():
             self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
             return "account-busy"
+        # From here to the new account's listing, no other Antigravity agent on this Mac changes the sign-in.
+        held = self.hold_change()
+        if held:
+            self.say(room, self.card("info", ADD_ELSEWHERE) if held == "busy"
+                     else self.card("error", ADD_NOT_STARTED % ADD_NO_LOCK), result_file, tapped)
+            return "account-busy" if held == "busy" else "account-not-asked"
         if not self.ask_keep("before", room, tapped):
+            self.settle()
             self.say(room, self.card("error", ADD_NOT_STARTED % "the request for the app could not be written"),
                      result_file, tapped)
             return "account-not-asked"
@@ -530,7 +579,7 @@ class AgyAccount:
             data = account_request._parsed(text, nonce)
             kept = account_switch.shown(desktop_accounts.email_only(str(data.get("label") or ""))) if data.get("ok") else ""
             if before:
-                built = self.start_sign_in(room) if data.get("ok") else self.card(
+                built = self.sign_in_card(rec, room) if data.get("ok") else self.card(
                     "error", ADD_NOT_KEPT % account_request.one_line(data.get("error") or "it did not say why").rstrip("."))
             elif kept:
                 self.keep(account=account_switch.masked(kept))
@@ -545,13 +594,43 @@ class AgyAccount:
             built = self.card("error", ADD_UNCLAIMED) if before else self.card("info", ADDED_UNLISTED)
         if built is None:
             return ""
-        if not self.post(room, built, key="agy-keep:" + nonce, edit=str(rec.get("edit") or "")):
+        # A sign-in's card keeps one delivery key however often it is sent; the word that it ended has its own,
+        # so it is shown even where that card did arrive.
+        ended = bool(rec.get("started")) and not (self.held and self.held[1] is built)
+        if not self.post(room, built, key="agy-keep%s:%s" % ("-ended" if ended else "", nonce),
+                         edit=str(rec.get("edit") or "")):
             return ""       # told on a later look
         if text is not None:
             Path(receipt).unlink(missing_ok=True)
+        self.held = None
         self.keep_switch({})
+        self.settle()
         self.log("account keep ->", built[1].get("state") or "")
         return built[1]["text"]
+
+    def sign_in_card(self, rec, room):
+        """The card of the one sign-in this keep's answer starts. A card that could not be delivered is sent
+        again as it is: the sign-in behind it is never started twice. Once that sign-in is over (out of time,
+        its process gone, the connector restarted), the card says so and a new tap is needed."""
+        held = self.held
+        if held and held[0] == rec["nonce"]:
+            login = self.login
+            if login and login["nonce"] == held[2] and login["run"].alive() and not login["run"].expired():
+                return held[1]
+            self.end_sign_in()
+            return self.card("error", ADD_EXPIRED)
+        if rec.get("started"):
+            return self.card("error", ADD_EXPIRED)
+        built = self.start_sign_in(room)
+        if self.login:
+            # The account list as it stands now: a change to it before the code is in ends this sign-in.
+            self.login["marker"] = self.switch_mark()
+            self.held = (rec["nonce"], built, self.login["nonce"])
+            try:
+                self.keep_switch(dict(rec, started=True))
+            except OSError as e:
+                self.log("sign-in start not recorded:", type(e).__name__)
+        return built
 
     def start_sign_in(self, room):
         """Run agy's sign-in and build its card: the page, and a box sealed for this sign-in alone."""
@@ -590,7 +669,11 @@ class AgyAccount:
         """A sign-in nobody finished in time, or whose process went away, is ended and said so once."""
         login = self.login
         if login and (login["run"].expired() or not login["run"].alive()):
+            undelivered = bool(self.held and self.held[2] == login["nonce"])
             self.end_sign_in()
+            if undelivered:
+                return      # its card never arrived: the keep's own look says it ended (sign_in_card)
+            self.settle()
             self.post(login["room"], self.card("error", ADD_EXPIRED), key="agy-signin-expired:" + login["nonce"])
 
     def code_tapped(self, verb, sent, result_file) -> str:
@@ -616,16 +699,26 @@ class AgyAccount:
                                     card_seal.binding(click.get("card_id", ""), click.get("action", "")))
         if code is None:
             self.end_sign_in()
+            self.settle()
             self.say(room, self.card("error", ADD_UNSEALED), result_file, tapped)
             return "account-signin-unsealed"
+        if self.change is None or self.switch_mark() != login.get("marker"):
+            # The app (or someone at the computer) changed the account since this sign-in began: agy is not
+            # given the code, so nothing is replaced.
+            self.end_sign_in()
+            self.settle()
+            self.say(room, self.card("error", ADD_CHANGED), result_file, tapped)
+            return "account-signin-changed"
         signed_in = login["run"].give(code.strip())
         self.end_sign_in()
         if not signed_in:
+            self.settle()
             self.say(room, self.card("error", ADD_FAILED), result_file, tapped)
             return "account-signin-failed"
         # The new account is in agy's sign-in now; the app lists it (and keeps its copy) on this second ask.
         self.say(room, self.card("done", ADD_DONE), result_file, tapped)
         self.ask_keep("after", room, "")
+        self.settle()
         return "account-signed-in"
 
     def tapped(self, verb, sent, result_file) -> str:

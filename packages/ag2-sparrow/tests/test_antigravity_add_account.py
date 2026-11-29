@@ -9,6 +9,7 @@ Run:
     python3 -m pytest -q packages/ag2-sparrow/tests/test_antigravity_add_account.py
 """
 import json
+import os
 import sys
 import time
 import unittest
@@ -205,6 +206,150 @@ class AddAccountTest(unittest.TestCase):
         out, _ = self.submit("task-empty", card, "  ")
         self.assertIn(agy_account.ADD_NO_CODE, out)
         self.assertTrue(self.connector.accounts.login["run"].alive())
+
+    # ── review of #6952: one change at a time on this Mac, and one sign-in per keep ──
+    @property
+    def data(self):
+        return Path(self.tmp.name) / "app-data"
+
+    def lose_posts(self):
+        """While `tried.losing`, a keep card's delivery answer is lost; returns what was tried and how many
+        sign-ins were started."""
+        acc = self.connector.accounts
+        class Tried(list):
+            losing = True
+        tried, started, post, signin = Tried(), [], acc.post, acc.signin
+
+        def lossy(room, built, key="", edit="", below=False):
+            if key.startswith("agy-keep"):
+                tried.append((key, json.dumps(built[1], sort_keys=True)))
+                if tried.losing:
+                    return False
+            return post(room, built, key=key, edit=edit, below=below)
+
+        def counted(*a, **k):
+            started.append(1)
+            return signin(*a, **k)
+        acc.post, acc.signin = lossy, counted
+        return tried, started
+
+    def add_reply(self):
+        (card,) = self.posted("$card1")
+        return next(i for i in account_switch.menu_items(card) if i["label"] == account_switch.ADD_ITEM)["reply"]
+
+    def look(self):
+        self.asks += 1
+        self.dm("task-look%d" % self.asks, "hello")
+        self.serve()
+
+    def test_a_card_whose_delivery_answer_was_lost_is_sent_again_and_the_sign_in_is_not_restarted(self):
+        self.app(ALICE)
+        self.confirm()
+        tried, started = self.lose_posts()
+        self.answer(ok=True, label=ALICE, verified=False)
+        acc = self.connector.accounts
+        run, nonce = acc.login["run"], acc.login["nonce"]
+        self.assertTrue(acc.switch_waiting().get("started"), "the receipt is kept until its card is delivered")
+        self.look()
+        lost = len(tried)
+        self.assertGreaterEqual(lost, 2)
+        tried.losing = False
+        self.look()
+        self.assertEqual(len(started), 1, "one sign-in, however often its card is sent")
+        self.assertEqual(len(tried), lost + 1)
+        self.assertEqual(len(set(tried)), 1, "the same card under the same delivery key every time")
+        self.assertTrue(tried[0][0].startswith("agy-keep:"))
+        self.assertIs(acc.login["run"], run)
+        self.assertEqual(acc.login["nonce"], nonce)
+        self.assertTrue(run.alive())
+        self.assertEqual(acc.switch_waiting(), {}, "delivered: the keep is over")
+        (card,) = [c for c in self.posted("$card4") if c.get("input")]
+        # And that one card's box still signs in.
+        self.submit("task-code", card, self.sealed(card, GOOD))
+        self.assertEqual([c["text"] for c in self.posted("$card5")], [agy_account.ADD_DONE])
+
+    def test_a_sign_in_that_ended_before_its_card_arrived_is_said_once_and_needs_a_new_tap(self):
+        for how in ("out of time", "restarted"):
+            self.app(ALICE)
+            self.confirm()
+            tried, started = self.lose_posts()
+            self.answer(ok=True, label=ALICE, verified=False)
+            acc = self.connector.accounts
+            run = acc.login["run"]
+            if how == "out of time":
+                run.started -= agy_signin.WAIT_S + 1
+            else:                                   # the connector came back with nothing in memory
+                acc.end_sign_in()
+                acc.held = None
+            tried.losing = False
+            self.look()
+            self.look()
+            self.assertTrue(tried[-1][0].startswith("agy-keep-ended:"), "its own delivery key: " + how)
+            self.assertEqual(len(started), 1, how)
+            self.assertFalse(run.alive(), how)
+            self.assertIsNone(acc.login, how)
+            self.assertEqual([c["text"] for c in self.posted("$card4")], [agy_account.ADD_EXPIRED], how)
+            self.assertEqual(acc.switch_waiting(), {}, how)
+            self.assertIsNone(self.request(), how)
+            self.assertIsNone(acc.change, "the Mac-wide lock is let go: " + how)
+            self.tearDown()
+            self.setUp()
+            self.asks = 0
+
+    def test_while_one_agent_changes_the_account_another_on_this_mac_is_told_to_wait(self):
+        self.app(ALICE)
+        other = desktop_accounts.agy_change_lock([self.data])      # another agent's connector, mid change
+        self.assertIsNotNone(other)
+        self.dm("task-ask", "/account")
+        self.serve()
+        self.tap("task-add", self.add_reply(), "$card1")
+        self.posted("$card2")
+        self.tap("task-addok", agy_account.ADD_OK_LABEL, "$card2")
+        self.assertEqual([c["text"] for c in self.posted("$card3")][-1:], [agy_account.ADD_ELSEWHERE])
+        self.assertIsNone(self.request(), "nothing is asked of the app")
+        self.assertIsNone(self.connector.accounts.login)
+        os.close(other)
+
+    def test_the_lock_is_held_from_the_yes_to_the_new_accounts_listing(self):
+        self.app(ALICE)
+        card = self.sign_in_card()
+        self.assertIsNone(desktop_accounts.agy_change_lock([self.data]), "held while the sign-in waits")
+        self.submit("task-code", card, self.sealed(card, GOOD))
+        self.assertIsNone(desktop_accounts.agy_change_lock([self.data]), "and while the app lists the new account")
+        self.answer(ok=True, label=BOB, verified=False)
+        free = desktop_accounts.agy_change_lock([self.data])
+        self.assertIsNotNone(free, "let go once the change is over")
+        os.close(free)
+        with self.assertRaises(OSError):
+            desktop_accounts.agy_change_lock([self.data / "nowhere"])
+
+    def test_without_a_lock_nothing_is_started(self):
+        self.app(ALICE)
+        self.dm("task-ask", "/account")
+        self.serve()
+        self.tap("task-add", self.add_reply(), "$card1")
+        self.posted("$card2")
+        with mock.patch.object(desktop_accounts, "agy_change_lock", side_effect=OSError("read-only")):
+            self.tap("task-addok", agy_account.ADD_OK_LABEL, "$card2")
+        self.assertEqual([c["text"] for c in self.posted("$card3")][-1:], [agy_account.ADD_NOT_STARTED % agy_account.ADD_NO_LOCK])
+        self.assertIsNone(self.request())
+
+    def test_an_account_changed_on_the_computer_during_the_sign_in_ends_it_before_agy_gets_the_code(self):
+        self.app(ALICE)
+        card = self.sign_in_card()
+        run = self.connector.accounts.login["run"]
+        # The app switched agy's sign-in (its list's `active_at` moves) while the owner was on Google's page.
+        (self.data / "accounts" / "agy-signin.json").write_text(json.dumps({"emails": [ALICE, BOB], "active_at": 1234.5}))
+        given = []
+        with mock.patch.object(type(run), "give", lambda self_, code, **k: given.append(code) or True):
+            self.submit("task-code", card, self.sealed(card, GOOD))
+        self.assertEqual(given, [], "agy was never given the code, so it replaced nothing")
+        self.assertEqual([c["text"] for c in self.posted("$card5")], [agy_account.ADD_CHANGED])
+        self.assertFalse(run.alive())
+        self.assertIsNone(self.request(), "and the app is not asked to list anything")
+        free = desktop_accounts.agy_change_lock([self.data])
+        self.assertIsNotNone(free)
+        os.close(free)
 
     def test_a_sign_in_agy_refuses_changes_nothing(self):
         self.app(ALICE)

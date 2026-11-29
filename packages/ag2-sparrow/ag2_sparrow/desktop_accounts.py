@@ -122,6 +122,31 @@ def agy_saved(dirs=None) -> dict:
     return {saved_key(e.lower()): e for e in found if e}
 
 
+AGY_CHANGE_LOCK = "agy-change.lock"     # beside the app's list: held while agy's one sign-in is being changed
+
+
+def agy_change_lock(dirs=None):
+    """Take the lock every Antigravity connector of this Mac user holds while it changes agy's one sign-in.
+    An open file descriptor (close it to let go; it is let go if the process dies), or None when another
+    connector holds it. OSError when no app folder has a list to lock beside."""
+    import fcntl
+    for d in (app_data_dirs("", "", "") if dirs is None else dirs):
+        folder = Path(d).joinpath(*AGY_SEEN).parent
+        if not folder.is_dir():
+            continue
+        fd = os.open(str(folder / AGY_CHANGE_LOCK), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+    raise FileNotFoundError("no app folder to lock in")
+
+
 def agy_switch_marker(dirs=None) -> str:
     """A marker that moves each time the desktop switches agy's sign-in (the list's `active_at`); '' for none."""
     at = (_agy_seen(dirs) or {}).get("active_at")
