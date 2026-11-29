@@ -405,8 +405,9 @@ class AgyAccount:
         if not email:
             self.say(room, self.card("error", NOT_SAVED), result_file, tapped)
             return "account-not-saved"
-        account_request.retire_claims(self.state_dir, SWITCH_GIVE_UP_S)
-        if account_request.request_nonce(self.state_dir) is not None or account_request.claimed_any(self.state_dir):
+        # One change at a time, this agent's own included: while its "Add account" sign-in waits for its code, or
+        # any request of its still waits for the app, a switch is refused and nothing is written.
+        if self.busy():
             self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
             return "account-busy"
         # Another agent adding an account on this Mac holds the lock: a switch waits for it. Where there is
@@ -503,7 +504,7 @@ class AgyAccount:
         if self.change is not None:
             return ""
         try:
-            self.change = desktop_accounts.agy_change_lock(self.app_dirs)
+            self.change = desktop_accounts.agy_change_lock(self.app_dirs, self.agent_id)
         except Exception as e:  # noqa: BLE001 - no lock is no change
             self.log("account change lock not taken:", type(e).__name__)
             return "none"

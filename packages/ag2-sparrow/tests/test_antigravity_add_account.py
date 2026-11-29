@@ -341,6 +341,29 @@ class AddAccountTest(unittest.TestCase):
         self.look()
         self.assertTrue((self.state / agy_account.SEAL_FILE).exists())
 
+    def test_a_switch_is_refused_while_this_agents_own_add_account_waits_for_its_code(self):
+        # Review of #6952: the keep's receipt is consumed, the Add card waits, and a switch could still be queued.
+        self.app(ALICE, BOB)
+        self.sign_in_card()
+        acc = self.connector.accounts
+        self.assertIsNone(self.request())
+        self.assertTrue(acc.login["run"].alive())
+        key = next(k for k, e in desktop_accounts.agy_saved([self.data]).items() if e == BOB)
+        said = []
+        with mock.patch.object(acc, "offered", lambda *a: True), \
+                mock.patch.object(acc, "say", lambda room, built, result_file, edit="": said.append(built[1]["text"])):
+            out = acc.switch_all(key, {"channel_id": tc.DM}, "unused")
+        self.assertEqual((out, said), ("account-busy", [agy_account.SWITCH_BUSY]))
+        self.assertIsNone(self.request(), "no switch request is written")
+        self.assertEqual(acc.switch_waiting(), {})
+        self.assertTrue(acc.login["run"].alive(), "and the sign-in still waits")
+
+    def test_the_lock_names_the_agent_that_holds_it(self):
+        self.app(ALICE)
+        self.sign_in_card()
+        held = json.loads((self.data / "accounts" / desktop_accounts.AGY_CHANGE_LOCK).read_text())
+        self.assertEqual(held, {"agent": self.connector.accounts.agent_id})
+
     def test_without_a_lock_nothing_is_started(self):
         self.app(ALICE)
         self.dm("task-ask", "/account")

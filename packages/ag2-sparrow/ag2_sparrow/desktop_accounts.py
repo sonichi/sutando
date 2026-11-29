@@ -125,10 +125,13 @@ def agy_saved(dirs=None) -> dict:
 AGY_CHANGE_LOCK = "agy-change.lock"     # beside the app's list: held while agy's one sign-in is being changed
 
 
-def agy_change_lock(dirs=None):
-    """Take the lock every Antigravity connector of this Mac user holds while it changes agy's one sign-in.
-    An open file descriptor (close it to let go; it is let go if the process dies), or None when another
-    connector holds it. OSError when no app folder has a list to lock beside."""
+def agy_change_lock(dirs=None, holder: str = ""):
+    """Take the lock every writer of this Mac user's one agy sign-in holds while it changes it: each
+    Antigravity connector, and the desktop app. An open file descriptor (close it to let go; it is let go if
+    the process dies), or None when someone else holds it. OSError when no app folder has a list to lock beside.
+
+    `holder` (the agent's id) is written into the file: the app lets that agent's own requests through while
+    the lock is held, since they are steps of its change, and refuses everyone else's."""
     import fcntl
     for d in (app_data_dirs("", "", "") if dirs is None else dirs):
         folder = Path(d).joinpath(*AGY_SEEN).parent
@@ -140,6 +143,12 @@ def agy_change_lock(dirs=None):
         except BlockingIOError:
             os.close(fd)
             return None
+        except OSError:
+            os.close(fd)
+            raise
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, json.dumps({"agent": str(holder or "")}).encode("utf-8"), 0)
         except OSError:
             os.close(fd)
             raise
