@@ -435,8 +435,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      # The package's one runtime dep (card_seal), as pip would install it with the wheel.
-      - name: Install ag2-sparrow runtime deps
+      # Not a runtime dep: test_card_seal compares the package's own primitives with it.
+      - name: Install what the ag2-sparrow tests compare against
         run: python3 -m pip install 'cryptography>=42'
 
       - name: Test before publish (package suites + src-drift guard)

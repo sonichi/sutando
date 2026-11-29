@@ -11,7 +11,8 @@ tests/fixtures/seal-vector-v1.json.
 The private key is one file, 0600, made exclusively beside the sign-in it belongs to, and gone after one
 `open_value` (whatever it gave), past TTL_S, and with the sign-in's folder. It is never logged. A value
 that is not sealed, or does not open, gives None: the caller never sees plaintext that came unsealed.
-`cryptography` is imported only here, and only when a key is made or used.
+The primitives are card_seal_stdlib's (the standard library alone): this package is installed with no
+dependencies, so nothing else could make the key.
 """
 from __future__ import annotations
 
@@ -21,6 +22,8 @@ import re
 import time
 from pathlib import Path
 from typing import Optional
+
+from . import card_seal_stdlib as crypto
 
 ALG = "p256-hkdf-aesgcm-v1"
 INFO = b"space.ag2.card.seal.v1"
@@ -43,49 +46,28 @@ def binding(card_id: str, action: str) -> bytes:
     return ("%s\n%s" % (card_id, action)).encode("utf-8")
 
 
-def _ec():
-    from cryptography.hazmat.primitives.asymmetric import ec
-    return ec
-
-
-def _raw(public) -> bytes:
-    from cryptography.hazmat.primitives import serialization
-    return public.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
-
-
-def _aead(shared: bytes, sender: bytes, agent: bytes):
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    return AESGCM(HKDF(algorithm=hashes.SHA256(), length=32, salt=sender + agent, info=INFO).derive(shared))
-
-
-def _private(scalar: bytes):
-    ec = _ec()
-    return ec.derive_private_key(int.from_bytes(scalar, "big"), ec.SECP256R1())
+def _aead_key(shared: bytes, sender: bytes, agent: bytes) -> bytes:
+    return crypto.hkdf(shared, sender + agent, INFO, 32)
 
 
 def new_key(path, scalar: Optional[bytes] = None) -> dict:
     """Make the key pair of one sign-in: its private half written to `path` (0600, created exclusively),
-    the card's `seal` returned. Raises OSError when the file cannot be made, ImportError without
-    `cryptography`."""
-    ec = _ec()
-    key = _private(scalar) if scalar is not None else ec.generate_private_key(ec.SECP256R1())
+    the card's `seal` returned. Raises OSError when the file cannot be made."""
+    d = int.from_bytes(scalar, "big") if scalar is not None else crypto.new_scalar()
+    public = crypto.public_key(d)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(key.private_numbers().private_value.to_bytes(32, "big"))
-    return {"alg": ALG, "key": b64url(_raw(key.public_key()))}
+        f.write(d.to_bytes(32, "big"))
+    return {"alg": ALG, "key": b64url(public)}
 
 
 def seal(card_key: str, value: str, bound: bytes, scalar: Optional[bytes] = None, iv: Optional[bytes] = None) -> str:
     """`value` sealed for the card whose public key is `card_key`, as a client does (tests, the vector)."""
-    ec = _ec()
     agent = unb64url(card_key)
-    mine = _private(scalar) if scalar is not None else ec.generate_private_key(ec.SECP256R1())
-    sender = _raw(mine.public_key())
-    shared = mine.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), agent))
+    d = int.from_bytes(scalar, "big") if scalar is not None else crypto.new_scalar()
+    sender = crypto.public_key(d)
     iv = os.urandom(12) if iv is None else iv
-    locked = _aead(shared, sender, agent).encrypt(iv, value.encode("utf-8"), bound)
+    locked = crypto.gcm_encrypt(_aead_key(crypto.ecdh(d, agent), sender, agent), iv, value.encode("utf-8"), bound)
     return ".".join((PREFIX, b64url(sender), b64url(iv), b64url(locked)))
 
 
@@ -111,16 +93,9 @@ def open_value(path, value, bound: bytes, now: Optional[float] = None) -> Option
     if not fresh or len(scalar) != 32 or not found:
         return None
     try:
-        ec = _ec()
-        from cryptography.exceptions import InvalidTag
-    except ImportError:
-        return None
-    try:
-        key = _private(scalar)
-        agent = _raw(key.public_key())
+        d = int.from_bytes(scalar, "big")
         sender = unb64url(found.group(1))
-        shared = key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), sender))
-        plain = _aead(shared, sender, agent).decrypt(unb64url(found.group(2)), unb64url(found.group(3)), bound)
-        return plain.decode("utf-8")
-    except (ValueError, InvalidTag, UnicodeDecodeError):
+        key = _aead_key(crypto.ecdh(d, sender), sender, crypto.public_key(d))
+        return crypto.gcm_decrypt(key, unb64url(found.group(2)), unb64url(found.group(3)), bound).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
         return None
