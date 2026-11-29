@@ -16,9 +16,7 @@ switch from a phone. "Add account…" starts Claude Code's sign-in here and show
 that carries a public key made for this sign-in (`card_seal`, owner 11-28): the client seals the code to it,
 so the code travels and rests only as ciphertext that this card alone opens, once. It reaches this card
 through the bridge's one-time store (`card_input`), never the task file, the chat or the model, and only the
-sign-in that card was made for takes it. A value that is not sealed is dropped: sign in on the computer. In the owner's DM
-with the agent alone (owner 11-28), the code may instead be sent as the next message there: the bridge takes
-it out of that message before anything is written (`dm_code`) and this card hands it to the sign-in. A tap on a saved account (its reply "Use <address>") asks the app to switch (`account_remote`, one switch at a time) and
+sign-in that card was made for takes it. A value that is not sealed is dropped: sign in on the computer. A tap on a saved account (its reply "Use <address>") asks the app to switch (`account_remote`, one switch at a time) and
 shows "Switching to <address>…" in place of the card; how it ended is told in that same card. The
 session's restart on the new account is signin_watch's, not this card's.
 
@@ -37,7 +35,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ... import (account_switch, card_desk, card_input, card_seal, connect_bridge as cb, dm_code, connect_common as cm, connector_cards,
+from ... import (account_switch, card_desk, card_input, card_seal, connect_bridge as cb, connect_common as cm, connector_cards,
                  claude_local_records as records)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
@@ -62,12 +60,9 @@ CODE = "code"
 CODE_VERB_RE = re.compile(r"code\.([0-9a-f]{16})")
 CODE_INPUT = "code"
 # Claude Code's sign-in page shows "<code>#<state>"; the box takes only that, whole.
-CODE_WORDS = dm_code.CODE_WORDS
+CODE_WORDS = re.compile(r"[A-Za-z0-9_\-.~+/=]{8,1024}#[A-Za-z0-9_\-.~+/=]{8,1024}")
 SIGN_IN_TEXT = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
                 "box below and tap Submit code. The code works once. Please don't send it as a message.")
-# In the owner's DM with the agent (owner 11-28) the code may also come as a plain message (dm_code).
-SIGN_IN_TEXT_DM = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
-                   "box below and tap Submit code, or send it as your next message here. The code works once.")
 STALE_CODE = "That sign-in is no longer the one waiting; start again with Add account…."
 # Option B (owner 11-28): a code that did not come sealed for this sign-in is never used, and never kept.
 UNSEALED = ("That code did not come sealed for this sign-in, so I dropped it and ended the sign-in. Update the app "
@@ -342,13 +337,12 @@ class AccountCard(account_switch.AccountSwitch):
                 accounts.cancel(self.sign_in_dir())
                 self.log("sign-in key not made:", type(e).__name__)
                 raise accounts.Refused(NO_SEAL)
-            in_dm = self.arm_dm(sent, room, nonce)
         except (accounts.Refused, OSError) as e:
             self.say(room, self.card("error", "I could not start a sign-in: %s" % e), result_file, tapped)
             return "account-signin-refused"
         agent_card, _ = connector_cards._core()
         built = agent_card.build(account_switch.NOTE, "pending", title="Account", body=SIGN_IN_FALLBACK,
-                                 text=SIGN_IN_TEXT_DM if in_dm else SIGN_IN_TEXT,
+                                 text=SIGN_IN_TEXT,
                                  input_={"name": CODE_INPUT, "label": "Sign-in code",
                                          "hint": "The code the sign-in page shows",
                                          "pattern": "^(?:%s)$" % CODE_WORDS.pattern, "seal": seal},
@@ -358,31 +352,6 @@ class AccountCard(account_switch.AccountSwitch):
                                                                                      "%s.%s" % (CODE, nonce)))])
         self.say(room, built, result_file, tapped)
         return "account-signin-started"
-
-    def arm_dm(self, sent, room, nonce) -> bool:
-        """In the owner's DM with this agent alone, the bridge takes their next code-shaped message for this
-        sign-in (dm_code); whether it will."""
-        agent = str(self.cfg.get("AGENT_ID") or "")
-        if not dm_code.owner_dm(sent, agent, "owner", False):
-            return False
-        try:
-            dm_code.arm(cb.bridge_state(self.cfg), str(room or ""), str(sent.get("user_id") or ""), agent,
-                        self.sign_in_dir(), nonce)
-            return True
-        except OSError as e:
-            self.log("sign-in DM wait not kept:", type(e).__name__)
-            return False
-
-    def pasted(self, said, sent, result_file) -> str:
-        """The owner's code sent as a message in that DM, taken out of it by the bridge: handed to the waiting
-        sign-in as a Submit code is (`finish`). '' for any other words."""
-        if not dm_code.PASTED_RE.fullmatch(str(said or "").strip()):
-            return ""
-        code = dm_code.take(cb.bridge_state(self.cfg), said, self.waiting_nonce())
-        if not code or not dm_code.owner_dm(sent, str(self.cfg.get("AGENT_ID") or ""), "owner", False):
-            self.say(sent.get("channel_id"), self.card("error", STALE_CODE), result_file)
-            return "account-signin-stale"
-        return self.finish(code, sent, result_file)
 
     def waiting_nonce(self) -> str:
         """The nonce of the sign-in waiting here, '' when none is."""

@@ -93,11 +93,6 @@ class Desk:
             return self.in_room(ask, said, result_file)
         if agent_card.owner_may_act(sent) is not None:
             return ""
-        for card in self.cards:
-            # A sign-in code the owner sent in their DM, which the bridge took out of the message (dm_code).
-            took = getattr(card, "pasted", None) and card.pasted(said, sent, result_file)
-            if took:
-                return took
         slash = [card for card in self.cards if ask.lower() == card.ASK and card.usable()]
         named = [(card, card.named_in(said.strip())) for card in self.cards
                  if getattr(card, "named_in", None) and card.usable()]
