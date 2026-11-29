@@ -335,7 +335,6 @@ def main():
         # Three unavailable states, three different remedies; not-routed outranks
         # stale because a foreign file's age says nothing about this session.
         "unavailable_reason": decision["unavailable_reason"],
-        "account_name": account_display(data),
     }
 
     if reset_5h:
@@ -359,6 +358,8 @@ def main():
         if burn:
             result["burn"] = burn
 
+    if "--gate" not in sys.argv:  # the gate never depends on a display name
+        result["account_name"] = account_display(data)
     if "--json" in sys.argv:
         print(json.dumps(result, indent=2))
         return
