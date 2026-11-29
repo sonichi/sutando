@@ -8,7 +8,7 @@ Modes:
   Claude Code projects dir, claude_home_path("projects", vanilla=True)).
 
 "last" = the most recent session file that is NOT the currently-active one
-(active = newest by mtime). Timestamps are per-event ISO from the transcript.
+(active = newest by mtime; subagent and pool-worker transcripts are skipped). Timestamps are per-event ISO from the transcript.
 The output is designed to be fed to a cheap summarizer model, or grepped
 directly for verbatim quotes. Read-only; never modifies transcripts.
 """
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -109,13 +110,37 @@ def is_sidechain_transcript(path: Path) -> bool:
     return False  # no message events → treat as a (harmless) empty main session
 
 
+def is_worker_transcript(path: Path) -> bool:
+    """True if this transcript is a pool worker's session, not the core's.
+
+    A worker seat shares the core's project dir and stays live, so it always
+    sorts newest; its first user message is `/startup` with `--worker` args.
+    """
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if d.get("type") == "user":
+                    txt = d.get("message", {}).get("content")
+                    txt = txt if isinstance(txt, str) else text_of(txt)
+                    return ("<command-name>/startup</command-name>" in txt
+                            and re.search(r"<command-args>[^<]*--worker\b", txt) is not None)
+    except OSError:
+        return False
+    return False
+
+
 def pick(sessions: list, which: str) -> Path:
     # "current"/"last" must resolve against MAIN sessions only. Subagent/
     # sidechain transcripts share the project dir and can sort newer (by mtime)
     # than the previous main session, so a naive sessions[1] for "last" could
     # return a subagent transcript instead of the prior real session.
     if which in ("current", "last"):
-        mains = [s for s in sessions if not is_sidechain_transcript(s)]
+        mains = [s for s in sessions
+                 if not is_sidechain_transcript(s) and not is_worker_transcript(s)]
         if which == "current":
             if not mains:
                 sys.exit("no main session transcript found")
