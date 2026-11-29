@@ -69,7 +69,17 @@ export const HEADER_KEYS: readonly string[] = [
 	'event_type',
 	'agent_trigger_id',
 	'playbook',
+	'voice_room_id',
 	'ui_origin',
+	'mentions',
+	'mentions_you',
+	'thread_starter',
+	'you_in_thread',
+	'replied_to',
+	'replied_to_you',
+	'addressed_via',
+	'room_members',
+	'room_member_count',
 ];
 
 /** Alternation source for a header-line guard. Keys are plain
