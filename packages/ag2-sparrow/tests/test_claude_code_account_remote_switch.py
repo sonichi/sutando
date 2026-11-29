@@ -1078,7 +1078,13 @@ class PhoneSignIn(Remote):
             return self.give_answer
 
         self.give_answer = (True, "")
-        for name, fake in (("start", start), ("give_code", give), ("waiting", lambda d: self.waiting),
+        def give_checked(state_dir, check, **kw):
+            """The real lock, with the stand-in sign-in behind it: `check` decides, then the code is given."""
+            code = check()
+            return (False, "") if code is None else give(state_dir, code.strip())
+
+        for name, fake in (("start", start), ("give_code", give), ("give_checked", give_checked),
+                           ("waiting", lambda d: self.waiting),
                            ("cancel", lambda d: self.cancelled.append(str(d)) or True)):
             p = mock.patch.object(accounts, name, fake)
             p.start()
@@ -1222,7 +1228,7 @@ class PhoneSignIn(Remote):
 
     def test_no_sign_in_is_shown_when_its_key_cannot_be_made(self):
         self.posted()
-        with mock.patch.object(card_seal, "new_key", side_effect=OSError(28, "No space left on device")):
+        with mock.patch.object(card_seal, "new_key", side_effect=ImportError("no cryptography")):
             rc, out = self.tap("task-nokey", ADD)
         self.assertIn("(account-signin-refused)", out["refused"])
         refused = self.queued()[-1]["card"]
@@ -1232,7 +1238,7 @@ class PhoneSignIn(Remote):
         self.assertNotIn("input", refused)
         self.assertNotIn("buttons", refused)
         self.assertNotIn("message", refused["text"])
-        self.assertIn("never taken unencrypted", refused["text"])
+        self.assertIn("update the app", refused["text"])
 
     def test_a_refused_code_says_why_and_the_sign_in_is_over(self):
         self.started_card()

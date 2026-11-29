@@ -325,7 +325,7 @@ from ._dirs import task_dir as _task_dir, result_dir as _result_dir, state_dir a
 from .chat_secret_filter import filter_chat_secrets, secret_handling_instruction
 from .task_archive import find_task_file
 from .local_task_protocol import find_archived_task
-from . import (agent_card, agent_identity, card_input, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
+from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
                gateway_credentials, gateway_instance, local_task_protocol, routing_migrations,
                setup_fetch)
 from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_regular_text
@@ -6910,6 +6910,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                                                and len(click[k]) <= limit for k, limit in _CARD_CLICK_MAX.items()):
                 passed = {"card_id": click["card_id"], "action": click["action"]}
                 typed = agent_card.click_input(click.get("input"))
+                if typed and not all(card_seal.sealed(v) for v in typed.values()):
+                    # A value that is not sealed for the agent is never written anywhere: the tap goes on without it.
+                    _log("card input dropped unread: it did not come sealed")
+                    typed = {}
                 if typed:
                     # Typed into the card (a sign-in code): kept one-time beside the task, never in the task file.
                     try:

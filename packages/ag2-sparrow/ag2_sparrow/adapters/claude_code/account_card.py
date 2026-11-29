@@ -60,7 +60,8 @@ CODE = "code"
 CODE_VERB_RE = re.compile(r"code\.([0-9a-f]{16})")
 CODE_INPUT = "code"
 # Claude Code's sign-in page shows "<code>#<state>"; the box takes only that, whole.
-CODE_WORDS = re.compile(r"[A-Za-z0-9_\-.~+/=]{8,1024}#[A-Za-z0-9_\-.~+/=]{8,1024}")
+# 700 on each side of the '#': 1401 at most, which sealed is under what a click's input may carry (accounts.CODE_RE).
+CODE_WORDS = re.compile(r"[A-Za-z0-9_\-.~+/=]{8,700}#[A-Za-z0-9_\-.~+/=]{8,700}")
 SIGN_IN_TEXT = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
                 "box below and tap Submit code. The box is encrypted: only this agent can read the code, and it "
                 "never appears in the chat. The code works once. Please don't send it as a message.")
@@ -72,8 +73,8 @@ NO_CODE = ("Paste the code from the sign-in page into the box first. If the card
            "the code sealed: sign in on the computer that runs this agent instead.")
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs this agent: this app can't send a sign-in code sealed."
-NO_SEAL = ("this sign-in's key could not be made on this computer, and a code is never taken unencrypted; sign in "
-           "on the computer instead")
+NO_SEAL = ("this install cannot encrypt a sign-in code (its `cryptography` package is missing: update the app), and "
+           "a code is never taken unencrypted; sign in on the computer instead")
 _run = subprocess.run       # Claude Code's own `auth status`, the one command this card runs
 
 # The desktop app's saved accounts for this agent, and the request/answer files it watches in the config dir.
@@ -373,30 +374,34 @@ class AccountCard(account_switch.AccountSwitch):
             self.publish(result_file, self.quoted(NO_CODE) + "\n")
             return "account-signin-no-code"
         bound = CODE_VERB_RE.fullmatch(str(verb))
-        if not bound or bound.group(1) != self.waiting_nonce():
-            # A card of an earlier sign-in: the value is dropped, and the sign-in waiting now is left alone.
-            self.say(sent.get("channel_id"), self.card("error", STALE_CODE), result_file, card_desk.tapped_event(sent))
-            return "account-signin-stale"
-        code = card_seal.open_value(self.sign_in_dir() / accounts.SEAL_FILE, code.strip(),
-                                    card_seal.binding(click.get("card_id", ""), click.get("action", "")))
-        if code is None:
-            accounts.cancel(self.sign_in_dir())
-            self.say(sent.get("channel_id"), self.card("error", UNSEALED), result_file, card_desk.tapped_event(sent))
-            return "account-signin-unsealed"
-        return self.finish(code.strip(), sent, result_file)
+        why = {}
 
-    def finish(self, code: str, sent, result_file) -> str:
-        """Hand the waiting sign-in its code and say how it ended, in place of the card tapped."""
-        if not CODE_WORDS.fullmatch(code):
-            accounts.cancel(self.sign_in_dir())
-            self.say(sent.get("channel_id"), self.card("error", "That is not the code the sign-in page shows; "
-                                                       "start again with Add account…."),
-                     result_file, card_desk.tapped_event(sent))
-            return "account-signin-bad-code"
-        ok, why = accounts.give_code(self.sign_in_dir(), code)
+        def check():
+            """Under the sign-in's lock: this card is the one waiting, and its key opens the value."""
+            if not bound or bound.group(1) != self.waiting_nonce():
+                why["said"] = "stale"
+                return None
+            opened = card_seal.open_value(self.sign_in_dir() / accounts.SEAL_FILE, code.strip(),
+                                          card_seal.binding(click.get("card_id", ""), click.get("action", "")))
+            if opened is None or not CODE_WORDS.fullmatch(opened.strip()):
+                why["said"] = "unsealed" if opened is None else "bad"
+                return None
+            return opened
+
         room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
+        ok, failed = accounts.give_checked(self.sign_in_dir(), check)
+        if why.get("said") == "stale":
+            # A card of an earlier sign-in: the value is dropped, and the sign-in waiting now is left alone.
+            self.say(room, self.card("error", STALE_CODE), result_file, tapped)
+            return "account-signin-stale"
+        if why:
+            accounts.cancel(self.sign_in_dir())
+            words = UNSEALED if why["said"] == "unsealed" else ("That is not the code the sign-in page shows; start "
+                                                                 "again with Add account….")
+            self.say(room, self.card("error", words), result_file, tapped)
+            return "account-signin-unsealed" if why["said"] == "unsealed" else "account-signin-bad-code"
         if not ok:
-            self.say(room, self.card("error", "The sign-in did not finish: %s" % why), result_file, tapped)
+            self.say(room, self.card("error", "The sign-in did not finish: %s" % failed), result_file, tapped)
             return "account-signin-failed"
         text, refused = self.status()
         self.say(room, self.card("done", "Signed in. %s New conversations use this account." % text,
