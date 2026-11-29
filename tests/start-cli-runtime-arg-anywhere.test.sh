@@ -13,6 +13,8 @@ say() { echo "$1  $2"; [ "$1" = FAIL ] && fails=$((fails+1)); return 0; }
 FIX="$TD/repo"; mkdir -p "$FIX/src/agent/claude/cli" "$FIX/src/agent/codex/cli" "$FIX/scripts" "$FIX/bin"
 cp "$REPO/src/agent/start-cli.sh" "$REPO/src/agent/restart-guard.sh" "$REPO/src/agent/tmux-socket-guard.sh" \
    "$REPO/src/agent/launch-path.sh" "$REPO/src/agent/graceful-restart.sh" "$FIX/src/agent/"
+# graceful-restart relaunches through core_restart.py, which imports sutando_config.
+cp "$REPO/src/core_restart.py" "$REPO/src/sutando_config.py" "$FIX/src/"
 for rt in claude codex; do
   printf '#!/bin/bash\necho "LAUNCHER %s $*" >> "$TMUX_LOG"\n' "$rt" > "$FIX/src/agent/$rt/cli/start-cli.sh"
 done
