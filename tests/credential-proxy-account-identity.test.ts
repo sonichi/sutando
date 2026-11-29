@@ -5,8 +5,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { identityFor, identityOf, labelOf, quotaStateFromHeaders, readOauthAccount, recordWithRejection, storedIdentity } from '../skills/quota-tracker/scripts/credential-proxy.ts';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { identityFor, identityOf, labelOf, quotaStateFromHeaders, readOauthAccount, recordWithRejection, storedIdentity, writeQuotaFile } from '../skills/quota-tracker/scripts/credential-proxy.ts';
 
 const fx = JSON.parse(readFileSync(new URL('./fixtures/account-identity.parity.json', import.meta.url), 'utf8'));
 const byName = (name: string) => fx.cases.find((c: { name: string }) => c.name === name);
@@ -60,4 +62,26 @@ test('a record written before identities reads as unnamed and stays valid', () =
 	assert.equal(storedIdentity({ identity: { email: 'person@example.com' } }), null);
 	assert.deepEqual(storedIdentity({ identity: { label: 'L', token: 't' } }), { label: 'L' });
 	assert.equal(quotaStateFromHeaders(legacy, HEADERS, 'm', NOW, 'acct_ab12cd').identity, undefined);
+});
+
+test('the record is written owner-only, and a wider file already on disk is tightened', { skip: process.platform === 'win32' }, () => {
+	const dir = mkdtempSync(join(tmpdir(), 'quota-mode-'));
+	try {
+		const path = join(dir, 'state', 'quota-state.json');
+		const mode = () => statSync(path).mode & 0o777;
+		const named = quotaStateFromHeaders({}, HEADERS, 'm', NOW, labelOf(A.oauth_account), A.identity);
+		writeQuotaFile(named, path);
+		assert.equal(mode(), 0o600);
+		assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).identity, A.identity);
+		chmodSync(path, 0o644);
+		writeQuotaFile(quotaStateFromHeaders(named, HEADERS, 'm', NOW), path);
+		assert.equal(mode(), 0o600, 'a record with no identity is written the same way');
+		writeFileSync(path, '{}', { mode: 0o644 });
+		chmodSync(path, 0o644);
+		writeQuotaFile(named, path);
+		assert.equal(mode(), 0o600);
+		assert.deepEqual(readdirSync(join(dir, 'state')), ['quota-state.json'], 'no temp file is left behind');
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

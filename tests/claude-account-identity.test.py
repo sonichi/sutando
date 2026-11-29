@@ -328,15 +328,9 @@ class Dashboard(Workspace):
         self.dash.WORKSPACE_DIR = self.ws
         self.sl(self.other, five=90)
         self.sl(self.core)
-        self.addCleanup(lambda: self.dash._REQUEST.__dict__.pop("host", None))
 
-    def _outputs(self, bind, host):
-        """(the rendered page, the JSON response's system block) through the production reader."""
-        self.dash._SERVED_BIND = bind
-        if host is None:
-            self.dash._REQUEST.__dict__.pop("host", None)
-        else:
-            self.dash._REQUEST.host = host
+    def _outputs(self):
+        """(the rendered page, the JSON response's system block plus the chart) through the production reader."""
         stats = lambda: {"disk_free": "1GB", "battery": "1%", "charging": False,  # noqa: E731
                          "quota": self.dash.get_quota_status()}
         with mock.patch.object(self.dash, "get_system_stats", stats), \
@@ -347,52 +341,61 @@ class Dashboard(Workspace):
             _code, chart = self.dash.quota_chart_response()
         return page, body + chart.decode()
 
-    def test_a_loopback_dashboard_names_the_account(self):
-        page, body = self._outputs("127.0.0.1", "localhost:7844")
-        self.assertIn(f"{EMAIL} \u00b7 Org A (acct_{self.a[:6]})", page)
-        self.assertIn("Org B", body)
-
-    def test_a_network_served_dashboard_carries_no_identity_anywhere(self):
-        cases = (("0.0.0.0", "198.51.100.7:7844"), ("0.0.0.0", "localhost:7844"), ("198.51.100.7", "198.51.100.7:7844"),
-                 ("127.0.0.1", "rebound.example:7844"), ("127.0.0.1", None), (None, "localhost:7844"), (None, None))
-        for bind, host in cases:
-            with self.subTest(bind=bind, host=host):
-                page, body = self._outputs(bind, host)
+    def test_no_dashboard_output_names_an_account_whatever_the_bind(self):
+        self.assertIn("Org B", self.path.read_text(), "the record on disk does name both")
+        for bind in ("127.0.0.1", "0.0.0.0", "198.51.100.7", None):
+            env = {} if bind is None else {"DASHBOARD_BIND": bind}
+            with self.subTest(bind=bind), mock.patch.dict(os.environ, env):
+                page, body = self._outputs()
                 for private in self.PRIVATE:
                     self.assertNotIn(private, page)
                     self.assertNotIn(private, body)
-                self.assertNotIn("identity", body)
+                self.assertNotIn('"identity"', body)
                 self.assertIn(f">acct_{self.a[:6]}<", page)
                 self.assertNotIn("unnamed", page)
                 self.assertIn(self.b, body, "the other login's row stays, without its name")
 
-    def test_the_default_is_stripped_until_a_server_says_it_bound_loopback(self):
-        fresh = _load("dashboard_fresh", ROOT / "src" / "dashboard.py")
-        self.assertIsNone(fresh._SERVED_BIND)
-        fresh._REQUEST.host = "localhost:7844"
-        self.assertFalse(fresh._owner_only_audience())
-        fresh._SERVED_BIND = "127.0.0.1"
-        self.assertTrue(fresh._owner_only_audience())
+    def test_identities_are_stripped_at_the_top_level_and_under_accounts(self):
+        rec = self.rec()
+        out = self.dash._quota_without_identities(rec)
+        self.assertNotIn("identity", out)
+        self.assertEqual([k for k, e in out["accounts"].items() if "identity" in e], [])
+        self.assertEqual(out["accounts"][self.b]["utilization_5h"], 0.9)
+        self.assertIn("identity", rec["accounts"][self.b], "the caller's record is not changed")
+        self.assertEqual(self.dash._quota_without_identities({"accounts": {"k": 1}}), {"accounts": {"k": 1}})
+        self.assertIsNone(self.dash._quota_without_identities(None))
 
-    def test_the_handler_records_the_request_host_before_any_response(self):
-        seen = []
-
-        class Probe(self.dash.Handler):
-            def __init__(self):  # no socket: only do_GET's own first step is exercised
-                self.headers, self.path = {"Host": "rebound.example"}, "/api/quota-chart"
-
-            def send_response(self, *_a):
-                seen.append(getattr(type(self).dash._REQUEST, "host", None))
-                raise RuntimeError("stop")
-        Probe.dash = self.dash
-        with self.assertRaises(RuntimeError):
-            Probe().do_GET()
-        self.assertEqual(seen, ["rebound.example"])
-
-    def test_the_tile_escapes_the_label(self):
-        named = {"account": "acct_ab12cd", "identity": {"label": EMAIL + " \u00b7 <Org A>"}}
-        self.assertEqual(self.dash._quota_account_label(named), EMAIL + " \u00b7 &lt;Org A&gt; (acct_ab12cd)")
+    def test_the_tile_shows_the_opaque_label_even_for_a_named_record(self):
+        named = {"account": "acct_ab12cd", "identity": {"label": EMAIL + " \u00b7 Org A"}}
+        self.assertEqual(self.dash._quota_account_label(named), "acct_ab12cd")
         self.assertEqual(self.dash._quota_account_label({"available": True}), "")
+
+
+class OwnerOnly(Workspace):
+    def mode(self):
+        return self.path.stat().st_mode & 0o777
+
+    @unittest.skipIf(os.name == "nt", "file modes do not apply")
+    def test_the_record_is_written_owner_only_and_a_wider_file_is_tightened(self):
+        self.assertTrue(self.sl(self.core))
+        self.assertEqual(self.mode(), 0o600)
+        os.chmod(self.path, 0o644)
+        self.assertTrue(self.sl(self.core, now=T0 + 60))
+        self.assertEqual(self.mode(), 0o600)
+        os.chmod(self.path, 0o644)
+        self.assertTrue(qr.record_rate_limit(self.ws, now=T0 + 90, config_dir=self.core, core_dir=self.core))
+        self.assertEqual(self.mode(), 0o600)
+
+    @unittest.skipIf(os.name == "nt", "file modes do not apply")
+    def test_a_record_with_no_identity_is_written_the_same_way(self):
+        bare = Path(self._tmp.name) / "bare"
+        bare.mkdir()
+        (bare / ".claude.json").write_text("{}")
+        self.path.write_text("{}")
+        os.chmod(self.path, 0o644)
+        self.assertTrue(self.sl(str(bare)))
+        self.assertEqual(self.mode(), 0o600)
+        self.assertNotIn("identity", self.path.read_text())
 
 
 if __name__ == "__main__":

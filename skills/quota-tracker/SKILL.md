@@ -54,9 +54,10 @@ Who is shown a name. A name is an email address and an organisation, so it is sh
 
 - `read-quota.py --accounts`: one line per recorded login. `*` marks only the row of the login the core is signed in to now (`claude_account.core_account`, the source `trusted_record` uses). After a login change and before the new login's first reading, no row is marked and a line says the current login has no reading yet; the earlier logins stay listed.
 - The status line recorder's own short line, in the session's terminal.
-- The dashboard's quota tile and JSON, only when the dashboard is bound to loopback and the request named a loopback host. Otherwise (a network bind, another host name, or a bind the code cannot tell) `get_quota_status` strips every `identity`, top level and under `accounts`, and the tile shows the `acct_` label alone.
 
-Not named, on purpose: `read-quota.py`'s default and `--json` output (the self-diagnose bundle and the proactive loop capture it), the `quota_status.v1` block sent to s.space, the recovery record, and health-check details.
+Not named, on purpose: every dashboard response (it has no owner authentication, so `get_quota_status` strips each `identity`, top level and under `accounts`, whatever the bind, and the tile shows the `acct_` label), `read-quota.py`'s default and `--json` output (the self-diagnose bundle and the proactive loop capture it), the `quota_status.v1` block sent to s.space, the recovery record, and health-check details.
+
+Because the record names a sign-in address, both writers replace `quota-state.json` atomically with an owner-only (0600) file, which also tightens a wider file already on disk. The quota history and burn history hold numbers only.
 
 ## Sessions call Anthropic directly
 

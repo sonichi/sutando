@@ -15,9 +15,9 @@
 import { createServer, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { statusPath } from '../../../src/workspace_default.js';
 
 const PORT = 7846;
@@ -889,9 +889,18 @@ function readQuotaFile(): Record<string, unknown> {
 	}
 }
 
-function writeQuotaFile(state: Record<string, unknown>): void {
-	mkdirSync(dirname(QUOTA_FILE), { recursive: true });
-	writeFileSync(QUOTA_FILE, JSON.stringify(state, null, 2));
+/** Replace the record atomically with an owner-only file: it names a sign-in address. A wider
+ *  file already on disk is tightened by the replace; where modes do not apply, `mode` is ignored. */
+export function writeQuotaFile(state: Record<string, unknown>, path: string = QUOTA_FILE): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	try {
+		writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600, flag: 'wx' });
+		renameSync(tmp, path);
+	} catch (err) {
+		try { unlinkSync(tmp); } catch { /* never created */ }
+		throw err;
+	}
 }
 
 /** The record after one rejection is appended. A 429 after the headers ends an

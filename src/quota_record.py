@@ -4,7 +4,7 @@ without the credential proxy: the status line's `rate_limits` and the StopFailur
 hook's `error: "rate_limit"`. The record has the proxy's shape (`quotaStateFromHeaders`,
 pinned by tests/fixtures/quota-record-shape.parity.json), headers synthesized.
 
-Contract: atomic replace; an observation older than `last_checked` is dropped;
+Contract: atomic replace by an owner-only (0600) file; an observation older than `last_checked` is dropped;
 `recent_rejections` and `credential_state*` carry across; no usable `rate_limits`,
 no write; the lock is waited on briefly, then the observation is skipped.
 

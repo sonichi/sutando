@@ -145,23 +145,10 @@ def get_score() -> str:
     return m.group(1) if m else "?"
 
 
-# The address the server bound, set when it starts; None is unknown and is treated as network-served.
-_SERVED_BIND = None
-_REQUEST = threading.local()
-
-
-def _owner_only_audience() -> bool:
-    """Whether this response can only reach the owner's own machine: a loopback bind AND a request
-    that named a loopback host. Anything unknown is not, so named account data is withheld."""
-    host = getattr(_REQUEST, "host", None)
-    bind = _SERVED_BIND.strip().lower() if isinstance(_SERVED_BIND, str) else None
-    return bind in _LOOPBACK_HOSTS and isinstance(host, str) and _authority_host(host) in _LOOPBACK_HOSTS
-
-
-def _quota_for_audience(data: dict, named: bool) -> dict:
-    """The quota record as this audience may read it: without `named`, no account `identity`
-    at the top level or under `accounts`, leaving only the opaque `acct_` form to show."""
-    if named or not isinstance(data, dict):
+def _quota_without_identities(data: dict) -> dict:
+    """The quota record as any dashboard response may carry it: no account `identity` at the top
+    level or under `accounts`. The dashboard has no owner authentication, so it never names one."""
+    if not isinstance(data, dict):
         return data
     out = {k: v for k, v in data.items() if k != "identity"}
     if isinstance(out.get("accounts"), dict):
@@ -214,7 +201,7 @@ def get_quota_status() -> dict:
                 datetime.now().timestamp())
         except OSError:
             pass
-        return _quota_for_audience(data, _owner_only_audience())
+        return _quota_without_identities(data)
     except Exception:
         return {"available": True}
 
@@ -288,11 +275,9 @@ def _quota_model_label(quota: dict) -> str:
 
 
 def _quota_account_label(quota: dict) -> str:
-    """Which account the quota tile describes, as `get_quota_status` released it for this audience:
-    named for the owner's own machine, the opaque `acct_` form otherwise; empty when it names none."""
-    from claude_account import stored_identity
-    from quota_availability import account_display, account_tag
-    return html.escape(account_display(quota) if stored_identity(quota) else account_tag(quota) or "")
+    """The opaque `acct_` label of the account the quota tile describes; empty when it names none."""
+    from quota_availability import account_tag
+    return html.escape(account_tag(quota) or "")
 
 
 def _quota_has_data(quota: dict) -> bool:
@@ -939,7 +924,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._reply_json(code, obj)
 
     def do_GET(self):
-        _REQUEST.host = self.headers.get("Host")
         if urlparse(self.path).path == "/":
             html = render_dashboard()
             self.send_response(200)
@@ -1114,7 +1098,6 @@ if __name__ == "__main__":
     # host[:port] the UI is reached by) or every mutation 403s: with 0.0.0.0
     # there is no host to infer, so the DNS-rebinding gate cannot fail open.
     bind = config_get("DASHBOARD_BIND", "127.0.0.1")
-    _SERVED_BIND = bind
     # ThreadingHTTPServer: the single-threaded HTTPServer wedged whenever one
     # client held a connection without completing a request — every later
     # request (and the dashboard UI) hung on a port that still looked open
