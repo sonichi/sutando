@@ -25,7 +25,9 @@ except ImportError:  # pragma: no cover - path shim when imported by basename
 
 READ_ACTION, SET_ACTION = "room.member_access.read", "room.member_access.set"
 VALID_TIERS = ("none", "guest", "team")
-_ABSENT_TEXT = "not available in this context"
+# The server's words for an Action it does not have; its NOT_FOUND code alone also means a room.
+_ABSENT_TEXT = "action is not available in this context"
+IDENTITY_NOT_WHOLE = "identity_not_whole"
 
 
 def parse_tier_pairs(pairs: "list | None") -> dict:
@@ -57,17 +59,14 @@ def build_tiers(pairs: "list | None", revoke: "list | None" = None) -> dict:
 
 def _absent(res: dict) -> bool:
     """Whether the server answered that it has no such Action (an older deployment)."""
-    return res.get("code") == "NOT_FOUND" or _ABSENT_TEXT in str(res.get("reason") or "").lower()
+    return _ABSENT_TEXT in str(res.get("reason") or "").lower()
 
 
-def _ids_to_add(details) -> list:
-    """User ids a refusal's details list (the other ids of an identity that must be named too)."""
-    found = []
-    for value in (details or {}).values() if isinstance(details, dict) else []:
-        for item in value if isinstance(value, list) else []:
-            if isinstance(item, str) and item.startswith("@") and item not in found:
-                found.append(item)
-    return found
+def _ids_to_add(res: dict) -> list:
+    """The other ids of a member that an `identity_not_whole` refusal says to name too."""
+    details = res.get("details") if isinstance(res.get("details"), dict) else {}
+    members = details.get("members") if res.get("code") == IDENTITY_NOT_WHOLE else None
+    return [m for m in members if isinstance(m, str)] if isinstance(members, list) else []
 
 
 def _failure(res: dict, step: str, out: dict) -> dict:
@@ -82,7 +81,7 @@ def _failure(res: dict, step: str, out: dict) -> dict:
     for key in ("code", "details", "suggested_action", "operation_id"):
         if res.get(key):
             out[key] = res[key]
-    add = _ids_to_add(res.get("details"))
+    add = _ids_to_add(res)
     if add:
         out["add_ids"] = add
     return out
@@ -103,8 +102,7 @@ def set_member_access(room_id: str, tiers: dict, *, task_file=None, no_task: boo
     if not got.get("ok"):
         return _failure(got, READ_ACTION, out)
     policy = got.get("result") if isinstance(got.get("result"), dict) else {}
-    nested = policy.get("policy") if isinstance(policy.get("policy"), dict) else {}
-    event_id = policy.get("event_id") or nested.get("event_id") or None
+    event_id = policy.get("event_id") or None
     res = run("execute", room_id, SET_ACTION, {"expected_event_id": event_id, "tiers": tiers},
               task_file=task_file, no_task=no_task, agent_mxid=agent_mxid, operation_id=operation_id, **kw)
     for key in ("acting_as", "asked_by", "operation_id"):

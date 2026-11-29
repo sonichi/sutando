@@ -57,9 +57,13 @@ SECRET, MINTED = "own-secret-0002", "minted-delegation-0003"
 READ, SET = "room.member_access.read", "room.member_access.set"
 
 
-def _error(code, message, **more):
-    return {"isError": True, "content": [{"type": "text", "text": json.dumps(
-        {"code": code, "message": message, **more})}]}
+def _error(code, message, suggested_action="", recoverable=False, **details):
+    """The server's error envelope as a tool error; a refusal's details carry its reason."""
+    body = {"code": code, "message": message, "recoverable": recoverable,
+            "suggested_action": suggested_action, "correlation_id": "c0ffee"}
+    if details:
+        body["details"] = {"dispatch_state": "dispatched_failed", **details}
+    return {"isError": True, "content": [{"type": "text", "text": json.dumps(body)}]}
 
 
 class FakeServer:
@@ -81,21 +85,42 @@ class FakeServer:
     def tool(self, params):
         args = params["arguments"]
         if self.absent:
-            return _error("NOT_FOUND", "Action is not available in this context")
+            return _error("NOT_FOUND", "Action is not available in this context",
+                          "search the selected room's Actions", recoverable=True)
+        if self.mode == "no_room":
+            return _error("NOT_FOUND", "room is not available", recoverable=True)
         if params["name"] == "room.action.read":
-            return {"structuredContent": {"status": "completed", "result": {
-                "authoritative": True, "default_tier": "none", "tiers": {GONE: "guest"},
-                "event_id": self.event_id}}}
+            return {"structuredContent": {
+                "status": "completed", "action": READ, "correlation_id": "c0ffee", "next_action": "none",
+                "result": {"event_id": self.event_id, "tiers": {GONE: "guest"}, "default_tier": "none",
+                           "authoritative": True, "others": "no access", "editable": True,
+                           "required_power_level": 50}}}
         if self.mode == "identity":
-            return _error("FORBIDDEN", "name every id of this person in the same call",
-                          details={"reason": "identity_not_whole", "missing_ids": [OTHER_ID]})
+            return _error("FORBIDDEN", "this member has other ids in this room, and a change names "
+                          "every one of them with the same tier",
+                          f"send the same tier for these too: {OTHER_ID}",
+                          reason="identity_not_whole", members=[OTHER_ID])
+        if self.mode == "own":
+            return _error("FORBIDDEN", "an agent does not set its own tier or its owner's",
+                          f"leave these out: {OWNER}", reason="own_or_owner_entry", members=[OWNER])
         if self.mode == "room_only_limits":
-            return _error("FORBIDDEN", "this room's policy only limits access",
-                          details={"reason": "room_only_limits"})
+            return _error("FORBIDDEN", "this room does not grant tiers, it only limits what each agent gives",
+                          "ask a person to make this change, signed in to their own client",
+                          reason="room_only_limits")
+        if self.mode == "stale":
+            return _error("CONFLICT", "member access in this room changed after it was read",
+                          f"call {READ} again and rebuild the change", recoverable=True)
         if self.mode == "done":
-            return {"structuredContent": {"status": "completed", "result": {"event_id": "$policy-2"}}}
-        return {"structuredContent": {"status": "approval_required", "approval_id": "ap-1",
-                                      "operation_id": args["operation_id"]}}
+            return {"structuredContent": {
+                "status": "completed", "action": SET, "correlation_id": "c0ffee", "next_action": "none",
+                "result": {"event_id": "$policy-2", "previous_event_id": self.event_id,
+                           "changed": ["Member"], "tiers": {MEMBER: "team"}}}}
+        return {"structuredContent": {
+            "status": "approval_required", "action": SET, "correlation_id": "c0ffee", "result": None,
+            "next_action": "inspect_approval",
+            "operation": {"operation_id": args["operation_id"], "status": "pending"},
+            "approval": {"approval_id": "ap-1", "status": "pending"},
+            "authority": {"kind": "approval", "approval_id": "ap-1"}}}
 
     def sent(self, tool):
         return [c["payload"]["params"]["arguments"] for c in self.calls
@@ -168,7 +193,8 @@ class ReadThenSet(Base):
     def test_a_completed_change_is_done(self):
         self.server = FakeServer(mode="done")
         res = self.grant()
-        self.assertEqual((res["ok"], res["state"], res["result"]), (True, "done", {"event_id": "$policy-2"}))
+        self.assertEqual((res["ok"], res["state"]), (True, "done"))
+        self.assertEqual(res["result"]["event_id"], "$policy-2")
 
     def test_a_change_that_names_nobody_it_is_for_sends_nothing(self):
         res = grant.set_member_access(ROOM, {MEMBER: "team"}, request=self.server)
@@ -192,8 +218,9 @@ class Refusal(Base):
         self.server = FakeServer(mode="identity")
         res = self.grant()
         self.assertEqual((res["ok"], res["state"], res["code"]), (False, "refused", "identity_not_whole"))
-        self.assertIn("every id of this person", res["reason"])
+        self.assertIn("other ids in this room", res["reason"])
         self.assertEqual(res["add_ids"], [OTHER_ID])
+        self.assertIn(OTHER_ID, res["suggested_action"])
         self.assertEqual(len(self.server.sent("room.action.execute")), 1)
         self.assert_only_actions_were_called()
 
@@ -202,6 +229,20 @@ class Refusal(Base):
         res = self.grant()
         self.assertEqual((res["ok"], res["code"]), (False, "room_only_limits"))
         self.assertNotIn("add_ids", res)
+
+    def test_ids_a_refusal_says_to_leave_out_are_not_ids_to_add(self):
+        self.server = FakeServer(mode="own")
+        res = self.grant({OWNER: "team"})
+        self.assertEqual((res["ok"], res["code"]), (False, "own_or_owner_entry"))
+        self.assertEqual(res["details"]["members"], [OWNER])
+        self.assertNotIn("add_ids", res)
+
+    def test_a_policy_changed_since_the_read_is_a_refusal_not_a_retry(self):
+        self.server = FakeServer(mode="stale")
+        res = self.grant()
+        self.assertEqual((res["ok"], res["state"], res["code"]), (False, "refused", "CONFLICT"))
+        self.assertEqual(len(self.server.sent("room.action.read")), 1)
+        self.assertEqual(len(self.server.sent("room.action.execute")), 1)
 
 
 class Unavailable(Base):
@@ -212,6 +253,12 @@ class Unavailable(Base):
         self.assertIn("does not have the member-access Action yet", res["reason"])
         self.assertEqual(self.server.sent("room.action.execute"), [])
         self.assert_only_actions_were_called()
+
+    def test_a_room_that_is_not_found_is_not_reported_as_a_missing_action(self):
+        self.server = FakeServer(mode="no_room")
+        res = self.grant()
+        self.assertEqual((res["ok"], res["state"], res["code"]), (False, "refused", "NOT_FOUND"))
+        self.assertIn("room is not available", res["reason"])
 
     def test_the_module_has_no_direct_state_write(self):
         source = (ROOT / "skills" / "agent-room-ops" / "grant.py").read_text(encoding="utf-8")
