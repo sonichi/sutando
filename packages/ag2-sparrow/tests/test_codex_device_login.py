@@ -1469,6 +1469,27 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
                          (3, "remove", desktop_accounts.saved_key("bob@example.org"), None))
         self.assertNotIn("signs_out", req, "not in use: the app is never told to sign out")
 
+    def test_remove_is_not_offered_where_the_sign_in_links_to_the_cores(self):
+        # Review of #6942: the menu offered Remove there, and the tap was refused with the sign-in's own reason.
+        self.removes()
+        self.save("bob@example.org", "alice@example.com")
+        self.assertEqual(account_switch.menu_items(self.ask("$card1"))[-1]["label"], account_switch.REMOVE_ITEM)
+        core = Path(self.tmp.name) / "core-home"
+        core.mkdir()
+        mine = self.home / "auth.json"
+        (core / "auth.json").write_bytes(mine.read_bytes() if mine.exists() else b"{}")
+        if mine.exists() or mine.is_symlink():
+            mine.unlink()
+        os.symlink(core / "auth.json", mine)
+        before = (core / "auth.json").read_bytes()
+        self.assertNotIn(account_switch.REMOVE_ITEM, [i["label"] for i in account_switch.menu_items(self.ask("$card2"))])
+        # A tap on the card from before the link asks the app for nothing, and touches neither sign-in.
+        self.pick("task-rm", account_switch.REMOVE_WORDS, "$card1")
+        self.posted("$card3")
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        self.assertTrue(mine.is_symlink())
+        self.assertEqual((core / "auth.json").read_bytes(), before)
+
     def test_removing_the_account_in_use_moves_to_another_saved_one_first(self):
         confirm = self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
         self.assertEqual(confirm["text"], cc.REMOVE_MOVES % ("alice@example.com", "bob@example.org"))
@@ -1618,7 +1639,7 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
 
         def own_home(*a, **k):
             calls.append(1)
-            if len(calls) > 1:
+            if len(calls) > 2:      # after the menu's own two looks (is Remove offered, what is saved)
                 raise dl.Refused("this agent shares its Codex login with another")
             return real(*a, **k)
         with mock.patch.object(dl, "own_home", own_home):

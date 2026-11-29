@@ -676,7 +676,15 @@ class Connector:
     def app_removes(self) -> bool:
         """Whether the app on this computer removes a saved Codex account on request (its consumer marker)."""
         home = os.environ.get("CODEX_HOME") or ""
-        return bool(home) and account_request.consumer_removes(home, "codex")
+        if not home or not account_request.consumer_removes(home, "codex"):
+            return False
+        try:
+            # Not offered where a removal would be refused: a home that is not this agent's alone (its sign-in
+            # links to the core's, say) lists no saved accounts here either.
+            device_login.own_home(child_env(), device_login.installed_homes())
+        except device_login.Refused:
+            return False
+        return True
 
     def remove_saved(self, verb, sent, result_file) -> str:
         """The owner's taps that remove a saved account: "Remove an account…" (which one), an account (a card that
