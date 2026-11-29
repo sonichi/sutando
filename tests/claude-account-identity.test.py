@@ -292,6 +292,24 @@ class Surfaces(Workspace):
         self.assertFalse(any(line.startswith("*") for line in lines), lines)
         self.assertEqual(lines[-1], "The login the core is on now could not be read, so no row is marked.")
 
+    def test_a_login_that_cannot_be_read_at_all_marks_no_row_and_never_fails(self):
+        self.sl(self.core)
+        with mock.patch.object(ca, "core_account", side_effect=OSError("unreadable")):
+            lines = self._read_quota(["read-quota.py", "--accounts"]).splitlines()
+        self.assertFalse(any(line.startswith("*") for line in lines), lines)
+        self.assertEqual(lines[-1], "The login the core is on now could not be read, so no row is marked.")
+
+    def test_a_record_that_is_not_an_object_lists_no_account(self):
+        self.assertEqual(qa.account_rows(None), [])
+        self.assertEqual(qa.account_rows([], self.a), [])
+        self.path.write_text("[]")
+        self.assertEqual(self._read_quota(["read-quota.py", "--accounts"]).splitlines()[0], "No account recorded.")
+
+    def test_the_status_line_still_renders_when_the_login_cannot_be_read(self):
+        mod = _load("statusline_record_identity_fail", SCRIPTS / "statusline-record.py")
+        with mock.patch.object(ca, "oauth_account", side_effect=OSError("unreadable")):
+            self.assertEqual(mod._short_line(_status()), "Opus \u00b7 5h 42% \u00b7 7d 7%")
+
     def test_read_quota_lists_a_legacy_record_as_unnamed(self):
         self.path.write_text(json.dumps({"account": "acct_ab12cd", "headers": {
             "anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-unified-5h-utilization": "0.1",
