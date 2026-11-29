@@ -12,6 +12,8 @@ the seat idles, owing them, until someone sends it something new. So:
 - the remedy writes one fresh task through pool_ask (the front door a watcher announces),
   types nothing into the pane, and refuses a pane that is not idle; one task id per release,
   so a retry after an unclear outcome queues nothing twice.
+- a release is served only once the wake task reached that seat (its sentinel), never when the
+  router handed it to the core; a seat mid folder switch is not woken and stays owed.
 """
 import importlib.util
 import json
@@ -209,8 +211,14 @@ check("the remedy has a redeliver action", callable(redeliver), True)
 if callable(redeliver):
     asked = []
 
+    def routed(workspace, to, tid):
+        """What the router lays when it delivers to `to`: the sentinel under that seat."""
+        rem.pd.deliveries_dir(workspace, to).mkdir(parents=True, exist_ok=True)
+        (rem.pd.deliveries_dir(workspace, to) / f"{tid}.txt").write_bytes(b"")
+
     def fake_ask(workspace, to, question, **kw):
         asked.append((to, kw.get("allow_handoff")))
+        routed(workspace, to, kw.get("task_id"))
         return {"task_id": kw.get("task_id"), "to": to}
 
     ask_mod = rem._sibling("pool_ask")
@@ -258,6 +266,7 @@ if callable(redeliver):
     def durable_ask(workspace, to, question, **kw):
         tid = kw.get("task_id") or f"task-fresh{len(queued) + 1}"
         (Path(workspace) / "tasks" / f"{tid}.txt").write_text(f"id: {tid}\ntask: wake\n")
+        routed(workspace, to, tid)
         queued.append(tid)
         return {"task_id": tid, "to": to}
 
@@ -367,6 +376,45 @@ if callable(redeliver):
     check("both succeed: one card and one wake",
           ([(n, w) for n, w, _ in posts], len(queued), [n for n, (_, _, done) in enumerate(seen) if done]),
           ([(due, ps.CARD_UNDELIVERED)], 1, [0]))
+
+    # Served only when the intended seat got the task: the router can hand it to the core instead.
+    import connections
+    hold(ws, status="cleared", released_at=RELEASED + 11, cleared_by="cli-pane")
+    elsewhere = rem.redeliver_task_id(WID, RELEASED + 11)
+    asked.clear()
+
+    def to_core(workspace, to, question, **kw):
+        asked.append(to)
+        (Path(workspace) / "tasks" / f"{kw['task_id']}.txt").write_text(f"id: {kw['task_id']}\ntask: wake\n")
+        routed(workspace, "core", kw["task_id"])
+        return {"task_id": kw["task_id"], "to": to, "route": {"delivered": ["core"], "redirected": [to]}}
+
+    with mock.patch.object(ask_mod, "ask", side_effect=to_core):
+        out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
+    check("a wake task the router sent to the core is not served", out.get("outcome"), "not-reached")
+    with mock.patch.object(rem, "redeliver", return_value=out), mock.patch.object(rem.sup, "acknowledge_cards"):
+        sup.save_state(ws, ps.SupervisionState(workers={WID: ps.WorkerEvidence()}))
+        act({WID: ps.NOTHING}, [WID], None)
+    check("so the release stays owed", getattr(sup.load_state(ws).workers.get(WID), "redelivered_for", None), None)
+    with mock.patch.object(ask_mod, "ask", side_effect=to_core):
+        out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
+    check("its task already existing does not make it served either", out.get("outcome"), "not-reached")
+    routed(ws, WID, elsewhere)
+    check("the existing task counts once its sentinel is under the seat",
+          (redeliver(ws, REPO, WID, runner=Tmux(IDLE)).get("outcome"), asked), ("redelivered", [WID]))
+
+    # A seat mid folder switch has no inbox the router delivers to: no wake is sent, the release stays owed.
+    hold(ws, status="cleared", released_at=RELEASED + 13, cleared_by="cli-pane")
+    asked.clear()
+    for folders in ("migrating", "committing"):
+        with mock.patch.object(connections, "worker_dirs_state", return_value=folders), \
+                mock.patch.object(ask_mod, "ask", side_effect=to_core):
+            out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
+        check(f"a {folders} seat is not woken through the shared inbox", (out.get("outcome"), asked),
+              ("folders-switching", []))
+    with mock.patch.object(ask_mod, "ask", side_effect=fake_ask):
+        check("and is redelivered to once its switch settles",
+              redeliver(ws, REPO, WID, runner=Tmux(IDLE)).get("outcome"), "redelivered")
 
     with mock.patch.object(sup, "limit_released_at", return_value=None):
         check("no release to serve: nothing is sent", redeliver(ws, REPO, WID, runner=Tmux(IDLE)).get("outcome"),

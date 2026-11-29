@@ -458,17 +458,42 @@ def redeliver_task_id(worker_id: str, released_at: float) -> str:
     return f"task-redeliver-{digest}"
 
 
+def _seat_got(workspace, worker_id, task_id, folders: str) -> bool:
+    """Whether the wake task reached this seat: its sentinel or hold under the worker, or on its own
+    folders the task in its own inbox. A task the router sent elsewhere has none of these."""
+    ws = Path(workspace)
+    if folders == "own":
+        import connections
+        from local_task_protocol import find_archived_task
+        from task_archive import find_task_file
+        dirs = connections.worker_dirs(worker_id, ws)
+        if dirs is None:
+            return False
+        tasks, results = Path(dirs[0]), Path(dirs[1])
+        return (find_task_file(tasks, task_id) is not None or find_archived_task(tasks, task_id) is not None
+                or any((d / f"{task_id}.txt").is_file() for d in (results, results / "archive")))
+    return (pd.find(ws, worker_id, task_id) is not None
+            or pd.is_done_flag(pd.done_flag(ws, worker_id, task_id))
+            or pd.is_done_flag(pd.pending_flag(ws, worker_id, task_id)))
+
+
 def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
     """Re-offer a seat's owed work after its limit hold lifted: one fresh task through pool_ask,
-    which whichever watcher holds the inbox announces. Types nothing into the pane."""
+    which whichever watcher holds the inbox announces. Types nothing into the pane. Served only once
+    the task reached this seat; a seat mid folder switch is left owed, as the router would hand it on."""
+    import connections
     import task_disposition as tdisp
     released = sup.limit_released_at(workspace, worker_id)
     if released is None:
         return {"worker_id": worker_id, "outcome": "no-release"}
     task_id = redeliver_task_id(worker_id, released)
+    folders = connections.worker_dirs_state(worker_id, Path(workspace))
+    if folders in ("migrating", "committing"):
+        return {"worker_id": worker_id, "outcome": "folders-switching", "task_id": task_id}
     served = {"worker_id": worker_id, "outcome": "redelivered", "task_id": task_id, "released_at": released}
+    not_reached = {"worker_id": worker_id, "outcome": "not-reached", "task_id": task_id}
     if tdisp.task_disposition(workspace, task_id) != tdisp.MISSING:
-        return {**served, "already": True}
+        return {**served, "already": True} if _seat_got(workspace, worker_id, task_id, folders) else not_reached
     if (sup.is_paused(workspace, worker_id)
             or worker_id not in sup.supervised_workers(workspace)
             or sup.work_outstanding(workspace, worker_id) is not True):
@@ -481,11 +506,12 @@ def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
     if text is None or sup.classify_pane_text(text, runtime, workspace=workspace, socket=socket,
                                               session=session) != ps.PANE_IDLE:
         return {"worker_id": worker_id, "outcome": "pane-not-idle"}
+    ask = _sibling("pool_ask")
     try:
-        _sibling("pool_ask").ask(workspace, worker_id, REDELIVER_ASK, allow_handoff=False, task_id=task_id)
-    except (OSError, ValueError) as exc:
+        ask.ask(workspace, worker_id, REDELIVER_ASK, allow_handoff=False, task_id=task_id)
+    except (OSError, ValueError, ask.rt.RouterRefused) as exc:
         return {"worker_id": worker_id, "outcome": "delivery-failed", "why": str(exc)}
-    return served
+    return served if _seat_got(workspace, worker_id, task_id, folders) else not_reached
 
 
 def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None, redeliveries=()) -> dict:
