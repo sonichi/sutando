@@ -272,6 +272,9 @@ class ProcessDeathRecovery(unittest.TestCase):
     def test_kill_after_append_before_ack_recovers_from_archive(self):
         self._exercise("ack", target_index=4, rotate=True)
 
+    def test_kill_after_append_before_ack_recovers_from_live_log(self):
+        self._exercise("ack", target_index=4)
+
     def test_kill_after_summary_and_ack_close_before_index_recovers_once(self):
         self._exercise("index", target_index=5)
 
