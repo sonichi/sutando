@@ -1294,6 +1294,26 @@ test("an error turn's StopFailure raised while its confirmation is pending names
   expect(h.files['/out/task-pe.txt']).toContain('ended without a reply (turn error: Credit balance is too low)')
 })
 
+test("an error turn's StopFailure raised while the confirmation is being kept still names the cause", async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  let fired = false
+  on('state.set', async (_: any, e: any) => {
+    const confirmed = (e.value ?? []).some((o: any) => o.rid === 'task-pk' && o.phase === 'TURN_CONFIRMED')
+    if (confirmed && !fired) { fired = true; await $.classic.StopFailure(fails('p-pk')) }
+    return { value: { isSet: true, version: 2 } }
+  })
+  h.files['/in/task-pk.txt'] = TASK('task-pk')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-pk')
+  await $.turn.start({ text: h.submitted[0], turnId: 't-pk' })
+  await $.turn.complete({ turnId: 't-pk', reason: 'error', answer: '' } as any)
+  await h.clock.advance(3000)
+  expect(fired).toBe(true)
+  expect(h.claims['task-pk'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-pk.txt']).toContain('ended without a reply (turn error: Credit balance is too low)')
+})
+
 test('a transient stage failure tells the session to reply again; the second reply publishes once', async ($, on) => {
   const h = host(on, { lockFailsOnce: ['stage'] })
   h.files['/in/task-st.txt'] = TASK('task-st')

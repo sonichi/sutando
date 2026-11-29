@@ -356,17 +356,18 @@ async function confirmOffer($: any, s: State, offer: Offer): Promise<boolean> {
   if (!r.ok && !r.hard && r.data?.retry) { await keep($, s); return false }
   offer.confirming = undefined
   if (s.pending === offer) s.pending = null
-  // A StopFailure raised after the turn's end but before this landed was kept under the turn's id.
-  if (c.completed === 'error' && !c.completedError) {
-    c.completedError = s.apiErrors.get(c.turnId) ?? ''
-    s.apiErrors.delete(c.turnId)
-  }
   if (r.ok || (r.hard && r.data?.turn_id)) {
     offer.turnId = c.turnId
     offer.phase = 'TURN_CONFIRMED'
     offer.unconfirmed = undefined
     offer.waitUntil = undefined         // the confirmation's deadline: it is through
     await keep($, s)
+    // A StopFailure kept under the turn's id (raised before this landed, or during the await) is read
+    // with no await before parkPending is set, so a later one finds parkPending instead.
+    if (c.completed === 'error' && !c.completedError) {
+      c.completedError = s.apiErrors.get(c.turnId) ?? ''
+      s.apiErrors.delete(c.turnId)
+    }
     if (c.completed === 'error' && !c.completedError) { offer.parkPending = 'error'; offer.parkError = ''; return r.hard }
     return (c.completed ? (await parkOffer($, s, offer, c.completed, c.completedError)).hard : false) || r.hard
   }
