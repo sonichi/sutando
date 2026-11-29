@@ -96,14 +96,35 @@ def usable(data: dict) -> bool:
     return not data["ok"] or (isinstance(data.get("label"), str) and bool(data["label"].strip()))
 
 
-def write_request(config_dir, key: str, nonce: str, now: float) -> None:
+KEEP_VERSION = 3        # {"v": 3, "op": "keep"}: an app that reads only v2 refuses it unread
+NO_KEY = "0" * 16       # a request that names no saved account still carries a well-formed key
+
+
+def write_keep(config_dir, nonce: str, now: float) -> None:
+    """Ask the app to keep the account the runtime is signed in with (its name, and a copy of its sign-in), so
+    it can be switched back to after a sign-in the connector runs replaces it."""
+    write_request(config_dir, NO_KEY, nonce, now, {"v": KEEP_VERSION, "op": "keep"})
+
+
+def consumer_keeps(config_dir, runtime: str, now=None) -> bool:
+    """Whether the app says it keeps `runtime`'s sign-in in use on request (the live marker's `keep`)."""
+    text, _ = read_regular(str(Path(config_dir) / CONSUMER), FILE_MAX, follow=False)
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        return False
+    keeps = data.get("keep") if isinstance(data, dict) else None
+    return consumer_live(data, runtime, now) and isinstance(keeps, list) and runtime in keeps
+
+
+def write_request(config_dir, key: str, nonce: str, now: float, more=None) -> None:
     """The request, whole and owner-only, linked in only where there is none (two writers cannot both win)."""
     path = Path(config_dir) / REQUEST
     tmp = path.with_name("%s.%s.tmp" % (REQUEST, nonce))
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"v": VERSION, "key": key, "nonce": nonce, "at": int(now)}))
+            f.write(json.dumps(dict({"v": VERSION, "key": key, "nonce": nonce, "at": int(now)}, **(more or {}))))
             f.flush()
             os.fsync(f.fileno())
         os.link(str(tmp), str(path))
