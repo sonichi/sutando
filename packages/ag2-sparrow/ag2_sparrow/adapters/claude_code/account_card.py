@@ -68,9 +68,6 @@ SIGN_IN_TEXT = ("Open the sign-in page and sign in with the account you want. Th
 # In the owner's DM with the agent (owner 11-28) the code may also come as a plain message (dm_code).
 SIGN_IN_TEXT_DM = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
                    "box below and tap Submit code, or send it as your next message here. The code works once.")
-# The same DM with no code box: this install can't seal one (no `cryptography`), so the message is the way.
-SIGN_IN_TEXT_DM_ONLY = ("Open the sign-in page and sign in with the account you want. Then send the code it shows as "
-                        "your next message here. The code works once.")
 STALE_CODE = "That sign-in is no longer the one waiting; start again with Add account…."
 # Option B (owner 11-28): a code that did not come sealed for this sign-in is never used, and never kept.
 UNSEALED = ("That code did not come sealed for this sign-in, so I dropped it and ended the sign-in. Update the app "
@@ -342,22 +339,14 @@ class AccountCard(account_switch.AccountSwitch):
             try:
                 seal = card_seal.new_key(self.sign_in_dir() / accounts.SEAL_FILE)
             except (ImportError, OSError, ValueError) as e:
-                self.log("sign-in key not made:", type(e).__name__)
-                seal = None
-            in_dm = self.arm_dm(sent, room, nonce)
-            if seal is None and not in_dm:
                 accounts.cancel(self.sign_in_dir())
+                self.log("sign-in key not made:", type(e).__name__)
                 raise accounts.Refused(NO_SEAL)
+            in_dm = self.arm_dm(sent, room, nonce)
         except (accounts.Refused, OSError) as e:
             self.say(room, self.card("error", "I could not start a sign-in: %s" % e), result_file, tapped)
             return "account-signin-refused"
         agent_card, _ = connector_cards._core()
-        if seal is None:        # the owner's DM only (above): the link, and the code as their next message
-            built = agent_card.build(account_switch.NOTE, "pending", title="Account", body=SIGN_IN_TEXT_DM_ONLY,
-                                     text=SIGN_IN_TEXT_DM_ONLY,
-                                     buttons=[agent_card.button("Open sign-in page", "url", url=link)])
-            self.say(room, built, result_file, tapped)
-            return "account-signin-started"
         built = agent_card.build(account_switch.NOTE, "pending", title="Account", body=SIGN_IN_FALLBACK,
                                  text=SIGN_IN_TEXT_DM if in_dm else SIGN_IN_TEXT,
                                  input_={"name": CODE_INPUT, "label": "Sign-in code",

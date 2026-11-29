@@ -82,23 +82,6 @@ class DmCode(SignInBase):
         self.assertFalse(self.bridge_takes(again, key="b2"))
         self.assertEqual(again["task"], CODE)
 
-    def test_without_a_seal_key_the_owners_dm_still_signs_in_by_message(self):
-        """An install with no `cryptography` (the app's offline venv): no code box, the DM message works."""
-        self.posted()
-        with mock.patch.object(ac.card_seal, "new_key", side_effect=ImportError("no cryptography")):
-            rc, out = self.tap("task-nokey-dm", ac.ADD_LABEL, extra=PAIR)
-        self.assertIn("(account-signin-started)", out["refused"])
-        card = self.queued()[-1]["card"]
-        self.assertEqual(card["text"], ac.SIGN_IN_TEXT_DM_ONLY)
-        self.assertNotIn("input", card)
-        self.live()
-        self.clear_outbox()
-        t = message()
-        self.assertTrue(self.bridge_takes(t))
-        out, _ = self.claim_logged(self.task("task-pasted-nokey", t["task"], extra=PAIR))
-        self.assertIn("(account-signed-in)", out["refused"])
-        self.assertEqual(self.given, [CODE])
-
     def test_a_redelivery_of_the_taken_message_is_replaced_alike(self):
         self.in_dm()
         first, again = message(), message()
