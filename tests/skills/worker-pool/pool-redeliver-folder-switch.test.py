@@ -101,7 +101,7 @@ class SwitchRace(unittest.TestCase):
     def test_a_switch_racing_the_commit_leaves_nothing_for_the_core(self):
         self.switch_on_capture = "migrating"
         out = self.tick()
-        self.assertEqual(out["outcome"], "not-reached")
+        self.assertEqual(out["outcome"], "folders-switching")
         self.assert_core_never_got_it()
         self.assertEqual(self.tick()["outcome"], "folders-switching")
         self.assert_core_never_got_it()
@@ -117,7 +117,7 @@ class SwitchRace(unittest.TestCase):
 
     def test_an_abandoned_switch_wakes_the_seat_through_its_shared_sentinel(self):
         self.switch_on_capture = "committing"
-        self.assertEqual(self.tick()["outcome"], "not-reached")
+        self.assertEqual(self.tick()["outcome"], "folders-switching")
         self.record("")
         out = self.tick()
         self.assertEqual(out["outcome"], "redelivered")
@@ -133,8 +133,22 @@ class SwitchRace(unittest.TestCase):
     def test_a_target_only_ask_publishes_nothing_it_did_not_deliver(self):
         with mock.patch.object(rt, "route", side_effect=rt.RouterRefused("roster unreadable")), \
                 self.assertRaises(rt.RouterRefused):
-            pa.ask(self.ws, self.wid, "x", allow_handoff=False, task_id="task-staged1", target_only=True)
+            pa.wake(self.ws, self.wid, "x", task_id="task-staged1")
         self.assertEqual(sorted(p.name for p in (self.ws / "tasks").iterdir()), [], "a staged copy was left behind")
+        with mock.patch.object(rt, "route", return_value={"delivered": [], "already": []}):
+            out = pa.wake(self.ws, self.wid, "x", task_id="task-staged2")
+        self.assertEqual((out["reached"], out["why"]), (False, "not-delivered"))
+        self.assertEqual(sorted(p.name for p in (self.ws / "tasks").iterdir()), [], "an undelivered wake was published")
+        with self.assertRaises(ValueError):
+            pa.wake(self.ws, pr.CORE, "x", task_id="task-staged3")
+        with self.assertRaises(ValueError):
+            pa.wake(self.ws, self.wid, "x", task_id="not/a/task")
+        with self.assertRaises(ValueError):
+            pa.ask(self.ws, self.wid, "x", allow_handoff=False, task_id="not/a/task")
+        self.record("own")
+        with mock.patch.object(C, "worker_dirs", return_value=None):
+            out = pa.wake(self.ws, self.wid, "x", task_id="task-staged4")
+        self.assertEqual((out["reached"], out["why"]), (False, "own-folders-unreadable"))
 
     def test_the_router_hands_a_target_only_task_to_nobody_else(self):
         self.record("migrating")
@@ -183,6 +197,37 @@ class SwitchRace(unittest.TestCase):
         f.write_text("id: task-x\n")
         self.assertFalse(pd.target_only_for(f, self.wid))
         self.assertFalse(pd.target_only_for(self.ws / "absent.txt", self.wid))
+
+
+    def test_a_switch_between_staging_and_publication_waits_for_the_wake(self):
+        import threading
+        real_route, migrated, started = rt.route, {}, []
+
+        def migrate():
+            self.record("migrating")
+            own = C.worker_target_dirs(self.wid, self.ws)
+            migrated.update(pd.migrate_to_own_dirs(
+                self.ws, self.wid, own[0], lambda t: C.task_home(t, self.ws)["worker"] == self.wid))
+
+        def staged_then_switch(*a, **k):
+            out = real_route(*a, **k)
+            if k.get("payload") is not None and not started:
+                # The sentinel is committed and the canonical file is not yet published: the switch starts here.
+                started.append(threading.Thread(target=migrate))
+                started[0].start()
+                started[0].join(0.5)
+            return out
+
+        with mock.patch.object(rt, "route", side_effect=staged_then_switch):
+            first = self.tick()
+        started[0].join(10)
+        self.assertFalse(started[0].is_alive(), "the switch never finished")
+        tid = self.wake()
+        self.assertEqual((first["outcome"], migrated.get("moved"), migrated.get("returned")),
+                         ("redelivered", [tid], []))
+        self.record("own")
+        self.assert_core_never_got_it()
+        self.assertTrue((C.worker_dirs(self.wid, self.ws)[0] / f"{tid}.txt").is_file())
 
 
 if __name__ == "__main__":

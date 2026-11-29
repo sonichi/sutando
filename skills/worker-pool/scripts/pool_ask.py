@@ -168,11 +168,7 @@ def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
 def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
         sleep=time.sleep, tier: str = "team", relayed_from: "str | None" = None,
         parent_task: "str | None" = None, parent_generation: "int | None" = None,
-        allow_handoff: bool = True, runner=None, task_id: "str | None" = None,
-        target_only: bool = False) -> dict:
-    """`target_only`: the task must reach `to` alone. It is routed from a staged copy before it is
-    published, and published only once `to` holds it; otherwise nothing is published (`published`
-    False), so no other recipient, the core included, ever gets it."""
+        allow_handoff: bool = True, runner=None, task_id: "str | None" = None) -> dict:
     ws = Path(workspace)
     roster = pr.load_roster(ws)     # one snapshot: the recipient is resolved and routed against it
     rid = resolve_in(roster, to)
@@ -198,17 +194,7 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     tmp = tasks / f".{task_id}.txt.tmp"
     tmp.write_text(compose(task_id, rid, question, sender=sender, wait=wait_s > 0, tier=tier,
                            relayed_from=relayed_from, parent_task=parent_task,
-                           parent_generation=parent_generation, target_only=target_only), encoding="utf-8")
-    task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
-    if target_only and not own:
-        try:
-            staged = rt.route(ws, task, roster, payload=tmp, target_only=True)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        if rid not in staged["delivered"] + staged["already"]:
-            tmp.unlink(missing_ok=True)
-            return {"task_id": task_id, "to": rid, "from": sender, "route": staged, "published": False}
+                           parent_generation=parent_generation), encoding="utf-8")
     os.replace(tmp, tasks / f"{task_id}.txt")
     out = {"task_id": task_id, "to": rid, "from": sender, "task_file": str(tasks / f"{task_id}.txt")}
     if parent_task:
@@ -220,10 +206,52 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     if rid != pr.CORE and not own:
         # Routed here as well as by the watcher's own pass: the router is idempotent,
         # so whichever runs second reports `already` and delivers nothing twice.
-        out["route"] = rt.route(ws, task, roster, renotify=target_only, target_only=target_only)
+        task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
+        out["route"] = rt.route(ws, task, roster)
     if wait_s > 0:
         out["reply"] = wait_for_reply(ws, task_id, wait_s, sleep=sleep)
     return out
+
+
+def wake(workspace, to: str, question: str, *, task_id: str) -> dict:
+    """A target-only ask for supervision: the task reaches worker `to` and no one else, the core included.
+    Returns {task_id, to, from, folders, reached, why?, task_file?}; `reached` is decided under the lock."""
+    import connections
+    ws = Path(workspace)
+    roster = pr.load_roster(ws)
+    rid = resolve_in(roster, to)
+    sender = whoami()
+    if rid in (pr.CORE, sender):
+        raise ValueError("a wake is for another worker")
+    if not (task_id.startswith("task-") and valid_archive_lookup_id(task_id)):
+        raise ValueError(f"not a task id: {task_id!r}")
+    # Route, sentinel, publish and the reached check all run under the lock a folder switch takes first.
+    with pd.wake_switch_lock(ws, rid):
+        state = connections.worker_dirs_state(rid, ws)
+        out = {"task_id": task_id, "to": rid, "from": sender, "folders": state or "shared", "reached": False}
+        if state not in ("", "own"):
+            return {**out, "why": "folders-switching"}
+        dirs = connections.worker_dirs(rid, ws) if state == "own" else None
+        if state == "own" and dirs is None:
+            return {**out, "why": "own-folders-unreadable"}
+        tasks = Path(dirs[0]) if dirs else ws / "tasks"
+        tasks.mkdir(parents=True, exist_ok=True)
+        tmp, final = tasks / f".{task_id}.txt.tmp", tasks / f"{task_id}.txt"
+        tmp.write_text(compose(task_id, rid, question, sender=sender, wait=False, target_only=True),
+                       encoding="utf-8")
+        if dirs:
+            os.replace(tmp, final)
+            return {**out, "reached": True, "task_file": str(final)}
+        task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
+        try:
+            staged = rt.route(ws, task, roster, payload=tmp, target_only=True)
+            if rid not in staged["delivered"] + staged["already"]:
+                return {**out, "why": "not-delivered", "route": staged}
+            os.replace(tmp, final)
+        finally:
+            tmp.unlink(missing_ok=True)
+        out["route"] = rt.route(ws, task, roster, renotify=True, target_only=True)
+        return {**out, "reached": pd.find(ws, rid, task_id) is not None, "task_file": str(final)}
 
 
 def handoff_ask(ws: Path, route: dict, task_id: str, rid: str, sender: str, question: str, *,

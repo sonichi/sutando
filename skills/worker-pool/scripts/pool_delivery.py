@@ -384,7 +384,23 @@ def _hand_off_pass(ws: Path, recipient: str, out: dict) -> set:
             return _owed_names(dfd) - set(out["kept"]) - set(task_ids)
 
 
+@contextlib.contextmanager
+def wake_switch_lock(workspace, recipient: str):
+    """A target-only wake and a folder switch for the same seat never interleave: each runs whole under this.
+    Lock order: this -> task (pool_router) -> deliveries folder -> worker switch (connections) -> record."""
+    from file_lock import locked_file
+    require_recipient(recipient)
+    with locked_file(_root(workspace) / "state" / "locks" / f"worker-wake-{recipient}.lock", create_mode=0o600):
+        yield
+
+
 def migrate_to_own_dirs(workspace, recipient: str, own_tasks, own_origin) -> dict:
+    """Under `wake_switch_lock`, so a wake in flight finishes first and is seen published: `_migrate_locked`."""
+    with wake_switch_lock(workspace, recipient):
+        return _migrate_locked(workspace, recipient, own_tasks, own_origin)
+
+
+def _migrate_locked(workspace, recipient: str, own_tasks, own_origin) -> dict:
     """Empty `recipient`'s deliveries folder into its own tasks folder, for a worker switched to its own
     folders. Under each task's lock and the folder lock: a task its own lane queued (`own_origin(id)`), or one
     marked for it alone (`target_only_for`), has its payload moved into `own_tasks` and its sentinel archived. Any other task still `pending` (never

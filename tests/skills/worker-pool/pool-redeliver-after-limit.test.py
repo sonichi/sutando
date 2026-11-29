@@ -222,12 +222,22 @@ if callable(redeliver):
         return {"task_id": kw.get("task_id"), "to": to}
 
     ask_mod = rem._sibling("pool_ask")
-    with mock.patch.object(ask_mod, "ask", side_effect=fake_ask):
+
+    def as_wake(fn):
+        """A pool_ask.wake stand-in from an ask double: `reached` is whether the seat now holds the task."""
+        def wake(workspace, to, question, **kw):
+            out = fn(workspace, to, question, **kw)
+            import connections
+            return {**(out or {}), "reached": rem._seat_got(workspace, to, kw["task_id"],
+                                                             connections.worker_dirs_state(to, Path(workspace)))}
+        return wake
+
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(fake_ask)):
         t = Tmux(IDLE)
         out = redeliver(ws, REPO, WID, runner=t)
         check("an idle owing seat gets one fresh task", (out.get("outcome"), out.get("task_id")),
               ("redelivered", rem.redeliver_task_id(WID, RELEASED)))
-        check("through pool_ask's folder path, to that worker", asked, [(WID, False)])
+        check("through pool_ask.wake, to that worker", [w for w, _ in asked], [WID])
         check("and nothing is typed into the pane", [c for c in t.calls if any(a in c for a in Tmux.ACTING)], [])
 
         asked.clear()
@@ -245,7 +255,7 @@ if callable(redeliver):
         out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
     check("a seat with no tmux session is unsupported", out.get("outcome"), "unsupported-or-no-session")
 
-    with mock.patch.object(ask_mod, "ask", side_effect=OSError("disk full")):
+    with mock.patch.object(ask_mod, "wake", side_effect=OSError("disk full")):
         out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
     check("a failed delivery write is reported, not raised",
           (out.get("outcome"), out.get("why")), ("delivery-failed", "disk full"))
@@ -285,7 +295,7 @@ if callable(redeliver):
 
     hold(ws, status="cleared", released_at=RELEASED, cleared_by="cli-pane")
     sup.save_state(ws, ps.SupervisionState())
-    with mock.patch.object(ask_mod, "ask", side_effect=durable_ask):
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(durable_ask)):
         first = sweep(LIMIT, ps.SupervisionState())
         check("a refused remedy reports the refusal", first[:2], (REDELIVER, "pane-not-idle"))
         second = sweep(IDLE, first[2])
@@ -307,20 +317,20 @@ if callable(redeliver):
         durable_ask(workspace, to, question, **kw)
         raise OSError("route failed after the write")
 
-    with mock.patch.object(ask_mod, "ask", side_effect=lands_then_fails):
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(lands_then_fails)):
         first = sweep(IDLE, ps.SupervisionState())
     check("an uncertain write is not marked served", first[:2], (REDELIVER, "delivery-failed"))
-    with mock.patch.object(ask_mod, "ask", side_effect=durable_ask):
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(durable_ask)):
         second = sweep(IDLE, first[2])
     check("its retry finds the queued wake task and asks no more", (second[1], len(queued)), ("redelivered", 1))
     check("then the release is served", sweep(IDLE, second[2])[0], ps.NOTHING)
 
     # The real pool_ask writes the wake task under the release's own id, and refuses a bad one.
     try:
-        ask_mod.ask(ws, WID, "x", allow_handoff=False, task_id="not/a/task")
-        check("pool_ask refuses an id that is not a task id", "accepted", "refused")
+        ask_mod.wake(ws, WID, "x", task_id="not/a/task")
+        check("pool_ask.wake refuses an id that is not a task id", "accepted", "refused")
     except ValueError:
-        check("pool_ask refuses an id that is not a task id", "refused", "refused")
+        check("pool_ask.wake refuses an id that is not a task id", "refused", "refused")
     hold(ws, status="cleared", released_at=RELEASED + 7, cleared_by="cli-pane")
     real = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
     wake = rem.redeliver_task_id(WID, RELEASED + 7)
@@ -351,7 +361,7 @@ if callable(redeliver):
                 raise OSError("queue write failed")
             return durable_ask(workspace, to, question, **kw)
 
-        with mock.patch.object(ask_mod, "ask", side_effect=ask), \
+        with mock.patch.object(ask_mod, "wake", side_effect=as_wake(ask)), \
                 mock.patch.object(wc, "raise_card", side_effect=card):
             for n in range(span):
                 i[0] = n
@@ -389,14 +399,14 @@ if callable(redeliver):
         routed(workspace, "core", kw["task_id"])
         return {"task_id": kw["task_id"], "to": to, "route": {"delivered": ["core"], "redirected": [to]}}
 
-    with mock.patch.object(ask_mod, "ask", side_effect=to_core):
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(to_core)):
         out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
     check("a wake task the router sent to the core is not served", out.get("outcome"), "not-reached")
     with mock.patch.object(rem, "redeliver", return_value=out), mock.patch.object(rem.sup, "acknowledge_cards"):
         sup.save_state(ws, ps.SupervisionState(workers={WID: ps.WorkerEvidence()}))
         act({WID: ps.NOTHING}, [WID], None)
     check("so the release stays owed", getattr(sup.load_state(ws).workers.get(WID), "redelivered_for", None), None)
-    with mock.patch.object(ask_mod, "ask", side_effect=to_core):
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(to_core)):
         out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
     check("its task already existing does not make it served either", out.get("outcome"), "not-reached")
     routed(ws, WID, elsewhere)
@@ -408,11 +418,11 @@ if callable(redeliver):
     asked.clear()
     for folders in ("migrating", "committing"):
         with mock.patch.object(connections, "worker_dirs_state", return_value=folders), \
-                mock.patch.object(ask_mod, "ask", side_effect=to_core):
+                mock.patch.object(ask_mod, "wake", side_effect=as_wake(to_core)):
             out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
         check(f"a {folders} seat is not woken through the shared inbox", (out.get("outcome"), asked),
               ("folders-switching", []))
-    with mock.patch.object(ask_mod, "ask", side_effect=fake_ask):
+    with mock.patch.object(ask_mod, "wake", side_effect=as_wake(fake_ask)):
         check("and is redelivered to once its switch settles",
               redeliver(ws, REPO, WID, runner=Tmux(IDLE)).get("outcome"), "redelivered")
 
@@ -438,7 +448,7 @@ if callable(redeliver):
         hold(ws, status="cleared", released_at=RELEASED + 20 + n, cleared_by="cli-pane")
         with mock.patch.object(connections, "worker_dirs_state", return_value="own"), \
                 mock.patch.object(connections, "worker_dirs", return_value=dirs), \
-                mock.patch.object(ask_mod, "ask", side_effect=fake):
+                mock.patch.object(ask_mod, "wake", side_effect=as_wake(fake)):
             out = redeliver(ws, REPO, WID, runner=Tmux(IDLE))
         check(f"own folders case {n}: served only when its own inbox or results hold the task",
               out.get("outcome"), want)
