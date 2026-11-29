@@ -447,16 +447,91 @@ class RestoreSelection(Base):
         self.assertEqual(json.loads(path.read_text()), {"coreRuntime": "claude", "k": 1})
         self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "", self.bundle), "superseded")
         path.unlink()
-        self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "", self.bundle), "superseded")
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "", self.bundle), "missing")
+        self.assertFalse(path.exists())
 
-    def test_restore_refuses_what_it_cannot_read_and_needs_a_desktop(self):
+    def test_restore_leaves_what_it_cannot_read_and_needs_a_desktop(self):
         self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "", self.clone), "no-desktop")
         self.desktop()
+        path = self.app / "runtime.json"
         for body in ("[]", "{not json"):
             with self.subTest(body):
-                (self.app / "runtime.json").write_text(body)
-                with self.assertRaises(ValueError):
-                    sutando_config.restore_desktop_runtime_selection("codex", "", self.bundle)
+                path.write_text(body)
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "", self.bundle),
+                                     "unreadable")
+                self.assertEqual(path.read_text(), body)
+                self.assertIn("rollback skipped", err.getvalue())
+        path.unlink()
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "claude", self.bundle), "missing")
+        self.assertFalse(path.exists())
+        self.assertIn("rollback skipped", err.getvalue())
+
+    def _interpose(self, path, body):
+        """json.loads that lets the restore read, then has an unlocked writer replace the file."""
+        real, done = json.loads, []
+
+        def loads(raw, *a, **kw):
+            out = real(raw, *a, **kw)
+            if not done:
+                done.append(1)
+                path.write_text(json.dumps(body))
+            return out
+        return mock.patch.object(json, "loads", side_effect=loads)
+
+    def test_restore_keeps_a_setting_saved_between_its_read_and_its_write(self):
+        self.desktop()
+        path = self.app / "runtime.json"
+        path.write_text(json.dumps({"coreRuntime": "codex", "k": 1}))
+        with self._interpose(path, {"coreRuntime": "codex", "k": 2, "theme": "dark"}):
+            self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "claude", self.bundle),
+                             "restored")
+        self.assertEqual(json.loads(path.read_text()), {"coreRuntime": "claude", "k": 2, "theme": "dark"})
+
+    def test_a_failed_switch_rollback_keeps_an_unrelated_setting_saved_meanwhile(self):
+        self.desktop()
+        path = self.app / "runtime.json"
+        path.write_text(json.dumps({"coreRuntime": "claude", "other": 1}))
+        armed = []
+
+        def run(argv, **kw):
+            armed.append(self._interpose(path, {"coreRuntime": "codex", "other": 1, "theme": "dark"}))
+            armed[0].start()
+            return subprocess.CompletedProcess(argv, 1)
+        try:
+            rc = CR.run_ctl(self.ctl, self.ws, "x", runtime="codex", runner=run, env={}, repo=self.bundle)
+        finally:
+            for p in armed:
+                p.stop()
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(path.read_text()), {"coreRuntime": "claude", "other": 1, "theme": "dark"})
+
+    def test_restore_drops_only_the_key_when_there_was_no_prior_choice(self):
+        self.desktop()
+        path = self.app / "runtime.json"
+        path.write_text(json.dumps({"coreRuntime": "codex", "k": 1}))
+        with self._interpose(path, {"coreRuntime": "codex", "k": 1, "theme": "dark"}):
+            self.assertEqual(sutando_config.restore_desktop_runtime_selection("codex", "", self.bundle), "restored")
+        self.assertEqual(json.loads(path.read_text()), {"k": 1, "theme": "dark"})
+
+
+class NoAppSupport(Base):
+    def test_with_no_app_support_dir_a_switch_is_refused_and_no_cwd_lock_is_made(self):
+        cwd = self.root / "cwd"
+        cwd.mkdir()
+        here = os.getcwd()
+        os.chdir(cwd)
+        self.addCleanup(os.chdir, here)
+        for env in ({}, {"SUTANDO_APP_SUPPORT": ""}, {"SUTANDO_APP_SUPPORT": "  "}):
+            with self.subTest(env=env):
+                run = Run()
+                rc = CR.run_ctl(self.ctl, self.ws, "x", runtime="codex", runner=run, env=dict(env), repo=self.bundle)
+                self.assertEqual(rc, CR.REFUSED_EXIT)
+                self.assertEqual(self.audit()[-1]["reason"], "app-support-unknown")
+                self.assertEqual(run.calls, [])
+                self.assertEqual(list(cwd.iterdir()), [])
 
 
 class Restart(Base):

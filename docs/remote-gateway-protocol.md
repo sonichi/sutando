@@ -143,6 +143,23 @@ the inviter in `user_id` (its `access_tier` is the inviter's) and has no
 `event_type` keeps today's task: the self-describing body still reads as a
 system event.
 
+**`replaces_event_id` (an edited message).** When a sender edits a message whose
+task this agent already took, the broker serves the edit as a second task: its
+own id, the edited text, `source_message_id` still the original message, and
+`replaces_event_id` naming that original. The gateway writes it as the trusted
+pre-body header `edit_of: <original event id>` (dropped unless it is one event
+id) and adds one prose line under the headers: this is an edit of a message the
+agent was already given; if it has answered the earlier version it replies only
+to what the edit changes, or with `[no-send]` when nothing material changed,
+and otherwise it answers this version. The line is the same for every runtime
+and tier and says nothing about the earlier task's state. The broker's `edit_ts`
+(the edit's time in ms, which orders two edits of one message) is written beside
+it as `edit_ts:`, a trusted pre-body header too. The bridge never closes or
+folds the earlier task: a real supersede needs an atomic claim and result check
+in the runtime, at dispatch or settlement, so an original and its edit that are
+both still queued can each be answered. A task without `replaces_event_id` is
+written as before.
+
 **`capabilities` (the poll's proof).** Every poll carries
 `&capabilities=voice-outcome-v1`, the voice-outcome contract the heartbeat also
 declares (below). One agent's credential may be used by more than one bridge, so
@@ -414,6 +431,34 @@ Sparrow sends no such block. A missing, stale, malformed or oversized (over 4096
 record is omitted, and the broker keeps its last value. A change in the record sends the
 heartbeat at once. A broker that answers `400` or `422` to a beat carrying the block gets the
 same beat again without it at once, and beats without it for the next hour.
+
+On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
+`runtime_profile.v1` capability: the core's model, the models it can switch to and its plan's
+name (schema and literal bodies in `contracts/runtime_profile.v1/`). It carries no usage and no
+limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
+`src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
+CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
+worker's lane send none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+workers report their own model, and a core whose model is unknown sends no block at all. A
+Codex core's model counts only when its picker was read during the launch `core-runtime.json`
+records. A model alias with no row in the runtime's list is given its version by the quota
+record's last request model, and only when that record is the signed-in account's: a proxy record
+by its `acct_` label, a status line record by its login digest. The proxy stamps each reading and
+each rejection with the `acct_` label of the credential its request was sent with, and only when
+it took that credential from its config dir's own keychain item with the dir's account unchanged
+across the pick; a passed-through credential is unbound, and a rejection counts only for a record
+of its own account. The recovery state and the limit hold act on a proxy record only when it is
+labeled with the core's signed-in account (with that account unknown, only an unlabeled record,
+as before), and a hold set while the account was unread does not bind an account read since. A
+switch option is a row the recovery card
+itself offers (`recovery_actions.switch_offer`, the held model avoided), its `token` the runtime
+list's opaque row key that the card's `switch_model:<token>` click names; its name comes from the
+model the row runs, and the plan name must be a few plain words. `plan.account` is `acct_` and six
+hex digits of the signed-in account's digest, never a name or address. Between beats the block is
+re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
+exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
+a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
+only if that beat is refused too are `health.recovery` and `health.quota` dropped.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
