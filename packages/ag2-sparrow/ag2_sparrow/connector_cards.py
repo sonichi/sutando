@@ -30,6 +30,12 @@ same dedupe key at the server, which makes the repeat one message. Only the brid
 an outcome; a connector never removes one, so it cannot erase what a sweep has just recorded. A
 requeued entry stays `attempted`: `unsure` stands until the bridge records `posted`.
 
+A card queued with `then` asks the bridge, which holds the S.space login, for one follow-up action once the
+card is posted: only an action in THEN_ALLOWED, bound to the event the card was just posted at. The entry is
+rewritten without `then` before the call starts, so the call is made at most once, and a repost or a later
+edit of the card makes none. The call runs off the posting path, and its result word alone (THEN_WORDS) is
+left in `then/<queue id>` for the connector to read on its next poll (`then_result`).
+
 Queue and posted files live under the bridge's state dir (`agent-cards/outbox`, `agent-cards/posted`);
 the bridge never writes into the work root. Standard library only, plus the bundled card modules.
 """
@@ -41,11 +47,44 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 
+# The S.space action a queued card may ask the bridge to call once it is posted, and its argument names:
+# all here, so aligning with the server's PR is an edit of this block only.
+EMAIL_ACTION, EMAIL_TEMPLATE, EMAIL_TIMEOUT_S = "account.owner.signin_code.email", "sign_in_code", 10.0
+THEN_ALLOWED = frozenset({EMAIL_ACTION})
+# The server's answer -> the word left for the connector; any other answer, a failure or a timeout is "error".
+EMAIL_WORDS = {"sent": "sent", "owner_has_no_verified_email": "no_verified_email", "rate_limited": "rate_limited",
+               "disabled_by_owner": "disabled"}
+THEN_WORDS = frozenset(EMAIL_WORDS.values()) | {"error"}
+
+
+def email_then(agent: str, code: str, expires_at_ms: int, link: str, task_id: str) -> dict:
+    """A queued card's `then` asking the bridge to email the owner this sign-in code (no recipient named)."""
+    return {"action": EMAIL_ACTION, "agent": agent, "code": code, "expires_at_ms": int(expires_at_ms), "link": link,
+            "task_id": task_id}
+
+
+def email_arguments(then: dict, room: str, card_event: str) -> dict:
+    """The action's arguments: no recipient (the server mails the agent's owner, if anyone), and the card it
+    is bound to (the event the card was posted at, its room and task)."""
+    return {"template": EMAIL_TEMPLATE, "agent_display_name": str(then["agent"]), "code": str(then["code"]),
+            "expires_at_ms": int(then["expires_at_ms"]), "sign_in_url": str(then["link"]),
+            "binding": {"room_id": room, "card_event_id": card_event, "task_id": str(then.get("task_id") or "")}}
+
+
+def email_word(answer) -> str:
+    """The word for the connector from the action's answer: an EMAIL_WORDS value, or "error"."""
+    if isinstance(answer, dict) and not (answer.get("is_error") or answer.get("error")):
+        answer = answer.get("result", answer.get("status"))
+    return EMAIL_WORDS.get(answer, "error") if isinstance(answer, str) else "error"
+
+
 OUTBOX, POSTED = ("agent-cards", "outbox"), ("agent-cards", "posted")
+THEN_RESULTS = ("agent-cards", "then")      # a `then` action's result word, by the card's queue id
 KEYS = ("agent-cards", "keys")     # one marker per keyed card ever queued, so a repeat is not a second card
 OUTCOMES = ("agent-cards", "outcomes")     # what became of each queued card: posted, dropped or unsure
 MOVED = ("agent-cards", "moved")       # a tapped card answered below: the event its answer is shown at
@@ -89,13 +128,17 @@ def _private_dirs(folder: Path) -> None:
 
 def _write(path: Path, record: dict) -> None:
     """`record` at `path`, owner-only from its creation on, replaced in one step."""
+    _write_text(path, json.dumps(record, sort_keys=True))
+
+
+def _write_text(path: Path, text: str) -> None:
     _private_dirs(path.parent)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         if hasattr(os, "fchmod"):
             os.fchmod(f.fileno(), 0o600)       # a temp left by an older writer keeps its mode on O_TRUNC
-        f.write(json.dumps(record, sort_keys=True))
+        f.write(text)
     os.replace(tmp, path)
 
 
@@ -114,8 +157,24 @@ def _entries(folder: Path) -> list:
         return []
 
 
+def queue_id(key: str, at_ns: int) -> str:
+    """The queue id of a card queued with `key` and `at_ns`: the connector finds its `then` result by it."""
+    return "%016x%s" % (int(at_ns) & 0xFFFFFFFFFFFFFFFF, hashlib.sha256(key.encode("utf-8")).hexdigest()[:16])
+
+
+def then_result(bridge_state, qid: str) -> str:
+    """The word the bridge left for the `then` of the card queued as `qid` (THEN_WORDS); '' while there is none."""
+    if not re.match(r"^[0-9a-f]{32}$", str(qid or "")):
+        return ""
+    try:
+        said = (Path(bridge_state).joinpath(*THEN_RESULTS) / qid).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError, TypeError):
+        return ""
+    return said if said in THEN_WORDS else ""
+
+
 def queue(bridge_state, room: str, body: str, card: dict, *, now=None, key: str = "", at_ns: int = 0,
-          edit: str = "", again: bool = False, below: bool = False) -> str:
+          edit: str = "", again: bool = False, below: bool = False, then: "dict | None" = None) -> str:
     """Queue `card` for `room`; the queue id. A card the client would not draw is refused here. With
     `edit` (a posted card's event id) it is shown in place of that card instead of as a new one; with
     `below` too, it is posted under the tap and the tapped card points to it.
@@ -123,7 +182,8 @@ def queue(bridge_state, room: str, body: str, card: dict, *, now=None, key: str 
     With `key` (and the `at_ns` it was first decided at) the call may be repeated: the id is made of
     those two, and a card already queued under it is not queued again, so a caller that saved its
     intent, queued, and stopped before saving that it had, can simply queue again after a restart.
-    `again` queues a keyed card whose outcome is `unsure` once more, under the same id; any other is left."""
+    `again` queues a keyed card whose outcome is `unsure` once more, under the same id; any other is left.
+    `then` is the one follow-up the bridge makes once the card is posted (email_then)."""
     agent_card, _ = _core()
     found = agent_card.problem(card)
     if found:
@@ -132,11 +192,13 @@ def queue(bridge_state, room: str, body: str, card: dict, *, now=None, key: str 
         raise ValueError("a card needs a room id and a one-line body")
     if edit and not _EVENT_RE.match(edit):
         raise ValueError("a card can only be shown in place of an event id")
+    if then is not None and not isinstance(then, dict):
+        raise ValueError("a card's follow-up is a dict")
     # The clock leads the id, so two cards queued between sweeps are posted in the order they were queued.
     if not key:
         qid = "%016x%s" % (time.time_ns(), uuid.uuid4().hex[:16])
     else:
-        qid = "%016x%s" % (int(at_ns) & 0xFFFFFFFFFFFFFFFF, hashlib.sha256(key.encode("utf-8")).hexdigest()[:16])
+        qid = queue_id(key, at_ns)
         marker = Path(bridge_state).joinpath(*KEYS) / qid
         entry = Path(bridge_state).joinpath(*OUTBOX) / (qid + ".json")
         requeue = marker.exists() and again and outcome(bridge_state, qid) == "unsure" and not entry.is_file()
@@ -145,7 +207,7 @@ def queue(bridge_state, room: str, body: str, card: dict, *, now=None, key: str 
     _write(Path(bridge_state).joinpath(*OUTBOX) / (qid + ".json"),
            dict({"room": room, "body": body, "card": card, "queued_at": time.time() if now is None else now},
                 **({"edit": edit} if edit else {}), **({"below": True} if edit and below else {}),
-                **({"attempted": True} if key and requeue else {})))
+                **({"attempted": True} if key and requeue else {}), **({"then": then} if then else {})))
     if key:
         # The marker follows the card: a stop between the two queues it once more, never drops it.
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -242,10 +304,14 @@ def _forget_old_keys(folder: Path) -> None:
 
 class Poster:
     """The bridge's half: post what connectors queued. `post(payload) -> answer` is the bridge's own
-    room call; a card that could not be posted stays queued until it is MAX_QUEUED_S old."""
+    room call; a card that could not be posted stays queued until it is MAX_QUEUED_S old. `act(payload,
+    timeout) -> answer` is its S.space action call, made for a posted card's `then` on `background`."""
 
-    def __init__(self, bridge_state, post, log=print, clock=time.time):
+    def __init__(self, bridge_state, post, log=print, clock=time.time, act=None, background=None):
         self.state, self.post, self.log, self.clock = Path(bridge_state), post, log, clock
+        self.act = act
+        self.background = background or (lambda work: threading.Thread(target=work, name="sparrow-agent-card-then",
+                                                                       daemon=True).start())
 
     def sweep(self) -> int:
         posted, held = 0, set()
@@ -306,13 +372,20 @@ class Poster:
                 self.log("agent-card: the post returned no event id (will retry)")
                 held |= same
                 continue
+            then = record.get("then")
             if below and event_id != target:
                 # Noted in the entry before anything else: whatever stops this sweep, the next one finishes the move.
-                record = dict(record, answer=event_id)
+                record = dict({k: v for k, v in record.items() if k != "then"}, answer=event_id)
                 _write(path, record)
+                self.follow(path.stem, then, record["room"], event_id)
                 self.finish_below(path, record, card, event_id)
                 posted += 1
                 continue
+            if "then" in record:
+                # Cleared before the call: whatever stops this sweep, a repost of this card calls nothing.
+                record = {k: v for k, v in record.items() if k != "then"}
+                _write(path, record)
+                self.follow(path.stem, then, record["room"], event_id)
             _write(self.state.joinpath(*POSTED) / path.name,
                    dict({"event_id": event_id, "room": record["room"], "card": card, "posted_at": self.clock()},
                         **({"edited": True} if target and event_id == target else {})))
@@ -320,6 +393,35 @@ class Poster:
             path.unlink(missing_ok=True)
             posted += 1
         return posted
+
+    def follow(self, qid: str, then, room: str, event_id: str) -> None:
+        """Start a posted card's `then` off the posting path: only an action in THEN_ALLOWED, else nothing."""
+        if then is None:
+            return
+        if not isinstance(then, dict) or then.get("action") not in THEN_ALLOWED or self.act is None:
+            self.log("agent-card: a follow-up action was ignored (not allowed here)")
+            return
+        self.background(lambda: self.run_then(qid, then, room, event_id))
+
+    def run_then(self, qid: str, then: dict, room: str, event_id: str) -> str:
+        """The action call, bound to the card's event; its word left in `then/<qid>`. Neither the code nor the
+        answer is ever logged or kept: only the word, which says nothing more."""
+        try:
+            payload = {"action": EMAIL_ACTION, "target_kind": "room", "room_id": room,
+                       "arguments": email_arguments(then, room, event_id)}
+            if then.get("task_id"):
+                payload["task_id"] = str(then["task_id"])
+            word = email_word(self.act(payload, EMAIL_TIMEOUT_S))
+        except Exception as e:  # noqa: BLE001 - a failure is the word "error"; its message may quote the code
+            self.log("agent-card: %s failed (%s)" % (EMAIL_ACTION, type(e).__name__))
+            word = "error"
+        try:
+            _write_text(self.state.joinpath(*THEN_RESULTS) / qid, word)
+            _forget_old_keys(self.state.joinpath(*THEN_RESULTS))
+        except OSError as e:
+            self.log("agent-card: %s result not kept (%s)" % (EMAIL_ACTION, type(e).__name__))
+        self.log("agent-card: %s -> %s" % (EMAIL_ACTION, word))
+        return word
 
     def finish_below(self, path: Path, record: dict, card: dict, event_id: str) -> None:
         """The rest of an answer posted below at `event_id`, each step safe to repeat: where the tapped card
