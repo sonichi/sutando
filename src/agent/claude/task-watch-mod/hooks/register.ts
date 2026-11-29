@@ -26,6 +26,15 @@ const DISPOSITIONS = ['pending', 'claimed', 'answered', 'archived', 'missing']
 // The engine's own refusal after the person pressed Stop, as a `{ drop }` reason. Claude Code 2.1.322 words
 // it "the session was stopped and nobody has sent input since"; its types say "a Stop stands".
 const STOP_DROP_RE = /\bstop/i
+// The prompt.submit origins that are a person's own input; only these are known to end a standing Stop.
+const PERSON_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
+// Turns the engine injects itself (a session cron, a background task's notice, a plugin's submit): never the person.
+const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plugin'])
+/** How long a Stop may hold tasks before the owner is told, once per hold. */
+export const HOLD_NOTICE_MS = 300_000
+const HOLD_RECHECK_MS = 60_000
+// $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin).
+const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"'
 // The delivery trail, under the workspace: what the watcher said, what was submitted, and how each submit ended.
 const TRAIL_FILE = 'logs/task-watch-mod.log'
 const TRAIL_LINE_MAX = 2_000
@@ -118,6 +127,15 @@ export function midTurnNotice(names: readonly string[]): string {
     ...names.map((n) => `TASK_FILE: ${n}`),
     'Read each one. If it is quick, handle it fully now; otherwise say what you will do and when, then resume your current work.',
   ].join('\n')
+}
+
+/** The owner's one message about tasks held behind a Stop: what is wrong and the one step that fixes it. */
+export function holdNotice(n: number): string {
+  return [
+    `${n} new message${n === 1 ? ' is' : 's are'} waiting for me: my core session was stopped at its terminal (Esc or Stop),`,
+    'and it takes no new work until someone types there.',
+    'To fix it, type anything (for example "go on") into my core terminal; the waiting messages then go out in order.',
+  ].join(' ')
 }
 
 /**
@@ -250,20 +268,28 @@ export class TaskWatch {
   private resendWait = false
   private notes: string[] = []
   private noteWake: (() => void) | null = null
-  constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS) {}
+  // One hold spans every Stop refusal until the person's input or a submit that enters ends it (endHold).
+  private holdId = 0
+  private holdOn = false
+  private origin: string | undefined
+  private personSpoke = false
+  private probing = false
+  private bounced = false
+  private stillNoted = false
+  constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
+
+  /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
+  promptSubmitted(origin: string | undefined): void {
+    this.origin = origin
+    if (this.paused && origin !== undefined && PERSON_ORIGINS.has(origin)) this.personSpoke = true
+  }
 
   // turn.start and turn.complete also fire for each subagent's loop, with its `agentId`; only the main
   // loop's (no `agentId`) say whether the session is idle, so a subagent's are ignored in all three calls.
   turnStart(agentId?: string, text = ''): void {
     if (agentId !== undefined) return
-    if (this.paused) {
-      // Nothing is submitted while a Stop stands, so this main turn is the person's own input: the Stop is over.
-      this.paused = false
-      this.shown = 0
-      this.unstarted = 0
-      this.host.status(undefined)
-      this.note(`the person sent input: the Stop is over; ${this.ann.count()} held task(s) go out when this turn ends`)
-    }
+    if (this.paused) this.lift(this.origin)
+    this.origin = undefined
     this.turnRunning = true
     this.turnText = text
     this.mainTurns++
@@ -274,6 +300,7 @@ export class TaskWatch {
   turnIdle(agentId?: string): void {
     if (agentId !== undefined) return
     this.turnRunning = false
+    if (this.paused && this.personSpoke) this.lift('composer')
     this.requeueNoticed()
     for (const wake of this.idleWaiters.splice(0)) wake()
   }
@@ -281,14 +308,81 @@ export class TaskWatch {
   /**
    * The person pressed Stop (the `session.stop` event, or a submit the engine refused for it). By the engine's
    * design no plugin input enters until the person sends input, so nothing is submitted or resent meanwhile:
-   * announcements are held in order, and the wait is shown. The next main turn.start ends it.
+   * announcements are held in order, and the wait is shown. The person's next input ends it (see lift); a
+   * hold that outlasts holdNoticeMs with tasks waiting is told to the owner once (watchHold).
    */
   stopStands(why: string): void {
     if (this.paused || this.stopped) return
     this.paused = true
     this.toasted = false
+    this.personSpoke = false
+    this.stillNoted = false
     this.note(`a Stop stands (${why}): holding announcements, no submit until the person sends input`)
     this.showWaiting()
+    if (this.holdOn) return
+    this.holdOn = true
+    detach(this.watchHold(++this.holdId))
+  }
+
+  /**
+   * A main turn while a Stop stands. The person's input (a PERSON_ORIGINS prompt) ends it; an engine-injected
+   * turn (MACHINE_ORIGINS, e.g. a session cron) never does. Any other turn, or one with no origin, may try the
+   * held tasks once per hold; refused for the Stop again, only the person's input lifts the hold.
+   */
+  private lift(origin: string | undefined): void {
+    const n = this.ann.count()
+    if (!this.personSpoke && origin !== undefined && PERSON_ORIGINS.has(origin)) this.personSpoke = true
+    if (!this.personSpoke && (this.bounced || (origin !== undefined && MACHINE_ORIGINS.has(origin)))) {
+      if (!this.stillNoted) this.note(`a main turn not from the person (${origin ?? 'no origin'}): the Stop still stands; ${n} task(s) stay held`)
+      this.stillNoted = true
+      return
+    }
+    this.paused = false
+    this.shown = 0
+    this.unstarted = 0
+    this.host.status(undefined)
+    if (this.personSpoke) {
+      this.endHold()
+      this.note(`the person sent input: the Stop is over; ${n} held task(s) go out when this turn ends`)
+      return
+    }
+    this.probing = true
+    this.note(`a main turn not attested as the person's (${origin ?? 'no origin'}): trying the ${n} held task(s) once when it ends`)
+  }
+
+  /** The Stop is over: the person sent input, or a submit entered. */
+  private endHold(): void {
+    if (!this.holdOn) return
+    this.holdOn = false
+    this.holdId++
+    this.personSpoke = false
+    this.probing = false
+    this.bounced = false
+  }
+
+  /** Past holdNoticeMs with tasks still held, the owner is told once per hold through a proactive result. */
+  private async watchHold(hold: number): Promise<void> {
+    const since = await this.host.now()
+    let wait = this.holdNoticeMs
+    for (;;) {
+      await this.host.sleep(wait)
+      if (this.stopped || hold !== this.holdId || !this.holdOn) return
+      wait = HOLD_RECHECK_MS
+      const n = this.ann.count()
+      if (!n || (await this.host.now()) - since < this.holdNoticeMs) continue
+      if (await this.tellOwner(n)) return
+    }
+  }
+
+  private async tellOwner(n: number): Promise<boolean> {
+    const py = this.py
+    const ws = this.ws
+    if (!py || !ws) return false
+    const file = `${ws.replace(/\/+$/, '')}/results/proactive-${Math.floor(await this.host.now())}.txt`
+    const ok = (await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, file, holdNotice(n)])) !== null
+    this.note(ok ? `told the owner: ${n} task(s) held behind a Stop` : 'could not tell the owner about the held task(s); trying again in a minute')
+    if (!ok) await this.host.log('could not publish the owner notice about tasks held behind a Stop; retrying')
+    return ok
   }
 
   /** While a Stop stands, or submits start no turn: the status line with the count, and one toast per wait. */
@@ -304,8 +398,9 @@ export class TaskWatch {
     this.host.toast(line)
   }
 
-  /** Submits start turns again: the wait is over and its status line goes. */
+  /** Submits start turns again, so no Stop stands: the wait is over and its status line goes. */
   private started(): void {
+    this.endHold()
     this.unstarted = 0
     if (this.paused || !this.shown) return
     this.shown = 0
@@ -599,7 +694,11 @@ export class TaskWatch {
         if (result && result.error === null) {
           timeouts = 0
           let why = `the engine did not take it (${result.dropped})`
-          if (result.dropped !== null && STOP_DROP_RE.test(result.dropped)) this.stopStands(`the engine refused submit #${id}: ${result.dropped}`)
+          if (result.dropped !== null && STOP_DROP_RE.test(result.dropped)) {
+            if (this.probing) this.bounced = true
+            this.probing = false
+            this.stopStands(`the engine refused submit #${id}: ${result.dropped}`)
+          }
           if (result.dropped === null) {
             this.note(`submit #${id} ok`)
             const seen = await this.turnStarted(text)
@@ -862,10 +961,17 @@ export const register: Register = (on) => {
       await host.log(`loaded from ${$.plugin.root}, not from a checkout's ${MOD_DIR.slice(1)}; not watching`)
       return started
     }
-    const w = new TaskWatch(host, repo)
+    const noticeS = Number(await $.env.get('SUTANDO_TASK_WATCH_HOLD_NOTICE_S'))
+    const w = new TaskWatch(host, repo, SUBMIT_TIMEOUT_MS, TURN_START_WAIT_MS, noticeS > 0 ? noticeS * 1000 : HOLD_NOTICE_MS)
     watch = w
     detach(w.run().finally(() => { w.stopped = true }))
     return started
+  })
+
+  // The origin tells the person's input from a session cron's or a notification's turn; see TaskWatch.lift.
+  on('prompt.submit', async ($, e, next) => {
+    watch?.promptSubmitted(typeof e.origin?.kind === 'string' ? e.origin.kind : undefined)
+    return next(e)
   })
 
   on('turn.start', async ($, e, next) => {

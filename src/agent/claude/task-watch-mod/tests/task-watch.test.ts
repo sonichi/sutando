@@ -91,6 +91,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   const dispositions: Record<string, string | null> = { ...(opts.dispositions ?? {}) }
   const checks: string[] = []
   const tierAsks: string[][] = []
+  const publishes: string[][] = []
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const hang = () => opts.hookCallsHang === true && hook.on
@@ -108,6 +109,10 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
         tierAsks.push(paths)
         if (opts.tierDelay) await clock.sleep(opts.tierDelay)
         return opts.tierFails ? null : paths.map((p) => `${opts.tiers?.[p] ?? (opts.owner ? 'owner' : '')}\n`).join('')
+      }
+      if (argv[0] === 'bash' && argv[5] === '/repo/src/result_publish.py') {
+        publishes.push(argv.slice(6))
+        return ''
       }
       if (argv[1] === '/repo/src/task_disposition.py') {
         const name = argv[argv.length - 1]
@@ -148,7 +153,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook }
+  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -499,6 +504,74 @@ test('a Stop that lands while a submit waits for its turn holds the text instead
   void h.w.flush()
   await h.clock.advance(3_600_000)
   expect(h.attempts).toEqual([first, first])
+})
+
+// A session cron firing its stored prompt: a main turn, but not the person's input.
+async function cronTurn(h: ReturnType<typeof setup>, origin: string | undefined) {
+  h.w.promptSubmitted?.(origin)
+  h.w.turnStart(undefined, '/proactive-loop')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(30 * 60_000)
+}
+
+test('a session cron\'s turn does not end a standing Stop: the hold stays, nothing is resubmitted, the owner is told once; the person\'s input releases it', async () => {
+  const h = setup({ dropSubmits: 1 })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  expect(h.attempts).toEqual([first])
+  for (let i = 0; i < 6; i++) await cronTurn(h, 'scheduled-trigger')
+  expect(h.attempts).toEqual([first])
+  expect(trailOf(h).filter((l) => l.includes('the person sent input')).length).toBe(0)
+  expect(h.statuses[h.statuses.length - 1]).toBe('1 task waiting — type anything to resume')
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0][0]).toMatch(/^\/ws\/results\/proactive-[0-9]+\.txt$/)
+  expect(h.publishes[0][1]).toMatch(/^1 new message is waiting .*type anything .* into my core terminal/)
+  expect(h.publishes[0][1]).not.toContain('task-1.txt')
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted).toEqual([first])
+  expect(h.publishes.length).toBe(1)
+})
+
+test('turns with no attested origin try a held Stop once; refused again, the hold stays until the person\'s input, and the owner is told once', async () => {
+  const h = setup({ dropSubmits: 2 })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  for (let i = 0; i < 6; i++) await cronTurn(h, undefined)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted).toEqual([])
+  expect(h.statuses[h.statuses.length - 1]).toBe('1 task waiting — type anything to resume')
+  expect(h.publishes.length).toBe(1)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.submitted).toEqual([first])
+  expect(h.publishes.length).toBe(1)
+})
+
+test('a Stop the person ends within the notice time tells the owner nothing', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.submitted.length).toBe(1)
+  expect(h.publishes).toEqual([])
 })
 
 const trailOf = (h: { trail: string[] }) => h.trail.map((l) => l.replace('/ws/logs/task-watch-mod.log: ', ''))
