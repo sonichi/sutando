@@ -479,8 +479,9 @@ def _seat_got(workspace, worker_id, task_id, folders: str) -> bool:
 
 def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
     """Re-offer a seat's owed work after its limit hold lifted: one fresh task through pool_ask,
-    which whichever watcher holds the inbox announces. Types nothing into the pane. Served only once
-    the task reached this seat; a seat mid folder switch is left owed, as the router would hand it on."""
+    which whichever watcher holds the inbox announces. Types nothing into the pane. Target-only: the
+    task is published only once this seat holds it, so a switch that races the routing commit leaves
+    nothing for the core and the release owed. A seat mid folder switch is not asked at all."""
     import connections
     import task_disposition as tdisp
     released = sup.limit_released_at(workspace, worker_id)
@@ -508,7 +509,7 @@ def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
         return {"worker_id": worker_id, "outcome": "pane-not-idle"}
     ask = _sibling("pool_ask")
     try:
-        ask.ask(workspace, worker_id, REDELIVER_ASK, allow_handoff=False, task_id=task_id)
+        ask.ask(workspace, worker_id, REDELIVER_ASK, allow_handoff=False, task_id=task_id, target_only=True)
     except (OSError, ValueError, ask.rt.RouterRefused) as exc:
         return {"worker_id": worker_id, "outcome": "delivery-failed", "why": str(exc)}
     return served if _seat_got(workspace, worker_id, task_id, folders) else not_reached

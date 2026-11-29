@@ -163,7 +163,11 @@ def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
 def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
         sleep=time.sleep, tier: str = "team", relayed_from: "str | None" = None,
         parent_task: "str | None" = None, parent_generation: "int | None" = None,
-        allow_handoff: bool = True, runner=None, task_id: "str | None" = None) -> dict:
+        allow_handoff: bool = True, runner=None, task_id: "str | None" = None,
+        target_only: bool = False) -> dict:
+    """`target_only`: the task must reach `to` alone. It is routed from a staged copy before it is
+    published, and published only once `to` holds it; otherwise nothing is published (`published`
+    False), so no other recipient, the core included, ever gets it."""
     ws = Path(workspace)
     roster = pr.load_roster(ws)     # one snapshot: the recipient is resolved and routed against it
     rid = resolve_in(roster, to)
@@ -190,6 +194,16 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     tmp.write_text(compose(task_id, rid, question, sender=sender, wait=wait_s > 0, tier=tier,
                            relayed_from=relayed_from, parent_task=parent_task,
                            parent_generation=parent_generation), encoding="utf-8")
+    task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
+    if target_only and not own:
+        try:
+            staged = rt.route(ws, task, roster, payload=tmp, target_only=True)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        if rid not in staged["delivered"] + staged["already"]:
+            tmp.unlink(missing_ok=True)
+            return {"task_id": task_id, "to": rid, "from": sender, "route": staged, "published": False}
     os.replace(tmp, tasks / f"{task_id}.txt")
     out = {"task_id": task_id, "to": rid, "from": sender, "task_file": str(tasks / f"{task_id}.txt")}
     if parent_task:
@@ -201,8 +215,7 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     if rid != pr.CORE and not own:
         # Routed here as well as by the watcher's own pass: the router is idempotent,
         # so whichever runs second reports `already` and delivers nothing twice.
-        task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
-        out["route"] = rt.route(ws, task, roster)
+        out["route"] = rt.route(ws, task, roster, renotify=target_only, target_only=target_only)
     if wait_s > 0:
         out["reply"] = wait_for_reply(ws, task_id, wait_s, sleep=sleep)
     return out
