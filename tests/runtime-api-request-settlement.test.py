@@ -3,9 +3,10 @@
 
 Run: python3 tests/runtime-api-request-settlement.test.py
 
-SQL trace handshakes pause the real writer before COMMIT; a separate writer's
-lock rejection proves contention. These handshakes rely on RequestStore's single
-shared SQLite connection. Process death with the host running is covered,
+SQL trace handshakes pause the real writer before UPDATE or COMMIT; a separate
+writer either commits first or proves contention through lock rejection. These
+handshakes rely on RequestStore's single shared SQLite connection.
+Process death with the host running is covered,
 not power loss, daemon recovery, lazy-expiry reply races or backend execution.
 """
 from __future__ import annotations
@@ -85,22 +86,31 @@ def _worker(connection, db_path, spec):
 
         def trace(sql):
             nonlocal reached
-            if reached or sql.strip().upper() != "COMMIT":
+            statement = sql.strip().upper()
+            before_update = (spec["phase"] == "before_update"
+                             and statement.startswith("UPDATE RUNTIME_REQUESTS SET "))
+            before_commit = spec["phase"] == "before_commit" and statement == "COMMIT"
+            if reached or not (before_update or before_commit):
                 return
             reached = True
             try:
-                _boundary(connection, store, spec)
+                if before_update:
+                    # Reading here would open a snapshot inside the deferred transaction.
+                    connection.send({"event": "before_update"})
+                    _command(connection, "resume")
+                else:
+                    _boundary(connection, store, spec)
             except BaseException:
                 # sqlite3 swallows trace exceptions; exit instead of silently committing.
                 connection.send({"event": "error", "error": traceback.format_exc()})
                 os._exit(71)
 
-        if spec["phase"] == "before_commit":
+        if spec["phase"] in ("before_update", "before_commit"):
             store._db.set_trace_callback(trace)
         won = _settle(store, spec)
         store._db.set_trace_callback(None)
-        if spec["phase"] == "before_commit" and not reached:
-            raise AssertionError("writer never reached the pre-commit boundary")
+        if spec["phase"] in ("before_update", "before_commit") and not reached:
+            raise AssertionError("writer never reached " + spec["phase"])
         if spec["phase"] == "after_commit":
             _boundary(connection, store, spec)
         connection.send({"event": "result", "won": won,
@@ -267,6 +277,29 @@ class RequestSettlementTests(unittest.TestCase):
                 self.assertIs(won["won"], True)
                 self.assertEqual(won["record"], expected)
                 rival.send("retry")
+                lost = self.finish(rival)
+                self.assertIs(lost["won"], False)
+                self.assertEqual(lost["record"], expected)
+                self.assert_snapshots(expected, neighbor, isolated)
+
+    def test_inflight_decision_cannot_overwrite_a_committed_winner(self):
+        for index, status in enumerate(TERMINALS):
+            with self.subTest(status=status):
+                original, neighbor, isolated = self.prepare("inflight-" + status)
+                rival = self.child(original, TERMINALS[(index + 1) % len(TERMINALS)],
+                                   "before_update")
+                writer = self.child(original, status)
+                self.assertNotEqual(writer.process.pid, rival.process.pid)
+                rival.send("run")
+                rival.expect(self, "before_update")
+                self.assert_snapshots(original, neighbor, isolated)
+                writer.send("run")
+                won = self.finish(writer)
+                self.assertIs(won["won"], True)
+                expected = won["record"]
+                self.assert_terminal(expected, original, status)
+                self.assert_snapshots(expected, neighbor, isolated)
+                rival.send("resume")
                 lost = self.finish(rival)
                 self.assertIs(lost["won"], False)
                 self.assertEqual(lost["record"], expected)
