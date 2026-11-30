@@ -35,7 +35,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ... import (account_switch, card_desk, card_input, card_seal, connect_bridge as cb, connect_common as cm, connector_cards,
+from ... import (account_request, account_switch, card_desk, card_input, card_seal, connect_bridge as cb, connect_common as cm, connector_cards,
                  claude_local_records as records)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
@@ -86,6 +86,16 @@ INDEX, INDEX_MAX = "index.json", 64 << 10
 USE_BUTTONS = 6          # with the one in use and "Add account…", the menu's eight items
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 NOT_SAVED = "That account is no longer saved on this computer. Send /account for a new card."
+# Removing a saved account from the card: the same words as the Codex card, so the two read alike.
+REMOVE_WHICH = "Which saved account should I remove from this computer?"
+REMOVE_NONE = "No account is saved on this computer, so there is none to remove."
+REMOVE_OTHER = "Remove %s from this computer? It is not the account in use: %s"
+REMOVE_MOVES = "Remove %s from this computer? It is the account I'm using, so I switch to %s first."
+REMOVE_STOPS = ("Remove %s from this computer? It is the account I'm using and no other account is saved, so I will "
+                "be signed out and cannot answer until you add an account.")
+REMOVE_KEPT = "Nothing was removed. %s"
+REMOVE_CHANGED = "The saved accounts changed since that card, so nothing was removed. Send /account for a new card."
+REMOVE_ASKED = "Removing %s… The app on this computer does it. Send /account to see which account I'm on."
 OTHERS_UNKNOWN = ("I could not check whether another agent shares this agent's Claude config dir, so nothing "
                   "was done")
 UNMATCHED = "I couldn't match that button. Send /account for a new card."
@@ -304,6 +314,12 @@ class AccountCard(account_switch.AccountSwitch):
                                     command=agent_card.reply(self.KIND, "agent", key)) for key, email in offered.items()]
         items.append(agent_card.button(ADD_LABEL, "reply", reply=ADD_LABEL,
                                        command=agent_card.reply(self.KIND, "agent", "add")))
+        if self.removable():
+            # One item fewer to pick from, so the menu keeps to its limit with "Remove an account…" in it.
+            if len(offered) >= USE_BUTTONS:
+                del items[-2]
+            items.append(agent_card.button(account_switch.REMOVE_ITEM, "reply", reply=account_switch.REMOVE_WORDS,
+                                           command=agent_card.reply(self.KIND, "agent", account_switch.REMOVE)))
         out = dict(card, groups=list(card.get("groups") or []) + [{"rows": [agent_card.choice_row("Account", using, items)]}])
         found = agent_card.problem(out)
         if found:
@@ -451,10 +467,94 @@ class AccountCard(account_switch.AccountSwitch):
             return "account-picks" if offered else "account-none-here"
         if str(verb or "").startswith(CODE):
             return self.code_tapped(verb, sent, result_file)
+        if verb in (account_switch.REMOVE, account_switch.RM_KEEP) \
+                or str(verb or "").startswith((account_switch.RM, account_switch.RM_OK)):
+            return self.remove_saved(str(verb), sent, result_file)
         if KEY_RE.fullmatch(str(verb or "")):
             return self.use(verb, sent, result_file)
         self.publish(result_file, self.quoted(account_switch.EXPIRED_NO_CARD) + "\n")
         return "account-unknown"
+
+    def removable(self) -> dict:
+        """{key: address} of the saved accounts that can be removed from the card: all of this agent's, where
+        the app on this computer removes Claude Code accounts on request (its marker) and the agent's config
+        folder is its own. {} anywhere else, so the menu has no "Remove an account…"."""
+        try:
+            if not account_request.consumer_removes(config_dir_for_switch(self.cfg), RUNTIME):
+                return {}
+            return dict(saved_accounts(self.cfg))
+        except Exception as e:  # noqa: BLE001 - fail closed: the menu without the item
+            self.log("removal not checked:", type(e).__name__)
+            return {}
+
+    def remove_saved(self, verb: str, sent, result_file) -> str:
+        """The owner's taps that remove a saved account: "Remove an account…" (which one), an account (a card
+        that says what removing it does, and asks), "Remove" (the request for the app) and "Cancel". Removing
+        the one in use moves to another saved account first; with none, the card says the agent is signed out."""
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if not self.offered(tapped, verb):
+            self.publish(result_file, self.quoted(UNMATCHED) + "\n")
+            return "account-unknown"
+        using, _ = self.status()
+        if verb == account_switch.RM_KEEP:
+            self.say(room, self.choice("info", REMOVE_KEPT % using), result_file, tapped)
+            return "account-remove-kept"
+        saved = self.removable()
+        current = "" if self.seen.get("proxy") else str(self.seen.get("email") or "").strip().lower()
+        if verb == account_switch.REMOVE:
+            if not saved:
+                self.say(room, self.choice("info", REMOVE_NONE), result_file, tapped)
+                return "account-remove-none"
+            self.say(room, self.choice("pending", REMOVE_WHICH, [(account_switch.KEEP_LABEL, account_switch.RM_KEEP)],
+                                       account_switch.remove_menu(saved, current)), result_file, tapped)
+            return "account-remove-which"
+        confirmed = verb.startswith(account_switch.RM_OK)
+        # The confirm card's verb says what the card said: "rmok-<key>" (not in use), ".<then>" (moves there), ".-".
+        key, _, named = verb[len(account_switch.RM_OK if confirmed else account_switch.RM):].partition(".")
+        email = saved.get(key) if KEY_RE.fullmatch(key) else ""
+        if not email:
+            self.say(room, remote.note("error", NOT_SAVED), result_file, tapped)
+            return "account-not-saved"
+        in_use = bool(current) and email.lower() == current
+        others = sorted(((e.lower(), k, e) for k, e in saved.items() if k != key))
+        then = others[0] if in_use and others else None
+        if not confirmed:
+            text = (REMOVE_MOVES % (email, then[2]) if then else REMOVE_STOPS % email) if in_use \
+                else REMOVE_OTHER % (email, using)
+            ok = account_switch.RM_OK + key + (("." + then[1] if then else account_switch.RM_SIGNS_OUT) if in_use else "")
+            self.say(room, self.choice("pending", text, [(account_switch.REMOVE_LABEL, ok),
+                                                         (account_switch.KEEP_LABEL, account_switch.RM_KEEP)]),
+                     result_file, tapped)
+            return "account-remove-confirm"
+        # Only what the card said is done: forgetting one not in use, the move it named, or the sign-out it warned of.
+        signs_out = "." + named == account_switch.RM_SIGNS_OUT
+        then = next((o for o in others if o[1] == named), None) if in_use and named and not signs_out else None
+        if in_use != bool(named) or (in_use and not signs_out and not then):
+            self.say(room, remote.note("error", REMOVE_CHANGED), result_file, tapped)
+            return "account-remove-changed"
+        kind = "moved" if then else "stopped" if in_use else "other"
+        try:
+            config_dir = config_dir_for_switch(self.cfg)
+            nonce = remote.publish(self.root, config_dir, key, email, room, tapped, self.bridge_state, self.log,
+                                   claude=str(self.cfg.get("CLAUDE") or ""),
+                                   removal={"kind": kind, "then": then[1] if then else None,
+                                            "then_label": then[2] if then else ""})
+        except accounts.Refused as e:
+            self.say(room, remote.note("error", "Could not remove: %s" % e), result_file, tapped)
+            return "account-refused"
+        except OSError as e:
+            self.log("removal request not written:", "%s: %s" % (type(e).__name__, str(e)[:200]))
+            self.say(room, remote.note("error", "Could not remove: the request for the app could not be written."),
+                     result_file, tapped)
+            return "account-not-asked"
+        if nonce is None:
+            self.say(room, remote.note("info", remote.busy_words(self.root, config_dir)), result_file, tapped)
+            return "account-busy"
+        text = REMOVE_ASKED % email
+        if not remote.start(self.root, nonce, self.popen):
+            text += " I could not start watching for the app's answer, so I won't confirm here."
+        self.say(room, remote.note("pending", text), result_file, tapped)
+        return "account-removing"
 
     def offered(self, event: str, key: str) -> bool:
         """Whether the card at `event` is one this agent posted that offers `key` (its issued record)."""

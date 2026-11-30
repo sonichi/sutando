@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_claude_code_account_card import Base, DM  # noqa: E402
 from claude_code_fixtures import cli  # noqa: E402
 
-from ag2_sparrow import card_seal, connector_cards  # noqa: E402
+from ag2_sparrow import account_request, card_seal, connector_cards  # noqa: E402
 from ag2_sparrow.adapters.claude_code import account as accounts, account_card as ac, account_remote as rm  # noqa: E402
 
 AGENT = "@bot:s.space"
@@ -1054,6 +1054,176 @@ class Watch(Remote):
 LINK = "https://claude.ai/oauth/authorize?code=true&client_id=x&state=s"
 CODE = "abcdEFGH1234#stateXYZ987"
 SUBMIT = {"card_id": ac.account_switch.NOTE, "action": "Submit code"}
+
+
+class Removal(Remote):
+    """Removing a saved account from the card: asked first, only what the card said is done, and only where
+    the app on this computer removes Claude Code accounts (its marker)."""
+
+    def removes(self, on=True):
+        marker = {"v": 2, "runtimes": ["claude"], "at": int(time.time())}
+        (self.config / account_request.CONSUMER).write_text(json.dumps(dict(marker, remove=["claude"]) if on else marker))
+
+    def shown(self, event):
+        """The card just queued, recorded at `event` as the bridge and the connector do, so its taps are its own."""
+        card = self.queued()[-1]["card"]
+        _, issued = connector_cards._core()
+        issued.record(Path(self.root), event, card, room=DM, lane="")
+        self.clear_outbox()
+        return card
+
+    def menu(self, card):
+        return [i["label"] for g in card.get("groups") or [] for r in g["rows"] for a in r["actions"]
+                for i in a.get("items") or []]
+
+    def asked_to_remove(self, email):
+        """/account, "Remove an account…", then `email`: the card that asks before anything is removed."""
+        self.removes()
+        card = self.posted()
+        self.assertEqual(self.menu(card)[-1], ac.account_switch.REMOVE_ITEM)
+        rc, out = self.tap("task-rm", ac.account_switch.REMOVE_WORDS)
+        self.assertIn("(account-remove-which)", out["refused"])
+        which = self.shown("$which")
+        self.assertEqual(which["text"], ac.REMOVE_WHICH)
+        self.assertEqual(sorted(i.replace(ac.account_switch.CHECK, "") for i in self.menu(which)), sorted([A, B, SARAH]))
+        rc, out = self.tap("task-rm-one", ac.account_switch.remove_words(email), event="$which")
+        self.assertIn("(account-remove-confirm)", out["refused"])
+        confirm = self.shown("$confirm")
+        self.assertEqual([b["label"] for b in confirm["buttons"]], ["Remove", "Cancel"])
+        self.assertFalse(self.request().exists(), "nothing is asked of the app before Remove")
+        return confirm
+
+    def removal(self):
+        rc, out = self.tap("task-rm-ok", "Remove", event="$confirm")
+        self.assertIn("(account-removing)", out["refused"])
+        self.clear_outbox()
+        return json.loads(self.request().read_text())
+
+    def test_the_menu_offers_remove_only_where_the_app_removes_claude_accounts(self):
+        self.assertNotIn(ac.account_switch.REMOVE_ITEM, self.menu(self.posted("$none")))
+        self.removes(on=False)
+        self.assertNotIn(ac.account_switch.REMOVE_ITEM, self.menu(self.posted("$takes")))
+        self.removes()
+        card = self.posted("$removes")
+        self.assertEqual(self.menu(card)[-2:], [ADD, ac.account_switch.REMOVE_ITEM])
+        self.assertIsNone(connector_cards._core()[0].problem(card), "the menu keeps to its size")
+        # A marker that cannot be checked leaves the menu without the item.
+        with mock.patch.object(account_request, "consumer_removes", side_effect=RuntimeError("unreadable")):
+            self.assertNotIn(ac.account_switch.REMOVE_ITEM, self.menu(self.posted("$broken")))
+
+    def test_removing_an_account_not_in_use_only_forgets_it(self):
+        confirm = self.asked_to_remove(B)
+        self.assertEqual(confirm["text"], ac.REMOVE_OTHER % (B, "I'm using %s." % ac.account_switch.masked(SARAH)))
+        req = self.removal()
+        self.assertEqual((req["v"], req["op"], req["key"], req["then"]), (3, "remove", ac.saved_key(B), None))
+        self.assertNotIn("signs_out", req, "not in use: the app is never told to sign out")
+        self.assertEqual(stat.S_IMODE(self.request().stat().st_mode), 0o600)
+        self.claim_it(req["nonce"])
+        self.result(req["nonce"], ok=True, label=B, verified=False)
+        self.assertEqual(rm.watch(self.root, req["nonce"], sleep=lambda s: None), rm.REMOVED % B)
+        self.assertEqual(self.queued()[0]["card"]["state"], "done")
+
+    def test_removing_the_account_in_use_moves_to_another_saved_one_first(self):
+        confirm = self.asked_to_remove(SARAH)
+        self.assertEqual(confirm["text"], ac.REMOVE_MOVES % (SARAH, A))
+        req = self.removal()
+        self.assertEqual((req["key"], req["then"]), (ac.saved_key(SARAH), ac.saved_key(A)))
+        self.assertNotIn("signs_out", req)
+        self.claim_it(req["nonce"])
+        self.result(req["nonce"], ok=True, label=SARAH, verified=True)
+        self.assertEqual(rm.watch(self.root, req["nonce"], sleep=lambda s: None), rm.REMOVED_MOVED % (SARAH, A))
+        # Moved, its new sign-in not checked: said as applied, never "Now using".
+        self.assertEqual(rm.told_removal({"ok": True, "verified": False}, SARAH, "moved", A),
+                         ("info", rm.REMOVED_MOVED_UNVERIFIED % (SARAH, A)))
+        self.assertEqual(rm.told_removal({"ok": True}, SARAH, "moved", A)[0], "info", "an older app says nothing of it")
+
+    def test_removing_the_only_saved_account_in_use_says_the_agent_is_signed_out_and_asks(self):
+        self.index(self.appdata, {ac.saved_key(SARAH): SARAH})
+        self.removes()
+        self.posted()
+        self.tap("task-rm", ac.account_switch.REMOVE_WORDS)
+        self.shown("$which")
+        self.tap("task-rm-one", ac.account_switch.remove_words(SARAH), event="$which")
+        confirm = self.shown("$confirm")
+        self.assertEqual(confirm["text"], ac.REMOVE_STOPS % SARAH)
+        self.assertIn("signed out", confirm["text"])
+        req = self.removal()
+        self.assertEqual((req["then"], req["signs_out"]), (None, True))
+        self.claim_it(req["nonce"])
+        self.result(req["nonce"], ok=True, label=SARAH, verified=False)
+        self.assertEqual(rm.watch(self.root, req["nonce"], sleep=lambda s: None), rm.REMOVED_STOPPED % SARAH)
+
+    def test_cancel_removes_nothing_and_a_removal_never_offered_is_refused(self):
+        self.asked_to_remove(B)
+        rc, out = self.tap("task-keep", "Cancel", event="$confirm")
+        self.assertIn("(account-remove-kept)", out["refused"])
+        self.assertEqual(self.queued()[-1]["card"]["text"], ac.REMOVE_KEPT % ("I'm using %s." % ac.account_switch.masked(SARAH)))
+        self.assertFalse(self.request().exists())
+        # "Remove" from a card that never offered it (the first account card) is not matched.
+        rc, out = self.tap("task-forged", "Remove", event="$acct")
+        self.assertFalse(self.request().exists())
+        self.assertNotIn("(account-removing)", out["refused"])
+
+    def test_remove_does_only_what_its_card_said(self):
+        # The card said "not the account in use"; it is the one in use by the time of "Remove": nothing is asked.
+        self.asked_to_remove(B)
+        self.answer = {"loggedIn": True, "email": B, "authMethod": "claude.ai"}
+        rc, out = self.tap("task-rm-ok", "Remove", event="$confirm")
+        self.assertIn("(account-remove-changed)", out["refused"])
+        self.assertEqual(self.queued()[-1]["card"]["text"], ac.REMOVE_CHANGED)
+        self.assertFalse(self.request().exists())
+
+    def test_the_card_said_a_move_and_the_account_is_no_longer_in_use(self):
+        self.asked_to_remove(SARAH)
+        self.answer = {"loggedIn": True, "email": A, "authMethod": "claude.ai"}
+        rc, out = self.tap("task-rm-ok", "Remove", event="$confirm")
+        self.assertIn("(account-remove-changed)", out["refused"])
+        self.assertFalse(self.request().exists())
+
+    def test_what_the_app_answers_a_removal_is_said_for_each_way_it_can_end(self):
+        refused = {"ok": False, "error": "the account in use changed since that card; nothing was removed."}
+        self.assertEqual(rm.told_removal(refused, B, "other", ""),
+                         ("error", rm.REMOVE_REFUSED % (B, "the account in use changed since that card; nothing was removed")))
+        self.assertEqual(rm.told_removal({"ok": False}, B, "other", ""), ("error", rm.REMOVE_REFUSED % (B, "the app gave no reason")))
+        for odd in ({"unknown": True}, {"unreadable": True}):
+            self.assertEqual(rm.told_removal(odd, B, "moved", A), ("info", rm.REMOVE_UNKNOWN % B), "never said removed")
+        # Not picked up: withdrawn and said in the removal's own words; nothing is left waiting.
+        self.asked_to_remove(B)
+        req = self.removal()
+        sleep, clock = Watch.clock(self, time.time())
+        self.assertEqual(rm.watch(self.root, req["nonce"], sleep=sleep, clock=clock), rm.REMOVE_UNCLAIMED)
+        self.assertFalse(self.request().exists())
+        self.assertEqual(rm.outstanding(self.root), [])
+
+    def test_a_removal_is_refused_when_the_account_is_gone_or_a_request_waits(self):
+        self.asked_to_remove(B)
+        self.index(self.appdata, {ac.saved_key(SARAH): SARAH, ac.saved_key(A): A})      # B was removed in the app
+        rc, out = self.tap("task-rm-ok", "Remove", event="$confirm")
+        self.assertIn("(account-not-saved)", out["refused"])
+        self.assertFalse(self.request().exists())
+        # One request at a time: a switch still waiting holds a removal back.
+        self.tearDown()
+        self.setUp()
+        self.begun()
+        first = self.nonce()
+        self.removes()
+        self.posted("$again")
+        self.tap("task-rm", ac.account_switch.REMOVE_WORDS, event="$again")
+        self.shown("$which")
+        self.tap("task-rm-one", ac.account_switch.remove_words(B), event="$which")
+        self.shown("$confirm")
+        rc, out = self.tap("task-rm-ok", "Remove", event="$confirm")
+        self.assertIn("(account-busy)", out["refused"])
+        self.assertEqual(self.nonce(), first, "the waiting request is untouched")
+
+    def test_a_removal_that_cannot_be_written_is_said_and_nothing_waits(self):
+        self.asked_to_remove(B)
+        with mock.patch.object(account_request, "write_request", side_effect=OSError(28, "No space left on device")):
+            rc, out = self.tap("task-rm-ok", "Remove", event="$confirm")
+        self.assertIn("(account-not-asked)", out["refused"])
+        self.assertIn("the request for the app could not be written", self.queued()[-1]["card"]["text"])
+        self.assertEqual(rm.outstanding(self.root), [])
+        self.assertEqual(self.spawned, [])
 
 
 class PhoneSignIn(Remote):

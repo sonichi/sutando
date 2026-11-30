@@ -39,7 +39,7 @@ import time
 import uuid
 from pathlib import Path
 
-from ... import account_switch, card_desk, claude_local_records as records, connector_cards
+from ... import account_request, account_switch, card_desk, claude_local_records as records, connector_cards
 from ...bounded_file_read import read_regular, unreadable
 from ...file_lock import locked_file, try_lock_fd, unlock_fd
 from ...account_request import (CLAIMED, FILE_MAX, NONCE_RE, REQUEST, RESULT, VERSION, _parsed, claim_age,  # noqa: F401
@@ -64,6 +64,23 @@ UNCERTAIN = ("It isn't known yet how the switch to %s ended; check the account c
 UNRESOLVED = ("A previous switch for this agent is still unresolved; opening the app on the computer it runs on "
               "will resolve it.")
 UNTOLD = "The app has not said how the switch ended; check the account card again in a moment."
+# The same watcher answers a removal (a record with `remove`: what its card said would happen to the agent).
+REMOVED = "Removed %s from this computer."
+REMOVED_MOVED = "Removed %s from this computer. Now using %s."
+REMOVED_MOVED_UNVERIFIED = ("Removed %s from this computer. Switched to %s. Its sign-in has not been checked yet: "
+                            "send a message to check it.")
+REMOVED_STOPPED = "Removed %s from this computer. I'm signed out: send /account to add an account."
+REMOVE_REFUSED = "Could not remove %s: %s."
+REMOVE_UNKNOWN = ("The app did not say whether %s was removed; check the account card to see the accounts saved "
+                  "here and the one in use.")
+REMOVE_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
+                    "remove Claude Code accounts from the phone yet. Nothing was removed.")
+REMOVE_WORKING = "Removing %s… the app on this computer is still working on it."
+
+
+def _for(rec: dict, switching: str, removing: str) -> str:
+    """The words for where a request stands: a switch's, or a removal's about the account being removed."""
+    return removing % (rec.get("label") or "that account") if rec.get("remove") else switching
 _popen = subprocess.Popen
 
 
@@ -220,6 +237,20 @@ def current_account(rec: dict) -> str:
         return ""
 
 
+def told_removal(data, label: str, kind: str, then: str) -> tuple:
+    """(state, words) for the app's answer to a removal of `label`. `kind`: what its card said ("other": not
+    in use; "moved": the agent moves to `then` first; "stopped": it is signed out). Only what the app says
+    happened is said: a move it did not verify is not "Now using", and an answer that is none says so."""
+    if data.get("unknown") is True or data.get("unreadable"):
+        return "info", REMOVE_UNKNOWN % label
+    if data.get("ok") is not True:
+        return "error", REMOVE_REFUSED % (label, (one_line(data.get("error")) or "the app gave no reason").rstrip("."))
+    if kind == "moved":
+        return ("done", REMOVED_MOVED % (label, then)) if data.get("verified") is True else (
+            "info", REMOVED_MOVED_UNVERIFIED % (label, then))
+    return "done", (REMOVED_STOPPED if kind == "stopped" else REMOVED) % label
+
+
 def told(data, label: str, current=lambda: "", after_all: bool = False) -> tuple:
     """(state, words) for the app's answer. One that does not say how the switch ended (the app restarted
     during it, `unknown`; a receipt that is not an answer, `unreadable`) is never said failed: it says the
@@ -251,8 +282,10 @@ def tell(rec: dict, state: str, words: str, phase: str, log=_log, at_ns: int = 0
 def settle(root, rec: dict, log=_log) -> str:
     """Tell the answer kept in `rec`; the record is dropped only once its card is queued, else it stays,
     answer and all, for the next try (`settle_late`)."""
-    state, words = told(rec["outcome"], str(rec.get("label") or "that account"), lambda: current_account(rec),
-                        after_all=bool(rec.get("told_uncertain")))
+    label = str(rec.get("label") or "that account")
+    state, words = told_removal(rec["outcome"], label, str(rec["remove"]), str(rec.get("then") or "")) \
+        if rec.get("remove") else told(rec["outcome"], label, lambda: current_account(rec),
+                                       after_all=bool(rec.get("told_uncertain")))
     if tell(rec, state, words, "result", log):
         drop(root, rec["nonce"])
     return words
@@ -285,7 +318,7 @@ def _settle_late(root, log) -> list:
                     if not rec.get("uncertain_at"):
                         rec = dict(rec, uncertain_at=time.time_ns())
                         save(root, rec)
-                    words = UNCERTAIN % (rec.get("label") or "that account")
+                    words = _for(rec, UNCERTAIN % (rec.get("label") or "that account"), REMOVE_UNKNOWN)
                     if tell(rec, "info", words, "uncertain", log, at_ns=int(rec["uncertain_at"])):
                         said.append(words)
                         save(root, dict(rec, told_uncertain=True))
@@ -299,8 +332,8 @@ def _settle_late(root, log) -> list:
             said.append(settle(root, got, log))
             continue
         if not rec.get("gave_up") and not rec.get("told_uncertain"):
-            tell(rec, "info", UNTOLD, "lost", log)
-            said.append(UNTOLD)
+            tell(rec, "info", _for(rec, UNTOLD, REMOVE_UNKNOWN), "lost", log)
+            said.append(_for(rec, UNTOLD, REMOVE_UNKNOWN))
         drop(root, nonce)
     return said
 
@@ -322,9 +355,12 @@ def busy_words(root, config_dir) -> str:
 
 
 def publish(root, config_dir, key: str, label: str, room: str, edit: str, bridge_state: str, log=_log, now=None,
-            claude: str = ""):
+            claude: str = "", removal=None):
     """Ask the app for the switch: the nonce, or None when a switch is unresolved for this agent (nothing
-    written). Raises OSError when the request cannot be written; nothing is then kept."""
+    written). Raises OSError when the request cannot be written; nothing is then kept.
+
+    `removal`: ask for `key` to be removed instead, as its card said: {"kind": "other" | "moved" | "stopped",
+    "then": the key moved to first (moved), "then_label": its address}."""
     now = time.time() if now is None else now
     with _lock(root):
         _settle_late(root, log)
@@ -332,10 +368,17 @@ def publish(root, config_dir, key: str, label: str, room: str, edit: str, bridge
         if busy(root, config_dir):
             return None
         nonce = str(uuid.uuid4())
-        save(root, {"nonce": nonce, "label": label, "room": room, "edit": edit, "config_dir": str(config_dir),
-                    "bridge_state": str(bridge_state), "at": now, "claude": claude})
+        rec = {"nonce": nonce, "label": label, "room": room, "edit": edit, "config_dir": str(config_dir),
+               "bridge_state": str(bridge_state), "at": now, "claude": claude}
+        if removal:
+            rec.update(remove=removal["kind"], then=str(removal.get("then_label") or ""))
+        save(root, rec)
         try:
-            write_request(config_dir, key, nonce, now)
+            if removal:
+                account_request.write_removal(config_dir, key, removal.get("then") if removal["kind"] == "moved" else None,
+                                              nonce, now, signs_out=removal["kind"] == "stopped")
+            else:
+                write_request(config_dir, key, nonce, now)
         except OSError:
             drop(root, nonce)
             raise
@@ -408,31 +451,34 @@ def _watch(root, nonce, sleep, clock, log) -> str:
                 return settle(root, got, log)
             elif request_nonce(config_dir) == nonce:
                 if now >= at + UNCLAIMED_S and withdraw(config_dir, nonce):
-                    tell(rec, "error", UNCLAIMED, "unclaimed", log)
+                    words = REMOVE_UNCLAIMED if rec.get("remove") else UNCLAIMED
+                    tell(rec, "error", words, "unclaimed", log)
                     drop(root, nonce)
-                    return UNCLAIMED
+                    return words
             elif claimed(config_dir, nonce):
                 if now >= at + GIVE_UP_S:
                     return _give_up(root, rec, log)
                 if now >= at + UNCLAIMED_S and not rec.get("working"):
-                    tell(rec, "pending", WORKING % rec.get("label"), "working", log)
+                    tell(rec, "pending", _for(rec, WORKING % rec.get("label"), REMOVE_WORKING), "working", log)
                     save(root, dict(rec, working=True))
             else:
                 got = receive(root, rec)
                 if got is not None and got is not RETRY:
                     return settle(root, got, log)
                 if got is None:
-                    tell(rec, "info", UNTOLD, "lost", log)
+                    words = _for(rec, UNTOLD, REMOVE_UNKNOWN)
+                    tell(rec, "info", words, "lost", log)
                     drop(root, nonce)
-                    return UNTOLD
+                    return words
         sleep(POLL_S)
 
 
 def _give_up(root, rec: dict, log) -> str:
     """Stop waiting without saying how it ended; the record stays, so a later answer is still told."""
-    tell(rec, "info", UNTOLD, "untold", log)
+    words = _for(rec, UNTOLD, REMOVE_UNKNOWN)
+    tell(rec, "info", words, "untold", log)
     save(root, dict(rec, gave_up=True))
-    return UNTOLD
+    return words
 
 
 def main(argv=None) -> int:
