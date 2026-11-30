@@ -452,7 +452,8 @@ python3 src/switch_command.py --task-file <task file> account [list | switch <na
 card. The script decides who may ask from the task's own headers: the owner only (`access_tier: owner`
 with no `collaborator`; a task with no tier is refused, and the Telegram bridge writes the tier only
 for the owner it resolves, never for another allowed sender), in a private conversation only. Anyone else gets one line and nothing is read or switched. A switch answers at once
-that it started; how it ended arrives as a proactive message on the same bridge. `account switch` is
+that it started; how it ended arrives as a proactive message on the same bridge, so a switch is started
+only from Telegram, Discord or Slack (local chat and local voice can show and list, and are told so). `account switch` is
 refused with where it can be done; a sign-in code or token is never asked for or accepted in chat.
 The facts and the switches are the card scripts' own (`skills/model-switch/`, `skills/runtime-switch/`,
 `skills/account-switch/`).

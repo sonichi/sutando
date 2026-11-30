@@ -229,3 +229,5 @@ gets the cards' one line and nothing is read or switched). `list` prints this ca
 `model_card.py pick --to text:<source> --model <name>`: the same detached `switch-model.sh … --confirm`
 and the same `settle`, whose outcome words reach the owner as one proactive message on that bridge.
 It switches the core only, never a pool worker.
+A switch is started only from Telegram, Discord or Slack, where its outcome can be addressed; local chat
+and local voice can show and list, and are told where to ask for a switch.

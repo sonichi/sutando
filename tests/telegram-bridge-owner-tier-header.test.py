@@ -66,7 +66,8 @@ class OwnerTierHeader(unittest.TestCase):
             finally:
                 bridge.ACCESS_FILE = saved
 
-    def test_the_writer_puts_it_above_the_body(self):
+    def test_the_writer_calls_it_above_the_body(self):
+        """A delegation pin on source text, not a behaviour test: the header is trusted only above `task:`."""
         source = (REPO / "src" / "telegram-bridge.py").read_text()
         block = source[source.index('f"source: telegram\\n"'):]
         self.assertLess(block.index("owner_tier_header(sender_id)"), block.index('f"task: '))

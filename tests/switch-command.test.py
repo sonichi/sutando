@@ -36,6 +36,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import card_words  # noqa: E402
+import proactive_routing  # noqa: E402
+
 import switch_card_intercept as sci  # noqa: E402
 
 import switch_command as sc  # noqa: E402
@@ -234,6 +236,17 @@ class Command(Base):
                                       pick={"status": "needs_sign_in", "say": "Codex is not signed in."})
         self.assertEqual((code, words), (0, "Codex is not signed in."))
 
+    def test_local_chat_and_voice_show_and_list_but_start_no_switch(self):
+        status = {"runtime": "claude", "next_start": "claude"}
+        for text in ("id: t\nsource: chat\nchannel_id: local-chat\naccess_tier: owner\ntask: /model\n",
+                     "id: t\nsource: voice\nchannel_id: local-voice\naccess_tier: owner\ntask: model\n"):
+            code, words, scripts = self.run_cmd(text, "runtime", "list", status=status)
+            self.assertEqual((code, len(scripts.calls)), (0, 1))
+            self.assertIn("The core runs on Claude Code.", words)
+            for kind, name in (("model", "opus"), ("runtime", "codex")):
+                code, words, scripts = self.run_cmd(text, kind, "switch", name, pick={"status": "started", "say": "x"})
+                self.assertEqual((code, words, scripts.calls), (0, sc.NO_OUTCOME_PATH.format(kind=kind), []))
+
     def test_account_show_and_list_are_labels_only(self):
         listed = {"runtime": "codex", "signed_in": True, "shown": "a@example.com", "words": "I'm using a@example.com.",
                   "store": True, "desktop": False,
@@ -311,11 +324,11 @@ class Say(Base):
         files = self.proactive()
         self.assertEqual([f.name for f in files], ["proactive-switch-1800000000500.to-telegram.txt"])
         self.assertEqual(files[0].read_text(), "Switched to Opus ✓\n")
-        sc.say(self.ws, "text:chat", "done", "x", now=lambda: 1800000001.0)
-        self.assertIn("proactive-switch-1800000001000.txt", [f.name for f in self.proactive()])
+        self.assertEqual(set(sc.SWITCH_SOURCES), set(sc.SOURCES) & set(proactive_routing.PROACTIVE_DESTINATIONS),
+                         "a switch starts only where its outcome can be addressed")
 
     def test_a_room_is_never_answered_here(self):
-        for room in (DM, "", "text:", "text:phone", "text:telegram:extra", None):
+        for room in (DM, "", "text:", "text:phone", "text:chat", "text:voice", "text:telegram:extra", None):
             self.assertIsNone(sc.say(self.ws, room, "words", "op"))
         self.assertEqual(self.proactive(), [])
 

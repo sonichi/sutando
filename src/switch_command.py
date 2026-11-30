@@ -18,6 +18,8 @@ is decided here, from the task's own headers:
 The facts and the switches are the card scripts' own (`SCRIPTS`, one JSON object each): this module
 only words them. A switch answers at once that it started; how it ended is sent to the same bridge as
 a proactive message (`say`, which the card scripts call for a `text:` address in place of a room).
+So a switch is started only from a bridge a proactive message can be addressed to (`SWITCH_SOURCES`):
+local chat and local voice can show and list, and are told where to ask for a switch.
 `account switch` is refused in words that name where it can be done: no saved sign-in is read here.
 
 Exit 0 answered (stdout is the answer), 1 the answer says it failed, 2 usage, 3 not this path.
@@ -46,12 +48,16 @@ RUN_TIMEOUT_S = 90
 # A conversation with no cards, as the card scripts are given it in place of a room: "text:<source>".
 TEXT = "text:"
 SOURCES = ("telegram", "discord", "slack", "chat", "voice")
+# The bridges a switch's outcome can be addressed to; elsewhere it could reach another conversation.
+SWITCH_SOURCES = ("telegram", "discord", "slack")
 SPACE_SOURCES = ("ag2space",)
 # The line a switch answers with is the task's own answer, so it is not sent a second time.
 ANSWERED_BY_TASK = ":switching"
 
 NOT_HERE = "this conversation has cards: answer it with the card"
 UNKNOWN_SOURCE = "I can't show or switch that from this channel yet. Ask me from Telegram, Discord, Slack or local chat."
+NO_OUTCOME_PATH = ("I can't switch the {kind} from here yet: I could not tell you here how it ended. "
+                   "Ask me from Telegram, Discord or Slack.")
 NO_ANSWER = "I couldn't read that right now ({why}). Nothing changed."
 NO_CODE = "Never send me a sign-in code or token here."
 RUNTIME_NAMES = {"codex": "Codex", "claude": "Claude Code"}
@@ -74,7 +80,7 @@ def address(source: str) -> str:
 
 
 def is_address(room) -> bool:
-    return isinstance(room, str) and room.startswith(TEXT) and room[len(TEXT):] in SOURCES
+    return isinstance(room, str) and room.startswith(TEXT) and room[len(TEXT):] in SWITCH_SOURCES
 
 
 def is_private(headers) -> bool:
@@ -201,6 +207,8 @@ def answer(kind: str, verb: str, name: str, source: str, workspace: Path, repo: 
     if verb != "switch":
         out = ask(kind, ["list" if kind == "model" and verb == "list" else "status"], workspace, repo, run)
         return (1, _failed(out)) if _failed(out) else (0, (model_words if kind == "model" else runtime_words)(verb, out))
+    if source not in SWITCH_SOURCES:
+        return 0, NO_OUTCOME_PATH.format(kind=kind)
     if not name:
         return 0, f"Which {kind}? Ask me for the {kind} list to see the choices."
     if kind == "runtime":
@@ -245,9 +253,7 @@ def say(workspace: Path, room: str, body: str, operation_id: str = "", now=time.
         return {"status": "posted", "event_id": ""}
     import proactive_routing
     import result_publish
-    source = room[len(TEXT):]
-    dest = source if source in proactive_routing.PROACTIVE_DESTINATIONS else None
-    name = proactive_routing.proactive_filename(f"switch-{int(now() * 1000)}", dest)
+    name = proactive_routing.proactive_filename(f"switch-{int(now() * 1000)}", room[len(TEXT):])
     try:
         result_publish.publish_text(Path(workspace) / "results" / name, body.rstrip("\n") + "\n")
     except result_publish.PublishedUnconfirmed:

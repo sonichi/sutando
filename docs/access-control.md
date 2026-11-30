@@ -10,7 +10,7 @@ Telegram uses trust-on-first-use (TOFU) onboarding: **the first DM after the bri
 
 To allow additional senders after onboarding: add their numeric Telegram user ID to `allowFrom` in `$CLAUDE_CONFIG_DIR/channels/telegram/access.json` (same path as above).
 
-Telegram tasks include an `access_tier` field set by the bridge (same tiers as Discord).
+The Telegram bridge writes `access_tier: owner` on a task from the owner it resolves (`SUTANDO_DM_OWNER_ID`, else the `tierMap` owner, else `tofuOwner`, else the first `allowFrom` entry). A task from any other allowed sender carries no `access_tier`; an owner-only command such as `src/switch_command.py` refuses it.
 
 ## Discord access control
 

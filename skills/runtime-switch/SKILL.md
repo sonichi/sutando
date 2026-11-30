@@ -88,3 +88,5 @@ runs `runtime_card.py pick --to text:<source> --runtime <rt>`: the same sign-in 
 switch at a time and the same detached `switch`, whose answers reach the owner as proactive messages on
 that bridge. A runtime that is not signed in is refused in words that say to sign in on the computer
 that runs the core; nothing waits for the sign-in, and a sign-in code is never asked for in chat.
+A switch is started only from Telegram, Discord or Slack, where its outcome can be addressed; local chat
+and local voice can show and list, and are told where to ask for a switch.
