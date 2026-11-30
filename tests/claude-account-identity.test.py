@@ -510,6 +510,10 @@ class LaunchAccount(Workspace):
             rec = self.record(self.CORE_ENV, T0 + 300, 59)
         self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.59)
         self.assertNotIn(self.a, rec["accounts"])
+        with mock.patch.object(self.clh, "session_account_change", side_effect=OSError), \
+                mock.patch.object(self.clh, "running_account", side_effect=OSError):
+            rec = self.record(self.CORE_ENV, T0 + 360, 61)
+        self.assertEqual((rec["account"], rec["accounts"][self.b]["utilization_5h"]), (self.b, 0.61), "core unread")
 
     def test_a_launch_replacing_the_record_mid_check_never_files_under_two_runs_pairing(self):
         self.clh.record_launch_account(self.ws, self.a)
