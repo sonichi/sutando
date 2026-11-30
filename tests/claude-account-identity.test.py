@@ -371,6 +371,169 @@ class Dashboard(Workspace):
         self.assertEqual(self.dash._quota_account_label({"available": True}), "")
 
 
+class LaunchAccount(Workspace):
+    """A running session keeps the account it launched with; its folder's new sign-in reaches it
+    only on a restart, so the status line names the launch account and the restart."""
+
+    CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
+    SEAT = "sutando-w1"
+    WORKER_ENV = {"SUTANDO_WORKER_ID": "w1", "SUTANDO_TMUX_SESSION": SEAT, "SUTANDO_CORE_SESSION": ""}
+
+    def setUp(self):
+        super().setUp()
+        import core_limit_hold as clh
+        import statusline_config as cfg
+        self.clh = clh
+        patch = mock.patch.object(cfg, "workspace", return_value=self.ws)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
+        self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
+
+    def line(self, folder, env):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": folder, **env}):
+            return self.mod._account_label()
+
+    def switch(self, folder):
+        self._login(Path(folder), ORG_B)
+
+    def test_the_core_after_a_switch_names_its_launch_account_and_the_restart(self):
+        self.sl(self.core)                                  # the quota record names A
+        self.clh.record_launch_account(self.ws, self.a)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.old)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"{self.old} · restart to use {self.new}")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.assertEqual(self.mod._short_line(_status()),
+                             f"Opus · 5h 42% · 7d 7% · {self.old} · restart to use {self.new}")
+
+    def test_a_worker_after_a_switch_names_its_launch_account_and_the_restart(self):
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a, seat=self.SEAT, config_dir=self.core)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.WORKER_ENV), f"{self.old} · restart to use {self.new}")
+
+    def test_a_launch_account_the_record_does_not_name_is_the_previous_account(self):
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), "previous account · restart to switch")
+        self.assertNotIn(self.a, self.line(self.core, self.CORE_ENV))
+
+    def test_unknown_launch_account_or_no_change_keeps_todays_label(self):
+        self.sl(self.core)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "no launch on record")
+        self.clh.record_launch_account(self.ws, None)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "launch account unread")
+        self.clh.record_launch_account(self.ws, self.b)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "launched on the folder's account")
+        self.clh.record_launch_account(self.ws, self.a)
+        self.assertEqual(self.line(self.core, {}), self.new, "neither the core nor a worker")
+        self.assertEqual(self.line(self.core, {"SUTANDO_WORKER_ID": "w1"}), self.new, "a worker with no seat")
+        with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
+            self.assertEqual(self.line(self.core, self.CORE_ENV), self.new)
+
+    def test_a_launch_replacing_the_record_mid_check_never_pairs_two_runs(self):
+        """A launch on B rewrites the record while the folder is read: the pair stays one snapshot's."""
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        real = self.clh.account_fingerprint
+
+        def read_while_relaunched(folder):
+            self.clh.record_launch_account(self.ws, self.b)
+            return real(folder)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core}), \
+                mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
+            change = self.clh.session_account_change(self.ws, self.CORE_ENV)
+        self.assertEqual(change, (self.a, self.b))
+
+    def test_a_core_launch_whose_account_is_unread_replaces_the_last_runs(self):
+        self.clh.record_launch_account(self.ws, self.a)
+        self.clh.record_launch_account(self.ws, None)
+        self.assertIsNone(self.clh.running_account(self.ws))
+
+    def record(self, env, now=T0 + 60, five=55):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **env}):
+            self.assertTrue(self.sl(self.core, now=now, five=five))
+        return self.rec()
+
+    def test_a_session_launched_on_a_files_its_usage_under_a_after_its_folder_signs_in_to_b(self):
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        rec = self.record(self.CORE_ENV)
+        self.assertNotIn(self.b, rec["accounts"], "B's trend never carries A's usage")
+        self.assertEqual(rec["accounts"][self.a]["utilization_5h"], 0.55)
+        self.assertEqual(rec["accounts"][self.a]["identity"]["label"], self.old)
+        self.assertEqual((rec["account"], rec["utilization_5h"]), (self.a, 0.55))
+
+    def test_a_worker_launched_on_a_files_under_a_and_leaves_a_core_on_b_alone(self):
+        self.clh.record_launch_account(self.ws, self.b)
+        self.clh.record_launch_account(self.ws, self.a, seat=self.SEAT, config_dir=self.core)
+        self.switch(self.core)
+        self.sl(self.core, five=10)                             # the core, on B, owns the top level
+        rec = self.record(self.WORKER_ENV)
+        self.assertEqual(rec["accounts"][self.a]["utilization_5h"], 0.55)
+        self.assertEqual((rec["account"], rec["utilization_5h"]), (self.b, 0.1))
+
+    def test_a_core_on_a_keeps_the_top_level_while_a_worker_moved_to_b_writes_between_its_writes(self):
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        self.clh.record_launch_account(self.ws, self.b, seat=self.SEAT, config_dir=self.core)
+        for i, env in enumerate([self.CORE_ENV, self.WORKER_ENV] * 2):
+            rec = self.record(env, T0 + 60 * (i + 1), 50 + i)
+            self.assertEqual((rec["account"], rec["utilization_5h"]), (self.a, 0.5 if i < 2 else 0.52), i)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.53)
+
+    def test_the_folder_decides_the_top_level_only_while_the_cores_account_is_unknown(self):
+        self.switch(self.core)
+        self.clh.record_launch_account(self.ws, self.b, seat=self.SEAT, config_dir=self.core)
+        self.clh.record_launch_account(self.ws, None)
+        self.assertEqual(self.record(self.WORKER_ENV)["account"], self.b, "unknown: the shared folder's")
+        self.clh.record_launch_account(self.ws, self.a)
+        rec = self.record(self.WORKER_ENV, T0 + 120, 60)
+        self.assertEqual((rec["account"], rec["utilization_5h"]), (self.b, 0.55), "a core on A: B is not the core's")
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.6)
+
+    def test_an_unknown_or_unchanged_launch_account_files_under_the_folders_as_today(self):
+        self.switch(self.core)
+        self.assertEqual(self.record(self.CORE_ENV)["accounts"][self.b]["utilization_5h"], 0.55, "none recorded")
+        self.clh.record_launch_account(self.ws, None)
+        self.assertEqual(self.record(self.CORE_ENV, T0 + 120, 56)["accounts"][self.b]["utilization_5h"], 0.56)
+        self.clh.record_launch_account(self.ws, self.b)
+        self.assertEqual(self.record(self.CORE_ENV, T0 + 180, 57)["accounts"][self.b]["utilization_5h"], 0.57)
+        self.clh.record_launch_account(self.ws, self.a)
+        self.assertEqual(self.record({}, T0 + 240, 58)["accounts"][self.b]["utilization_5h"], 0.58, "not a session")
+        with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
+            rec = self.record(self.CORE_ENV, T0 + 300, 59)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.59)
+        self.assertNotIn(self.a, rec["accounts"])
+        with mock.patch.object(self.clh, "session_account_change", side_effect=OSError), \
+                mock.patch.object(self.clh, "running_account", side_effect=OSError):
+            rec = self.record(self.CORE_ENV, T0 + 360, 61)
+        self.assertEqual((rec["account"], rec["accounts"][self.b]["utilization_5h"]), (self.b, 0.61), "core unread")
+
+    def test_a_launch_replacing_the_record_mid_check_never_files_under_two_runs_pairing(self):
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        real = self.clh.account_fingerprint
+
+        def read_while_relaunched(folder):
+            self.clh.record_launch_account(self.ws, self.b)
+            return real(folder)
+        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
+            rec = self.record(self.CORE_ENV)
+        self.assertEqual(list(rec["accounts"]), [self.a], "the launch read before the relaunch")
+
+    def test_the_record_label_is_read_only_for_the_digest_asked(self):
+        self.sl(self.core)
+        self.assertEqual(qr.recorded_label(self.ws, self.a), self.old)
+        self.assertIsNone(qr.recorded_label(self.ws, self.b))
+        self.assertIsNone(qr.recorded_label(self.ws, None))
+
+
 class OwnerOnly(Workspace):
     def mode(self):
         return self.path.stat().st_mode & 0o777

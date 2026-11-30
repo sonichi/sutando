@@ -162,6 +162,9 @@ ALLOWLIST = {
     # owner_channel never resolves the workspace — bound_worker(workspace, …) and
     # its `--workspace` CLI both take the root from the caller (the loop step).
     "src/owner_channel.py",
+    # task-watch Mod never resolves the workspace itself: it takes the root from
+    # `sutando-config.sh workspace` (the canonical resolver) and composes its notice path off it.
+    "src/agent/claude/task-watch-mod/hooks/register.ts",
     # runtime-api views + registry never resolve the workspace — server.py
     # (the composition root) imports the canonical resolver and injects dirs.
     "src/runtime-api/instance_registry.py",

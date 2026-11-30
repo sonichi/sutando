@@ -131,7 +131,8 @@ from delivery.pane_gate import (  # noqa: E402
     COMPOSER_PLACEHOLDER, FABLE_TEXT, SGR_STRIP as _ANSI_SGR, TURN_DONE, TURN_SHORT,
     classify_pane as _pg_classify_pane, composer_text as _pg_composer_text, gate_evidence,
     slash_menu_gate_rows,
-    is_usage_limit, limit_baseline, limit_step, live_tail,
+    is_usage_limit, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
+    deliver as _pg_deliver, send_verdict,
     prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners, turn_running,
 )
 
@@ -222,6 +223,38 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
     if not _composer_is_empty(pane) or not idle_since_sign_in(pane, runtime):
         return None
     return RESUME_AFTER_SIGN_IN
+
+
+# Typed once into the core's own pane after a sign-in change, while it is stopped at its usage limit.
+CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
+
+
+def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=None):
+    """(key, switch) to type into the core's own pane, else (None, None): it waits on its usage limit
+    at an empty composer (or shows the CLI's stopped-continue line) after its folder's sign-in switched
+    to an account its session picks up by itself, once per switch
+    (core_limit_hold.claim_account_continue). The core is never restarted for it."""
+    if not enabled or seat or runtime not in (None, "claude") or not styled:
+        return None, None
+    stopped = stopped_by_sign_in(styled, CLAUDE)
+    if not (stopped or limit_holds(styled, CLAUDE)):
+        return None, None
+    key = core_limit_hold.claim_account_continue(workspace, now, stopped_line=stopped)
+    return (CONTINUE_AFTER_ACCOUNT_CHANGE, key) if key else (None, None)
+
+
+def send_account_continue(socket, session) -> str:
+    """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
+    its send lock it re-reads the pane and types only into an empty composer that still waits on
+    the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
+    try:
+        out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
+                          refuse_if_pending=True, require_stopped=True)
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    except OSError:
+        return "refused"
+    return send_verdict(out.code)
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -1469,11 +1502,20 @@ def main():
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
+        if a.auto_answer and runtime in (None, "claude"):
+            core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.
         rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer)
         if rkey and send_keys(a.socket, a.session, rkey):
             resumed_at = time.time()
             last_answered = {"kind": "signed-in", "key": rkey, "at": resumed_at}
+        ckey, cto = (None, None) if attempted or rkey else account_continue_step(
+            workspace, styled_pane, runtime, a.seat, a.auto_answer)
+        if ckey:
+            verdict = send_account_continue(a.socket, a.session)
+            core_limit_hold.settle_account_continue(workspace, cto, verdict)
+            if verdict == "sent":
+                last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)
