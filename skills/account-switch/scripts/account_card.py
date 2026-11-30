@@ -665,9 +665,9 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         name = (names or {}).get(cur["replace"]) or "that account"
         buttons.append(ac.button(REPLACE_WORDS, "reply", style="secondary", reply=REPLACE_WORDS,
                                  command=ac.reply(KIND, TARGET, REPLACE + cur["replace"]),
-                                 confirm=(f"Keep this as the saved sign-in for {name}? Choose this if you signed in "
-                                          "again or it was refreshed; don't if you just switched away from another "
-                                          "account.")[: ac.LIMITS["confirm"]]))
+                                 confirm=(f"Keep this as the saved sign-in for {name}? I can't tell whose it is: choose "
+                                          f"this only if you signed in to {name} again or it was refreshed, not if you "
+                                          "just switched away from another account.")[: ac.LIMITS["confirm"]]))
     if signed_out:
         lead = lead or SIGNED_OUT
     if cur.get("local"):

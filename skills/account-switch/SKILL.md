@@ -68,10 +68,10 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
 - **Use.** Made at once, no restart: the current sign-in is saved first (so a switch can always be undone
   with "Use" on the previous account), the saved one replaces `claudeAiOauth` in the folder's item (the
   rest of the item kept) and is read back, then `.claude.json` `oauthAccount` takes the saved identity
-  (written whole). The switch is recorded before the item is written. A failure puts the previous item
-  back; a settings write that failed is read back first: when the new identity is in place the switch is
-  told as made, otherwise both stores are put back and checked, and the answer says "Nothing changed."
-  only when they were. Answer: "Switched to <label>. Sessions move on their next request, within about a
+  (written whole). A failure puts the previous item back; a settings write that failed is read back
+  first: the switch is told as made only when the new identity is in place and the Keychain item reads
+  back as the new sign-in (by fingerprint); otherwise both stores are put back and read back, and the
+  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions move on their next request, within about a
   minute." Running sessions re-read the item within about 30 s; the core is not restarted.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
@@ -83,13 +83,13 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   keeps a fingerprint (16 hex of a hash) of each refresh token saved. A token saved under K means the
   folder is on K: the card marks K as current, K's copy is refreshed, and `.claude.json` is put back to K
   if something rewrote it. A token new to this computer is saved only as a new entry, for an account
-  `.claude.json` names that has no saved copy yet, or as a refresh of that account's copy: one that
-  expires later than the saved copy, when no switch (the one into that account included) was made after
-  that copy was taken. Claude Code stores the refresh token a refresh answers with, so a refresh may
-  rotate it. Otherwise it never overwrites a saved copy (a late refresh write-back of the previous
-  account looks the same). The card then says "The sign-in in use isn't saved: …" and offers **Replace
-  saved sign-in** with a confirm ("Keep this as the saved sign-in for <label>? Choose this if you signed in
-  again or it was refreshed; don't if you just switched away from another account."). The tap acts only
+  `.claude.json` names that has no saved copy yet. It never overwrites a saved copy: a late refresh
+  write-back of the previous account, a refresh that rotated the token (Claude Code stores the refresh
+  token a refresh answers with) and a sign-in made elsewhere look the same, and no non-secret fact tells
+  them apart. The card then says "The sign-in in use isn't saved: …" and offers **Replace saved
+  sign-in** with a confirm ("Keep this as the saved sign-in for <label>? I can't tell whose it is: choose
+  this only if you signed in to <label> again or it was refreshed, not if you just switched away from
+  another account."). The tap acts only
   on the sign-in the card showed (its fingerprint is kept with the card); a changed one is refused.
   Switching away is always
   allowed; when the sign-in left was not saved, the answer adds "The sign-in you left wasn't saved, so
