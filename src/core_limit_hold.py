@@ -836,12 +836,13 @@ def _folder_key(folder) -> str:
 
 
 def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
-                   now: Optional[float] = None, launch_at: Optional[float] = None) -> Optional[dict]:
+                   now: Optional[float] = None, core_launch_at: Optional[float] = None) -> Optional[dict]:
     """The latest switch of `folder`'s sign-in, as {"key", "gen", "since", "account"}, recorded when
     the account read now differs from the last one seen. A folder seen for the first time counts as
     switched when `launched` (the session's launch account) differs from it. None when unread.
-    `base_account` is the first account read after the launch at `launch_at` (`base_launch_at`):
-    the one that launch's session is known to have had signed in at or after it started."""
+    Given `core_launch_at` (the core's own launch record time; never a seat's), the first account
+    read after that launch is kept once as the core's baseline (CORE_BASELINE_FILE), returned as
+    `base_account`/`base_launch_at`: the account the core is known to have had at or after it started."""
     import fcntl
     if not folder:
         return None
@@ -862,20 +863,34 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 data = {}
             data = data if isinstance(data, dict) else {}
             seen = data.get(fk) if isinstance(data.get(fk), dict) else None
-            base = {k: seen[k] for k in ("base_launch_at", "base_account") if seen and k in seen}
             if seen is None:
                 seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
             elif seen.get("account") != account:
                 seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now}
-            if isinstance(launch_at, (int, float)) and base.get("base_launch_at") != launch_at:
-                base = {"base_launch_at": launch_at, "base_account": account}  # once per launch
-            seen = {**seen, **base}
             if data.get(fk) != seen:
                 data[fk] = seen
                 write_status(SWITCH_FILE, data, workspace=Path(workspace))
+            base = _core_baseline(workspace, core_launch_at, account) if core_launch_at is not None else {}
     except (OSError, ValueError, TypeError):
         return None
-    return {**seen, "key": f"{fk}:{seen['gen']}"}
+    return {**seen, **base, "key": f"{fk}:{seen['gen']}"}
+
+
+# The first account the core's folder read after the core's launch, set once per core launch.
+CORE_BASELINE_FILE = "core-launch-baseline.json"
+
+
+def _core_baseline(workspace: Path, launch_at, account: str) -> dict:
+    """The core's baseline for its launch at `launch_at`, set to `account` when none is kept for that
+    launch. Called under the switch record's lock. Seats never set or move it."""
+    try:
+        kept = json.loads(status_read_path(CORE_BASELINE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        kept = {}
+    if not isinstance(kept, dict) or kept.get("launch_at") != launch_at or not kept.get("account"):
+        kept = {"launch_at": launch_at, "account": account}
+        write_status(CORE_BASELINE_FILE, kept, workspace=Path(workspace))
+    return {"base_launch_at": kept["launch_at"], "base_account": kept["account"]}
 
 
 def switch_due(switch: Optional[dict], now: Optional[float] = None, stopped_line: bool = False) -> bool:
@@ -892,7 +907,8 @@ def observe_session_switch(workspace: Path, seat: Optional[str] = None,
     """observe_switch for the folder the core (or worker `seat`) signs in from. Never raises."""
     try:
         record = _launch_record(workspace, seat)
-        return observe_switch(workspace, launch_folder(workspace, seat), _record_account(record), now, record.get("at"))
+        at = record.get("at") if not seat and isinstance(record.get("at"), (int, float)) else None
+        return observe_switch(workspace, launch_folder(workspace, seat), _record_account(record), now, at)
     except Exception:  # noqa: BLE001 - a reading only; the monitor goes on
         return None
 

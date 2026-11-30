@@ -628,6 +628,67 @@ class ConfigNamesAnotherAccount(_Base):
                 self.assertEqual((hold.get("account"), hold.get("account_unread")), (on, None))
                 self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 3, identity=("claude-opus-5-5", on)))
 
+    def test_a_worker_on_the_shared_folder_never_moves_the_cores_baseline(self):
+        """The core launches unread on A and reads A; the folder switches to B; a worker on the same
+        folder launches on B and reads it, before or after the core's next tick. The core's limit is
+        still held unread: only the core's own launch sets its baseline, once."""
+        for core_ticks_last in (False, True):
+            with self.subTest(core_ticks_last=core_ticks_last):
+                self.setUp()
+                cfg = self._folder()
+                self.sign_in(cfg, "A")
+                t0 = time.time()
+                clh.record_launch_account(self.ws, None, now=t0)
+                clh.observe_session_switch(self.ws, None, t0 + 1)
+                b = self.sign_in(cfg, "B")
+                seat = "sutando-worker-w1"
+                clh.record_launch_account(self.ws, b, now=t0 + 2, seat=seat, config_dir=str(cfg))
+                clh.observe_session_switch(self.ws, seat, t0 + 3)
+                if core_ticks_last:
+                    clh.observe_session_switch(self.ws, None, t0 + 4)
+                hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 5)
+                self.assertEqual((hold.get("account"), hold.get("account_unread")), (None, True))
+                self.assertIsNone(clh.binding_hold(self.ws, t0 + 6, identity=("claude-opus-5-5", b)))
+
+    def test_a_baseline_from_an_earlier_core_launch_is_never_used(self):
+        """The core's previous run read A; the folder moved to B; the core relaunches unread on B and
+        hits B's limit before any tick. The old run's A is not this launch's baseline: B's hold stays."""
+        cfg = self._folder()
+        self.sign_in(cfg, "A")
+        t0 = time.time()
+        clh.record_launch_account(self.ws, None, now=t0 - 100)
+        clh.observe_session_switch(self.ws, None, t0 - 99)
+        b = self.sign_in(cfg, "B")
+        clh.record_launch_account(self.ws, None, now=t0)
+        hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
+        self.assertEqual((hold.get("account"), hold.get("account_unread")), (b, None))
+        self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 3, identity=("claude-opus-5-5", b)))
+
+    def test_each_core_launch_takes_its_own_baseline(self):
+        """The previous run's baseline was A. This launch (unread) first reads B, then the folder
+        switches to C: that switch is this launch's, so the limit is held unread."""
+        cfg = self._folder()
+        self.sign_in(cfg, "A")
+        t0 = time.time()
+        clh.record_launch_account(self.ws, None, now=t0 - 100)
+        clh.observe_session_switch(self.ws, None, t0 - 99)
+        self.sign_in(cfg, "B")
+        clh.record_launch_account(self.ws, None, now=t0)
+        clh.observe_session_switch(self.ws, None, t0 + 1)
+        self.sign_in(cfg, "C")
+        hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
+        self.assertEqual((hold.get("account"), hold.get("account_unread")), (None, True))
+
+    def test_the_switch_check_uses_only_this_launchs_baseline(self):
+        launch = {"account": None, "at": 1000.0}
+        for base_at, want in ((1000.0, True), (900.0, False), (None, False)):
+            seen = {"account": "acct-B", "base_launch_at": base_at, "base_account": "acct-A"}
+            with self.subTest(base_launch_at=base_at), \
+                    mock.patch.object(clh, "observe_session_switch", lambda *a, **k: seen):
+                self.assertIs(clh._switched_since(self.ws, launch, 1010.0), want)
+        with mock.patch.object(clh, "observe_session_switch", lambda *a, **k: None):
+            self.assertFalse(clh._switched_since(self.ws, launch, 1010.0), "an unread folder keeps the hold")
+
 class Relaunch(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
