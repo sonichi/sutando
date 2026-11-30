@@ -5,9 +5,10 @@
 bridge sends as `health.quota` on its heartbeat, for the s.space agent sidebar. `read()` projects
 only a record of the core's own login, by the rule the recovery record and the limit hold use
 (`quota_availability.record_for_account`, which holds a status line record to `trusted_record`
-and a proxy record to its `acct_` label). With `worker`, it projects instead the record of the
-account that pool worker's seat was launched on (`core_limit_hold.running_account`): the top level
-when it is that login's, else its entry under `accounts`; an unknown account has no block.
+and a proxy record to its `acct_` label). With `worker`, a pool worker on the core's Claude folder
+gets the core's block; one on its own folder the record of the account its current run was launched
+on (`core_limit_hold.running_account`): the top level when it is that login's, else its entry under
+`accounts`; an unknown account has no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
 record was last checked. Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
@@ -23,6 +24,7 @@ The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -111,13 +113,16 @@ def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
 
 
 def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None,
-         worker: Optional[str] = None) -> Optional[dict]:
-    """The block for the core's current login, or with `worker` for the account that pool worker's
-    seat was launched on; None when that is unknown (a Codex core or worker has no Claude quota)."""
+         worker: Optional[str] = None,
+         own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+    """The block for the core's current login, or for pool worker `worker` (`worker_account`): a worker
+    on the core's Claude folder the core's, one on its own folder its own; None when unknown or Codex."""
     if worker is not None:
-        seat, runtime = worker_seat(workspace, worker)
-        if seat is None:
+        _run, account, runtime, shared = worker_account(workspace, worker, own_folder)
+        if runtime is None or runtime == "codex" or (account is None and not shared):
             return None
+        if shared:  # it follows the folder's sign-in, which is the core's account
+            return read(workspace, now=now)
     if runtime == "codex":
         return None
     try:
@@ -125,7 +130,7 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
     except (OSError, ValueError):
         return None
     if worker is not None:
-        return project(record_for_seat(raw, _seat_account(workspace, seat)), now)
+        return project(record_for_seat(raw, account), now)
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
 
@@ -150,11 +155,11 @@ def record_for_seat(payload: Any, digest: Optional[str]) -> Optional[dict]:
 _WORKER_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
-def worker_seat(workspace: Path, worker: str) -> tuple:
-    """(tmux session, runtime) of the pool worker's current run, as its records name them; (None, None)
-    when unread. The session is the seat its launch account is recorded under."""
+def worker_run(workspace: Path, worker: str) -> Optional[dict]:
+    """The pool worker's current, unended run as its records name it (incarnation id, tmux session,
+    start, runtime); None when unread. The session is the seat its launch account is recorded under."""
     if not isinstance(worker, str) or not _WORKER_ID.fullmatch(worker):
-        return None, None
+        return None
     base = Path(workspace) / "state" / "workers" / worker
     try:
         current = json.loads((base / "current.json").read_text(encoding="utf-8"))
@@ -162,19 +167,46 @@ def worker_seat(workspace: Path, worker: str) -> tuple:
         run = next(r for r in runs if isinstance(r, dict) and r.get("incarnation_id") == current["incarnation_id"])
         seat = run["tmux"]["session_name"]
     except (OSError, ValueError, AttributeError, KeyError, TypeError, StopIteration):
-        return None, None
-    if not isinstance(seat, str) or not seat or run.get("ended_at") is not None:
-        return None, None
-    return seat, run.get("runtime") or "claude"
-
-
-def _seat_account(workspace: Path, seat: str) -> Optional[str]:
-    """The digest of the account the worker seat was launched with; None when unrecorded or unread."""
-    try:
-        import core_limit_hold
-        return core_limit_hold.running_account(Path(workspace), seat)
-    except Exception:  # noqa: BLE001 -- an unreadable launch record is an unknown account
         return None
+    started = qa._parse_when(run.get("started_at"))
+    if not isinstance(seat, str) or not seat or run.get("ended_at") is not None or started is None:
+        return None
+    return {"id": run["incarnation_id"], "seat": seat, "started": started,
+            "runtime": run.get("runtime") or "claude"}
+
+
+def worker_account(workspace: Path, worker: str,
+                   own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> tuple:
+    """(run id, account digest, runtime, shares the core's Claude folder) of the worker's current run.
+    Only a launch record written for this run (at or after its start) counts; a previous run's never does.
+    Without one, the worker shares the core's folder only when `own_folder(worker)` says it has none."""
+    run = worker_run(workspace, worker)
+    if run is None:
+        return None, None, None, False
+    try:
+        import core_limit_hold as clh
+        account = clh.running_account(Path(workspace), run["seat"], since=run["started"])
+        folder = clh.launch_folder(Path(workspace), run["seat"], since=run["started"])
+        core = clh.launch_config_dir()
+    except Exception:  # noqa: BLE001 -- an unreadable launch record is an unknown account
+        account = folder = core = None
+    if folder:
+        shared = bool(core) and os.path.realpath(folder) == os.path.realpath(core)
+    else:
+        try:
+            shared = own_folder is not None and own_folder(worker) is False
+        except Exception:  # noqa: BLE001 -- unknown is not shared
+            shared = False
+    if shared:
+        account = _core_account(workspace)
+    return run["id"], account, run["runtime"], shared
+
+
+def worker_key(workspace: Path, worker: str,
+               own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> tuple:
+    """Whose block the worker's reader holds: (run id, account digest, shared). Local only, never sent."""
+    run, account, _runtime, shared = worker_account(workspace, worker, own_folder)
+    return run, account, shared
 
 
 def _core_account(workspace: Path) -> Optional[str]:
@@ -207,21 +239,26 @@ class Debounced:
     """A reader whose value changes only on `moved()` or after `max_hold_s`. Never raises."""
 
     def __init__(self, reader: Callable[[], Optional[dict]], *, min_points: float = MIN_POINTS,
-                 max_hold_s: float = MAX_HOLD_S, clock: Callable[[], float] = time.time):
+                 max_hold_s: float = MAX_HOLD_S, clock: Callable[[], float] = time.time,
+                 key: Optional[Callable[[], Any]] = None):
         self._reader, self._min, self._max, self._clock = reader, min_points, max_hold_s, clock
+        self._key = key
         self._held: Optional[dict] = None
         self._held_at: Optional[float] = None
+        self._held_key: Any = None
 
     def __call__(self) -> Optional[dict]:
         now = self._clock()
         try:
+            # A block held for another run or account is never kept, however close its numbers.
+            key = self._key() if self._key is not None else None
             new = self._reader()
         except Exception:  # noqa: BLE001 -- a failed read keeps the last published block
             return self._held
         new = new if isinstance(new, dict) else None
-        if (self._held_at is None or moved(self._held, new, self._min)
+        if (self._held_at is None or key != self._held_key or moved(self._held, new, self._min)
                 or now - self._held_at >= self._max):
-            self._held, self._held_at = new, now
+            self._held, self._held_at, self._held_key = new, now, key
         return self._held
 
 

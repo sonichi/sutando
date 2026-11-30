@@ -461,9 +461,10 @@ a beat carrying it gets the same beat at once without it, and beats without it f
 only if that beat is refused too are `health.recovery` and `health.quota` dropped.
 
 `health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
-the account the lane's agent runs on: on the core's lanes the core's, on a pool worker's own lane
-the account that worker's seat was launched on. A lane whose account is unknown or has no reading
-sends no block and no capability.
+the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
+the core's when the worker shares the core's Claude folder, else the account its current run was
+launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
+block and no capability.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

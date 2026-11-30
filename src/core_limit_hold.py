@@ -495,10 +495,19 @@ def _record_account(record: dict) -> Optional[str]:
     return account if isinstance(account, str) and account else None
 
 
-def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+def running_account(workspace: Path, seat: Optional[str] = None,
+                    since: Optional[float] = None) -> Optional[str]:
     """The account the running core (or worker `seat`) was launched with (record_launch_account),
-    else None."""
-    return _record_account(_launch_record(workspace, seat))
+    else None. With `since`, only a launch recorded at or after it (epoch) counts."""
+    return _record_account(_launch_record_since(workspace, seat, since))
+
+
+def _launch_record_since(workspace: Path, seat: Optional[str], since: Optional[float]) -> dict:
+    record = _launch_record(workspace, seat)
+    at = record.get("at")
+    if since is not None and (isinstance(at, bool) or not isinstance(at, (int, float)) or at < since):
+        return {}
+    return record
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,
@@ -945,10 +954,10 @@ def seat_switch_due(workspace: Path, seat: str, now: Optional[float] = None) -> 
     return switch["key"] if switch_due(switch, now) else None
 
 
-def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
-    """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
-    folder it launches in. None when not recorded."""
-    return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
+def launch_folder(workspace: Path, seat: Optional[str] = None, since: Optional[float] = None) -> Optional[str]:
+    """The Claude folder a worker `seat` was launched from (its launch record, with `since` only one
+    recorded at or after it); the core's is the folder it launches in. None when not recorded."""
+    return _record_folder(_launch_record_since(workspace, seat, since) if seat else {}, seat)
 
 
 def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:

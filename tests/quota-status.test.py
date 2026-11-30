@@ -246,10 +246,13 @@ def block(pct5=40.0, state="allowed", checked=1):
 
 WORKER_DIGEST = "5e5e5e" + "0" * 10
 SEAT = "sutando-worker-w1"
+STARTED = "2026-11-20T11:00:00Z"  # the current run's start, NOW - 3600
+CORE_DIR, OWN_DIR = "/fixture/claude-core", "/fixture/claude-core-workers/w1"
 
 
 class WorkerSeat(unittest.TestCase):
-    """read(worker=...) speaks for the account the worker's seat was launched on, never another."""
+    """read(worker=...): a worker on the core's Claude folder speaks for the core's account; one on its
+    own folder for the account its current run was launched on, never a previous run's or a guess."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -257,20 +260,32 @@ class WorkerSeat(unittest.TestCase):
         self.ws = Path(tmp.name)
         (self.ws / "state").mkdir()
         self.run_record()
+        import core_limit_hold
+        patcher = mock.patch.object(core_limit_hold, "launch_config_dir", return_value=CORE_DIR)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(core_limit_hold, "launch_identity", return_value=("opus", DIGEST))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch("claude_account.core_account", return_value=DIGEST)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def run_record(self, runtime=None, ended=None, session=SEAT):
+    def run_record(self, runtime=None, ended=None, session=SEAT, run_id="i2", started=STARTED):
         base = self.ws / "state" / "workers" / "w1"
         base.mkdir(parents=True, exist_ok=True)
-        run = {"incarnation_id": "i2", "tmux": {"socket": "", "session_name": session}, "ended_at": ended}
+        run = {"incarnation_id": run_id, "started_at": started,
+               "tmux": {"socket": "", "session_name": session}, "ended_at": ended}
         if runtime:
             run["runtime"] = runtime
-        old = {"incarnation_id": "i1", "tmux": {"session_name": "old"}, "ended_at": "x"}
+        old = {"incarnation_id": "i1", "started_at": "2026-11-19T00:00:00Z",
+               "tmux": {"session_name": "old"}, "ended_at": "x"}
         (base / "incarnations.json").write_text(json.dumps({"incarnations": [old, run]}))
-        (base / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": "i2"}))
+        (base / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": run_id}))
 
-    def launched(self, digest):
+    def launched(self, digest, folder=OWN_DIR, at=NOW):
         import core_limit_hold
-        core_limit_hold.record_launch_account(self.ws, digest, now=NOW, seat=SEAT, config_dir="cfg")
+        core_limit_hold.record_launch_account(self.ws, digest, now=at, seat=SEAT, config_dir=folder)
 
     def write(self, rec):
         (self.ws / "state" / "quota-state.json").write_text(json.dumps(rec))
@@ -281,66 +296,133 @@ class WorkerSeat(unittest.TestCase):
             WORKER_DIGEST: {"source": "statusline", "utilization_5h": 0.61, "utilization_7d": 0.2,
                             "limit_state": "allowed", "last_checked": "2026-11-20T11:00:00.000Z"}}, **kw})
 
-    def test_a_worker_on_the_cores_account_gets_that_accounts_numbers(self):
+    def read(self, own=True, **kw):
+        return qs.read(self.ws, now=NOW, worker=kw.pop("worker", "w1"), own_folder=lambda _w: own, **kw)
+
+    # A worker on the core's Claude folder follows the folder's sign-in: the core's block.
+    def test_a_shared_folder_worker_reports_the_cores_block(self):
+        self.write(self.core_record())
+        core = qs.read(self.ws, now=NOW)
+        self.launched(DIGEST, folder=CORE_DIR)
+        self.assertEqual(self.read(), core)
+        self.assertEqual(core["five_hour"]["used_pct"], 30.0)
+
+    def test_a_shared_folder_worker_with_an_old_or_unknown_launch_record_still_reports_the_cores(self):
+        self.write(self.core_record())
+        core = qs.read(self.ws, now=NOW)
+        self.assertEqual(self.read(own=False), core)  # no launch record; the pool gave it no folder
+        self.launched(WORKER_DIGEST, folder=OWN_DIR, at=NOW - 7200)  # the previous run's, on another folder
+        self.assertEqual(self.read(own=False), core)
+        self.launched(None, folder=CORE_DIR)  # this run's, its account unread
+        self.assertEqual(self.read(own=True), core)
+
+    def test_a_shared_folder_codex_worker_has_no_claude_quota(self):
+        self.write(self.core_record())
+        self.run_record(runtime="codex")
+        self.assertIsNone(self.read(own=False))
+
+    # A worker on its own folder: the account its current run was launched on.
+    def test_an_own_folder_worker_on_the_cores_account_gets_that_accounts_numbers(self):
         self.write(self.core_record())
         self.launched(DIGEST)
-        self.assertEqual(qs.read(self.ws, worker="w1", now=NOW), qs.project(self.core_record(), NOW))
+        self.assertEqual(self.read(), qs.project(self.core_record(), NOW))
 
-    def test_a_worker_on_its_own_account_gets_its_own_numbers(self):
+    def test_an_own_folder_worker_on_its_own_account_gets_its_own_numbers(self):
         self.write(self.core_record())
         self.launched(WORKER_DIGEST)
-        block = qs.read(self.ws, worker="w1", now=NOW)
+        block = self.read()
         self.assertEqual(block["five_hour"]["used_pct"], 61.0)
         self.assertEqual(block["seven_day"]["used_pct"], 20.0)
         self.assertNotIn("30.0", json.dumps(block))
 
+    def test_a_previous_runs_launch_record_never_speaks_for_the_new_run(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST, at=NOW - 7200)  # written before this run started
+        self.assertIsNone(self.read())
+        self.assertIsNone(self.read(own=None))  # folder unknown too: still no guess
+        self.launched(WORKER_DIGEST, at=NOW - 3600)  # at the run's start: this run's
+        self.assertEqual(self.read()["five_hour"]["used_pct"], 61.0)
+
     def test_an_unknown_account_sends_no_block(self):
         self.write(self.core_record())
-        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))  # no launch record
+        self.assertIsNone(self.read())  # no launch record
         self.launched(None)  # a launch whose account could not be read
-        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        self.assertIsNone(self.read())
         self.launched("9d9d9d" + "0" * 10)  # an account the record holds nothing for
-        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        self.assertIsNone(self.read())
 
-    def test_an_unread_seat_sends_no_block(self):
+    def test_an_unread_run_sends_no_block(self):
         self.write(self.core_record())
         self.launched(WORKER_DIGEST)
-        for bad in ("../w1", "W1", "", None):
-            self.assertIsNone(qs.read(self.ws, worker=bad, now=NOW))
-        self.assertIsNone(qs.read(self.ws, worker="w2", now=NOW))  # no records at all
-        self.run_record(ended="2026-11-20T10:00:00Z")
-        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        for bad in ("../w1", "W1", ""):
+            self.assertIsNone(self.read(worker=bad))
+        self.assertIsNone(self.read(worker="w2", own=False))  # no records at all
+        self.run_record(started=None)
+        self.assertIsNone(self.read())
+        self.run_record(ended="2026-11-20T11:30:00Z")
+        self.assertIsNone(self.read(own=False))
         (self.ws / "state" / "workers" / "w1" / "incarnations.json").write_text("{ nope")
-        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        self.assertIsNone(self.read(own=False))
 
     def test_a_codex_worker_has_no_claude_quota(self):
         self.write(self.core_record())
         self.launched(WORKER_DIGEST)
         self.run_record(runtime="codex")
-        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        self.assertIsNone(self.read())
 
     def test_a_stale_entry_projects_as_the_cores_would(self):
         stale = {"source": "statusline", "utilization_5h": 0.61, "limit_state": "allowed",
                  "last_checked": "2026-11-01T00:00:00.000Z"}
         self.write(self.core_record(accounts={WORKER_DIGEST: stale}))
         self.launched(WORKER_DIGEST)
-        self.assertEqual(qs.read(self.ws, worker="w1", now=NOW), qs.project(dict(stale, account=WORKER_DIGEST), NOW))
+        self.assertEqual(self.read(), qs.project(dict(stale, account=WORKER_DIGEST), NOW))
 
-    def test_a_proxy_record_speaks_for_a_worker_only_with_its_label(self):
+    def test_a_proxy_record_speaks_for_an_own_folder_worker_only_with_its_label(self):
         self.launched(WORKER_DIGEST)
         self.write(proxy(qs.qa.account_label(WORKER_DIGEST)))
-        self.assertIsNotNone(qs.read(self.ws, worker="w1", now=NOW))
+        self.assertIsNotNone(self.read())
         for other in (proxy(qs.qa.account_label(DIGEST)), proxy()):
             self.write(other)
-            self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+            self.assertIsNone(self.read())
+
+    def test_the_key_names_run_account_and_folder(self):
+        self.launched(WORKER_DIGEST)
+        self.assertEqual(qs.worker_key(self.ws, "w1", lambda _w: True), ("i2", WORKER_DIGEST, False))
+        self.launched(None, folder=CORE_DIR)
+        self.assertEqual(qs.worker_key(self.ws, "w1", lambda _w: False), ("i2", DIGEST, True))
+        self.assertEqual(qs.worker_key(self.ws, "w9"), (None, None, False))
 
     def test_the_core_path_is_unchanged(self):
         self.write(self.core_record())
         self.launched(WORKER_DIGEST)
-        import core_limit_hold
-        with mock.patch.object(core_limit_hold, "launch_identity", return_value=("opus", DIGEST)), \
-                mock.patch("claude_account.core_account", return_value=DIGEST):
-            self.assertEqual(qs.read(self.ws, now=NOW), qs.project(self.core_record(), NOW))
+        self.assertEqual(qs.read(self.ws, now=NOW), qs.project(self.core_record(), NOW))
+
+
+class DebounceKey(unittest.TestCase):
+    """A block held for one run or account is never kept for another, however close the numbers."""
+
+    def test_a_changed_key_replaces_the_held_block_at_once(self):
+        clock, key = [0.0], ["i1"]
+        blocks = [{"v": 1, "five_hour": {"used_pct": 40.0, "resets_at": 1}, "limit_state": "allowed",
+                   "last_checked": 1}]
+        d = qs.Debounced(lambda: blocks[0], clock=lambda: clock[0], key=lambda: key[0])
+        self.assertEqual(d()["last_checked"], 1)
+        blocks[0] = dict(blocks[0], five_hour={"used_pct": 40.2, "resets_at": 2}, last_checked=2)
+        clock[0] = 10.0
+        self.assertEqual(d()["last_checked"], 1)  # same key, under a point: held
+        key[0] = "i2"
+        self.assertEqual(d()["last_checked"], 2)  # new run: replaced, not held
+        key[0] = "i2"
+        blocks[0] = dict(blocks[0], last_checked=3)
+        self.assertEqual(d()["last_checked"], 2)
+
+    def test_a_failing_key_keeps_the_last_block(self):
+        d = qs.Debounced(lambda: {"v": 1}, key=lambda: 1 / 0)
+        self.assertIsNone(d())
+
+    def test_without_a_key_nothing_changes(self):
+        d = qs.Debounced(lambda: {"v": 1})
+        self.assertEqual(d(), {"v": 1})
 
 
 class Debounce(unittest.TestCase):

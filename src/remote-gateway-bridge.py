@@ -145,10 +145,30 @@ def _sutando_quota_status():
     return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS))
 
 
+_WORKER_FOLDER_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_claude_folder.py"
+_WORKER_FOLDER_MODULE: dict = {}
+
+
+def _sutando_worker_has_own_folder(worker):
+    """Whether the pool gave `worker` a Claude folder of its own; None when that cannot be told."""
+    import importlib.util
+    import core_limit_hold
+    core = core_limit_hold.launch_config_dir()
+    if not core or not _WORKER_FOLDER_SCRIPT.is_file():
+        return None
+    mod = _WORKER_FOLDER_MODULE.get("mod")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("_sutando_worker_claude_folder", _WORKER_FOLDER_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKER_FOLDER_MODULE["mod"] = mod
+    return mod.folder(core, worker).is_dir()
+
+
 def _sutando_worker_quota_status(worker):
-    """A reader of pool worker `worker`'s own quota block: its seat's launch account, else none."""
+    """A reader of pool worker `worker`'s quota block (quota_status.read with `worker`)."""
     import quota_status
-    return lambda: quota_status.read(WS, worker=worker)
+    return lambda: quota_status.read(WS, worker=worker, own_folder=_sutando_worker_has_own_folder)
 
 
 def _sutando_quota_status_reader():
@@ -162,7 +182,11 @@ def _sutando_quota_status_reader():
             return quota_status.Debounced(_sutando_quota_status)
         import connections
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
-        return quota_status.Debounced(_sutando_worker_quota_status(worker)) if worker else None
+        if not worker:
+            return None
+        return quota_status.Debounced(_sutando_worker_quota_status(worker),
+                                      key=lambda: quota_status.worker_key(
+                                          WS, worker, _sutando_worker_has_own_folder))
     except Exception as exc:  # noqa: BLE001
         print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
