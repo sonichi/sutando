@@ -85,9 +85,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict] = None,
-              headers: Optional[Mapping[str, str]] = None, timeout: float = HTTP_TIMEOUT_S) -> Reply:
+              headers: Optional[Mapping[str, str]] = None, timeout: float = HTTP_TIMEOUT_S,
+              max_bytes: int = REPLY_MAX) -> Reply:
     """One JSON request and its answer, whatever the status. Only https, or plain http to this
-    machine; a redirect is never followed. A body that is not a JSON object reads as {}."""
+    machine; a redirect is never followed. A body that is not a JSON object, or is longer than
+    `max_bytes`, reads as {}."""
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     if not (parts.scheme == "https" and host) and not (parts.scheme == "http" and host in _LOOPBACK):
@@ -102,9 +104,9 @@ def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict
     req = urllib.request.Request(url, data=data, method=method, headers=send)
     try:
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
-            status, raw, got = resp.status, resp.read(REPLY_MAX), resp.headers
+            status, raw, got = resp.status, resp.read(max_bytes), resp.headers
     except urllib.error.HTTPError as exc:
-        status, raw, got = exc.code, exc.read(REPLY_MAX), exc.headers
+        status, raw, got = exc.code, exc.read(max_bytes), exc.headers
         exc.close()
     except (urllib.error.URLError, OSError) as exc:
         raise TransportError(type(getattr(exc, "reason", exc)).__name__) from None
@@ -225,6 +227,14 @@ def core_lane(workspace: Optional[Path] = None, lane: Optional[str] = None, orig
     return row
 
 
+def _no_identity_yet(worker: str, core: dict, workspace: Optional[Path], done: str = "retire it first") -> None:
+    """Refuse a second agent for `worker` on the server of the core lane it is provisioned through."""
+    try:
+        connections.require_no_worker_identity(worker, str(core.get("server") or ""), workspace)
+    except connections.ConnectionsError as e:
+        raise ProvisionError(f"{e}; {done}") from None
+
+
 def suggested_name(role: str) -> str:
     """A name the server accepts for `role`: lowercase letters, digits and inner dashes, at most 32.
     The server puts the owner and the core's own label in front of it, so it names the role alone."""
@@ -236,9 +246,7 @@ def begin(worker: str, *, role: str, workspace: Optional[Path] = None, vault=Non
           lane: Optional[str] = None) -> dict:
     """Start provisioning `worker`'s agent: a fresh one-time secret goes into the vault, replacing any
     earlier pending one, and only its SHA-256 and a suggested name come back."""
-    if connections.worker_identity(worker, workspace) is not None:
-        raise ProvisionError(f"worker {worker} already has an agent of its own; retire it first")
-    core_lane(workspace, lane)
+    _no_identity_yet(worker, core_lane(workspace, lane), workspace)
     secret = secrets.token_hex(32)
     try:
         _vault(vault).set(claim_key(worker), secret)
@@ -295,9 +303,8 @@ def _redeem_and_save(worker: str, claim_id: str, expected: str, known: list, *, 
     known.append(secret)
     if not _MXID_RE.fullmatch(expected or ""):
         raise ProvisionError("the agent id must be the one agent.create returned (an @name:server id)")
-    if connections.worker_identity(worker, workspace) is not None:
-        raise ProvisionError(f"worker {worker} already has an agent of its own; nothing was redeemed")
     row = core_lane(workspace, lane)
+    _no_identity_yet(worker, row, workspace, "nothing was redeemed")
     gateway, token = connections.connection_credential(row, vault=vault)
     known.append(bearer_of(token))
     body = redeem(gateway, bearer_of(token), claim_id, secret, request=request, sleep=sleep)
@@ -323,9 +330,13 @@ def _save(worker: str, token: str, expected: str, gateway: str, *, workspace, va
     if mxid != expected:
         raise ProvisionError(f"the gateway does not confirm the redeemed token is agent {expected}'s "
                              f"({seen.get('error') or 'it names ' + (mxid or 'no agent')}); nothing stored")
-    saved, created = connections.add_worker_identity(worker, token, expected_server=str(seen.get("server") or ""),
-                                                     source="agent_link", preview=seen, workspace=workspace,
-                                                     vault=vault)
+    try:
+        saved, created = connections.add_worker_identity(worker, token, expected_server=str(seen.get("server") or ""),
+                                                         source="agent_link", preview=seen, workspace=workspace,
+                                                         vault=vault)
+    except connections.WorkerIdentityExists:
+        saved, created = connections.worker_identity(worker, workspace, server=str(seen.get("server") or "")) or \
+            {"instance": "another agent's, since removed"}, False
     if not created:
         raise ProvisionError(f"worker {worker} already had a connection ({saved['instance']}); the redeemed "
                              "token was not stored")
@@ -474,6 +485,17 @@ class Actions:
     def read(self, action: str, arguments: dict, room_id: str) -> dict:
         return self.tool("room.action.read", {"action": action, "room_id": room_id, "arguments": arguments})
 
+    def read_account(self, action: str, arguments: dict) -> dict:
+        return self.tool("room.action.read", {"action": action, "target_kind": "account", "arguments": arguments})
+
+
+def core_actions(workspace: Optional[Path] = None, lane: Optional[str] = None, *, vault=None,
+                 request: Optional[Callable[..., Reply]] = None) -> Tuple["Actions", dict]:
+    """(Actions as the core's own agent, the core's connection row), for a caller that posts as the core."""
+    row = core_lane(workspace, lane)
+    gateway, token = connections.connection_credential(row, vault=vault)
+    return Actions(gateway, bearer_of(token), request or http_json, []), row
+
 
 def settle(call: Callable[[], dict], *, timeout: float, sleep, clock, first: Optional[dict] = None,
            waiting: Optional[Callable[[], None]] = None, poll: float = POLL_S) -> Tuple[str, dict]:
@@ -553,31 +575,38 @@ def provision(worker: str, operation_id: str, name: str, *, display_name: str = 
 
 def retire(worker: str, *, workspace: Optional[Path] = None, vault=None,
            preview: Optional[Callable[[str], dict]] = None, kill=None, local_anyway: bool = False) -> dict:
-    """Drop `worker`'s own agent here once its server has retired it: the gateway must reject the
-    stored token. A token still accepted, or a gateway that gives no verdict, is `NotRetired` and
-    leaves everything in place, unless `local_anyway` removes the lane, row and secret regardless."""
-    row = connections.worker_identity(worker, workspace)
-    if row is None:
+    """Drop every agent `worker` holds here (one per server) once each server has retired it: each
+    gateway must reject its stored token. One token still accepted, or a gateway that gives no verdict,
+    is `NotRetired` and leaves everything in place, unless `local_anyway` removes the lanes, rows and
+    secrets regardless. `agent_id` names the agent when there is one; with several, `agent_ids`."""
+    rows = connections.worker_identities(worker, workspace)
+    if not rows:
         return {"agent_id": None, "status": "no_identity"}
     mine = _vault(vault)
-    ref, agent = str(row["token_ref"]), row.get("agent_mxid")
-    try:
-        token = held(mine, ref)
-    except Exception as e:  # noqa: BLE001
-        raise ProvisionError(f"the vault could not be read ({type(e).__name__}); nothing removed") from None
-    seen: dict = {}
-    if token:
+    revoked_all = True
+    for row in rows:
+        ref, agent = str(row["token_ref"]), row.get("agent_mxid")
         try:
-            seen = (preview or connections.preview_connection)(token)
-        except connections.ConnectionsError as e:
-            seen = {"error": type(e).__name__}
-    revoked = seen.get("authenticated") is False
-    if not revoked and not local_anyway:
-        verdict = "still accepts its token" if seen.get("authenticated") else \
-            f"gave no verdict ({seen.get('error') or 'no token in the vault'})"
-        raise NotRetired(f"the server {verdict} for {agent or 'this agent'}: retire it there first "
-                         "(agent.retire); nothing removed")
+            token = held(mine, ref)
+        except Exception as e:  # noqa: BLE001
+            raise ProvisionError(f"the vault could not be read ({type(e).__name__}); nothing removed") from None
+        seen: dict = {}
+        if token:
+            try:
+                seen = (preview or connections.preview_connection)(token)
+            except connections.ConnectionsError as e:
+                seen = {"error": type(e).__name__}
+        revoked = seen.get("authenticated") is False
+        revoked_all = revoked_all and revoked
+        if not revoked and not local_anyway:
+            verdict = "still accepts its token" if seen.get("authenticated") else \
+                f"gave no verdict ({seen.get('error') or 'no token in the vault'})"
+            raise NotRetired(f"the server {verdict} for {agent or 'this agent'}: retire it there first "
+                             "(agent.retire); nothing removed")
     connections.retire_worker_identity(worker, workspace=workspace, vault=vault, kill=kill)
-    if held(mine, ref):
-        raise ProvisionError(f"the vault still holds {ref} after the removal")
-    return {"agent_id": agent, "status": "retired" if revoked else "removed_locally"}
+    left = [str(r["token_ref"]) for r in rows if held(mine, str(r["token_ref"]))]
+    if left:
+        raise ProvisionError(f"the vault still holds {', '.join(left)} after the removal")
+    agents = [r.get("agent_mxid") for r in rows]
+    out = {"agent_id": agents[0] if len(agents) == 1 else None, "status": "retired" if revoked_all else "removed_locally"}
+    return out if len(agents) == 1 else {**out, "agent_ids": agents}

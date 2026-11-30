@@ -119,7 +119,8 @@ the packaged gateway: `_probe_rename()` calls `ctypes.CDLL(None)` before reachin
 its existing Windows `os.rename` branch. Preserve this failed evidence until a
 fix has its own Windows result; passing lock tests must not hide a failed import.
 
-Follow-up [PR #5963](https://github.com/sonichi/sutando/pull/5963) fixes that
+As of 2026-11-30, follow-up [PR #5963](https://github.com/sonichi/sutando/pull/5963)
+is open. Its branch fixes that
 quarantine probe and passes 13 native no-clobber tests. The gateway then reaches
 an unrelated unconditional `fcntl` import in `task_hold.py`; full Windows gateway
 startup remains blocked and needs its own fix and end-to-end verification.
