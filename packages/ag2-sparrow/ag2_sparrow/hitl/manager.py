@@ -363,6 +363,19 @@ class HitlManager:
             self.store.save(req)
             return action
 
+    def reopen(self, req_id: str, patch=None) -> Optional[HumanRequirement]:
+        """Put an open card back to pending as a new revision, in one locked write, so its one
+        message takes another tap. `patch(req)` runs before the save. None when it is closed or gone."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or req.terminal:
+                return None
+            req.reopen()
+            if patch is not None:
+                patch(req)
+            self.store.save(req)
+            return req
+
     def resolve(self, req_id: str) -> List[str]:
         """Mark resolved; returns the blocked task ids to resume."""
         return self._terminate(req_id, STATUS_RESOLVED)

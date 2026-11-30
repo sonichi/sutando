@@ -24,7 +24,9 @@ a click supplies is an id the card itself offered:
 then writes a C3 receipt to `state/recovery/receipts/<hitl_id>.json`, appends an audit line to
 `state/recovery/audit.jsonl`, and edits the same card with the outcome (the projector sends the
 edit to the owner's DM). A card takes one tap: an action that did not take, or a block that
-held, closes it so the next tick posts a fresh card with live controls. A stale tap is answered on
+held, closes it so the next tick posts a fresh card with live controls. A usage-limit card is the
+exception: it is one message per limit episode, so it is put back to pending as a new revision
+and the next tick rewrites it from the screen (ask_again, reread_card). A stale tap is answered on
 its card too (receipt `stale`). The card's last word says whether the work that was waiting
 resumed (verify_step). A click is claimed by renaming its file before it runs, so a crash
 mid-run is reported as interrupted, never re-run. Nothing a subprocess prints is copied out.
@@ -209,7 +211,7 @@ def _awaiting(workspace: Path, req) -> bool:
     """A recovery click accepted on `req` that has no receipt yet: only the executor closes it."""
     keyed = (req.subject or {}).get("option_for_action") or {}
     return (req.status == STATUS_IN_PROGRESS and recovery.is_recovery(req.chosen_action)
-            and req.chosen_action not in keyed and recovery.read_receipt(workspace, req.id) is None)
+            and req.chosen_action not in keyed and _receipt(workspace, req) is None)
 
 
 def awaiting_executor(workspace: Path, req) -> bool:
@@ -352,8 +354,7 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         # model picker opened, read and closed once; the card is replaced with what the screen shows.
         if not target.seat:
             runtime_models.request_probe(ws, target.session, now)
-        return ("done", None, "Reading the current options again; a new card shows what the screen offers now.",
-                {})
+        return "done", None, REFRESHING, {}
     if verb == recovery.ESCAPE_PROMPT:
         if not target.send_key("Escape"):
             why = "The terminal did not take the key."
@@ -372,6 +373,8 @@ ESC_LINE = ("Pressed Escape on this worker and sending continue once it is idle;
             "working again. If it is still blocked in a minute, it is restarted.")
 FALLBACK_LINE = "Still blocked; restarting this worker. Checking that it is working again."
 NEW_CARD = "If it is still blocked, a new card follows with what you can do now."
+REFRESHING = "Reading the current options again; a new card shows what the screen offers now."
+ORPHANED = "The tap did not reach this Mac; use the card that replaces this one."
 #: How the detached restarts are started: replaced in tests, never run for real there.
 spawn_detached = subprocess.Popen
 
@@ -444,7 +447,7 @@ def _answer_card(manager, req, line: str, outcome: str, now: float, check: Optio
         if cur is None or cur.terminal:
             return
         cur.message = f"{cur.message}\n\n{line}"
-        subject = {k: v for k, v in (cur.subject or {}).items() if k != "receipt"}
+        subject = {k: v for k, v in (cur.subject or {}).items() if k not in ("receipt", SPENT)}
         subject["verify"] = {"at": now, "outcome": outcome, **(check or {})}
         if not (outcome == "done" and (check or {}).get("detached")):
             # A detached restart's card carries no receipt until its outcome is known (verify_step):
@@ -575,7 +578,7 @@ def verify_step(manager, workspace: Path, session: str, blocked: bool, now: Opti
             continue
         seen = "blocked" if blocked else "working"
         if blocked:
-            line = STILL_BLOCKED
+            line = _words(r, STILL_BLOCKED)
         elif check.get("outcome") != "done":
             line = CLEARED
         else:
@@ -598,7 +601,7 @@ def verify_step(manager, workspace: Path, session: str, blocked: bool, now: Opti
             cur.updated_at = time.time()
             manager.store.save(cur)
         if blocked:
-            _supersede(manager, r.id)
+            _supersede(manager, r.id, line)
         edited.append(r.id)
     return edited
 
@@ -630,7 +633,7 @@ def _fallback_restart(manager, workspace: Path, req, check: Dict, target: Target
     prior = recovery.read_receipt(workspace, req.id) or {}
     aid = str(prior.get("action_id") or req.chosen_action or recovery.RETRY_NOW)
     outcome = "done" if ok else "failed"
-    line = None if ok else "The worker did not restart, so it is still paused. " + NEW_CARD
+    line = None if ok else _words(req, "The worker did not restart, so it is still paused. " + NEW_CARD)
     fields = {**(prior.get("recovery") or {}), "state": "starting" if ok else "paused_limit",
               PATH_FIELD: PATH_FALLBACK}
     recovery.write_receipt(workspace, recovery.receipt(req.id, str(prior.get("incident") or incident_for(req)),
@@ -649,7 +652,7 @@ def _fallback_restart(manager, workspace: Path, req, check: Dict, target: Target
         cur.revision += 1
         cur.updated_at = time.time()
         manager.store.save(cur)
-    _supersede(manager, req.id)
+    _supersede(manager, req.id, line)
 
 
 def _restart_failed(manager, workspace: Path, req_id: str, check: Dict, done, now: float) -> None:
@@ -670,6 +673,7 @@ def _restart_failed(manager, workspace: Path, req_id: str, check: Dict, done, no
     else:
         line = (f"The restart did not complete (exit {done.rc}). " if done.rc is not None
                 else "The restart did not complete. ") + NEW_CARD
+    line = _words(manager.get(req_id), line)
     with manager.store.locked():
         cur = manager.get(req_id)
         if cur is None or cur.terminal:
@@ -680,7 +684,7 @@ def _restart_failed(manager, workspace: Path, req_id: str, check: Dict, done, no
         cur.revision += 1
         cur.updated_at = time.time()
         manager.store.save(cur)
-    _supersede(manager, req_id)
+    _supersede(manager, req_id, line)
 
 
 audit = recovery.audit
@@ -690,6 +694,7 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
             fields: Dict, now: float, close: bool = False, card: bool = True) -> Dict:
     hitl_id, aid = str(data.get("hitl_id") or ""), str(data.get("action_id") or "")
     incident = incident_for(req) if req is not None else ""
+    reason, line = _words(req, reason), _words(req, line)
     fields = dict(fields)
     check = fields.pop(VERIFY_FIELD, None)
     body = recovery.receipt(hitl_id, incident, aid, outcome, reason, now, fields)
@@ -710,21 +715,105 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
         if took or req.status == STATUS_PENDING:
             _answer_card(manager, req, line, outcome, now, check)
         if took or close:
-            _supersede(manager, req.id)
+            _supersede(manager, req.id, line)
+        elif req.status == STATUS_PENDING:
+            ask_again(manager, req.id, line)  # a kept card's next tap waits for its own receipt
     else:
         _answer_card(manager, req, line, outcome, now, check)
         if outcome == "done" and aid == recovery.REFRESH_OPTIONS:
-            manager.resolve(req.id)  # the owner asked for a fresh read: the next tick posts the new card
+            # The owner asked for a fresh read: the next tick posts the new card, or rewrites a kept one.
+            if not ask_again(manager, req.id, line):
+                manager.resolve(req.id)
         elif outcome != "done":
-            _supersede(manager, req.id)
+            _supersede(manager, req.id, line)
     return body
 
 
 
-def _supersede(manager, req_id: str) -> None:
+#: On a limit card kept open after a tap: the tap's line, until the next tick rewrites the card.
+REREAD = "reread"
+#: What a kept card says where a replaced one says a new card follows.
+STILL_BLOCKED_HERE = "It is still blocked. This card shows what you can do now."
+_KEPT_WORDS = ((NEW_CARD, "If it is still blocked, this card shows what you can do now."),
+               (STILL_BLOCKED, STILL_BLOCKED_HERE),
+               (REFRESHING, "Reading the current options again; this card shows what the screen offers now."),
+               (ORPHANED, "The tap did not reach this Mac; tap again on this card."))
+#: On a kept card: the receipt on disk answered an earlier tap; the next tap waits for its own.
+SPENT = "receipt_spent"
+
+
+def _receipt(workspace: Path, req) -> Optional[Dict]:
+    """The receipt for the tap `req` carries now, else None."""
+    if req is None or (req.subject or {}).get(SPENT):
+        return None
+    return recovery.read_receipt(workspace, req.id)
+
+
+#: A finished tap's bookkeeping, dropped when its card asks again.
+_TAP_FIELDS = ("receipt", "verify", "superseded", "driven_at", "driven_keys", "driven_partial", "driver_note")
+
+
+def kept_words(line: Optional[str]) -> str:
+    out = line or ""
+    for replaced, kept in _KEPT_WORDS:
+        out = out.replace(replaced, kept)
+    return out
+
+
+def _words(req, line):
+    """`line` as `req`'s card says it: a kept (usage-limit) card never promises another card."""
+    from hitl import tui_gate
+    return kept_words(line) if line and req is not None and tui_gate.limit_card(req) else line
+
+
+def ask_again(manager, req_id: str, said: Optional[str] = None) -> bool:
+    """A usage-limit card is one message per limit episode: after a tap that did not end the
+    episode it goes back to pending as a new revision, saying `said`, and the next tick rewrites
+    it from the screen (reread_card). False for any other card, or one closed or gone."""
+    from hitl import tui_gate
+    cur = manager.get(req_id)
+    if cur is None or cur.terminal or not tui_gate.limit_card(cur):
+        return False
+    note = kept_words(said)
+
+    def patch(req) -> None:
+        if said and req.message.endswith(said):
+            req.message = req.message[:-len(said)] + note
+        elif note:
+            req.message = f"{req.message}\n\n{note}"
+        req.subject = {**{k: v for k, v in (req.subject or {}).items() if k not in _TAP_FIELDS},
+                       REREAD: note, SPENT: True}
+
+    return manager.reopen(req_id, patch) is not None
+
+
+def reread_card(manager, got, fresh):
+    """A kept limit card (ask_again) takes what the screen shows now: `fresh`, this tick's
+    requirement for the same episode, gives its options and text, and the tap's line stays last."""
+    if got is None or got.id == fresh.id or REREAD not in (got.subject or {}):
+        return got
+    with manager.store.locked():
+        cur = manager.get(got.id)
+        if cur is None or cur.status != STATUS_PENDING or REREAD not in (cur.subject or {}):
+            return cur or got
+        subject = dict(cur.subject)
+        note = subject.pop(REREAD)
+        cur.title, cur.actions = fresh.title, list(fresh.actions)
+        cur.message = f"{fresh.message}\n\n{note}" if note else fresh.message
+        cur.subject = {**subject, **(fresh.subject or {})}
+        cur.revision += 1
+        cur.updated_at = time.time()
+        manager.store.save(cur)
+        return cur
+
+
+def _supersede(manager, req_id: str, said: Optional[str] = None) -> None:
     """Close a card whose action did not take, so the next tick posts a fresh one with live
     controls: a card takes one tap, so text on it may not ask for a second. It owes no "Cleared"
-    notice (renotify.said_on_card): the block is not cleared, and the fresh card carries that notice."""
+    notice (renotify.said_on_card): the block is not cleared, and the fresh card carries that notice.
+    A usage-limit card is kept instead (ask_again)."""
+    if ask_again(manager, req_id, said):
+        return
     with manager.store.locked():
         cur = manager.get(req_id)
         if cur is None or cur.terminal:
@@ -776,7 +865,7 @@ def run_pending(manager, target: Target, *, runner: Optional[Runner] = None,
         if not isinstance(data, dict):
             _unlink(claimed)
             continue
-        if recovery.read_receipt(target.workspace, str(data.get("hitl_id") or "")) is not None:
+        if _answered(manager, target.workspace, data):
             _unlink(claimed)
             continue
         req, refusal = _check(manager, data, target, clock())
@@ -820,6 +909,13 @@ def issued_at(data: Dict):
     return min(ok) if ok else None
 
 
+def _answered(manager, workspace: Path, data: Dict) -> bool:
+    """Whether the tap in `data` has its receipt; one a kept card's earlier tap left is not it."""
+    hitl_id = str(data.get("hitl_id") or "")
+    req = manager.get(hitl_id)
+    return (recovery.read_receipt(workspace, hitl_id) if req is None else _receipt(workspace, req)) is not None
+
+
 def _interrupted(manager, target: Target, claimed: Path, now: float) -> List[Dict]:
     """A claim left by a crash: the action may have run, so it is reported, never re-run."""
     try:
@@ -831,7 +927,7 @@ def _interrupted(manager, target: Target, claimed: Path, now: float) -> List[Dic
     out = []
     if isinstance(data, dict):
         hitl_id = str(data.get("hitl_id") or "")
-        if hitl_id and recovery.read_receipt(target.workspace, hitl_id) is None:
+        if hitl_id and not _answered(manager, target.workspace, data):
             why = "I was interrupted while doing this; check its state before tapping again."
             out.append(_settle(manager, target, data, manager.get(hitl_id), "failed", why, why, {}, now))
     _unlink(claimed)
@@ -841,6 +937,7 @@ def _interrupted(manager, target: Target, claimed: Path, now: float) -> List[Dic
 def _orphans(manager, target: Target, now: float) -> List[Dict]:
     """Accepted recovery clicks whose hand-off file never landed: closed as failed, so the next
     tick raises a fresh card instead of leaving this one waiting forever."""
+    from hitl import tui_gate
     out = []
     d = recovery.actions_dir(target.workspace)
     for req in manager.active():
@@ -850,10 +947,10 @@ def _orphans(manager, target: Target, now: float) -> List[Dict]:
             continue
         if (d / f"{req.id}.json").exists() or (d / f"{req.id}{CLAIM_SUFFIX}").exists():
             continue
-        why = "The tap did not reach this Mac; use the card that replaces this one."
         data = {"hitl_id": req.id, "action_id": str(req.chosen_action)}
-        out.append(_settle(manager, target, data, req, "failed", why, why, {}, now))
-        manager.expire(req.id)  # nothing ran: the next tick raises the card that replaces it
+        out.append(_settle(manager, target, data, req, "failed", ORPHANED, ORPHANED, {}, now))
+        if not tui_gate.limit_card(req):
+            manager.expire(req.id)  # nothing ran: the next tick raises the card that replaces it
     return out
 
 

@@ -159,6 +159,17 @@ class HumanRequirement:
         self.revision += 1
         self.updated_at = time.time()
 
+    def reopen(self) -> None:
+        """The same card asks again: pending, its choice cleared, as a new revision, so a tap
+        on any earlier revision is stale."""
+        if self.terminal:
+            raise StaleRequirementError(f"{self.id} is terminal ({self.status})")
+        self.status = STATUS_PENDING
+        self.chosen_action = None
+        self.answer = None
+        self.revision += 1
+        self.updated_at = time.time()
+
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
         machine's label) when the producer left it out. Every card, one place.

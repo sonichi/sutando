@@ -123,7 +123,8 @@ also names every row, marking the one in use and the one that hit its limit. The
 `switch_model:<key>` only for a row of that same list and sends the model that row runs through
 `scripts/switch-model.sh`, so the button, the switch and the receipt name one model. No list read
 yet means no model button; the card says to tap Refresh options. Refresh options (owner-initiated)
-closes the card; the next tick reads the pane again and posts a new card, and on a core idle at a
+closes the card; the next tick reads the pane again and posts a new card (a usage-limit card is
+rewritten in place instead, see "One message per limit episode" below), and on a core idle at a
 limit refusal it types `/model` once, reads the picker on the next tick and dismisses it with
 Escape (nothing chosen, no card for that picker). The monitor never types into the pane to read
 options unless the owner asked. A menu choice is delivered by the keystroke driver into that same
@@ -164,6 +165,20 @@ action, the same card says so once. A later tick that still sees the block finds
 posts no other, and no action asks again until the state changes. While the monitor raises
 cards, a paused seat or live core gets no text notice too: the card is the incident's one
 surface. A relaunch-hold card whose retry time moves is edited in place.
+
+**One message per limit episode.** A usage-limit card (the monitor's card for a session at a
+limit screen, core or worker seat) is one message for as long as the limit stands on the pane. A
+tap that does not end the episode never closes it: Refresh options, a refused or failed action, a
+tap that went stale or was interrupted, a block still there a minute after a done action, and a
+menu choice whose menu changed all put the same card back to `pending` as a new revision
+(`recovery_actions.ask_again`), with the tap's outcome as its last line. The next tick rewrites
+its text and buttons from the screen (`recovery_actions.reread_card`), so the owner's message is
+edited and no second message is posted. A tap on an earlier revision is stale, as before. The
+receipt of the tap just answered stays on disk; the card records that it is spent
+(`receipt_spent`), so the next tap waits for its own. When the limit leaves the pane the card
+closes as any other does, with its one "Cleared" notice. Cards that are not usage-limit cards
+(an unread prompt, the relaunch-hold card) still close after a tap that did not take and are
+replaced by a fresh card.
 
 Retry now on a live core or worker seat lifts its hold only for the restart and puts it back
 (`core_limit_hold.reinstate`) when the restart fails, so the card says it is still paused. The
