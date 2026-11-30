@@ -253,7 +253,9 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
     out = {"current": current_key(cdir), "note": "", "replace": "", "seen": ""}
     try:
         with _locked(ws):
-            reconcile(ws)
+            listed = reconcile(ws)
+        if listed:
+            out["note"] = FINISHED.format(labels=", ".join(listed))
     except (KeychainError, OSError):
         pass        # tried again on the next card
     if cdir is None or blocked(cdir):
@@ -265,7 +267,8 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
         return out
     out["current"] = got["current"]
     if not got["kept"] and got["current"] in _index(ws):
-        out.update(note=unsaved_note(got["label"]), replace=got["current"], seen=got["fp"])
+        out.update(note=" ".join(w for w in (out["note"], unsaved_note(got["label"])) if w), replace=got["current"],
+                   seen=got["fp"])
     return out
 
 
@@ -432,12 +435,13 @@ class PartialSave(NotAdded):
 
 
 PENDING = ("state", "claude-signins.pending.json")
+NOT_KEPT = ("I couldn't save the new sign-in in this Mac's Keychain, so the saved sign-ins are as they were. "
+            "Nothing changed in the core. Tap Add account… to try again.")
 NOT_LISTED = ("I couldn't update my list of saved accounts, so I put the saved sign-ins back as they were. "
               "Nothing changed in the core. Tap Add account… to try again.")
 LISTED_LATER = ("The new sign-in for {label} is saved in this Mac's Keychain, but my list of saved accounts couldn't "
                 "be updated; I'll add it the next time you ask for the account card. Nothing changed in the core.")
-UNSURE = ("The new sign-in for {label} may be saved in this Mac's Keychain, but I couldn't update my list or put it "
-          "back as it was. Nothing changed in the core. Ask me for the account card to check.")
+FINISHED = "An add of {labels} was cut off before my list was updated; it's saved and listed now, not in use."
 
 
 def staging_service(staging: Path, cdir: Optional[Path]) -> str:
@@ -452,7 +456,10 @@ def staging_service(staging: Path, cdir: Optional[Path]) -> str:
 def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
     """{key, label, replaced}: the sign-in Claude Code made in `staging` saved as that account's saved
     sign-in, replacing a saved copy for the same account (its provenance is known: the owner just made
-    it). Reads only the staging folder's own item and `.claude.json`; the core's are never touched."""
+    it). Reads only the staging folder's own item and `.claude.json`; the core's are never touched.
+
+    An intent (key, identity, the new token's fingerprint; no secret) is written before the Keychain is,
+    and cleared once both stores agree, so an add cut off between its two writes is finished by `reconcile`."""
     service = staging_service(staging, cdir)
     acct = _identity(oauth_account(str(staging)))
     key = account_digest(acct)
@@ -468,15 +475,17 @@ def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
         replaced = key in accounts
         previous = _read(SAVED_SERVICE, key)
         try:
+            _intend(ws, key, {"account": acct, "fp": _fp(oauth)})
+        except OSError:
+            raise NotAdded("my list of saved accounts can't be written") from None
+        try:
             _keep(ws, accounts, key, acct, oauth)
-        except (OSError, KeychainError):
-            if _put_back(key, previous):
-                raise PartialSave(NOT_LISTED) from None
-            try:
-                _note_pending(ws, key, acct)
-            except OSError:
-                raise PartialSave(UNSURE.format(label=label_of(acct))) from None
-            raise PartialSave(LISTED_LATER.format(label=label_of(acct))) from None
+        except (OSError, KeychainError) as e:
+            if not _put_back(key, previous):
+                raise PartialSave(LISTED_LATER.format(label=label_of(acct))) from None
+            _forget_intent(ws, key)
+            raise PartialSave(NOT_KEPT if isinstance(e, KeychainError) else NOT_LISTED) from None
+        _forget_intent(ws, key)
     return {"key": key, "label": label_of(acct), "replaced": replaced}
 
 
@@ -492,35 +501,57 @@ def _put_back(key: str, previous: Optional[str]) -> bool:
         return False
 
 
-def _note_pending(ws: Path, key: str, acct: dict) -> None:
+def _intents(ws: Path) -> dict:
+    try:
+        data = json.loads(ws.joinpath(*PENDING).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _intend(ws: Path, key: str, intent: Optional[dict]) -> None:
     from local_record import write_whole
-    path = ws.joinpath(*PENDING)
-    try:
-        pending = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pending = {}
-    pending = pending if isinstance(pending, dict) else {}
-    pending[key] = acct
-    write_whole(path, pending)
+    intents = _intents(ws)
+    if intent is None:
+        intents.pop(key, None)
+    else:
+        intents[key] = intent
+    if intents:
+        write_whole(ws.joinpath(*PENDING), intents)
+    else:
+        ws.joinpath(*PENDING).unlink(missing_ok=True)
 
 
-def reconcile(ws: Path) -> None:
-    """List each saved item an add left out of the index (its index write failed); call under the lock."""
-    path = ws.joinpath(*PENDING)
+def _forget_intent(ws: Path, key: str) -> None:
+    """Done with an add's intent; one that cannot be cleared is settled by the next `reconcile` all the same."""
     try:
-        pending = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    accounts = _index(ws)
-    for key, acct in (pending.items() if isinstance(pending, dict) else ()):
-        if not (isinstance(acct, dict) and account_digest(acct) == key):
+        _intend(ws, key, None)
+    except OSError:
+        pass
+
+
+def reconcile(ws: Path) -> list:
+    """Finish each add an interruption left between its Keychain write and its index write; call under the
+    lock. An intent whose fingerprint the saved item now has is listed (the owner made that sign-in); any
+    other (the write never happened, or was put back) is dropped. The labels listed, for the card to say."""
+    intents = _intents(ws)
+    if not intents:
+        return []
+    accounts, listed = _index(ws), []
+    for key, intent in intents.items():
+        acct = intent.get("account") if isinstance(intent, dict) else None
+        if not (isinstance(acct, dict) and account_digest(acct) == key and isinstance(intent.get("fp"), str)):
             continue
         oauth = _usable(_parsed(_read(SAVED_SERVICE, key)))
-        if oauth is not None:
-            fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != _fp(oauth)][-(FP_KEPT - 1):]
-            accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps + [_fp(oauth)], "at": int(time.time())}
+        if oauth is None or _fp(oauth) != intent["fp"]:
+            continue
+        if intent["fp"] not in (accounts.get(key) or {}).get("fps", []):
+            listed.append(label_of(acct))
+        fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != intent["fp"]][-(FP_KEPT - 1):]
+        accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps + [intent["fp"]], "at": int(time.time())}
     _write_index(ws, accounts)
-    path.unlink()
+    ws.joinpath(*PENDING).unlink(missing_ok=True)
+    return listed
 
 
 def drop_staging(staging: Path, cdir: Optional[Path] = None) -> None:

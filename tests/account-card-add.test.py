@@ -516,12 +516,74 @@ class PartialSave(AddBase):
         self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
         self.assertIn("carol@example.org · Carol Co", [i["label"] for i in suite.account_menu(self.fake.cards()[-1])])
 
-    def test_when_nothing_can_be_recorded_the_owner_is_told_to_check(self):
+    def test_an_add_whose_intent_cannot_be_recorded_writes_nothing(self):
         self.add()
-        with self.failing_index(), mock.patch.object(signins, "_put_back", return_value=False), \
-                mock.patch.object(signins, "_note_pending", side_effect=OSError("read-only")):
+        with mock.patch.object(signins, "_intend", side_effect=OSError("read-only")):
             rc, out = self.submit()
-        self.assertEqual((rc, out["say"]), (1, signins.UNSURE.format(label="carol@example.org · Carol Co")))
+        self.assertEqual(rc, 1)
+        self.assertIn("my list of saved accounts can't be written", out["say"])
+        self.assertIsNone(self.item(signins.SAVED_SERVICE, self.key()))
+        self.left_nothing()
+
+    def test_a_crash_between_the_keychain_and_the_list_is_finished_by_the_next_card(self):
+        self.add()
+        with mock.patch.object(signins, "_write_index", side_effect=KeyboardInterrupt("killed")):
+            with self.assertRaises(KeyboardInterrupt):
+                self.submit()
+        self.assertEqual(json.loads(self.item(signins.SAVED_SERVICE, self.key())), OAUTH_C, "the item was written")
+        self.assertNotIn(self.key(), signins._index(self.ws))
+        intent = json.loads(self.ws.joinpath(*signins.PENDING).read_text())[self.key()]
+        self.assertEqual(sorted(intent), ["account", "fp"])
+        self.post()                     # a fresh card after the crash
+        self.assertEqual(signins._index(self.ws)[self.key()]["label"], "carol@example.org · Carol Co")
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
+        card = self.fake.cards()[-1]
+        self.assertIn(signins.FINISHED.format(labels="carol@example.org · Carol Co"), card["text"])
+        self.assertIn("carol@example.org · Carol Co", [i["label"] for i in suite.account_menu(card)])
+        self.post()
+        self.assertNotIn("cut off", self.fake.cards()[-1]["text"], "told once")
+
+    def test_an_intent_left_before_the_keychain_write_lists_nothing(self):
+        signins._intend(self.ws, self.key(), {"account": signins._identity(ACCT_C), "fp": "0" * 16})
+        self.post()
+        self.assertNotIn(self.key(), signins._index(self.ws))
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
+        self.assertNotIn("cut off", self.fake.cards()[-1]["text"])
+
+    def test_a_keychain_write_that_fails_is_told_as_such(self):
+        self.add()
+        with mock.patch.object(signins, "_write", side_effect=signins.KeychainError("it did not read back")):
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, signins.NOT_KEPT))
+        self.assertIsNone(self.item(signins.SAVED_SERVICE, self.key()))
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
+
+    def intend_and_store(self, account, secret):
+        oauth = dict(OAUTH_C, refreshToken="tok-SECRET-charlie-r")
+        signins._intend(self.ws, self.key(), {"account": signins._identity(account), "fp": signins._fp(oauth)})
+        self.keychain.write_text(json.dumps(self.items() + [{"s": signins.SAVED_SERVICE, "a": self.key(), "p": secret}]))
+        return oauth
+
+    def test_an_intent_whose_account_is_not_its_key_lists_nothing(self):
+        oauth = self.intend_and_store(suite.ACCT_B, "")
+        items = [i for i in self.items() if not (i["s"] == signins.SAVED_SERVICE and i["a"] == self.key())]
+        self.keychain.write_text(json.dumps(items + [{"s": signins.SAVED_SERVICE, "a": self.key(),
+                                                       "p": json.dumps(oauth)}]))
+        self.post()
+        self.assertNotIn(self.key(), signins._index(self.ws))
+        self.assertNotIn("bob@work.io", json.dumps(signins._index(self.ws)))
+
+    def test_an_intent_whose_item_is_not_a_usable_sign_in_lists_nothing(self):
+        self.intend_and_store(ACCT_C, json.dumps({"accessToken": "a"}))
+        self.post()
+        self.assertNotIn(self.key(), signins._index(self.ws))
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
+
+    def test_put_back_is_true_only_when_the_item_reads_back_as_it_was(self):
+        signins._keep(self.ws, signins._index(self.ws), self.key(), signins._identity(ACCT_C), OAUTH_C)
+        with mock.patch.object(signins, "_delete", lambda service, account: None):     # says gone, keeps it
+            self.assertFalse(signins._put_back(self.key(), None))
+        self.assertTrue(signins._put_back(self.key(), None))
 
     def test_put_back_reports_a_keychain_that_will_not_answer(self):
         with mock.patch.object(signins, "_security", return_value=mock.Mock(returncode=1, stdout="")):
