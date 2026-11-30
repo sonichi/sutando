@@ -118,13 +118,21 @@ The files themselves stay on disk. A SQLite file the vault already tracks keeps 
 
 #### A stuck vault
 
-Local commits made before this guard existed may still hold a file over the cap. The vault would refuse them, so the sync stops pushing. It never rewrites your history by itself. Instead the owner gets one alert with a command to run once. When the vault already has this host's branch, the command is:
+Local commits made before this guard existed may still hold a file over the cap. The vault would refuse them, so the sync stops pushing. It never rewrites your history by itself. Instead the owner gets one alert asking them to run this once:
 
 ```bash
-git -C <workspace> reset -q <vault tip> && bash <repo>/scripts/sync-workspace.sh
+bash <repo>/scripts/sync-workspace.sh --recover-oversize
 ```
 
-`git reset` (without `--hard`) moves the branch back to what the vault already has and leaves every file on disk as it is. The sync then commits again through the size guard, so the big files stay on disk but out of the commit. Merged peer changes come back with the pull at the start of that run. When the vault has no branch for this host yet, the alert gives `git -C <workspace> update-ref -d HEAD` in place of the reset; the files stay staged, and the guard unstages the big ones. Copy the command from the alert: it has the real paths and commit.
+It rebuilds the unpushed work as one new commit on top of what the vault already has:
+
+- It keeps only the files this host's own commits changed, through the size guard, so the big files stay on disk but out of the commit.
+- Peer changes merged while the vault was stuck are set back to the vault's version on disk. The next sync merges them again, so a peer's newer edit wins as usual.
+- It stops and changes nothing when something is staged but not committed, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
+
+The old commits stay in `git reflog`. The check can also flag a file that was pushed long ago, deleted, and then re-added in an unpushed commit; `--recover-oversize` handles that the same way.
+
+If the stuck check itself cannot scan the unpushed commits, nothing is pushed, and that tick counts as a failed push.
 
 After `SUTANDO_SYNC_PUSH_FAIL_ALERT` (default 3) failed pushes in a row, the owner gets one alert. A successful push resets the count.
 
