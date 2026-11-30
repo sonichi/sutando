@@ -1,6 +1,6 @@
 ---
 name: account-switch
-description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core; restarts the core and confirms), and a pointer to Settings to add another. Owner-only, DM-only; a sign-in code never travels as a chat message."
+description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and a pointer to Settings to add another. Owner-only, DM-only; a sign-in code never travels as a chat message."
 user-invocable: true
 ---
 
@@ -50,8 +50,32 @@ app's own box.
   computer) row → "Switch account". The app's sign-in terminal shows the link and takes the code in its
   own box. Then the owner asks for the card again.
 
-A Claude core's saved sign-ins are the desktop's Keychain copies (`<app support>/accounts/claude/index.json`
-lists them), which only the desktop can put in place, so its card offers only "Add account…".
+A Claude core the desktop switches (its marker `.ag2-switch-consumer.json` in the core's Claude folder is
+fresh) lists the desktop's Keychain copies (`<app support>/accounts/claude/index.json`), and the desktop puts
+a pick in place. That path is unchanged.
+
+A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in this computer's Keychain
+(`scripts/claude_signins.py`):
+
+- **Save.** Each `post` saves the folder's current sign-in: the `claudeAiOauth` object of Claude Code's
+  Keychain item for the folder (`Claude Code-credentials-<8 hex of sha256(folder)>`) becomes a
+  generic-password item of service `Sutando saved Claude sign-in`, account = the account's key (16 hex of
+  a hash of the non-secret `oauthAccount` ids; it names no account). `<workspace>/state/claude-signins.json`
+  (0600) keeps per key the label ("email · organisation", the email alone without an organisation name;
+  never an id) and the non-secret `oauthAccount` identity. No token is ever in a file, a log, an output or
+  any process's arguments: reads use `security find-generic-password -w` (stdout to a pipe), writes use
+  `security -i` with the command and the secret (hex) on stdin.
+- **Use.** Made at once, no restart: the current sign-in is saved first (so a switch can always be undone
+  with "Use" on the previous account), the saved one replaces `claudeAiOauth` in the folder's item (the
+  rest of the item kept) and is read back, then `.claude.json` `oauthAccount` takes the saved identity
+  (written whole). A failure puts the previous item back. Answer: "Switched to <label>. Sessions move on
+  their next request, within about a minute." Running sessions (workers sharing the folder included)
+  re-read the item within about 30 s; nothing is restarted and the pool's move is not started.
+- **Refused** when `<folder>/.credentials.json` exists (sessions read that file, not the Keychain, so a
+  switch would not reach them); the card says so, and that file is never read or changed. A record too
+  large for one `security -i` line is refused too, nothing changed.
+- **Forget.** A third row, "Saved", has a "Forget" menu of the saved accounts other than the one in use;
+  each asks to confirm, then deletes that account's Keychain item and index entry.
 
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action
   of `reply` items (agent_panel v1; no client needs v2 for it). Saved accounts are not repeated as buttons; "Add another
@@ -114,6 +138,8 @@ starts `account_card.py switch` detached, in its own session, because the core r
    When the restart definitely did not happen (exit 3 not ready, 4 put off, 5 rehearsal), the previous
    state is put back, absence included; after any other failure the new sign-in stays and the reply
    says the outcome is unknown. One switch runs at a time.
+
+A self-run Claude core's "Use" and "Forget" taps are audited the same way (outcomes `switched`, `forgot`, …).
 
 Its log is `<workspace>/logs/account-card.log`; nothing in it, in the cards or in the JSON output is a
 token or a code.

@@ -13,6 +13,18 @@ from pathlib import Path
 from typing import Optional
 
 
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+
+def keychain_service(config_dir: Optional[str]) -> Optional[str]:
+    """The Keychain service Claude Code keeps `config_dir`'s sign-in under (8 hex of the dir's SHA-256);
+    None for no dir, whose sign-in is the unscoped KEYCHAIN_SERVICE."""
+    dir_ = (config_dir or "").strip()
+    if not dir_:
+        return None
+    return f"{KEYCHAIN_SERVICE}-{hashlib.sha256(dir_.encode()).hexdigest()[:8]}"
+
+
 def oauth_account(config_dir: Optional[str]) -> Optional[dict]:
     """The `oauthAccount` object of the CLI's `.claude.json`, else None; tokens are not in it."""
     if not config_dir:

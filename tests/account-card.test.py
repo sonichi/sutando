@@ -158,6 +158,77 @@ def codex_read_from(home_holder):
     return read
 
 
+# A stand-in for macOS `security` on PATH: items in a JSON file, every argv logged; never the real Keychain.
+FAKE_SECURITY = r'''#!/usr/bin/env python3
+import json, shlex, sys
+STORE, LOG = %r, %r
+def load():
+    try:
+        return json.load(open(STORE))
+    except (OSError, ValueError):
+        return []
+def opts(args):
+    out, i = {}, 0
+    while i < len(args):
+        if args[i] in ("-U", "-w") and (i + 1 == len(args) or args[i + 1].startswith("-")):
+            out[args[i]] = True; i += 1
+        elif args[i].startswith("-"):
+            out[args[i]] = args[i + 1]; i += 2
+        else:
+            i += 1
+    return out
+def find(items, o):
+    return [it for it in items if it["s"] == o.get("-s") and ("-a" not in o or it["a"] == o["-a"])]
+def run(args, items):
+    cmd, o = args[0], opts(args[1:])
+    if cmd == "find-generic-password":
+        hit = find(items, o)
+        if not hit:
+            sys.stderr.write("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n")
+            return 44
+        if o.get("-w"):
+            print(hit[0]["p"])
+        else:
+            print('keychain: "fake"\nattributes:\n    "acct"<blob>="%%s"\n    "svce"<blob>="%%s"' %% (hit[0]["a"], hit[0]["s"]))
+        return 0
+    if cmd == "add-generic-password":
+        secret = bytes.fromhex(o["-X"]).decode() if "-X" in o else o.get("-w")
+        try:
+            if o["-s"] in open(STORE + ".frozen").read().split("\n"):
+                return 0  # says it wrote, keeps the old value: only a read-back tells
+        except OSError:
+            pass
+        hit = [it for it in items if it["s"] == o["-s"] and it["a"] == o["-a"]]
+        if hit and not o.get("-U"):
+            return 45
+        if hit:
+            hit[0]["p"] = secret
+        else:
+            items.append({"s": o["-s"], "a": o["-a"], "p": secret})
+        return 0
+    if cmd == "delete-generic-password":
+        hit = find(items, o)
+        if not hit:
+            return 44
+        items.remove(hit[0])
+        return 0
+    return 1
+with open(LOG, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+items, rc = load(), 0
+if sys.argv[1:] == ["-i"]:
+    for line in sys.stdin:
+        if len(line.encode()) > 4096:
+            rc = 1
+            continue
+        rc = run(shlex.split(line), items)
+else:
+    rc = run(sys.argv[1:], items)
+json.dump(items, open(STORE, "w"))
+sys.exit(rc)
+'''
+
+
 class Base(unittest.TestCase):
     RUNTIME = "codex"
 
@@ -170,6 +241,11 @@ class Base(unittest.TestCase):
         for d in (self.ws, self.home, self.app, self.cdir):
             d.mkdir()
         self.store = self.app / "accounts" / "codex"
+        self.keychain, self.security_log = root / "keychain.json", root / "security-argv.log"
+        (root / "bin").mkdir()
+        fake = root / "bin" / "security"
+        fake.write_text(FAKE_SECURITY % (str(self.keychain), str(self.security_log)))
+        fake.chmod(0o700)
         self.agent_homes = []      # local Codex agents' homes on this computer
         self.fake, self.launch, self.restarts, self.outputs = Fake(), Launch(), [], []
         self.restart_rc, self.restart_writes = 0, None
@@ -185,7 +261,8 @@ class Base(unittest.TestCase):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        env = mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)})
+        env = mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app),
+                                           "PATH": f"{root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"})
         env.start()
         self.addCleanup(env.stop)
 
@@ -591,7 +668,7 @@ class ClaudeCoreSwitch(Base):
                 else:
                     self.mark(body)
                 rc, out = self.tap("Use bob@work.io", event=event, source_message_id=f"$tap-{len(self.outputs)}")
-                self.assertEqual((rc, out["say"]), (2, acc.NOT_CODEX))
+                self.assertEqual((rc, out["say"]), (2, acc.GONE))
                 self.assertFalse((self.cdir / acc.REQUEST).exists())
                 self.assertEqual(self.launch.calls, [])
                 self.run_(["post", "--room", DM, "--reply-to", f"$ask-{len(self.outputs)}"])
@@ -1563,7 +1640,7 @@ class Edges(Base):
         self.post()
         self.RUNTIME = "claude"
         rc, out = self.tap("Use bob@work.io")
-        self.assertEqual((rc, out["say"]), (2, acc.NOT_CODEX))
+        self.assertEqual((rc, out["say"]), (2, acc.GONE))
         self.assertEqual(self.launch.calls, [])
 
     def test_a_key_no_longer_saved_and_a_restore_that_fails_after_a_failed_write(self):
@@ -1836,6 +1913,189 @@ class Edges(Base):
 
 
 _real_runtime, _real_codex_home, _real_owner_dm = acc.runtime, acc.codex_home, acc._owner_dm
+
+
+ACCT_A = {"accountUuid": "11111111-aaaa-4aaa-8aaa-111111111111", "emailAddress": "alice@example.com",
+          "organizationUuid": "22222222-bbbb-4bbb-8bbb-222222222222", "organizationName": "Acme",
+          "organizationRole": "admin"}
+ACCT_B = {"accountUuid": "33333333-cccc-4ccc-8ccc-333333333333", "emailAddress": "bob@work.io",
+          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444"}  # no organisation name: email alone
+OAUTH_A = {"accessToken": SECRET_A, "refreshToken": SECRET_A + "-r", "expiresAt": 1, "scopes": ["user:inference"]}
+OAUTH_B = {"accessToken": SECRET_B, "refreshToken": SECRET_B + "-r", "expiresAt": 2, "scopes": ["user:inference"]}
+MCP = {"mcpOAuth": {"server": {"accessToken": SECRET_C}}}
+
+
+class SelfRunClaude(Base):
+    """A Claude core no desktop switches: its sign-ins saved in the (fake) Keychain, switched with no restart."""
+    RUNTIME = "claude"
+
+    def setUp(self):
+        super().setUp()
+        self.service = "Claude Code-credentials-" + hashlib.sha256(str(self.cdir).encode()).hexdigest()[:8]
+        self.sign_in(ACCT_A, OAUTH_A)
+
+    def items(self):
+        return json.loads(self.keychain.read_text()) if self.keychain.exists() else []
+
+    def item(self, service, account=None):
+        hit = [i for i in self.items() if i["s"] == service and (account is None or i["a"] == account)]
+        return hit[0]["p"] if hit else None
+
+    def sign_in(self, acct, oauth, other=None):
+        """The folder signed in as Claude Code leaves it: the identity in .claude.json, the token in its item."""
+        cfg = self.cdir / ".claude.json"
+        data = json.loads(cfg.read_text()) if cfg.exists() else {"numStartups": 7, "projects": {}}
+        data["oauthAccount"] = acct
+        cfg.write_text(json.dumps(data))
+        blob = json.dumps({"claudeAiOauth": oauth, **(other if other is not None else MCP)})
+        items = [i for i in self.items() if i["s"] != self.service] + [{"s": self.service, "a": "me", "p": blob}]
+        self.keychain.write_text(json.dumps(items))
+        self.claude_json = {"loggedIn": True, "email": acct["emailAddress"]}
+
+    def live_oauth(self):
+        return json.loads(self.item(self.service))["claudeAiOauth"]
+
+    def identity(self):
+        return json.loads((self.cdir / ".claude.json").read_text())["oauthAccount"]
+
+    def both_saved(self):
+        """A saved by a card, then the owner signs in to B in the folder and a card saves B and offers A."""
+        self.post()
+        self.sign_in(ACCT_B, OAUTH_B)
+        self.post()
+        return self.fake.cards()[-1]
+
+    def tearDown(self):
+        # Nothing secret in any file but the fake keychain, nor on any argv `security` was given.
+        for path in [*self.ws.rglob("*"), *self.cdir.rglob("*")]:
+            if path.is_file():
+                text = path.read_text(errors="replace")
+                self.assertFalse([t for t in (SECRET_A, SECRET_B, SECRET_C) if t in text], path)
+        argv = self.security_log.read_text() if self.security_log.exists() else ""
+        self.assertFalse([t for t in (SECRET_A, SECRET_B, SECRET_C, SECRET_A.encode().hex()[:24]) if t in argv])
+        super().tearDown()
+
+    def test_post_saves_the_sign_in_only_in_the_keychain_and_a_private_index(self):
+        rc, _ = self.post()
+        self.assertEqual(rc, 0)
+        key = hashlib.sha256("\0".join([ACCT_A["accountUuid"], ACCT_A["organizationUuid"],
+                                        ACCT_A["emailAddress"]]).encode()).hexdigest()[:16]
+        self.assertEqual(json.loads(self.item(acc.signins.SAVED_SERVICE, key)), OAUTH_A)  # the token only, no MCP
+        index = self.ws / "state" / "claude-signins.json"
+        self.assertEqual(stat.S_IMODE(index.stat().st_mode), 0o600)
+        entry = json.loads(index.read_text())["accounts"][key]
+        self.assertEqual((entry["label"], entry["account"]), ("alice@example.com · Acme", ACCT_A))
+        self.assertFalse(any("-w" in json.loads(line) and json.loads(line)[0] == "add-generic-password"
+                             for line in self.security_log.read_text().splitlines()))
+
+    def test_the_menu_lists_saved_accounts_with_use_forget_and_add_and_no_ids(self):
+        card = self.both_saved()
+        self.assertIsNone(ac.problem(card))
+        rows = card["groups"][0]["rows"]
+        menu = account_menu(card)
+        self.assertEqual([(i["label"], i.get("disabled", False)) for i in menu],
+                         [("bob@work.io (current)", True), ("alice@example.com · Acme", False), ("Add account…", False)])
+        self.assertEqual(menu[1]["reply"], "Use alice@example.com · Acme")
+        forget = rows[2]["actions"][0]["items"]
+        self.assertEqual(rows[2]["title"], "Saved")
+        self.assertEqual([(i["label"], bool(i.get("confirm"))) for i in forget], [("Forget alice@example.com · Acme", True)])
+        self.assertIn("sessions move to it on their next request, with no restart", card["text"])
+        shown = json.dumps([card["text"], [i["label"] for i in menu + forget], [r.get("subtitle") for r in rows]])
+        for ident in ("11111111", "22222222", "33333333", "44444444", "org "):
+            self.assertNotIn(ident, shown)
+
+    def test_use_switches_the_folders_item_and_identity_with_no_restart(self):
+        self.both_saved()
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual((rc, out["status"]), (0, "done"))
+        self.assertEqual(out["say"], "Switched to alice@example.com · Acme. Sessions move on their next request, "
+                                     "within about a minute.")
+        self.assertNotIn("restart", out["say"].lower())
+        self.assertEqual(self.live_oauth(), OAUTH_A)
+        self.assertEqual(json.loads(self.item(self.service))["mcpOAuth"], MCP["mcpOAuth"])  # the rest kept
+        self.assertEqual([i["a"] for i in self.items() if i["s"] == self.service], ["me"])  # updated in place
+        self.assertEqual(self.identity(), ACCT_A)
+        self.assertEqual(json.loads((self.cdir / ".claude.json").read_text())["numStartups"], 7)
+        self.assertEqual((self.launch.calls, self.restarts), ([], []))
+        self.assertEqual(self.fake.cards()[-1]["text"], out["say"])
+
+    def test_a_switch_can_always_be_undone(self):
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t1")
+        self.post()
+        rc, out = self.tap("Use bob@work.io", event=f"$card{len(self.fake.calls)}", source_message_id="$t2")
+        self.assertEqual((rc, out["status"]), (0, "done"))
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B))
+
+    def test_the_previous_sign_in_is_saved_before_it_is_replaced(self):
+        self.both_saved()
+        self.sign_in(ACCT_B, dict(OAUTH_B, accessToken=SECRET_B + "-refreshed"))  # refreshed since the card
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        kb = acc.signins.account_digest(ACCT_B)
+        self.assertEqual(json.loads(self.item(acc.signins.SAVED_SERVICE, kb))["accessToken"], SECRET_B + "-refreshed")
+
+    def test_a_plain_text_sign_in_file_refuses_the_switch_and_is_never_touched(self):
+        self.both_saved()
+        creds = self.cdir / ".credentials.json"
+        creds.write_text("{}")
+        before = (self.item(self.service), (self.cdir / ".claude.json").read_text())
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual((rc, out["say"]), (1, acc.signins.CREDENTIALS_BLOCK))
+        self.assertEqual((self.item(self.service), (self.cdir / ".claude.json").read_text()), before)
+        self.assertEqual(creds.read_text(), "{}")
+        self.post()
+        self.assertIn(acc.signins.CREDENTIALS_BLOCK, self.fake.cards()[-1]["text"])
+
+    def test_forget_removes_the_item_and_entry_and_never_the_account_in_use(self):
+        self.both_saved()
+        ka, kb = acc.signins.account_digest(ACCT_A), acc.signins.account_digest(ACCT_B)
+        rc, out = self.tap("Forget alice@example.com · Acme", event="$card2")
+        self.assertEqual((rc, out["say"]), (0, "Forgot alice@example.com · Acme. It is no longer saved on this computer."))
+        self.assertIsNone(self.item(acc.signins.SAVED_SERVICE, ka))
+        self.assertEqual([s["key"] for s in acc.signins.saved(self.ws, self.cdir)], [kb])
+        ok, words = acc.signins.forget(self.ws, self.cdir, kb)
+        self.assertEqual((ok, words), (False, "bob@work.io is the account in use, so I kept it."))
+        self.assertIsNotNone(self.item(acc.signins.SAVED_SERVICE, kb))
+
+    def test_a_sign_in_too_large_to_write_safely_changes_nothing(self):
+        self.both_saved()
+        big = {"mcpOAuth": {"s": "x" * 3000}}   # the merged record would not fit one `security -i` line
+        self.sign_in(ACCT_B, OAUTH_B, other=big)
+        before = self.item(self.service)
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual(rc, 1)
+        self.assertIn("Nothing changed.", out["say"])
+        self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
+
+    def test_a_write_that_does_not_read_back_is_reported_and_changes_nothing(self):
+        self.both_saved()
+        before = self.item(self.service)
+        Path(str(self.keychain) + ".frozen").write_text(self.service + "\n")
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out["say"], "Couldn't switch to alice@example.com · Acme: the sign-in could not be written "
+                                     "(it did not read back). Nothing changed.")
+        self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
+
+    def test_a_key_forgotten_since_the_card_changes_nothing(self):
+        self.both_saved()
+        before = self.item(self.service)
+        # An offered key forgotten since: gone, nothing written.
+        acc.signins.forget(self.ws, self.cdir, acc.signins.account_digest(ACCT_A))
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual((rc, out["say"]), (2, acc.GONE))
+        self.assertEqual(self.item(self.service), before)
+
+    def test_a_desktop_watching_the_folder_keeps_its_own_path_and_no_keychain_is_read(self):
+        (self.cdir / acc.CONSUMER).write_text(json.dumps(live()))
+        self.post()
+        self.assertFalse(self.security_log.exists())
+        self.assertFalse((self.ws / "state" / "claude-signins.json").exists())
+        self.assertNotIn("Forget", json.dumps(self.fake.cards()[0]))
+
+    def test_labels_never_show_an_id(self):
+        self.assertEqual(acc.signins.label_of(ACCT_B), "bob@work.io")
+        self.assertEqual(acc.signins.label_of({"accountUuid": "u", "organizationUuid": "o"}), "Claude account")
 
 
 class Identity(unittest.TestCase):

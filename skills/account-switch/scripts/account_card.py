@@ -33,8 +33,14 @@ ahead; ag2space-cinny-desktop#1348, #1351), the menu lists the desktop's
 saved Claude accounts (`<app support>/accounts/claude/index.json`, key → label) and a "Use" pick leaves
 the request `.ag2-switch-request.json` ({"v":2,"key","nonce","at","target":"core"}, 0600, created
 exclusively) there; a detached `await-core` tells the desktop's answer (`.ag2-switch-result-<nonce>.json`)
-after the core's restart, and withdraws a request the desktop has not claimed within 90 s. Without that
-marker the menu offers only "Add account…".
+after the core's restart, and withdraws a request the desktop has not claimed within 90 s.
+
+Without that marker (a self-run core) the core keeps its own sign-ins in this computer's Keychain
+(claude_signins.py beside this file): `post` saves the folder's current sign-in, the menu lists the saved
+ones ("Use", the account in use marked) and a "Saved" row's "Forget" menu (never the account in use), and a
+"Use" pick is made at once, no restart: the current sign-in is saved first, the saved one is written into
+the folder's Claude Code Keychain item and verified, and `.claude.json` `oauthAccount` takes its identity.
+Running sessions pick it up on their next request. A folder with a `.credentials.json` is refused, untouched.
 
 "Add another account" never signs in from chat: it points the owner to Settings → Connections →
 the Sutando core's row → "Switch account", where the sign-in terminal takes the code in the app's
@@ -77,11 +83,13 @@ from typing import Optional
 
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parents[2]
-for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts"), str(_REPO / "packages" / "ag2-sparrow")):
+for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts"), str(_REPO / "packages" / "ag2-sparrow"),
+           str(_HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
 
@@ -136,7 +144,10 @@ ACTED = "I already acted on that tap. Ask me for the account card again to switc
 # admit()'s answer when the attempt on record had lost its worker: that record is replaced.
 RECOVERED = "recovered"
 STOPPED = "The previous switch stopped before it finished."
-NOT_CODEX = "Saved accounts are kept only for a core on Codex. Add the account in Settings instead."
+FORGET, FORGET_ROW = "forget-", "Saved"
+LOCAL_PICK = " Pick an account to switch to; sessions move to it on their next request, with no restart."
+LOCAL_NONE = (" No other account is saved on this computer yet. The account in use is saved each time you ask "
+              "for this card.")
 # A Claude core switched by the desktop (ag2space-cinny-desktop#1348): its files in the core's Claude folder.
 CONSUMER, REQUEST = ".ag2-switch-consumer.json", ".ag2-switch-request.json"
 CLAIMED, RESULT = ".ag2-switch-claimed-%s.json", ".ag2-switch-result-%s.json"
@@ -564,8 +575,8 @@ def listed(cur: dict, others: list, signed_out: bool = False) -> tuple:
     """(the account in use is an item, the other saved accounts that are items, how many are left out).
     The menu holds MENU_ITEMS: "Add account…", the account in use when its saved key is known and its
     login was not refused, then the others by label as many as fit."""
-    if cur.get("remote"):
-        in_use = bool(cur["signed_in"] and cur.get("shown") and not signed_out)
+    if cur.get("remote") or cur.get("local"):
+        in_use = bool(cur["signed_in"] and cur.get("shown") and not signed_out and (cur.get("remote") or cur["key"]))
     else:
         in_use = bool(cur["runtime"] == "codex" and cur.get("key") and not signed_out)
     room = MENU_ITEMS - 1 - int(in_use)
@@ -606,11 +617,27 @@ def choice_rows(cur: dict, others: list, names: dict, signed_out: bool = False, 
     unsigned = signed_out or (cur["signed_in"] is False and not retry)
     who = "Not signed in" if unsigned else (cur["shown"] or "Unknown")
     on = dict(RUNTIMES)[cur["runtime"]]
-    return [{"rows": [
+    rows = [
         ac.row(ACCOUNT_ROW, subtitle=who, actions=[ac.button(MENU_LABEL, "menu",
                                                              items=account_items(cur, others, names, signed_out))]),
         ac.row(RUNTIME_ROW, subtitle=on, actions=[ac.button(MENU_LABEL, "menu", items=runtime_items(cur["runtime"]))]),
-    ]}]
+    ]
+    if cur.get("local") and others:
+        rows.append(ac.row(FORGET_ROW, subtitle=f"{len(others) + 1} on this computer",
+                           actions=[ac.button("Forget", "menu", items=forget_items(listed(cur, others, signed_out)[1],
+                                                                                  names))]))
+    return [{"rows": rows}]
+
+
+def forget_items(others: list, names: dict) -> list:
+    """A self-run Claude core's "Forget" menu: each saved account but the one in use, asked to confirm first."""
+    items = []
+    for s in others:
+        name = names.get(s["key"]) or masked_label(s["label"])
+        items.append(ac.button(_fit("Forget " + name, ""), "reply", reply=("Forget " + name)[: ac.LIMITS["reply"]],
+                               command=ac.reply(KIND, TARGET, FORGET + s["key"]),
+                               confirm=f"Forget {name}? Using it again needs a new sign-in."[: ac.LIMITS["confirm"]]))
+    return items
 
 
 def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "", retry: bool = False,
@@ -629,7 +656,12 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
                              command=ac.reply(KIND, TARGET, ADD)))
     if signed_out:
         lead = lead or SIGNED_OUT
-    if cur["runtime"] == "codex" or cur.get("remote"):
+    if cur.get("local"):
+        _, _, left = listed(cur, others, signed_out)
+        more = (" " + signins.CREDENTIALS_BLOCK) if cur.get("blocked") else (LOCAL_PICK if others else LOCAL_NONE)
+        if left:
+            more += f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here."
+    elif cur["runtime"] == "codex" or cur.get("remote"):
         _, _, left = listed(cur, others, signed_out)
         more = (" Pick an account to switch to; the core restarts on it." if others else
                 " No other account is saved on this computer yet.")
@@ -738,9 +770,15 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
             save_current(store, _live_auth(codex_home()))
         except (OSError, codex_account.NoHome):
             pass  # the card still names the account; only the copy for switching back is missing
-    if rt == "claude" and core_consumer(claude_core_dir()):
+    cdir = claude_core_dir() if rt == "claude" else None
+    if rt == "claude" and core_consumer(cdir):
         every = claude_saved(cur["shown"] if cur["signed_in"] else "")
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
+    elif cdir is not None:
+        # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
+        signins.save_current(ws, cdir)
+        every = signins.saved(ws, cdir)
+        cur = dict(cur, local=True, key=signins.current_key(cdir), blocked=signins.blocked(cdir))
     else:
         every = saved(store, cur["key"])
     others = [s for s in every if not s["current"]]
@@ -934,8 +972,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if runtime() != "codex":
         cdir = claude_core_dir()
         if not core_consumer(cdir):
-            audit(ws, headers, key, "refused:not_codex", t)
-            return _emit({"status": "refused", "say": NOT_CODEX}, 2)
+            return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now)
         return claude_pick(ws, headers, verb, cdir, t, core=core, execute=execute, popen=popen, run=run)
     store = store_dir()
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or store is None:
@@ -982,6 +1019,54 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     out = {"status": "started", "attempt": attempt, "pid": pid, "say": say}
     out.update({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})
     return _emit(out)
+
+
+# ── a self-run Claude core's pick, switched here through the Keychain ──────────────────────────────
+
+def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: float, *, core=None, execute=None,
+               now=time.time) -> int:
+    """A "Use" or "Forget" tap on a Claude core no desktop switches: done here at once, no restart, and
+    its outcome posted under the card."""
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    forgetting = verb.startswith(FORGET)
+    key = verb[len(FORGET):] if forgetting else verb
+    every = signins.saved(ws, cdir) if cdir is not None else []
+    names = shown_names(every)
+    audit_key = key if KEY_RE.fullmatch(key) else "-"
+    if cdir is None or not KEY_RE.fullmatch(key) or key not in offered_keys(ws, event) or key not in names:
+        audit(ws, headers, audit_key, "refused:gone", t)
+        return _emit({"status": "refused", "say": GONE}, 2)
+    if not forgetting and any(s["current"] and s["key"] == key for s in every):
+        audit(ws, headers, audit_key, "already_using", t)
+        return _emit({"status": "say", "say": f"Already using {names[key]} — nothing to change."})
+    tap = str(headers.get("source_message_id") or "")
+    try:
+        if tap and not take_tap(ws, tap, t):
+            audit(ws, headers, audit_key, "refused:tap_acted_on", t)
+            return _emit({"status": "say", "say": ACTED})
+    except OSError as e:
+        audit(ws, headers, audit_key, "failed", t)
+        return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
+                      "why": type(e).__name__}, 1)
+    if forgetting:
+        ok, words = signins.forget(ws, cdir, key)
+        outcome, state, status = ("forgot" if ok else "refused:forget"), ("done" if ok else "error"), \
+            ("Forgotten" if ok else "Kept")
+    else:
+        ok, words = signins.switch(ws, cdir, key)
+        if ok:
+            signins.save_current(ws, cdir)
+        outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \
+            ("Switched" if ok else "Not switched")
+    if not ok:
+        release_tap(ws, tap)
+    audit(ws, headers, audit_key, outcome, t)
+    body, card = notice_card(state, status, words)
+    op = f"account-card:local:{ac.send_key(room, tap, now)}"
+    posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+    out = {"status": "done" if ok else "refused", "say": words}
+    out.update({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})
+    return _emit(out, 0 if ok else 1)
 
 
 # ── a Claude core's pick, switched by the desktop ─────────────────────────────────────────────────
@@ -1400,9 +1485,11 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
+    cdir = claude_core_dir() if rt == "claude" else None
+    every = signins.saved(ws, cdir) if cdir is not None and not core_consumer(cdir) else saved(store, cur["key"])
     return _emit({**cur, "words": in_use_words(cur),
                   "saved": [{"key": s["key"], "label": masked_label(s["label"]), "current": s["current"]}
-                            for s in saved(store, cur["key"])]})
+                            for s in every]})
 
 
 if __name__ == "__main__":
