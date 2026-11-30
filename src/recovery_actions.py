@@ -445,9 +445,8 @@ def _tap_revision(data: Dict) -> Optional[int]:
 
 def _is_tap(req, data: Dict) -> bool:
     """Whether `data` is the tap `req` accepted: the same card revision, not only the same button.
-    A card accepted before the revision was recorded, or a tap naming none, is not told apart."""
-    rev = _tap_revision(data)
-    return req.accepted_revision is None or rev is None or rev == req.accepted_revision
+    A card accepted before the revision was recorded is not told apart; a tap naming none is not it."""
+    return req.accepted_revision is None or _tap_revision(data) == req.accepted_revision
 
 
 def _asked_at(req) -> int:
@@ -588,6 +587,7 @@ def verify_step(manager, workspace: Path, session: str, blocked: bool, now: Opti
                 _restart_failed(manager, workspace, r.id, check, done, at)
                 edited.append(r.id)
                 continue
+            _settled(workspace, r.id)
             if "receipt" not in subject:
                 # The restart answered done: the card's receipt says so now, whatever is seen next.
                 with manager.store.locked():
@@ -628,6 +628,7 @@ def verify_step(manager, workspace: Path, session: str, blocked: bool, now: Opti
             cur.revision += 1
             cur.updated_at = time.time()
             manager.store.save(cur)
+        _settled(workspace, r.id)
         if blocked:
             _supersede(manager, r.id, line)
         edited.append(r.id)
@@ -666,7 +667,8 @@ def _fallback_restart(manager, workspace: Path, req, check: Dict, target: Target
               PATH_FIELD: PATH_FALLBACK}
     recovery.write_receipt(workspace, recovery.receipt(req.id, str(prior.get("incident") or incident_for(req)),
                                                        aid, outcome, line, now, fields,
-                                                       prior.get(recovery.TAP_REVISION)))
+                                                       prior.get(recovery.TAP_REVISION),
+                                                       {"detached": key, "reinstate": target.hold_key()}))
     audit(workspace, {"at": int(now), "hitl_id": req.id, "action_id": aid, "outcome": outcome,
                       "session": target.session, "seat": target.seat or "", PATH_FIELD: PATH_FALLBACK})
     if ok:
@@ -726,20 +728,35 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
     reason, line = _words(req, reason), _words(req, line)
     fields = dict(fields)
     check = fields.pop(VERIFY_FIELD, None)
-    body = recovery.receipt(hitl_id, incident, aid, outcome, reason, now, fields, _tap_revision(data) or 0)
+    if outcome == "done" and req is not None and not target.seat:
+        check = dict(check or {}, **_resume_check(target.workspace, req))
+    # One atomic file: the outcome, its tap, and what is still to be checked before it is final.
+    body = recovery.receipt(hitl_id, incident, aid, outcome, reason, now, fields, _tap_revision(data),
+                            _pending(check))
     other = req is not None and _not_its_tap(req, data)
     if not other:
-        recovery.write_receipt(target.workspace, body)  # one atomic file: the outcome and its tap
+        recovery.write_receipt(target.workspace, body)
     entry = {"at": int(now), "hitl_id": hitl_id, "action_id": aid, "outcome": outcome,
              "sender": str(data.get("sender") or ""), "session": target.session, "seat": target.seat or ""}
     if fields.get(PATH_FIELD):
         entry[PATH_FIELD] = fields[PATH_FIELD]
     audit(target.workspace, entry)
-    if outcome == "done" and req is not None and not target.seat:
-        check = dict(check or {}, **_resume_check(target.workspace, req))
     if req is not None and card and not other:
         _show(manager, req, aid, outcome, line, now, check, close)
     return body
+
+
+def _pending(check: Optional[Dict]) -> Optional[Dict]:
+    """The part of a done action's check its receipt keeps: only an action finishing elsewhere (a
+    detached restart, or a worker's Escape owed its restart) is still pending once its receipt is saved."""
+    return dict(check) if check and (check.get("detached") or check.get("fallback")) else None
+
+
+def _settled(workspace: Path, req_id: str) -> None:
+    """The pending action's result is known: its receipt stops saying so (same body otherwise)."""
+    got = recovery.read_receipt(workspace, req_id)
+    if got is not None and recovery.PENDING in got:
+        recovery.write_receipt(workspace, {k: v for k, v in got.items() if k != recovery.PENDING})
 
 
 def _show(manager, req, aid: str, outcome: str, line: str, now: float, check: Optional[Dict],
@@ -776,16 +793,19 @@ _KEPT_WORDS = ((NEW_CARD, "If it is still blocked, this card shows what you can 
                (ORPHANED, "The tap did not reach this Mac; tap again on this card."))
 #: On a kept card: its revision when it last asked again; a tap made before it is an earlier tap.
 ASKED_AT = "asked_at"
+#: When that was (epoch): a receipt naming no tap is told from an earlier tap's by its time.
+ASKED_TIME = "asked_time"
 
 
 def _receipt_of(workspace: Path, req, aid, revision: Optional[int]) -> Optional[Dict]:
     """The receipt of one tap of `req` (button, revision the tap answered), else None. A receipt
-    names its tap itself; one that names none (older format) is the card's, unless it asked again since."""
+    names its tap itself; one that names none is the card's unless the card asked again after it."""
     got = recovery.read_receipt(workspace, req.id)
     if got is None:
         return None
     if recovery.TAP_REVISION not in got:
-        return None if (req.subject or {}).get(ASKED_AT) else got
+        asked = (req.subject or {}).get(ASKED_TIME)
+        return got if not asked or float(got.get("at") or 0) > float(asked) else None
     named = got[recovery.TAP_REVISION]
     if got.get("action_id") != aid or not isinstance(named, int):
         return None
@@ -831,7 +851,7 @@ def ask_again(manager, req_id: str, said: Optional[str] = None) -> bool:
         elif note:
             req.message = f"{req.message}\n\n{note}"
         req.subject = {**{k: v for k, v in (req.subject or {}).items() if k not in _TAP_FIELDS},
-                       REREAD: note, ASKED_AT: req.revision}
+                       REREAD: note, ASKED_AT: req.revision, ASKED_TIME: time.time()}
 
     return manager.reopen(req_id, patch) is not None
 
@@ -989,6 +1009,8 @@ def _interrupted(manager, target: Target, claimed: Path, now: float) -> List[Dic
 
 #: A done tap whose card was not written before the monitor stopped: said from its receipt.
 DONE_BEFORE_STOP = "This was done before I was interrupted."
+#: The same for an action that finishes elsewhere: started, its result still to be checked.
+STARTED_BEFORE_STOP = "This was started before I was interrupted; checking that it is working again."
 
 
 def _show_receipt(manager, target: Target, data: Dict, now: float) -> None:
@@ -1002,8 +1024,10 @@ def _show_receipt(manager, target: Target, data: Dict, now: float) -> None:
     if got is None:
         return
     outcome = str(got.get("outcome"))
-    line = _words(req, got.get("reason")) or DONE_BEFORE_STOP
-    _show(manager, req, str(req.chosen_action), outcome, line, now, None)
+    check = got.get(recovery.PENDING) if isinstance(got.get(recovery.PENDING), dict) else None
+    # A pending receipt is only started: the card stays provisional and verify_step checks the rest.
+    line = _words(req, got.get("reason")) or (STARTED_BEFORE_STOP if check else DONE_BEFORE_STOP)
+    _show(manager, req, str(req.chosen_action), outcome, line, now, check)
 
 
 def _orphans(manager, target: Target, now: float) -> List[Dict]:

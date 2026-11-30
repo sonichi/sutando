@@ -549,8 +549,7 @@ class Executor(Base):
                   (recovery.recovery_dir(self.ws) / RA.AUDIT_FILE).read_text()]
         for text in stored:
             self.assertNotIn(SECRET, text)
-        self.assertEqual(sorted(k for k in receipt if k != recovery.TAP_REVISION),
-                         sorted(json.loads((CONTRACTS / "receipt.json").read_text())))
+        self.assertEqual(sorted(receipt), sorted(json.loads((CONTRACTS / "receipt.tap.json").read_text())))
 
     def test_retry_lifts_a_hold(self):
         now = time.time()
@@ -1726,7 +1725,10 @@ class Contract(Base):
         self.assertEqual({k: body[k] for k in wire}, wire)
 
     def test_receipt_writer_produces_the_fixture(self):
-        fixture = json.loads((CONTRACTS / "receipt.json").read_text())
+        fixture = json.loads((CONTRACTS / "receipt.tap.json").read_text())  # the shape written today
+        legacy = json.loads((CONTRACTS / "receipt.json").read_text())
+        self.assertEqual({k: v for k, v in fixture.items() if k != recovery.TAP_REVISION}, legacy,
+                         "the legacy body plus the one optional field")
         req = self.card()
         self.click(req, fixture["action_id"])
         [handoff] = list(recovery.actions_dir(self.ws).glob("*.json"))

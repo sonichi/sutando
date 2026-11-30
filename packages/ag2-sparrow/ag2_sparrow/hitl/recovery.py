@@ -162,19 +162,25 @@ def event_time(event: Dict[str, Any]) -> Optional[float]:
 
 #: Optional receipt field: the card revision the tap answered. With `action_id` it names the tap.
 TAP_REVISION = "tap_revision"
+#: Optional receipt field on a `done` receipt: the action was started and its result is not known
+#: yet (a restart finishing in a detached child). Holds what the executor needs to check it.
+PENDING = "pending"
 
 
 def receipt(hitl_id: str, incident: str, aid: str, outcome: str, reason: Optional[str],
             at: float, recovery: Optional[Dict[str, Any]] = None,
-            tap_revision: Optional[int] = None) -> Dict[str, Any]:
+            tap_revision: Optional[int] = None, pending: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A C3 receipt; `reason` is one plain sentence for the owner, None when done needs none.
-    `tap_revision`, when known, is written in the same file, so a receipt names its own tap."""
+    `tap_revision`, when known, is written in the same file, so a receipt names its own tap.
+    `pending` marks a done receipt as started only, its result still to be checked."""
     if outcome not in OUTCOMES:
         raise ValueError(f"unknown outcome: {outcome!r}")
     body = {"v": RECEIPT_VERSION, "hitl_id": hitl_id, "incident": incident, "action_id": aid,
             "outcome": outcome, "reason": reason, "at": int(at), "recovery": dict(recovery or {})}
     if isinstance(tap_revision, int) and not isinstance(tap_revision, bool):
         body[TAP_REVISION] = tap_revision
+    if pending and outcome == "done":
+        body[PENDING] = dict(pending)
     return body
 
 

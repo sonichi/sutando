@@ -183,16 +183,28 @@ hand-off runs only when its revision is the one the card accepted. A hand-off of
 never run and never changes the card or its receipt; it adds one `stale` audit line.
 
 A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
-card revision the tap answered (0 when the tap named none), written in the receipt's one atomic
-file. The receipt an earlier tap left therefore never makes a newer tap look answered, and a
-monitor that stopped right after saving a receipt finds, on restart, a receipt that says whose it
-is: the action is not run again, the receipt is not replaced by a failure, and the card takes the
-receipt's outcome ("This was done before I was interrupted." when a done receipt has no sentence).
-A receipt with no `tap_revision` (written before this field) is read as before, as its card's
-receipt, unless that card has asked again since. A card that records no accepted revision (a
-reply handler still on older code) is held to the same rule by the revision it last asked again
-at: a hand-off made before that is never run, and a receipt named since then is its tap's. `contracts/core_recovery.v1/receipt.json` is
-unchanged: the field is optional, and a reader that does not know it ignores it. When the limit leaves the pane the card
+card revision the tap answered, written in the receipt's one atomic file (left out when the
+hand-off named no revision). The receipt an earlier tap left therefore never makes a newer tap look
+answered, and a monitor that stopped right after saving a receipt finds, on restart, a receipt
+that says whose it is: the action is not run again, the receipt is not replaced by a failure, and
+the card takes the receipt's outcome ("This was done before I was interrupted." when a done
+receipt has no sentence). A receipt with no `tap_revision` is read as before, as its card's
+receipt, unless the card asked again after it was written. A card that records no accepted
+revision (a reply handler still on older code) is held to the same rule by the revision it last
+asked again at: a hand-off made before that is never run.
+
+An action that finishes in a detached child (Restart core, Switch runtime, Retry now on a live
+core, a worker's restart, and a worker's Escape while its restart is still owed) is only started
+when its receipt is saved. That receipt is `done` with the optional object `pending`: what the
+executor still has to check (the detached action's key, the hold to put back, the fallback owed).
+The card shows no result while `pending` stands. Once the child's result is seen, the receipt is
+rewritten without `pending`: unchanged when it succeeded, `failed` with its sentence when it did
+not, and the same card says which. A monitor that stopped after saving a pending receipt takes
+the check back up from the receipt on restart ("This was started before I was interrupted;
+checking that it is working again."), never runs the action again and never shows it as done
+before the child answers.
+
+When the limit leaves the pane the card
 closes as any other does, with its one "Cleared" notice. Cards that are not usage-limit cards
 (an unread prompt, the relaunch-hold card) still close after a tap that did not take and are
 replaced by a fresh card.
@@ -223,7 +235,11 @@ of the record the broker accepted, so a live run can see the record leave the Ma
 ## Contract fixtures
 
 `contracts/core_recovery.v1/{heartbeat,heartbeat.codex,action,receipt}.json` are literal bodies, copied
-byte-identical into the backend and the clients. The engine copy is the source of truth; the tests
+byte-identical into the backend and the clients. `receipt.json` is the receipt as first
+contracted and stays byte-identical; a reader must still accept it. `receipt.tap.json` is the
+shape written today (the same body plus `tap_revision`), and `receipt.pending.json` is a started
+detached action (plus `pending`). Both fields are optional, and a reader that does not know them
+must ignore them. The engine copy is the source of truth; the tests
 assert the writer produces both heartbeat fixtures' `health.recovery` block, the HITL wire parses
 `action.json`, and `receipt.json` uses the shared vocabulary.
 

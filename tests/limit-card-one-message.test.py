@@ -403,6 +403,18 @@ class TapIdentity(Harness):
         [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
         self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
 
+    def test_a_hand_off_naming_no_revision_is_not_the_cards_tap(self):
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        self.tap(card, "retry_now")
+        [path] = list(recovery.actions_dir(self.ws).glob("*.json"))
+        real = json.loads(path.read_text())
+        self.assertIsInstance(real["expected_revision"], int, "the reply handler always names it")
+        path.write_text(json.dumps({k: v for k, v in real.items() if k != "expected_revision"}))
+        owed = []
+        [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+        self.assertEqual((receipt["outcome"], owed), ("stale", []))
+
     def test_an_outcome_for_a_tap_the_card_has_left_is_not_written_on_it(self):
         card, _ = self.tick(**self.SCREEN)
         self.project()
@@ -537,6 +549,36 @@ class ReceiptNamesItsTap(Harness):
         [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
         self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
 
+    def test_a_hand_off_naming_no_revision_leaves_the_field_out_and_survives_a_stop(self):
+        card = self.second_tap("retry_now")  # the card has asked again once already
+        with self.mgr.store.locked():        # a reply handler on older code records no revision
+            cur = self.mgr.get(card.id)
+            cur.accepted_revision = None
+            self.mgr.store.save(cur)
+        [path] = list(recovery.actions_dir(self.ws).glob("*.json"))
+        path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text()).items()
+                                    if k != "expected_revision"}))
+        later = time.time() + 5
+        real = recovery.write_receipt
+
+        def write_then_stop(workspace, body):
+            real(workspace, body)
+            raise Stopped()
+        owed = []
+        with mock.patch.object(recovery, "write_receipt", write_then_stop), self.assertRaises(Stopped):
+            RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), now=later, follow_ups=owed)
+        saved = recovery.read_receipt(self.ws, card.id)
+        self.assertEqual((saved["outcome"], owed), ("done", [RA.CONTINUE]))
+        self.assertNotIn(recovery.TAP_REVISION, saved, "no revision named: the field is left out, never 0")
+        for _ in range(2):
+            self.assertEqual(RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), now=later + 1,
+                                            follow_ups=owed), [], "the saved outcome was reported as a failure")
+        self.assertEqual(recovery.read_receipt(self.ws, card.id), saved, "the outcome is not overwritten")
+        self.assertEqual(owed, [RA.CONTINUE])
+        shown = self.mgr.get(card.id)
+        self.assertEqual(shown.message.count(RA.DONE_BEFORE_STOP), 1)
+        self.assertNotIn("interrupted while doing this", shown.message)
+
     def test_a_leftover_claim_is_only_shown_on_the_tap_it_belongs_to(self):
         card = self.second_tap("retry_now")
         target = self.seat_target()
@@ -545,6 +587,120 @@ class ReceiptNamesItsTap(Harness):
         data = {"hitl_id": card.id, "action_id": "retry_now", "expected_revision": card.accepted_revision}
         RA._show_receipt(self.mgr, target, data, time.time())  # the first tap's receipt is not this tap's
         self.assertEqual(self.mgr.get(card.id).message, card.message)
+
+
+class DetachedRestartAfterAStop(S.Base):
+    """A restart finishes in a detached child, so its receipt is only "started": it carries what is
+    still to be checked (`pending`). A monitor that stops right after saving it keeps checking the
+    child on restart and ends the card on the child's real result, never on "done" by default."""
+
+    def started_then_stopped(self):
+        card = self.card()
+        self.click(card, "restart_core")
+        real = recovery.write_receipt
+
+        def write_then_stop(workspace, body):
+            real(workspace, body)
+            raise Stopped()
+        with mock.patch.object(recovery, "write_receipt", write_then_stop), self.assertRaises(Stopped):
+            self.run_pending(S.Run())
+        saved = recovery.read_receipt(self.ws, card.id)
+        self.assertEqual((saved["outcome"], saved["recovery"]["state"]), ("done", "starting"))
+        self.assertEqual(saved[recovery.PENDING]["detached"], self.spawned.key(), "the receipt says: started only")
+        return card
+
+    def back_up(self, card):
+        """The monitor's first tick after the stop: nothing is run or reported again."""
+        self.assertEqual(self.run_pending(S.Run()), [])
+        self.assertEqual(len(self.spawned.calls), 1, "the restart was started again")
+        shown = self.mgr.get(card.id)
+        self.assertEqual(shown.message.count(RA.STARTED_BEFORE_STOP), 1)
+        self.assertNotIn("receipt", shown.subject, "a restart whose child has not answered is not shown as done")
+        self.assertEqual(shown.subject["verify"]["detached"], self.spawned.key(), "the child is still checked")
+        self.assertNotIn(RA.DONE_BEFORE_STOP, shown.message)
+        return shown
+
+    def test_the_child_fails_and_the_card_ends_on_that_failure_once(self):
+        card = self.started_then_stopped()
+        self.answer(S.detached_action.FAILED, rc=1)
+        self.back_up(card)
+        self.assertEqual(RA.verify_step(self.mgr, self.ws, S.CORE, blocked=True), [card.id])
+        self.assertEqual(RA.verify_step(self.mgr, self.ws, S.CORE, blocked=True), [], "said once")
+        ended = self.mgr.get(card.id)
+        self.assertEqual(ended.message.count("The restart did not complete (exit 1)."), 1)
+        self.assertEqual(ended.status, "pending", "the same limit card, open for the next tap")
+        self.assertNotIn("✓ Done.", S.fallback_body(ended))
+        final = recovery.read_receipt(self.ws, card.id)
+        self.assertEqual(final["outcome"], "failed")
+        self.assertNotIn(recovery.PENDING, final)
+        self.assertEqual(len(self.spawned.calls), 1, "never run again")
+        self.assertEqual(self.click(ended, "restart_core"), "applied", "and the owner can tap again")
+
+    def test_the_child_succeeds_and_the_card_says_so_once(self):
+        card = self.started_then_stopped()
+        self.answer(S.detached_action.DONE)
+        self.back_up(card)
+        self.assertEqual(RA.verify_step(self.mgr, self.ws, S.CORE, blocked=False, state="running"), [card.id])
+        self.assertEqual(RA.verify_step(self.mgr, self.ws, S.CORE, blocked=False, state="running"), [])
+        ended = self.mgr.get(card.id)
+        self.assertEqual(ended.subject["receipt"]["outcome"], "done")
+        self.assertEqual(ended.message.count(RA.WORKING_AGAIN) + ended.message.count(RA.RESUMED), 1)
+        final = recovery.read_receipt(self.ws, card.id)
+        self.assertEqual(final["outcome"], "done")
+        self.assertNotIn(recovery.PENDING, final, "the result is known: the receipt is final")
+        self.assertEqual(len(self.spawned.calls), 1)
+
+    def test_while_the_child_runs_the_card_stays_provisional(self):
+        card = self.started_then_stopped()
+        self.back_up(card)
+        self.assertEqual(RA.verify_step(self.mgr, self.ws, S.CORE, blocked=True), [])
+        self.assertNotIn("receipt", self.mgr.get(card.id).subject)
+        self.assertIn(recovery.PENDING, recovery.read_receipt(self.ws, card.id))
+
+    def test_the_pending_receipt_is_the_contracts_optional_case(self):
+        fixture = json.loads((S.CONTRACTS / "receipt.pending.json").read_text())
+        legacy = json.loads((S.CONTRACTS / "receipt.json").read_text())
+        self.assertEqual(sorted(set(fixture) - set(legacy)), [recovery.PENDING, recovery.TAP_REVISION],
+                         "only optional fields are added")
+        card = self.started_then_stopped()
+        saved = recovery.read_receipt(self.ws, card.id)
+        self.assertEqual(sorted(saved), sorted(fixture))
+        self.assertEqual(sorted(saved[recovery.PENDING]), sorted(fixture[recovery.PENDING]))
+        self.assertEqual((saved["action_id"], saved["outcome"], saved["recovery"]),
+                         (fixture["action_id"], fixture["outcome"], fixture["recovery"]))
+        self.assertNotIn(recovery.PENDING, recovery.receipt("h", "i", "restart_core", "failed", "x", 1, None, 3,
+                                                            {"detached": "k"}), "only a done receipt is pending")
+
+    def test_a_worker_woken_by_escape_keeps_its_owed_restart_through_a_stop(self):
+        now = time.time()
+        S.core_limit_hold._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "until": now + 3600,
+                                                "started_at": now - 60, "set_at": now - 60,
+                                                "source": S.core_limit_hold.PANE_SOURCE}, S.SEAT_SESSION)
+        card = self.card(kind="turn-rejected", prompt=S.FABLE_REFUSED, seat=S.SEAT)
+        self.click(card, "retry_now")
+        target = RA.Target(self.ws, S.SOCK, S.SEAT_SESSION, seat=S.SEAT, retry_cmd=["pool", "retry", "w1"],
+                           send_key=lambda k: True)
+        real = recovery.write_receipt
+
+        def write_then_stop(workspace, body):
+            real(workspace, body)
+            raise Stopped()
+        with mock.patch.object(recovery, "write_receipt", write_then_stop), self.assertRaises(Stopped):
+            RA.run_pending(self.mgr, target, runner=S.Run(), now=now, follow_ups=[])
+        self.assertIn("fallback", recovery.read_receipt(self.ws, card.id)[recovery.PENDING])
+        self.assertEqual(RA.run_pending(self.mgr, target, runner=S.Run(), now=now + 1, follow_ups=[]), [])
+        run = S.Run()
+        self.assertEqual(RA.verify_step(self.mgr, self.ws, S.SEAT_SESSION, blocked=True, now=now + RA.VERIFY_S + 2,
+                                        target=target, runner=run), [card.id])
+        self.assertEqual(run.calls[0][0], ["pool", "retry", "w1"], "still blocked: the owed restart ran, once")
+        pending = recovery.read_receipt(self.ws, card.id)[recovery.PENDING]
+        self.assertEqual(sorted(pending), ["detached", "reinstate"])
+        S.detached_action.report(self.ws, pending["detached"], S.detached_action.DONE)
+        RA.verify_step(self.mgr, self.ws, S.SEAT_SESSION, blocked=False, now=now + RA.VERIFY_S + 3,
+                       target=target, runner=run)
+        self.assertIn(RA.WORKING_AGAIN, self.mgr.get(card.id).message)
+        self.assertNotIn(recovery.PENDING, recovery.read_receipt(self.ws, card.id))
+        self.assertEqual(len(run.calls), 1)
 
 
 class Reread(S.Base):
