@@ -679,6 +679,21 @@ class ConfigNamesAnotherAccount(_Base):
         hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
         self.assertEqual((hold.get("account"), hold.get("account_unread")), (None, True))
 
+    def test_a_launch_that_read_its_account_keeps_its_limit_on_that_account_after_a_switch(self):
+        """The core's launch read A; a tick reads A, the folder switches to B, a tick reads B, then the
+        limit. As before this change, the limit is A's: held under A, never unread."""
+        cfg = self._folder()
+        a = self.sign_in(cfg, "A")
+        t0 = time.time()
+        clh.record_launch_account(self.ws, a, now=t0)
+        clh.observe_session_switch(self.ws, None, t0 + 1)
+        b = self.sign_in(cfg, "B")
+        clh.observe_session_switch(self.ws, None, t0 + 2)
+        hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 3)
+        self.assertEqual((hold.get("account"), hold.get("account_unread")), (a, None))
+        self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 4, identity=("claude-opus-5-5", a)))
+        self.assertIsNone(clh.binding_hold(self.ws, t0 + 4, identity=("claude-opus-5-5", b)))
+
     def test_the_switch_check_uses_only_this_launchs_baseline(self):
         launch = {"account": None, "at": 1000.0}
         for base_at, want in ((1000.0, True), (900.0, False), (None, False)):
