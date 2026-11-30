@@ -122,6 +122,65 @@ def agy_saved(dirs=None) -> dict:
     return {saved_key(e.lower()): e for e in found if e}
 
 
+AGY_CHANGE_LOCK = "agy-change.lock"     # beside the app's list: held while agy's one sign-in is being changed
+
+
+def agy_change_lock(dirs=None, holder: str = ""):
+    """Take the lock every writer of this Mac user's one agy sign-in holds while it changes it: each
+    Antigravity connector, and the desktop app. An open file descriptor (close it to let go; it is let go if
+    the process dies), or None when someone else holds it. OSError when no app folder has a list to lock beside.
+
+    `holder` (the agent's id) is written into the file. The app lets through only the one request the holder
+    names there while it holds the lock (`agy_change_delegate`), a step of its own change; a name alone lets
+    nothing through, and everyone else is refused."""
+    import fcntl
+    for d in (app_data_dirs("", "", "") if dirs is None else dirs):
+        folder = Path(d).joinpath(*AGY_SEEN).parent
+        if not folder.is_dir():
+            continue
+        fd = os.open(str(folder / AGY_CHANGE_LOCK), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            raise
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, json.dumps({"agent": str(holder or "")}).encode("utf-8"), 0)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+    raise FileNotFoundError("no app folder to lock in")
+
+
+def agy_change_delegate(fd, holder: str, nonce: str = "") -> None:
+    """Name, in the held lock, the one request of the holder's that the app may carry out now (its nonce);
+    with no nonce, none. The permission is the lock holder's and lasts for that request: a request left from
+    an earlier hold of the lock, or written by anyone else, does not match."""
+    body = {"agent": str(holder or "")}
+    if nonce:
+        body["nonce"] = str(nonce)
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, json.dumps(body).encode("utf-8"), 0)
+
+
+def agy_change_unlock(fd) -> None:
+    """Let the lock go. The holder's name is cleared first, while the lock is still held, so nobody who takes
+    it next is read as this agent and no late request of this agent's is let through on a stale name."""
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def agy_switch_marker(dirs=None) -> str:
     """A marker that moves each time the desktop switches agy's sign-in (the list's `active_at`); '' for none."""
     at = (_agy_seen(dirs) or {}).get("active_at")
