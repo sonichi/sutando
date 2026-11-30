@@ -372,8 +372,29 @@ class AddAccountTest(unittest.TestCase):
     def test_the_lock_names_the_agent_that_holds_it(self):
         self.app(ALICE)
         self.sign_in_card()
-        held = json.loads((self.data / "accounts" / desktop_accounts.AGY_CHANGE_LOCK).read_text())
-        self.assertEqual(held, {"agent": self.connector.accounts.agent_id})
+        lock = self.data / "accounts" / desktop_accounts.AGY_CHANGE_LOCK
+        # The keep was answered and its card shown: the sign-in waits, and no request is delegated now.
+        self.assertEqual(json.loads(lock.read_text()), {"agent": self.connector.accounts.agent_id})
+
+    def test_the_lock_names_only_the_one_request_this_hold_of_it_delegates(self):
+        # Review of #6952: the app's permission is tied to this hold of the lock, not to the agent's name.
+        self.app(ALICE)
+        asked = self.confirm()
+        lock = self.data / "accounts" / desktop_accounts.AGY_CHANGE_LOCK
+        acc = self.connector.accounts
+        self.assertEqual(json.loads(lock.read_text()), {"agent": acc.agent_id, "nonce": asked["nonce"]})
+        self.answer(ok=True, label=ALICE, verified=False)
+        self.assertEqual(json.loads(lock.read_text()), {"agent": acc.agent_id}, "answered: nothing is delegated")
+        card = next(c for c in self.posted("$card4") if c.get("input"))
+        self.submit("task-code", card, self.sealed(card, GOOD))
+        after = self.request()
+        self.assertEqual(json.loads(lock.read_text()), {"agent": acc.agent_id, "nonce": after["nonce"]})
+        self.assertNotEqual(after["nonce"], asked["nonce"], "each request has its own")
+        self.answer(ok=True, label=BOB, verified=False)
+        self.assertEqual(lock.read_text(), "", "let go: neither a name nor a request is left")
+        # Not holding the lock, naming a request writes nothing.
+        acc.delegate("11111111-1111-4111-8111-111111111111")
+        self.assertEqual(lock.read_text(), "")
 
     def test_without_a_lock_nothing_is_started(self):
         self.app(ALICE)

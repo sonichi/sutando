@@ -130,8 +130,9 @@ def agy_change_lock(dirs=None, holder: str = ""):
     Antigravity connector, and the desktop app. An open file descriptor (close it to let go; it is let go if
     the process dies), or None when someone else holds it. OSError when no app folder has a list to lock beside.
 
-    `holder` (the agent's id) is written into the file: the app lets that agent's own requests through while
-    the lock is held, since they are steps of its change, and refuses everyone else's."""
+    `holder` (the agent's id) is written into the file. The app lets through only the one request the holder
+    names there while it holds the lock (`agy_change_delegate`), a step of its own change; a name alone lets
+    nothing through, and everyone else is refused."""
     import fcntl
     for d in (app_data_dirs("", "", "") if dirs is None else dirs):
         folder = Path(d).joinpath(*AGY_SEEN).parent
@@ -154,6 +155,17 @@ def agy_change_lock(dirs=None, holder: str = ""):
             raise
         return fd
     raise FileNotFoundError("no app folder to lock in")
+
+
+def agy_change_delegate(fd, holder: str, nonce: str = "") -> None:
+    """Name, in the held lock, the one request of the holder's that the app may carry out now (its nonce);
+    with no nonce, none. The permission is the lock holder's and lasts for that request: a request left from
+    an earlier hold of the lock, or written by anyone else, does not match."""
+    body = {"agent": str(holder or "")}
+    if nonce:
+        body["nonce"] = str(nonce)
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, json.dumps(body).encode("utf-8"), 0)
 
 
 def agy_change_unlock(fd) -> None:

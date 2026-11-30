@@ -417,6 +417,7 @@ class AgyAccount:
             return "account-busy"
         nonce = str(uuid.uuid4())
         try:
+            self.delegate(nonce)
             account_request.write_request(self.state_dir, key, nonce, time.time())
         except OSError as e:
             self.settle()
@@ -428,10 +429,20 @@ class AgyAccount:
         self.say(room, self.card("pending", SWITCH_ASKED % email), result_file, tapped)
         return "account-switching"
 
+    def delegate(self, nonce: str = "") -> None:
+        """Name in the lock this agent holds the one request the app may carry out for it (none without a
+        nonce). Not holding the lock, nothing is written: the app then treats the request as anyone's."""
+        if self.change is not None:
+            desktop_accounts.agy_change_delegate(self.change, self.agent_id, nonce)
+
     def keep_switch(self, rec) -> None:
         path = os.path.join(self.state_dir, SWITCH_FILE)
         if not rec:
             Path(path).unlink(missing_ok=True)
+            try:
+                self.delegate()         # that request is over: the lock, if still held, names none
+            except OSError as e:
+                self.log("lock not updated:", type(e).__name__)
             return
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(rec, f, sort_keys=True)
@@ -526,6 +537,7 @@ class AgyAccount:
         """Ask the app to keep the account agy is signed in with; False when the request could not be written."""
         nonce = str(uuid.uuid4())
         try:
+            self.delegate(nonce)
             account_request.write_keep(self.state_dir, nonce, time.time())
         except OSError as e:
             self.log("keep request not written:", type(e).__name__)
