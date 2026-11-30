@@ -619,6 +619,14 @@ test('a publish whose directory sync is unconfirmed counts as sent; a definite f
   expect(failed.names.length).toBe(1)
 })
 
+test('a publish killed by a signal has an unknown outcome and is not retried', async () => {
+  const h = setup({ dropSubmits: 1, publishOutcomes: ['rc=143\n'] })
+  await holdOne(h)
+  await h.clock.advance(3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(trailOf(h).some((l) => l.includes('outcome unknown'))).toBe(true)
+})
+
 test('a core leaves the notice to owner routing; a pool worker tags it for its own s.space lane', async () => {
   const core = setup({ dropSubmits: 1 })
   await holdOne(core)

@@ -418,9 +418,9 @@ export class TaskWatch {
       this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)
       return true
     }
-    // No rc line: the run failed or timed out, maybe after the rename. A bridge may already have delivered and
-    // removed it, so nothing can prove it absent: no retry for this hold.
-    if (rc === null) {
+    // Only 1 and 2 are a definite non-publish. No rc line, a signal (>= 128) or any other exit may follow the
+    // rename, and a bridge may already have delivered and removed it: no retry for this hold.
+    if (rc !== '1' && rc !== '2') {
       this.note('the owner notice about the held task(s) may or may not have gone out (outcome unknown); not retried for this hold')
       await this.host.log('the owner notice about tasks held behind a Stop has an unknown outcome; not retrying it for this hold')
       return true
