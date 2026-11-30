@@ -179,7 +179,11 @@ folder's sign-in has switched, and no continue was sent for that switch yet
 (`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
 send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. After typing the line the sender reads the pane once more and presses
 Enter only onto exactly that line on a pane that still waits on the limit or shows the stopped line
-(else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. Only an exit the
+(else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. When typing the
+line itself fails (exit 1 or 125), the sender re-reads the composer (bounded) and backspaces what is
+there only if the composer was empty before and now holds nothing but a prefix of the line; the exit
+is unchanged. The claim and its settling run under one lock, so overlapping monitors claim a switch
+once and tell the owner once. Only an exit the
 sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
 other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
 tells the owner once in the DM that it couldn't confirm the core received `continue` and to send
