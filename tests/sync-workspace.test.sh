@@ -1888,7 +1888,8 @@ echo
 echo "==== Test 53: a stuck-vault scan that fails blocks the push and counts toward the alert (#5107) ===="
 _two_hosts t53 "$T46_REPO"
 mkdir -p "$T_ROOT/bin"
-printf '#!/bin/sh\ncase "$1" in rev-list) case "$*" in *--objects*) exit 1 ;; esac ;; esac\nexec %s "$@"\n' "$(command -v git)" > "$T_ROOT/bin/git"
+t53_git="$(type -P git)"
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --objects ] && exit 1; done\nexec "%s" "$@"\n' "$t53_git" > "$T_ROOT/bin/git"
 chmod +x "$T_ROOT/bin/git"
 t53_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
 echo edit > "$T_A/notes/e.md"
@@ -1917,6 +1918,97 @@ _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
 _big_only_a notes/huge2.bin
 _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
 assert_eq "a second stuck state alerts again" "2" "$(_alerts_a)"
+
+
+echo
+echo "==== Test 56: retrying a rollback whose copy-back failed keeps edits made since (#5107) ===="
+_rollback_fixture t56
+printf '#!/bin/sh\ncase "$*" in *-pR*) exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$R_ROOT/bin/cp"; chmod +x "$R_ROOT/bin/cp"
+env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$R_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
+echo newer > "$R_A/notes/a.md"
+env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
+assert_eq "an edit made after the reset survives the retry" "newer" "$(cat "$R_A/notes/a.md")"
+assert_eq "the saved edit is restored too" "$r_grow" "$(git hash-object "$R_A/notes/grow.bin")"
+assert_eq "the refused peer deletion is not published" "present" "$(_vault_has_n1)"
+
+echo
+echo "==== Test 57: a retry stops rather than overwrite a saved file edited again since (#5107) ===="
+_rollback_fixture t57
+printf '#!/bin/sh\ncase "$*" in *-pR*) exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$R_ROOT/bin/cp"; chmod +x "$R_ROOT/bin/cp"
+env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$R_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
+echo newer > "$R_A/notes/grow.bin"
+t57_rc=0; env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || t57_rc=$?
+assert_eq "the retry stops" "nonzero" "$([ "$t57_rc" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "the newer edit is not overwritten" "newer" "$(cat "$R_A/notes/grow.bin")"
+assert_eq "the saved copy is kept" "$r_grow" "$(git hash-object "$R_A/.git/sutando-rollback/keep/notes/grow.bin" 2>/dev/null || echo missing)"
+assert_eq "nothing is pushed" "$r_tip" "$(git --git-dir="$R_VAULT" rev-parse "$R_BR")"
+
+echo
+echo "==== Test 58: a recovery that stopped part way finishes on the next run, and a normal sync waits for it (#5107) ===="
+_two_hosts t58 "$T46_REPO"
+echo v1 > "$T_B/notes/p.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+_precommit_big_a notes/huge.bin
+t58_big=$(git -C "$T_A" rev-parse HEAD:notes/huge.bin)
+echo v2 > "$T_B/notes/p.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+t58_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
+mkdir -p "$T_ROOT/bin"
+printf '#!/bin/sh\ncase "$*" in *recover-oversize*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(type -P git)" > "$T_ROOT/bin/git"; chmod +x "$T_ROOT/bin/git"
+SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1 PATH="$T_ROOT/bin:$PATH"
+assert_file_exists "the stopped recovery is recorded" "$T_A/.git/sutando-recover/old"
+t58_head=$(git -C "$T_A" rev-parse HEAD)
+for _m in --push-only --pull-only; do
+  SYNC_MODE=("$_m"); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+  assert_eq "$_m commits nothing over a half-built recovery" "$t58_head" "$(git -C "$T_A" rev-parse HEAD)"
+done
+SYNC_MODE=(--default); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "a normal sync does not push a half-built recovery" "$t58_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+SYNC_MODE=(--default); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "the peer change merged while stuck is not undone" "v2" \
+  "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/p.md" 2>/dev/null || echo missing)"
+assert_eq "the retry pushes this host's edit" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
+assert_eq "the over-cap blob never reaches the vault" "absent" \
+  "$(git --git-dir="$T_VAULT" cat-file -e "$t58_big" 2>/dev/null && echo present || echo absent)"
+assert_eq "the over-cap file stays on disk" "$t58_big" "$(git hash-object "$T_A/notes/huge.bin")"
+
+
+echo
+echo "==== Test 59: both hosts edit one file while stuck; recovery keeps the peer's newer edit (#5107) ===="
+_two_hosts t59 "$T46_REPO"
+printf 'L%s\n' 1 2 3 4 5 6 7 8 > "$T_B/notes/shared.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+sed 's/^L1$/A1/' "$T_A/notes/shared.md" > "$T_A/s.tmp" && mv "$T_A/s.tmp" "$T_A/notes/shared.md"
+git -C "$T_A" add notes/shared.md; _precommit_big_a notes/huge.bin
+sed 's/^L8$/B2/' "$T_B/notes/shared.md" > "$T_B/s.tmp" && mv "$T_B/s.tmp" "$T_B/notes/shared.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+sed 's/^B2$/B3/' "$T_B/notes/shared.md" > "$T_B/s.tmp" && mv "$T_B/s.tmp" "$T_B/notes/shared.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+SYNC_MODE=(--pull-only); _sync_b
+t59_want="$(printf 'A1\nL2\nL3\nL4\nL5\nL6\nL7\nB3')"
+assert_eq "this host has its own line and the peer's newer line" "$t59_want" "$(cat "$T_A/notes/shared.md")"
+assert_eq "the vault has both" "$t59_want" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/shared.md" 2>/dev/null || echo missing)"
+assert_eq "the peer has both" "$t59_want" "$(cat "$T_B/notes/shared.md")"
+assert_eq "the over-cap file stays on disk" "present" "$([ -f "$T_A/notes/huge.bin" ] && echo present || echo absent)"
+
+echo
+echo "==== Test 60: a rollback after a run killed mid-merge does not keep conflict markers (#5107) ===="
+_two_hosts t60 "$T46_REPO"
+echo base > "$T_A/notes/c.md"; SYNC_MODE=(--push-only); _sync_a
+SYNC_MODE=(--pull-only); _sync_b
+echo peer > "$T_B/notes/c.md"; SYNC_MODE=(--push-only); _sync_b
+echo mine > "$T_A/notes/c.md"; git -C "$T_A" commit -qam mine
+echo local > "$T_A/notes/a.md"
+git -C "$T_A" fetch -q origin
+t60_pre=$(git -C "$T_A" rev-parse HEAD)
+mkdir -p "$T_A/.git/sutando-rollback"; echo "$t60_pre" > "$T_A/.git/sutando-rollback/target"
+git -C "$T_A" merge -q --no-edit "origin/host/t60hostB/t60b" >/dev/null 2>&1 || true
+SYNC_MODE=(--push-only); _sync_a
+assert_eq "the file is back to this host's version, not conflict markers" "mine" "$(cat "$T_A/notes/c.md")"
+assert_eq "the uncommitted local edit survives" "local" "$(cat "$T_A/notes/a.md")"
+assert_eq "the vault gets this host's version" "mine" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/c.md" 2>/dev/null || echo missing)"
 
 # ============================================================================
 echo

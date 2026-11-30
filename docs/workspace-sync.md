@@ -126,9 +126,10 @@ bash <repo>/scripts/sync-workspace.sh --recover-oversize
 
 It rebuilds the unpushed work as one new commit on top of what the vault already has:
 
-- It keeps only the files this host's own commits changed, through the size guard, so the big files stay on disk but out of the commit.
-- Peer changes merged while the vault was stuck are set back to the vault's version on disk. The next sync merges them again, so a peer's newer edit wins as usual.
-- It stops and changes nothing when something is staged but not committed, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
+- It replays only this host's own commits, change by change, onto the vault's version. Files over the cap, and SQLite files the vault never had, are left out and stay on disk.
+- Peer changes merged while the vault was stuck are not copied in. The next sync merges them again, so a peer's newer edit wins as usual, even in a file both hosts edited.
+- The new commit is built before anything in the workspace changes. If a run stops part way, run it again to finish; until then a normal sync refuses to run.
+- It stops and changes nothing when something is staged but not committed, when one of this host's changes does not apply cleanly to the vault's version, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
 
 The old commits stay in `git reflog`. The check can also flag a file that was pushed long ago, deleted, and then re-added in an unpushed commit; `--recover-oversize` handles that the same way.
 
