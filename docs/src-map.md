@@ -63,6 +63,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`claude_model_switch.py`** — What switching Claude Code's model by typing `/model` relies on: which model names may be typed, the two texts Claude Code answers with, and whether its input box is empty (read by the core's own parser, src/pane_composer.py).
 - **`claude_routing.sh`** — Whether Claude sessions are routed through the local credential proxy or call Anthropic directly.
 - **`claude_signed_in.py`** — Detect a Claude config dir that is not signed in on its own, and tell the owner how to sign it in.
+- **`claude_signin_handoff.py`** — Claude Code's own sign-in, left waiting for the code a person types somewhere else (a phone).
 - **`cli_wedge.py`** — CLI progress detector for the core's tmux pane — advisory only.
 - **`cli_wedge_patterns.py`** — The abnormal-banner table of the CLI progress detector: text on a pane that says the CLI is parked (a login prompt, a provider limit, a compaction, an error it sits on), as data.
 - **`client-frame-hub.ts`** — Client-frame hub: optional voice plugins register handlers; the host offers them every client JSON frame it does not own.
@@ -112,6 +113,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`dedup_recovery.py`** — Recovery for a `[deduped: <holder>]` result whose holder never answered.
 - **`dedup_soundness.py`** — Is a `[deduped: X]` sound?
 - **`detached_action.py`** — Run an action that can kill its caller (a restart of the session the caller lives in) in its own session, and know its outcome by a deadline.
+- **`detached_login.py`** — The process side of a sign-in that outlives the call that started it: a CLI's own sign-in run by a small detached supervisor, recorded by pid AND start time so that only that very process is ever signalled, and one lock over its state dir.
 - **`discord-bridge.py`** — Discord bridge for Sutando — listens for DMs, writes to tasks/, sends replies from results/.
 - **`discord-read.py`** — Read recent messages from a Discord channel via REST API.
 - **`discord_access.py`** — Shared Discord collaborator policy and verified task admission.
