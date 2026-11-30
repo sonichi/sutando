@@ -273,6 +273,9 @@ class ResetService(Base):
         open_card = self.mgr.get(card.id)
         self.assertIn("Asked the app to start voice-agent again", open_card.message)
         self.assertNotIn("receipt", open_card.subject, "no outcome is claimed before the supervisor answers")
+        pending = self.receipt(card)[self.recovery.PENDING]
+        self.assertEqual((pending["service"], pending["request"]), ("voice-agent", req["id"]),
+                         "the receipt on disk says the start is still to be seen, as the card does")
 
     def test_a_vanished_stop_marker_is_not_proof_the_service_runs(self):
         now = time.time()
@@ -291,6 +294,7 @@ class ResetService(Base):
         self.assertIn("voice-agent is running again.", done.message)
         self.assertEqual(done.subject["receipt"]["outcome"], "done")
         self.assertEqual(self.receipt(card)["outcome"], "done")
+        self.assertNotIn(self.recovery.PENDING, self.receipt(card), "seen running: the receipt is final")
 
     def test_a_failed_start_is_said_and_recorded_as_failed(self):
         now = time.time()
@@ -302,6 +306,7 @@ class ResetService(Base):
         self.assertIn("voice-agent did not start", closed.message)
         self.assertEqual(closed.subject["receipt"]["outcome"], "failed")
         self.assertEqual(self.receipt(card)["outcome"], "failed", "the receipt on disk is corrected")
+        self.assertNotIn(self.recovery.PENDING, self.receipt(card))
         audit = (self.recovery.recovery_dir(self.ws) / self.RA.AUDIT_FILE).read_text().splitlines()
         self.assertEqual([json.loads(x)["outcome"] for x in audit], ["done", "failed"])
 
