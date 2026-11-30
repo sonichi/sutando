@@ -132,7 +132,7 @@ RUNTIME_KIND, RUNTIMES = "runtime", (("claude", "Claude Code"), ("codex", "Codex
 RUNTIME_SCRIPT = _REPO / "skills" / "runtime-switch" / "scripts" / "runtime_card.py"
 # The pool's move of the workers that share the core's Claude folder (skills/worker-pool), when installed.
 MOVE_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "pool_account_move.py"
-WORKERS_FOLLOW = " Workers that share this sign-in move to it once their work is done; a card shows each."
+WORKERS_FOLLOW = " Workers that share this sign-in follow it too; a card shows each one."
 SETTINGS = ("Settings → Connections → the Sutando (on this computer) row → \"Switch account\". "
             "A sign-in opens there; paste the code only into that box in the app, never in this chat.")
 NO_CODE = "Never send me a sign-in code or token here."
@@ -1236,7 +1236,7 @@ def pool_adopts() -> bool:
 
 def start_moves(ws: Path, popen=subprocess.Popen) -> Optional[int]:
     """Start the pool's move of the workers on the core's folder, detached; its pid, None without a pool.
-    It restarts each one only at a safe moment and keeps one card of where each session is."""
+    It keeps one card of where each session is (pool_account_move)."""
     if not MOVE_SCRIPT.is_file():
         return None
     log = ws / "logs" / "account-move.log"

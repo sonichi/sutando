@@ -38,8 +38,10 @@ card. The edited event is kept with the attempt (`card`); where the edit cannot 
 event known, or the edit is refused) the "switching" answer and the outcome are posted as notice
 cards, as before.
 
-The model in use is read only from `<workspace>/state/model-switch.json`, the record switch-model.sh
-writes; with no record it is "the default model". Every command prints one JSON object.
+The model in use is the one the core's session reports, else its configured one
+(src/core_session_model.py); `<workspace>/state/model-switch.json`, the record switch-model.sh
+writes, names it only while it agrees. With none of them it is "the default model". Every command
+prints one JSON object.
 Exit 0 done, 1 a negative answer, 2 refused.
 """
 from __future__ import annotations
@@ -65,6 +67,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 
 import agent_card as ac  # noqa: E402
 import codex_core_model  # noqa: E402
+import core_session_model  # noqa: E402
 import issued_cards  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-model-switch", "model", "core"
@@ -230,15 +233,41 @@ def record(ws: Path) -> dict:
 
 
 def current_model(ws: Path) -> dict:
-    """{model, name, source, ts}: the model in use by the switch record; model None without one."""
+    """{model, name, source, ts}: the model in use. A Claude core: the one its session reports, else
+    its configured one (src/core_session_model.py), over a switch record that names another."""
     rec = record(ws)
     model = rec.get("model") if isinstance(rec.get("model"), str) and rec.get("model") else None
-    if rec.get("runtime") == "codex" and rec.get("status") in ("pending", *codex_core_model.NOT_TAKEN):
-        # Not taken by Codex (yet): the core is on the model before it, unless the turn now running was
-        # started on the pick (the seat's `running` mark), in which case this very turn is on the pick.
-        model = codex_core_model.in_use(rec) or None
-    return {"model": model, "name": name_of(model), "source": "model-switch.json" if model else None,
-            "ts": rec.get("ts") if model else None}
+    if rec.get("runtime") == "codex":
+        # A pick Codex has not taken (yet) is not in use; the turn now running may already be on it.
+        model = codex_core_model.named(rec) or None
+    source = "model-switch.json" if model else None
+    if core_runtime() != "codex":
+        model, source = _claude_in_use(ws, model, source)
+    return {"model": model, "name": name_of(model), "source": source,
+            "ts": rec.get("ts") if source == "model-switch.json" else None}
+
+
+def _claude_in_use(ws: Path, switched: Optional[str], source: Optional[str]) -> tuple:
+    """(model, source): the switch record's pick while the core still runs it, else the listed
+    choice (or the plain name) of the model the core runs."""
+    seen = core_session_model.in_use(ws)
+    running = seen["model"]
+    # Against the session's own report, the pick stands only at the context size the session runs.
+    sized = seen["source"] != core_session_model.SESSION \
+        or core_session_model.tagged(switched) == core_session_model.tagged(running)
+    if not running or running == switched \
+            or (switched != "default" and sized and core_session_model.same(switched, running)):
+        return switched, source
+    if switched == "default" and seen["source"] == core_session_model.SESSION \
+            and core_session_model.launch_model(ws) in (None, "default"):
+        return switched, source  # the default resolves to some model; the pick still stands
+    listed = [m for m, _, _ in choices()]
+    fam, big = core_session_model.family(running), core_session_model.tagged(running)
+    # A listed full id is that version only; a bare alias ("opus") stands for whichever version runs.
+    aliases = [m for m in listed if fam and not m.startswith("claude-")
+               and core_session_model.family(m) == fam and core_session_model.tagged(m) == big]
+    pick = running if running in listed else next(iter(aliases), running)
+    return pick, seen["source"]
 
 
 def still_using(ws: Path, alias: str) -> str:

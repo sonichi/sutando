@@ -50,6 +50,7 @@ from quota_availability import (  # noqa: E402
     PROXY_SCHEME as _PROXY_SCHEME,
     account_rows,
     availability_decision,
+    core_current_account,
     points_at_credential_proxy,
     trusted_record,
     resolve_available as _resolve_available,
@@ -269,11 +270,18 @@ def _row_line(display: str, entry: dict, live: bool) -> str:
     return f"{'*' if live else ' '} {display}: {pct('5h')}, {pct('7d')} used, checked {checked}"
 
 
-def _current_account():
-    """The digest of the login the core is signed in to now, by the source `trusted_record` uses."""
+def _workspace():
     try:
-        from claude_account import core_account
-        return core_account()
+        from workspace_default import resolve_workspace
+        return resolve_workspace()
+    except Exception:  # noqa: BLE001 -- unresolved is unknown, and then the core's folder decides
+        return None
+
+
+def _current_account():
+    """The digest of the login the core runs on now, by the source `trusted_record` uses."""
+    try:
+        return core_current_account(_workspace())
     except Exception:  # noqa: BLE001 -- unreadable is unknown, and then no row is marked
         return None
 
@@ -295,7 +303,8 @@ def main():
     if "--accounts" in sys.argv:
         print_accounts(data, _current_account())
         return
-    if trusted_record(data) is None:
+    account = _current_account()  # one account for the trust check and the routing decision
+    if trusted_record(data, account) is None:
         print("quota-state.json holds another login's status line record, not this core's. Nothing guessed.")
         sys.exit(1)
     headers = data.get("headers", {})
@@ -328,6 +337,7 @@ def main():
         data,
         base_url=os.environ.get("ANTHROPIC_BASE_URL"),
         stale=stale,
+        account=account,
     )
     routed = decision["routed"]
     available = decision["available"]

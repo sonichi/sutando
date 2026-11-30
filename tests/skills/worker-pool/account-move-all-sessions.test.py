@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""One account switch moves every Claude session on the core's sign-in folder, each at a safe moment.
+"""One account switch moves every Claude session on the core's sign-in folder onto the new account.
 
-A running Claude Code session keeps the sign-in it started with, so a new sign-in in the shared
-folder reaches a worker only when the pool restarts it. Driven through the production pieces with
+With no stored sign-in file in the folder, sessions pick the new sign-in up by themselves (class
+Adoption): nothing restarts, and a worker stopped at its usage limit is sent continue once. With one,
+a running session keeps the sign-in it started with, so the pool falls back to restarting each worker
+at a safe moment (every class with STORED_SIGNIN True). Driven through the production pieces with
 only tmux, the seat start and the detached spawn faked: the pool's pass (pool_account_move.run_pass),
 the pool's own restart (`pool_manage.py retry --account-move`, run in place as its detached child
 would), the launch records (core_limit_hold) and the HITL card with its projector.
@@ -33,6 +35,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -76,7 +79,14 @@ BACKGROUND = f"{DONE}{RULE}❯ \n{RULE}  ⏵⏵ bypass permissions on · 2 shell
 ONE_MONITOR = f"{DONE}{RULE}❯ \n{RULE}  ⏵⏵ bypass permissions on · 1 monitor · ← for agents\n"
 # Parked at its usage limit, with a shell it started still running.
 PARKED_SHELL = MENU.rstrip("\n") + "\n  ⏵⏵ bypass permissions on · 1 shell\n"
-ACCOUNTS = {"A": ("uuid-aaaa-1111", "first@example.test"), "B": ("uuid-bbbb-2222", "second@example.test")}
+ACCOUNTS = {"A": ("uuid-aaaa-1111", "first@example.test"), "B": ("uuid-bbbb-2222", "second@example.test"),
+            "C": ("uuid-cccc-3333", "third@example.test")}
+# Parked on the wait banner, its composer empty (the form the CLI shows when set to continue by itself).
+BANNER = ("❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
+          f"{RULE}❯ \n{RULE}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n{FOOTER}")
+# The same seat once its session saw the sign-in change: the automatic continue is stopped.
+LOGIN_STOPPED = (f"{DONE}  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n"
+                 f"{RULE}❯ \n{RULE}{FOOTER}")
 W1, W2, W3, W4 = "1" * 32, "2" * 32, "3" * 32, "4" * 32
 LABELS = {W1: "Mars", W2: "Venus", W3: "Ceres", W4: "Pluto"}
 DM = "!owner-dm:example.test"
@@ -86,6 +96,7 @@ class Pool(unittest.TestCase):
     """A core and Claude workers on one fake tmux server, the core's folder signed in to account A."""
 
     WORKERS = {W1: "claude"}
+    STORED_SIGNIN = True
 
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -102,12 +113,14 @@ class Pool(unittest.TestCase):
         core.start()
         self.addCleanup(core.stop)
         self.sign_in("A")
+        if self.STORED_SIGNIN:  # the restart fallback: sessions keep the old sign-in
+            (self.cfg / ".credentials.json").write_text("{}")
         clh.record_launch_account(self.ws, self.digest())  # the core launched on A
         (self.ws / "state" / "roster.json").write_text(json.dumps({"workers": {
             w: {"state": "live", "runtime": rt, "label": LABELS[w]} for w, rt in self.WORKERS.items()}}))
         self.socket = str(self.ws / "tmux.sock")
         self.alive, self.panes, self.kills, self.spawned, self.dispatched = set(), {}, [], [], []
-        self.sent, self.printed = [], ""
+        self.sent, self.printed, self.typed, self.send_code = [], "", [], None
         # How each seat's launcher hosted its task watcher (its tmux env), and who holds its inbox.
         self.watch_mod, self.holders = {}, {}
         for w, rt in self.WORKERS.items():
@@ -140,6 +153,19 @@ class Pool(unittest.TestCase):
         self.panes[name] = IDLE
 
     def runner(self, argv, **kwargs):
+        if argv[:1] == ["bash"] and argv[1].endswith("tmux-send-line.sh"):
+            # The pool's guarded sender: what it was asked to type, and the exit code it gives.
+            self.typed.append((argv[2], argv[3], tuple(a for a in argv[4:] if a.startswith("--require")
+                                                       or a.startswith("--refuse"))))
+            if isinstance(self.send_code, BaseException):
+                raise self.send_code
+            code = self.send_code
+            if code is None:  # the sender's own checks on the live pane, with the real pane_gate readers
+                pane, gate = self.panes.get(argv[2], ""), sup.pane_gate
+                line = gate.prompt_line(pane, gate.CLAUDE)
+                code = 5 if line is None or line.text else 0 if (
+                    gate.limit_holds(pane, gate.CLAUDE) or gate.stopped_by_sign_in(pane, gate.CLAUDE)) else 8
+            return subprocess.CompletedProcess(argv, code, "", "")
         name = argv[argv.index("-t") + 1].lstrip("=").split(":")[0] if "-t" in argv else ""
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.panes.get(name, "") if name in self.alive else "", "")
@@ -216,8 +242,10 @@ class Pool(unittest.TestCase):
 
     def card(self):
         cards = [r for r in self.manager.store.all() if (r.subject or {}).get("source") == pam.SOURCE]
-        self.assertLessEqual(len(cards), 1, "one card for the switch")
-        return cards[0] if cards else None
+        switches = [(r.subject or {}).get("switch") for r in cards if (r.subject or {}).get("switch")]
+        self.assertEqual(len(set(switches)), len(switches), "one card per switch")
+        self.assertLessEqual(len([r for r in cards if not r.terminal]), 1, "one open card")
+        return max(cards, key=lambda r: (r.created_at, not r.terminal)) if cards else None
 
     def row(self, w):
         return next(ln for ln in self.card().message.splitlines() if ln.startswith(LABELS[w] + ":"))
@@ -641,7 +669,7 @@ class OneMessage(Pool):
         files = "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
         said = files + self.printed + json.dumps(self.sent)
         for uuid, email in ACCOUNTS.values():
-            for secret in (uuid, email, "org-A", "org-B"):
+            for secret in (uuid, email, "org-A", "org-B", "org-C"):
                 self.assertNotIn(secret, said)
 
 
@@ -766,6 +794,385 @@ class Edges(Pool):
     def test_the_sweep_step_reports_a_failure_and_goes_on(self):
         with patch.object(pam, "run_pass", side_effect=RuntimeError):
             self.assertEqual(rem.account_move_step(self.ws, REPO), {"result": "failed", "why": "RuntimeError"})
+
+
+class Adoption(Pool):
+    """No stored sign-in file in the folder: sessions pick the new sign-in up by themselves, so nothing
+    restarts; a worker stopped at its usage limit is sent continue, once per worker and account."""
+
+    WORKERS = {W1: "claude", W2: "claude"}
+    STORED_SIGNIN = False
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()  # the launch records carry the real clock
+
+    def continues(self, w=W1):
+        return [t for t in self.typed if t[0] == self.session(w)]
+
+    def test_idle_and_busy_workers_are_never_restarted(self):
+        self.panes[self.session(W2)] = WORKING
+        self.sign_in("B")
+        for _ in range(4):
+            self.cycle(advance=pam.MOVE_AGAIN_S + 1)
+        self.assertEqual((self.kills, self.spawned, self.dispatched, self.typed), ([], [], [], []))
+        for w in (W1, W2):
+            self.assertEqual(self.row(w), f"{LABELS[w]}: will use the new account from its next request")
+        msg = self.card().message
+        self.assertIn("The core: will use the new account from its next request", msg)
+        for claim in ("restarting", "until it restarts", "on the new account ✓", "Move now"):
+            self.assertNotIn(claim, msg)
+        self.assertEqual([a.id for a in self.card().actions], [pam.CHECK])
+
+    def test_a_worker_parked_at_its_limit_is_sent_continue_exactly_once(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(self.continues(), [(self.session(W1), "continue",
+                                             ("--refuse-if-pending", "--require-stopped"))])
+        self.assertEqual(self.row(W1), "Mars: sent continue (was stopped at its limit); switching on its next request")
+        for _ in range(4):  # still on the banner: it is not typed again
+            self.cycle(advance=900.0)
+        self.assertEqual(len(self.continues()), 1)
+        self.assertEqual(self.continues(W2), [], "an idle worker is sent nothing")
+        self.assertEqual((self.kills, self.spawned), ([], []))
+
+    def test_a_seat_whose_automatic_continue_the_login_change_stopped_is_sent_continue(self):
+        self.panes[self.session(W1)] = LOGIN_STOPPED
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(self.continues(), [(self.session(W1), "continue",
+                                             ("--refuse-if-pending", "--require-stopped"))])
+
+    def test_a_switch_back_to_the_launch_account_sends_one_more(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()  # at B's limit now: nothing more for this switch
+        self.sign_in("A")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.continues()), 2, "A to B, then B back to A")
+        self.assertIn("sent continue", self.row(W1))
+        self.assertNotIn("on the new account ✓", self.card().message, "its launch on A is from before")
+
+    def test_switching_back_and_forth_sends_one_per_switch(self):
+        self.panes[self.session(W1)] = BANNER
+        for which in ("B", "A", "B"):
+            self.sign_in(which)
+            self.cycle()
+            self.cycle()
+        self.assertEqual(len(self.continues()), 3)
+        self.assertEqual((self.kills, self.spawned), ([], []))
+
+    def test_the_seat_watchers_command_after_a_switch_back(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None)  # the core's monitor saw the switch
+        out = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.sign_in("A")
+        clh.observe_session_switch(self.ws, None)
+        again = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.assertEqual((out["continue"], again["continue"]), ("sent", "sent"))
+        self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "already")
+        self.assertEqual(len(self.continues()), 2)
+
+    def test_a_banner_long_after_the_switch_is_not_its_doing(self):
+        self.sign_in("B")
+        self.cycle()  # seen; nobody parked
+        self.panes[self.session(W1)] = BANNER
+        self.cycle(advance=clh.SWITCH_FRESH_S + 1)
+        self.assertEqual(self.continues(), [])
+        self.panes[self.session(W1)] = LOGIN_STOPPED  # the CLI's own word that the switch stopped it
+        self.cycle()
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_a_card_left_open_by_one_switch_is_withdrawn_by_the_next(self):
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5  # it stays to send, so the card stays open
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        first = self.card()
+        self.assertFalse(first.terminal)
+        self.sign_in("A")
+        self.cycle()
+        self.assertTrue(self.manager.get(first.id).terminal)
+        self.assertIn("changed account again", self.manager.get(first.id).message)
+        with patch.object(clh, "observe_switch", return_value=None):
+            self.assertEqual(self.cycle()["result"], "unread")
+
+    def test_a_second_switch_sends_one_more(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        self.sign_in("C")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.continues()), 2)
+
+    def test_a_refused_send_is_tried_again_and_the_card_says_so(self):
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5  # a draft at its prompt
+        self.sign_in("B")
+        self.cycle()
+        self.assertIn("Mars: stopped at its limit; continue not sent yet (pending)", self.row(W1))
+        self.cycle()
+        self.assertFalse(self.card().terminal, "the card waits while one is left to send")
+        self.send_code = None
+        self.cycle()
+        self.assertEqual(len(self.continues()), 3)
+        self.assertIn("sent continue", self.row(W1))
+        self.cycle(advance=900.0)
+        self.assertEqual(len(self.continues()), 3, "sent once it went through")
+
+    def test_the_pass_and_the_seat_watcher_send_one_continue_between_them(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        out = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.assertEqual((out["result"], out["continue"]), ("continued", "already"))
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_the_card_closes_once_nothing_is_left_to_send_and_is_not_raised_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.assertEqual(self.cycle()["result"], "carded")
+        self.assertEqual(self.cycle()["result"], "closed")
+        self.assertTrue(self.card().terminal)
+        for _ in range(3):
+            self.assertEqual(self.cycle(advance=900.0)["result"], "settled")
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_with_a_stored_signin_file_it_falls_back_to_restarting(self):
+        (self.cfg / ".credentials.json").write_text("{}")
+        self.panes[self.session(W2)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(sorted(w for w, _ in self.spawned), [W1, W2], "the safe-moment restart")
+        self.assertEqual(self.typed, [], "no continue on the fallback")
+        self.assertIn(pam.FALLBACK_WHY, self.card().message)
+
+    def test_the_seat_watchers_command_restarts_only_with_a_stored_signin_file(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        with self.pool():
+            pm.retry(self.ws, REPO, W1, runner=self.runner, parked_only=True)
+        self.assertEqual((self.kills, len(self.continues())), ([], 1))
+
+
+class AdoptionEdges(Pool):
+    """The adoption path's refusals and fallbacks, one at a time."""
+
+    STORED_SIGNIN = False
+
+    def go(self, **kw):
+        return pam.continue_parked(self.ws, REPO, W1, kw.pop("to", self.digest()), runner=self.runner, **kw)
+
+    def test_continue_refusals(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.assertEqual(pam.continue_parked(self.ws, REPO, W1, None)["result"], "refused")
+        with patch.object(sup, "_open_tmux", return_value=(None, self.session(W1))):
+            self.assertEqual(self.go()["why"], "it has no open run")
+        sup.set_paused(self.ws, W1, True)
+        self.assertIn("stopped", self.go()["why"])
+        sup.set_paused(self.ws, W1, False)
+        self.panes[self.session(W1)] = IDLE
+        self.assertEqual(self.go()["result"], "not-stopped")
+        self.panes[self.session(W1)] = BANNER
+        with patch.object(clh, "write_status", side_effect=OSError):
+            self.assertEqual(self.go()["why"], "its record could not be written")
+        with patch.object(sup.pane_gate, "deliver", side_effect=OSError):
+            self.assertEqual(self.go()["why"], "the sender could not be run")
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "a send that did not happen gives its claim back")
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.go()["result"], "sent")
+        self.assertEqual(self.go()["result"], "already")
+
+    def test_an_unconfirmed_send_is_never_typed_again_and_never_shown_as_sent(self):
+        for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.panes[self.session(W1)] = BANNER
+                self.sign_in("B")
+                self.send_code = outcome
+                self.cycle()
+                self.send_code = None
+                for _ in range(3):
+                    self.cycle()
+                self.assertEqual(len(self.typed), 1, "an outcome nobody confirmed is not replayed")
+                self.assertIn("continue may not have gone through", self.row(W1))
+                self.assertNotIn("sent continue", self.row(W1))
+                self.assertFalse(self.card().terminal, "the card stays while it is still stopped")
+                self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["result"], "skipped")
+                self.panes[self.session(W1)] = IDLE  # it left the limit
+                self.cycle()
+                self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
+
+    def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 125
+        real = clh.write_status
+
+        def second_fails(name, *a, **k):
+            if name.startswith("account-move-continue") and getattr(second_fails, "n", 0):
+                raise OSError("disk full")
+            second_fails.n = getattr(second_fails, "n", 0) + (name.startswith("account-move-continue"))
+            return real(name, *a, **k)
+        with patch.object(clh, "write_status", side_effect=second_fails):
+            self.assertEqual(self.go()["result"], "unknown")
+        self.assertEqual(self.go()["result"], "already", "its claim stands")
+        self.assertEqual(pam.stopped_at_limit(""), "")
+
+    def test_a_sender_that_could_not_run_is_tried_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = OSError("no bash")
+        self.assertEqual(self.go()["result"], "refused")
+        self.send_code = None
+        self.assertEqual(self.go()["result"], "sent")
+
+    def test_the_limit_menu_is_never_typed_into_and_the_card_says_how_to_unblock_it(self):
+        self.panes[self.session(W1)] = MENU
+        self.assertEqual(pam.stopped_at_limit(MENU), "menu")
+        gate = sup.pane_gate
+        self.assertFalse(gate.limit_holds(MENU, gate.CLAUDE) or gate.stopped_by_sign_in(MENU, gate.CLAUDE),
+                         "the sender's own guard refuses this frame")
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(self.typed, [])
+        self.assertIn("usage-limit menu, which takes no typed continue", self.row(W1))
+        self.assertIn("Choose an option on its usage-limit card", self.row(W1))
+        self.assertFalse(self.card().terminal)
+        self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "menu")
+
+
+    def test_records_that_cannot_be_read(self):
+        (self.ws / "state" / f"account-move-continue.{self.session(W1)}.json").write_text("[]")
+        self.assertEqual(pam.continued_for(self.ws, W1), {})
+        (self.ws / "state" / pam.ADOPTED_FILE).write_text("[]")
+        self.assertEqual(pam._adopted(self.ws), "")
+
+    def test_the_folder_a_worker_signs_in_from(self):
+        self.assertEqual(pam.signin_folder(self.ws, W1), str(self.cfg))
+        (self.ws / "state" / f"core-launch-account.{self.session(W1)}.json").unlink()
+        self.assertEqual(pam.signin_folder(self.ws, W1), str(self.cfg), "no record and no folder of its own")
+        own = worker_claude_folder.folder(self.cfg, W1)
+        own.mkdir(parents=True)
+        self.assertEqual(pam.signin_folder(self.ws, W1), str(own))
+        self.assertEqual(pam.signin_folder(self.ws, "../x"), str(self.cfg))
+
+    def test_the_seat_watchers_command_with_no_account_change_sends_nothing(self):
+        self.panes[self.session(W1)] = BANNER
+        out = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.assertEqual(out["result"], "skipped")
+        self.assertEqual(self.typed, [])
+
+    def test_a_press_and_the_give_up(self):
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        self.sign_in("B")
+        self.cycle()
+        self.press(pam.CHECK)
+        self.cycle()
+        self.assertFalse(self.card().terminal, "still one left to send")
+        self.cycle(advance=pam.CARD_GIVE_UP_S)
+        self.assertTrue(self.card().terminal)
+
+    def test_a_worker_on_the_new_account_or_continued_by_its_watcher(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        pm._continue_instead(self.ws, REPO, W1, self.runner)  # the seat's watcher got there first
+        self.panes[self.session(W1)] = IDLE
+        self.cycle()
+        self.assertIn("sent continue", self.row(W1))
+        sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))  # restarted since
+        self.cycle()
+        self.assertEqual(self.row(W1), "Mars: on the new account ✓")
+        self.assertEqual(len(self.continues_typed()), 1)
+
+    def test_nothing_to_show_and_records_that_cannot_be_written(self):
+        self.sign_in("B")
+        clh.record_launch_account(self.ws, self.digest())  # the core started on B
+        sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))
+        self.assertEqual(self.cycle()["result"], "settled", "every session is on it already")
+        self.sign_in("C")
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.panes[self.session(W1)] = IDLE
+        with patch.object(clh, "write_status", side_effect=OSError):
+            self.assertEqual(self.cycle()["result"], "closed", "an unkept close record still closes it")
+        self.assertEqual(self.card().subject["workers"][W1]["why"], "", "the new reading is kept")
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        real = clh.write_status
+
+        def first_only(name, *a, **k):  # the claim is written, giving it back fails
+            if getattr(first_only, "done", False):
+                raise OSError("disk full")
+            first_only.done = True
+            return real(name, *a, **k)
+        with patch.object(clh, "write_status", side_effect=first_only):
+            self.assertEqual(self.go(to=self.digest())["result"], "refused")
+
+    def continues_typed(self):
+        return [t for t in self.typed if t[1] == "continue"]
+
+
+class CardWording(unittest.TestCase):
+    def rows(self, mode, status, **w):
+        state = {"mode": mode, "core": None,
+                 "workers": {W1: {"label": "Mars", "status": status, "why": "", "detail": "", **w}}}
+        return pam.render(state)[0].splitlines()[-1]
+
+    def test_each_state(self):
+        A = pam.ADOPT
+        self.assertEqual(self.rows(A, pam.ADOPTING), "Mars: will use the new account from its next request")
+        self.assertEqual(self.rows(A, pam.CONTINUED),
+                         "Mars: sent continue (was stopped at its limit); switching on its next request")
+        self.assertEqual(self.rows(A, pam.STOPPED, detail="pending"),
+                         "Mars: stopped at its limit; continue not sent yet (pending)")
+        self.assertEqual(self.rows(A, pam.ON_NEW), "Mars: on the new account ✓")
+        self.assertIn("from its next request", self.rows(A, pam.UNKNOWN))
+        R = pam.RESTART
+        self.assertIn("restarting into the same conversation", self.rows(R, pam.MOVING))
+        self.assertIn("until it restarts", self.rows(R, pam.OLD))
+        self.assertIn(pam.FALLBACK_WHY, pam.render({"mode": R, "core": None, "workers": {}})[0])
+        self.assertNotIn("restart", pam.render({"mode": A, "core": pam.OLD, "workers": {}})[0].replace(
+            "nothing restarted", ""))
+
+
+class StoredSigninCheck(unittest.TestCase):
+    def test_the_check_reads_existence_and_never_opens_the_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self.assertTrue(pam.adopts(folder))
+            f = folder / ".credentials.json"
+            f.write_text("{}")
+            f.chmod(0)
+            real_open, real_os_open = open, os.open
+
+            def refuse(path, *a, **k):
+                if str(path).endswith(".credentials.json"):
+                    raise AssertionError("the stored sign-in file was opened")
+                return real_open(path, *a, **k)
+
+            def refuse_os(path, *a, **k):
+                if str(path).endswith(".credentials.json"):
+                    raise AssertionError("the stored sign-in file was opened")
+                return real_os_open(path, *a, **k)
+            with patch("builtins.open", refuse), patch("io.open", refuse), patch("os.open", refuse_os):
+                self.assertTrue(pam.stored_signin(folder))
+                self.assertFalse(pam.adopts(folder))
+            f.chmod(0o600)
+            f.unlink()
+            f.symlink_to(folder / "elsewhere")  # a link to nothing still counts
+            self.assertFalse(pam.adopts(folder))
+        self.assertFalse(pam.adopts(None), "an unknown folder is not assumed to adopt")
 
 
 class Launch(unittest.TestCase):

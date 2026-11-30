@@ -116,7 +116,7 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
     except (OSError, ValueError):
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
-    return project(qa.record_for_account(raw, _core_account(workspace)), now)
+    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
 
 
 def _core_account(workspace: Path) -> Optional[str]:

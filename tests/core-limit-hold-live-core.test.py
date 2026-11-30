@@ -547,6 +547,16 @@ class ConfigNamesAnotherAccount(_Base):
         self.assertEqual((hold["status"], hold.get("cleared_by")), ("cleared", "account-change"))
 
 
+    def test_a_launch_that_recorded_no_account_keeps_its_hold_when_the_same_account_reads_again(self):
+        """Launched with its account unread, the folder then reads as A with no switch: A's limit
+        still holds the next launch on A."""
+        clh.record_launch_account(self.ws, None)
+        with mock.patch.object(clh, "launch_identity", lambda ws, config_dir=None: ("claude-opus-5-5", "acct-A")):
+            now = time.time()
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", now)
+            self.assertIsNotNone(clh.binding_hold(self.ws, now + 1, identity=("claude-opus-5-5", "acct-A")))
+            self.assertIsNone(clh.binding_hold(self.ws, now + 1, identity=("claude-opus-5-5", "acct-B")))
+
 class Relaunch(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
