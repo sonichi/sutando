@@ -621,6 +621,19 @@ class PartialSave(AddBase):
         self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
         self.assertNotIn("cut off", self.fake.cards()[-1]["text"], "no add was finished")
 
+    def test_a_clean_add_clears_its_intent_itself(self):
+        # Read before any card, since the next card's reconcile would clear it anyway.
+        staging = self.keychain.parent / "staging"
+        staging.mkdir()
+        (staging / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT_C}))
+        service = signins.staging_service(staging, self.cdir)
+        self.keychain.write_text(json.dumps(self.items() + [{"s": service, "a": "me", "p": json.dumps(
+            {"claudeAiOauth": OAUTH_C})}]))
+        self.assertEqual(signins.adopt(self.ws, staging, self.cdir)["key"], self.key())
+        self.assertIn(self.key(), signins._index(self.ws))
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists(), "a clean add leaves no intent")
+        signins.drop_staging(staging, self.cdir)
+
     def intend_and_store(self, account, secret):
         oauth = dict(OAUTH_C, refreshToken="tok-SECRET-charlie-r")
         signins._intend(self.ws, self.key(), {"account": signins._identity(account), "fp": signins._fp(oauth)})
