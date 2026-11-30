@@ -42,15 +42,20 @@ import tmux_probe  # noqa: E402
 import worker_identity as wi  # noqa: E402
 
 
-def launch_account() -> str | None:
-    """The account a Claude seat launches under: the digest of the shared config dir's signed-in
-    account (core_limit_hold.current_account), recorded on its run so a limit it parks on is bound
-    to the account its process started with. None when it cannot be read."""
+def record_launch_account(workspace, worker_id: str, session: str) -> None:
+    """Record, for the seat's limit hold, the account this run launches under: a digest of the
+    account its Claude folder (its own when it has one, else the core's) is signed in to, and
+    that folder. An unread account is recorded as unknown. Never raises: the launch goes on."""
     try:
         import core_limit_hold
-        return core_limit_hold.current_account()
-    except Exception:  # noqa: BLE001 - an unread account records nothing, as before
-        return None
+        import worker_claude_folder
+        core = core_limit_hold.launch_config_dir()
+        own = worker_claude_folder.folder(core, worker_id) if core else None
+        folder = str(own) if own is not None and own.is_dir() else core
+        core_limit_hold.record_launch_account(workspace, core_limit_hold.account_fingerprint(folder),
+                                              seat=session, config_dir=folder)
+    except Exception:  # noqa: BLE001 - unrecorded, the seat is never restarted for a new sign-in
+        pass
 
 
 # The Codex worker launcher's exit when another launch holds the session name.
@@ -505,14 +510,15 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             rec = {"worker_id": worker_id}
         elif resumed_id:
             run = wi.start_incarnation(workspace, worker_id, session_id, tmux_socket=socket,
-                                       tmux_session=name, account=launch_account())
+                                       tmux_session=name)
             rec = {"worker_id": worker_id}
         else:
             rec = wi.create_worker(workspace, runtime=runtime, cwd=str(cwd or repo),
                                    host=os.uname().nodename, session_id=session_id,
-                                   tmux_socket=socket, worker_id=worker_id,
-                                   account=None if runtime == "codex" else launch_account())
+                                   tmux_socket=socket, worker_id=worker_id)
         Path(p["delivery_dir"]).mkdir(parents=True, exist_ok=True)
+        if runtime == "claude":
+            record_launch_account(workspace, rec["worker_id"], name)
 
         # start-cli prefers RESUME, so an INHERITED one would beat the SESSION_ID a
         # fresh spawn sets: drop both, then state the single intent.

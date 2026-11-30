@@ -41,7 +41,7 @@ already owns its fact, so the remedy, the sweep and the router honour it:
     python3 pool_manage.py [--workspace WS] [--repo REPO] enable <worker> [--no-start]
     python3 pool_manage.py [--workspace WS] remove <worker> [--hand-off]
     python3 pool_manage.py [--workspace WS] [--repo REPO] reseat <worker>
-    python3 pool_manage.py [--workspace WS] [--repo REPO] retry <worker id> [--in-place]
+    python3 pool_manage.py [--workspace WS] [--repo REPO] retry <worker id> [--in-place] [--parked-only]
     python3 pool_manage.py [--workspace WS] plugins <worker> add|remove <dir>
     python3 pool_manage.py [--workspace WS] plugins <worker> list
     python3 pool_manage.py [--workspace WS] bind <room id> <worker id or label>
@@ -169,16 +169,60 @@ def _take_down(workspace, wid, runner) -> dict:
 
 
 def take_down_held(workspace, wid, runner, end_reason: str = "killed") -> dict:
-    """`_take_down` for a caller that already holds the remedy's lock (a sweep acting on a decision).
-    Nothing owed is touched: the deliveries stay the worker's, for the seat that resumes. A sweep
-    that means to bring the seat straight back closes its runs "crashed", not "killed" (the owner's
-    stop), so a seat whose restart then fails still reads as dead to supervision."""
+    """`_take_down` for a caller that already holds the remedy's lock. Nothing owed is touched: the
+    deliveries stay the worker's, for the seat that resumes. A caller that means to bring the seat
+    straight back closes its runs "crashed", not "killed" (the owner's stop), so a seat whose
+    restart then fails still reads as dead to supervision."""
     sup.set_paused(workspace, wid, True)
     sessions = stop_sessions(workspace, wid, runner=runner)
     down = all(v != "unknown" for v in sessions.values())
     # A seat tmux could not confirm gone keeps its run open, so supervision still sees it.
     closed = rem.close_dead_runs(workspace, wid, end_reason=end_reason) if down else []
     return {"sessions": sessions, "closed_runs": closed, "down": down}
+
+
+def _parked_take_down(workspace, wid, runner) -> dict:
+    """The take-down for a restart nobody asked for by hand: the seat's folder is signed in to another
+    account than the one it runs on. Under the remedy's lock, and only while the pool is not
+    suspended, the accounts still differ and the pane still waits on the limit and nothing else;
+    otherwise {"skipped": why} and nothing is touched. Its runs close "crashed", so a seat whose
+    start then fails still reads as dead to supervision, which starts it again."""
+    with rem.pool_lock(workspace, STOP_LOCK_WAIT_S):
+        why = _not_parked(workspace, wid, runner)
+        if why:
+            import core_limit_hold
+            core_limit_hold.refund_seat_restart(workspace, wi.tmux_session_name(wid))
+            return {"down": False, "sessions": {}, "skipped": why}
+        try:
+            return take_down_held(workspace, wid, runner, end_reason="crashed")
+        finally:
+            sup.set_paused(workspace, wid, False)
+
+
+def _not_parked(workspace, wid, runner) -> str | None:
+    """Why this seat must not be restarted for a new sign-in right now, else None."""
+    import core_limit_hold
+    socket, session = sup._open_tmux(workspace, wid)
+    if not socket:
+        return "it has no open run"
+    if not core_limit_hold.seat_account_change(workspace, session):
+        return "it is not held on another account than the one signed in now"
+    try:
+        capture = runner(["tmux", "-S", str(socket), "capture-pane", "-e", "-p", "-J", "-t", session],
+                         capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "its pane could not be read"
+    gate = sup.pane_gate
+    text = capture.stdout if capture.returncode == 0 else ""
+    plain = sup.plain_text(text) if text else ""
+    # The wait banner alone, or the CLI's own limit menu: a turn or any other dialog is left alone.
+    if not text.strip() or sup.cw.frame_working(plain) or not (
+            gate.limit_holds(text, gate.CLAUDE) or gate.is_usage_limit("selection", plain)):
+        return "its pane no longer waits on the limit alone"
+    # Last, right before the kill: an app quit can land while the pane is read.
+    if rem.suspension(workspace):
+        return "the pool is suspended"
+    return None
 
 
 def stop(workspace, target, *, force=False, runner=subprocess.run) -> dict:
@@ -477,13 +521,14 @@ def unbind(workspace, room: str) -> dict:
     return {"action": "unbind", "room": room, "result": "unbound", "roster_version": out.get("version")}
 
 
-def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None) -> dict:
+def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_only=False) -> dict:
     """Restart `target`'s seat at once, owed work kept: the owner's "retry now" to its limit pause.
     A stopped or retired worker is left alone; a seat that is already gone is just started.
     Run in place (the detached child of `dispatch_retry`): whatever happens, the pause this sets
     for the take-down is lifted again, and every ending (restarted, failed, or an error raised on
     the way) has one terminal result: for a card's tap, reported under its detached key (the card
-    says it); for a bare reply, one DM line."""
+    says it); for a bare reply, one DM line. `parked_only` is the restart for a sign-in to another
+    account (_parked_take_down): a seat it does not apply to is skipped, untouched and unannounced."""
     wid, row = _worker(workspace, target)
     base = {"worker_id": wid, "action": "retry"}
     key = os.environ.get(_DETACHED_KEY_ENV) or None
@@ -503,8 +548,15 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None) -> dict
     out = None
     try:
         socket = sup.run_socket(workspace, wid)
-        if socket is not None and sw.session_state(wi.tmux_session_name(wid), socket, runner=runner) == "exists":
-            t = _take_down(workspace, wid, runner)
+        alive = socket is not None and sw.session_state(wi.tmux_session_name(wid), socket, runner=runner) == "exists"
+        if parked_only and not alive:
+            out = {**base, "result": "skipped", "why": "it has no live session"}
+            return out
+        if alive:
+            t = _parked_take_down(workspace, wid, runner) if parked_only else _take_down(workspace, wid, runner)
+            if t.get("skipped"):
+                out = {**base, "result": "skipped", "why": t["skipped"]}
+                return out
             sup.set_paused(workspace, wid, False)
             if not t["down"]:
                 out = {**base, "result": "failed", "sessions": t["sessions"],
@@ -522,7 +574,8 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None) -> dict
     except OSError:
         out = {**base, "result": "failed", "why": "the seat could not be taken down or started"}
     finally:
-        sup.set_paused(workspace, wid, False)  # never left stopped: the pool supervises it again
+        if (out or {}).get("result") != "skipped":  # a skip touched nothing, the owner's pause included
+            sup.set_paused(workspace, wid, False)  # never left stopped: the pool supervises it again
         if out is None:  # an unexpected error is on its way out: it still ends with one result
             _retry_ended(workspace, row.get("name") or wid,
                          {**base, "result": "failed", "why": "something went wrong while restarting it"}, key)
@@ -561,7 +614,7 @@ def _retry_ended(workspace, name: str, out: dict, key, tell: bool = True, reason
         _tell_owner_retry_failed(workspace, line)
 
 
-def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen) -> dict:
+def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen, parked_only=False) -> dict:
     """Start `retry --in-place` detached in its own session, and return at once: the caller (the
     seat's input watcher) lives in a tmux session the take-down closes."""
     wid, row = _worker(workspace, target)
@@ -571,7 +624,7 @@ def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen) -> dict:
     log = Path(workspace) / "logs" / f"pool-retry-{wid}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, str(RETRY_ENTRY), "--workspace", str(workspace), "--repo", str(repo),
-            "retry", wid, "--in-place", "--after", str(RETRY_HANDOFF_S)]
+            "retry", wid, "--in-place", "--after", str(RETRY_HANDOFF_S)] + (["--parked-only"] if parked_only else [])
     with open(log, "ab") as out:
         popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True)
     return {**base, "result": "dispatched", "log": str(log)}
@@ -613,6 +666,8 @@ def main(argv=None, *, runner=subprocess.run) -> int:
             sp.add_argument("--in-place", action="store_true",
                             help="run the restart in this process (the detached child of a retry)")
             sp.add_argument("--after", type=float, default=0.0, help="seconds to wait before the take-down")
+            sp.add_argument("--parked-only", action="store_true",
+                            help="restart only a seat still waiting on a limit its folder's sign-in no longer has")
         if name == "enable":
             sp.add_argument("--no-start", action="store_true",
                             help="lift the stop/retire without starting a session now")
@@ -650,8 +705,8 @@ def main(argv=None, *, runner=subprocess.run) -> int:
             if a.in_place and a.after > 0:
                 import time as _time
                 _time.sleep(min(a.after, 30.0))
-            out = (retry(ws, a.repo, a.worker, runner=runner) if a.in_place
-                   else dispatch_retry(ws, a.repo, a.worker))
+            out = (retry(ws, a.repo, a.worker, runner=runner, parked_only=a.parked_only) if a.in_place
+                   else dispatch_retry(ws, a.repo, a.worker, parked_only=a.parked_only))
         elif a.cmd == "plugins":
             out = plugins(ws, a.worker, a.op, a.dir)
         elif a.cmd == "bind":

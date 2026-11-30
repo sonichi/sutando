@@ -133,17 +133,21 @@ class ResumeRuntimeSelection(HermeticSpawnTest):
         self.assertEqual(len(wi.incarnations(self.ws, wid)), 2)
         self.assertEqual([p.name for p in (self.ws / "state/workers").iterdir()], [wid])
 
-    def test_each_run_records_the_account_it_launched_under(self):
-        """A seat parked on a limit is bound to its run's account (pool_supervision's new-login rule)."""
+    def test_each_claude_run_records_the_account_it_launched_under(self):
+        """The seat's limit hold is bound to it (core_limit_hold.running_account), run by run."""
+        sys.path.insert(0, str(REPO / "src"))
+        import core_limit_hold as clh
         t = FakeTmux(runtime="claude")
-        with mock.patch.object(sw, "launch_account", return_value="acct-aaaa"):
+        with mock.patch.object(clh, "account_fingerprint", return_value="acct-aaaa"):
             first = self.seed_claude(t)
+        seat = wi.tmux_session_name(first["worker_id"])
+        self.assertEqual(clh.running_account(self.ws, seat), "acct-aaaa")
         t.existing.clear()
-        with mock.patch.object(sw, "launch_account", return_value="acct-bbbb"):
+        with mock.patch.object(clh, "account_fingerprint", return_value=None):
             sw.spawn(self.ws, self.repo, runtime="claude", resume=first["runtime_session_id"], runner=t,
                      require_sentinel=False)
-        runs = wi.incarnations(self.ws, first["worker_id"])
-        self.assertEqual([r.get("account") for r in runs], ["acct-aaaa", "acct-bbbb"])
+        self.assertIsNone(clh.running_account(self.ws, seat), "an unread account never leaves the last run's")
+        self.assertEqual([r.get("account") for r in wi.incarnations(self.ws, first["worker_id"])], [None, None])
 
     def test_explicit_runtime_still_uses_the_recorded_folder(self):
         t = FakeTmux(runtime="codex")
