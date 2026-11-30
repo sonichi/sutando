@@ -205,6 +205,22 @@ class CardButtons(Base):
         self.assertIn("tap a model below", req.message, "no runtime button here (no codex CLI), so none named")
         self.assertNotIn("Another account", req.message, "the card names no button it does not carry")
 
+    def test_with_no_session_report_a_claude_core_is_on_its_launch_model_not_an_older_switch(self):
+        (self.ws / "state" / "model-switch.json").write_text(json.dumps({"model": "claude-sonnet-5[1m]"}))
+        self.assertEqual(RA.current_model(self.ws), "claude-opus-5-5")
+        self.assertIn(sw(self.ws, "sonnet-5-1m-context"), [a.id for a in self.card().actions])
+
+    def test_a_codex_core_is_on_its_switch_record_whatever_the_claude_settings_say(self):
+        import core_session_model
+        state = self.ws / "state"
+        (state / "core-runtime.json").write_text(json.dumps({"runtime": "codex", "session": "s", "started_at": 1}))
+        (state / "model-switch.json").write_text(json.dumps({"model": "gpt-5.5", "runtime": "codex"}))
+        core_session_model.record_statusline(self.ws, {"model": {"id": "claude-sonnet-5"}},
+                                             env={"SUTANDO_CORE_SESSION": "1"})
+        self.assertEqual(RA.current_model(self.ws), "gpt-5.5")
+        (state / "model-switch.json").unlink()
+        self.assertEqual(RA.current_model(self.ws), "claude-opus-5-5", "no record: the launch's, as before")
+
     def test_switch_buttons_skip_the_model_in_use_and_codex_offers_the_runtime_instead(self):
         import core_session_model
         core_session_model.record_statusline(self.ws, {"model": {"id": "claude-sonnet-5[1m]"}},

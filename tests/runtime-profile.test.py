@@ -520,6 +520,9 @@ class SelfRunCore(unittest.TestCase):
     def test_only_the_cores_own_session_reports(self):
         self.assertFalse(self.report("claude-haiku-4-5", env=WORKER_ENV))
         self.assertFalse(self.report("claude-haiku-4-5", env={}))
+        for worker in ({"SUTANDO_INSTANCE_ID": "w1"}, {"SUTANDO_WORKER_ID": "w1"}):
+            self.assertFalse(self.report("claude-haiku-4-5", env=dict(CORE_ENV, **worker)),
+                             "a worker that inherited the core's mark is still a worker")
         self.assertIsNone(core_session_model.observed(self.ws))
         self.assertTrue(self.report("claude-opus-5-5"))
         self.assertFalse(self.report("claude-haiku-4-5", env=WORKER_ENV, ago=1))

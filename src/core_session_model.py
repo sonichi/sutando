@@ -90,16 +90,25 @@ def record_statusline(workspace: Path, status: Any, env: Optional[Mapping[str, s
     return True
 
 
+def recorded_runtime(workspace: Path) -> Optional[str]:
+    """The runtime state/core-runtime.json names, else None."""
+    return _launch(workspace).get("runtime")
+
+
+def _launch(workspace: Path) -> dict:
+    try:
+        launch = json.loads(status_read_path("core-runtime.json", Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return launch if isinstance(launch, dict) else {}
+
+
 def observed(workspace: Path) -> Optional[str]:
     """The model the core's session last reported, when it reported during the recorded launch."""
     seen = _read(workspace)
     if not seen:
         return None
-    try:
-        launch = json.loads(status_read_path("core-runtime.json", Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        launch = None
-    launch = launch if isinstance(launch, dict) else {}
+    launch = _launch(workspace)
     if launch.get("runtime") not in (None, "claude"):
         return None
     started = launch.get("started_at")
