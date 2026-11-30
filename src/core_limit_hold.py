@@ -769,15 +769,27 @@ def hold_while_wedged(workspace: Path, text: Optional[str], now: Optional[float]
     if hold.get("status") != "held" and isinstance(released, (int, float)) and 0 <= now - released < REARM_GRACE_S:
         return None
     model, account = (None, None) if seat else launch_identity(workspace)
-    # The screen is the running core's: its limit is the account it was launched with, not the one the
-    # config may name since (a switch not yet restarted on). Unknown: the config's, as before.
-    # A seat's is the one its own launch recorded; unknown stays unknown, so it is never released on it.
-    account = running_account(workspace, seat) if seat else (running_account(workspace) or account)
+    # A limit is the account its session launched on (a seat's: unknown stays unknown), not one named since.
+    # A core launched unread takes the folder's, unless the folder was seen switching after that launch.
+    record = {} if seat else _launch_record(workspace)
+    account = running_account(workspace, seat) if seat else (_record_account(record) or account)
+    if not seat and "account" in record and not _record_account(record) and _switched_since(workspace, record, now):
+        account = None
     # The caller has judged the screen a limit; text that names none is still this core's limit.
     limit = classify_text(text or "", now, model, PANE_SOURCE) or Limit("usage-limit", now, None, model, PANE_SOURCE)
     decide(workspace, now, evidence=(limit,), launch_model=limit.model or model, launch_account=account,
            seat=seat, seat_label=seat_label, card_surface=card_surface, account_card=account_card)
     return active_hold(workspace, now, seat)
+
+
+def _switched_since(workspace: Path, record: dict, now: float) -> bool:
+    """Whether the core's folder now reads another account than the first one read after the launch
+    `record` was written. A token refresh keeps the account, a return to it is no switch, and a switch
+    before that first reading cannot be placed after the launch: each keeps the hold."""
+    at = record.get("at")
+    switch = observe_session_switch(workspace, None, now) or {}
+    return isinstance(at, (int, float)) and switch.get("base_launch_at") == at \
+        and bool(switch.get("base_account")) and switch.get("account") != switch["base_account"]
 
 
 def release_on_account_change(workspace: Path, now: Optional[float] = None, account: Optional[str] = None,
@@ -836,10 +848,13 @@ def _folder_key(folder) -> str:
 
 
 def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
-                   now: Optional[float] = None) -> Optional[dict]:
+                   now: Optional[float] = None, core_launch_at: Optional[float] = None) -> Optional[dict]:
     """The latest switch of `folder`'s sign-in, as {"key", "gen", "since", "account"}, recorded when
     the account read now differs from the last one seen. A folder seen for the first time counts as
-    switched when `launched` (the session's launch account) differs from it. None when unread."""
+    switched when `launched` (the session's launch account) differs from it. None when unread.
+    Given `core_launch_at` (the core's own launch record time; never a seat's), the first account
+    read after that launch is kept once as the core's baseline (CORE_BASELINE_FILE), returned as
+    `base_account`/`base_launch_at`: the account the core is known to have had at or after it started."""
     if not folder:
         return None
     now = time.time() if now is None else now
@@ -863,9 +878,27 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
             if data.get(fk) != seen:
                 data[fk] = seen
                 write_status(SWITCH_FILE, data, workspace=Path(workspace))
+            base = _core_baseline(workspace, core_launch_at, account) if core_launch_at is not None else {}
     except (OSError, ValueError, TypeError):
         return None
-    return {**seen, "key": f"{fk}:{seen['gen']}"}
+    return {**seen, **base, "key": f"{fk}:{seen['gen']}"}
+
+
+# The first account the core's folder read after the core's launch, set once per core launch.
+CORE_BASELINE_FILE = "core-launch-baseline.json"
+
+
+def _core_baseline(workspace: Path, launch_at, account: str) -> dict:
+    """The core's baseline for its launch at `launch_at`, set to `account` when none is kept for that
+    launch. Called under the switch record's lock. Seats never set or move it."""
+    try:
+        kept = json.loads(status_read_path(CORE_BASELINE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        kept = {}
+    if not isinstance(kept, dict) or kept.get("launch_at") != launch_at or not kept.get("account"):
+        kept = {"launch_at": launch_at, "account": account}
+        write_status(CORE_BASELINE_FILE, kept, workspace=Path(workspace))
+    return {"base_launch_at": kept["launch_at"], "base_account": kept["account"]}
 
 
 def switch_due(switch: Optional[dict], now: Optional[float] = None, stopped_line: bool = False) -> bool:
@@ -881,7 +914,9 @@ def observe_session_switch(workspace: Path, seat: Optional[str] = None,
                            now: Optional[float] = None) -> Optional[dict]:
     """observe_switch for the folder the core (or worker `seat`) signs in from. Never raises."""
     try:
-        return observe_switch(workspace, launch_folder(workspace, seat), running_account(workspace, seat), now)
+        record = _launch_record(workspace, seat)
+        at = record.get("at") if not seat and isinstance(record.get("at"), (int, float)) else None
+        return observe_switch(workspace, launch_folder(workspace, seat), _record_account(record), now, at)
     except Exception:  # noqa: BLE001 - a reading only; the monitor goes on
         return None
 
