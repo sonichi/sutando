@@ -235,6 +235,21 @@ def read(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def recorded_label(workspace, key: Optional[str]) -> Optional[str]:
+    """The display label the record keeps for account `key` (a digest), else None. Read-only."""
+    from claude_account import stored_identity
+    from workspace_default import status_read_path
+    if not key:
+        return None
+    rec = read(status_read_path(QUOTA_FILE, Path(workspace)))
+    held = rec.get("accounts") if isinstance(rec.get("accounts"), dict) else {}
+    for entry in (held.get(key), rec if rec.get("account") == key else None):
+        named = stored_identity(entry)
+        if named:
+            return named["label"]
+    return None
+
+
 def write_atomic(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))

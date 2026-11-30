@@ -488,8 +488,9 @@ watcher holds the inbox; a seat whose Mod was enabled but whose boot still fell 
 Monitor waits until "Move now". A worker started
 before launch accounts were recorded is never moved and the card says so. A core with
 no desktop account store can only move onto whatever account the folder is signed in
-to now; nothing here stores or copies a sign-in. The worker's status line names the
-folder's account, which is not yet the one it runs on until it has moved.
+to now; nothing here stores or copies a sign-in. Until it has moved, the worker's status
+line names the account it launched on and "restart to use <new>" (or "previous account ·
+restart to switch"), never the folder's new account.
 
 A card decision repeats on each tick until the card is actually created, so one
 unreadable capture delays it by a tick rather than suppressing it. The clocks are
