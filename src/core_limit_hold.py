@@ -795,9 +795,8 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
 # up another session's new sign-in by itself.
 STORED_SIGNIN = ".credentials.json"
 ACCOUNT_CONTINUE_FILE = "core-account-continue.json"
-CONTINUE_UNCONFIRMED = ("After the sign-in switch I typed \"continue\" into the core, but could not confirm it "
-                        "went through, so it is not typed again. If the core still shows its usage limit, send "
-                        "it a message to resume it.")
+CONTINUE_UNCONFIRMED = ("I couldn't confirm that the core received \"continue\" after the account switch. If it "
+                        "still shows its usage limit, send it a message to resume it.")
 
 
 def stored_signin(folder) -> bool:

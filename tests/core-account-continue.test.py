@@ -212,7 +212,8 @@ class CoreContinue(unittest.TestCase):
                 self.assertEqual(self.claim()["state"], "unknown")
                 notes = list((self.ws / "results").glob("proactive-core-account-continue-*.txt"))
                 self.assertEqual(len(notes), 1, "the owner is told once")
-                self.assertIn("could not confirm it went through", notes[0].read_text())
+                self.assertIn("I couldn't confirm that the core received \"continue\" after the account switch",
+                              notes[0].read_text())
                 self.assertNotIn("auto_answered", json.loads(Path(self.out).read_text()),
                                  "never reported as answered without confirmation")
 

@@ -182,8 +182,8 @@ Enter only onto exactly that line on a pane that still waits on the limit or sho
 (else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. Only an exit the
 sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
 other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
-tells the owner once in the DM that continue may not have gone through and to send the core a
-message if it still shows its limit. Only a confirmed send is reported as answered.
+tells the owner once in the DM that it couldn't confirm the core received `continue` and to send
+the core a message if it still shows its limit. Only a confirmed send is reported as answered.
 The limit menu takes no typed line, so a core on it is left to its usage-limit card. The core is never restarted for it. With a
 stored sign-in file nothing is typed: the core's own switch path applies. A passive monitor
 (`--no-auto-answer`) and a worker seat's monitor never type it (the worker pool sends a seat its own).
