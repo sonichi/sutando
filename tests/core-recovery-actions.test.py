@@ -219,7 +219,18 @@ class CardButtons(Base):
                                              env={"SUTANDO_CORE_SESSION": "1"})
         self.assertEqual(RA.current_model(self.ws), "gpt-5.5")
         (state / "model-switch.json").unlink()
-        self.assertEqual(RA.current_model(self.ws), "claude-opus-5-5", "no record: the launch's, as before")
+        self.assertIsNone(RA.current_model(self.ws), "no record: unknown, never the Claude settings")
+
+    def test_a_codex_core_is_on_the_model_its_turns_run_never_a_pending_pick(self):
+        state = self.ws / "state"
+        (state / "core-runtime.json").write_text(json.dumps({"runtime": "codex", "session": "s", "started_at": 1}))
+        rec = {"model": "gpt-6", "runtime": "codex", "status": "pending", "rev": 2, "working": "gpt-5.5"}
+        (state / "model-switch.json").write_text(json.dumps(rec))
+        self.assertEqual(RA.current_model(self.ws), "gpt-5.5", "the pick is not taken yet")
+        (state / "model-switch.json").write_text(json.dumps({**rec, "status": "rejected"}))
+        self.assertEqual(RA.current_model(self.ws), "gpt-5.5")
+        (state / "model-switch.json").write_text(json.dumps({"model": "opus"}))
+        self.assertIsNone(RA.current_model(self.ws), "a Claude-era record names no Codex model")
 
     def test_switch_buttons_skip_the_model_in_use_and_codex_offers_the_runtime_instead(self):
         import core_session_model

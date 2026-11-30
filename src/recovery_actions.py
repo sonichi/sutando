@@ -78,15 +78,13 @@ _READ = object()
 
 def current_model(workspace: Path, launch_model=_READ) -> Optional[str]:
     """The model the core runs. Claude: its session's own report (core_session_model), else the
-    launch's (`launch_model` when the caller already read it). Codex: its switch record first."""
+    launch's (`launch_model` when the caller already read it). Codex: the model its turns run on
+    (codex_core_model.named), never a pending pick; None when that is unknown."""
     import core_session_model
     if core_session_model.recorded_runtime(Path(workspace)) == "codex":
-        try:
-            data = json.loads(status_read_path("model-switch.json", Path(workspace)).read_text())
-            if isinstance(data, dict) and data.get("model"):
-                return str(data["model"])
-        except (OSError, ValueError):
-            pass
+        import codex_core_model
+        state = status_read_path(codex_core_model.RECORD, Path(workspace)).parent
+        return codex_core_model.named(codex_core_model.read_record(state)) or None
     seen = core_session_model.observed(Path(workspace))
     if seen:
         return seen
