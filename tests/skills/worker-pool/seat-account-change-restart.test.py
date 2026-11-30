@@ -126,7 +126,7 @@ class Seat(unittest.TestCase):
     def start_run(self, session_id):
         """What spawn_worker.spawn does around the launcher: the run, and the account it launches under."""
         wi.start_incarnation(self.ws, WID, session_id, tmux_socket=self.socket, tmux_session=self.session)
-        sw.record_launch_account(self.ws, WID, self.session)
+        sw.record_launch_account(self.ws, self.session, sw.launch_account(WID))
         self.alive.add(self.session)
         self.pane = IDLE
 
@@ -499,7 +499,7 @@ class TheSpawnRecordsTheAccount(unittest.TestCase):
             cfg.mkdir()
             clh.record_launch_account(ws, "acct-old", seat="sutando-worker-x", config_dir=str(cfg))
             with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
-                sw.record_launch_account(ws, WID, "sutando-worker-x")
+                sw.record_launch_account(ws, "sutando-worker-x", sw.launch_account(WID))
             self.assertIsNone(clh.running_account(ws, "sutando-worker-x"))
             self.assertIsNone(clh.running_account(ws), "the core's own record is another file")
 

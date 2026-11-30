@@ -42,19 +42,27 @@ import tmux_probe  # noqa: E402
 import worker_identity as wi  # noqa: E402
 
 
-def record_launch_account(workspace, worker_id: str, session: str) -> None:
-    """Record, for the seat's limit hold, the account this run launches under: a digest of the
-    account its Claude folder (its own when it has one, else the core's) is signed in to, and
-    that folder. An unread account is recorded as unknown. Never raises: the launch goes on."""
+def launch_account(worker_id: str) -> tuple:
+    """(digest, folder) of the account a Claude run of this worker launches under: the account its
+    Claude folder (its own when it has one, else the core's) is signed in to. An unread account is
+    (None, folder). Never raises."""
     try:
         import core_limit_hold
         import worker_claude_folder
         core = core_limit_hold.launch_config_dir()
         own = worker_claude_folder.folder(core, worker_id) if core else None
         folder = str(own) if own is not None and own.is_dir() else core
-        core_limit_hold.record_launch_account(workspace, core_limit_hold.account_fingerprint(folder),
-                                              seat=session, config_dir=folder)
-    except Exception:  # noqa: BLE001 - unrecorded, the seat is never restarted for a new sign-in
+        return core_limit_hold.account_fingerprint(folder), folder
+    except Exception:  # noqa: BLE001 - unread, the seat is never restarted for a new sign-in
+        return None, None
+
+
+def record_launch_account(workspace, session: str, launch: tuple) -> None:
+    """Keep, for the seat's limit hold, the account its run was launched under (launch_account)."""
+    try:
+        import core_limit_hold
+        core_limit_hold.record_launch_account(workspace, launch[0], seat=session, config_dir=launch[1])
+    except Exception:  # noqa: BLE001 - the launch is done; unrecorded, the seat waits for its reset
         pass
 
 
@@ -517,8 +525,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
                                    host=os.uname().nodename, session_id=session_id,
                                    tmux_socket=socket, worker_id=worker_id)
         Path(p["delivery_dir"]).mkdir(parents=True, exist_ok=True)
-        if runtime == "claude":
-            record_launch_account(workspace, rec["worker_id"], name)
+        launch = launch_account(rec["worker_id"]) if runtime == "claude" else None
 
         # start-cli prefers RESUME, so an INHERITED one would beat the SESSION_ID a
         # fresh spawn sets: drop both, then state the single intent.
@@ -540,6 +547,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             # probe that times out); deleting then would strip a live worker.
             after, detail = session_probe(name, socket, runner)
             if after != "absent":
+                if launch:
+                    record_launch_account(workspace, name, launch)
                 fate = ("is alive" if after == "exists"
                         else f"could not be checked ({detail})")
                 raise SpawnRetained(
@@ -559,6 +568,9 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
                 shutil.rmtree(p["delivery_dir"], ignore_errors=True)
             raise SpawnRefused(f"the runtime launcher failed: {why}")
 
+        # Only once a session is up: a start that failed leaves the last run's record as it was.
+        if launch:
+            record_launch_account(workspace, name, launch)
         # Best-effort: a beat that fails to start is `state: live, beat: absent`,
         # which the roster's own three-state design already tolerates.
         beat_started = False

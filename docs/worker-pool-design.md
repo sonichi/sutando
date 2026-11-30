@@ -403,7 +403,7 @@ on a limit under one account, while its Claude folder is signed in to another, i
 restarted into its own session with its owed work kept, and its card closes when the
 restarted pane is idle. Nothing else restarts a wedged live session.
 
-- Each Claude run records the account it launches under, for its seat only
+- Each Claude run that starts records the account it launched under, for its seat only
   (`core-launch-account.<session>.json`: a digest of the account and the folder it
   signs in from, the worker's own folder when it has one). The seat's limit hold
   carries that account.
