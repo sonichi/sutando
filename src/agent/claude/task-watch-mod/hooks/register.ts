@@ -33,10 +33,17 @@ const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plug
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
-// $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin).
-const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"'
-// The owner notice goes to the s.space DM, tagged with the pool worker that wrote it (proactive_routing's grammar).
-const NOTICE_NAME_PY = 'import os,sys; sys.path.insert(0, sys.argv[1]); from proactive_routing import proactive_filename; print(proactive_filename(sys.argv[2], "ag2space", os.environ.get("SUTANDO_WORKER_ID") or None))'
+// $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin). Always exits 0 and prints
+// `rc=<publisher's exit>`, so a missing line means the run itself failed and its outcome is unknown.
+const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
+// result_publish.py's exit when the file was renamed into place but its directory sync failed: it is visible.
+const PUBLISHED_UNCONFIRMED = 3
+// $1 the results dir, $2 a notice's name without `.txt`: prints a path when it, or a claimed/archived form, exists.
+const FIND_SH = 'find "$1" -maxdepth 4 -name "$2.*" -print 2>/dev/null | head -n 1'
+// proactive_routing's grammar: argv 3 is the destination ("" lets owner routing pick), argv 4 the pool worker.
+const NOTICE_NAME_PY = 'import sys; sys.path.insert(0, sys.argv[1]); from proactive_routing import proactive_filename; print(proactive_filename(sys.argv[2], sys.argv[3] or None, sys.argv[4] or None))'
+// A pool worker's own lane delivers its notices (proactive_routing.WORKER_LANE_CHANNEL); a core leaves it to routing.
+const WORKER_LANE_CHANNEL = 'ag2space'
 // The delivery trail, under the workspace: what the watcher said, what was submitted, and how each submit ended.
 const TRAIL_FILE = 'logs/task-watch-mod.log'
 const TRAIL_LINE_MAX = 2_000
@@ -129,6 +136,12 @@ export function midTurnNotice(names: readonly string[]): string {
     ...names.map((n) => `TASK_FILE: ${n}`),
     'Read each one. If it is quick, handle it fully now; otherwise say what you will do and when, then resume your current work.',
   ].join('\n')
+}
+
+/** One hold's owner notice: its result name, fixed at the first try, and whether a try's outcome is unknown. */
+interface Notice {
+  name: string | null
+  unsure: boolean
 }
 
 /** The owner's one message about tasks held behind a Stop: what is wrong and the one step that fixes it. */
@@ -365,30 +378,62 @@ export class TaskWatch {
   /** Past holdNoticeMs with tasks still held, the owner is told once per hold through a proactive result. */
   private async watchHold(hold: number): Promise<void> {
     const since = await this.host.now()
+    const notice: Notice = { name: null, unsure: false }
     let wait = this.holdNoticeMs
     for (;;) {
       await this.host.sleep(wait)
-      if (this.stopped || hold !== this.holdId || !this.holdOn) return
+      if (!this.holding(hold)) return
       wait = HOLD_RECHECK_MS
-      const n = this.ann.count()
-      if (!n || (await this.host.now()) - since < this.holdNoticeMs) continue
-      if (await this.tellOwner(n)) return
+      if (!this.ann.count() || (await this.host.now()) - since < this.holdNoticeMs) continue
+      if (await this.tellOwner(hold, notice)) return
     }
   }
 
-  private async tellOwner(n: number): Promise<boolean> {
+  /** Whether hold `hold` still stands: the watch runs, no other hold replaced it, and no input ended it. */
+  private holding(hold: number): boolean {
+    return !this.stopped && hold === this.holdId && this.holdOn
+  }
+
+  /**
+   * One owner notice per hold, under one name chosen at the first try, so a retry can never make a second one.
+   * True when the notice is out (or the hold ended, so none is owed); false to try again in a minute.
+   */
+  private async tellOwner(hold: number, notice: Notice): Promise<boolean> {
     const py = this.py
     const ws = this.ws
     if (!py || !ws) return false
-    const ts = Math.floor(await this.host.now())
-    const named = await this.host.run([py, '-c', NOTICE_NAME_PY, `${this.repo}/src`, String(ts)])
-    const name = named?.trim()
-    if (!name) return false
-    const file = `${ws.replace(/\/+$/, '')}/results/${name}`
-    const ok = (await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, file, holdNotice(n)])) !== null
-    this.note(ok ? `told the owner: ${n} task(s) held behind a Stop` : 'could not tell the owner about the held task(s); trying again in a minute')
-    if (!ok) await this.host.log('could not publish the owner notice about tasks held behind a Stop; retrying')
-    return ok
+    const results = `${ws.replace(/\/+$/, '')}/results`
+    if (!notice.name) {
+      const ts = Math.floor(await this.host.now())
+      const worker = (await this.host.run(['printenv', 'SUTANDO_WORKER_ID']))?.trim() ?? ''
+      const channel = worker ? WORKER_LANE_CHANNEL : ''
+      const name = (await this.host.run([py, '-c', NOTICE_NAME_PY, `${this.repo}/src`, String(ts), channel, worker]))?.trim()
+      if (!name || name.includes('/') || !name.endsWith('.txt')) return false
+      notice.name = name
+    }
+    const stem = notice.name.slice(0, -'.txt'.length)
+    if (notice.unsure) {
+      const seen = (await this.host.run(['bash', '-c', FIND_SH, 'bash', results, stem]))?.trim()
+      if (seen) {
+        this.note('the owner notice from the unsure try is there: not sent again')
+        return true
+      }
+    }
+    // Checked after the last await: input that ended the hold meanwhile means no notice, and the count is current.
+    if (!this.holding(hold)) return true
+    const n = this.ann.count()
+    if (!n) return false
+    const out = await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, `${results}/${notice.name}`, holdNotice(n)])
+    const rc = out === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(out)?.[1] ?? null
+    if (rc === '0' || rc === String(PUBLISHED_UNCONFIRMED)) {
+      this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)
+      return true
+    }
+    // No rc line: the run failed or timed out, maybe after the rename, so the next try looks before it publishes.
+    if (rc === null) notice.unsure = true
+    this.note(`could not tell the owner about the held task(s) (${rc === null ? 'outcome unknown' : `exit ${rc}`}); trying again in a minute`)
+    await this.host.log('could not publish the owner notice about tasks held behind a Stop; retrying')
+    return false
   }
 
   /** While a Stop stands, or submits start no turn: the status line with the count, and one toast per wait. */
