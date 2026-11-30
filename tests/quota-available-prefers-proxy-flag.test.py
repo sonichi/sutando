@@ -126,6 +126,7 @@ def _run_real_script(tmp, *args, mutate=None):
     (tmp / "src" / "quota_availability.py").write_text(
         (REPO / "src" / "quota_availability.py").read_text()
     )
+    (tmp / "src" / "claude_account.py").write_text((REPO / "src" / "claude_account.py").read_text())
     (tmp / "src" / "workspace_default.py").write_text(
         "from pathlib import Path\n"
         "def status_read_path(name):\n"

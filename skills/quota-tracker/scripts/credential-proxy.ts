@@ -15,9 +15,9 @@
 import { createServer, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { statusPath } from '../../../src/workspace_default.js';
 
 const PORT = 7846;
@@ -43,7 +43,8 @@ const REJECTION_SNIPPET_BYTES = 2048;
 // item (`Claude Code-credentials-<sha256(config-dir)[0..8]>`), while vanilla
 // Claude Code uses `Claude Code-credentials`. Prefer the scoped item so an
 // interactive `/login` in the Sutando core is the token the proxy injects, then
-// fall back to the vanilla item for older/global installs. When the chosen token
+// use the vanilla item ONLY when no config dir is set: it is the machine's shared
+// login, never a stand-in for a scoped identity (see ownCandidates). When the chosen token
 // is at/near expiry, use its refreshToken to mint a fresh one and write it back
 // to the SAME keychain item. Endpoint + client_id verified from the Claude Code
 // binary (v2.1.170 strings).
@@ -148,11 +149,26 @@ export function keychainServiceCandidates(configDir = process.env.CLAUDE_CONFIG_
 	return [...new Set(services)];
 }
 
+// `security` stderr is piped, not inherited (a missing item wrote a line per
+// request); any OTHER failure, e.g. a locked keychain, is logged once per change.
+const keychainReadErrors = new Map<string, string>();
 function readKeychainSecret(service: string): string {
-	return execFileSync('security', ['find-generic-password', '-s', service, '-w'], {
-		encoding: 'utf-8',
-		timeout: 5000,
-	});
+	try {
+		const out = execFileSync('security', ['find-generic-password', '-s', service, '-w'], {
+			encoding: 'utf-8',
+			timeout: 5000,
+			stdio: ['ignore', 'pipe', 'pipe'],
+		});
+		keychainReadErrors.delete(service);
+		return out;
+	} catch (e) {
+		const detail = String((e as { stderr?: unknown }).stderr || (e as Error).message).trim().split('\n')[0];
+		if (!/could not be found/.test(detail) && keychainReadErrors.get(service) !== detail) {
+			keychainReadErrors.set(service, detail);
+			console.error(`${ts()} [Proxy] keychain read of '${service}' failed: ${redactForLog(detail)}`);
+		}
+		throw e;
+	}
 }
 
 // Read the full cred object from one keychain service (not just accessToken).
@@ -189,10 +205,8 @@ export function readCred(
 	return readCredCandidates(services, readSecret)[0] ?? null;
 }
 
-// Pure: pick the credential to serve. First candidate whose token is usable
-// wins (scoped-first preference preserved); if none is usable, fall back to
-// the first present so degraded handling (pass-through / fail-fast) sees it.
-// A dead scoped item must not eclipse a fresh /login in the default item.
+// Pure: first candidate whose token is usable; if none, the first present, so
+// degraded handling (pass-through / fail-fast) sees it. Callers pass ownCandidates.
 export function selectCred(
 	candidates: StoredClaudeOAuth[],
 	now: number,
@@ -204,6 +218,56 @@ export function selectCred(
 	return candidates[0] ?? null;
 }
 
+// Pure: the items this proxy may inject or refresh. With a config dir set that is
+// ONLY its scoped item; the shared default item serves installs with no config dir.
+export function ownCandidates(
+	candidates: StoredClaudeOAuth[],
+	scopedService: string | null,
+): StoredClaudeOAuth[] {
+	return scopedService ? candidates.filter((c) => c.service === scopedService) : candidates;
+}
+
+// Pure: the log lines for a keychain selection — service names and config dir only.
+export function describeKeychainSelection(
+	service: string | null,
+	scopedService: string | null,
+	configDir: string,
+): { info: string; warning: string | null } {
+	const origin = !service ? ''
+		: scopedService ? ` (scoped to CLAUDE_CONFIG_DIR=${configDir})`
+		: ' (shared default item; no CLAUDE_CONFIG_DIR set)';
+	return {
+		info: `keychain service selected: ${service ? `'${service}'` : 'none'}${origin}`,
+		warning: scopedService && !service
+			? `WARNING: no keychain item '${scopedService}' for CLAUDE_CONFIG_DIR=${configDir}. The shared ` +
+				`'${DEFAULT_KEYCHAIN_SERVICE}' item is not used in its place (it may be another account). ` +
+				'Requests that carry their own credential are forwarded untouched; others get a 401. ' +
+				'If this proxy serves a Sutando core, its CLAUDE_CONFIG_DIR must be the core\'s ' +
+				'(reinstall: bash src/install-credential-proxy-launchd.sh), or run /login in the core.'
+			: null,
+	};
+}
+
+// Pure: the once-per-state warning for a scoped token that cannot be made usable.
+export function scopedTokenUnusableWarning(verdict: 'expired' | 'rejected', scopedService: string): string {
+	return `WARNING: the token in keychain item '${scopedService}' is ${verdict} and could not be refreshed. ` +
+		`The shared '${DEFAULT_KEYCHAIN_SERVICE}' item is not used in its place. Requests that carry their own ` +
+		'credential are forwarded untouched; others get a 401. Run /login in the core to restore injection.';
+}
+
+// 401 body for a proxy with a config dir and no login stored under it.
+export function authMissingBody(scopedService: string, configDir: string): string {
+	return JSON.stringify({
+		type: 'error',
+		error: {
+			type: 'authentication_error',
+			message:
+				`sutando credential-proxy: no login is stored for CLAUDE_CONFIG_DIR=${configDir} (keychain item ` +
+				`'${scopedService}') and the request carried no credential. Run /login in Claude Code under that config dir.`,
+		},
+	});
+}
+
 // Atomically write the cred back to the keychain. Returns true ONLY after a
 // read-back confirms the new accessToken landed — the rotation-lockout guard:
 // if we consumed a (rotating) refresh token we MUST be sure its replacement
@@ -211,7 +275,7 @@ export function selectCred(
 function keychainAccount(service: string): string | null {
 	try {
 		const meta = execFileSync('security', ['find-generic-password', '-s', service], {
-			encoding: 'utf-8', timeout: 5000,
+			encoding: 'utf-8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
 		});
 		const m = meta.match(/"acct"<blob>="([^"]*)"/);
 		return m ? m[1] : null;
@@ -465,6 +529,11 @@ export interface ProxyDeps {
 	// supervised/unsupervised default without process-env/import-order
 	// tricks; production always gets the env-derived value below.
 	giveUpAfter: number;
+	// The keychain item scoped to this proxy's CLAUDE_CONFIG_DIR, or null when
+	// no config dir is set (then the default item is the right one, not a fallback).
+	scopedItem: string | null;
+	// That config dir, for the selection log lines only.
+	configDir: string;
 }
 
 export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
@@ -483,8 +552,12 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		idleTimeoutMs: UPSTREAM_IDLE_TIMEOUT_MS,
 		exitProcess: (code) => process.exit(code),
 		giveUpAfter: REFRESH_GIVE_UP_AFTER,
+		scopedItem: null,
+		configDir: (process.env.CLAUDE_CONFIG_DIR ?? '').trim(),
 		...overrides,
 	};
+	// One source for the scoped item: the item the account is bound to is the item the proxy reads.
+	if (!('scopedItem' in overrides)) deps.scopedItem = deps.scopedService();
 	const upstreamPort = deps.upstreamUrl.port ? Number(deps.upstreamUrl.port) : 443;
 
 	// Single-flight guard: at most one refresh in progress, so concurrent requests
@@ -528,12 +601,34 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		return refreshInFlight;
 	}
 
+	// The service in use is logged at start and on change, never per request.
+	let announced: string | null = null;
+	function pick(): StoredClaudeOAuth | null {
+		const own = ownCandidates(deps.readCredCandidates(), deps.scopedItem);
+		const stored = selectCred(own, deps.now(), rejectedToken);
+		const key = stored?.service ?? '';
+		if (key !== announced) {
+			announced = key;
+			const { info, warning } = describeKeychainSelection(stored?.service ?? null, deps.scopedItem, deps.configDir);
+			console.log(`${ts()} [Proxy] ${info}`);
+			if (warning) console.error(`${ts()} [Proxy] ${warning}`);
+		}
+		return stored;
+	}
+
+	// One warning per state while the scoped token is unusable; reset once it is ok.
+	let unusable: string | null = null;
+	function noteScopedToken(verdict: 'ok' | 'expired' | 'rejected'): void {
+		if (verdict === 'ok') { unusable = null; return; }
+		if (!deps.scopedItem || unusable === verdict) return;
+		unusable = verdict;
+		console.error(`${ts()} [Proxy] ${scopedTokenUnusableWarning(verdict, deps.scopedItem)}`);
+	}
+
 	// Re-read the keychain (every call — no cache, so /login lands within one
 	// request) and refresh first when at/near expiry or upstream-rejected.
-	// selectCred scans ALL candidate items: a fresh /login in the default item
-	// must be found even while a dead scoped item exists.
 	async function resolveCredential(): Promise<StoredClaudeOAuth | null> {
-		const stored = selectCred(deps.readCredCandidates(), deps.now(), rejectedToken);
+		const stored = pick();
 		if (!stored) return null;
 		const { service, oauth: cred } = stored;
 		const nearExpiry =
@@ -545,7 +640,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		if (shouldAttemptRefresh(needsRefresh, deps.now(), nextRefreshAllowedAt)) {
 			if (nearExpiry) console.log(`${ts()} [Proxy] stored token at/near expiry — attempting refresh`);
 			await runSingleFlightRefresh(service, cred);
-			return selectCred(deps.readCredCandidates(), deps.now(), rejectedToken) ?? stored;
+			return pick() ?? stored;
 		}
 		return stored;
 	}
@@ -554,7 +649,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 	// backoff window allows) → rebuild → retry once. Null = give up loud.
 	async function recoverAfter401(failedToken: string): Promise<StoredClaudeOAuth | null> {
 		rejectedToken = failedToken;
-		const stored = selectCred(deps.readCredCandidates(), deps.now(), rejectedToken);
+		const stored = selectCred(ownCandidates(deps.readCredCandidates(), deps.scopedItem), deps.now(), rejectedToken);
 		console.log(`${ts()} [Proxy] keychain re-read after 401: ${stored ? 'credential present' : 'no credential'}`);
 		if (!stored) return null;
 		if (
@@ -565,7 +660,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		}
 		if (stored.oauth.refreshToken && shouldAttemptRefresh(true, deps.now(), nextRefreshAllowedAt)) {
 			await runSingleFlightRefresh(stored.service, stored.oauth);
-			const after = selectCred(deps.readCredCandidates(), deps.now(), rejectedToken);
+			const after = selectCred(ownCandidates(deps.readCredCandidates(), deps.scopedItem), deps.now(), rejectedToken);
 			if (
 				after &&
 				after.oauth.accessToken !== failedToken &&
@@ -577,7 +672,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		return null;
 	}
 
-	return createServer((req, res) => {
+	const server = createServer((req, res) => {
 		const chunks: Buffer[] = [];
 		req.on('data', (c) => chunks.push(c));
 		req.on('end', async () => {
@@ -598,20 +693,29 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 
 			// Read token fresh from keychain each request, refreshing it first if it
 			// is at/near expiry (self-refresh covers headless nodes).
+			// Kept so a scoped token that cannot be recovered hands back to it, never to the shared item.
+			const clientAuthorization = headers['authorization'];
 			const accountBefore = deps.readAccount();
 			const stored = await resolveCredential();
 			// The token this proxy injected, if any — non-null means WE authored the
 			// request's auth and own the 401-recovery duty for it.
 			let injectedToken: string | null = null;
 			if (!stored) {
+				if (!hasClientAuth && deps.scopedItem) {
+					res.writeHead(401, { 'content-type': 'application/json' });
+					res.end(authMissingBody(deps.scopedItem, deps.configDir));
+					return;
+				}
 				if (!hasClientAuth) {
 					res.writeHead(502);
 					res.end('No OAuth token in keychain');
 					return;
 				}
-				console.log(`${ts()} [Proxy] no keychain credential — passing client credential through`);
+				// With a config dir set, pick() already warned once; no line per request.
+				if (!deps.scopedItem) console.log(`${ts()} [Proxy] no keychain credential — passing client credential through`);
 			} else {
 				const verdict = classifyCredential(stored.oauth, deps.now(), rejectedToken);
+				noteScopedToken(verdict);
 				if (verdict === 'ok') {
 					// Inject OAuth token for auth requests
 					if (headers['authorization']) {
@@ -622,7 +726,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 				} else if (hasClientAuth) {
 					// Never inject a known-dead token over a client credential that may
 					// be fresher (the /login case) — pass it through untouched.
-					console.log(`${ts()} [Proxy] stored token ${verdict}, refresh unavailable — pass-through engaged (client credential forwarded untouched)`);
+					if (!deps.scopedItem) console.log(`${ts()} [Proxy] stored token ${verdict}, refresh unavailable — pass-through engaged (client credential forwarded untouched)`);
 				} else {
 					console.error(`${ts()} [Proxy] stored token ${verdict}, refresh unavailable, no client credential — failing fast (401)`);
 					deps.recordCredentialState('exhausted', `stored token ${verdict}, refresh unavailable`);
@@ -676,8 +780,20 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 									forward(1);
 									return;
 								}
-								console.error(`${ts()} [Proxy] credential recovery failed — forwarding the upstream 401 (re-auth with /login)`);
 								deps.recordCredentialState('exhausted', 'post-401 recovery failed (reload + refresh)');
+								if (
+									deps.scopedItem && typeof clientAuthorization === 'string' &&
+									clientAuthorization !== `Bearer ${injectedToken}`
+								) {
+									// The scoped token is dead and its own item cannot replace it:
+									// the client's credential goes up once, the shared item never.
+									noteScopedToken('rejected');
+									headers['authorization'] = clientAuthorization;
+									injectedToken = null;
+									forward(1);
+									return;
+								}
+								console.error(`${ts()} [Proxy] credential recovery failed — forwarding the upstream 401 (re-auth with /login)`);
 								const h = { ...upRes.headers };
 								delete h['content-length'];
 								delete h['transfer-encoding'];
@@ -754,6 +870,9 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 			forward(0);
 		});
 	});
+	// Name the selected service once at start, before the first request.
+	server.on('listening', () => { try { pick(); } catch { /* best effort */ } });
+	return server;
 }
 
 // Back-compat sync reader (startup probe only — does not refresh).
@@ -770,9 +889,18 @@ function readQuotaFile(): Record<string, unknown> {
 	}
 }
 
-function writeQuotaFile(state: Record<string, unknown>): void {
-	mkdirSync(dirname(QUOTA_FILE), { recursive: true });
-	writeFileSync(QUOTA_FILE, JSON.stringify(state, null, 2));
+/** Replace the record atomically with an owner-only file: it names a sign-in address. A wider
+ *  file already on disk is tightened by the replace; where modes do not apply, `mode` is ignored. */
+export function writeQuotaFile(state: Record<string, unknown>, path: string = QUOTA_FILE): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	try {
+		writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600, flag: 'wx' });
+		renameSync(tmp, path);
+	} catch (err) {
+		try { unlinkSync(tmp); } catch { /* never created */ }
+		throw err;
+	}
 }
 
 /** The record after one rejection is appended. A 429 after the headers ends an
@@ -817,12 +945,13 @@ export function boundAccount(
 	return scoped && service === scoped && before && before === after ? before : null;
 }
 
-/** The `acct_` label of the account the CLI in `configDir` is signed in to, else null.
- *  Same digest as core_limit_hold.account_digest; only non-secret identity fields are read. */
-export function accountLabel(
-	configDir = process.env.CLAUDE_CONFIG_DIR,
-	read: (path: string) => string = (path) => readFileSync(path, 'utf8'),
-): string | null {
+type ReadText = (path: string) => string;
+const readText: ReadText = (path) => readFileSync(path, 'utf8');
+
+/** The `oauthAccount` object of the CLI's `.claude.json` in `configDir`, else null; no token is in it. */
+export function readOauthAccount(
+	configDir = process.env.CLAUDE_CONFIG_DIR, read: ReadText = readText,
+): Record<string, unknown> | null {
 	if (!configDir) return null;
 	let acct: unknown;
 	try {
@@ -830,29 +959,88 @@ export function accountLabel(
 	} catch {
 		return null;
 	}
-	if (!acct || typeof acct !== 'object' || Array.isArray(acct)) return null;
-	const a = acct as Record<string, unknown>;
+	return acct && typeof acct === 'object' && !Array.isArray(acct) ? acct as Record<string, unknown> : null;
+}
+
+/** The `acct_` label of an `oauthAccount` object, else null.
+ *  Same digest as claude_account.account_digest; only non-secret identity fields are read. */
+export function labelOf(a: Record<string, unknown> | null): string | null {
+	if (!a) return null;
 	const ident = ['accountUuid', 'organizationUuid', 'emailAddress'].map((k) => (a[k] ? String(a[k]) : ''));
 	if (!ident.some(Boolean)) return null;
 	return `acct_${createHash('sha256').update(ident.join('\0')).digest('hex').slice(0, 6)}`;
 }
 
+/** The `acct_` label of the account the CLI in `configDir` is signed in to, else null. */
+export function accountLabel(configDir = process.env.CLAUDE_CONFIG_DIR, read: ReadText = readText): string | null {
+	return labelOf(readOauthAccount(configDir, read));
+}
+
+export type AccountIdentity = Record<string, string>;
+const IDENTITY_FIELDS: Array<[string, string]> = [['email', 'emailAddress'], ['organization', 'organizationName'],
+	['organization_type', 'organizationType'], ['organization_role', 'organizationRole']];
+const IDENTITY_KEYS = [...IDENTITY_FIELDS.map(([k]) => k), 'label'];
+const IDENTITY_TEXT_MAX = 120;
+
+function identityText(value: unknown): string {
+	if (typeof value !== 'string') return '';
+	const flat = value.replace(/[\x00-\x20\x7f]+/g, ' ').replace(/^ +| +$/g, '');
+	return Array.from(flat).slice(0, IDENTITY_TEXT_MAX).join('').replace(/^ +| +$/g, '');
+}
+
+/** Same rule as claude_account.account_identity; both run tests/fixtures/account-identity.parity.json. */
+export function identityOf(a: Record<string, unknown> | null): AccountIdentity | null {
+	if (!a || !labelOf(a)) return null;
+	const out: AccountIdentity = {};
+	for (const [key, src] of IDENTITY_FIELDS) {
+		const text = identityText(a[src]);
+		if (text) out[key] = text;
+	}
+	const orgId = identityText(a.organizationUuid);
+	const which = out.organization || (orgId ? `org ${Array.from(orgId).slice(0, 8).join('')}` : '');
+	const label = [out.email ?? '', which].filter(Boolean).join(' \u00b7 ');
+	if (!label) return null;
+	out.label = label;
+	return out;
+}
+
+/** The identity a record carries, reduced to its known text fields; null without a label. */
+export function storedIdentity(record: unknown): AccountIdentity | null {
+	const raw = (record as { identity?: unknown } | null)?.identity;
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const out: AccountIdentity = {};
+	for (const key of IDENTITY_KEYS) {
+		const text = identityText((raw as Record<string, unknown>)[key]);
+		if (text) out[key] = text;
+	}
+	return out.label ? out : null;
+}
+
+/** The identity to stamp beside `account`: the config dir's login, only while it is still that account. */
+export function identityFor(account: string | null, acct: Record<string, unknown> | null): AccountIdentity | null {
+	return account && labelOf(acct) === account ? identityOf(acct) : null;
+}
+
 /** The record one header-bearing response writes; it replaces the file. `account` is the
- *  label of the credential that request was sent with; a write without one names no account. */
+ *  label of the credential that request was sent with; a write without one names no account.
+ *  `identity` names that account for a person; without one the same account's earlier name stays. */
 export function quotaStateFromHeaders(
 	prev: Record<string, unknown>, headers: Record<string, string>, model: string, nowIso: string,
-	account: string | null = null,
+	account: string | null = null, identity: AccountIdentity | null = null,
 ): Record<string, unknown> {
 	// The header write replaces the file, so carry the rejection ledger across it.
 	const prevLedger = prev.recent_rejections;
 	// Another account's model hint is not carried: a model-less request names no model then.
 	const prevAccount = (typeof prev.account === 'string' && prev.account) || null;
 	const lastRequest = withLastRequest(prevAccount === (account || null) ? prev : {}, model, nowIso);
+	const named = account
+		? storedIdentity({ identity }) ?? (prevAccount === account ? storedIdentity(prev) : null) : null;
 	const state: Record<string, unknown> = {
 		available: true,
 		last_checked: nowIso,
 		headers,
 		...(account ? { account } : {}),
+		...(named ? { identity: named } : {}),
 		recent_rejections: Array.isArray(prevLedger) ? prevLedger.filter(isRejectionRecord) : [],
 		...(lastRequest ? { last_request: lastRequest } : {}),
 		// The header write replaces the file — carry credential health across it
@@ -887,7 +1075,8 @@ export function quotaStateFromHeaders(
 
 function updateQuotaState(headers: Record<string, string>, model = '', account: string | null = null): void {
 	try {
-		writeQuotaFile(quotaStateFromHeaders(readQuotaFile(), headers, model, new Date().toISOString(), account));
+		writeQuotaFile(quotaStateFromHeaders(readQuotaFile(), headers, model, new Date().toISOString(), account,
+			identityFor(account, readOauthAccount())));
 	} catch { /* best effort */ }
 }
 
