@@ -25,11 +25,11 @@ from pathlib import Path
 
 from ... import claude_signin_handoff as handoff
 from ...claude_signin_handoff import (ANSI_RE, CODE_RE, CODE_WAIT_S, END, LINK_RE, LINK_WAIT_S, LOGIN_WAIT_S,
-                                      NOT_WAITING, SEAL_FILE, Refused, born, cancel, give_checked, give_code, sweep,
-                                      waiting)
+                                      NOT_WAITING, REFUSED_CODE, SEAL_FILE, Refused, born, cancel, give_checked,
+                                      give_code, sweep, waiting)
 
 __all__ = ["ANSI_RE", "CODE_RE", "CODE_WAIT_S", "END", "LINK_RE", "LINK_WAIT_S", "LOGIN_WAIT_S", "NOT_WAITING",
-           "SEAL_FILE", "Refused", "born", "cancel", "give_checked", "give_code", "sweep", "waiting"]
+           "REFUSED_CODE", "SEAL_FILE", "Refused", "born", "cancel", "give_checked", "give_code", "sweep", "waiting"]
 
 STATUS_WAIT_S = 30.0
 PROXY_VAR = "ANTHROPIC_BASE_URL"

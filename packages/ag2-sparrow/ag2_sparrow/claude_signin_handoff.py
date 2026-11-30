@@ -39,6 +39,11 @@ LINK_RE = re.compile(r"https://[^\s\x07\x1b]+/oauth/authorize\?[^\s\x07\x1b]+")
 # (agent_card.CLICK_INPUT_MAX), so a code this accepts is never dropped on its way here.
 CODE_RE = re.compile(r"[A-Za-z0-9_\-#.~+/=]{8,1401}")
 NOT_WAITING = "no sign-in is waiting for a code; start one first"
+# The only reasons a give answers with: what the CLI printed is read to choose one, never passed on.
+NOT_A_CODE = "that does not look like a sign-in code; copy the whole code from the sign-in page"
+REFUSED_CODE = "Claude Code did not accept that code"
+NOT_FINISHED = "the sign-in did not finish in time"
+ENDED = "Claude Code's sign-in ended before it finished"
 SEAL_FILE = "seal"          # a card's private key for this sign-in's code (card_seal): gone when the sign-in ends
 
 END = object()              # what `give_checked`'s check returns to end the sign-in it looked at, under the same lock
@@ -159,7 +164,7 @@ def give_code(state_dir, code: str, wait_s: float = CODE_WAIT_S, sleep=time.slee
     d = Path(state_dir)
     code = (code or "").strip()
     if not CODE_RE.fullmatch(code):
-        return False, "that does not look like a sign-in code; copy the whole code from the sign-in page"
+        return False, NOT_A_CODE
     with locked(d):
         return _give_code(d, code, wait_s, sleep)
 
@@ -180,7 +185,7 @@ def give_checked(state_dir, check, wait_s: float = CODE_WAIT_S, sleep=time.sleep
         code = code.strip()
         if not CODE_RE.fullmatch(code):
             end(d)
-            return False, "that does not look like a sign-in code; copy the whole code from the sign-in page"
+            return False, NOT_A_CODE
         return _give_code(d, code, wait_s, sleep)
 
 
@@ -205,11 +210,9 @@ def _give_code(d, code, wait_s, sleep):
     end(d)
     if result.get("exit") == 0:
         return True, ""
-    refused = [ln[ln.index("Couldn't log in"):].strip() for ln in said.splitlines() if "Couldn't log in" in ln]
-    if refused:
-        return False, refused[-1][:300]
-    return False, ("the sign-in did not finish in time" if not result else
-                   "Claude Code's sign-in ended with exit code %s" % result.get("exit"))
+    if "Couldn't log in" in said:
+        return False, REFUSED_CODE
+    return False, NOT_FINISHED if not result else ENDED
 
 
 def supervise(state_dir: str, claude: str, login_args=(), wait_s: float = LOGIN_WAIT_S) -> int:

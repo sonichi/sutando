@@ -119,7 +119,10 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   code card becomes "Added <label>. It's saved and not in use yet." and a fresh account card follows; adding
   never switches. A refused code, Cancel, or the 600 s wait (told by a detached `add-watch`) ends the sign-in by
   its recorded pid and start time, deletes the key, the folder's item and the folder, and the card says nothing
-  changed in the core; whatever a crash leaves is swept on the next card or tap. One add at a time; refused
+  changed in the core; whatever a crash leaves is swept on the next card or tap. The card never shows what the CLI printed: a
+  failure is one of a fixed set of reasons. If the list of saved accounts cannot be written after the new item
+  was, the item is put back as it was (removed, or the previous copy restored); if even that fails it is noted
+  in `state/claude-signins.pending.json` and listed by the next card, and the owner is told which happened. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
   `.credentials.json` are never read or written by an add.
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action

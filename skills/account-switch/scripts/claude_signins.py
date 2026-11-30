@@ -251,6 +251,11 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
     was not saved, the key whose saved copy the owner may replace with it ("" when none), and the
     fingerprint of the sign-in shown, which a Replace must still find in place."""
     out = {"current": current_key(cdir), "note": "", "replace": "", "seen": ""}
+    try:
+        with _locked(ws):
+            reconcile(ws)
+    except (KeychainError, OSError):
+        pass        # tried again on the next card
     if cdir is None or blocked(cdir):
         return out
     try:
@@ -422,6 +427,19 @@ class NotAdded(Exception):
     """The new sign-in could not be saved; the words name no secret."""
 
 
+class PartialSave(NotAdded):
+    """The new sign-in's item may be in the Keychain while the list does not name it; words for the owner."""
+
+
+PENDING = ("state", "claude-signins.pending.json")
+NOT_LISTED = ("I couldn't update my list of saved accounts, so I put the saved sign-ins back as they were. "
+              "Nothing changed in the core. Tap Add account… to try again.")
+LISTED_LATER = ("The new sign-in for {label} is saved in this Mac's Keychain, but my list of saved accounts couldn't "
+                "be updated; I'll add it the next time you ask for the account card. Nothing changed in the core.")
+UNSURE = ("The new sign-in for {label} may be saved in this Mac's Keychain, but I couldn't update my list or put it "
+          "back as it was. Nothing changed in the core. Ask me for the account card to check.")
+
+
 def staging_service(staging: Path, cdir: Optional[Path]) -> str:
     """The staging folder's Keychain service, only when it is not the core folder's (nor the same folder)."""
     service = keychain_service(str(staging))
@@ -448,8 +466,61 @@ def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
         if _owner(accounts, _fp(oauth)) not in (None, key):
             raise NotAdded("that sign-in is saved for another account")
         replaced = key in accounts
-        _keep(ws, accounts, key, acct, oauth)
+        previous = _read(SAVED_SERVICE, key)
+        try:
+            _keep(ws, accounts, key, acct, oauth)
+        except (OSError, KeychainError):
+            if _put_back(key, previous):
+                raise PartialSave(NOT_LISTED) from None
+            try:
+                _note_pending(ws, key, acct)
+            except OSError:
+                raise PartialSave(UNSURE.format(label=label_of(acct))) from None
+            raise PartialSave(LISTED_LATER.format(label=label_of(acct))) from None
     return {"key": key, "label": label_of(acct), "replaced": replaced}
+
+
+def _put_back(key: str, previous: Optional[str]) -> bool:
+    """The saved item for `key` as it was before an add (gone if there was none); whether it reads back so."""
+    try:
+        if previous is None:
+            _delete(SAVED_SERVICE, key)
+        elif _read(SAVED_SERVICE, key) != previous:
+            _write(SAVED_SERVICE, key, previous)
+        return _read(SAVED_SERVICE, key) == previous
+    except KeychainError:
+        return False
+
+
+def _note_pending(ws: Path, key: str, acct: dict) -> None:
+    from local_record import write_whole
+    path = ws.joinpath(*PENDING)
+    try:
+        pending = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pending = {}
+    pending = pending if isinstance(pending, dict) else {}
+    pending[key] = acct
+    write_whole(path, pending)
+
+
+def reconcile(ws: Path) -> None:
+    """List each saved item an add left out of the index (its index write failed); call under the lock."""
+    path = ws.joinpath(*PENDING)
+    try:
+        pending = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    accounts = _index(ws)
+    for key, acct in (pending.items() if isinstance(pending, dict) else ()):
+        if not (isinstance(acct, dict) and account_digest(acct) == key):
+            continue
+        oauth = _usable(_parsed(_read(SAVED_SERVICE, key)))
+        if oauth is not None:
+            fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != _fp(oauth)][-(FP_KEPT - 1):]
+            accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps + [_fp(oauth)], "at": int(time.time())}
+    _write_index(ws, accounts)
+    path.unlink()
 
 
 def drop_staging(staging: Path, cdir: Optional[Path] = None) -> None:

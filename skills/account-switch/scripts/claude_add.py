@@ -67,6 +67,12 @@ EXPIRED = ("The sign-in wasn't finished within 10 minutes, so I ended it. " + NO
 ENDED = "The sign-in ended before a code arrived, so I cleaned it up. " + NOTHING + " Tap Add account… to start again."
 
 
+# The owner reads one of these, never what the CLI printed (handoff gives only its own fixed reasons).
+REASONS = {handoff.REFUSED_CODE: "Claude Code didn't accept that code", handoff.NOT_FINISHED: "it didn't finish in time",
+           handoff.ENDED: "Claude Code's sign-in ended before it finished",
+           handoff.NOT_WAITING: "no sign-in was waiting for that code"}
+
+
 class Refused(Exception):
     """Nothing was started; the message is the owner's one line."""
 
@@ -230,13 +236,15 @@ def give(ws: Path, cdir: Optional[Path], nonce: str, click: dict, *, run=subproc
             if why:
                 return {"outcome": why["is"], "words": {"unsealed": UNSEALED, "no_value": NO_VALUE}.get(why["is"], BAD)}
             if not ok:
-                return {"outcome": "failed", "words": FAILED % (failed or "the sign-in ended")}
+                return {"outcome": "failed", "words": FAILED % REASONS.get(failed, REASONS[handoff.ENDED])}
             if not subscription(staging, run):
                 return {"outcome": "not_subscription", "words": NOT_SUBSCRIPTION}
             if cdir is not None and signins.current_key(staging) == signins.current_key(cdir):
                 return {"outcome": "in_use", "words": IN_USE}
             try:
                 got = signins.adopt(ws, staging, cdir)
+            except signins.PartialSave as e:
+                return {"outcome": "partial", "words": str(e)}
             except (signins.NotAdded, signins.KeychainError, OSError) as e:
                 return {"outcome": "failed", "words": FAILED % (str(e) if isinstance(e, signins.NotAdded) else
                                                                   "the new sign-in could not be saved")}

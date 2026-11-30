@@ -92,13 +92,13 @@ class Handoff(Base):
         for bad in ("", "short", "two words here", "x" * 3000):
             self.assertIn("does not look like", h.give_code(self.wait, bad)[1])
         self.assertTrue(h.waiting(self.wait))
-        self.assertEqual(h.give_code(self.wait, "wrong-code#s1"), (False, "Couldn't log in: That code wasn't accepted."))
+        self.assertEqual(h.give_code(self.wait, "wrong-code#s1"), (False, h.REFUSED_CODE))
         self.assertFalse(h.waiting(self.wait) or self.wait.exists())
         self.start()
-        self.assertEqual(h.give_code(self.wait, "silent-code#s1"), (False, "Claude Code's sign-in ended with exit code 7"))
+        self.assertEqual(h.give_code(self.wait, "silent-code#s1"), (False, h.ENDED))
         self.start()
         self.assertEqual(h.give_code(self.wait, "slow-code#s1", wait_s=0, sleep=lambda s: None),
-                         (False, "the sign-in did not finish in time"))
+                         (False, h.NOT_FINISHED))
 
     def test_give_checked_decides_under_the_lock_and_end_ends_only_that_sign_in(self):
         self.start()

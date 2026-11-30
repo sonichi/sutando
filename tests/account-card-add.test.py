@@ -86,8 +86,11 @@ if sys.argv[1:3] == ["auth", "login"]:
     if mode == "quit":
         sys.exit(3)
     line = sys.stdin.readline().strip()
+    if mode == "noise":
+        print("Error: tok-SECRET-noise at https://claude.ai/x?state=s <b>boom</b>")
+        sys.exit(2)
     if line != GOOD:
-        print("Couldn't log in: That code wasn't accepted.")
+        print("Couldn't log in: That code wasn't accepted. tok-SECRET-leak <b>x</b>")
         sys.exit(1)
     who = json.load(open(os.path.join(os.path.dirname(MODE), "claude-as"))) if os.path.exists(
         os.path.join(os.path.dirname(MODE), "claude-as")) else ACCT
@@ -223,7 +226,7 @@ class Add(AddBase):
         claude = self.pids()["claude"]
         rc, out = self.submit(WRONG)
         self.assertEqual((rc, out["status"]), (1, "refused"))
-        self.assertIn("Couldn't log in: That code wasn't accepted.", out["say"])
+        self.assertIn(claude_add.REASONS[handoff.REFUSED_CODE], out["say"])
         self.assertIn("Nothing changed in the core.", out["say"])
         self.assertTrue(self.gone(claude))
         self.assertIsNone(self.item(signins.SAVED_SERVICE, signins.account_digest(ACCT_C)))
@@ -243,6 +246,17 @@ class Add(AddBase):
                 self.assertTrue(self.gone(claude))
                 self.left_nothing()
                 self.assertEqual([x["argv"][:2] for x in self.logins()].count(["auth", "status"]), 0)
+
+    def test_what_the_cli_prints_never_reaches_the_card(self):
+        for mode, code, reason in (("ok", WRONG, handoff.REFUSED_CODE), ("noise", GOOD, handoff.ENDED)):
+            with self.subTest(mode):
+                self.mode.write_text(mode)
+                self.add(source_message_id=f"$add-{mode}")
+                rc, out = self.submit(code)
+                self.assertEqual((rc, out["say"]), (1, claude_add.FAILED % claude_add.REASONS[reason]))
+                shown = json.dumps([c[1] for c in self.fake.calls]) + "".join(self.outputs)
+                for printed in ("tok-SECRET", "<b>", "boom", "Couldn't log in", "Error:"):
+                    self.assertNotIn(printed, shown)
 
     def test_a_code_without_its_state_is_refused_before_it_reaches_the_cli(self):
         # It fits the handoff's CODE_RE; only the code#state shape check keeps it from the CLI.
@@ -456,6 +470,64 @@ class AddEdges(AddBase):
                 signins.drop_staging(staging, self.cdir)
         signins.drop_staging(staging, self.cdir)
         self.assertFalse(staging.exists())
+
+
+class PartialSave(AddBase):
+    """The saved item is written but the list of saved accounts is not: put back, or listed on the next card."""
+
+    def failing_index(self):
+        real = signins._write_index
+
+        def write(ws, accounts):
+            if signins.account_digest(ACCT_C) in accounts:
+                raise OSError("read-only")
+            return real(ws, accounts)
+        return mock.patch.object(signins, "_write_index", write)
+
+    def key(self):
+        return signins.account_digest(ACCT_C)
+
+    def test_a_new_account_whose_list_write_fails_is_taken_back_out(self):
+        self.add()
+        with self.failing_index():
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, signins.NOT_LISTED))
+        self.assertIsNone(self.item(signins.SAVED_SERVICE, self.key()))
+        self.assertNotIn(self.key(), signins._index(self.ws))
+        self.left_nothing()
+
+    def test_a_replaced_copy_is_put_back_when_the_list_write_fails(self):
+        old = dict(OAUTH_C, accessToken="tok-old", refreshToken="tok-old-r")
+        signins._keep(self.ws, signins._index(self.ws), self.key(), signins._identity(ACCT_C), old)
+        self.add()
+        with self.failing_index():
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, signins.NOT_LISTED))
+        self.assertEqual(json.loads(self.item(signins.SAVED_SERVICE, self.key())), old)
+
+    def test_an_item_that_cannot_be_put_back_is_listed_by_the_next_card(self):
+        self.add()
+        with self.failing_index(), mock.patch.object(signins, "_put_back", return_value=False):
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, signins.LISTED_LATER.format(label="carol@example.org · Carol Co")))
+        self.assertTrue(self.ws.joinpath(*signins.PENDING).exists())
+        self.post()
+        self.assertEqual(signins._index(self.ws)[self.key()]["label"], "carol@example.org · Carol Co")
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
+        self.assertIn("carol@example.org · Carol Co", [i["label"] for i in suite.account_menu(self.fake.cards()[-1])])
+
+    def test_when_nothing_can_be_recorded_the_owner_is_told_to_check(self):
+        self.add()
+        with self.failing_index(), mock.patch.object(signins, "_put_back", return_value=False), \
+                mock.patch.object(signins, "_note_pending", side_effect=OSError("read-only")):
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, signins.UNSURE.format(label="carol@example.org · Carol Co")))
+
+    def test_put_back_reports_a_keychain_that_will_not_answer(self):
+        with mock.patch.object(signins, "_security", return_value=mock.Mock(returncode=1, stdout="")):
+            self.assertFalse(signins._put_back(self.key(), None))
+        signins._keep(self.ws, signins._index(self.ws), self.key(), signins._identity(ACCT_C), OAUTH_C)
+        self.assertTrue(signins._put_back(self.key(), json.dumps({"accessToken": "a", "refreshToken": "b"})))
 
 
 class CoreUntouched(AddBase):
