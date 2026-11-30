@@ -33,8 +33,8 @@ import threading
 import time
 import uuid
 
-from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
-                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch)
+from ... import (account_request, account_switch, busy_notice, card_desk, connector_cards, desktop_accounts,
+                 held_start, live_view, mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
 from ...collaborator_turn import TIER_BLOCK_END, TIER_BLOCK_HEADER, TIER_REWRITES, stage_own_attachments, with_staged_paths
@@ -1663,6 +1663,11 @@ class Connector:
         except OSError as e:
             log("model state not saved:", "%s: %s" % (type(e).__name__, e))
 
+    @property
+    def busy(self):
+        return busy_notice.BusyNotice(self.args.state, getattr(self.args, "bridge_state", None), "Codex",
+                                      busy_notice.reader, log)
+
     def pending_tasks(self, seen):
         waiting = self.held().get("task", "")
         names = [n for n in os.listdir(self.args.inbox)
@@ -1776,7 +1781,9 @@ class Connector:
             if self.view:
                 self.view.turn("%s, %s" % (headers.get("sender_name") or headers["access_tier"], policy.kind), message)
             t_sent = time.time()
-            status, text, err = self.run_task(headers, prompt, policy.capabilities)
+            # A message that arrives behind this turn is told so, once (busy_notice).
+            with busy_notice.Watch(self.busy, self.args.inbox, lambda: self.pending_tasks(seen), message):
+                status, text, err = self.run_task(headers, prompt, policy.capabilities)
             t_done = time.time()
             # Out of usage: the owner is told by the account card, on each message; the card is the notice, so the room
             # gets no error line while it is out (or the limit's own words when no card could be sent).
