@@ -379,6 +379,26 @@ class ThePoolsOwnChecks(Seat):
         self.pane = ""
         self.assertEqual((self.retry()["result"], self.kills), ("skipped", []))
 
+    def test_a_pane_whose_read_fails_is_left_alone(self):
+        self.park()
+        real = self.runner
+
+        def runner(argv, **kw):
+            if "capture-pane" in argv:
+                raise subprocess.TimeoutExpired(argv, 10)
+            return real(argv, **kw)
+        with patch.object(self, "runner", runner):
+            out = self.retry()
+        self.assertEqual((out["result"], self.kills), ("skipped", []))
+
+    def test_a_seat_with_no_open_run_or_no_session_is_left_alone(self):
+        self.park()
+        rem.close_dead_runs(self.ws, WID)
+        self.assertEqual((self.retry()["result"], self.kills), ("skipped", []))
+        self.alive.discard(self.session)
+        self.assertEqual((self.retry()["result"], self.kills, self.spawned), ("skipped", [], []),
+                         "a seat that is gone is the death ladder's to start")
+
     def test_the_same_account_again_is_left_alone(self):
         self.park()
         self.sign_in("A")
@@ -501,6 +521,14 @@ class TheSpawnRecordsTheAccount(unittest.TestCase):
                 sw.record_launch_account(ws, "sutando-worker-x", sw.launch_account(WID))
             self.assertIsNone(clh.running_account(ws, "sutando-worker-x"))
             self.assertIsNone(clh.running_account(ws), "the core's own record is another file")
+
+    def test_an_account_that_cannot_be_read_or_kept_never_stops_the_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(clh, "launch_config_dir", side_effect=OSError("unreadable")):
+                self.assertEqual(sw.launch_account(WID), (None, None))
+            with patch.object(clh, "record_launch_account", side_effect=OSError("disk full")):
+                sw.record_launch_account(Path(td), "sutando-worker-x", ("acct", td))
+            self.assertIsNone(clh.running_account(Path(td), "sutando-worker-x"))
 
 
 if __name__ == "__main__":
