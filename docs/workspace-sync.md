@@ -116,7 +116,15 @@ GitHub refuses any file over 100 MB, and a live SQLite file copied mid-write is 
 
 The files themselves stay on disk. A SQLite file the vault already tracks keeps syncing. To back up a database on purpose, sync a consistent copy instead of the live file: `sqlite3 live.db ".backup notes/snapshot.db"`, then set `SUTANDO_SYNC_ALLOW_SQLITE=1` for the sync job.
 
-Local commits made before this guard existed may still hold a file over the cap, which makes every push fail. On its next push, the sync replaces those unpushed commits with one commit without that file. A path goes back to the version the big file replaced. The squash runs only when the remote tip is confirmed and already in local history.
+#### A stuck vault
+
+Local commits made before this guard existed may still hold a file over the cap. The vault would refuse them, so the sync stops pushing. It never rewrites your history by itself. Instead the owner gets one alert with a command to run once. When the vault already has this host's branch, the command is:
+
+```bash
+git -C <workspace> reset -q <vault tip> && bash <repo>/scripts/sync-workspace.sh
+```
+
+`git reset` (without `--hard`) moves the branch back to what the vault already has and leaves every file on disk as it is. The sync then commits again through the size guard, so the big files stay on disk but out of the commit. Merged peer changes come back with the pull at the start of that run. When the vault has no branch for this host yet, the alert gives `git -C <workspace> update-ref -d HEAD` in place of the reset; the files stay staged, and the guard unstages the big ones. Copy the command from the alert: it has the real paths and commit.
 
 After `SUTANDO_SYNC_PUSH_FAIL_ALERT` (default 3) failed pushes in a row, the owner gets one alert. A successful push resets the count.
 
