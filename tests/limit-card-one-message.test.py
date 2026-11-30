@@ -353,6 +353,35 @@ class TapIdentity(Harness):
                 self.assertEqual(recovery.read_receipt(self.ws, card.id)["outcome"], "done")
                 self.assertIn("Retrying", self.mgr.get(card.id).message.rsplit("\n\n", 1)[-1])
 
+    def forget_the_accepted_revision(self, card):
+        """A reply handler still on the old code, or an old-code save, leaves the card without it."""
+        with self.mgr.store.locked():
+            cur = self.mgr.get(card.id)
+            cur.accepted_revision = None
+            self.mgr.store.save(cur)
+
+    def test_with_no_recorded_revision_an_earlier_tap_is_still_refused_and_never_run(self):
+        for keep_receipt in (True, False):
+            with self.subTest(first_taps_receipt_on_disk=keep_receipt):
+                for r in self.mgr.active():
+                    self.mgr.cancel(r.id)
+                card, first, second = self.lost_then_tapped_again("retry_now", keep_receipt)
+                self.forget_the_accepted_revision(card)
+                on = self.mgr.get(card.id)
+                owed = []
+                late = self.land(first, owed)
+                self.assertEqual(owed, [], "the earlier tap's retry ran")
+                self.assertNotIn("done", [r["outcome"] for r in late])
+                now = self.mgr.get(card.id)
+                self.assertEqual((now.status, now.revision, now.message), (on.status, on.revision, on.message))
+                [receipt] = self.land(second, owed)
+                self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
+                self.assertFalse(RA._awaiting(self.ws, self.mgr.get(card.id)), "its receipt is the card's tap's")
+                for body in (first, second, first):
+                    self.land(body, owed)
+                self.assertEqual(owed, [RA.CONTINUE], "never run twice")
+                self.assertEqual(recovery.read_receipt(self.ws, card.id)["outcome"], "done")
+
     def test_a_hand_off_at_another_revision_never_runs_while_the_card_is_on_its_tap(self):
         card, _ = self.tick(**self.SCREEN)
         self.project()
@@ -419,6 +448,103 @@ class TapIdentity(Harness):
         for _ in range(3):
             self.tick()
         self.assertEqual(self.keys, ["Enter"], "and never typed twice")
+
+
+class Stopped(BaseException):
+    """The monitor going down mid-step."""
+
+
+class ReceiptNamesItsTap(Harness):
+    """The receipt and the tap it answers are one atomic file, so a monitor that stops right after
+    saving it finds, on restart, a completed action: not run again, not turned into a failure."""
+
+    SCREEN = dict(kind="turn-rejected", prompt=S.FABLE_REFUSED)
+
+    def stop_after_the_receipt_is_saved(self, aid, owed):
+        """Run the pending tap with the monitor stopping as soon as its receipt file is written."""
+        real = recovery.write_receipt
+
+        def write_then_stop(workspace, body):
+            real(workspace, body)
+            raise Stopped()
+        with mock.patch.object(recovery, "write_receipt", write_then_stop), self.assertRaises(Stopped):
+            RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+
+    def second_tap(self, aid):
+        """A kept card whose first tap (Refresh options) was answered, tapped again with `aid`."""
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        self.tap(card, "refresh_options")
+        card, [first] = self.tick(**self.SCREEN)
+        self.assertEqual(first["outcome"], "done")
+        if aid not in [a.id for a in card.actions]:
+            self.add_button(card, aid)
+        self.assertEqual(self.tap(card, aid), "applied")
+        return self.mgr.get(card.id)
+
+    def test_a_stop_after_the_receipt_is_saved_leaves_a_done_action_done_once(self):
+        card = self.second_tap("retry_now")
+        owed = []
+        self.stop_after_the_receipt_is_saved("retry_now", owed)
+        self.assertEqual(owed, [RA.CONTINUE], "the action ran before the stop")
+        saved = recovery.read_receipt(self.ws, card.id)
+        self.assertEqual((saved["outcome"], saved["action_id"], saved[recovery.TAP_REVISION]),
+                         ("done", "retry_now", card.accepted_revision), "one file names the outcome and its tap")
+        self.assertEqual(len(list(recovery.actions_dir(self.ws).glob(f"*{RA.CLAIM_SUFFIX}"))), 1)
+        for _ in range(3):  # the monitor comes back, tick after tick
+            self.assertEqual(RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed), [],
+                             "a completed action was reported again")
+        self.assertEqual(owed, [RA.CONTINUE], "never run again")
+        self.assertEqual(recovery.read_receipt(self.ws, card.id), saved, "its receipt is not replaced")
+        self.assertEqual([a["outcome"] for a in self.audit() if a["action_id"] == "retry_now"], [],
+                         "the stop came before the audit line; nothing reports a failure after it")
+        shown = self.mgr.get(card.id)
+        self.assertEqual(shown.message.count(RA.DONE_BEFORE_STOP), 1, "the card says what happened, once")
+        self.assertNotIn("interrupted while doing this", shown.message)
+        self.assertEqual((shown.status, shown.subject["receipt"]["outcome"]), ("in_progress", "done"))
+        self.assertEqual(list(recovery.actions_dir(self.ws).iterdir()), [])
+
+    def test_a_stop_after_a_refusal_is_saved_shows_the_refusal_on_the_same_card(self):
+        card = self.second_tap("add_account")
+        self.stop_after_the_receipt_is_saved("add_account", [])
+        self.assertEqual(RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=[]), [])
+        shown = self.mgr.get(card.id)
+        self.assertEqual((shown.status, recovery.read_receipt(self.ws, card.id)["outcome"]), ("pending", "refused"))
+        self.assertTrue(shown.message.endswith(STEP_UP_WHY))
+
+    def test_a_receipt_in_the_older_format_still_reads(self):
+        fixture = json.loads((S.CONTRACTS / "receipt.json").read_text())
+        self.assertNotIn(recovery.TAP_REVISION, fixture)
+        self.assertNotIn(recovery.TAP_REVISION, recovery.receipt("h", "i", "retry_now", "done", None, 1))
+        self.assertNotIn(recovery.TAP_REVISION, recovery.receipt("h", "i", "retry_now", "done", None, 1, None, True))
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        self.tap(card, "retry_now")
+        [path] = list(recovery.actions_dir(self.ws).glob("*.json"))
+        data = json.loads(path.read_text())
+        recovery.write_receipt(self.ws, {**fixture, "hitl_id": card.id, "action_id": "retry_now"})
+        on = self.mgr.get(card.id)
+        self.assertEqual(recovery.read_receipt(self.ws, card.id)["outcome"], "done")
+        self.assertTrue(RA._answered(self.mgr, self.ws, data), "as before: the card's receipt answers its tap")
+        self.assertFalse(RA._awaiting(self.ws, on))
+        owed = []
+        self.assertEqual(RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed), [])
+        self.assertEqual(owed, [], "an answered tap is not run")
+        # Once the card has asked again, a receipt that names no tap cannot be the new tap's.
+        self.assertTrue(RA.ask_again(self.mgr, card.id))
+        self.tap(card, "retry_now")
+        self.assertTrue(RA._awaiting(self.ws, self.mgr.get(card.id)))
+        [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+        self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
+
+    def test_a_leftover_claim_is_only_shown_on_the_tap_it_belongs_to(self):
+        card = self.second_tap("retry_now")
+        target = self.seat_target()
+        gone = {"hitl_id": "hitl_gone", "action_id": "retry_now"}
+        RA._show_receipt(self.mgr, target, gone, time.time())  # no such card: nothing to show
+        data = {"hitl_id": card.id, "action_id": "retry_now", "expected_revision": card.accepted_revision}
+        RA._show_receipt(self.mgr, target, data, time.time())  # the first tap's receipt is not this tap's
+        self.assertEqual(self.mgr.get(card.id).message, card.message)
 
 
 class Reread(S.Base):

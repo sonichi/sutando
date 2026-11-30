@@ -549,7 +549,8 @@ class Executor(Base):
                   (recovery.recovery_dir(self.ws) / RA.AUDIT_FILE).read_text()]
         for text in stored:
             self.assertNotIn(SECRET, text)
-        self.assertEqual(sorted(receipt), sorted(json.loads((CONTRACTS / "receipt.json").read_text())))
+        self.assertEqual(sorted(k for k in receipt if k != recovery.TAP_REVISION),
+                         sorted(json.loads((CONTRACTS / "receipt.json").read_text())))
 
     def test_retry_lifts_a_hold(self):
         now = time.time()
@@ -1731,7 +1732,9 @@ class Contract(Base):
         [handoff] = list(recovery.actions_dir(self.ws).glob("*.json"))
         handoff.write_text(json.dumps({**json.loads(handoff.read_text()), "at": fixture["at"] - 5}))  # tapped then
         [receipt] = self.run_pending(Run(), now=fixture["at"])
-        self.assertEqual(receipt, {**fixture, "hitl_id": req.id, "incident": RA.incident_for(req)})
+        tapped = req.revision  # the optional field: the revision the tap answered
+        self.assertEqual(receipt, {**fixture, "hitl_id": req.id, "incident": RA.incident_for(req),
+                                   recovery.TAP_REVISION: tapped})
         self.assertEqual(recovery.read_receipt(self.ws, req.id), receipt)
         self.assertEqual(set(recovery.OUTCOMES), {"done", "refused", "stale", "failed"})
 

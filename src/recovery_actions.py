@@ -433,7 +433,7 @@ def _check(manager, data: Dict, target: Target, now: float):
     if recovery.parse(aid)[0] not in STEP_UP and core_recovery_state.parse_action_id(aid, req.runtime) is None:
         return req, ("refused", "That button is not one this core's runtime carries out.")
     if (req.status != STATUS_IN_PROGRESS or req.chosen_action != aid
-            or str(data.get("guard") or "") != req.guard or not _is_tap(req, data)):
+            or str(data.get("guard") or "") != req.guard or _not_its_tap(req, data)):
         return req, ("stale", "This card changed before the tap reached the Mac; nothing was done.")
     return req, None
 
@@ -450,11 +450,16 @@ def _is_tap(req, data: Dict) -> bool:
     return req.accepted_revision is None or rev is None or rev == req.accepted_revision
 
 
+def _asked_at(req) -> int:
+    return int((req.subject or {}).get(ASKED_AT) or 0)
+
+
 def _not_its_tap(req, data: Dict) -> bool:
-    """`data` is a tap other than the one `req` is on: one made before the card last asked again,
-    or any other while it runs an accepted tap. Its outcome never touches the card or its receipt."""
+    """`data` is a tap other than the one `req` is on: one made before the card last asked again
+    (told even when the card records no accepted revision), or any other while it runs an accepted
+    tap. The one rule for running a hand-off (_check) and for answering it (_settle)."""
     rev = _tap_revision(data)
-    if rev is not None and rev < int((req.subject or {}).get(ASKED_AT) or 0):
+    if rev is not None and rev < _asked_at(req):
         return True
     return req.status == STATUS_IN_PROGRESS and not _is_tap(req, data)
 
@@ -491,7 +496,8 @@ def _final_receipt(workspace: Path, req_id: str, check: Dict, outcome: str, reas
             recovery.write_receipt(workspace, recovery.receipt(
                 str(prior.get("hitl_id") or req_id), str(prior.get("incident") or ""),
                 str(prior.get("action_id") or ""), outcome, reason, now,
-                {k: v for k, v in (prior.get("recovery") or {}).items() if k != "state"}))
+                {k: v for k, v in (prior.get("recovery") or {}).items() if k != "state"},
+                prior.get(recovery.TAP_REVISION)))
     return {"outcome": outcome, "at": int(now)}
 
 
@@ -659,7 +665,8 @@ def _fallback_restart(manager, workspace: Path, req, check: Dict, target: Target
     fields = {**(prior.get("recovery") or {}), "state": "starting" if ok else "paused_limit",
               PATH_FIELD: PATH_FALLBACK}
     recovery.write_receipt(workspace, recovery.receipt(req.id, str(prior.get("incident") or incident_for(req)),
-                                                       aid, outcome, line, now, fields))
+                                                       aid, outcome, line, now, fields,
+                                                       prior.get(recovery.TAP_REVISION)))
     audit(workspace, {"at": int(now), "hitl_id": req.id, "action_id": aid, "outcome": outcome,
                       "session": target.session, "seat": target.seat or "", PATH_FIELD: PATH_FALLBACK})
     if ok:
@@ -719,11 +726,10 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
     reason, line = _words(req, reason), _words(req, line)
     fields = dict(fields)
     check = fields.pop(VERIFY_FIELD, None)
-    body = recovery.receipt(hitl_id, incident, aid, outcome, reason, now, fields)
+    body = recovery.receipt(hitl_id, incident, aid, outcome, reason, now, fields, _tap_revision(data) or 0)
     other = req is not None and _not_its_tap(req, data)
     if not other:
-        recovery.write_receipt(target.workspace, body)
-        _mark_receipt(manager, hitl_id, aid, _tap_revision(data))
+        recovery.write_receipt(target.workspace, body)  # one atomic file: the outcome and its tap
     entry = {"at": int(now), "hitl_id": hitl_id, "action_id": aid, "outcome": outcome,
              "sender": str(data.get("sender") or ""), "session": target.session, "seat": target.seat or ""}
     if fields.get(PATH_FIELD):
@@ -731,14 +737,20 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
     audit(target.workspace, entry)
     if outcome == "done" and req is not None and not target.seat:
         check = dict(check or {}, **_resume_check(target.workspace, req))
-    if req is None or not card or other:
-        pass
-    elif outcome == "stale":
+    if req is not None and card and not other:
+        _show(manager, req, aid, outcome, line, now, check, close)
+    return body
+
+
+def _show(manager, req, aid: str, outcome: str, line: str, now: float, check: Optional[Dict],
+          close: bool = False) -> None:
+    """Write a settled tap's outcome on its card, and close the card or have it ask again."""
+    if outcome == "stale":
         # A stale tap is answered on its card (receipt `stale`, a fresh revision), never silently:
         # closed when the card was waiting on exactly this tap; a card running another tap keeps its own.
         took = req.status == STATUS_IN_PROGRESS and req.chosen_action == aid
         if req.status == STATUS_PENDING and ask_again(manager, req.id, line):
-            return body  # an open kept card says it once, as one new revision
+            return  # an open kept card says it once, as one new revision
         if took or req.status == STATUS_PENDING:
             _answer_card(manager, req, line, outcome, now, check)
         if took or close:
@@ -751,7 +763,6 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
                 manager.resolve(req.id)
         elif outcome != "done":
             _supersede(manager, req.id, line)
-    return body
 
 
 
@@ -767,27 +778,19 @@ _KEPT_WORDS = ((NEW_CARD, "If it is still blocked, this card shows what you can 
 ASKED_AT = "asked_at"
 
 
-#: On a card: the tap its receipt on disk answered, as [button, revision the tap answered].
-RECEIPT_TAP = "receipt_tap"
-
-
-def _mark_receipt(manager, hitl_id: str, aid: str, revision: Optional[int]) -> None:
-    """Record on the card which tap its receipt answers; the receipt's own body is the contract's."""
-    with manager.store.locked():
-        cur = manager.get(hitl_id)
-        if cur is not None:
-            cur.subject = {**(cur.subject or {}), RECEIPT_TAP: [aid, revision]}
-            manager.store.save(cur)
-
-
 def _receipt_of(workspace: Path, req, aid, revision: Optional[int]) -> Optional[Dict]:
-    """The receipt of one tap of `req` (button, revision the tap answered), else None: a receipt
-    another tap of a kept card left is not it. A card that names no tap is told apart by card only."""
+    """The receipt of one tap of `req` (button, revision the tap answered), else None. A receipt
+    names its tap itself; one that names none (older format) is the card's, unless it asked again since."""
     got = recovery.read_receipt(workspace, req.id)
-    tap = (req.subject or {}).get(RECEIPT_TAP)
-    if got is None or not tap:
-        return got
-    return got if list(tap) == [aid, revision] else None
+    if got is None:
+        return None
+    if recovery.TAP_REVISION not in got:
+        return None if (req.subject or {}).get(ASKED_AT) else got
+    named = got[recovery.TAP_REVISION]
+    if got.get("action_id") != aid or not isinstance(named, int):
+        return None
+    # A card that records no revision still tells a receipt made since it last asked again.
+    return got if (named == revision if revision is not None else named >= _asked_at(req)) else None
 
 
 def _receipt(workspace: Path, req) -> Optional[Dict]:
@@ -978,8 +981,29 @@ def _interrupted(manager, target: Target, claimed: Path, now: float) -> List[Dic
         if hitl_id and not _answered(manager, target.workspace, data):
             why = "I was interrupted while doing this; check its state before tapping again."
             out.append(_settle(manager, target, data, manager.get(hitl_id), "failed", why, why, {}, now))
+        elif hitl_id:
+            _show_receipt(manager, target, data, now)
     _unlink(claimed)
     return out
+
+
+#: A done tap whose card was not written before the monitor stopped: said from its receipt.
+DONE_BEFORE_STOP = "This was done before I was interrupted."
+
+
+def _show_receipt(manager, target: Target, data: Dict, now: float) -> None:
+    """A tap whose receipt was saved but whose card never said so (the monitor stopped in between):
+    the card takes the receipt's own outcome, once; nothing is run and no receipt is rewritten."""
+    req = manager.get(str(data.get("hitl_id") or ""))
+    if req is None or req.terminal or req.status != STATUS_IN_PROGRESS or _not_its_tap(req, data) \
+            or req.chosen_action != data.get("action_id") or (req.subject or {}).get("verify"):
+        return
+    got = _receipt(target.workspace, req)
+    if got is None:
+        return
+    outcome = str(got.get("outcome"))
+    line = _words(req, got.get("reason")) or DONE_BEFORE_STOP
+    _show(manager, req, str(req.chosen_action), outcome, line, now, None)
 
 
 def _orphans(manager, target: Target, now: float) -> List[Dict]:

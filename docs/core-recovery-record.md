@@ -180,9 +180,19 @@ the card. The reply handler records the revision the accepted tap answered
 (`HumanRequirement.accepted_revision`) and the hand-off carries it as `expected_revision`. A
 hand-off runs only when its revision is the one the card accepted. A hand-off of any other tap
 (one made before the card last asked again, or one that is not the tap the card is running) is
-never run and never changes the card or its receipt; it adds one `stale` audit line. The receipt
-file keeps the contract's body; the card records which tap it answered (`receipt_tap`: button and
-revision), so the receipt an earlier tap left never makes a newer tap look answered. When the limit leaves the pane the card
+never run and never changes the card or its receipt; it adds one `stale` audit line.
+
+A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
+card revision the tap answered (0 when the tap named none), written in the receipt's one atomic
+file. The receipt an earlier tap left therefore never makes a newer tap look answered, and a
+monitor that stopped right after saving a receipt finds, on restart, a receipt that says whose it
+is: the action is not run again, the receipt is not replaced by a failure, and the card takes the
+receipt's outcome ("This was done before I was interrupted." when a done receipt has no sentence).
+A receipt with no `tap_revision` (written before this field) is read as before, as its card's
+receipt, unless that card has asked again since. A card that records no accepted revision (a
+reply handler still on older code) is held to the same rule by the revision it last asked again
+at: a hand-off made before that is never run, and a receipt named since then is its tap's. `contracts/core_recovery.v1/receipt.json` is
+unchanged: the field is optional, and a reader that does not know it ignores it. When the limit leaves the pane the card
 closes as any other does, with its one "Cleared" notice. Cards that are not usage-limit cards
 (an unread prompt, the relaunch-hold card) still close after a tap that did not take and are
 replaced by a fresh card.

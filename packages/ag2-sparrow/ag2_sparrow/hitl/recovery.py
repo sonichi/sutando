@@ -160,13 +160,22 @@ def event_time(event: Dict[str, Any]) -> Optional[float]:
     return ts / 1000.0
 
 
+#: Optional receipt field: the card revision the tap answered. With `action_id` it names the tap.
+TAP_REVISION = "tap_revision"
+
+
 def receipt(hitl_id: str, incident: str, aid: str, outcome: str, reason: Optional[str],
-            at: float, recovery: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """A C3 receipt; `reason` is one plain sentence for the owner, None when done needs none."""
+            at: float, recovery: Optional[Dict[str, Any]] = None,
+            tap_revision: Optional[int] = None) -> Dict[str, Any]:
+    """A C3 receipt; `reason` is one plain sentence for the owner, None when done needs none.
+    `tap_revision`, when known, is written in the same file, so a receipt names its own tap."""
     if outcome not in OUTCOMES:
         raise ValueError(f"unknown outcome: {outcome!r}")
-    return {"v": RECEIPT_VERSION, "hitl_id": hitl_id, "incident": incident, "action_id": aid,
+    body = {"v": RECEIPT_VERSION, "hitl_id": hitl_id, "incident": incident, "action_id": aid,
             "outcome": outcome, "reason": reason, "at": int(at), "recovery": dict(recovery or {})}
+    if isinstance(tap_revision, int) and not isinstance(tap_revision, bool):
+        body[TAP_REVISION] = tap_revision
+    return body
 
 
 def write_receipt(workspace: Path, body: Dict[str, Any]) -> Path:
