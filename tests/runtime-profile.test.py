@@ -8,7 +8,9 @@ Run: python3 tests/runtime-profile.test.py
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
@@ -542,6 +544,19 @@ class SelfRunCore(unittest.TestCase):
                          {"id": "claude-sonnet-5[1m]", "display_name": "Claude Sonnet 5", "runtime": "claude"})
         (self.ws / "state" / core_session_model.FILE).write_text("{ not json")
         self.assertEqual(core_session_model.in_use(self.ws)["source"], "settings")
+        for bad in ({"v": 2, "id": "claude-opus-5-5", "at": self.now}, {"v": 1, "id": "opus", "at": self.now},
+                    {"v": 1, "id": "claude-opus-5-5", "at": "now"}, [1]):
+            self.write(core_session_model.FILE, bad)
+            self.assertIsNone(core_session_model.observed(self.ws), bad)
+
+    def test_nothing_readable_is_no_model_and_show_prints_what_readers_see(self):
+        with mock.patch.object(core_limit_hold, "launch_model", side_effect=OSError("no config")):
+            self.assertEqual(core_session_model.in_use(self.ws), {"model": None, "source": None})
+        self.report("claude-opus-5-5")
+        out = io.StringIO()
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws), contextlib.redirect_stdout(out):
+            self.assertEqual(core_session_model.main(["show"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"model": "claude-opus-5-5", "source": "session"})
 
 
 if __name__ == "__main__":
