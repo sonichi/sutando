@@ -64,6 +64,11 @@
                                (stdout only; exit 1 refused; the core's token never)
   worker-mcp-credential-argv --worker ID --repo DIR [--python PY]
                                the JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL
+  moved-mcp-servers [--mcp-config PATH]
+                               one line per Claude Code MCP entry that connects straight to a server
+                               that moved, naming the entry, the successor and the remove command
+                               (for a PATH not named .claude.json: the file to edit, no command)
+                               (nothing when there is none; always exit 0)
   primary                      the primary row's instance ('' = the legacy bridge); exit 2 when none
   enabled                      each row a bridge serves (neither disabled nor parked), one instance per
                                line ('' = the legacy bridge); exit 1 when there is none
@@ -356,7 +361,7 @@ def cmd_worker_mcp_credential(args) -> int:
     command here that prints a secret, to stdout alone, for the proxy's memory. Exit 1 refused."""
     worker = args.worker or connections.session_worker()
     try:
-        cred = connections.worker_mcp_credential(worker, workspace=args.workspace)
+        cred = connections.worker_mcp_credential(worker, workspace=args.workspace, server=args.server or None)
     except connections.NoWorkerCredential as e:
         print(f"worker-mcp-credential: refused, {e.reason}: {e.detail}", file=sys.stderr)
         return 1
@@ -380,7 +385,19 @@ def cmd_lane_mcp_credential(args) -> int:
 
 def cmd_worker_mcp_credential_argv(args) -> int:
     """The JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL (no secret, no vault read)."""
-    print(json.dumps(connections.mcp_worker_credential_argv(args.worker, args.repo, args.python, args.workspace)))
+    print(json.dumps(connections.mcp_worker_credential_argv(args.worker, args.repo, args.python, args.workspace,
+                                                        args.server)))
+    return 0
+
+
+def cmd_moved_mcp_servers(args) -> int:
+    """One line per Claude Code MCP entry on a server that moved; the config is only read."""
+    for e in connections.moved_mcp_servers(args.mcp_config):
+        name = json.dumps(e["name"])
+        to = f"{e['successor']} ({e['mcp_url']})" if e["mcp_url"] else e["successor"]
+        command = connections.mcp_remove_command(e["name"], args.mcp_config)
+        fix = f"Remove it with: {command}" if command else f"It is in {json.dumps(str(args.mcp_config))}; edit that file to remove it."
+        print(f"MCP server {name} connects to {e['server']}, which moved to {to}; it will not connect. {fix}")
     return 0
 
 
@@ -464,12 +481,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--logs-dir", type=Path, required=True); s.set_defaults(fn=cmd_keep_lanes)
     s.add_argument("--max-s", type=float, default=connections.LANE_PASS_MAX_S)
     s = sub.add_parser("worker-mcp-credential"); s.add_argument("--worker", default="")
+    s.add_argument("--server", default="", help="the identity on this server, for a worker with several")
     s.set_defaults(fn=cmd_worker_mcp_credential)
     s = sub.add_parser("worker-mcp-credential-argv"); s.add_argument("--worker", required=True)
     s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
+    s.add_argument("--server", default="", help="pin the identity the seat's proxy mints with to this server")
     s.set_defaults(fn=cmd_worker_mcp_credential_argv)
     s = sub.add_parser("lane-mcp-credential"); s.add_argument("--lane", required=True)
     s.set_defaults(fn=cmd_lane_mcp_credential)
+    s = sub.add_parser("moved-mcp-servers")
+    s.add_argument("--mcp-config", type=Path, default=None, help="the Claude Code config (default: discovered)")
+    s.set_defaults(fn=cmd_moved_mcp_servers)
     sub.add_parser("primary").set_defaults(fn=cmd_primary)
     sub.add_parser("enabled").set_defaults(fn=cmd_enabled)
     s = sub.add_parser("sync-mcp-lanes"); s.add_argument("--json", action="store_true")
