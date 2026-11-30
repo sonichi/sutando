@@ -32,6 +32,8 @@ case " $* " in
     [ "$n" -ge 2 ] && [ -n "${TMUX_HANG_LATER_CAPTURE:-}" ] && exec sleep 60
     if [ "$n" -ge 2 ] && [ -n "${TMUX_PANE_TEXT_AFTER+x}" ]; then printf '%b' "$TMUX_PANE_TEXT_AFTER"
     else printf '%b' "${TMUX_PANE_TEXT:-────\n❯ \n────\n}"; fi ;;
+  *" display-message "*"cursor_y"*) printf '%s %s\n' "${TMUX_PANE_ID_AFTER:-%1}" "${TMUX_CURSOR_Y:-0}";;
+  *" display-message "*"pane_id"*) printf '%s\n' "${TMUX_PANE_ID-%1}";;
   *" display-message "*) printf '%s\n' "${TMUX_PANE_WIDTH:-80}";;
   *" send-keys "*" -l "*) [ -n "${TMUX_HANG_LITERAL:-}" ] && exec sleep 60;;
   *" send-keys "*" Enter ") [ -n "${TMUX_HANG_ENTER:-}" ] && exec sleep 60;;
@@ -75,11 +77,11 @@ for erc in 75 124 1 125; do
 done
 # The line's own write fails: what it may have left in a composer that was empty is removed, and only that.
 fk(){ : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"; local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
-  env PATH="$T/bin:$PATH" "${e[@]}" bash "$FK/scripts/tmux-send-line.sh" probe continue --socket "$T/rs.sock" "$@" > "$T/out" 2> "$T/err"; echo $?; }
+  env PATH="$T/bin:$PATH" TMUX_CURSOR_Y=4 "${e[@]}" bash "$FK/scripts/tmux-send-line.sh" probe continue --socket "$T/rs.sock" "$@" > "$T/out" 2> "$T/err"; echo $?; }
 bspaces(){ grep -o BSpace "$TMUX_LOG" | wc -l | tr -d ' '; }
 for c in "1 cont 4" "125 continue 8" "1 contin 6"; do set -- $c
   rc=$(fk PANEKEYS_LITERAL_RC=$1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $2\\n}" -- --refuse-if-pending --require-stopped)
-  [ "$rc" = "$1" ] && [ "$(bspaces)" = "$3" ] && ! grep -q -- "-- Enter" "$TMUX_LOG" && grep -q "removed the partly typed '$2'" "$T/err" && ok "U1 the write fails ($1) leaving '$2' → $3 backspaces, no Enter, exit $1" || fail "U1 $c" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
+  [ "$rc" = "$1" ] && [ "$(bspaces)" = "$3" ] && ! grep -q -- "-- Enter" "$TMUX_LOG" && grep -q "removed the partly typed '$2'" "$T/err" && grep -qF -- '--fence-keys #{&&:#{==:#{pane_id},%1},#{==:#{cursor_y},4}}' "$TMUX_LOG" && ok "U1 the write fails ($1) leaving '$2' → $3 backspaces, no Enter, exit $1" || fail "U1 $c" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
 done
 for after in "cont and mine" "my own words" ""; do
   rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $after\\n}" -- --refuse-if-pending --require-stopped)
@@ -88,6 +90,12 @@ done
 for erc in 75 124; do
   rc=$(fk PANEKEYS_LITERAL_RC=$erc TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ cont\\n}" -- --refuse-if-pending --require-stopped)
   [ "$rc" = "$erc" ] && [ "$(bspaces)" = 0 ] && [ "$(cat "$TMUX_LOG.n")" = 1 ] && ok "U3 exit $erc typed nothing → the pane is not read again or touched" || fail "U3 $erc" "rc=$rc bs=$(bspaces)"
+done
+# Focus moved off the composer: its old prompt line still matches, but it is not where keys go now.
+for f in "TMUX_PANE_TEXT_AFTER=${STOPPED_PANE/❯ \\n/❯ cont\\n}  ╭ Select a model ╮\n  › 1. Opus\n|dialog below the prompt" \
+         "TMUX_CURSOR_Y=6|cursor off the prompt row" "TMUX_PANE_ID_AFTER=%9|another pane in front" "TMUX_PANE_ID=|pane unknown before the write"; do
+  rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ cont\\n}" "${f%%|*}" -- --refuse-if-pending --require-stopped)
+  [ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U7 ${f##*|} → the partial draft is left, nothing sent" || fail "U7 ${f##*|}" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
 done
 start=$SECONDS; rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_HANG_LATER_CAPTURE=1 TMUX_PANE_TEXT="$STOPPED_PANE" -- --refuse-if-pending --require-stopped)
 [ "$rc" = 125 ] && [ "$(bspaces)" = 0 ] && [ $((SECONDS - start)) -lt 20 ] && ok "U6 a server that does not answer the re-read → bounded, nothing touched, 125" || fail "U6" "rc=$rc bs=$(bspaces) took $((SECONDS - start))s"

@@ -181,9 +181,11 @@ send and given back when the send fails). Each change of a folder's sign-in is o
 Enter only onto exactly that line on a pane that still waits on the limit or shows the stopped line
 (else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. When typing the
 line itself fails (exit 1 or 125), the sender re-reads the composer (bounded) and backspaces what is
-there only if the composer was empty before and now holds nothing but a prefix of the line; the exit
-is unchanged. The claim and its settling run under one lock, so overlapping monitors claim a switch
-once and tell the owner once. Only an exit the
+there only if the composer was empty before, now holds nothing but a prefix of the line, and is still
+in focus (the same pane, nothing new below the prompt, the cursor on the prompt row, re-checked by
+tmux as the keys go); otherwise the draft is left. The exit is unchanged. The claim and its settling
+run under one lock, so overlapping monitors claim a switch once and tell the owner once, and a claim
+for an older switch never replaces one for a newer switch of the same folder. Only an exit the
 sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
 other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
 tells the owner once in the DM that it couldn't confirm the core received `continue` and to send

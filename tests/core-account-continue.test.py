@@ -266,6 +266,36 @@ class CoreContinue(unittest.TestCase):
         got = self._race(lambda: clh.claim_account_continue(self.ws, stopped_line=True))
         self.assertEqual(len([k for k in got if k]), 1, "one claim per switch, whichever monitor takes it")
 
+    def test_a_delayed_monitor_never_replaces_a_newer_switchs_claim(self):
+        """A monitor observes switch 1 (to B) and stalls; meanwhile the folder moves to C and another
+        monitor claims and sends for switch 2. The stalled one, resuming, claims nothing."""
+        import threading
+        real, observed, go = clh.observe_session_switch, threading.Event(), threading.Event()
+
+        def observe(*a, **k):
+            seen = real(*a, **k)
+            if threading.current_thread().name == "slow":
+                observed.set()
+                go.wait(1.0)
+            return seen
+        self.sign_in("B")
+        got = []
+        with mock.patch.object(clh, "observe_session_switch", side_effect=observe):
+            slow = threading.Thread(target=lambda: got.append(clh.claim_account_continue(self.ws, stopped_line=True)),
+                                    name="slow")
+            slow.start()
+            observed.wait(1.0)
+            self.sign_in("C")
+            newer = clh.claim_account_continue(self.ws, stopped_line=True)
+            clh.settle_account_continue(self.ws, newer, "sent")
+            go.set()
+            slow.join()
+        self.assertEqual(got, [None], "the stale observation claims nothing")
+        self.assertEqual((self.claim()["key"], self.claim()["state"]), (newer, "sent"))
+        self.assertIsNone(clh.claim_account_continue(self.ws, stopped_line=True), "switch 2 is not claimable again")
+        self.assertFalse(clh._newer_switch(None, "f:1"))
+        self.assertFalse(clh._newer_switch("g:9", "f:1"), "another folder's claim is not newer")
+
     def test_two_monitors_settling_an_unknown_send_at_once_tell_the_owner_once(self):
         self.sign_in("B")
         key = clh.claim_account_continue(self.ws, stopped_line=True)
@@ -443,6 +473,19 @@ class CoreContinue(unittest.TestCase):
                                   (typed, ["--or-sign-in-stop", "--staged", "go"], pane_gate.EXIT_UNSAFE)):
             with mock.patch.object(sys, "stdin", io.StringIO(pane)), mock.patch.object(sys, "stderr", io.StringIO()):
                 self.assertEqual(pane_gate.main(["limit-holds", "--runtime", "claude", *flags]), want)
+
+    def test_the_prompt_row_a_cleanup_checks_the_cursor_against(self):
+        import io
+        self.assertEqual(pane_gate.prompt_row(LOGIN_STOPPED, pane_gate.CLAUDE), 4)
+        self.assertEqual(pane_gate.prompt_row(f"❯ old\n{LOGIN_STOPPED}", pane_gate.CLAUDE), 5, "the last prompt row")
+        for pane in ("no prompt here\n", "", None):
+            self.assertIsNone(pane_gate.prompt_row(pane, pane_gate.CLAUDE))
+        for pane, want, out in ((LOGIN_STOPPED, 0, "4\n"), ("no prompt\n", pane_gate.EXIT_UNSAFE, "")):
+            stdout = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(pane)), mock.patch.object(sys, "stdout", stdout), \
+                    mock.patch.object(sys, "stderr", io.StringIO()):
+                self.assertEqual(pane_gate.main(["prompt-row", "--runtime", "claude"]), want)
+            self.assertEqual(stdout.getvalue(), out)
 
     def test_the_stopped_continue_reading(self):
         self.assertTrue(pane_gate.stopped_by_sign_in(LOGIN_STOPPED))

@@ -763,6 +763,13 @@ EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pend
 REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8}), "codex": frozenset({2, 3, 4, 6, 8})}
 
 
+def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
+    """Row of the current prompt line in a visible-pane capture (the last row with the runtime's glyph),
+    the row tmux's cursor_y counts; None when there is none."""
+    rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
+    return rows[-1] if rows else None
+
+
 def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
     """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
     "unknown" for every other outcome (9: typed, Enter withheld; 1, 75, 124, 125; an exit no one
@@ -931,6 +938,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    pr = sub.add_parser("prompt-row")
+    pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
     ct.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     cf = sub.add_parser("composer-frame")
@@ -1017,6 +1026,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if text is None:
             return 1
         print(text)
+        return 0
+    if a.cmd == "prompt-row":
+        row = prompt_row(_read_stdin(), adapter)
+        if row is None:
+            print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
+            return EXIT_UNSAFE
+        print(row)
         return 0
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser

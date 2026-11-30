@@ -901,13 +901,24 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
                 done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 done = {}
-            if isinstance(done, dict) and done.get("key") == key:
+            if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
                 return None
             write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
                                                  "state": "claimed"}, workspace=Path(workspace))
     except (OSError, ValueError):
         return None
     return key
+
+
+def _newer_switch(held, key: str) -> bool:
+    """Whether claim key `held` names a later switch of the same folder than `key` ("<folder>:<gen>"):
+    an observation made before another monitor's newer claim never replaces it."""
+    try:
+        hf, hg = str(held).rsplit(":", 1)
+        kf, kg = key.rsplit(":", 1)
+        return hf == kf and int(hg) > int(kg)
+    except (TypeError, ValueError):
+        return False
 
 
 def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:

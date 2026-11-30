@@ -66,20 +66,29 @@ if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pan
 fi
 [ -n "$DRY" ] && { echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0; }
 TYPED=""
-pane_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
+pane_keys() { local g=(${EXPECT[@]+"${EXPECT[@]}"}); [ "$1" = --fence-keys ] && { g=(--fence-keys "$2"); shift 2; }
+  bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" ${g[@]+"${g[@]}"} -- "$@"; }
 # A write that failed part-way can leave some of the line in a composer that was empty. Remove it only
-# when the composer holds nothing but a prefix of this line, so text anyone else typed is never touched.
+# from the composer still in focus, holding nothing but a prefix of this line; else leave it.
 unstage() {
-  [ "$PRC" = 0 ] && [ -z "$PENDING" ] || return 0
-  local now n bs=()
+  [ "$PRC" = 0 ] && [ -z "$PENDING" ] && [ -n "$PANE0" ] || return 0
+  local cap now at row n bs=() pred
   # Bounded: after an uncertain write the server may not answer, and a read must not hang on it.
   source "$REPO/src/bounded-wait.sh"
-  now="$(run_bounded 5 -- "$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null \
-    | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || return 0
+  at="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{cursor_y}' 2>/dev/null)" || return 0
+  cap="$(run_bounded 5 -- "$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 0
+  now="$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || return 0
   [ -n "$now" ] && [ "${LINE#"$now"}" != "$LINE" ] || return 0
+  # Focus: the same pane, nothing new below the prompt (a picker or dialog), the cursor on the prompt row.
+  [ "$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" = "$AFTER_BASELINE" ] || return 0
+  row="$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" prompt-row --runtime "$RUNTIME")" || return 0
+  [ "$at" = "$PANE0 $row" ] || { echo "tmux-send-line: the composer is not in focus — partly typed '${now:0:60}' left as it is" >&2; return 0; }
   n="$("$PY" -c 'import sys; print(len(sys.argv[1]))' "$now")" || return 0
   while [ "${#bs[@]}" -lt "$n" ]; do bs+=(BSpace); done
-  if pane_keys "${bs[@]}"; then
+  # Checked again by the server as the keys go: still that pane, cursor still on that row.
+  pred="#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_y},$row}}"
+  [ -n "${EXPECT[1]:-}" ] && pred="#{&&:$pred,#{==:#{pane_pid},${EXPECT[1]}}}"
+  if pane_keys --fence-keys "$pred" "${bs[@]}"; then
     echo "tmux-send-line: removed the partly typed '${now:0:60}' from the composer" >&2
   else echo "tmux-send-line: could not remove the partly typed '${now:0:60}'" >&2; fi
 }
@@ -90,6 +99,7 @@ keys() { pane_keys "$@"; local rc=$?
   case "$rc" in 75|124) exit "$rc" ;; esac
   unstage
   [ "$rc" = 125 ] && exit 125; exit 1; }
+PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
 keys -l "$LINE"; TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25
