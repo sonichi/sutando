@@ -6270,16 +6270,9 @@ def _window_summary(windows: dict) -> str:
 
 
 def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`.
-
-    Empty/whitespace -> None, so the caller falls back to the vanilla item —
-    the same contract the proxy implements.
-    """
-    dir_ = (config_dir or "").strip()
-    if not dir_:
-        return None
-    digest = hashlib.sha256(dir_.encode()).hexdigest()[:8]
-    return f"Claude Code-credentials-{digest}"
+    """Mirror of credential-proxy.ts `scopedKeychainService`; the rule is claude_account's."""
+    from claude_account import keychain_service
+    return keychain_service(config_dir)
 
 
 def _keychain_service_exists(service: str) -> bool:
