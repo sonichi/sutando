@@ -28,7 +28,20 @@ def _short_line(status) -> str:
         used = win.get("used_percentage") if isinstance(win, dict) else None
         if isinstance(used, (int, float)) and not isinstance(used, bool):
             parts.append(f"{label} {used:g}%")
+    who = _account_label()
+    if who:
+        parts.append(who)
     return " · ".join(parts)
+
+
+def _account_label() -> str:
+    """Which login and organisation this session is on, as the quota record names it; "" if unknown."""
+    try:
+        from claude_account import account_identity, oauth_account
+        named = account_identity(oauth_account(os.environ.get("CLAUDE_CONFIG_DIR")))
+        return named["label"] if named else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def main() -> None:

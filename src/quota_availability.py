@@ -136,6 +136,41 @@ def account_label(digest: Any) -> Optional[str]:
     return f"acct_{digest[:6]}" if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
 
 
+_LABEL = re.compile(r"^acct_[0-9a-f]{6}$")
+UNNAMED = "unnamed"
+
+
+def account_tag(record: Any, key: Any = None) -> Optional[str]:
+    """The opaque `acct_` label of a record's account (`key` is its `accounts` key), else None."""
+    own = record.get("account") if isinstance(record, dict) else None
+    return next((t for t in (account_label(key), own if isinstance(own, str) and _LABEL.fullmatch(own) else None,
+                             account_label(own)) if t), None)
+
+
+def account_display(record: Any, key: Any = None) -> str:
+    """How a record's account reads to a person: its stored identity label beside the `acct_`
+    label. `unnamed` for a record with no identity; `key` is its `accounts` key when it has one."""
+    from claude_account import stored_identity
+    named = stored_identity(record)
+    tag = account_tag(record, key)
+    name = named["label"] if named else UNNAMED
+    return f"{name} ({tag})" if tag else name
+
+
+def account_rows(payload: Any, current: Any = None) -> list:
+    """Every account the record holds, the top-level one first, as (display, entry, is current).
+    Current is the row of the `current` login's digest only; a former login's row is never it."""
+    if not isinstance(payload, dict):
+        return []
+    top = payload.get("account")
+    held = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    mine = (current, account_label(current)) if isinstance(current, str) and current else ()
+    rows = [(account_display(payload, top if top in held else None), payload, top in mine)] if top or not held else []
+    rows += [(account_display(entry, key), entry, key in mine)
+             for key, entry in sorted(held.items()) if key != top and isinstance(entry, dict)]
+    return rows
+
+
 def record_for_account(payload: Any, digest: Any) -> Optional[dict]:
     """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
     with that account. With the account unknown, only an unlabeled record, as before labels existed."""

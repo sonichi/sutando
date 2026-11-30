@@ -71,6 +71,9 @@ UNSEALED = ("That code did not come sealed for this sign-in, so I dropped it and
             "and start again with Add account…, or sign in on the computer that runs this agent.")
 NO_CODE = ("Paste the code from the sign-in page into the box first. If the card shows no box, this app can't send "
            "the code sealed: sign in on the computer that runs this agent instead.")
+NO_SEALED_VALUE = ("This app did not send the code encrypted, so I took nothing and ended the sign-in. Update the app "
+                   "and start again with Add account…, or sign in on the computer that runs this agent. Please "
+                   "don't send the code as a message.")
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs this agent: this app can't send a sign-in code sealed."
 NO_SEAL = ("this install cannot encrypt a sign-in code (its `cryptography` package is missing: update the app), and "
@@ -383,10 +386,20 @@ class AccountCard(account_switch.AccountSwitch):
         agent_card, _ = connector_cards._core()
         click = agent_card.card_click(sent) or {}
         code = str(card_input.take(cb.bridge_state(self.cfg), click.get("input_ref"), click).get(CODE_INPUT) or "")
+        bound = CODE_VERB_RE.fullmatch(str(verb))
+        if not code.strip() and not click.get("input_ref") and bound:
+            # No sealed value at all (an app that cannot seal, or a plain value the bridge dropped): the card's
+            # "encrypted box" is not true there, so this sign-in ends and says where to sign in instead.
+            room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
+            mine = []
+            accounts.give_checked(self.sign_in_dir(), lambda: mine.append(1) or accounts.END
+                                  if bound.group(1) == self.waiting_nonce() else None)
+            if mine:
+                self.say(room, self.card("error", NO_SEALED_VALUE), result_file, tapped)
+                return "account-signin-no-sealed-value"
         if not code.strip():
             self.publish(result_file, self.quoted(NO_CODE) + "\n")
             return "account-signin-no-code"
-        bound = CODE_VERB_RE.fullmatch(str(verb))
         why = {}
 
         def check():

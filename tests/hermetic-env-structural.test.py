@@ -81,10 +81,10 @@ ASYNC_SPAWNS = {"create_subprocess_exec", "create_subprocess_shell"}
 class Imports:
     """The names a file binds to os, copy, asyncio, subprocess and their members, `as` names included."""
 
-    def __init__(self, tree):
+    def __init__(self, tree, nodes=None):
         self.mods = {m: {m} for m in MODULES}
         self.members = {"Popen": "subprocess.Popen"}
-        for n in ast.walk(tree):
+        for n in ast.walk(tree) if nodes is None else nodes:
             if isinstance(n, ast.Import):
                 for a in n.names:
                     if a.name in MODULES and a.asname:
@@ -307,9 +307,35 @@ def _in_scope(source: str) -> "bool | None":
     return bool(REFERENCE.search(code_text(tree)))
 
 
+# Findings per source, keyed by the only inputs STDLIB and sys.path reach, so the two tree scans share work.
+_TOP_IMPORTS: "dict[str, tuple]" = {}
+_FINDINGS: dict = {}
+
+
+def _top_verdicts(source: str) -> tuple:
+    """_runs_no_project_code for each module-body import, up to the first False (where isolation stops)."""
+    out = []
+    for m in _TOP_IMPORTS[source]:
+        out.append(_runs_no_project_code(m))
+        if not out[-1]:
+            break
+    return tuple(out)
+
+
 def violations(source: str, name: str = "<sample>", permitted: "frozenset | None" = None) -> "list[str]":
     """Each inheritance site in one file's source, as 'name:line: rule'."""
     allowed = HISTORICAL.get(name, frozenset()) if permitted is None else permitted
+    key = (source, name, allowed, _top_verdicts(source)) if source in _TOP_IMPORTS else None
+    if key not in _FINDINGS:
+        found = _violations(source, name, allowed)
+        if source not in _TOP_IMPORTS:
+            return found
+        key = key or (source, name, allowed, _top_verdicts(source))
+        _FINDINGS[key] = found
+    return list(_FINDINGS[key])
+
+
+def _violations(source: str, name: str, allowed: frozenset) -> "list[str]":
     at = {}
     for line, col, text in allowed:
         at.setdefault((line, col), set()).add(text)
@@ -325,14 +351,20 @@ def violations(source: str, name: str = "<sample>", permitted: "frozenset | None
     if not scope:
         return []
     tree = ast.parse(source)
-    imp = Imports(tree)
+    # One breadth-first pass, in ast.walk's order, shared by every rule below.
+    nodes, parents = [tree], {}
+    for p in nodes:
+        for c in ast.iter_child_nodes(p):
+            parents[c] = p
+            nodes.append(c)
+    imp = Imports(tree, nodes)
+    if source not in _TOP_IMPORTS:
+        _TOP_IMPORTS[source] = tuple(m for st in tree.body for m in (
+            [a.name for a in st.names] if isinstance(st, ast.Import)
+            else [st.module] if isinstance(st, ast.ImportFrom) and st.level == 0 else []))
     source = _source_path(name)
     library = HELPERS_DIR in source.parents
     paths = PathNames(tree, imp)
-    parents = {}
-    for p in ast.walk(tree):
-        for c in ast.iter_child_nodes(p):
-            parents[c] = p
 
     def enclosing_def(n):
         while n in parents:
@@ -342,7 +374,7 @@ def violations(source: str, name: str = "<sample>", permitted: "frozenset | None
         return None
 
     canon, modules, canonical_sites = set(), {}, set()
-    for n in ast.walk(tree):
+    for n in nodes:
         if isinstance(n, ast.ImportFrom) and n.level == 0:
             for a in n.names:
                 if CANONICAL.get(n.module or "") == a.name:
@@ -362,8 +394,8 @@ def violations(source: str, name: str = "<sample>", permitted: "frozenset | None
     # A watched name bound anywhere else (import-as, assignment, def, loop, with, except) is not the isolator.
     watched = ISOLATORS | canon | {k.split(".")[0] for k in modules}
     foreign, rebound = [], set()
-    alias_import = {a: n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
-    for n in ast.walk(tree):
+    alias_import = {a: n for n in nodes if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    for n in nodes:
         if isinstance(n, ast.alias):
             local = (n.asname or n.name).split(".")[0]
             site = n
@@ -455,7 +487,6 @@ def violations(source: str, name: str = "<sample>", permitted: "frozenset | None
             isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id == env.id for t in a.targets)
             and any(b in ast.unparse(a.value) for b in BUILDERS) for a in ast.walk(fn))
 
-    nodes = list(ast.walk(tree))
     module_iso = sorted(n.lineno for n in nodes if isolates(n) and enclosing_def(n) is None)
     runs = sorted((n for n in nodes if runs_code(n) and not covered(n) and not historical(n)),
                   key=lambda n: n.lineno)

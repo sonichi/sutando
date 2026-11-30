@@ -113,6 +113,24 @@ class WriterCarriesTheClick(_Base):
             self.write("cc-mixed", card_click={**CLICK, "input": {"code": self.SEALED, "other": "plain"}})
         self.assertEqual(kept, [])
 
+    def test_an_unsealed_value_is_dropped_where_the_task_arrives_before_the_relay_reserve(self):
+        # Review of #6907: the held serve's saved copy carried card_click.input before the sealed check.
+        plain = {"id": "t1", "task": "Submit code", "card_click": {**CLICK, "input": {"code": "abcd1234#state99"}}}
+        for cleaned in (rgb._sealed_click_only(plain), rgb._cleaned_for_reserve(plain)[0]):
+            self.assertEqual(cleaned["card_click"], CLICK)
+            self.assertNotIn("abcd1234#state99", json.dumps(cleaned))
+        self.assertIn("input", plain["card_click"], "the caller's own dict is not changed")
+        mixed = {"id": "t2", "card_click": {**CLICK, "input": {"code": self.SEALED, "other": "plain"}}}
+        self.assertEqual(rgb._sealed_click_only(mixed)["card_click"], CLICK, "one unsealed value drops them all")
+        for odd in ("code", ["x"], {}, {"code": 7}):
+            self.assertEqual(rgb._sealed_click_only({"card_click": {**CLICK, "input": odd}})["card_click"], CLICK, odd)
+        # A sealed value is kept for the store; a click with no input, and a task with no click, are untouched.
+        sealed = {"id": "t3", "card_click": {**CLICK, "input": {"code": self.SEALED}}}
+        self.assertIs(rgb._sealed_click_only(sealed), sealed)
+        self.assertEqual(rgb._cleaned_for_reserve(sealed)[0]["card_click"]["input"], {"code": self.SEALED})
+        for same in ({"id": "t4", "card_click": dict(CLICK)}, {"id": "t5"}, {"id": "t6", "card_click": "invalid"}):
+            self.assertIs(rgb._sealed_click_only(same), same)
+
     def test_a_cards_typed_input_is_kept_one_time_and_only_its_reference_rides_in_the_task(self):
         # A sign-in code typed into a card (owner 11-27) never goes in the durable task file (review of #6907).
         from ag2_sparrow import card_input
