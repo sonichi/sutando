@@ -763,10 +763,10 @@ def hold_while_wedged(workspace: Path, text: Optional[str], now: Optional[float]
     if hold.get("status") != "held" and isinstance(released, (int, float)) and 0 <= now - released < REARM_GRACE_S:
         return None
     model, account = (None, None) if seat else launch_identity(workspace)
-    # The screen's limit is the account its session was launched with, not one the folder names since.
-    # A launch that recorded none leaves it unread; the folder's is used only when no launch was recorded.
-    record = _launch_record(workspace, seat)
-    account = _record_account(record) if seat or "account" in record else account
+    # The screen is the running core's: its limit is the account it was launched with, not the one the
+    # config may name since (a switch not yet restarted on). Unknown: the config's, as before.
+    # A seat's is the one its own launch recorded; unknown stays unknown, so it is never released on it.
+    account = running_account(workspace, seat) if seat else (running_account(workspace) or account)
     # The caller has judged the screen a limit; text that names none is still this core's limit.
     limit = classify_text(text or "", now, model, PANE_SOURCE) or Limit("usage-limit", now, None, model, PANE_SOURCE)
     decide(workspace, now, evidence=(limit,), launch_model=limit.model or model, launch_account=account,
