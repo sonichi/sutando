@@ -1230,14 +1230,17 @@ def card_replaces_notice(quota, kind, prompt, now=None):
 
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
-                     seat=None, label=None, retry_cmd=None, card_surface=False, quota=None):
+                     seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
+                     account_cmd=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
     prompt) after and before the debounce. The core's seat is `seat` None; a worker seat (its tmux
     session) acts only with the `retry_cmd` argv its pool injected. The core's `quota` notice, when
     given, sends the account card for a usage limit in place of the paused notice; a card that cannot
-    be posted leaves the notice to tell it. Returns the reply ids acted on."""
+    be posted leaves the notice to tell it. A held worker seat whose folder is signed in to another
+    account than the one it runs on is restarted with the `account_cmd` argv its pool injected
+    (core_limit_hold.restart_seat_on_account_change). Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1259,6 +1262,10 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                     quota.yield_to_notice()
             if core_limit_hold.hold_while_wedged(workspace, prompt, now, seat=seat, seat_label=label,
                                                  card_surface=card_surface, account_card=carded) is None:
+                return []
+            if seat and account_cmd and core_limit_hold.restart_seat_on_account_change(
+                    workspace, seat, account_cmd, now):
+                print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
                 return []
             return core_limit_hold.handle_owner_actions(workspace, now, relaunch=relaunch, seat=seat)
         seen_state, seen_kind, seen_prompt = seen
@@ -1317,6 +1324,9 @@ def main():
     ap.add_argument("--retry-cmd", default="",
                     help="a worker seat's restart, as one shell-quoted argv its pool injects; with it "
                          "the owner's \"retry now\" reply to the seat's limit pause restarts that seat")
+    ap.add_argument("--account-change-cmd", default="",
+                    help="a worker seat's restart for a sign-in to another account, as one shell-quoted "
+                         "argv its pool injects; without it a seat is never restarted for that")
     ap.add_argument("--quota-card-script", default=str(_REPO / "skills" / "account-switch" / "scripts" / "account_card.py"),
                     help="the core's account card script (default: this checkout's), so a usage-limit "
                          "screen sends the owner that card whichever launcher started this monitor (one "
@@ -1432,7 +1442,8 @@ def main():
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
                              pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
-                             card_surface=a.chat_escalation, quota=quota)
+                             card_surface=a.chat_escalation, quota=quota,
+                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None)
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
