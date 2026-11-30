@@ -173,9 +173,16 @@ tap that went stale or was interrupted, a block still there a minute after a don
 menu choice whose menu changed all put the same card back to `pending` as a new revision
 (`recovery_actions.ask_again`), with the tap's outcome as its last line. The next tick rewrites
 its text and buttons from the screen (`recovery_actions.reread_card`), so the owner's message is
-edited and no second message is posted. A tap on an earlier revision is stale, as before. The
-receipt of the tap just answered stays on disk; the card records that it is spent
-(`receipt_spent`), so the next tap waits for its own. When the limit leaves the pane the card
+edited and no second message is posted. A tap on an earlier revision is stale, as before.
+
+A kept card takes the same button more than once, so the executor acts on the tap, not only on
+the card. The reply handler records the revision the accepted tap answered
+(`HumanRequirement.accepted_revision`) and the hand-off carries it as `expected_revision`. A
+hand-off runs only when its revision is the one the card accepted. A hand-off of any other tap
+(one made before the card last asked again, or one that is not the tap the card is running) is
+never run and never changes the card or its receipt; it adds one `stale` audit line. The receipt
+file keeps the contract's body; the card records which tap it answered (`receipt_tap`: button and
+revision), so the receipt an earlier tap left never makes a newer tap look answered. When the limit leaves the pane the card
 closes as any other does, with its one "Cleared" notice. Cards that are not usage-limit cards
 (an unread prompt, the relaunch-hold card) still close after a tap that did not take and are
 replaced by a fresh card.

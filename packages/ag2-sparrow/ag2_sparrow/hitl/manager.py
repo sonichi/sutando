@@ -355,6 +355,7 @@ class HitlManager:
                 raise MalformedActionError(f"no requirement {reply.hitl_id}")
             action = validate_action(req, reply)
             req.chosen_action = action.id
+            req.accepted_revision = reply.expected_revision
             if reply.answer is not None:
                 req.answer = reply.answer
             req.transition(STATUS_IN_PROGRESS)

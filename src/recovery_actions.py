@@ -433,9 +433,30 @@ def _check(manager, data: Dict, target: Target, now: float):
     if recovery.parse(aid)[0] not in STEP_UP and core_recovery_state.parse_action_id(aid, req.runtime) is None:
         return req, ("refused", "That button is not one this core's runtime carries out.")
     if (req.status != STATUS_IN_PROGRESS or req.chosen_action != aid
-            or str(data.get("guard") or "") != req.guard):
+            or str(data.get("guard") or "") != req.guard or not _is_tap(req, data)):
         return req, ("stale", "This card changed before the tap reached the Mac; nothing was done.")
     return req, None
+
+
+def _tap_revision(data: Dict) -> Optional[int]:
+    rev = data.get("expected_revision") if isinstance(data, dict) else None
+    return rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+
+
+def _is_tap(req, data: Dict) -> bool:
+    """Whether `data` is the tap `req` accepted: the same card revision, not only the same button.
+    A card accepted before the revision was recorded, or a tap naming none, is not told apart."""
+    rev = _tap_revision(data)
+    return req.accepted_revision is None or rev is None or rev == req.accepted_revision
+
+
+def _not_its_tap(req, data: Dict) -> bool:
+    """`data` is a tap other than the one `req` is on: one made before the card last asked again,
+    or any other while it runs an accepted tap. Its outcome never touches the card or its receipt."""
+    rev = _tap_revision(data)
+    if rev is not None and rev < int((req.subject or {}).get(ASKED_AT) or 0):
+        return True
+    return req.status == STATUS_IN_PROGRESS and not _is_tap(req, data)
 
 
 def _answer_card(manager, req, line: str, outcome: str, now: float, check: Optional[Dict] = None) -> None:
@@ -444,10 +465,11 @@ def _answer_card(manager, req, line: str, outcome: str, now: float, check: Optio
     so a later tick that still sees the block finds it and posts no second card."""
     with manager.store.locked():
         cur = manager.get(req.id)
-        if cur is None or cur.terminal:
-            return
+        if cur is None or cur.terminal or (cur.chosen_action, cur.accepted_revision) != (
+                req.chosen_action, req.accepted_revision):
+            return  # the card moved on to another tap: this outcome is not its answer
         cur.message = f"{cur.message}\n\n{line}"
-        subject = {k: v for k, v in (cur.subject or {}).items() if k not in ("receipt", SPENT)}
+        subject = {k: v for k, v in (cur.subject or {}).items() if k != "receipt"}
         subject["verify"] = {"at": now, "outcome": outcome, **(check or {})}
         if not (outcome == "done" and (check or {}).get("detached")):
             # A detached restart's card carries no receipt until its outcome is known (verify_step):
@@ -698,7 +720,10 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
     fields = dict(fields)
     check = fields.pop(VERIFY_FIELD, None)
     body = recovery.receipt(hitl_id, incident, aid, outcome, reason, now, fields)
-    recovery.write_receipt(target.workspace, body)
+    other = req is not None and _not_its_tap(req, data)
+    if not other:
+        recovery.write_receipt(target.workspace, body)
+        _mark_receipt(manager, hitl_id, aid, _tap_revision(data))
     entry = {"at": int(now), "hitl_id": hitl_id, "action_id": aid, "outcome": outcome,
              "sender": str(data.get("sender") or ""), "session": target.session, "seat": target.seat or ""}
     if fields.get(PATH_FIELD):
@@ -706,18 +731,18 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
     audit(target.workspace, entry)
     if outcome == "done" and req is not None and not target.seat:
         check = dict(check or {}, **_resume_check(target.workspace, req))
-    if req is None or not card:
+    if req is None or not card or other:
         pass
     elif outcome == "stale":
         # A stale tap is answered on its card (receipt `stale`, a fresh revision), never silently:
         # closed when the card was waiting on exactly this tap; a card running another tap keeps its own.
         took = req.status == STATUS_IN_PROGRESS and req.chosen_action == aid
+        if req.status == STATUS_PENDING and ask_again(manager, req.id, line):
+            return body  # an open kept card says it once, as one new revision
         if took or req.status == STATUS_PENDING:
             _answer_card(manager, req, line, outcome, now, check)
         if took or close:
             _supersede(manager, req.id, line)
-        elif req.status == STATUS_PENDING:
-            ask_again(manager, req.id, line)  # a kept card's next tap waits for its own receipt
     else:
         _answer_card(manager, req, line, outcome, now, check)
         if outcome == "done" and aid == recovery.REFRESH_OPTIONS:
@@ -738,15 +763,36 @@ _KEPT_WORDS = ((NEW_CARD, "If it is still blocked, this card shows what you can 
                (STILL_BLOCKED, STILL_BLOCKED_HERE),
                (REFRESHING, "Reading the current options again; this card shows what the screen offers now."),
                (ORPHANED, "The tap did not reach this Mac; tap again on this card."))
-#: On a kept card: the receipt on disk answered an earlier tap; the next tap waits for its own.
-SPENT = "receipt_spent"
+#: On a kept card: its revision when it last asked again; a tap made before it is an earlier tap.
+ASKED_AT = "asked_at"
+
+
+#: On a card: the tap its receipt on disk answered, as [button, revision the tap answered].
+RECEIPT_TAP = "receipt_tap"
+
+
+def _mark_receipt(manager, hitl_id: str, aid: str, revision: Optional[int]) -> None:
+    """Record on the card which tap its receipt answers; the receipt's own body is the contract's."""
+    with manager.store.locked():
+        cur = manager.get(hitl_id)
+        if cur is not None:
+            cur.subject = {**(cur.subject or {}), RECEIPT_TAP: [aid, revision]}
+            manager.store.save(cur)
+
+
+def _receipt_of(workspace: Path, req, aid, revision: Optional[int]) -> Optional[Dict]:
+    """The receipt of one tap of `req` (button, revision the tap answered), else None: a receipt
+    another tap of a kept card left is not it. A card that names no tap is told apart by card only."""
+    got = recovery.read_receipt(workspace, req.id)
+    tap = (req.subject or {}).get(RECEIPT_TAP)
+    if got is None or not tap:
+        return got
+    return got if list(tap) == [aid, revision] else None
 
 
 def _receipt(workspace: Path, req) -> Optional[Dict]:
     """The receipt for the tap `req` carries now, else None."""
-    if req is None or (req.subject or {}).get(SPENT):
-        return None
-    return recovery.read_receipt(workspace, req.id)
+    return _receipt_of(workspace, req, req.chosen_action, req.accepted_revision)
 
 
 #: A finished tap's bookkeeping, dropped when its card asks again.
@@ -782,7 +828,7 @@ def ask_again(manager, req_id: str, said: Optional[str] = None) -> bool:
         elif note:
             req.message = f"{req.message}\n\n{note}"
         req.subject = {**{k: v for k, v in (req.subject or {}).items() if k not in _TAP_FIELDS},
-                       REREAD: note, SPENT: True}
+                       REREAD: note, ASKED_AT: req.revision}
 
     return manager.reopen(req_id, patch) is not None
 
@@ -910,10 +956,12 @@ def issued_at(data: Dict):
 
 
 def _answered(manager, workspace: Path, data: Dict) -> bool:
-    """Whether the tap in `data` has its receipt; one a kept card's earlier tap left is not it."""
+    """Whether the tap in `data` has its receipt; one another tap of the same card left is not it."""
     hitl_id = str(data.get("hitl_id") or "")
     req = manager.get(hitl_id)
-    return (recovery.read_receipt(workspace, hitl_id) if req is None else _receipt(workspace, req)) is not None
+    if req is None:
+        return recovery.read_receipt(workspace, hitl_id) is not None
+    return _receipt_of(workspace, req, data.get("action_id"), _tap_revision(data)) is not None
 
 
 def _interrupted(manager, target: Target, claimed: Path, now: float) -> List[Dict]:
@@ -947,7 +995,7 @@ def _orphans(manager, target: Target, now: float) -> List[Dict]:
             continue
         if (d / f"{req.id}.json").exists() or (d / f"{req.id}{CLAIM_SUFFIX}").exists():
             continue
-        data = {"hitl_id": req.id, "action_id": str(req.chosen_action)}
+        data = {"hitl_id": req.id, "action_id": str(req.chosen_action), "expected_revision": req.accepted_revision}
         out.append(_settle(manager, target, data, req, "failed", ORPHANED, ORPHANED, {}, now))
         if not tui_gate.limit_card(req):
             manager.expire(req.id)  # nothing ran: the next tick raises the card that replaces it

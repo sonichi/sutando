@@ -128,6 +128,8 @@ class HumanRequirement:
     updated_at: float = field(default_factory=time.time)
     # The room the card is for; when set, a reply from any other room is stale.
     room: str = ""
+    # The revision the accepted tap answered: with `chosen_action`, which tap the card is on.
+    accepted_revision: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -166,6 +168,7 @@ class HumanRequirement:
             raise StaleRequirementError(f"{self.id} is terminal ({self.status})")
         self.status = STATUS_PENDING
         self.chosen_action = None
+        self.accepted_revision = None
         self.answer = None
         self.revision += 1
         self.updated_at = time.time()

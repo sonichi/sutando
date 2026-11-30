@@ -11,6 +11,7 @@ Each test drives the real reply handler, executor, monitor steps and projector a
 temporary workspace; the sender records what would be posted.
 """
 import importlib.util as u
+import json
 import sys
 import time
 import unittest
@@ -35,7 +36,7 @@ STEP_UP_WHY = ("This changes billing or the signed-in account, so it needs a con
                "that is not available from here yet; nothing was changed.")
 
 
-class OneMessage(S.Base):
+class Harness(S.Base):
     def setUp(self):
         super().setUp()
         self.sent = []
@@ -84,6 +85,8 @@ class OneMessage(S.Base):
             cur.revision += 1
             self.mgr.store.save(cur)
 
+
+class OneMessage(Harness):
     def test_refresh_tapped_n_times_is_one_message_and_n_edits(self):
         card, _ = self.tick()
         self.project()
@@ -192,13 +195,22 @@ class OneMessage(S.Base):
         later = time.time() + RA.VERIFY_S + 1
         self.assertEqual(RA.verify_step(self.mgr, self.ws, S.SEAT_SESSION, blocked=True, now=later), [card.id])
         self.assertEqual(self.mgr.get(card.id).status, "pending", "still blocked: the card asks again")
-        path.write_text(body)
-        owed = []
-        [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
-        self.assertEqual((receipt["outcome"], owed), ("stale", []), "the old tap is answered and never run")
+        before = self.mgr.get(card.id)
+        for with_receipt in (True, False):
+            if not with_receipt:
+                recovery.receipts_dir(self.ws).joinpath(f"{card.id}.json").unlink()
+            path.write_text(body)
+            owed = []
+            done = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+            self.assertEqual(owed, [], "the old tap is never run again")
+            self.assertEqual(len(done), 0 if with_receipt else 1)
+            after = self.mgr.get(card.id)
+            self.assertEqual((after.status, after.revision, after.message),
+                             (before.status, before.revision, before.message), "and it changes nothing on the card")
+        self.assertIsNone(recovery.read_receipt(self.ws, card.id), "nor does it write the card's receipt")
         kept, _ = self.tick(**screen)
         self.assertEqual((kept.id, kept.status), (card.id, "pending"))
-        # The stale answer is not the next tap's receipt: that tap runs.
+        # The next tap is its own tap: it runs.
         self.assertEqual(self.tap(kept, "retry_now"), "applied")
         owed = []
         [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
@@ -265,6 +277,148 @@ class OneMessage(S.Base):
         self.assertTrue(closed.message.endswith(RA.REFRESHING))
         self.assertFalse(RA.ask_again(self.mgr, req.id), "a closed card is never reopened")
         self.assertFalse(RA.ask_again(self.mgr, "hitl_gone"))
+
+
+class TapIdentity(Harness):
+    """A kept card takes the same button more than once, so a hand-off is run and answered as the
+    tap it is (the card revision it answered), never as whichever tap the card is on now."""
+
+    SCREEN = dict(kind="turn-rejected", prompt=S.FABLE_REFUSED)
+
+    def lost_then_tapped_again(self, aid, keep_receipt=True):
+        """Tap 1's hand-off goes missing and its card asks again; the owner taps the same button.
+        Returns (card, tap 1's hand-off, tap 2's hand-off); neither file is in place."""
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        self.assertEqual(self.tap(card, aid), "applied")
+        [path] = list(recovery.actions_dir(self.ws).glob("*.json"))
+        first = path.read_text()
+        path.unlink()
+        later = time.time() + RA.ORPHAN_CLICK_S + 5
+        _, [orphaned] = self.tick(now=later, **self.SCREEN)
+        self.assertEqual(orphaned["outcome"], "failed")
+        self.assertEqual(self.mgr.get(card.id).status, "pending", "the card asks again")
+        if not keep_receipt:
+            recovery.receipts_dir(self.ws).joinpath(f"{card.id}.json").unlink()
+        self.assertEqual(self.tap(card, aid), "applied")
+        second = path.read_text()
+        path.unlink()
+        self.path = path
+        return card, first, second
+
+    def land(self, body, owed=None):
+        self.path.write_text(body)
+        return RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(),
+                              follow_ups=owed if owed is not None else [])
+
+    def test_a_late_hand_off_of_the_first_refresh_is_ignored_and_the_second_runs_once(self):
+        for keep_receipt in (True, False):
+            with self.subTest(first_taps_receipt_on_disk=keep_receipt):
+                for r in self.mgr.active():
+                    self.mgr.cancel(r.id)
+                card, first, second = self.lost_then_tapped_again("refresh_options", keep_receipt)
+                running = self.mgr.get(card.id)
+                done_before = [a for a in self.audit() if a["outcome"] == "done"]
+                late = self.land(first)
+                self.assertNotIn("done", [r["outcome"] for r in late], "the first tap ran in place of the second")
+                now = self.mgr.get(card.id)
+                self.assertEqual((now.status, now.chosen_action, now.accepted_revision, now.revision, now.message),
+                                 ("in_progress", "refresh_options", running.accepted_revision, running.revision,
+                                  running.message), "the second tap is still the card's tap, untouched")
+                [receipt] = self.land(second)
+                self.assertEqual(receipt["outcome"], "done", "the second tap was dropped as already answered")
+                self.assertEqual(len([a for a in self.audit() if a["outcome"] == "done"]), len(done_before) + 1)
+                self.assertEqual(recovery.read_receipt(self.ws, card.id)["outcome"], "done")
+                shown, _ = self.tick(**self.SCREEN)
+                self.assertEqual((shown.id, shown.status), (card.id, "pending"))
+                self.assertTrue(shown.message.endswith(
+                    "Reading the current options again; this card shows what the screen offers now."),
+                    "the second tap's outcome is the one shown")
+                self.assertNotIn("did not reach", shown.message)
+
+    def test_a_late_hand_off_of_the_first_retry_never_runs_and_the_second_runs_once(self):
+        for keep_receipt in (True, False):
+            with self.subTest(first_taps_receipt_on_disk=keep_receipt):
+                for r in self.mgr.active():
+                    self.mgr.cancel(r.id)
+                card, first, second = self.lost_then_tapped_again("retry_now", keep_receipt)
+                owed = []
+                self.land(first, owed)
+                self.assertEqual(owed, [], "the first tap's retry ran")
+                self.land(second, owed)
+                self.assertEqual(owed, [RA.CONTINUE], "the second tap's retry runs exactly once")
+                self.land(first, owed)
+                self.land(second, owed)
+                self.assertEqual(owed, [RA.CONTINUE], "and neither hand-off ever runs it again")
+                self.assertEqual(recovery.read_receipt(self.ws, card.id)["outcome"], "done")
+                self.assertIn("Retrying", self.mgr.get(card.id).message.rsplit("\n\n", 1)[-1])
+
+    def test_a_hand_off_at_another_revision_never_runs_while_the_card_is_on_its_tap(self):
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        self.tap(card, "retry_now")
+        [path] = list(recovery.actions_dir(self.ws).glob("*.json"))
+        real = path.read_text()
+        accepted = self.mgr.get(card.id)
+        for other in (accepted.accepted_revision - 1, accepted.accepted_revision + 1):
+            path.write_text(json.dumps({**json.loads(real), "expected_revision": other}))
+            owed = []
+            [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+            self.assertEqual((receipt["outcome"], owed), ("stale", []))
+            self.assertIsNone(recovery.read_receipt(self.ws, card.id), "it never writes the running tap's receipt")
+            now = self.mgr.get(card.id)
+            self.assertEqual((now.status, now.revision, now.message),
+                             (accepted.status, accepted.revision, accepted.message))
+        path.write_text(real)
+        owed = []
+        [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+        self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
+
+    def test_an_outcome_for_a_tap_the_card_has_left_is_not_written_on_it(self):
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        self.tap(card, "retry_now")
+        was = self.mgr.get(card.id)
+        self.assertTrue(RA.ask_again(self.mgr, card.id))
+        self.tap(card, "retry_now")
+        on = self.mgr.get(card.id)
+        self.assertNotEqual(on.accepted_revision, was.accepted_revision)
+        RA._answer_card(self.mgr, was, "an older tap's line", "failed", time.time())
+        after = self.mgr.get(card.id)
+        self.assertEqual((after.revision, after.message), (on.revision, on.message))
+
+    def test_a_hand_off_nobody_tapped_is_said_once_on_the_open_card_and_the_next_tap_runs(self):
+        card, _ = self.tick(**self.SCREEN)
+        self.project()
+        before = self.mgr.get(card.id)
+        recovery.write_action(self.ws, S.ActionReply(hitl_id=card.id, expected_revision=before.revision,
+                                                     action_id="retry_now", guard=before.guard), S.OWNER, S.DM)
+        owed = []
+        [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+        after = self.mgr.get(card.id)
+        self.assertEqual((receipt["outcome"], owed, after.status), ("stale", [], "pending"))
+        self.assertEqual(after.revision, before.revision + 1, "one new revision, not two")
+        self.assertEqual(after.message.count(receipt["reason"]), 1)
+        self.assertEqual(self.tap(after, "retry_now"), "applied")
+        [receipt] = RA.run_pending(self.mgr, self.seat_target(), runner=S.Run(), follow_ups=owed)
+        self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
+
+    def test_a_wait_choice_tapped_again_is_typed_once(self):
+        card, _ = self.tick()
+        self.project()
+        first = self.payload(self.mgr.get(card.id), "opt1")
+        self.assertEqual(self.tap(card, "opt1"), "applied")
+        self.tick(kind="usage-limit", prompt=S.LIMIT)  # the menu left: nothing typed, the card asks again
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.tap(card, "refresh_options"), "applied")
+        again, _ = self.tick()                         # the menu is back, and the card reads it
+        self.assertEqual(self.tap(again, "opt1"), "applied")
+        self.tick()
+        self.assertEqual(self.keys, ["Enter"], "the choice is typed for the second tap")
+        self.assertEqual(self.tap(card, "opt1", payload=first), "rejected", "the first tap delivered again")
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.keys, ["Enter"], "and never typed twice")
 
 
 class Reread(S.Base):
