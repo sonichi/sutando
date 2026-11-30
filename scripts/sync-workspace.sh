@@ -876,8 +876,10 @@ _oversize_candidates() {
     while IFS= read -r -d '' _p; do
         if [ -f "$_p" ] && [ ! -L "$_p" ]; then printf './%s\0' "$_p"; fi
     done < "$_list" \
-        | xargs -0 sh -c 'm=$1; shift; [ $# -eq 0 ] || find "$@" -prune -type f -size +"$m"c -print0' \
-            sh "$(_max_file_bytes)" \
+        | xargs -0 sh -c 'm=$1; e=$2; shift 2; [ $# -eq 0 ] && exit 0
+            find "$@" -prune -type f -size +"$m"c -print0 2>"$e" && exit 0
+            grep -q . "$e" && ! grep -qv "No such file or directory" "$e"' \
+            sh "$(_max_file_bytes)" "$_list.err" \
         | while IFS= read -r -d '' _p; do printf '%s\0' "${_p#./}"; done
 }
 
@@ -897,48 +899,57 @@ _stage_carrier() {
     while IFS= read -r -d '' _p; do
         printf ':(exclude,literal)%s\0' "$_p" >> "$_specs"
         _n=$((_n + 1))
+        if git ls-files --error-unmatch -- "$_p" >/dev/null 2>&1; then _alert_tracked_oversize "$_p"; fi
         log "_stage_carrier: refused '$_p' (SQLite file or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB)"
     done < "$_cands"
     if [ "$_n" -gt 0 ]; then
         color_warn "sync-workspace: SIZE-GUARD kept $_n file(s) out of the vault (SQLite, or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB); they stay on disk. See $LOG"
     fi
     git add "$@" --pathspec-from-file="$_specs" --pathspec-file-nul || return
-    _unstage_refused
+    if ! _unstage_refused; then
+        color_warn "sync-workspace: SIZE-GUARD could not unstage a refused file, so this run stops; see $LOG"
+        return 2
+    fi
 }
 
 # The pathspec only filters this run's `git add`; an entry staged earlier must be checked too.
 # New SQLite files leave the index; an over-cap blob goes back to HEAD's version, or out.
 _unstage_refused() {
-    local _max _st _p _size
+    local _max _st _p _size _inv
     _max="$(_max_file_bytes)"
+    _inv="$(git rev-parse --git-dir)/sutando-staged-inventory"
+    git diff --cached --no-renames --name-status -z --diff-filter=AM > "$_inv" || return 1
     while IFS= read -r -d '' _st && IFS= read -r -d '' _p; do
-        _size="$(git cat-file -s ":$_p" 2>/dev/null || echo 0)"
+        _size="$(git cat-file -s ":$_p")" || return 1
         if [ "$_st" = "A" ] && _refused_sqlite_path "$_p"; then :
         elif [ "$_size" -gt "$_max" ]; then :
         else continue
         fi
-        if [ "$_st" = "M" ]; then git reset -q HEAD -- "$_p"; else git rm -q --cached -- "$_p"; fi
+        # Index-only removals: the file on disk is never touched.
+        if [ "$_st" = "M" ]; then
+            git reset -q HEAD -- "$_p" || return 1
+            _alert_tracked_oversize "$_p"
+        else
+            git update-index --force-remove -- "$_p" || return 1
+        fi
         log "_unstage_refused: unstaged '$_p' (SQLite file or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB; kept on disk)"
         color_warn "sync-workspace: SIZE-GUARD unstaged '$_p' (SQLite, or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB); it stays on disk"
-    done < <(git diff --cached --no-renames --name-status -z --diff-filter=AM)
+    done < "$_inv"
 }
 
 # Unpushed commits can still hold a file GitHub refuses, committed before the guard
 # existed. Replace them with one commit without it, so the next push can succeed.
 _drop_unpushed_oversize() {
     local _max _seg="$1" _remote_sha="$2" _bases=() _not=() _ref _bigs _new _tree _n
-    local _parents=() _parent_shas=() _rec _meta _mode _type _sha _p _pub _gbase
+    local _parents=() _parent_shas=() _rec _meta _mode _type _sha _p _pub
     # Without a confirmed remote tip (or its confirmed absence) a squash could orphan the branch.
     [ "${3:-}" != "unverified" ] || return 0
-    if [ -n "$_remote_sha" ] && ! git merge-base --is-ancestor "$_remote_sha" HEAD 2>/dev/null \
-        && git cat-file -e "$_remote_sha^{commit}" 2>/dev/null; then
+    # A tip that is not in HEAD's history (local object or not) cannot parent a fast-forward.
+    if [ -n "$_remote_sha" ] && ! git merge-base --is-ancestor "$_remote_sha" HEAD 2>/dev/null; then
         log "_drop_unpushed_oversize: remote tip $_remote_sha is not in HEAD's history; not squashing"
         return 1
     fi
     _max="$(_max_file_bytes)"
-    if [ -n "$_remote_sha" ] && ! git cat-file -e "$_remote_sha^{commit}" 2>/dev/null; then
-        _log_cmd git fetch -q origin "refs/heads/host/${_seg}" || return 0
-    fi
     [ -n "$_remote_sha" ] && _bases+=("$_remote_sha")
     while IFS= read -r _ref; do _bases+=("$_ref"); done \
         < <(git for-each-ref --format='%(objectname)' refs/remotes/origin/)
@@ -952,26 +963,29 @@ _drop_unpushed_oversize() {
     if [ -n "$_remote_sha" ] && git merge-base --is-ancestor "$_remote_sha" HEAD; then
         _parent_shas+=("$_remote_sha")
     fi
-    for _ref in ${_bases[@]+"${_bases[@]}"}; do
-        [ "$_ref" != "$_remote_sha" ] || continue
-        git merge-base --is-ancestor "$_ref" HEAD 2>/dev/null || continue
-        if [ -n "$_remote_sha" ] && git merge-base --is-ancestor "$_ref" "$_remote_sha" 2>/dev/null; then continue; fi
-        case " ${_parent_shas[*]:-} " in *" $_ref "*) continue ;; esac
-        _parent_shas+=("$_ref")
+    # Peer commits this host actually merged (merge parents in HEAD's history, not the
+    # current tracking refs), so the next pull does not treat a newer peer tip as merged.
+    local _cand=() _c _other
+    while IFS= read -r _c; do
+        [ -n "$(git for-each-ref --contains "$_c" --count=1 refs/remotes/origin/)" ] || continue
+        if [ -n "$_remote_sha" ] && git merge-base --is-ancestor "$_c" "$_remote_sha"; then continue; fi
+        _cand+=("$_c")
+    done < <(git rev-list --merges HEAD ${_not[@]+"${_not[@]}"} --parents | awk '{ for (i = 3; i <= NF; i++) print $i }' | sort -u)
+    for _c in ${_cand[@]+"${_cand[@]}"}; do
+        for _other in "${_cand[@]}"; do
+            [ "$_other" != "$_c" ] && git merge-base --is-ancestor "$_c" "$_other" && continue 2
+        done
+        _parent_shas+=("$_c")
     done
-    # Only paths holding an unpublished over-cap blob change: back to a parent's
-    # published version when one exists, otherwise out of the index.
+    # Only paths holding an unpublished over-cap blob change: back to the version
+    # that blob replaced, otherwise out of the index.
     while IFS= read -r -d '' _rec; do
         _meta="${_rec%%$'\t'*}"; _p="${_rec#*$'\t'}"
         read -r _mode _type _sha <<< "$_meta"
         case $'\n'"$_bigs"$'\n' in *$'\n'"$_sha"$'\n'*) ;; *) continue ;; esac
-        _pub=""
-        for _ref in ${_parent_shas[@]+"${_parent_shas[@]}"}; do
-            _pub="$(git ls-tree -z "$_ref" -- "$_p" | tr -d '\0')"
-            [ -n "$_pub" ] && break
-        done
+        _pub="$(_version_before_oversize "$_p" "$_bigs" ${_not[@]+"${_not[@]}"})" || { git read-tree HEAD; return 1; }
         if [ -n "$_pub" ]; then
-            read -r _mode _type _sha <<< "${_pub%%$'\t'*}"
+            read -r _mode _type _sha <<< "$_pub"
             git update-index --cacheinfo "$_mode,$_sha,$_p" || { git read-tree HEAD; return 1; }
             log "_drop_unpushed_oversize: '$_p' back to its published version (local copy kept on disk)"
         else
@@ -979,8 +993,7 @@ _drop_unpushed_oversize() {
             log "_drop_unpushed_oversize: untracked '$_p' (kept on disk)"
         fi
     done < <(git ls-tree -r -z HEAD)
-    _gbase="${_remote_sha:-HEAD}"
-    if ! _refuse_foreign_host_deletions "$_gbase" || ! _refuse_mass_deletion "$_gbase"; then
+    if ! _refuse_foreign_host_deletions HEAD || ! _refuse_mass_deletion HEAD; then
         git read-tree HEAD
         return 1
     fi
@@ -994,6 +1007,25 @@ _drop_unpushed_oversize() {
     fi
     log "_drop_unpushed_oversize: replaced $_n unpushed commit(s) with $_new"
     color_warn "sync-workspace: SIZE-GUARD squashed $_n unpushed commit(s) that held files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB; those files stay on disk"
+}
+
+# "<mode> <type> <sha>" of path $1 just before the unpushed commits gave it an over-cap
+# blob listed in $2, walking back past consecutive over-cap versions; empty if none.
+_version_before_oversize() {
+    local _p="$1" _bigs="$2" _c _cur _prev
+    shift 2
+    _cur="$(git rev-parse -q --verify "HEAD:$_p")" || return 1
+    while IFS= read -r _c; do
+        [ "$(git rev-parse -q --verify "$_c:$_p")" = "$_cur" ] || continue
+        _prev="$(git rev-parse -q --verify "$_c^1:$_p" || true)"
+        [ "$_prev" != "$_cur" ] || continue
+        if [ -z "$_prev" ]; then return 0; fi
+        case $'\n'"$_bigs"$'\n' in
+            *$'\n'"$_prev"$'\n'*) _cur="$_prev" ;;
+            *) git ls-tree "$_c^1" -- "$_p" | cut -f 1; return 0 ;;
+        esac
+    done < <(git rev-list --full-history --topo-order HEAD "$@" -- "$_p")
+    return 0
 }
 
 # Pushes HEAD to this host's branch; every outcome feeds the consecutive-failure alert.
@@ -1026,13 +1058,26 @@ _record_push_result() {
     [ "$_n" -eq "$_limit" ] || return 0
     _msg="Workspace backup has failed to push $_n times in a row, so nothing new reaches your vault. Details: $LOG. Retry: bash $REPO_DIR/scripts/sync-workspace.sh --push-only"
     log "_record_push_result: alerting owner after $_n consecutive push failures"
-    color_warn "sync-workspace: $_msg"
-    mkdir -p "$WORKSPACE_DIR/results" 2>/dev/null || true
-    printf '%s\n' "$_msg" | python3 "$REPO_DIR/src/result_publish.py" \
-        "$WORKSPACE_DIR/results/proactive-$(date +%s)000.txt" >/dev/null 2>&1 \
-        || log "_record_push_result: could not queue the owner alert"
-    bash "$REPO_DIR/src/macos-notify.sh" "$_msg" "Sutando sync" >/dev/null 2>&1 || true
+    _alert_owner "$_msg"
     return 0
+}
+
+_alert_owner() {
+    color_warn "sync-workspace: $1"
+    mkdir -p "$WORKSPACE_DIR/results" 2>/dev/null || true
+    printf '%s\n' "$1" | python3 "$REPO_DIR/src/result_publish.py" \
+        "$WORKSPACE_DIR/results/proactive-$(date +%s)000.txt" >/dev/null 2>&1 \
+        || log "_alert_owner: could not queue the owner alert"
+    bash "$REPO_DIR/src/macos-notify.sh" "$1" "Sutando sync" >/dev/null 2>&1 || true
+}
+
+# A tracked file that grows past the cap silently stops syncing; tell the owner once per path.
+_alert_tracked_oversize() {
+    local _seen
+    _seen="$(git rev-parse --git-dir)/sutando-size-alerted"
+    grep -Fxq -- "$1" "$_seen" 2>/dev/null && return 0
+    printf '%s\n' "$1" >> "$_seen"
+    _alert_owner "Workspace backup stopped syncing '$1': it grew past ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB. The vault keeps its last version and the file stays on disk."
 }
 
 # Mass-deletion tripwire (carried over from sync-memory.sh), counted against $1 (default HEAD).
@@ -1548,15 +1593,17 @@ _commit_local_pre_pull() {
 # `reset --hard` that keeps uncommitted edits to tracked files. The size guard leaves
 # some edits out of the pre-pull commit, so the reset alone would revert them.
 _reset_keeping_local_edits() {
-    local _keep _p
-    _keep="$(git rev-parse --git-dir)/sutando-rollback-keep"
-    rm -rf "$_keep" && mkdir -p "$_keep"
+    local _keep _list _p
+    _keep="$(mktemp -d "$(git rev-parse --git-dir)/sutando-rollback-keep.XXXXXX")" || return 1
+    _list="$_keep.list"
+    git diff --name-only -z > "$_list" || return 1
     while IFS= read -r -d '' _p; do
         [ -f "$_p" ] || continue
-        mkdir -p "$_keep/$(dirname "$_p")" && cp -p "$_p" "$_keep/$_p"
-    done < <(git diff --name-only -z)
-    git reset --hard "$1" 2>&1 | tee -a "$LOG" >/dev/null
-    cp -pR "$_keep/." . && rm -rf "$_keep"
+        mkdir -p "$_keep/$(dirname "$_p")" && cp -p "$_p" "$_keep/$_p" || return 1
+    done < "$_list"
+    git reset --hard "$1" 2>&1 | tee -a "$LOG" >/dev/null || return 1
+    cp -pR "$_keep/." . || return 1
+    rm -rf "$_keep" "$_list"
 }
 
 _pull_only_impl() {
@@ -1700,8 +1747,9 @@ _pull_only_impl() {
     fi
     if [ "$tripped" = "1" ] && [ "${SUTANDO_FORCE_SYNC:-0}" != "1" ]; then
         log "_pull_only_impl: ABORT — pull $tripped_reason; resetting to $pre_pull_sha"
-        if [ -n "$pre_pull_sha" ]; then
-            _reset_keeping_local_edits "$pre_pull_sha"
+        if [ -n "$pre_pull_sha" ] && ! _reset_keeping_local_edits "$pre_pull_sha"; then
+            # Stop the whole run: pushing an unfinished rollback would publish the refused merge.
+            die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(git rev-parse --git-dir)/sutando-rollback-keep.*; nothing pushed"
         fi
         echo "sync-workspace: REFUSING pull — peer $tripped_reason. Reset to pre-pull state. Set SUTANDO_FORCE_SYNC=1 to override." >&2
         return 1

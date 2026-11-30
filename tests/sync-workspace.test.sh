@@ -1775,6 +1775,163 @@ fi
 
 # ============================================================================
 echo
+echo "==== Test 39: a rollback that cannot save local edits does not reset or push (#5107) ===="
+T39_ROOT="$TEST_ROOT/t39"; mkdir -p "$T39_ROOT/bin"
+T39_VAULT="$T39_ROOT/vault.git"; git init -q --bare "$T39_VAULT"
+T39_A="$T39_ROOT/wsA"; mkdir -p "$T39_A/notes"; echo a > "$T39_A/notes/a.md"
+T39_B="$T39_ROOT/wsB"; mkdir -p "$T39_B/notes"
+for _i in 1 2 3; do echo "$_i" > "$T39_B/notes/n$_i.md"; done
+t39_a=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T39_A" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t39a SUTANDO_HOST_OVERRIDE=t39hostA
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+t39_b=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T39_B" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t39b SUTANDO_HOST_OVERRIDE=t39hostB
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+T39_BR="host/t39hostA/t39a"
+env "${t39_a[@]}" bash "$SYNC" --vault-url "$T39_VAULT" --init >/dev/null 2>&1
+env "${t39_b[@]}" bash "$SYNC" --vault-url "$T39_VAULT" --init >/dev/null 2>&1
+echo small > "$T39_A/notes/grow.bin"
+env "${t39_a[@]}" bash "$SYNC" --vault-url "$T39_VAULT" --push-only >/dev/null 2>&1 || true
+env "${t39_a[@]}" bash "$SYNC" --vault-url "$T39_VAULT" --pull-only >/dev/null 2>&1 || true
+rm -f "$T39_B"/notes/n*.md
+env "${t39_b[@]}" bash "$SYNC" --vault-url "$T39_VAULT" --push-only >/dev/null 2>&1 || true
+head -c 2097152 /dev/urandom > "$T39_A/notes/grow.bin"
+t39_grow=$(git hash-object "$T39_A/notes/grow.bin")
+t39_tip=$(git --git-dir="$T39_VAULT" rev-parse "$T39_BR")
+printf '#!/bin/sh\nexit 1\n' > "$T39_ROOT/bin/cp"; chmod +x "$T39_ROOT/bin/cp"
+t39_rc=0
+t39_out=$(env "${t39_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T39_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T39_VAULT" 2>&1) || t39_rc=$?
+case "$t39_rc:$t39_out" in 0:*) echo "  FAIL: run reported success: $t39_out"; fail=$((fail+1)) ;;
+  *"did not finish"*) echo "  OK: run stops and says the rollback did not finish"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: no rollback-failure message: $t39_out"; fail=$((fail+1)) ;; esac
+assert_eq "the unsaved local edit is not reset away" "$t39_grow" "$(git hash-object "$T39_A/notes/grow.bin")"
+assert_eq "nothing is pushed after an unfinished rollback" "$t39_tip" "$(git --git-dir="$T39_VAULT" rev-parse "$T39_BR")"
+
+# ============================================================================
+echo
+echo "==== Test 40: a pre-staged SQLite file whose disk copy differs is still unstaged (#5107) ===="
+T40_ROOT="$TEST_ROOT/t40"; mkdir -p "$T40_ROOT"
+T40_VAULT="$T40_ROOT/vault.git"; git init -q --bare "$T40_VAULT"
+T40_WS="$T40_ROOT/ws"; mkdir -p "$T40_WS/notes"; echo n > "$T40_WS/notes/t40.md"
+t40_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T40_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t40ws SUTANDO_HOST_OVERRIDE=t40host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+T40_BR="host/t40host/t40ws"
+env "${t40_env[@]}" bash "$SYNC" --vault-url "$T40_VAULT" --init >/dev/null 2>&1
+echo staged > "$T40_WS/notes/x.sqlite"; git -C "$T40_WS" add -f notes/x.sqlite
+echo ondisk > "$T40_WS/notes/x.sqlite"; echo keep > "$T40_WS/notes/keep.md"
+env "${t40_env[@]}" bash "$SYNC" --vault-url "$T40_VAULT" --push-only >/dev/null 2>&1 || true
+t40_tree=$(git --git-dir="$T40_VAULT" ls-tree -r --name-only "$T40_BR" 2>/dev/null)
+case "$t40_tree" in *notes/x.sqlite*) echo "  FAIL: refused SQLite entry was committed"; fail=$((fail+1)) ;;
+  *notes/keep.md*) echo "  OK: refused entry unstaged; the rest pushed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: nothing pushed"; fail=$((fail+1)) ;; esac
+assert_eq "the disk copy is untouched" "ondisk" "$(cat "$T40_WS/notes/x.sqlite")"
+# Over-cap on both sides: the add skips it, so the index entry differs from disk too.
+head -c 2097152 /dev/urandom > "$T40_WS/notes/big.bin"; git -C "$T40_WS" add -f notes/big.bin
+head -c 2097152 /dev/urandom > "$T40_WS/notes/big.bin"; echo more > "$T40_WS/notes/more.md"
+t40_disk=$(git hash-object "$T40_WS/notes/big.bin")
+env "${t40_env[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T40_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "no commit ever held the refused entry" "" \
+  "$(git -C "$T40_WS" log --reflog --format=%H -- notes/big.bin)"
+assert_eq "its disk copy is untouched" "$t40_disk" "$(git hash-object "$T40_WS/notes/big.bin")"
+
+# ============================================================================
+# Two hosts on one vault; $1 = test id. Sets T_VAULT, T_A, T_B, t_a, t_b, T_BR_A.
+_two_hosts() {
+  local id="$1" repo="${2:-$FIXTURE_REPO}"
+  T_ROOT="$TEST_ROOT/$id"; mkdir -p "$T_ROOT"
+  T_VAULT="$T_ROOT/vault.git"; git init -q --bare "$T_VAULT"
+  T_A="$T_ROOT/wsA"; mkdir -p "$T_A/notes"; echo a > "$T_A/notes/a.md"
+  T_B="$T_ROOT/wsB"; mkdir -p "$T_B/notes"; echo b > "$T_B/notes/b.md"
+  t_a=(SUTANDO_REPO_DIR="$repo" SUTANDO_WORKSPACE="$T_A" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE="${id}a" SUTANDO_HOST_OVERRIDE="${id}hostA"
+    SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+  t_b=(SUTANDO_REPO_DIR="$repo" SUTANDO_WORKSPACE="$T_B" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE="${id}b" SUTANDO_HOST_OVERRIDE="${id}hostB"
+    SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+  T_BR_A="host/${id}hostA/${id}a"
+  env "${t_a[@]}" bash "$SYNC" --vault-url "$T_VAULT" --init >/dev/null 2>&1
+  env "${t_b[@]}" bash "$SYNC" --vault-url "$T_VAULT" --init >/dev/null 2>&1
+}
+_sync_a() { env "${t_a[@]}" "$@" bash "$SYNC" --vault-url "$T_VAULT" "${SYNC_MODE[@]}" >/dev/null 2>&1 || true; }
+_sync_b() { env "${t_b[@]}" "$@" bash "$SYNC" --vault-url "$T_VAULT" "${SYNC_MODE[@]}" >/dev/null 2>&1 || true; }
+_precommit_big_a() {
+  head -c 2097152 /dev/urandom > "$T_A/$1"
+  git -C "$T_A" add -f "$1"; git -C "$T_A" commit -qm "pre-guard sync"
+}
+
+echo
+echo "==== Test 41: the squash restores the version the big blob replaced, not an older one (#5107) ===="
+_two_hosts t41
+echo v1 > "$T_B/notes/x.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+echo v2 > "$T_B/notes/x.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a
+_precommit_big_a notes/x.md
+SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "vault gets the peer's newer version, not this host's older push" "v2" \
+  "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/x.md" 2>/dev/null || echo missing)"
+
+echo
+echo "==== Test 42: a peer update fetched but not merged still arrives after the squash (#5107) ===="
+_two_hosts t42
+echo v1 > "$T_B/notes/y.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a
+_precommit_big_a notes/big.bin
+echo v2 > "$T_B/notes/y.md"; SYNC_MODE=(--push-only); _sync_b
+git -C "$T_A" fetch -q origin
+SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "the next pull brings in the peer's newer version" "v2" "$(cat "$T_A/notes/y.md")"
+
+echo
+echo "==== Test 43: a peer's own deletion merged earlier does not block the squash (#5107) ===="
+T43_REPO="$TEST_ROOT/t43-repo"; cp -R "$FIXTURE_REPO" "$T43_REPO"
+python3 - "$T43_REPO/sutando.config.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1])); c["vault"]["sync"]["include"].append("hosts/*/")
+json.dump(c, open(sys.argv[1], "w"))
+PY
+# The config is read beside the script, so run this repo's copy.
+T43_SYNC_SAVED="$SYNC"; SYNC="$T43_REPO/scripts/sync-workspace.sh"
+_two_hosts t43 "$T43_REPO"
+for _i in 1 2 3 4 5 6; do echo "$_i" > "$T_A/notes/pad$_i.md"; done
+mkdir -p "$T_B/hosts/t43hostB"; echo f > "$T_B/hosts/t43hostB/f.md"
+SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+rm "$T_B/hosts/t43hostB/f.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a
+_precommit_big_a notes/big.bin
+t43_big=$(git -C "$T_A" rev-parse HEAD:notes/big.bin)
+t43_rc=0
+env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t43_rc=$?
+assert_eq "push succeeds after merging the peer's own deletion" "0" "$t43_rc"
+if git --git-dir="$T_VAULT" cat-file -e "$t43_big" 2>/dev/null; then
+  echo "  FAIL: oversized blob reached the vault"; fail=$((fail+1))
+else
+  echo "  OK: oversized blob kept out"; pass=$((pass+1))
+fi
+assert_eq "the merged peer deletion is what the vault holds" "gone" \
+  "$(git --git-dir="$T_VAULT" cat-file -e "$T_BR_A:hosts/t43hostB/f.md" 2>/dev/null && echo present || echo gone)"
+SYNC="$T43_SYNC_SAVED"
+
+echo
+echo "==== Test 44: a host branch advanced elsewhere is never squashed into a parentless commit (#5107) ===="
+_two_hosts t44
+t44_clone="$T_ROOT/clone"; git clone -q "$T_VAULT" "$t44_clone" 2>/dev/null
+git -C "$t44_clone" checkout -q -b adv "origin/$T_BR_A"
+echo other > "$t44_clone/other.md"; git -C "$t44_clone" add other.md; git -C "$t44_clone" commit -qm other
+git -C "$t44_clone" push -q origin "HEAD:refs/heads/$T_BR_A"
+_precommit_big_a notes/big.bin
+t44_head=$(git -C "$T_A" rev-parse HEAD)
+SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "HEAD is left alone when the remote tip diverged" "$t44_head" "$(git -C "$T_A" rev-parse HEAD)"
+
+echo
+echo "==== Test 45: a tracked file that grows past the cap alerts the owner once (#5107) ===="
+_two_hosts t45 "$T31_REPO"
+echo small > "$T_A/notes/grow.bin"; SYNC_MODE=(--push-only); _sync_a
+head -c 2097152 /dev/urandom > "$T_A/notes/grow.bin"
+_sync_a SUTANDO_SYNC_MAX_FILE_MB=1; _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "one owner alert across two ticks" "1" "$(ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true)"
+
+# ============================================================================
+echo
 echo "===================="
 echo "Total: $((pass+fail)) — pass: $pass, fail: $fail"
 exit $fail

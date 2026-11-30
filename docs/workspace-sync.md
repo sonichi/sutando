@@ -107,6 +107,19 @@ automatically. It also refuses to push staged deletions under another host's
 subtree unless `SUTANDO_FORCE_SYNC=1` is explicitly set, so a stale carrier
 rule cannot silently erase peer state.
 
+### Large files and SQLite databases
+
+GitHub refuses any file over 100 MB, and a live SQLite file copied mid-write is corrupt. So the sync never commits:
+
+- **A new or changed file over `SUTANDO_SYNC_MAX_FILE_MB`** (default 50). If an already-synced file grows past the cap, the vault keeps its last version, and you get one alert naming the file.
+- **A new SQLite file** (`*.sqlite`, `*.sqlite3`, `*.db`, and their `-wal`, `-shm` and `-journal` files, in any letter case).
+
+The files themselves stay on disk. A SQLite file the vault already tracks keeps syncing. To back up a database on purpose, sync a consistent copy instead of the live file: `sqlite3 live.db ".backup notes/snapshot.db"`, then set `SUTANDO_SYNC_ALLOW_SQLITE=1` for the sync job.
+
+Local commits made before this guard existed may still hold a file over the cap, which makes every push fail. On its next push, the sync replaces those unpushed commits with one commit without that file. A path goes back to the version the big file replaced. The squash runs only when the remote tip is confirmed and already in local history.
+
+After `SUTANDO_SYNC_PUSH_FAIL_ALERT` (default 3) failed pushes in a row, the owner gets one alert. A successful push resets the count.
+
 ## Conflict model
 
 Concurrent writes from two machines land on different branches (`host/<host-A>/<wsId>` and `host/<host-B>/<wsId>`); the merge happens locally on each host's next sync tick via git's standard 3-way merge. Same-file edits within the same minute on two hosts produce a normal git merge conflict that gets surfaced via stderr — `sync-workspace.sh` doesn't silently pick a winner.
