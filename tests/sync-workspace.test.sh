@@ -1474,6 +1474,110 @@ esac
 
 # ============================================================================
 echo
+echo "==== Test 29: SIZE-GUARD keeps SQLite and oversized files out of the vault (#5107) ===="
+T29_ROOT="$TEST_ROOT/t29"; mkdir -p "$T29_ROOT"
+T29_VAULT="$T29_ROOT/vault.git"; git init -q --bare "$T29_VAULT"
+T29_WS="$T29_ROOT/ws"; mkdir -p "$T29_WS/notes"; echo "n" > "$T29_WS/notes/t29.md"
+t29_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T29_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t29ws SUTANDO_HOST_OVERRIDE=t29host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+T29_BR="host/t29host/t29ws"
+env "${t29_env[@]}" bash "$SYNC" --vault-url "$T29_VAULT" --init >/dev/null 2>&1
+mkdir -p "$T29_WS/notes/life"
+head -c 2097152 /dev/zero > "$T29_WS/notes/life/big.bin"
+echo "small db" > "$T29_WS/notes/life/life.sqlite3"
+echo "wal" > "$T29_WS/notes/life/life.sqlite3-wal"
+echo "keep" > "$T29_WS/notes/life/keep.md"
+t29_out=$(env "${t29_env[@]}" bash "$SYNC" --vault-url "$T29_VAULT" --push-only 2>&1) || true
+t29_tree=$(git --git-dir="$T29_VAULT" ls-tree -r --name-only "$T29_BR" 2>/dev/null)
+case "$t29_tree" in *notes/life/keep.md*) echo "  OK: ordinary file beside the refused ones is pushed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: keep.md not pushed: $t29_out"; fail=$((fail+1)) ;; esac
+for _f in big.bin life.sqlite3 life.sqlite3-wal; do
+  case "$t29_tree" in *"notes/life/$_f"*) echo "  FAIL: $_f reached the vault"; fail=$((fail+1)) ;;
+    *) echo "  OK: $_f kept out of the vault"; pass=$((pass+1)) ;; esac
+done
+t29_sha=$(git hash-object "$T29_WS/notes/life/big.bin")
+if git -C "$T29_WS" cat-file -e "$t29_sha" 2>/dev/null; then
+  echo "  FAIL: oversized file was hashed into the workspace object store"; fail=$((fail+1))
+else
+  echo "  OK: oversized file never hashed into the object store"; pass=$((pass+1))
+fi
+assert_file_exists "refused file stays on disk" "$T29_WS/notes/life/big.bin"
+case "$t29_out" in *SIZE-GUARD*) echo "  OK: run warns about the refused files"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: no SIZE-GUARD warning: $t29_out"; fail=$((fail+1)) ;; esac
+
+# ============================================================================
+echo
+echo "==== Test 30: an unpushed commit already holding an oversized file stops blocking the push (#5107) ===="
+T30_ROOT="$TEST_ROOT/t30"; mkdir -p "$T30_ROOT"
+T30_VAULT="$T30_ROOT/vault.git"; git init -q --bare "$T30_VAULT"
+T30_WS="$T30_ROOT/ws"; mkdir -p "$T30_WS/notes"; echo "n" > "$T30_WS/notes/t30.md"
+t30_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T30_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t30ws SUTANDO_HOST_OVERRIDE=t30host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+T30_BR="host/t30host/t30ws"
+env "${t30_env[@]}" bash "$SYNC" --vault-url "$T30_VAULT" --init >/dev/null 2>&1
+t30_base=$(git --git-dir="$T30_VAULT" rev-parse "$T30_BR")
+# A pre-guard sync committed the big file; the remote never accepted it.
+head -c 2097152 /dev/urandom > "$T30_WS/notes/huge.bin"
+echo "edit" > "$T30_WS/notes/t30-edit.md"
+git -C "$T30_WS" add -f notes/huge.bin notes/t30-edit.md
+git -C "$T30_WS" commit -qm "pre-guard sync"
+t30_big=$(git -C "$T30_WS" rev-parse HEAD:notes/huge.bin)
+t30_out=$(env "${t30_env[@]}" bash "$SYNC" --vault-url "$T30_VAULT" --push-only 2>&1) || true
+t30_tree=$(git --git-dir="$T30_VAULT" ls-tree -r --name-only "$T30_BR" 2>/dev/null)
+case "$t30_tree" in *notes/t30-edit.md*) echo "  OK: the small edit from the same unpushed commit is pushed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: t30-edit.md not pushed: $t30_out"; fail=$((fail+1)) ;; esac
+if git --git-dir="$T30_VAULT" cat-file -e "$t30_big" 2>/dev/null; then
+  echo "  FAIL: oversized blob reached the vault"; fail=$((fail+1))
+else
+  echo "  OK: oversized blob never reached the vault"; pass=$((pass+1))
+fi
+if git --git-dir="$T30_VAULT" merge-base --is-ancestor "$t30_base" "$T30_BR"; then
+  echo "  OK: host branch moved forward from what the remote had (no force push)"; pass=$((pass+1))
+else
+  echo "  FAIL: new host branch does not descend from the old remote tip"; fail=$((fail+1))
+fi
+assert_file_exists "the oversized file stays on disk" "$T30_WS/notes/huge.bin"
+
+# ============================================================================
+echo
+echo "==== Test 31: the owner is told after N push failures in a row (#5107) ===="
+T31_ROOT="$TEST_ROOT/t31"; mkdir -p "$T31_ROOT"
+T31_VAULT="$T31_ROOT/vault.git"; git init -q --bare "$T31_VAULT"
+T31_WS="$T31_ROOT/ws"; mkdir -p "$T31_WS/notes"; echo "n" > "$T31_WS/notes/t31.md"
+T31_REPO="$T31_ROOT/sutando"; cp -R "$FIXTURE_REPO" "$T31_REPO"
+# Stand-in publisher: records the alert where the bridges would pick it up.
+cat > "$T31_REPO/src/result_publish.py" <<'PY'
+import sys
+open(sys.argv[1], "w").write(sys.stdin.read())
+PY
+t31_env=(SUTANDO_REPO_DIR="$T31_REPO" SUTANDO_WORKSPACE="$T31_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t31ws SUTANDO_HOST_OVERRIDE=t31host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_PUSH_FAIL_ALERT=3)
+env "${t31_env[@]}" bash "$SYNC" --vault-url "$T31_VAULT" --init >/dev/null 2>&1
+t31_alerts() { ls "$T31_WS/results" 2>/dev/null | grep -c '^proactive-' || true; }
+mv "$T31_VAULT" "$T31_VAULT.away"
+for _i in 1 2; do
+  echo "$_i" > "$T31_WS/notes/fail-$_i.md"
+  env "${t31_env[@]}" bash "$SYNC" --vault-url "$T31_VAULT" --push-only >/dev/null 2>&1 || true
+done
+assert_eq "no alert before the threshold" "0" "$(t31_alerts)"
+echo 3 > "$T31_WS/notes/fail-3.md"
+env "${t31_env[@]}" bash "$SYNC" --vault-url "$T31_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "one owner alert at the third failure in a row" "1" "$(t31_alerts)"
+case "$(cat "$T31_WS"/results/proactive-* 2>/dev/null)" in *"failed to push 3 times"*) echo "  OK: alert says how many pushes failed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: alert text missing"; fail=$((fail+1)) ;; esac
+echo 4 > "$T31_WS/notes/fail-4.md"
+env "${t31_env[@]}" bash "$SYNC" --vault-url "$T31_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "no repeat alert on the fourth failure" "1" "$(t31_alerts)"
+mv "$T31_VAULT.away" "$T31_VAULT"
+env "${t31_env[@]}" bash "$SYNC" --vault-url "$T31_VAULT" --push-only >/dev/null 2>&1 || true
+if [ -e "$T31_WS/.git/sutando-push-failures" ]; then
+  echo "  FAIL: failure count not reset by a successful push"; fail=$((fail+1))
+else
+  echo "  OK: a successful push resets the failure count"; pass=$((pass+1))
+fi
+
+# ============================================================================
+echo
 echo "===================="
 echo "Total: $((pass+fail)) — pass: $pass, fail: $fail"
 exit $fail
