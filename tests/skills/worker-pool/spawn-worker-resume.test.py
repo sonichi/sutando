@@ -149,6 +149,36 @@ class ResumeRuntimeSelection(HermeticSpawnTest):
         self.assertIsNone(clh.running_account(self.ws, seat), "an unread account never leaves the last run's")
         self.assertEqual([r.get("account") for r in wi.incarnations(self.ws, first["worker_id"])], [None, None])
 
+    def test_a_sign_in_that_changes_during_the_launch_is_recorded_as_unknown(self):
+        """Read before and after the launcher: the CLI may have loaded either account, so neither is kept."""
+        sys.path.insert(0, str(REPO / "src"))
+        import core_limit_hold as clh
+        t = FakeTmux(runtime="claude")
+        with mock.patch.object(clh, "account_fingerprint", side_effect=["acct-old", "acct-new"]):
+            first = self.seed_claude(t)
+        seat = wi.tmux_session_name(first["worker_id"])
+        self.assertIsNone(clh.running_account(self.ws, seat), "never the new account for an old-account CLI")
+        t.existing.clear()
+        with mock.patch.object(clh, "account_fingerprint", side_effect=["acct-old", "acct-old"]):
+            sw.spawn(self.ws, self.repo, runtime="claude", resume=first["runtime_session_id"], runner=t,
+                     require_sentinel=False)
+        self.assertEqual(clh.running_account(self.ws, seat), "acct-old", "unchanged: the account read before")
+
+    def test_a_kept_session_after_a_failed_launch_is_unknown_when_the_sign_in_changed(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import core_limit_hold as clh
+
+        class Retained(FakeTmux):
+            def __call__(self, argv, **kw):
+                out = super().__call__(argv, **kw)
+                if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+                    return self._sp.CompletedProcess(argv, 1, "", "not ready in time")
+                return out
+        with mock.patch.object(clh, "account_fingerprint", side_effect=["acct-old", "acct-new"]), \
+                self.assertRaises(sw.SpawnRetained) as cm:
+            self.seed_claude(Retained(runtime="claude"))
+        self.assertIsNone(clh.running_account(self.ws, cm.exception.tmux_session))
+
     def test_explicit_runtime_still_uses_the_recorded_folder(self):
         t = FakeTmux(runtime="codex")
         project = self.ws / "project"

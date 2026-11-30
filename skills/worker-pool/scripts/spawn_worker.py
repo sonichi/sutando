@@ -57,6 +57,12 @@ def launch_account(worker_id: str) -> tuple:
         return None, None
 
 
+def settled_launch(before: tuple, after: tuple) -> tuple:
+    """The account to record for a launch: the one read before it, when the read after it agrees;
+    else unknown (None), since the CLI may have loaded either."""
+    return before if before == after and before[0] else (None, after[1])
+
+
 def record_launch_account(workspace, session: str, launch: tuple) -> None:
     """Keep, for the seat's limit hold, the account its run was launched under (launch_account)."""
     try:
@@ -535,6 +541,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
         if runtime == "claude":
             env.update({"SUTANDO_CLAUDE_RESUME": session_id} if resumed_id
                        else {"SUTANDO_CLAUDE_SESSION_ID": session_id})
+        # Read before the CLI starts: one read after it can name a sign-in made while it loaded.
+        before = launch_account(rec["worker_id"]) if runtime == "claude" else None
         r = runner(p["launcher_argv"], env=env)
         if r.returncode == LAUNCH_LOST and session_probe(name, socket, runner)[0] == "exists":
             # Another launch holds the session name: this run never started, so it must not stay the open one.
@@ -547,7 +555,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             after, detail = session_probe(name, socket, runner)
             if after != "absent":
                 if runtime == "claude":
-                    record_launch_account(workspace, name, launch_account(rec["worker_id"]))
+                    record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])))
                 fate = ("is alive" if after == "exists"
                         else f"could not be checked ({detail})")
                 raise SpawnRetained(
@@ -567,10 +575,9 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
                 shutil.rmtree(p["delivery_dir"], ignore_errors=True)
             raise SpawnRefused(f"the runtime launcher failed: {why}")
 
-        # Only once a session is up, so a failed start leaves the last run's record as it was; and
-        # read after the launcher, which refreshes the worker's own folder before the CLI starts.
+        # Only once a session is up, so a failed start leaves the last run's record as it was.
         if runtime == "claude":
-            record_launch_account(workspace, name, launch_account(rec["worker_id"]))
+            record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])))
         # Best-effort: a beat that fails to start is `state: live, beat: absent`,
         # which the roster's own three-state design already tolerates.
         beat_started = False
