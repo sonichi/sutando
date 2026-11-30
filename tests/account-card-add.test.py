@@ -588,6 +588,39 @@ class PartialSave(AddBase):
         with mock.patch.object(signins, "_read", side_effect=signins.KeychainError("locked")):
             self.assertFalse(signins._holds_saved(self.key(), "0" * 16), "an unreadable Keychain is never 'saved'")
 
+    def test_a_replace_whose_rollback_left_the_previous_copy_is_not_told_saved(self):
+        label = "carol@example.org · Carol Co"
+        old = dict(OAUTH_C, accessToken="tok-old", refreshToken="tok-old-r")
+        signins._keep(self.ws, signins._index(self.ws), self.key(), signins._identity(ACCT_C), old)
+        restored = lambda key, previous: signins._write(signins.SAVED_SERVICE, key, previous) or False  # noqa: E731
+        self.add()
+        with self.failing_index(), mock.patch.object(signins, "_put_back", restored):
+            rc, out = self.submit()
+        self.assertEqual(json.loads(self.item(signins.SAVED_SERVICE, self.key())), old, "the previous copy is back")
+        self.assertEqual((rc, out["say"]), (1, signins.UNCONFIRMED.format(label=label)))
+        self.post()
+        self.assertEqual(signins._index(self.ws)[self.key()]["fps"], [signins._fp(old)], "the new one is not listed")
+        self.assertNotIn("cut off", self.fake.cards()[-1]["text"])
+
+    def test_a_replace_cut_off_before_the_keychain_write_lists_nothing_new(self):
+        old = dict(OAUTH_C, accessToken="tok-old", refreshToken="tok-old-r")
+        signins._keep(self.ws, signins._index(self.ws), self.key(), signins._identity(ACCT_C), old)
+        real = signins._write
+
+        def write(service, account, secret):
+            if service == signins.SAVED_SERVICE:
+                raise KeyboardInterrupt("killed")
+            return real(service, account, secret)
+        self.add()
+        with mock.patch.object(signins, "_write", write), self.assertRaises(KeyboardInterrupt):
+            self.submit()
+        self.assertEqual(json.loads(self.item(signins.SAVED_SERVICE, self.key())), old, "never written")
+        self.assertTrue(self.ws.joinpath(*signins.PENDING).exists())
+        self.post()
+        self.assertEqual(signins._index(self.ws)[self.key()]["fps"], [signins._fp(old)])
+        self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
+        self.assertNotIn("cut off", self.fake.cards()[-1]["text"], "no add was finished")
+
     def intend_and_store(self, account, secret):
         oauth = dict(OAUTH_C, refreshToken="tok-SECRET-charlie-r")
         signins._intend(self.ws, self.key(), {"account": signins._identity(account), "fp": signins._fp(oauth)})
