@@ -187,6 +187,7 @@ def test_control_reverted_call_site_fails_the_two_tests_above():
                '        data,\n'
                '        base_url=os.environ.get("ANTHROPIC_BASE_URL"),\n'
                '        stale=stale,\n'
+               '        account=account,\n'
                '    )')
         assert old in src, "call site moved; update this control, do not delete it"
         broken = ('decision = {"routed": True, "available": status == "allowed", '
