@@ -671,5 +671,164 @@ class RefusalsAndFailures(AddAccountTest):
         self.assertIsNone(left.master)
 
 
+class RemoveAccount(unittest.TestCase):
+    """Removing a remembered Google account from the card: asked first, said for every Antigravity agent on
+    the Mac, only what the card said is asked of the app, and only what the app answers is said."""
+    setUp, tearDown, fake_clear = tc.AccountCardTest.setUp, tc.AccountCardTest.tearDown, tc.AccountCardTest.fake_clear
+    serve, dm = tc.AccountCardTest.serve, tc.AccountCardTest.dm
+    app, posted, tap, request, answer = (AddAccountTest.app, AddAccountTest.posted, AddAccountTest.tap,
+                                         AddAccountTest.request, AddAccountTest.answer)
+    state, data = AddAccountTest.state, AddAccountTest.data
+    asks = 0
+
+    def removes(self, on=True):
+        marker = {"v": 2, "runtimes": ["antigravity"], "keep": ["antigravity"], "at": int(time.time())}
+        (self.state / account_request.CONSUMER).write_text(json.dumps(dict(marker, remove=["antigravity"]) if on else marker))
+
+    def card(self, in_use=""):
+        """/account with the app removing accounts; `in_use`: the account agy last answered with."""
+        self.dm("task-ask", "/account")
+        self.serve()
+        self.posted("$warm")
+        if in_use:
+            self.connector.accounts.keep(account=account_switch.masked(in_use))
+        self.dm("task-ask2", "/account")
+        self.serve()
+        (card,) = self.posted("$card1")
+        return card
+
+    def asked_to_remove(self, email, in_use=""):
+        self.app(ALICE, BOB)
+        self.removes()
+        card = self.card(in_use)
+        self.assertEqual(account_switch.menu_items(card)[-1]["label"], account_switch.REMOVE_ITEM)
+        self.tap("task-rm", account_switch.REMOVE_WORDS, "$card1")
+        (which,) = self.posted("$card2")
+        self.assertEqual(which["text"], agy_account.REMOVE_WHICH)
+        self.tap("task-rm-one", account_switch.remove_words(email), "$card2")
+        (confirm,) = self.posted("$card3")
+        self.assertEqual([b["label"] for b in confirm["buttons"]], ["Remove", "Cancel"])
+        self.assertIsNone(self.request(), "nothing is asked of the app before Remove")
+        return confirm
+
+    def removal(self):
+        self.tap("task-rm-ok", "Remove", "$card3")
+        (waiting,) = self.posted("$card4")
+        self.assertIn("Removing", waiting["text"])
+        return self.request()
+
+    def test_the_menu_offers_remove_only_where_the_app_removes_antigravity_accounts(self):
+        self.app(ALICE, BOB)
+        self.removes(on=False)
+        self.assertNotIn(account_switch.REMOVE_ITEM, [i["label"] for i in account_switch.menu_items(self.card())])
+        acc = self.connector.accounts
+        self.removes()
+        self.assertTrue(acc.removes())
+        with mock.patch.object(account_request, "consumer_removes", side_effect=RuntimeError("unreadable")):
+            self.assertFalse(acc.removes(), "a marker that cannot be checked offers nothing")
+
+    def test_removing_an_account_not_in_use_only_forgets_it(self):
+        confirm = self.asked_to_remove(BOB, in_use=ALICE)
+        self.assertIn("It is not the account in use", confirm["text"])
+        req = self.removal()
+        self.assertEqual((req["v"], req["op"], req["key"], req["then"]), (3, "remove", desktop_accounts.saved_key(BOB.lower()), None))
+        self.assertNotIn("signs_out", req)
+        lock = self.data / "accounts" / desktop_accounts.AGY_CHANGE_LOCK
+        self.assertEqual(json.loads(lock.read_text())["nonce"], req["nonce"], "the one request the lock delegates")
+        self.answer(ok=True, label=BOB, verified=False)
+        self.assertEqual([c["text"] for c in self.posted("$card5")], [agy_account.REMOVED % BOB])
+        self.assertEqual(lock.read_text(), "", "and the lock is let go")
+        self.assertEqual(self.connector.accounts.record()["account"], account_switch.masked(ALICE), "still on Alice")
+
+    def test_removing_the_account_in_use_says_every_agent_moves_and_asks(self):
+        confirm = self.asked_to_remove(ALICE, in_use=ALICE)
+        self.assertEqual(confirm["text"], agy_account.REMOVE_MOVES % (ALICE, BOB))
+        self.assertIn("Every Antigravity agent on this Mac", confirm["text"])
+        req = self.removal()
+        self.assertEqual((req["key"], req["then"]), (desktop_accounts.saved_key(ALICE.lower()), desktop_accounts.saved_key(BOB.lower())))
+        self.answer(ok=True, label=ALICE, verified=False)
+        self.assertEqual([c["text"] for c in self.posted("$card5")], [agy_account.REMOVED_MOVED % (ALICE, BOB)])
+        self.assertEqual(self.connector.accounts.record()["account"], account_switch.masked(BOB))
+
+    def test_removing_the_only_account_in_use_says_every_agent_is_signed_out(self):
+        self.app(ALICE)
+        self.removes()
+        self.card(ALICE)
+        self.tap("task-rm", account_switch.REMOVE_WORDS, "$card1")
+        self.posted("$card2")
+        self.tap("task-rm-one", account_switch.remove_words(ALICE), "$card2")
+        (confirm,) = self.posted("$card3")
+        self.assertEqual(confirm["text"], agy_account.REMOVE_STOPS % ALICE)
+        req = self.removal()
+        self.assertEqual((req["then"], req["signs_out"]), (None, True))
+        self.answer(ok=True, label=ALICE, verified=False)
+        self.assertEqual([c["text"] for c in self.posted("$card5")], [agy_account.REMOVED_STOPPED % ALICE])
+        self.assertEqual(self.connector.accounts.record()["account"], "")
+
+    def test_cancel_and_a_changed_account_ask_nothing_of_the_app(self):
+        self.asked_to_remove(BOB, in_use=ALICE)
+        self.tap("task-keep", "Cancel", "$card3")
+        self.assertIn(agy_account.REMOVE_KEPT.split("%")[0].strip(), self.posted("$card4")[0]["text"])
+        self.assertIsNone(self.request())
+        # The card said "not in use"; it is the one in use by the time of "Remove".
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove(BOB, in_use=ALICE)
+        self.connector.accounts.keep(account=account_switch.masked(BOB))
+        self.tap("task-rm-ok", "Remove", "$card3")
+        self.assertEqual([c["text"] for c in self.posted("$card4")], [agy_account.REMOVE_CHANGED])
+        self.assertIsNone(self.request())
+
+    def test_what_the_app_answers_is_said_and_a_refusal_claims_nothing(self):
+        self.asked_to_remove(BOB, in_use=ALICE)
+        self.removal()
+        self.answer(ok=False, error="the account in use changed since that card; nothing was removed.")
+        (said,) = self.posted("$card5")
+        self.assertEqual(said["text"], agy_account.REMOVE_REFUSED % (BOB, "the account in use changed since that card; nothing was removed"))
+        self.assertNotIn("Removed", said["text"])
+        acc = self.connector.accounts
+        posted = []
+        acc.post = lambda room, built, key="", edit="", below=False: posted.append(built[1]["text"]) or True
+        nonce = "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f"
+        rec = {"nonce": nonce, "email": BOB, "room": tc.DM, "edit": "", "at": 0.0, "remove": "other", "then": ""}
+        (self.state / (account_request.RESULT % nonce)).write_text(json.dumps({"v": 2, "nonce": nonce, "unknown": True}))
+        self.assertEqual(acc.remove_tick(rec, 1.0), agy_account.REMOVE_UNTOLD % BOB)
+        # Claimed and never answered: given up on, its claim no longer holding later requests back.
+        claimed = self.state / (account_request.CLAIMED % nonce)
+        claimed.write_text("{}")
+        self.assertEqual(acc.remove_tick(rec, agy_account.SWITCH_GIVE_UP_S + 1.0), agy_account.REMOVE_UNTOLD % BOB)
+        self.assertFalse(claimed.exists())
+        # Never picked up: withdrawn and said, nothing removed.
+        account_request.write_removal(self.state, desktop_accounts.saved_key(BOB.lower()), None, nonce, 0.0)
+        self.assertEqual(acc.remove_tick(rec, agy_account.SWITCH_UNCLAIMED_S + 1.0), agy_account.REMOVE_UNCLAIMED)
+        self.assertIsNone(self.request())
+        self.assertEqual(acc.remove_tick(dict(rec, at=time.time()), time.time()), "", "still waiting: nothing is said")
+
+    def test_a_removal_waits_for_other_changes_and_a_request_that_cannot_be_written_is_said(self):
+        self.asked_to_remove(BOB, in_use=ALICE)
+        other = desktop_accounts.agy_change_lock([self.data], "@other:s.example")
+        self.tap("task-rm-ok", "Remove", "$card3")
+        self.assertEqual([c["text"] for c in self.posted("$card4")], [agy_account.ADD_ELSEWHERE])
+        self.assertIsNone(self.request())
+        desktop_accounts.agy_change_unlock(other)
+        acc = self.connector.accounts
+        said = []
+        acc.say = lambda room, built, result_file, edit="": said.append(built[1]["text"])
+        acc.publish = lambda result_file, body: said.append(body.strip())
+        sent = {"channel_id": tc.DM}
+        ok = account_switch.RM_OK + desktop_accounts.saved_key(BOB.lower())
+        with mock.patch.object(acc, "offered", lambda *a: True):
+            with mock.patch.object(acc, "busy", lambda: True):
+                self.assertEqual(acc.remove_saved(ok, sent, "r"), "account-busy")
+            with mock.patch.object(account_request, "write_request", side_effect=OSError("disk full")):
+                self.assertEqual(acc.remove_saved(ok, sent, "r"), "account-not-asked")
+            self.assertIn("could not be written", said[-1])
+            self.assertIsNone(acc.change, "the lock is let go")
+            self.assertEqual(acc.remove_saved(account_switch.RM_OK + "0" * 16, sent, "r"), "account-not-saved")
+            self.removes(on=False)
+            self.assertEqual(acc.remove_saved(account_switch.REMOVE, sent, "r"), "account-remove-none")
+        self.assertEqual(acc.remove_saved(account_switch.REMOVE, sent, "r"), "account-unknown", "not a card of this agent's")
+
+
 if __name__ == "__main__":
     unittest.main()

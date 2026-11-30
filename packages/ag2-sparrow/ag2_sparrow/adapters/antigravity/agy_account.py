@@ -88,6 +88,27 @@ ADD_DONE = ("Signed in. Every Antigravity agent on this Mac uses the new account
 ADDED = "Every Antigravity agent on this Mac now uses %s."
 ADDED_UNLISTED = ("Signed in, but the app on this computer has not confirmed the new account is in its saved list. "
                   "Send /account to see the accounts saved here.")
+# Removing a remembered Google account from the card. It is this Mac's one agy sign-in, so removing the one
+# in use moves, or signs out, every Antigravity agent here: each card says so before anything is asked.
+REMOVE_WHICH = "Which saved Google account should I remove from this computer?"
+REMOVE_NONE = "No Google account is saved on this computer, so there is none to remove."
+REMOVE_OTHER = "Remove %s from this computer? It is not the account in use. %s"
+REMOVE_MOVES = ("Remove %s from this computer? Every Antigravity agent on this Mac is using it, so they all switch "
+                "to %s first.")
+REMOVE_STOPS = ("Remove %s from this computer? Every Antigravity agent on this Mac is using it and no other account "
+                "is saved, so they will all be signed out and cannot answer until an account is added.")
+REMOVE_KEPT = "Nothing was removed. %s"
+REMOVE_CHANGED = "The saved accounts changed since that card, so nothing was removed. Send /account for a new card."
+REMOVE_ASKED = "Removing %s… The app on this computer does it. Send /account to see which account I'm on."
+REMOVED = "Removed %s from this computer."
+REMOVED_MOVED = "Removed %s from this computer. Every Antigravity agent on this Mac now uses %s, from its next message."
+REMOVED_STOPPED = ("Removed %s from this computer. Every Antigravity agent on this Mac is signed out: send /account "
+                   "to add an account.")
+REMOVE_REFUSED = "Could not remove %s: %s."
+REMOVE_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
+                    "remove Antigravity accounts from the phone yet. Nothing was removed.")
+REMOVE_UNTOLD = ("The app on this computer has not said whether %s was removed. Send /account to see the accounts "
+                 "saved here.")
 SWITCH_FILE = "agy-switch.json"     # under state/: the pick waiting for the app's answer (one at a time)
 SWITCH_UNCLAIMED_S, SWITCH_GIVE_UP_S = 90.0, 600.0
 NOT_SAVED = "That account is no longer saved on this computer. Send /account for a new card."
@@ -291,13 +312,14 @@ class AgyAccount:
             self.log("add account not checked:", type(e).__name__)
             return False
 
-    def choice(self, state, text, actions):
-        """An account card that asks one thing: `actions` are (label, verb)."""
+    def choice(self, state, text, actions, groups=None):
+        """An account card that asks one thing: `actions` are (label, verb); `groups`, a menu to pick from."""
         agent_card, _ = connector_cards._core()
         buttons = [agent_card.button(label, "reply", reply=label, command=agent_card.reply("account", "agent", verb))
                    for label, verb in actions]
         return agent_card.build(account_switch.CARD, state, title="Antigravity account",
-                                body="Account of %s" % self.name, text=text, buttons=buttons)
+                                body="Account of %s" % self.name, text=text,
+                                **({"buttons": buttons} if buttons else {}), **({"groups": groups} if groups else {}))
 
     def card(self, state, text, menu=False, keyed=False, url="", saved=None, confirm=""):
         agent_card, _ = connector_cards._core()
@@ -310,7 +332,8 @@ class AgyAccount:
                                          command=agent_card.reply("account", "agent", KEEP))]
         if menu and saved:
             # The desktop's dropdown; "Add account…" is the sign-in on the computer (SWITCH).
-            groups = account_switch.account_menu(saved, self.current(saved, keyed), add_verb=add)
+            groups = account_switch.account_menu(saved, self.current(saved, keyed), add_verb=add,
+                                                 remove=self.removes())
             buttons = [agent_card.button(LABELS[v], "reply", reply=LABELS[v],
                                          command=agent_card.reply("account", "agent", v))
                        for v in ((KEY, UNKEY) if keyed else (KEY,))]
@@ -379,6 +402,120 @@ class AgyAccount:
             return False
         entry = issued_cards.live(Path(self.root), card_desk.tapped_event(sent))
         return bool(entry) and agent_card.reply("account", "agent", verb) in entry["offers"].values()
+
+    # ── removing a remembered account ──
+    def removes(self) -> bool:
+        """Whether the app on this computer removes a remembered Antigravity account on request (its marker)."""
+        try:
+            return bool(self.root) and account_request.consumer_removes(self.state_dir, RUNTIME)
+        except Exception as e:  # noqa: BLE001 - fail closed: the menu without "Remove an account…"
+            self.log("removal not checked:", type(e).__name__)
+            return False
+
+    def remove_saved(self, verb, sent, result_file) -> str:
+        """The owner's taps that remove a remembered account: "Remove an account…" (which one), an account (a
+        card that says what removing it does to every Antigravity agent here, and asks), "Remove" and "Cancel"."""
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if not self.offered(sent, verb):
+            self.publish(result_file, self.quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        keyed = self.keyed()
+        if verb == account_switch.RM_KEEP:
+            self.say(room, self.choice("info", REMOVE_KEPT % self.using(keyed), []), result_file, tapped)
+            return "account-remove-kept"
+        saved = (self.listed() or {}) if self.removes() else {}
+        current = self.current(saved, keyed).strip().lower()
+        if verb == account_switch.REMOVE:
+            if not saved:
+                self.say(room, self.choice("info", REMOVE_NONE, []), result_file, tapped)
+                return "account-remove-none"
+            self.say(room, self.choice("pending", REMOVE_WHICH, [(account_switch.KEEP_LABEL, account_switch.RM_KEEP)],
+                                       account_switch.remove_menu(saved, current)), result_file, tapped)
+            return "account-remove-which"
+        confirmed = verb.startswith(account_switch.RM_OK)
+        # The confirm card's verb says what the card said: "rmok-<key>" (not in use), ".<then>" (moves there), ".-".
+        key, _, named = verb[len(account_switch.RM_OK if confirmed else account_switch.RM):].partition(".")
+        email = saved.get(key) if account_switch.KEY_RE.fullmatch(key) else ""
+        if not email:
+            self.say(room, self.card("error", NOT_SAVED), result_file, tapped)
+            return "account-not-saved"
+        in_use = bool(current) and email.lower() == current
+        others = sorted(((e.lower(), k, e) for k, e in saved.items() if k != key))
+        then = others[0] if in_use and others else None
+        if not confirmed:
+            text = (REMOVE_MOVES % (email, then[2]) if then else REMOVE_STOPS % email) if in_use \
+                else REMOVE_OTHER % (email, self.using(keyed))
+            ok = account_switch.RM_OK + key + (("." + then[1] if then else account_switch.RM_SIGNS_OUT) if in_use else "")
+            self.say(room, self.choice("pending", text, [(account_switch.REMOVE_LABEL, ok),
+                                                         (account_switch.KEEP_LABEL, account_switch.RM_KEEP)]),
+                     result_file, tapped)
+            return "account-remove-confirm"
+        # Only what the card said is done: forgetting one not in use, the move it named, or the sign-out it warned of.
+        signs_out = "." + named == account_switch.RM_SIGNS_OUT
+        then = next((o for o in others if o[1] == named), None) if in_use and named and not signs_out else None
+        if in_use != bool(named) or (in_use and not signs_out and not then):
+            self.say(room, self.card("error", REMOVE_CHANGED), result_file, tapped)
+            return "account-remove-changed"
+        if self.busy():
+            self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
+            return "account-busy"
+        if self.hold_change() == "busy":
+            self.say(room, self.card("info", ADD_ELSEWHERE), result_file, tapped)
+            return "account-busy"
+        nonce = str(uuid.uuid4())
+        try:
+            self.delegate(nonce)
+            account_request.write_removal(self.state_dir, key, then[1] if then else None, nonce, time.time(),
+                                          signs_out=signs_out)
+        except OSError as e:
+            self.settle()
+            self.log("removal request not written:", type(e).__name__)
+            self.say(room, self.card("error", "Could not remove: the request for the app could not be written."),
+                     result_file, tapped)
+            return "account-not-asked"
+        self.keep_switch({"nonce": nonce, "email": email, "room": room, "edit": tapped, "at": time.time(),
+                          "remove": "moved" if then else "stopped" if in_use else "other",
+                          "then": then[2] if then else ""})
+        self.say(room, self.card("pending", REMOVE_ASKED % email), result_file, tapped)
+        return "account-removing"
+
+    def remove_tick(self, rec, now) -> str:
+        """The app's answer to a removal, shown in place of the "Removing…" card; '' while it still waits. Only
+        the receipt says it was removed, and only what it says happened is said."""
+        nonce, email, at = rec["nonce"], str(rec.get("email") or ""), float(rec.get("at") or 0)
+        receipt = os.path.join(self.state_dir, account_request.RESULT % nonce)
+        text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
+        said, moved = None, None
+        if text is not None:
+            data = account_request._parsed(text, nonce)
+            if data.get("unknown") is True or data.get("unreadable"):
+                said = ("info", REMOVE_UNTOLD % email)
+            elif data.get("ok"):
+                kind, then = rec["remove"], str(rec.get("then") or "")
+                said = ("done", REMOVED_MOVED % (email, then) if kind == "moved"
+                        else REMOVED_STOPPED % email if kind == "stopped" else REMOVED % email)
+                moved = then if kind == "moved" else "" if kind == "stopped" else None
+            else:
+                why = account_request.one_line(data.get("error") or "the app refused")
+                said = ("error", REMOVE_REFUSED % (email, why.rstrip(".")))
+        elif account_request.request_nonce(self.state_dir) == nonce and now - at >= SWITCH_UNCLAIMED_S:
+            if account_request.withdraw(self.state_dir, nonce):
+                said = ("error", REMOVE_UNCLAIMED)
+        elif now - at >= SWITCH_GIVE_UP_S:
+            Path(self.state_dir, account_request.CLAIMED % nonce).unlink(missing_ok=True)
+            said = ("info", REMOVE_UNTOLD % email)
+        if said is None:
+            return ""
+        if not self.post(rec.get("room"), self.card(*said), key="agy-remove:" + nonce, edit=str(rec.get("edit") or "")):
+            return ""       # told on a later look
+        if text is not None:
+            Path(receipt).unlink(missing_ok=True)
+        if moved is not None:
+            self.keep(account=account_switch.masked(moved) if moved else "")
+        self.keep_switch({})
+        self.settle()
+        self.log("account removal ->", said[0])
+        return said[1]
 
     def pick(self, key, sent, result_file) -> str:
         """The owner picked saved account `key`: nothing is asked of the app yet. The card in its place says what
@@ -467,6 +604,8 @@ class AgyAccount:
         now = time.time() if now is None else now
         if rec.get("op") == "keep":
             return self.keep_tick(rec, now)
+        if rec.get("remove"):
+            return self.remove_tick(rec, now)
         nonce, email, at = rec["nonce"], str(rec.get("email") or ""), float(rec.get("at") or 0)
         receipt = os.path.join(self.state_dir, account_request.RESULT % nonce)
         text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
@@ -751,6 +890,9 @@ class AgyAccount:
         verb = str(verb or "")
         if verb in (ADD, ADD_OK):
             return self.add_account(verb, sent, result_file)
+        if verb in (account_switch.REMOVE, account_switch.RM_KEEP) \
+                or verb.startswith((account_switch.RM, account_switch.RM_OK)):
+            return self.remove_saved(verb, sent, result_file)
         if verb.startswith(CODE + "."):
             return self.code_tapped(verb, sent, result_file)
         if account_switch.KEY_RE.fullmatch(verb):
