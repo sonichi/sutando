@@ -182,15 +182,15 @@ def take_down_held(workspace, wid, runner, end_reason: str = "killed") -> dict:
     return {"sessions": sessions, "closed_runs": closed, "down": down}
 
 
-def _parked_take_down(workspace, wid, runner, move=None) -> dict:
+def _parked_take_down(workspace, wid, runner, move=None, expect=None) -> dict:
     """The take-down for a restart nobody asked for by hand: the seat's folder is signed in to another
     account than the one it runs on. Under the remedy's lock, and only while the pool is not
     suspended, the accounts still differ and the pane still waits on the limit and nothing else
-    (`move` "safe": or is idle with no background work; "now": the owner's Move now, any pane);
-    otherwise {"skipped": why} and nothing is touched. Its runs close "crashed", so a seat whose
+    with no background work (`move` "safe": or is idle with none; "now": the owner's Move now, which
+    ends background work but never a turn or a dialog, and only onto account `expect`); otherwise {"skipped": why} and nothing is touched. Its runs close "crashed", so a seat whose
     start then fails still reads as dead to supervision, which starts it again."""
     with rem.pool_lock(workspace, STOP_LOCK_WAIT_S):
-        why = _not_movable(workspace, wid, runner, move) if move else _not_parked(workspace, wid, runner)
+        why = _not_movable(workspace, wid, runner, move, expect) if move else _not_parked(workspace, wid, runner)
         if why:
             if not move:
                 _refund_try(workspace, wid)
@@ -226,8 +226,12 @@ def _not_parked(workspace, wid, runner) -> str | None:
         return "its pane could not be read"
     text = capture.stdout if capture.returncode == 0 else ""
     # The wait banner alone, or the CLI's own limit menu: a turn or any other dialog is left alone.
-    if not _account_move().parked(text):
+    pam = _account_move()
+    if not pam.parked(text):
         return "its pane no longer waits on the limit alone"
+    if pam.unsafe(text, workspace=workspace, socket=socket, session=session,
+                  watcher=lambda: pam.watcher_is_monitor(workspace, wid, socket, session, runner))[0]:
+        return "it still has background work running"
     # Last, right before the kill: an app quit can land while the pane is read.
     if rem.suspension(workspace):
         return "the pool is suspended"
@@ -239,10 +243,11 @@ def _account_move():
     return pool_account_move
 
 
-def _not_movable(workspace, wid, runner, move: str) -> str | None:
+def _not_movable(workspace, wid, runner, move: str, expect: str | None = None) -> str | None:
     """Why this seat must not be moved onto its folder's new account right now, else None: a Claude
     seat on the core's folder, not stopped or retired, launched on another account than the folder's
-    now (both read), and ("safe") parked or idle with no background work; the pool not suspended."""
+    now (both read, and that account `expect` when given), parked or idle with no turn or dialog on
+    screen, and ("safe") no background work; the pool not suspended."""
     import core_limit_hold
     pam = _account_move()
     row = ((pr.load_roster(workspace) or {}).get("workers") or {}).get(wid)
@@ -255,8 +260,11 @@ def _not_movable(workspace, wid, runner, move: str) -> str | None:
         return "it has no open run"
     if not pam.shares_folder(workspace, wid, session):
         return "it signs in from a folder of its own"
-    if not core_limit_hold.launch_account_change(workspace, session):
+    change = core_limit_hold.launch_account_change(workspace, session)
+    if not change:
         return "it is not on another account than the one its folder is signed in to now"
+    if expect and change != expect:
+        return "the account changed again"
     try:
         capture = runner(["tmux", "-S", str(socket), "capture-pane", "-e", "-p", "-J", "-t", session],
                          capture_output=True, text=True, timeout=10)
@@ -265,8 +273,11 @@ def _not_movable(workspace, wid, runner, move: str) -> str | None:
     text = capture.stdout if capture.returncode == 0 else ""
     if not text.strip():
         return "its pane could not be read"
-    why = pam.unsafe(text, workspace=workspace, socket=socket, session=session)[0] if move != "now" else ""
-    if why:
+    why = pam.unsafe(text, workspace=workspace, socket=socket, session=session,
+                     watcher=lambda: pam.watcher_is_monitor(workspace, wid, socket, session, runner))[0]
+    if why in pam.NOT_NOW:
+        return pam.NOT_NOW[why]
+    if why and move != "now":
         return f"it is not at a safe moment ({why})"
     if rem.suspension(workspace):
         return "the pool is suspended"
@@ -570,7 +581,7 @@ def unbind(workspace, room: str) -> dict:
 
 
 def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_only=False,
-          account_move=None) -> dict:
+          account_move=None, account_to=None, account_ref=None) -> dict:
     """Restart `target`'s seat at once, owed work kept: the owner's "retry now" to its limit pause.
     A stopped or retired worker is left alone; a seat that is already gone is just started.
     Run in place (the detached child of `dispatch_retry`): whatever happens, the pause this sets
@@ -579,7 +590,8 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
     says it); for a bare reply, one DM line. `parked_only` is the restart for a sign-in to another
     account (_parked_take_down): a seat it does not apply to is skipped, untouched and unannounced.
     `account_move` ("safe" or "now") is the same restart for a seat on the core's folder that is not
-    parked: "safe" only at a safe moment, "now" the owner's Move now on the account move card."""
+    parked: "safe" only at a safe moment, "now" the owner's Move now on the account move card; either
+    only onto `account_to` when given, its outcome recorded under `account_ref` for the card."""
     wid, row = _worker(workspace, target)
     auto = parked_only or account_move in ("safe", "now")
     base = {"worker_id": wid, "action": "retry"}
@@ -605,7 +617,8 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
             out = {**base, "result": "skipped", "why": "it has no live session"}
             return out
         if alive:
-            t = (_parked_take_down(workspace, wid, runner, account_move if not parked_only else None) if auto
+            t = (_parked_take_down(workspace, wid, runner, account_move if not parked_only else None,
+                                   account_to) if auto
                  else _take_down(workspace, wid, runner))
             if t.get("skipped"):
                 out = {**base, "result": "skipped", "why": t["skipped"]}
@@ -639,6 +652,9 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
         # The parked-only restart puts its own pause back under the lock, so the owner's is never lifted here.
         if not auto:
             sup.set_paused(workspace, wid, False)  # never left stopped: the pool supervises it again
+        if account_move and account_ref:
+            _account_move().record_outcome(workspace, wid, account_ref, account_move,
+                                           out or {"result": "failed", "why": "something went wrong"})
         if out is None:  # an unexpected error is on its way out: it still ends with one result
             _retry_ended(workspace, row.get("name") or wid,
                          {**base, "result": "failed", "why": "something went wrong while restarting it"}, key)
@@ -678,7 +694,7 @@ def _retry_ended(workspace, name: str, out: dict, key, tell: bool = True, reason
 
 
 def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen, parked_only=False,
-                   account_move=None) -> dict:
+                   account_move=None, account_to=None, account_ref=None) -> dict:
     """Start `retry --in-place` detached in its own session, and return at once: the caller (the
     seat's input watcher) lives in a tmux session the take-down closes."""
     wid, row = _worker(workspace, target)
@@ -689,7 +705,9 @@ def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen, parked_on
     log.parent.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, str(RETRY_ENTRY), "--workspace", str(workspace), "--repo", str(repo),
             "retry", wid, "--in-place", "--after", str(RETRY_HANDOFF_S)] + (["--parked-only"] if parked_only else []) \
-        + (["--account-move", account_move] if account_move in ("safe", "now") else [])
+        + (["--account-move", account_move] if account_move in ("safe", "now") else []) \
+        + (["--account-to", account_to] if account_move and account_to else []) \
+        + (["--account-ref", account_ref] if account_move and account_ref else [])
     with open(log, "ab") as out:
         popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True)
     return {**base, "result": "dispatched", "log": str(log)}
@@ -735,7 +753,12 @@ def main(argv=None, *, runner=subprocess.run) -> int:
                             help="restart only a seat still waiting on a limit its folder's sign-in no longer has")
             sp.add_argument("--account-move", choices=("safe", "now"), default=None,
                             help="restart a seat on the core's folder onto the account it is signed in to now: "
-                                 "\"safe\" only when parked or idle with no background work, \"now\" at once")
+                                 "\"safe\" only when parked or idle with no background work, \"now\" also "
+                                 "with background work (never during a turn or a dialog)")
+            sp.add_argument("--account-to", default=None,
+                            help="with --account-move: move only onto this account digest")
+            sp.add_argument("--account-ref", default=None,
+                            help="with --account-move: the request id its outcome is recorded under")
         if name == "enable":
             sp.add_argument("--no-start", action="store_true",
                             help="lift the stop/retire without starting a session now")
@@ -773,10 +796,9 @@ def main(argv=None, *, runner=subprocess.run) -> int:
             if a.in_place and a.after > 0:
                 import time as _time
                 _time.sleep(min(a.after, 30.0))
-            out = (retry(ws, a.repo, a.worker, runner=runner, parked_only=a.parked_only,
-                         account_move=a.account_move) if a.in_place
-                   else dispatch_retry(ws, a.repo, a.worker, parked_only=a.parked_only,
-                                       account_move=a.account_move))
+            move = {"account_move": a.account_move, "account_to": a.account_to, "account_ref": a.account_ref}
+            out = (retry(ws, a.repo, a.worker, runner=runner, parked_only=a.parked_only, **move) if a.in_place
+                   else dispatch_retry(ws, a.repo, a.worker, parked_only=a.parked_only, **move))
         elif a.cmd == "plugins":
             out = plugins(ws, a.worker, a.op, a.dir)
         elif a.cmd == "bind":

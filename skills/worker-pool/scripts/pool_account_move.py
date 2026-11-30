@@ -61,15 +61,27 @@ WAITING = (BUSY, BACKGROUND, DIALOG, UNREAD)
 _BACKGROUND = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
 
 
-def background_work(plain: str) -> str:
+def background_work(plain: str, own_watcher: bool = False) -> str:
     """What the pane's footer says runs in the background ("2 shells, 1 agent"), "" for nothing.
-    Only the lines below the last prompt row are read, so the conversation above never counts."""
+    Only the lines below the last prompt row are read, so the conversation above never counts.
+    `own_watcher`: one monitor is the seat's own task watcher, which a restart starts again."""
     lines = plain.splitlines()
     last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
-    found = [f"{n} {what}" for n, what in _BACKGROUND.findall("\n".join(lines[last + 1:])) if int(n) > 0]
+    found = []
+    for n, what in _BACKGROUND.findall("\n".join(lines[last + 1:])):
+        n = int(n)
+        if own_watcher and what.startswith("monitor"):
+            n, own_watcher = n - 1, False
+            what = "monitor" if n == 1 else "monitors"
+        if n > 0:
+            found.append(f"{n} {what}")
     if not found and wc.BACKGROUND_AGENT_ROW.search(plain):
         found = ["an agent"]
     return ", ".join(found)
+
+
+def _monitors(plain: str) -> bool:
+    return bool(re.search(r"\b[1-9]\d*\s+monitors?\b", plain))
 
 
 def parked(text: str) -> bool:
@@ -80,20 +92,44 @@ def parked(text: str) -> bool:
         gate.limit_holds(text, gate.CLAUDE) or gate.is_usage_limit("selection", plain))
 
 
-def unsafe(text: str, *, workspace=None, socket=None, session=None) -> tuple:
+WATCHER_MAY_COUNT = "its task watcher may be one of them"
+
+
+def watcher_is_monitor(workspace, wid: str, socket, session: str, runner=subprocess.run):
+    """Whether this seat's task watcher runs under the Monitor tool: True when its launcher started
+    it without the task-watch Mod (the session's SUTANDO_TASK_WATCH_MOD is set empty, so its boot
+    starts the watcher as a Monitor) and a session-role watcher holds its inbox; False when the Mod
+    hosts it, or no watcher holds it; None when either cannot be read."""
+    try:
+        done = runner(["tmux", "-S", str(socket), "show-environment", "-t", f"={session}",
+                       "SUTANDO_TASK_WATCH_MOD"], capture_output=True, text=True, timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    value = (done.stdout or "").strip() if done.returncode == 0 else None
+    if value == "SUTANDO_TASK_WATCH_MOD=1":
+        return False
+    if value != "SUTANDO_TASK_WATCH_MOD=":
+        return None
+    return sup.session_watcher_holds(workspace, wid, runner=runner)
+
+
+def unsafe(text: str, *, workspace=None, socket=None, session=None, watcher=None) -> tuple:
     """(why, detail): why this pane is not a safe moment to restart its session, ("", "") when it is.
-    Safe is parked at a usage limit, or idle at the prompt with nothing running in the background."""
+    Safe is parked at a usage limit, or idle at the prompt, with nothing running in the background.
+    `watcher()` says whether the seat's own task watcher is one of the footer's monitors."""
     if not text or not text.strip():
         return UNREAD, ""
-    if parked(text):
-        return "", ""
     plain = sup.plain_text(text)
-    kind = sup.classify_pane_text(text, "claude", workspace=workspace, socket=socket, session=session)
-    if kind == ps.PANE_WORKING or sup.cw.frame_working(plain):
-        return BUSY, ""
-    if kind != ps.PANE_IDLE:
-        return DIALOG, ""
-    bg = background_work(plain)
+    if not parked(text):
+        kind = sup.classify_pane_text(text, "claude", workspace=workspace, socket=socket, session=session)
+        if kind == ps.PANE_WORKING or sup.cw.frame_working(plain):
+            return BUSY, ""
+        if kind != ps.PANE_IDLE:
+            return DIALOG, ""
+    own = watcher() if watcher is not None and _monitors(plain) else False
+    bg = background_work(plain, own_watcher=own is True)
+    if bg and own is None:
+        bg += f"; {WATCHER_MAY_COUNT}"
     return (BACKGROUND, bg) if bg else ("", "")
 
 
@@ -163,7 +199,8 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
             entry.update(status=OLD, why=UNREAD)
         else:
             why, detail = unsafe(capture(socket, session, runner), workspace=workspace, socket=socket,
-                                 session=session)
+                                 session=session,
+                                 watcher=lambda: watcher_is_monitor(workspace, wid, socket, session, runner))
             entry.update(status=OLD, why=why, detail=detail)
         out["workers"][wid] = entry
     return out
@@ -171,7 +208,12 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
 
 # ── the card ──────────────────────────────────────────────────────────────────────────────────────
 
-def line(name: str, status: str, why: str = "", detail: str = "") -> str:
+def line(name: str, status: str, why: str = "", detail: str = "", note: str = "") -> str:
+    text = _line(name, status, why, detail)
+    return f"{text} {note}" if note else text
+
+
+def _line(name: str, status: str, why: str, detail: str) -> str:
     if status == ON_NEW:
         return f"{name}: on the new account ✓"
     if status == MOVING:
@@ -199,14 +241,22 @@ def render(state: dict) -> tuple:
         .get(state["core"], "still on the old account until it restarts")]
     actions = []
     for wid, w in sorted(state["workers"].items(), key=lambda kv: kv[1]["label"]):
-        rows.append(line(w["label"], w["status"], w.get("why", ""), w.get("detail", "")))
-        if w["status"] in (OLD, FAILED) and (w["status"] == FAILED or w.get("why")):
+        rows.append(line(w["label"], w["status"], w.get("why", ""), w.get("detail", ""),
+                         (state.get("notes") or {}).get(wid, "")))
+        if offers_move_now(w):
             actions.append({"id": MOVE + wid, "label": f"Move {w['label']} now"[:LABEL_MAX + 9],
                             "kind": "confirmation"})
     head = ("The sign-in folder these sessions share is now on another account. A session moves to it "
             "only when it restarts; a worker restarts by itself once its turn and background work have ended.")
     actions.append({"id": CHECK, "label": "Check again", "kind": "confirmation"})
     return head + "\n\n" + "\n".join(rows), actions
+
+
+def offers_move_now(w: dict) -> bool:
+    """Move now ends background work only: never a turn in flight or a dialog. A seat whose restarts
+    failed while idle gets it too, since nothing runs there to end."""
+    why = w.get("why", "")
+    return w["status"] in (OLD, FAILED) and (why == BACKGROUND or (w["status"] == FAILED and not why))
 
 
 def settled(state: dict) -> bool:
@@ -242,15 +292,59 @@ def _set(manager, req, message: str, actions: list, subject: dict, reopen: bool)
                 manager.store.save(cur)
 
 
+def _withdraw(manager, req) -> None:
+    """Close a card whose account the folder no longer holds, saying so (and that a pending Move now
+    was not done): its moves were bound to that account."""
+    from hitl.schema import STATUS_IN_PROGRESS
+    note = "\n\nThe sign-in folder changed account again, so nothing more moves to this one; a new card follows."
+    if req.status == STATUS_IN_PROGRESS and str(req.chosen_action or "").startswith(MOVE):
+        note += " Move now was not done: the account changed again."
+    _set(manager, req, req.message + note, [], dict(req.subject or {}), reopen=False)
+    manager.cancel(req.id)
+
+
 # ── one pass ──────────────────────────────────────────────────────────────────────────────────────
 
-def _dispatch(workspace, repo, wid: str, mode: str, popen) -> bool:
+def _dispatch(workspace, repo, wid: str, mode: str, popen, to: str, ref: str) -> bool:
     import pool_manage
     try:
-        return pool_manage.dispatch_retry(workspace, repo, wid, popen=popen,
-                                          account_move=mode).get("result") == "dispatched"
+        return pool_manage.dispatch_retry(workspace, repo, wid, popen=popen, account_move=mode,
+                                          account_to=to, account_ref=ref).get("result") == "dispatched"
     except Exception:  # noqa: BLE001 - not started: the next pass looks again
         return False
+
+
+OUTCOME_FILE = "account-move-outcome.json"
+
+
+def _outcome_file(wid: str) -> str:
+    import core_limit_hold as clh
+    return clh._seat_file(OUTCOME_FILE, wi.tmux_session_name(wid))
+
+
+def record_outcome(workspace, wid: str, ref: str, mode: str, out: dict) -> None:
+    """What the pool's restart for move request `ref` came to, for the pass to read. Never raises."""
+    import core_limit_hold as clh
+    try:
+        clh.write_status(_outcome_file(wid), {"ref": ref, "mode": mode, "result": out.get("result"),
+                                              "why": out.get("why") or ""}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+
+
+def outcome(workspace, wid: str, ref: str) -> dict:
+    """The recorded outcome of move request `ref`, {} while it has none."""
+    import core_limit_hold as clh
+    try:
+        data = json.loads(clh.status_read_path(_outcome_file(wid), Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("ref") == ref else {}
+
+
+# The pane reasons a Move now is not carried out for, in the card's words.
+NOT_NOW = {BUSY: "a turn was running", DIALOG: "its screen showed something other than the prompt",
+           UNREAD: "its screen could not be read"}
 
 
 def _remind(workspace, waiting: list) -> bool:
@@ -284,34 +378,55 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     manager = manager or manager_for(workspace)
     card, others = _card(manager, to)
     for old in others:  # the folder moved on again: that card's account is not the one to move to
-        manager.cancel(old.id)
+        _withdraw(manager, old)
     seen = look(workspace, to, runner)
     if card is None and settled(seen):
         return {"result": "settled", "to": to}
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "started": now}
-    tries, asked, since = (dict(subj.get(k) or {}) for k in ("tries", "asked", "since"))
+    tries, asked, since, notes = (dict(subj.get(k) or {}) for k in ("tries", "asked", "since", "notes"))
     pressed = card.chosen_action if card is not None and card.status == STATUS_IN_PROGRESS else None
     moved = []
     for wid, w in seen["workers"].items():
         if w["status"] != OLD:
-            for d in (asked, since):
+            for d in (asked, since, notes):
                 d.pop(wid, None)
             continue
         since.setdefault(wid, now)
-        if now - float(asked.get(wid) or 0) < MOVE_AGAIN_S:
+        req = asked.get(wid) if isinstance(asked.get(wid), dict) else None
+        done_ = outcome(workspace, wid, req["ref"]) if req else {}
+        if done_.get("result") == "skipped":
+            # Nothing was restarted: not a spent try, and the row shows its reason again.
+            asked.pop(wid, None)
+            if req.get("mode") == "safe":
+                tries[wid] = max(0, int(tries.get(wid) or 0) - 1)
+            else:
+                notes[wid] = f"Move now was not done: {done_.get('why') or 'it was skipped'}."
+            req = None
+        if pressed == MOVE + wid:
+            if w["why"] in NOT_NOW:
+                notes[wid] = f"Move now was not done: {NOT_NOW[w['why']]}."
+                continue
+            ref = f"{now:.3f}:now"
+            if _dispatch(workspace, repo, wid, "now", popen, to, ref):
+                asked[wid] = {"at": now, "ref": ref, "mode": "now"}
+                notes.pop(wid, None)
+                w["status"] = MOVING
+                moved.append(wid)
+            continue
+        if req and now - float(req.get("at") or 0) < MOVE_AGAIN_S:
             w["status"] = MOVING
             continue
-        force = pressed == MOVE + wid
-        if not force and int(tries.get(wid) or 0) >= MOVE_TRIES:
+        if int(tries.get(wid) or 0) >= MOVE_TRIES:
             w["status"] = FAILED
             continue
-        if (force or not w["why"]) and _dispatch(workspace, repo, wid, "now" if force else "safe", popen):
-            tries[wid] = int(tries.get(wid) or 0) + (0 if force else 1)
-            asked[wid] = now
+        ref = f"{now:.3f}:safe"
+        if not w["why"] and _dispatch(workspace, repo, wid, "safe", popen, to, ref):
+            tries[wid] = int(tries.get(wid) or 0) + 1
+            asked[wid] = {"at": now, "ref": ref, "mode": "safe"}
             w["status"] = MOVING
             moved.append(wid)
     state = {**subj, "core": seen["core"], "workers": seen["workers"], "tries": tries, "asked": asked,
-             "since": since}
+             "since": since, "notes": notes}
     message, actions = render(state)
     if card is None:
         req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",

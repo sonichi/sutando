@@ -72,6 +72,10 @@ IDLE = f"{DONE}{RULE}❯ \n{RULE}{FOOTER}"
 WORKING = f"● Reading the task.\n✳ Thinking… (12s · esc to interrupt)\n{RULE}❯ \n{RULE}{FOOTER}"
 # Idle at the prompt, a turn done, but shells it started still run (Claude Code's footer count).
 BACKGROUND = f"{DONE}{RULE}❯ \n{RULE}  ⏵⏵ bypass permissions on · 2 shells, 1 monitor · ← for agents\n"
+# Idle, and the one thing in the footer is a monitor.
+ONE_MONITOR = f"{DONE}{RULE}❯ \n{RULE}  ⏵⏵ bypass permissions on · 1 monitor · ← for agents\n"
+# Parked at its usage limit, with a shell it started still running.
+PARKED_SHELL = MENU.rstrip("\n") + "\n  ⏵⏵ bypass permissions on · 1 shell\n"
 ACCOUNTS = {"A": ("uuid-aaaa-1111", "first@example.test"), "B": ("uuid-bbbb-2222", "second@example.test")}
 W1, W2, W3, W4 = "1" * 32, "2" * 32, "3" * 32, "4" * 32
 LABELS = {W1: "Mars", W2: "Venus", W3: "Ceres", W4: "Pluto"}
@@ -104,6 +108,8 @@ class Pool(unittest.TestCase):
         self.socket = str(self.ws / "tmux.sock")
         self.alive, self.panes, self.kills, self.spawned, self.dispatched = set(), {}, [], [], []
         self.sent, self.printed = [], ""
+        # How each seat's launcher hosted its task watcher (its tmux env), and who holds its inbox.
+        self.watch_mod, self.holders = {}, {}
         for w, rt in self.WORKERS.items():
             wi.record_session(self.ws, w, "s-" + w[:4], runtime=rt, relation=wi.RELATION_NEW)
             rem.pd.deliveries_dir(self.ws, w).mkdir(parents=True)
@@ -141,6 +147,12 @@ class Pool(unittest.TestCase):
             if name in self.alive:
                 return subprocess.CompletedProcess(argv, 0, "", "")
             return subprocess.CompletedProcess(argv, 1, "", f"can't find session: {name}")
+        if "show-environment" in argv:
+            value = self.watch_mod.get(name, "SUTANDO_TASK_WATCH_MOD=1")
+            return subprocess.CompletedProcess(argv, 0 if value else 1, (value or "") + "\n", "")
+        if "inbox-holders" in argv:
+            inbox = argv[argv.index("--inbox") + 1]
+            return subprocess.CompletedProcess(argv, 0, self.holders.get(inbox, ""), "")
         if "kill-session" in argv:
             self.kills.append(argv[argv.index("-t") + 1])
             self.alive.discard(name)
@@ -347,6 +359,162 @@ class Background(Pool):
         notes = list((self.ws / "results").glob("proactive-account-move-*.txt"))
         self.assertEqual(len(notes), 1, "reminded once")
         self.assertIn("Mars", notes[0].read_text())
+
+
+class ReviewFixes(Pool):
+    """Each case a review found: a parked seat's background work, what Move now may end and onto
+    which account, the seat's own watcher monitor, a skipped restart, a press after an automatic try."""
+
+    def child(self, before=None):
+        self.run_children(before)
+
+    def actions(self):
+        return [a.id for a in self.card().actions]
+
+    def outcome(self, w=W1):
+        p = self.ws / "state" / f"account-move-outcome.{self.session(w)}.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    # 1. parked is not safe while background work runs
+    def test_a_parked_seat_with_background_work_waits_behind_move_now(self):
+        self.panes[self.session(W1)] = PARKED_SHELL
+        self.assertTrue(pam.parked(PARKED_SHELL))
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual((self.spawned, self.kills), ([], []), "its shell is not ended without a tap")
+        self.assertIn("waiting (background work: 1 shell)", self.row(W1))
+        self.assertIn(pam.MOVE + W1, self.actions())
+        self.press(pam.MOVE + W1)
+        self.cycle()
+        self.assertEqual(self.spawned, [(W1, "s-" + W1[:4])], "moved on the owner's word")
+
+    def test_the_seat_watchers_parked_restart_skips_a_seat_with_background_work(self):
+        self.sign_in("B")
+        with patch.object(clh, "seat_account_change", return_value=self.digest()):
+            for pane, want in ((PARKED_SHELL, "it still has background work running"), (MENU, None)):
+                self.panes[self.session(W1)] = pane
+                with rem.pool_lock(self.ws, 5):
+                    self.assertEqual(pm._not_parked(self.ws, W1, self.runner), want)
+
+    # 2. Move now: background work only, re-checked under the lock, bound to the card's account
+    def test_move_now_is_never_offered_for_a_turn_or_a_dialog(self):
+        self.sign_in("B")
+        for pane in (WORKING, "Do you want to proceed?\n❯ 1. Yes\n  2. No\n"):
+            self.panes[self.session(W1)] = pane
+            self.cycle()
+            self.assertNotIn(pam.MOVE + W1, self.actions())
+
+    def test_a_press_when_a_turn_has_started_does_not_move_and_the_card_says_so(self):
+        self.panes[self.session(W1)] = BACKGROUND
+        self.sign_in("B")
+        self.cycle()
+        self.press(pam.MOVE + W1)
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertEqual((self.spawned, self.kills, self.dispatched), ([], [], []))
+        self.assertIn("Move now was not done: a turn was running.", self.row(W1))
+
+    def test_the_pool_re_checks_the_pane_under_its_lock_for_move_now(self):
+        self.panes[self.session(W1)] = BACKGROUND
+        self.sign_in("B")
+        self.cycle()
+        self.press(pam.MOVE + W1)
+
+        def turn(argv):
+            self.panes[self.session(W1)] = WORKING
+        self.cycle(before=turn)
+        self.assertEqual(self.kills, [], "a turn that started after the press is never ended")
+        self.assertEqual(self.outcome()["result"], "skipped")
+        self.cycle()
+        self.assertIn("waiting (busy)", self.row(W1))
+        self.assertIn("Move now was not done: a turn was running.", self.row(W1))
+
+    def test_move_now_moves_only_onto_the_account_on_the_card(self):
+        self.panes[self.session(W1)] = BACKGROUND
+        self.sign_in("B")
+        self.cycle()
+        first = self.card().id
+        self.press(pam.MOVE + W1)
+        ACCOUNTS["C"] = ("uuid-cccc-3333", "third@example.test")
+        self.addCleanup(ACCOUNTS.pop, "C")
+
+        def switch(argv):
+            self.sign_in("C")
+        self.cycle(before=switch)
+        self.assertEqual(self.kills, [], "the folder holds another account than the one confirmed")
+        self.assertEqual(self.outcome()["why"], "the account changed again")
+        self.run_pass()
+        self.assertTrue(self.manager.get(first).terminal)
+        self.assertIn("changed account again", self.manager.get(first).message)
+
+    def test_a_press_on_a_card_whose_account_the_folder_no_longer_holds_is_not_done(self):
+        self.panes[self.session(W1)] = BACKGROUND
+        self.sign_in("B")
+        self.cycle()
+        first = self.card().id
+        self.press(pam.MOVE + W1)
+        ACCOUNTS["C"] = ("uuid-cccc-3333", "third@example.test")
+        self.addCleanup(ACCOUNTS.pop, "C")
+        self.sign_in("C")
+        self.cycle()
+        self.assertEqual((self.spawned, self.kills), ([], []))
+        self.assertIn("Move now was not done: the account changed again.", self.manager.get(first).message)
+
+    # 3. the seat's own task watcher
+    def test_a_seat_whose_watcher_runs_as_a_monitor_moves_by_itself(self):
+        self.panes[self.session(W1)] = ONE_MONITOR
+        self.watch_mod[self.session(W1)] = "SUTANDO_TASK_WATCH_MOD="
+        self.holders[str(rem.pd.deliveries_dir(self.ws, W1))] = "4242 session\n"
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(self.spawned, [(W1, "s-" + W1[:4])], "its own watcher is not background work")
+
+    def test_a_monitor_is_counted_when_the_watcher_is_not_known_to_be_it(self):
+        self.panes[self.session(W1)] = ONE_MONITOR
+        self.sign_in("B")
+        inbox = str(rem.pd.deliveries_dir(self.ws, W1))
+        # The Mod hosts it; no watcher runs; the launch did not record how.
+        for mod, holders in (("SUTANDO_TASK_WATCH_MOD=1", "4242 session\n"), ("SUTANDO_TASK_WATCH_MOD=", ""),
+                             ("", "4242 session\n")):
+            self.watch_mod[self.session(W1)], self.holders[inbox] = mod, holders
+            self.cycle()
+            self.assertEqual(self.spawned, [], mod)
+            self.assertIn("waiting (background work: 1 monitor", self.row(W1))
+        self.assertIn("its task watcher may be one of them", self.row(W1))
+        self.assertEqual(pam.background_work("❯ \n · 2 shells, 2 monitors\n", own_watcher=True),
+                         "2 shells, 1 monitor")
+
+    # 4. a skipped restart is not a restart
+    def test_a_skipped_restart_shows_the_wait_again_and_is_not_a_spent_try(self):
+        self.sign_in("B")
+
+        def turn(argv):
+            self.panes[self.session(W1)] = WORKING
+        for _ in range(pam.MOVE_TRIES + 2):
+            self.panes[self.session(W1)] = IDLE
+            self.cycle(before=turn)
+            self.assertEqual(self.outcome()["result"], "skipped")
+            self.cycle()
+            self.assertIn("waiting (busy)", self.row(W1))
+            self.assertNotIn("restarting", self.row(W1))
+            self.assertNotIn("did not move it", self.row(W1))
+        self.panes[self.session(W1)] = IDLE
+        self.cycle()
+        self.assertEqual(self.spawned, [(W1, "s-" + W1[:4])], "moved once its turn ended")
+
+    # 5. an owner's press is never throttled by the automatic spacing
+    def test_a_press_soon_after_an_automatic_try_is_carried_out(self):
+        self.panes[self.session(W1)] = BACKGROUND
+        self.sign_in("B")
+        self.cycle()
+        req = self.card()
+        subj = dict(req.subject)
+        subj["asked"] = {W1: {"at": self.now, "ref": "in-flight:safe", "mode": "safe"}}  # a child not yet run
+        pam._set(self.manager, req, req.message, [{"id": a.id, "label": a.label, "kind": a.kind}
+                                                  for a in req.actions], subj, reopen=False)
+        self.press(pam.MOVE + W1)
+        self.cycle(advance=30.0)
+        self.assertEqual(self.spawned, [(W1, "s-" + W1[:4])], "the owner's press is never held back")
 
 
 class Untouched(Pool):
