@@ -112,7 +112,7 @@ run the one command below and send what it prints as the task's answer (exit 3: 
 s.space, so post the card instead):
 
 ```bash
-python3 src/switch_command.py --task-file <task file> account [list | switch <name>]
+python3 skills/switch-command/scripts/switch.py --task-file <task file> account [list | switch <name>]
 ```
 
 It checks the sender from the task's own headers (the owner only, in a private conversation). `show` and

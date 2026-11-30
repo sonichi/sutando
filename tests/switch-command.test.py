@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The owner's model, runtime and account commands as plain text (src/switch_command.py).
+"""The owner's model, runtime and account commands as plain text (skills/switch-command/scripts/switch.py)
+and the gate and outcome sender they share with the card scripts (src/text_conversation.py).
 
 - Only the owner, in a private conversation with no cards: an owner-tier task with no collaborator
   mark. Team and guest senders, a missing tier on any bridge, a group, and a header-looking line in the
@@ -40,7 +41,7 @@ import proactive_routing  # noqa: E402
 
 import switch_card_intercept as sci  # noqa: E402
 
-import switch_command as sc  # noqa: E402
+import text_conversation as tc  # noqa: E402
 
 
 def load(skill: str, script: str):
@@ -51,6 +52,7 @@ def load(skill: str, script: str):
     return mod
 
 
+sc = load("switch-command", "switch")
 mc = load("model-switch", "model_card")
 acc = load("account-switch", "account_card")
 rtc = load("runtime-switch", "runtime_card")
@@ -108,7 +110,7 @@ class Base(unittest.TestCase):
 class Gate(Base):
     def verdict(self, text):
         import task_envelope
-        return sc.may_act(task_envelope.attested_task_headers(text, self.ws).headers)
+        return tc.may_act(task_envelope.attested_task_headers(text, self.ws).headers)
 
     def test_the_owner_in_a_private_conversation_may_act(self):
         for text, source in ((telegram(), "telegram"), (discord(), "discord"),
@@ -149,7 +151,7 @@ class Gate(Base):
             self.assertEqual(self.verdict(text), {"ok": False, "why": "cards"}, text)
 
     def test_a_source_with_no_private_form_is_never_private(self):
-        self.assertFalse(sc.is_private({"source": "phone", "channel_id": "local-chat"}))
+        self.assertFalse(tc.is_private({"source": "phone", "channel_id": "local-chat"}))
         self.assertEqual(sc.refusal({"ok": False, "why": "cards"}, "model", "show", "/model"), "")
 
     def test_an_unknown_source_is_refused(self):
@@ -168,7 +170,7 @@ class Command(Base):
         for text, kind, verb, line in (
                 (discord(tier="team"), "model", "switch", card_words.SWITCH_OWNER_ONLY),
                 (discord(tier="team"), "account", "show", card_words.ACCOUNT_OWNER_ONLY),
-                (discord(tier="team"), "account", "list", card_words.SWITCH_OWNER_ONLY),
+                (discord(tier="team"), "account", "list", card_words.ACCOUNT_OWNER_ONLY),
                 (discord(tier="guest"), "model", "show", card_words.ASK_OWNER),
                 (discord(tier="guest"), "runtime", "switch", card_words.ASK_OWNER),
                 (discord("换模型", tier="team"), "model", "switch", card_words.SWITCH_OWNER_ONLY_ZH),
@@ -183,6 +185,14 @@ class Command(Base):
                                             status={"model": "opus", "name": "Opus", "source": "model-switch.json"})
         self.assertEqual((code, words), (0, card_words.MODEL_NAME % "Opus"))
         self.assertEqual(scripts.ran(), [("model_card.py", ["status"])])
+
+    def test_no_core_module_names_a_skill_for_this(self):
+        """A structural pin: the generic module names no skill, and the card scripts reach only it."""
+        generic = (ROOT / "src" / "text_conversation.py").read_text()
+        self.assertNotIn("skills/", generic.split('"""', 2)[2])
+        self.assertFalse((ROOT / "src" / "switch_command.py").exists())
+        for mod in (mc, rtc):
+            self.assertIs(mod.text_conversation, tc)
 
     def test_a_task_from_s_space_is_not_answered_here(self):
         code, words, scripts = self.run_cmd(space(), "model", "switch", "opus")
@@ -319,31 +329,31 @@ class Command(Base):
 
 class Say(Base):
     def test_a_text_address_gets_one_proactive_message_on_its_own_bridge(self):
-        out = sc.say(self.ws, TG, "Switched to Opus ✓", "model-card:1:outcome", now=lambda: 1800000000.5)
+        out = tc.say(self.ws, TG, "Switched to Opus ✓", "model-card:1:outcome", now=lambda: 1800000000.5)
         self.assertEqual(out, {"status": "posted", "event_id": ""})
         files = self.proactive()
         self.assertEqual([f.name for f in files], ["proactive-switch-1800000000500.to-telegram.txt"])
         self.assertEqual(files[0].read_text(), "Switched to Opus ✓\n")
-        self.assertEqual(set(sc.SWITCH_SOURCES), set(sc.SOURCES) & set(proactive_routing.PROACTIVE_DESTINATIONS),
+        self.assertEqual(set(tc.OUTCOME_SOURCES), set(tc.SOURCES) & set(proactive_routing.PROACTIVE_DESTINATIONS),
                          "a switch starts only where its outcome can be addressed")
 
     def test_a_room_is_never_answered_here(self):
         for room in (DM, "", "text:", "text:phone", "text:chat", "text:voice", "text:telegram:extra", None):
-            self.assertIsNone(sc.say(self.ws, room, "words", "op"))
+            self.assertIsNone(tc.say(self.ws, room, "words", "op"))
         self.assertEqual(self.proactive(), [])
 
     def test_the_switching_line_is_the_tasks_own_answer(self):
-        self.assertEqual(sc.say(self.ws, TG, "Switching…", "runtime-card:1:switching"), {"status": "posted", "event_id": ""})
+        self.assertEqual(tc.say(self.ws, TG, "Switching…", "runtime-card:1:switching"), {"status": "posted", "event_id": ""})
         self.assertEqual(self.proactive(), [])
 
     def test_a_message_published_but_unconfirmed_counts_as_sent(self):
         import result_publish
         with mock.patch.object(result_publish, "publish_text", side_effect=result_publish.PublishedUnconfirmed("x")):
-            self.assertEqual(sc.say(self.ws, TG, "words", "op"), {"status": "posted", "event_id": ""})
+            self.assertEqual(tc.say(self.ws, TG, "words", "op"), {"status": "posted", "event_id": ""})
 
     def test_a_message_that_cannot_be_written_is_a_failed_post(self):
         (self.ws / "results").write_text("not a folder")
-        self.assertEqual(sc.say(self.ws, TG, "words", "op")["status"], "failed")
+        self.assertEqual(tc.say(self.ws, TG, "words", "op")["status"], "failed")
 
 
 class Launch:

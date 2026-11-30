@@ -46,7 +46,7 @@ other way), to say so. Where an edit cannot be made the answer is posted as a ca
 One switch runs at a time (a lock and a record, as the account card). Every command prints one JSON
 object. Exit 0 done, 1 a negative answer, 2 refused. Stdlib only.
 
-`pick` serves a conversation with no cards (src/switch_command.py, which checks who asks): the same
+`pick` serves a conversation with no cards (skills/switch-command, which checks who asks): the same
 sign-in check and the same detached `switch`, with a `text:` address where a room goes, so every later
 answer is told there in words. A runtime that is not signed in is refused; nothing waits for a sign-in.
 """
@@ -73,7 +73,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 
 import agent_card as ac  # noqa: E402
 import issued_cards  # noqa: E402
-import switch_command  # noqa: E402
+import text_conversation  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-runtime-switch", "runtime", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -257,7 +257,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
           execute=None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
-    said = switch_command.say(ws, room, body, operation_id)
+    said = text_conversation.say(ws, room, body, operation_id)
     if said is not None:
         return said
     try:
@@ -847,7 +847,7 @@ SIGN_IN_THERE = ("Sign in to {name} on the computer that runs the core, then ask
 def cmd_pick(ws: Path, args, *, popen=subprocess.Popen, now=time.time, run=subprocess.run, codex_read=None) -> int:
     """Start the switch to `--runtime` for a conversation with no cards; `say` is its answer."""
     rt = args.runtime
-    if not switch_command.is_address(args.to):
+    if not text_conversation.is_address(args.to):
         return _emit({"status": "refused", "why": "pick answers a text: address; a room has the card"}, 2)
     current = runtime()
     if rt == current:

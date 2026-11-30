@@ -59,7 +59,7 @@ and that the running core's own account isn't confirmed; or why not. It never sa
 restarted: a heartbeat shows the session alive, not which process or account answers in it. When the restart definitely did not happen (graceful-restart exit 3/4/5), the
 previous state, absence included, is put back; after any other failure the new sign-in stays.
 
-`list` serves a conversation with no cards (src/switch_command.py, which checks who asks): the account in
+`list` serves a conversation with no cards (skills/switch-command, which checks who asks): the account in
 use and the saved accounts the card would offer, by label only, with no key. It reads and never saves.
 
 Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refused. Stdlib only.

@@ -44,7 +44,7 @@ The model in use is read only from `<workspace>/state/model-switch.json`, the re
 writes; with no record it is "the default model". Every command prints one JSON object.
 Exit 0 done, 1 a negative answer, 2 refused.
 
-`list` and `pick` serve a conversation with no cards (src/switch_command.py, which checks who asks):
+`list` and `pick` serve a conversation with no cards (skills/switch-command, which checks who asks):
 `list` prints the choices, and `pick` starts the same detached switch for a choice named by id, slug or
 title, with a `text:` address where a room goes, so `settle` tells the outcome there in words.
 """
@@ -72,7 +72,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 import agent_card as ac  # noqa: E402
 import codex_core_model  # noqa: E402
 import issued_cards  # noqa: E402
-import switch_command  # noqa: E402
+import text_conversation  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-model-switch", "model", "core"
 # The "switching" answer and the outcome are cards of their own: recorded under the menu's id they
@@ -363,7 +363,7 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
           execute=None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
-    said = switch_command.say(ws, room, body, operation_id)
+    said = text_conversation.say(ws, room, body, operation_id)
     if said is not None:
         return said
     try:
@@ -677,7 +677,7 @@ def cmd_list(ws: Path) -> int:
 
 def cmd_pick(ws: Path, args, *, popen=subprocess.Popen, now=time.time) -> int:
     """Start the switch to the named choice for a conversation with no cards; `say` is its answer."""
-    if not switch_command.is_address(args.to):
+    if not text_conversation.is_address(args.to):
         return _emit({"status": "refused", "why": "pick answers a text: address; a room has the card"}, 2)
     picks = choices()
     if not picks:

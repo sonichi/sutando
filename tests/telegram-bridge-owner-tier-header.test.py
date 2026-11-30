@@ -3,7 +3,12 @@
 
 The allowlist admits every sender it names, so a task with no tier says only "an allowed sender".
 The owner's task carries `access_tier: owner`, written above `task:`; any other allowed sender's task
-carries no tier, as before, and an owner-only command (src/switch_command.py) refuses it.
+carries no tier, as before, and an owner-only command (src/text_conversation.py `may_act`) refuses it.
+
+The header also reaches three readers that need an explicit owner tier and so ignored Telegram tasks
+before: mid-turn naming (src/task_watch_owner.py `is_human_owner`, which the pending queue's
+owner-first order uses too) and the usage-limit hold notice (src/core_quota_notice.py `is_owner_task`).
+Each is pinned here on a task shaped as the bridge writes it.
 
 Run: python3 tests/telegram-bridge-owner-tier-header.test.py
 """
@@ -32,7 +37,10 @@ _spec = importlib.util.spec_from_file_location("tbridge", REPO / "src" / "telegr
 bridge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bridge)
 
-import switch_command  # noqa: E402
+import core_quota_notice  # noqa: E402
+import task_watch_owner  # noqa: E402
+
+import text_conversation  # noqa: E402
 import task_envelope  # noqa: E402
 
 OWNER = "access_tier: owner\n"
@@ -66,7 +74,13 @@ class OwnerTierHeader(unittest.TestCase):
                 path.write_text('{"allowFrom": ["111", "222"]}')
                 self.assertEqual(bridge.owner_tier_header("111", ""), OWNER)
                 self.assertEqual(bridge.owner_tier_header("222", ""), "")
-                self.assertIn(bridge.owner_tier_header("111"), (OWNER, ""), "the override is read from config")
+                saved_get = bridge.config_get_env_first
+                try:
+                    bridge.config_get_env_first = lambda key, default="": "222" if key == "SUTANDO_DM_OWNER_ID" else default
+                    self.assertEqual(bridge.owner_tier_header("222"), OWNER, "the configured owner id is read")
+                    self.assertEqual(bridge.owner_tier_header("111"), "")
+                finally:
+                    bridge.config_get_env_first = saved_get
             finally:
                 bridge.ACCESS_FILE = saved
 
@@ -82,7 +96,34 @@ class OwnerTierHeader(unittest.TestCase):
                                 ("222", {"ok": False, "why": "not_owner", "tier": "guest"})):
             text = (f"id: task-1\nsource: telegram\n{bridge.owner_tier_header(sender, '', access)}"
                     f"interaction_type: message\nchat_id: {sender}\ntask: [Telegram @x] /model\naccess_tier: owner\n")
-            self.assertEqual(switch_command.may_act(task_envelope.attested_task_headers(text).headers), verdict, sender)
+            self.assertEqual(text_conversation.may_act(task_envelope.attested_task_headers(text).headers), verdict, sender)
+
+
+def task_as_written(sender: str, access: dict) -> str:
+    return (f"id: task-1\ntimestamp: 2026-01-01T00:00:00Z\nsource: telegram\n{bridge.owner_tier_header(sender, '', access)}"
+            f"interaction_type: message\nchat_id: {sender}\npriority: normal\ntask: [Telegram @x] hello\n")
+
+
+class ReadersOfTheHeader(unittest.TestCase):
+    ACCESS = {"allowFrom": ["111", "222"], "tofuOwner": "111"}
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="sutando-telegram-readers-"))
+
+    def test_the_owners_task_may_be_named_mid_turn_and_sorts_owner_first(self):
+        self.assertTrue(task_watch_owner.is_human_owner(task_as_written("111", self.ACCESS), self.ws))
+        self.assertFalse(task_watch_owner.is_human_owner(task_as_written("222", self.ACCESS), self.ws))
+
+    def test_the_owners_task_counts_in_the_usage_limit_hold_notice(self):
+        for sender, counted in (("111", True), ("222", False)):
+            path = self.ws / f"task-{sender}.txt"
+            path.write_text(task_as_written(sender, self.ACCESS))
+            self.assertEqual(core_quota_notice.is_owner_task(path), counted, sender)
+
+    def test_a_task_written_before_this_header_is_read_as_before(self):
+        old = task_as_written("222", self.ACCESS)
+        self.assertNotIn("access_tier", old)
+        self.assertFalse(task_watch_owner.is_human_owner(old, self.ws))
 
 
 if __name__ == "__main__":
