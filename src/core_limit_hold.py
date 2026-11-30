@@ -796,6 +796,8 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
 SEAT_RESTART_FILE = "core-seat-account-restart.json"
 SEAT_RESTART_MAX = 3
 SEAT_RESTART_RETRY_S = 300.0
+# Tries the pool skipped are given back, but only this many: a seat always skipped is let be.
+SEAT_RESTART_MAX_SKIPS = 12
 
 
 def seat_account_change(workspace: Path, seat: str, now: Optional[float] = None) -> Optional[str]:
@@ -834,7 +836,7 @@ def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional
     if tries >= SEAT_RESTART_MAX or (isinstance(next_at, (int, float)) and now < next_at):
         return False
     try:
-        write_status(name, {"to": to, "launched": launched, "tries": tries + 1,
+        write_status(name, {**tried, "to": to, "launched": launched, "tries": tries + 1,
                             "next_at": now + SEAT_RESTART_RETRY_S * 2 ** tries}, workspace=workspace)
     except OSError:
         return False
@@ -847,8 +849,10 @@ def refund_seat_restart(workspace: Path, seat: str) -> None:
     try:
         name = _seat_file(SEAT_RESTART_FILE, seat)
         tried = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
-        if isinstance(tried, dict) and int(tried.get("tries") or 0) > 0:
-            write_status(name, dict(tried, tries=int(tried["tries"]) - 1), workspace=Path(workspace))
+        skips = int(tried.get("skips") or 0) if isinstance(tried, dict) else SEAT_RESTART_MAX_SKIPS
+        if skips < SEAT_RESTART_MAX_SKIPS and int(tried.get("tries") or 0) > 0:
+            write_status(name, dict(tried, tries=int(tried["tries"]) - 1, skips=skips + 1),
+                         workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
 

@@ -411,7 +411,8 @@ restarted pane is idle. Nothing else restarts a wedged live session.
   the seat stands at a limit screen, and starts the command the pool injected,
   `pool_manage.py retry <worker> --parked-only`. The core's own monitor never does.
 - That command re-checks under the pool's lock, right before the kill: the pool is
-  not suspended, the hold's account still differs from the sign-in, and the pane
+  not suspended, the owner has not stopped or retired the worker, the hold's
+  account still differs from the sign-in, and the pane
   still waits on the limit and nothing else (the wait banner or the CLI's limit
   menu; a running turn or any other dialog is left alone). A seat it skips is not
   touched or announced. Its runs close `crashed`, so a seat whose start then fails
@@ -422,7 +423,10 @@ restarted pane is idle. Nothing else restarts a wedged live session.
 
 Known limits: a seat started before its account was recorded, or by a watcher
 started before this command existed, waits for its reset or the owner's tap. A try
-the pool skipped is not counted, but the next one still waits its turn. A seat idle
+the pool skipped is not counted, up to 12 of them, and the next one still waits its
+turn. This restart never lifts a pause: it puts back the state it found, under the
+lock the owner's stop takes, and a stop that lands before the start leaves the seat
+down for the owner to start. A seat idle
 under a banner left from a finished turn has no hold and is not restarted: it is not
 blocked until a turn is refused. Codex seats are out of scope.
 

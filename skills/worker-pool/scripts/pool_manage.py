@@ -190,18 +190,27 @@ def _parked_take_down(workspace, wid, runner) -> dict:
     with rem.pool_lock(workspace, STOP_LOCK_WAIT_S):
         why = _not_parked(workspace, wid, runner)
         if why:
-            import core_limit_hold
-            core_limit_hold.refund_seat_restart(workspace, wi.tmux_session_name(wid))
+            _refund_try(workspace, wid)
             return {"down": False, "sessions": {}, "skipped": why}
+        # The owner's stop takes this lock too: the pause found here is put back, never cleared.
+        was_paused = sup.is_paused(workspace, wid)
         try:
             return take_down_held(workspace, wid, runner, end_reason="crashed")
         finally:
-            sup.set_paused(workspace, wid, False)
+            sup.set_paused(workspace, wid, was_paused)
+
+
+def _refund_try(workspace, wid) -> None:
+    import core_limit_hold
+    core_limit_hold.refund_seat_restart(workspace, wi.tmux_session_name(wid))
 
 
 def _not_parked(workspace, wid, runner) -> str | None:
     """Why this seat must not be restarted for a new sign-in right now, else None."""
     import core_limit_hold
+    row = ((pr.load_roster(workspace) or {}).get("workers") or {}).get(wid)
+    if not isinstance(row, dict) or row.get("state") == "retired" or sup.is_paused(workspace, wid):
+        return "the owner stopped or retired it"
     socket, session = sup._open_tmux(workspace, wid)
     if not socket:
         return "it has no open run"
@@ -557,7 +566,8 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
             if t.get("skipped"):
                 out = {**base, "result": "skipped", "why": t["skipped"]}
                 return out
-            sup.set_paused(workspace, wid, False)
+            if not parked_only:
+                sup.set_paused(workspace, wid, False)
             if not t["down"]:
                 out = {**base, "result": "failed", "sessions": t["sessions"],
                        "why": "tmux could not confirm the seat gone"}
@@ -565,16 +575,24 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
             restarted = rem.restart(workspace, repo, wid, runner=None if runner is subprocess.run else runner,
                                     spawn=spawn)
             ok = restarted["result"] in ("restarted", "already-running")
+            if parked_only and restarted["result"] in ("paused", "suspended"):
+                # The owner stopped it (or the app quit) since the take-down: theirs to start again.
+                out = {**base, "result": "skipped", "why": f"it was {restarted['result']} before it could start"}
+                return out
             out = {**base, "result": "restarted" if ok else "failed",
                    "start": {"result": restarted["result"], "detail": restarted["detail"]}}
             if not ok:
                 out["why"] = "the seat did not start again"
     except rem.PoolBusy:
         out = {**base, "result": "failed", "why": "the pool was busy with another change"}
+        if parked_only:  # only the take-down's lock raises it here, so nothing was touched
+            out["result"] = "skipped"
+            _refund_try(workspace, wid)
     except OSError:
         out = {**base, "result": "failed", "why": "the seat could not be taken down or started"}
     finally:
-        if (out or {}).get("result") != "skipped":  # a skip touched nothing, the owner's pause included
+        # The parked-only restart puts its own pause back under the lock, so the owner's is never lifted here.
+        if not parked_only:
             sup.set_paused(workspace, wid, False)  # never left stopped: the pool supervises it again
         if out is None:  # an unexpected error is on its way out: it still ends with one result
             _retry_ended(workspace, row.get("name") or wid,

@@ -203,6 +203,9 @@ class Seat(unittest.TestCase):
     def cards(self):
         return M._hitl_manager(self.out).active()
 
+    def notes(self):
+        return sorted(p.read_text() for p in (self.ws / "results").glob("proactive-pool-retry-*.txt"))
+
     def hold(self):
         return clh.active_hold(self.ws, self.now, self.session)
 
@@ -360,14 +363,79 @@ class ThePoolsOwnChecks(Seat):
             return clh.restart_seat_on_account_change(self.ws, self.session, ["restart"], now=at,
                                                       spawn=lambda *a: started.append(at) or True)
         t0 = self.now
-        for n in range(6):  # each try is skipped at the pool: a turn is running
+        for n in range(20):  # each try is skipped at the pool: a turn is running
             self.now = t0 + n * 300
             if ask(self.now):
                 self.pane = WORKING
                 self.assertEqual(self.retry()["result"], "skipped")
             self.assertFalse(ask(self.now + 100), "never sooner than its wait")
-        self.assertEqual(len(started), 6, "skipped tries never use up the three")
+        self.assertEqual(len(started), clh.SEAT_RESTART_MAX_SKIPS + clh.SEAT_RESTART_MAX,
+                         "skipped tries do not use up the three, until a seat always skipped is let be")
         self.assertEqual(self.kills, [])
+
+    def test_an_owner_stop_after_the_first_check_is_kept_and_nothing_is_taken_down(self):
+        self.park()
+        real = sw.session_state
+
+        def stopped_meanwhile(*a, **kw):  # read after retry()'s own pause check, before the take-down
+            sup.set_paused(self.ws, WID, True)
+            return real(*a, **kw)
+        with patch.object(sw, "session_state", side_effect=stopped_meanwhile):
+            out = self.retry()
+        self.assertEqual((out["result"], self.kills, self.spawned), ("skipped", [], []))
+        self.assertTrue(sup.is_paused(self.ws, WID), "the owner's stop stands")
+
+    def test_a_retired_worker_is_left_alone(self):
+        self.park()
+        roster = self.ws / "state" / "roster.json"
+        real = sw.session_state
+
+        def retired_meanwhile(*a, **kw):
+            roster.write_text(json.dumps({"workers": {WID: {"state": "retired", "runtime": "claude", "label": LABEL}}}))
+            return real(*a, **kw)
+        with patch.object(sw, "session_state", side_effect=retired_meanwhile):
+            out = self.retry()
+        self.assertEqual((out["result"], self.kills), ("skipped", []))
+
+    def test_a_take_down_that_raises_leaves_the_pause_as_it_was_found(self):
+        self.park()
+        for found in (False, True):
+            states = []
+            with patch.object(pm, "_not_parked", return_value=None), \
+                    patch.object(sup, "is_paused", return_value=found), \
+                    patch.object(sup, "set_paused", side_effect=lambda ws, wid, v: states.append(v)), \
+                    patch.object(pm, "stop_sessions", side_effect=OSError("tmux broke")):
+                with self.assertRaises(OSError):
+                    pm._parked_take_down(self.ws, WID, self.runner)
+            self.assertEqual(states, [True, found], "the take-down's own pause, then the state it found")
+        with patch.object(pm, "stop_sessions", side_effect=OSError("tmux broke")):
+            out = self.retry()
+        self.assertEqual((out["result"], self.spawned), ("failed", []))
+        self.assertFalse(sup.is_paused(self.ws, WID))
+
+    def test_an_owner_stop_between_the_take_down_and_the_start_is_kept(self):
+        self.park()
+        real = rem.restart
+
+        def stopped_first(*a, **kw):
+            sup.set_paused(self.ws, WID, True)
+            return real(*a, **kw)
+        with patch.object(rem, "restart", side_effect=stopped_first):
+            out = self.retry()
+        self.assertEqual((out["result"], self.spawned), ("skipped", []))
+        self.assertTrue(sup.is_paused(self.ws, WID), "the owner's stop stands; the seat is theirs to start")
+        self.assertEqual(self.notes(), [], "and nothing is announced")
+
+    def test_a_busy_pool_never_lifts_a_pause(self):
+        self.park()
+
+        def busy(*a, **kw):
+            sup.set_paused(self.ws, WID, True)  # the owner's stop is what holds the lock
+            raise rem.PoolBusy("another change holds the pool")
+        with patch.object(rem, "pool_lock", side_effect=busy):
+            out = self.retry()
+        self.assertEqual((out["result"], self.kills, self.notes()), ("skipped", [], []))
+        self.assertTrue(sup.is_paused(self.ws, WID))
 
     def test_another_dialog_is_left_alone(self):
         self.park()
