@@ -40,7 +40,8 @@ Without that marker (a self-run core) the core keeps its own sign-ins in this co
 ones ("Use", the account in use marked) and a "Saved" row's "Forget" menu (never the account in use), and a
 "Use" pick is made at once, no restart: the current sign-in is saved first, the saved one is written into
 the folder's Claude Code Keychain item and verified, and `.claude.json` `oauthAccount` takes its identity.
-Running sessions pick it up on their next request. A folder with a `.credentials.json` is refused, untouched.
+Running sessions pick it up on their next request; the pool's move is started as after a desktop switch.
+A folder with a `.credentials.json`, or with no Claude Code Keychain item, is refused, untouched.
 
 "Add another account" never signs in from chat: it points the owner to Settings → Connections →
 the Sutando core's row → "Switch account", where the sign-in terminal takes the code in the app's
@@ -659,6 +660,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     if cur.get("local"):
         _, _, left = listed(cur, others, signed_out)
         more = (" " + signins.CREDENTIALS_BLOCK) if cur.get("blocked") else (LOCAL_PICK if others else LOCAL_NONE)
+        more += f" {cur['note']}" if cur.get("note") else ""
         if left:
             more += f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here."
     elif cur["runtime"] == "codex" or cur.get("remote"):
@@ -776,9 +778,9 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
     elif cdir is not None:
         # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
-        signins.save_current(ws, cdir)
+        _, note = signins.save_current(ws, cdir)
         every = signins.saved(ws, cdir)
-        cur = dict(cur, local=True, key=signins.current_key(cdir), blocked=signins.blocked(cdir))
+        cur = dict(cur, local=True, key=signins.current_key(cdir), blocked=signins.blocked(cdir), note=note)
     else:
         every = saved(store, cur["key"])
     others = [s for s in every if not s["current"]]
@@ -972,7 +974,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if runtime() != "codex":
         cdir = claude_core_dir()
         if not core_consumer(cdir):
-            return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now)
+            return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now, popen=popen)
         return claude_pick(ws, headers, verb, cdir, t, core=core, execute=execute, popen=popen, run=run)
     store = store_dir()
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or store is None:
@@ -1024,7 +1026,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
 # ── a self-run Claude core's pick, switched here through the Keychain ──────────────────────────────
 
 def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: float, *, core=None, execute=None,
-               now=time.time) -> int:
+               now=time.time, popen=subprocess.Popen) -> int:
     """A "Use" or "Forget" tap on a Claude core no desktop switches: done here at once, no restart, and
     its outcome posted under the card."""
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
@@ -1056,6 +1058,7 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         ok, words = signins.switch(ws, cdir, key)
         if ok:
             signins.save_current(ws, cdir)
+            words += WORKERS_FOLLOW if start_moves(ws, popen) is not None else ""
         outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \
             ("Switched" if ok else "Not switched")
     if not ok:

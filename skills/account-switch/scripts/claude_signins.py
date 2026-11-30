@@ -8,7 +8,13 @@ needs no restart. Each saved sign-in (the item's `claudeAiOauth` object only) is
 item of its own, service SAVED_SERVICE, account its key: account_digest of the non-secret
 `oauthAccount` identity (src/claude_account.py), 16 hex that name no account. The index
 `<workspace>/state/claude-signins.json` (0600) holds per key the label ("email · organisation") and that
-identity, never a token.
+identity, never a token, and a 16-hex fingerprint of each refresh token it has saved.
+
+A token is filed under the account `.claude.json` names only when that is proven: never when its
+fingerprint is another saved account's (settings rewritten, or a switch cut off between the item and the
+settings), and a token new to an account already saved only once the folder was settled on that account
+for SETTLE_S after a switch (a late refresh write-back of the previous account). Otherwise nothing is
+saved and the card says so.
 
 Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
@@ -18,6 +24,7 @@ written to a file, a log or an output; nothing here prints. `.credentials.json` 
 from __future__ import annotations
 
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -43,6 +50,9 @@ TIMEOUT_S = 20
 LINE_MAX = 4000
 _SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
 ADOPT = "Sessions move on their next request, within about a minute."
+# After a switch, a token this folder has not seen may be the previous account's late refresh write-back.
+SETTLE_S = 600
+FP_KEPT = 8
 CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, which stops its sessions from picking "
                      "up a switch, so I can't switch it here. Switch the account in Settings instead.")
 
@@ -53,6 +63,10 @@ class KeychainError(Exception):
 
 class Unwritable(KeychainError):
     """Refused before `security` was asked: nothing was written."""
+
+
+class Unproven(Exception):
+    """The token in the folder is not proven to be the account its settings name; nothing was saved."""
 
 
 # ── the Keychain, through the `security` command ──────────────────────────────────────────────────
@@ -101,20 +115,33 @@ def _delete(service: str, account: str) -> None:
 
 # ── the index (non-secret) ────────────────────────────────────────────────────────────────────────
 
-def _index(ws: Path) -> dict:
+def _load(ws: Path) -> tuple:
+    """(accounts, bound): the saved entries, and which account the folder was last proven or switched to."""
     try:
         data = json.loads(ws.joinpath(*INDEX).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    accounts = data.get("accounts") if isinstance(data, dict) else None
-    return {k: v for k, v in (accounts or {}).items()
-            if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
-            and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    accounts, bound = data.get("accounts"), data.get("bound")
+    accounts = {k: v for k, v in accounts.items()
+                if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
+                and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
+    return accounts, (bound if isinstance(bound, dict) else {})
 
 
-def _write_index(ws: Path, accounts: dict) -> None:
+def _index(ws: Path) -> dict:
+    return _load(ws)[0]
+
+
+def _write_index(ws: Path, accounts: dict, bound: Optional[dict] = None) -> None:
     from local_record import write_whole
-    write_whole(ws.joinpath(*INDEX), {"v": 1, "accounts": accounts})
+    write_whole(ws.joinpath(*INDEX), {"v": 1, "accounts": accounts,
+                                      "bound": _load(ws)[1] if bound is None else bound})
+
+
+def _fp(oauth: dict) -> str:
+    """A non-reversible 16-hex fingerprint of a sign-in's refresh token, to recognise it again; never the token."""
+    return hashlib.sha256(b"sutando-claude-signin|" + oauth["refreshToken"].encode("utf-8")).hexdigest()[:16]
 
 
 def _locked(ws: Path):
@@ -180,40 +207,55 @@ def _live_blob(cdir: Path) -> Optional[str]:
 
 
 def _save(ws: Path, cdir: Path, blob: Optional[str]) -> Optional[str]:
-    """Save the sign-in in `blob` under the folder's identity; its key, None when it is not one to save."""
+    """Save the sign-in in `blob` under the folder's identity; its key, None when it is not one to save.
+    Unproven when the token is not proven to be that account's (see _proof)."""
     acct = _identity(oauth_account(str(cdir)))
     key = account_digest(acct)
     oauth = _oauth_of(blob)
     if not key or oauth is None:
         return None
+    accounts, bound = _load(ws)
+    fp = _proof(accounts, bound, key, label_of(acct), _fp(oauth))
     secret = json.dumps(oauth, separators=(",", ":"), sort_keys=True)
     if _read(SAVED_SERVICE, key) != secret:
         _write(SAVED_SERVICE, key, secret)
-    accounts = _index(ws)
-    accounts[key] = {"label": label_of(acct), "account": acct, "at": int(time.time())}
-    _write_index(ws, accounts)
+    fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
+    accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time())}
+    _write_index(ws, accounts, dict(bound, key=key))
     return key
 
 
-def save_current(ws: Path, cdir: Optional[Path]) -> Optional[str]:
-    """Save the folder's current sign-in; its key, None when there is none to save or it could not be."""
+def _proof(accounts: dict, bound: dict, key: str, label: str, fp: str) -> str:
+    """`fp` when the token may be filed under `key`; Unproven when it is another saved account's, or
+    when it is new to an account already saved and the folder was not settled on that account."""
+    owner = next((k for k, v in accounts.items() if fp in (v.get("fps") or [])), None)
+    if owner is not None and owner != key:
+        raise Unproven(f"the sign-in in use is {accounts[owner]['label']}'s, but the folder's settings name {label}")
+    settled = bound.get("key") == key and time.time() - float(bound.get("switched_at") or 0) >= SETTLE_S
+    if owner is None and key in accounts and not settled:
+        raise Unproven(f"I can't yet confirm the sign-in in use is {label}'s")
+    return fp
+
+
+def save_current(ws: Path, cdir: Optional[Path]) -> tuple:
+    """(key, note): the folder's current sign-in saved under its key (None when there is none to save
+    or it could not be), and a sentence for the card when it was not saved because it is not proven."""
     if cdir is None or blocked(cdir) or not current_key(cdir):
-        return None
+        return None, ""
     try:
         with _locked(ws):
-            return _save(ws, cdir, _live_blob(cdir))
+            return _save(ws, cdir, _live_blob(cdir)), ""
+    except Unproven as e:
+        return None, f"I didn't save the sign-in in use: {e}. Your saved copy is kept as it was."
     except (KeychainError, OSError):
-        return None
+        return None, ""
 
 
 def _put_identity(cdir: Path, acct: dict) -> None:
     """`oauthAccount` in the folder's `.claude.json`, the rest of it kept, replaced whole in one rename."""
     from local_record import write_text_whole
     path = Path(os.path.realpath(cdir / ".claude.json"))
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        data = {}
+    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("not an object")
     data["oauthAccount"] = acct
@@ -246,11 +288,17 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed."
     try:
         before = _live_blob(cdir)
-        if before is not None and _save(ws, cdir, before) is None:
+        if before is None:
+            return False, (f"Couldn't switch to {label}: this core's folder has no Claude Code sign-in in the "
+                           "Keychain for me to replace, so its sessions may not read one there. Nothing changed.")
+        if _save(ws, cdir, before) is None:
             return False, (f"Couldn't switch to {label}: the current sign-in is not one I can save to switch "
                            "back to, so I left it in place. Nothing changed.")
-        base = _parsed(before) or {}
+        base = _parsed(before)
         account = _account_attr(service)
+    except Unproven as e:
+        return False, (f"Couldn't switch to {label}: {e}, so I didn't save it to switch back to. Nothing changed. "
+                       "Try again in a few minutes.")
     except KeychainError as e:
         return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
@@ -266,18 +314,16 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return False, _undo(service, account, before, f"Couldn't switch to {label}: the folder's settings could not be "
                                                       f"updated ({type(e).__name__}).")
     try:
-        _write_index(ws, {**_index(ws), key: dict(entry, at=int(time.time()))})
+        _write_index(ws, {**_index(ws), key: dict(entry, at=int(time.time()))},
+                     {"key": key, "switched_at": int(time.time())})
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}"
 
 
-def _undo(service: str, account: str, before: Optional[str], words: str) -> str:
+def _undo(service: str, account: str, before: str, words: str) -> str:
     try:
-        if before is None:
-            _delete(service, account)
-        else:
-            _write(service, account, before)
+        _write(service, account, before)
     except KeychainError:
         return words + " The previous sign-in could not be put back; ask me for the account card to check."
     return words + " Nothing changed."

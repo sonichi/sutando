@@ -69,11 +69,20 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   with "Use" on the previous account), the saved one replaces `claudeAiOauth` in the folder's item (the
   rest of the item kept) and is read back, then `.claude.json` `oauthAccount` takes the saved identity
   (written whole). A failure puts the previous item back. Answer: "Switched to <label>. Sessions move on
-  their next request, within about a minute." Running sessions (workers sharing the folder included)
-  re-read the item within about 30 s; nothing is restarted and the pool's move is not started.
+  their next request, within about a minute." Running sessions re-read the item within about 30 s; the
+  core is not restarted. The pool's move (`pool_account_move.py follow`) is started as after a desktop
+  switch, and the answer then adds its one sentence about the workers.
+- **Saved only when proven.** A token is filed under the account `.claude.json` names only when it is
+  proven to be that account's: the index keeps a fingerprint (16 hex of a hash) of each refresh token
+  saved. A token whose fingerprint is another saved account's (settings rewritten by Claude Code, a switch
+  cut off between the item and the settings) is never saved, and a token new to an account already saved
+  is saved only once the folder has been on that account for 10 minutes after a switch (a late refresh
+  write-back of the previous account). Otherwise the card says "I didn't save the sign-in in use: … Your
+  saved copy is kept as it was.", and a "Use" refuses to switch away until it can save the current one.
 - **Refused** when `<folder>/.credentials.json` exists (sessions read that file, not the Keychain, so a
-  switch would not reach them); the card says so, and that file is never read or changed. A record too
-  large for one `security -i` line is refused too, nothing changed.
+  switch would not reach them); the card says so, and that file is never read or changed. Refused too
+  when the folder has no Claude Code Keychain item (none is created), and when a record is too large for
+  one `security -i` line; nothing changed.
 - **Forget.** A third row, "Saved", has a "Forget" menu of the saved accounts other than the one in use;
   each asks to confirm, then deletes that account's Keychain item and index entry.
 
