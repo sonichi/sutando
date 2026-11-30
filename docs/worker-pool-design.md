@@ -396,12 +396,30 @@ deduplicates the login request onto it; cleanup closes it after the pane recover
 not merely because its older card type differs. Other legacy acknowledgments keep
 their existing behavior. No login warning restarts or types into a worker session.
 
-**One exception: a sign-in to another account.** A usage limit belongs to the account,
-and a new sign-in does not change a session already parked on the old account's limit:
-its menu or banner stays until something types into it. So a Claude seat that is held
-on a limit under one account, while its Claude folder is signed in to another, is
-restarted into its own session with its owed work kept, and its card closes when the
-restarted pane is idle. Nothing else restarts a wedged live session.
+**One exception: a sign-in to another account.** A usage limit belongs to the account.
+Claude Code (2.1.332) picks up a sign-in another session made in the same folder by
+itself, on its next request, unless the folder holds a stored sign-in file
+(`.credentials.json`). A session parked at the limit sends no request of its own: the
+sign-in change stops its automatic continue ("Automatic continue stopped · your login
+changed or ended · send a prompt to continue"), and the next prompt it gets runs on the
+new sign-in. So a Claude seat held on a limit when its folder's sign-in switches is sent
+one `continue` through the pool's guarded sender (`pane_gate.deliver`, i.e.
+`scripts/tmux-send-line.sh --refuse-if-pending --require-stopped`: under its send lock the
+pane must still wait on the limit alone or show the CLI's stopped-continue line, at an empty
+composer), once per seat and switch (`account-move-continue.<session>.json`,
+claimed before the send, so the seat's watcher and the pass below never both type it). Only
+exit 0 counts as sent, and only an exit the sender gives before typing anything (2 to 8) is a
+refusal; after typing, the sender re-reads the pane and withholds Enter unless the composer holds
+exactly the line on a pane still stopped (exit 9), and any later failure is 125. An outcome nobody
+confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did not finish) keeps
+its claim, is never typed again, and the card says continue may not have gone
+through while the seat still shows its limit. Claude Code's usage-limit menu takes no typed
+line: nothing is typed and the card says to choose an option on its usage-limit card.
+Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). A session is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. It is not restarted. Only when the seat's folder
+holds a stored sign-in file, which keeps sessions on the old sign-in, is it restarted
+into its own session with its owed work kept (below), and its card closes when the
+restarted pane is idle. The file is only checked for (`os.path.lexists`); nothing opens,
+moves or removes it. Nothing else restarts a wedged live session.
 
 - Each Claude run that starts records the account it launched under, for its seat only
   (`core-launch-account.<session>.json`: a digest of the account and the folder it
@@ -412,6 +430,10 @@ restarted pane is idle. Nothing else restarts a wedged live session.
 - The seat's input watcher compares it with the folder's sign-in on each pass while
   the seat stands at a limit screen, and starts the command the pool injected,
   `pool_manage.py retry <worker> --parked-only`. The core's own monitor never does.
+- With no stored sign-in file in the seat's folder, that command types `continue` as
+  above, when the pane still waits on the limit (or shows the CLI's stopped-continue
+  line at an idle prompt) and the composer is empty; a refused send is tried again on
+  the watcher's next try. The rest of this list is the restart fallback.
 - That command re-checks under the pool's lock, right before the kill: the pool is
   not suspended, the owner has not stopped or retired the worker, the hold's
   account still differs from the sign-in, and the pane
@@ -435,12 +457,32 @@ under a banner left from a finished turn has no hold and is not restarted: it is
 blocked until a turn is refused. Codex seats are out of scope.
 
 **A second exception: the owner's account switch moves every session on the shared
-folder** (owner decision, 2026-11-30). A running Claude Code session keeps the sign-in
-it started with, so after the core's folder is signed in to another account, a worker
-launched from that folder keeps spending the old account until it restarts. The pool's
-pass (`pool_account_move.py`, run by every sweep and, for 45 minutes after a switch
-the account card made, once a minute) compares each session's launch record with the
-folder's sign-in now and moves a worker on the old account with
+folder** (owner decision, 2026-11-30). After the core's folder is signed in to another
+account, the pool's pass (`pool_account_move.py`, run by every sweep and, for 45 minutes
+after a switch the account card made, once a minute) compares each session's launch
+record with the folder's sign-in now.
+
+With no stored sign-in file in the core's folder (the usual case), nothing is
+restarted: every session there picks up the new sign-in from its next request, within
+about 30 seconds of the sign-in. A worker that is stopped at its usage limit is sent
+`continue` once per switch, as in the exception above (the same record, so
+it is sent once whichever path gets there first). The card says per session "will use
+the new account from its next request", "sent continue (was stopped at its limit)", or,
+when the send was refused (a draft in its composer, the CLI's limit menu), "stopped at
+its limit; continue not sent yet", tried again on the next pass. It offers no Move now.
+"On the new account ✓" needs evidence: a launch on the new account since the switch. A
+session that adopted the sign-in in place keeps its old launch record, so the card never
+claims it; there is one card per switch, a card the next switch finds open is withdrawn,
+and it closes once nothing is left to send (or after 24 hours) and is not raised again for
+that switch (`account-move-adopted.json`); a session that stops later is still sent its one. The core is not restarted either: its
+own monitor types it one `continue` when it is stopped at its limit
+(`docs/core-recovery-record.md`, "A sign-in to another account while the core waits on
+its limit").
+
+With a stored sign-in file there, sessions keep the old sign-in until about five minutes
+before its token expires, so the pass falls back to restarting, and the card says why
+("A stored sign-in file stops sessions picking up the new account by themselves; they
+restart instead."). A worker on the old account is moved with
 `pool_manage.py retry <worker> --account-move safe`: the same conversation resumed,
 owed work kept. This restarts a live session that is not wedged, deliberately:
 
@@ -474,7 +516,7 @@ owed work kept. This restarts a live session that is not wedged, deliberately:
   between, background work appeared) puts the row back to its waiting reason and is not
   a spent try. At most 3 restarts that ran (or never reported) are asked per worker and
   account, 10 minutes apart; after that the card keeps "Move now".
-- One HITL card per new account names every session on the folder: "on the new
+- One HITL card per new account names every session on the folder (both modes): "on the new
   account ✓" only once that session's launch record says so; otherwise waiting (and
   why), restarting, or still on the old account until it restarts. Each change is a
   new revision of that one card, which the projector edits in place. One DM reminder
@@ -490,7 +532,10 @@ before launch accounts were recorded is never moved and the card says so. A core
 no desktop account store can only move onto whatever account the folder is signed in
 to now; nothing here stores or copies a sign-in. Until it has moved, the worker's status
 line names the account it launched on and "restart to use <new>" (or "previous account ·
-restart to switch"), never the folder's new account.
+restart to switch"), never the folder's new account. The adoption relies on Claude Code's
+behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
+otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
+next task.
 
 A card decision repeats on each tick until the card is actually created, so one
 unreadable capture delays it by a tick rather than suppressing it. The clocks are

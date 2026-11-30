@@ -166,6 +166,28 @@ posts no other, and no action asks again until the state changes. While the moni
 cards, a paused seat or live core gets no text notice too: the card is the incident's one
 surface. A relaunch-hold card whose retry time moves is edited in place.
 
+**A sign-in to another account while the core waits on its limit.** Claude Code picks up a sign-in
+another session made in the same folder on its next request, unless the folder holds a stored
+sign-in file (`.credentials.json`, only checked for, never opened). A core parked at its limit sends
+no request of its own (the change stops its automatic continue), so its monitor types one `continue`
+into its pane through the one guarded sender (`scripts/tmux-send-line.sh --refuse-if-pending
+--require-stopped`, which re-reads the pane under its send lock and types the line and Enter only into
+an empty composer that still waits on the limit or shows the stopped line): only when the pane
+waits on the limit alone at an empty composer (`pane_gate.limit_holds`) or shows the CLI's "Automatic
+continue stopped · your login changed or ended" line at one (`pane_gate.stopped_by_sign_in`), the
+folder's sign-in has switched, and no continue was sent for that switch yet
+(`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
+send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. After typing the line the sender reads the pane once more and presses
+Enter only onto exactly that line on a pane that still waits on the limit or shows the stopped line
+(else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. Only an exit the
+sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
+other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
+tells the owner once in the DM that it couldn't confirm the core received `continue` and to send
+the core a message if it still shows its limit. Only a confirmed send is reported as answered.
+The limit menu takes no typed line, so a core on it is left to its usage-limit card. The core is never restarted for it. With a
+stored sign-in file nothing is typed: the core's own switch path applies. A passive monitor
+(`--no-auto-answer`) and a worker seat's monitor never type it (the worker pool sends a seat its own).
+
 **One message per limit episode.** A usage-limit card (the monitor's card for a session at a
 limit screen, core or worker seat) is one message for as long as the limit stands on the pane. A
 tap that does not end the episode never closes it: Refresh options, a refused or failed action, a
