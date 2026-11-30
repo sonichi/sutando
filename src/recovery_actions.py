@@ -75,14 +75,12 @@ _READ = object()
 
 
 def current_model(workspace: Path, launch_model=_READ) -> Optional[str]:
-    """The model the core was last switched to (state/model-switch.json), else the launch's
-    (`launch_model` when the caller already read it)."""
-    try:
-        data = json.loads(status_read_path("model-switch.json", Path(workspace)).read_text())
-        if isinstance(data, dict) and data.get("model"):
-            return str(data["model"])
-    except (OSError, ValueError):
-        pass
+    """The model the core runs (core_session_model.in_use): its session's own report, else the
+    launch's (`launch_model` when the caller already read it)."""
+    import core_session_model
+    seen = core_session_model.observed(Path(workspace))
+    if seen:
+        return seen
     if launch_model is not _READ:
         return launch_model
     try:

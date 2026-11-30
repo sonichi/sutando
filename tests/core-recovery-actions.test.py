@@ -206,7 +206,9 @@ class CardButtons(Base):
         self.assertNotIn("Another account", req.message, "the card names no button it does not carry")
 
     def test_switch_buttons_skip_the_model_in_use_and_codex_offers_the_runtime_instead(self):
-        (self.ws / "state" / "model-switch.json").write_text(json.dumps({"model": "claude-sonnet-5[1m]"}))
+        import core_session_model
+        core_session_model.record_statusline(self.ws, {"model": {"id": "claude-sonnet-5[1m]"}},
+                                             env={"SUTANDO_CORE_SESSION": "1"})
         ids = [a.id for a in self.card().actions]
         self.assertNotIn(sw(self.ws, "sonnet-5-1m-context"), ids)
         self.assertIn(sw(self.ws, "opus-5-5"), ids)

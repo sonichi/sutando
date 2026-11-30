@@ -27,6 +27,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 import core_limit_hold
 import core_recovery_state
+import core_session_model
 import recovery_actions
 import runtime_models
 import runtime_profile as rp
@@ -428,6 +429,119 @@ class Gather(unittest.TestCase):
         self.assertIsNotNone(rp.coerce(big))
         with mock.patch.object(rp, "gather", return_value=big):
             self.assertIsNone(rp.read(self.ws))
+
+
+CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
+WORKER_ENV = {"SUTANDO_CORE_SESSION": "", "SUTANDO_WORKER_ID": "w1", "SUTANDO_INSTANCE_ID": "w1"}
+
+
+def status_line(model_id, shown="Opus 5.5"):
+    return {"model": {"id": model_id, "display_name": shown}}
+
+
+class SelfRunCore(unittest.TestCase):
+    """A core started from a checkout: no model list was ever read, the account names no plan, and
+    pool workers share its sign-in and its settings. Its own session's report names the model."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name) / "ws"
+        self.cfg = Path(tmp.name) / "cfg"
+        (self.ws / "state").mkdir(parents=True)
+        self.cfg.mkdir()
+        p = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.now = time.time()
+        self.write("core-runtime.json", {"runtime": "claude", "session": "s", "started_at": self.now - 600})
+        self.settings("sonnet")
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com"}}))
+        self.digest = core_limit_hold.account_fingerprint(str(self.cfg))
+
+    def write(self, name, data):
+        (self.ws / "state" / name).write_text(json.dumps(data))
+
+    def settings(self, model):
+        (self.cfg / "settings.json").write_text(json.dumps({"model": model} if model else {}))
+
+    def report(self, model_id, env=CORE_ENV, ago=30, shown="Opus 5.5"):
+        return core_session_model.record_statusline(self.ws, status_line(model_id, shown), env=env,
+                                                    now=self.now - ago)
+
+    def shared_quota(self, model_id):
+        """The status line record of the core's sign-in, last refreshed by another session on it."""
+        self.write("quota-state.json", {"source": "statusline", "account": self.digest,
+                                        "last_request": {"model": model_id},
+                                        "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))})
+
+    def test_no_model_list_still_sends_the_model_with_no_switches(self):
+        self.assertFalse((self.ws / "state" / "runtime-models.claude.json").exists())
+        self.assertTrue(self.report("claude-opus-5-5"))
+        got = rp.read(self.ws, self.now)
+        self.assertEqual(got["model"], {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "runtime": "claude"})
+        self.assertEqual((got["switch_options"], got["plan"], got["workers"]), ([], None, []))
+        self.assertEqual(rp.coerce(got), got)
+        text = json.dumps(got)
+        for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
+            self.assertNotIn(private, text)
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+
+    def test_the_sessions_model_wins_over_settings_and_the_switch_record(self):
+        """Settings were rewritten by another session's switch; the record is older still."""
+        self.write("model-switch.json", {"model": "haiku", "accepted": True, "ts": "2026-01-01T00:00:00Z"})
+        self.report("claude-opus-5-5")
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["id"], "claude-opus-5-5")
+        self.assertEqual(recovery_actions.current_model(self.ws), "claude-opus-5-5")
+
+    def test_a_switch_record_older_than_a_settings_change_does_not_name_the_model(self):
+        self.write("model-switch.json", {"model": "opus", "accepted": True, "ts": "2026-01-01T00:00:00Z"})
+        runtime_models.record(self.ws, "claude", runtime_models.parse_picker(PICKER, "claude"))
+        self.assertEqual(core_session_model.in_use(self.ws), {"model": "sonnet", "source": "settings"})
+        self.assertEqual(recovery_actions.current_model(self.ws), "sonnet")
+        self.assertIn("Sonnet", rp.read(self.ws, self.now)["model"]["display_name"])
+
+    def test_a_workers_request_on_the_shared_quota_record_is_not_the_cores_model(self):
+        self.shared_quota("claude-haiku-4-5")
+        self.report("claude-opus-5-5")
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["id"], "claude-opus-5-5")
+
+    def test_the_shared_quota_record_alone_never_names_another_family(self):
+        self.shared_quota("claude-haiku-4-5")
+        self.assertIsNone(rp.read(self.ws, self.now), "settings say sonnet, the record a worker's haiku")
+
+    def test_only_the_cores_own_session_reports(self):
+        self.assertFalse(self.report("claude-haiku-4-5", env=WORKER_ENV))
+        self.assertFalse(self.report("claude-haiku-4-5", env={}))
+        self.assertIsNone(core_session_model.observed(self.ws))
+        self.assertTrue(self.report("claude-opus-5-5"))
+        self.assertFalse(self.report("claude-haiku-4-5", env=WORKER_ENV, ago=1))
+        self.assertEqual(core_session_model.observed(self.ws), "claude-opus-5-5")
+
+    def test_a_report_from_before_this_launch_is_not_this_sessions(self):
+        self.report("claude-opus-5-5", ago=900)
+        self.assertIsNone(core_session_model.observed(self.ws))
+        self.assertEqual(core_session_model.in_use(self.ws)["source"], "settings")
+        self.write("core-runtime.json", {"runtime": "codex", "session": "s", "started_at": 1})
+        self.assertIsNone(core_session_model.observed(self.ws), "a Codex core has no Claude session")
+
+    def test_a_report_is_kept_whole_or_not_at_all(self):
+        self.assertFalse(self.report("gpt-5.5"))
+        self.assertFalse(self.report("claude-opus; rm -rf"))
+        self.assertFalse(core_session_model.record_statusline(self.ws, None, env=CORE_ENV))
+        self.assertTrue(self.report("claude-opus-5-5", ago=100))
+        self.assertFalse(self.report("claude-opus-5-5", ago=90), "unchanged within a minute: no rewrite")
+        self.assertTrue(self.report("claude-opus-5-5", ago=20))
+        self.assertTrue(self.report("claude-sonnet-5", ago=19, shown="Sonnet 5 (1M context)"), "a change is kept at once")
+        self.assertEqual(rp.read(self.ws, self.now)["model"],
+                         {"id": "claude-sonnet-5[1m]", "display_name": "Claude Sonnet 5", "runtime": "claude"})
+        (self.ws / "state" / core_session_model.FILE).write_text("{ not json")
+        self.assertEqual(core_session_model.in_use(self.ws)["source"], "settings")
 
 
 if __name__ == "__main__":
