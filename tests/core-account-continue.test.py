@@ -121,6 +121,34 @@ class CoreContinue(unittest.TestCase):
         self.assertEqual(self.continues(), [("continue", "Enter")])
         self.assertEqual(self.restarts, [], "the core is never restarted for it")
 
+    def test_a_switch_back_to_the_launch_account_sends_one_more(self):
+        self.tick(BANNER)  # launched on A, at A's limit
+        self.sign_in("B")
+        self.tick(BANNER)
+        self.tick(BANNER)  # it moved to B and hit B's limit too: nothing more for this switch
+        self.sign_in("A")
+        self.tick(BANNER)
+        self.tick(BANNER)
+        self.assertEqual(len(self.continues()), 2, "A to B, then B back to A")
+
+    def test_switching_back_and_forth_sends_one_per_switch(self):
+        self.tick(BANNER)
+        for which in ("B", "A", "B"):
+            self.sign_in(which)
+            self.tick(BANNER)
+            self.tick(BANNER)
+        self.assertEqual(len(self.continues()), 3)
+        self.assertEqual(self.restarts, [])
+
+    def test_a_switch_while_the_core_works_is_still_counted(self):
+        self.tick(IDLE)
+        self.sign_in("B")
+        self.tick(WORKING)  # seen while it works; it hits the limit later
+        self.sign_in("A")
+        self.tick(WORKING)
+        self.tick(LOGIN_STOPPED)
+        self.assertEqual(len(self.continues()), 1)
+
     def test_a_core_whose_automatic_continue_the_change_stopped_is_sent_continue(self):
         self.sign_in("B")
         self.tick(LOGIN_STOPPED)
@@ -207,6 +235,24 @@ class CoreContinue(unittest.TestCase):
         with mock.patch.object(clh, "status_read_path", side_effect=second_read_fails):
             self.tick(BANNER)
         self.assertEqual(len(self.continues()), 1, "a torn record reads as none, and a failed give-back is quiet")
+
+    def test_the_switch_record_and_the_claim_read_failures(self):
+        with mock.patch.object(clh, "launch_folder", side_effect=RuntimeError):
+            self.assertIsNone(clh.observe_session_switch(self.ws))
+        self.sign_in("B")
+        (self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).write_text("{ torn")
+        self.assertTrue(clh.claim_account_continue(self.ws, stopped_line=True), "a torn record reads as none")
+        self.assertIsNone(clh.claim_account_continue(self.ws, stopped_line=True), "once per switch")
+        self.assertFalse(clh.switch_due(None))
+        self.sign_in("C")
+        real = clh.write_status
+
+        def claim_fails(name, *a, **k):
+            if name == clh.ACCOUNT_CONTINUE_FILE:
+                raise OSError("disk full")
+            return real(name, *a, **k)
+        with mock.patch.object(clh, "write_status", side_effect=claim_fails):
+            self.assertIsNone(clh.claim_account_continue(self.ws, stopped_line=True), "an unkept claim types nothing")
 
     def test_the_stopped_continue_reading(self):
         self.assertTrue(pane_gate.stopped_by_sign_in(LOGIN_STOPPED))

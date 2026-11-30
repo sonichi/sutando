@@ -165,16 +165,18 @@ def continued_for(workspace, wid: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def continue_parked(workspace, repo, wid: str, to: str, *, runner=subprocess.run, now=None) -> dict:
-    """Type "continue" into worker `wid`'s pane, stopped at its usage limit, at most once for sign-in `to`,
-    through the pool's guarded sender (refused on a typed draft; on the wait banner, also once the pane
-    no longer waits on the limit). {"result": sent|already|not-stopped|refused, "why"}."""
+def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.run, now=None,
+                    fresh: bool = True) -> dict:
+    """Type "continue" into worker `wid`'s pane, stopped at its usage limit, at most once for switch `key`
+    (core_limit_hold.observe_switch), through the pool's guarded sender (refused on a typed draft; on the
+    wait banner, also once the pane no longer waits on the limit). A banner alone counts only while the
+    switch is `fresh`; the CLI's stopped-continue line always. {"result": sent|already|not-stopped|refused}."""
     import core_limit_hold as clh
-    if not to:
+    if not key:
         return {"result": "refused", "why": "the account could not be read"}
     name = clh._seat_file(CONTINUE_FILE, wi.tmux_session_name(wid))
     with _seat_lock(workspace, name):
-        if continued_for(workspace, wid).get("to") == to:
+        if continued_for(workspace, wid).get("key") == key:
             return {"result": "already"}
         if rem.suspension(workspace) or sup.is_paused(workspace, wid):
             return {"result": "refused", "why": "the pool is suspended or the worker is stopped"}
@@ -182,11 +184,11 @@ def continue_parked(workspace, repo, wid: str, to: str, *, runner=subprocess.run
         if not socket:
             return {"result": "refused", "why": "it has no open run"}
         how = stopped_at_limit(capture(socket, session, runner))
-        if not how:
+        if not how or (how == "limit" and not fresh):
             return {"result": "not-stopped"}
         before = continued_for(workspace, wid)
         try:  # claimed before the send, so a record that cannot be kept never lets it go twice
-            clh.write_status(name, {"to": to, "at": time.time() if now is None else now},
+            clh.write_status(name, {"key": key, "at": time.time() if now is None else now},
                              workspace=Path(workspace))
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
@@ -290,18 +292,20 @@ def _workers(workspace) -> dict:
 
 
 def look(workspace, to: str, runner=subprocess.run) -> dict:
-    """{"core": status, "workers": {wid: {status, label, why, detail, stopped}}} for the sessions on the
-    core's folder (`stopped`: at its usage limit, see stopped_at_limit). Read only."""
+    """{"core": status, "core_at": its launch time, "workers": {wid: {status, label, why, detail, stopped,
+    launched_at}}} for the sessions on the core's folder (`stopped`: stopped_at_limit). Read only."""
     import core_limit_hold as clh
     core = clh.running_account(workspace) or UNKNOWN if core_runs_claude() else None
-    out = {"core": core if core in (None, UNKNOWN) else ON_NEW if core == to else OLD, "workers": {}}
+    out = {"core": core if core in (None, UNKNOWN) else ON_NEW if core == to else OLD, "workers": {},
+           "core_at": clh._launch_record(workspace).get("at")}
     for wid, row in sorted(_workers(workspace).items()):
         if (row.get("runtime") or "claude") != "claude" or row.get("state") == "retired":
             continue
         socket, session = sup._open_tmux(workspace, wid)
         if not shares_folder(workspace, wid, session):
             continue
-        entry = {"label": sup.pr.display_label(row, wid)[:LABEL_MAX], "why": "", "detail": ""}
+        entry = {"label": sup.pr.display_label(row, wid)[:LABEL_MAX], "why": "", "detail": "", "stopped": "",
+                 "launched_at": clh._launch_record(workspace, session).get("at")}
         launched = clh.running_account(workspace, session)
         state = rem.sw.session_state(session, socket, runner=runner) if socket else "absent"
         if sup.is_paused(workspace, wid) or state == "absent":
@@ -313,10 +317,14 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
         elif state != "exists":  # tmux could not answer: it may be running, so it waits
             entry.update(status=OLD, why=UNREAD)
         else:
+            entry["status"] = OLD
+        if entry["status"] in (UNKNOWN, ON_NEW, OLD) and state == "exists":
             text = capture(socket, session, runner)
-            why, detail = unsafe(text, workspace=workspace, socket=socket, session=session,
-                                 watcher=lambda: watcher_is_monitor(workspace, wid, socket, session, runner))
-            entry.update(status=OLD, why=why, detail=detail, stopped=bool(stopped_at_limit(text)))
+            entry["stopped"] = stopped_at_limit(text)
+            if entry["status"] == OLD:
+                why, detail = unsafe(text, workspace=workspace, socket=socket, session=session,
+                                     watcher=lambda: watcher_is_monitor(workspace, wid, socket, session, runner))
+                entry.update(why=why, detail=detail)
         out["workers"][wid] = entry
     return out
 
@@ -395,12 +403,13 @@ def settled(state: dict) -> bool:
                                         for w in state["workers"].values())
 
 
-def _card(manager, to: str):
-    """(the open card for `to`, the open cards for any other account)."""
+def _card(manager, to: str, switch=None):
+    """(the open card for `to` (and for `switch` when given), the open cards for any other)."""
     mine, others = None, []
     for r in manager.active():
         if (r.subject or {}).get("source") == SOURCE:
-            if (r.subject or {}).get("to") == to and mine is None:
+            subj = r.subject or {}
+            if subj.get("to") == to and subj.get("switch") == switch and mine is None:
                 mine = r
             else:
                 others.append(r)
@@ -493,35 +502,43 @@ def _remind(workspace, waiting: list) -> bool:
 
 
 def _adopted(workspace) -> str:
-    """The account whose adoption card already closed, "" when none."""
+    """The switch whose adoption card already closed, "" when none."""
     import core_limit_hold as clh
     try:
         data = json.loads(clh.status_read_path(ADOPTED_FILE, Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
-    return str(data.get("to") or "") if isinstance(data, dict) else ""
+    return str(data.get("key") or "") if isinstance(data, dict) else ""
 
 
-def _adopt_pass(workspace, repo, manager, card, to: str, now: float, runner) -> dict:
-    """The pass with no stored sign-in file: nothing restarts. Each worker on the old account that is
-    stopped at its usage limit is sent continue once; the card closes once none is left to send."""
+def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
+    """The pass with no stored sign-in file: nothing restarts. For each switch of the folder's sign-in
+    (core_limit_hold.observe_switch), each worker stopped at its usage limit is sent continue once; the
+    card closes once none is left to send."""
     import core_limit_hold as clh
     from hitl.cards import choice_request
     from hitl.schema import STATUS_IN_PROGRESS
-    if card is None and _adopted(workspace) == to:
+    switch = clh.observe_switch(workspace, clh.launch_config_dir(), clh.running_account(workspace), now)
+    if not switch:
+        return {"result": "unread"}
+    key, since = switch["key"], float(switch["since"])
+    card, others = _card(manager, to, key)
+    for old in others:  # another switch since: that card's sessions are this one's now
+        _withdraw(manager, old)
+    if switch["gen"] < 1:
         return {"result": "settled", "to": to}
     seen = look(workspace, to, runner)
-    if card is None and settled(seen):
-        return {"result": "settled", "to": to}
-    subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "started": now}
+    fresh = clh.switch_due(switch, now)
+    subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
     continued = dict(subj.get("continued") or {})
     sent = []
     for wid, w in seen["workers"].items():
-        if w["status"] != OLD:
+        # On the new account only on evidence: a launch on it since the switch.
+        if w["status"] == NOT_RUNNING or (w["status"] == ON_NEW and float(w.get("launched_at") or 0) >= since):
             continued.pop(wid, None)
             continue
         if wid not in continued and w.get("stopped"):
-            out = continue_parked(workspace, repo, wid, to, runner=runner, now=now)
+            out = continue_parked(workspace, repo, wid, key, runner=runner, now=now, fresh=fresh)
             if out["result"] == "sent":
                 sent.append(wid)
             if out["result"] in ("sent", "already"):
@@ -529,13 +546,19 @@ def _adopt_pass(workspace, repo, manager, card, to: str, now: float, runner) -> 
             elif out["result"] == "refused":
                 w.update(status=STOPPED, detail=str(out.get("why") or ""))
                 continue
-        elif wid not in continued and continued_for(workspace, wid).get("to") == to:
+        elif wid not in continued and continued_for(workspace, wid).get("key") == key:
             continued[wid] = now  # the seat's own watcher sent it
-        w["status"] = CONTINUED if wid in continued else ADOPTING
-    state = {**subj, "mode": ADOPT, "core": seen["core"], "workers": seen["workers"], "continued": continued}
+        w["status"] = CONTINUED if wid in continued else UNKNOWN if w["status"] == UNKNOWN else ADOPTING
+    core = seen["core"]
+    if core == ON_NEW and float(seen.get("core_at") or 0) < since:
+        core = OLD
+    state = {**subj, "mode": ADOPT, "core": core, "workers": seen["workers"], "continued": continued}
     message, actions = render(state)
     if card is None:
-        req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",
+        # A closed card is not raised again for its switch; a session that stops later is still sent one.
+        if settled(state) or _adopted(workspace) == key:
+            return {"result": "settled", "to": to, "continued": sent}
+        req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False)
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
@@ -548,7 +571,7 @@ def _adopt_pass(workspace, repo, manager, card, to: str, now: float, runner) -> 
     if done:
         manager.resolve(card.id)
         try:
-            clh.write_status(ADOPTED_FILE, {"to": to, "at": now}, workspace=Path(workspace))
+            clh.write_status(ADOPTED_FILE, {"key": key, "at": now}, workspace=Path(workspace))
         except (OSError, ValueError):
             pass
     return {"result": "closed" if done else "updated", "to": to, "continued": sent, "hitl_id": card.id}
@@ -569,11 +592,11 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     if not to:
         return {"result": "unread"}
     manager = manager or manager_for(workspace)
+    if adopts(clh.launch_config_dir()):
+        return _adopt_pass(workspace, repo, manager, to, now, runner)
     card, others = _card(manager, to)
     for old in others:  # the folder moved on again: that card's account is not the one to move to
         _withdraw(manager, old)
-    if adopts(clh.launch_config_dir()):
-        return _adopt_pass(workspace, repo, manager, card, to, now, runner)
     seen = look(workspace, to, runner)
     if card is None and settled(seen):
         return {"result": "settled", "to": to}

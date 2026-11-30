@@ -245,12 +245,13 @@ def _account_move():
 
 def _continue_instead(workspace, repo, wid, runner) -> dict:
     """A seat whose folder lets its session pick up the new sign-in by itself is not restarted: if it
-    is stopped at its limit it is sent continue, once per account (pool_account_move.continue_parked)."""
+    is stopped at its limit it is sent continue, once per switch (pool_account_move.continue_parked)."""
     import core_limit_hold
-    to = core_limit_hold.launch_account_change(workspace, wi.tmux_session_name(wid))
-    if not to:
-        return {"result": "skipped", "why": "it is not on another account than the one signed in now"}
-    out = _account_move().continue_parked(workspace, repo, wid, to, runner=runner)
+    switch = core_limit_hold.observe_session_switch(workspace, wi.tmux_session_name(wid))
+    if not switch or switch["gen"] < 1:
+        return {"result": "skipped", "why": "its folder's sign-in has not switched"}
+    out = _account_move().continue_parked(workspace, repo, wid, switch["key"], runner=runner,
+                                          fresh=core_limit_hold.switch_due(switch))
     done = out["result"] in ("sent", "already")
     return {"result": "continued" if done else "skipped", "continue": out["result"],
             **({"why": out["why"]} if out.get("why") else {})}

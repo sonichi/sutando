@@ -402,12 +402,12 @@ itself, on its next request, unless the folder holds a stored sign-in file
 (`.credentials.json`). A session parked at the limit sends no request of its own: the
 sign-in change stops its automatic continue ("Automatic continue stopped · your login
 changed or ended · send a prompt to continue"), and the next prompt it gets runs on the
-new sign-in. So a Claude seat held on a limit under one account, while its folder is
-signed in to another, is sent one `continue` through the pool's guarded sender
-(`pane_gate.deliver`, i.e. `scripts/tmux-send-line.sh --refuse-if-pending`, with
-`--require-limit` while the wait banner shows), once per seat and account
-(`account-move-continue.<session>.json`, claimed before the send, so the seat's watcher
-and the pass below never both type it). It is not restarted. Only when the seat's folder
+new sign-in. So a Claude seat held on a limit when its folder's sign-in switches is sent
+one `continue` through the pool's guarded sender (`pane_gate.deliver`, i.e.
+`scripts/tmux-send-line.sh --refuse-if-pending`, with `--require-limit` while the wait
+banner shows), once per seat and switch (`account-move-continue.<session>.json`, claimed
+before the send, so the seat's watcher and the pass below never both type it).
+Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). A session is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. It is not restarted. Only when the seat's folder
 holds a stored sign-in file, which keeps sessions on the old sign-in, is it restarted
 into its own session with its owed work kept (below), and its card closes when the
 restarted pane is idle. The file is only checked for (`os.path.lexists`); nothing opens,
@@ -456,16 +456,17 @@ record with the folder's sign-in now.
 
 With no stored sign-in file in the core's folder (the usual case), nothing is
 restarted: every session there picks up the new sign-in from its next request, within
-about 30 seconds of the sign-in. A worker on the old launch account that is stopped at
-its usage limit is sent `continue` once, as in the exception above (the same record, so
+about 30 seconds of the sign-in. A worker that is stopped at its usage limit is sent
+`continue` once per switch, as in the exception above (the same record, so
 it is sent once whichever path gets there first). The card says per session "will use
 the new account from its next request", "sent continue (was stopped at its limit)", or,
 when the send was refused (a draft in its composer, the CLI's limit menu), "stopped at
 its limit; continue not sent yet", tried again on the next pass. It offers no Move now.
-"On the new account ✓" needs evidence: a launch record on the new account. A session
-that adopted the sign-in in place keeps its old launch record, so the card never claims
-it; it closes once nothing is left to send (or after 24 hours), and is not raised again
-for that account (`account-move-adopted.json`). The core is not restarted either: its
+"On the new account ✓" needs evidence: a launch on the new account since the switch. A
+session that adopted the sign-in in place keeps its old launch record, so the card never
+claims it; there is one card per switch, a card the next switch finds open is withdrawn,
+and it closes once nothing is left to send (or after 24 hours) and is not raised again for
+that switch (`account-move-adopted.json`); a session that stops later is still sent its one. The core is not restarted either: its
 own monitor types it one `continue` when it is stopped at its limit
 (`docs/core-recovery-record.md`, "A sign-in to another account while the core waits on
 its limit").

@@ -368,6 +368,23 @@ class NoStoredSignin(Seat):
         self.assertEqual((self.kills, self.spawned), ([], []))
 
 
+class NoStoredSigninBackAndForth(Seat):
+    STORED_SIGNIN = False
+
+    def test_a_switch_back_to_the_launch_account_sends_one_more(self):
+        self.tick(BANNER)
+        self.sign_in("B")
+        self.tick(BANNER)
+        self.sign_in("A")
+        self.tick(BANNER)
+        self.tick(BANNER, advance=clh.SEAT_RESTART_RETRY_S * 4)
+        self.assertEqual(self.typed, [(self.session, "continue")] * 2)
+        self.sign_in("B")
+        self.tick(BANNER)
+        self.assertEqual(len(self.typed), 3)
+        self.assertEqual((self.kills, self.spawned), ([], []))
+
+
 class ThePoolsOwnChecks(Seat):
     """`retry --parked-only` re-reads everything under the pool's lock, right before the kill."""
 

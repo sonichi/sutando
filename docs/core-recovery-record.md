@@ -173,9 +173,9 @@ no request of its own (the change stops its automatic continue), so its monitor 
 into its pane through the path it types its other answers with (`send_keys`): only when the pane
 waits on the limit alone at an empty composer (`pane_gate.limit_holds`) or shows the CLI's "Automatic
 continue stopped · your login changed or ended" line at one (`pane_gate.stopped_by_sign_in`), the
-folder is signed in to another account than the core launched on, and no continue was sent for that
-account yet (`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed
-before the send and given back when the send fails). The core is never restarted for it. With a
+folder's sign-in has switched, and no continue was sent for that switch yet
+(`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
+send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. The core is never restarted for it. With a
 stored sign-in file nothing is typed: the core's own switch path applies. A passive monitor
 (`--no-auto-answer`) and a worker seat's monitor never type it (the worker pool sends a seat its own).
 

@@ -229,16 +229,17 @@ CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
 
 
 def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=None):
-    """(key, account) to type into the core's own pane, else (None, None): it waits on its usage
-    limit at an empty composer (or shows the CLI's stopped-continue line) and its folder is now signed
-    in to another account its session picks up by itself, once per account
+    """(key, switch) to type into the core's own pane, else (None, None): it waits on its usage limit
+    at an empty composer (or shows the CLI's stopped-continue line) after its folder's sign-in switched
+    to an account its session picks up by itself, once per switch
     (core_limit_hold.claim_account_continue). The core is never restarted for it."""
     if not enabled or seat or runtime not in (None, "claude") or not styled:
         return None, None
-    if not (limit_holds(styled, CLAUDE) or stopped_by_sign_in(styled, CLAUDE)):
+    stopped = stopped_by_sign_in(styled, CLAUDE)
+    if not (stopped or limit_holds(styled, CLAUDE)):
         return None, None
-    to = core_limit_hold.claim_account_continue(workspace, now)
-    return (CONTINUE_AFTER_ACCOUNT_CHANGE, to) if to else (None, None)
+    key = core_limit_hold.claim_account_continue(workspace, now, stopped_line=stopped)
+    return (CONTINUE_AFTER_ACCOUNT_CHANGE, key) if key else (None, None)
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -1486,6 +1487,8 @@ def main():
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
+        if a.auto_answer and runtime in (None, "claude"):
+            core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.
         rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer)
         if rkey and send_keys(a.socket, a.session, rkey):

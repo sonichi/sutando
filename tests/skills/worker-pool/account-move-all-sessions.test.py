@@ -35,6 +35,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -233,8 +234,10 @@ class Pool(unittest.TestCase):
 
     def card(self):
         cards = [r for r in self.manager.store.all() if (r.subject or {}).get("source") == pam.SOURCE]
-        self.assertLessEqual(len(cards), 1, "one card for the switch")
-        return cards[0] if cards else None
+        switches = [(r.subject or {}).get("switch") for r in cards if (r.subject or {}).get("switch")]
+        self.assertEqual(len(set(switches)), len(switches), "one card per switch")
+        self.assertLessEqual(len([r for r in cards if not r.terminal]), 1, "one open card")
+        return max(cards, key=lambda r: (r.created_at, not r.terminal)) if cards else None
 
     def row(self, w):
         return next(ln for ln in self.card().message.splitlines() if ln.startswith(LABELS[w] + ":"))
@@ -792,6 +795,10 @@ class Adoption(Pool):
     WORKERS = {W1: "claude", W2: "claude"}
     STORED_SIGNIN = False
 
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()  # the launch records carry the real clock
+
     def continues(self, w=W1):
         return [t for t in self.typed if t[0] == self.session(w)]
 
@@ -827,6 +834,64 @@ class Adoption(Pool):
         self.sign_in("B")
         self.cycle()
         self.assertEqual(self.continues(), [(self.session(W1), "continue", ("--refuse-if-pending",))])
+
+    def test_a_switch_back_to_the_launch_account_sends_one_more(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()  # at B's limit now: nothing more for this switch
+        self.sign_in("A")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.continues()), 2, "A to B, then B back to A")
+        self.assertIn("sent continue", self.row(W1))
+        self.assertNotIn("on the new account ✓", self.card().message, "its launch on A is from before")
+
+    def test_switching_back_and_forth_sends_one_per_switch(self):
+        self.panes[self.session(W1)] = BANNER
+        for which in ("B", "A", "B"):
+            self.sign_in(which)
+            self.cycle()
+            self.cycle()
+        self.assertEqual(len(self.continues()), 3)
+        self.assertEqual((self.kills, self.spawned), ([], []))
+
+    def test_the_seat_watchers_command_after_a_switch_back(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None)  # the core's monitor saw the switch
+        out = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.sign_in("A")
+        clh.observe_session_switch(self.ws, None)
+        again = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.assertEqual((out["continue"], again["continue"]), ("sent", "sent"))
+        self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "already")
+        self.assertEqual(len(self.continues()), 2)
+
+    def test_a_banner_long_after_the_switch_is_not_its_doing(self):
+        self.sign_in("B")
+        self.cycle()  # seen; nobody parked
+        self.panes[self.session(W1)] = BANNER
+        self.cycle(advance=clh.SWITCH_FRESH_S + 1)
+        self.assertEqual(self.continues(), [])
+        self.panes[self.session(W1)] = LOGIN_STOPPED  # the CLI's own word that the switch stopped it
+        self.cycle()
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_a_card_left_open_by_one_switch_is_withdrawn_by_the_next(self):
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5  # it stays to send, so the card stays open
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        first = self.card()
+        self.assertFalse(first.terminal)
+        self.sign_in("A")
+        self.cycle()
+        self.assertTrue(self.manager.get(first.id).terminal)
+        self.assertIn("changed account again", self.manager.get(first.id).message)
+        with patch.object(clh, "observe_switch", return_value=None):
+            self.assertEqual(self.cycle()["result"], "unread")
 
     def test_a_second_switch_sends_one_more(self):
         self.panes[self.session(W1)] = BANNER
