@@ -588,6 +588,31 @@ claude_cli_resolves() {
   return 1
 }
 
+# Sets SETUP_TOKEN_PREFIX to start claude with a fresh per-launch client secret, read from a one-time
+# 0600 file (never an argv), for a launch src/claude_setup_token.py finds eligible; empty otherwise.
+resolve_claude_setup_token_env() {
+  SETUP_TOKEN_PREFIX=()
+  SETUP_TOKEN_FILE=""
+  [ -r "$REPO/src/claude_setup_token.sh" ] || return 0
+  . "$REPO/src/claude_setup_token.sh"
+  claude_drop_setup_token_client
+  # A tmux server started from inside the core holds a secret globally; no pane may inherit it.
+  case "$(tmux -S "$TMUX_SOCKET" show-environment -g CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null)" in
+    "CLAUDE_CODE_OAUTH_TOKEN=$SUTANDO_SETUP_TOKEN_CLIENT_PREFIX"*)
+      tmux -S "$TMUX_SOCKET" set-environment -g -u CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null || true ;;
+  esac
+  # Test harnesses use the host's real workspace; they must not change the launch they inspect.
+  [ "${SUTANDO_TEST_MODE:-}" != 1 ] || return 0
+  { [ -n "${PY:-}" ] && [ -f "$REPO/src/claude_setup_token.py" ]; } || return 0
+  SETUP_TOKEN_FILE="$("$PY" "$REPO/src/claude_setup_token.py" client --session "$SESSION" \
+    --config-dir "${CLAUDE_CONFIG_DIR:-}" 2>/dev/null)" || SETUP_TOKEN_FILE=""
+  [ -n "$SETUP_TOKEN_FILE" ] && [ -f "$SETUP_TOKEN_FILE" ] || { SETUP_TOKEN_FILE=""; return 0; }
+  # The pid written is claude's (exec keeps it); the proxy honours the secret only while it lives.
+  SETUP_TOKEN_PREFIX=(sh -c 'CLAUDE_CODE_OAUTH_TOKEN="$(cat "$1")"; rm -f "$1"; echo $$ > "${1%/*}/pid-$2"; export CLAUDE_CODE_OAUTH_TOKEN; shift 2; exec "$@"' \
+    sh "$SETUP_TOKEN_FILE" "$SESSION")
+  echo "  ✓ Claude signs in through the credential proxy (an account's setup token, else its sign-in)"
+}
+
 # Creates a new tmux session running claude with the fully-assembled args, then
 # polls up to ~5s for it to actually come up (a `new-session` accepting the
 # command proves tmux liked it, not that the child process is alive). Reads
@@ -596,9 +621,10 @@ claude_cli_resolves() {
 # (caller decides what that means — abort, retry, or a heal path).
 launch_claude_session() {
   claude_cli_resolves || return 1
+  resolve_claude_setup_token_env
   tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
     -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" \
-    ${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
+    ${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} ${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"} "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
     ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} \
     -- "$BOOT_PROMPT" || true
   for _ in $(seq 1 25); do

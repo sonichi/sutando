@@ -1,0 +1,82 @@
+# Run the Claude core on per-account setup tokens
+
+A browser sign-in (`/login`, `claude auth login`) has a hard time limit of about 29 days. When it is
+reached the core stops answering, its pane shows `Login reached its time limit · Please run /login`,
+and refreshing does not help. A token made with `claude setup-token` lasts about a year and is meant
+for unattended use. Because it lives that long, it is never handed to Claude Code itself: only the
+credential proxy holds it, and only an authenticated core session can make the proxy use it.
+
+Each setup token belongs to one Claude account. For whichever account the core is on, the credential
+proxy uses that account's setup token when one is stored, and that account's own sign-in when none is.
+Switching accounts (the account card, or Settings) keeps working with no restart: switch to an account
+without a token and its sign-in is used; switch back and its token is used again.
+
+macOS only, and only when the core is routed through the local credential proxy (the default). In
+direct mode (status-line quota tracking with the proxy off) setup tokens are not used, and startup
+refuses a folder whose only credential is a setup token, with a message saying why.
+
+## Store a token for an account
+
+1. Make sure the core is on the account you want (the account card says which).
+2. In a terminal on the Mac that runs the core, run `claude setup-token` and follow the link it prints.
+   It prints the token at the end.
+3. From the engine checkout, run:
+
+   ```bash
+   python3 src/claude_setup_token.py enroll
+   ```
+
+   It names the account and asks for the token at a Keychain prompt (not echoed, not on any command
+   line). It is stored as the Keychain item `CLAUDE_CODE_OAUTH_TOKEN_<account key>` (account `sutando`),
+   where the account key is the one the account switch uses. Do not paste a token into chat.
+4. After the first token on this Mac, restart the core once. Later tokens apply at once.
+
+`python3 src/claude_setup_token.py status` says whether the current account has a token; it never
+prints one. The account card says "on its setup token rather than its sign-in" for such an account.
+
+## How it works, and what is exposed
+
+- **A per-launch client secret.** Each launch of the core (or a worker sharing the core's folder),
+  routed through the local proxy, is issued a fresh random secret (32 bytes). The launcher puts it in a
+  one-time 0600 file in an owner-only directory (`<workspace>/state/claude-setup-token/`, 0700); the
+  pane reads it into `CLAUDE_CODE_OAUTH_TOKEN` for that one `claude` process, deletes the file, and
+  records the process id. It is never on a command line and never in tmux's session or global
+  environment.
+- **The proxy authenticates the caller.** It substitutes a setup token only for a secret listed in the
+  owner-only registry whose launch is still running (constant-time compare). A secret from an ended or
+  superseded launch, an unknown one, or none at all never gets a setup token: a stale or unknown secret
+  is refused with a 401 and is never forwarded upstream.
+- **Rotation.** A relaunch replaces that session's secret; the previous one stops working at once.
+  Another session (a pool worker) keeps its own.
+- **What Claude Code sees.** Only its own per-launch secret, which is useless outside this proxy and
+  that launch. In Claude Code 2.1.322 the variable is not passed to Bash tool processes (checked with a
+  tool call that ran `env`). The setup token itself is held only by the credential proxy, which reads
+  it from the Keychain asynchronously (re-read every 60 s, at once when Anthropic refuses it).
+- **Accounts.** The proxy reads the folder's account once per request, so the token sent and the
+  account its quota is recorded against always match, even during a switch.
+- **Workers on their own Claude folder** never get a secret and keep their own account.
+- `src/startup.sh` and `src/restart.sh` drop an inherited secret first, so it is never written to
+  `.credentials.json` and never reaches a relaunched or worker session.
+- The cold-start sign-in check (`src/auth_preflight.py`) accepts an account that has a setup token,
+  using the same route rule as the launcher. A folder with no account at all (never signed in) still
+  needs one sign-in, because a token is bound to an account.
+
+## Rotate or remove a token
+
+- Rotate: run `claude setup-token` again and `python3 src/claude_setup_token.py enroll` for the same
+  account. The proxy picks the new token up within 60 seconds, or on the next request if the old one
+  was revoked.
+- Remove (roll back to the browser sign-in for that account):
+
+  ```bash
+  python3 src/claude_setup_token.py remove
+  ```
+
+  When the last token is removed, restart the core so it stops being issued a client secret.
+
+## Not covered here
+
+- The desktop app runs its own `claude auth status` sign-in check before starting the core; it needs a
+  matching change to accept a setup token.
+- Interactive Claude Code may call account endpoints (profile, usage) on its own; those calls carry
+  only the client secret and may show as unavailable in `/status` or `/usage`.

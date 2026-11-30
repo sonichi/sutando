@@ -638,7 +638,10 @@ if claude_named_tmux_session_exists; then
   # occupied (e.g. a sibling drifted there) the fallback creates the core at a
   # nonzero index, and selecting a hardcoded :0 would activate the WRONG window
   # (review-caught: attach/Console then shows the gateway, not the healed core).
-  healed_idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} "${CORE_CMD[@]}")" \
+  resolve_claude_setup_token_env
+  CORE_CMD=(${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"} "${CORE_CMD[@]}")
+  healed_idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
+    ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} "${CORE_CMD[@]}")" \
     || healed_idx=""
   if [ -z "$healed_idx" ]; then
     # No window at all: a watcher left from the dead core would type into a sibling.
@@ -703,6 +706,12 @@ if ! command -v tmux > /dev/null 2>&1; then
   if ! command -v claude >/dev/null 2>&1; then
     echo "  ⚠ claude not found — not clearing the shutdown sentinel, no core can start." >&2
     exit 127
+  fi
+  resolve_claude_setup_token_env
+  if [ -n "$SETUP_TOKEN_FILE" ]; then
+    CLAUDE_CODE_OAUTH_TOKEN="$(cat "$SETUP_TOKEN_FILE")" && export CLAUDE_CODE_OAUTH_TOKEN
+    rm -f "$SETUP_TOKEN_FILE"
+    echo $$ > "${SETUP_TOKEN_FILE%/*}/pid-$SESSION"
   fi
   stash_shutdown_sentinel
   clear_shutdown_sentinel

@@ -108,6 +108,16 @@
    "canonical_for": "Codex core setup, earned-reset policy, and rollback",
    "last_verified": "2026-11-24"
   },
+  "docs/claude-setup-token.md": {
+   "title": "Claude core on per-account setup tokens",
+   "audience": [
+    "users",
+    "operators"
+   ],
+   "status": "active",
+   "canonical_for": "storing, using, rotating and removing per-account setup tokens the credential proxy signs the Claude core in with",
+   "last_verified": "2026-11-30"
+  },
   "docs/community-use-cases/README.md": {
    "title": "Community use cases",
    "audience": [
