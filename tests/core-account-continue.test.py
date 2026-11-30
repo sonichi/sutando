@@ -199,7 +199,7 @@ class CoreContinue(unittest.TestCase):
         self.assertEqual(self.calls[0], ("continue", True, True), "through the one guarded sender, both guards on")
 
     def test_an_unknown_outcome_stays_claimed_and_is_never_typed_again(self):
-        for outcome in (125, 1, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
+        for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
             with self.subTest(outcome=outcome):
                 self.setUp()
                 self.sign_in("B")
@@ -210,6 +210,9 @@ class CoreContinue(unittest.TestCase):
                 self.tick(BANNER)
                 self.assertEqual(len(self.calls), 1, "an outcome nobody confirmed is not replayed")
                 self.assertEqual(self.claim()["state"], "unknown")
+                notes = list((self.ws / "results").glob("proactive-core-account-continue-*.txt"))
+                self.assertEqual(len(notes), 1, "the owner is told once")
+                self.assertIn("could not confirm it went through", notes[0].read_text())
                 self.assertNotIn("auto_answered", json.loads(Path(self.out).read_text()),
                                  "never reported as answered without confirmation")
 
@@ -224,6 +227,7 @@ class CoreContinue(unittest.TestCase):
     def test_a_confirmed_send_is_reported_answered(self):
         self.sign_in("B")
         self.tick(BANNER)
+        self.assertEqual(list((self.ws / "results").glob("proactive-core-account-continue-*.txt")), [])
         self.assertEqual(json.loads(Path(self.out).read_text())["auto_answered"]["kind"], "account-continue")
 
     def test_nothing_is_typed_unless_the_core_is_stopped_at_its_limit_with_an_empty_composer(self):
@@ -319,10 +323,27 @@ class CoreContinue(unittest.TestCase):
 
     def test_the_send_verdicts(self):
         self.assertEqual(pane_gate.send_verdict(0), "sent")
-        for code in (1, 125, None):
-            self.assertEqual(pane_gate.send_verdict(code), "unknown")
-        for code in (2, 3, 4, 5, 6, 7, 8, 75, 124):
-            self.assertEqual(pane_gate.send_verdict(code), "refused")
+        for code in (2, 3, 4, 5, 6, 7, 8):
+            self.assertEqual(pane_gate.send_verdict(code), "refused", "refused before anything was typed")
+        for code in (1, 9, 75, 124, 125, 42, 137, -9, None):
+            self.assertEqual(pane_gate.send_verdict(code), "unknown", f"exit {code} may have typed")
+        for code in (5, 7):
+            self.assertEqual(pane_gate.send_verdict(code, "codex"), "unknown", "Codex withholds Enter after the write")
+        self.assertEqual(pane_gate.EXIT_STATUS[9], "typed-not-sent")
+
+    def test_the_post_write_reading(self):
+        typed = BANNER.replace(f"{RULE}❯ \n", f"{RULE}❯ continue\n", 1)
+        stopped_typed = LOGIN_STOPPED.replace("❯ \n", "❯ continue\n", 1)
+        self.assertTrue(pane_gate.staged_stop_holds(typed, pane_gate.CLAUDE, "continue"))
+        self.assertTrue(pane_gate.staged_stop_holds(stopped_typed, pane_gate.CLAUDE, "continue"))
+        self.assertFalse(pane_gate.staged_stop_holds(stopped_typed, pane_gate.CLAUDE, "continue", or_sign_in_stop=False))
+        wrapped = BANNER.replace(f"{RULE}❯ \n", f"{RULE}❯ please continue now\nthen stop\n", 1)
+        self.assertTrue(pane_gate.staged_stop_holds(wrapped, pane_gate.CLAUDE, "please continue nowthen stop",
+                                                    width=len("❯ please continue now")),
+                        "a line wider than the pane is read whole, and its wrapped rows go with it")
+        for pane in (BANNER, LOGIN_STOPPED.replace("❯ \n", "❯ continue more\n", 1),
+                     IDLE.replace("❯ \n", "❯ continue\n", 1), "", None):
+            self.assertFalse(pane_gate.staged_stop_holds(pane, pane_gate.CLAUDE, "continue"))
 
     def test_a_reader_that_saw_the_old_account_never_records_a_switch_back(self):
         import threading
@@ -357,8 +378,11 @@ class CoreContinue(unittest.TestCase):
 
     def test_the_senders_stopped_check_on_the_command_line(self):
         import io
+        typed = LOGIN_STOPPED.replace("❯ \n", "❯ continue\n", 1)
         for pane, flags, want in ((LOGIN_STOPPED, ["--or-sign-in-stop"], 0), (LOGIN_STOPPED, [], pane_gate.EXIT_UNSAFE),
-                                  (BANNER, [], 0), (MENU, ["--or-sign-in-stop"], pane_gate.EXIT_UNSAFE)):
+                                  (BANNER, [], 0), (MENU, ["--or-sign-in-stop"], pane_gate.EXIT_UNSAFE),
+                                  (typed, ["--or-sign-in-stop", "--staged", "continue"], 0),
+                                  (typed, ["--or-sign-in-stop", "--staged", "go"], pane_gate.EXIT_UNSAFE)):
             with mock.patch.object(sys, "stdin", io.StringIO(pane)), mock.patch.object(sys, "stderr", io.StringIO()):
                 self.assertEqual(pane_gate.main(["limit-holds", "--runtime", "claude", *flags]), want)
 

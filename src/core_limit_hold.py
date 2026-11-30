@@ -795,6 +795,9 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
 # up another session's new sign-in by itself.
 STORED_SIGNIN = ".credentials.json"
 ACCOUNT_CONTINUE_FILE = "core-account-continue.json"
+CONTINUE_UNCONFIRMED = ("After the sign-in switch I typed \"continue\" into the core, but could not confirm it "
+                        "went through, so it is not typed again. If the core still shows its usage limit, send "
+                        "it a message to resume it.")
 
 
 def stored_signin(folder) -> bool:
@@ -901,6 +904,8 @@ def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
         if isinstance(done, dict) and done.get("key") == key:
             write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
                          workspace=Path(workspace))
+            if verdict == "unknown" and done.get("state") != "unknown":
+                _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
     except (OSError, ValueError):
         pass
 
@@ -1282,11 +1287,11 @@ def _relaunch(workspace: Path, launcher: Optional[str], model: Optional[str], sw
     return ok
 
 
-def _tell_owner(workspace: Path, text: str) -> None:
+def _tell_owner(workspace: Path, text: str, name: str = "core-limit-relaunch") -> None:
     from local_record import write_text_whole
     from proactive_routing import proactive_filename
     try:
-        write_text_whole(Path(workspace) / "results" / proactive_filename(f"core-limit-relaunch-{int(time.time() * 1000)}"),
+        write_text_whole(Path(workspace) / "results" / proactive_filename(f"{name}-{int(time.time() * 1000)}"),
                          "[dm-only]\n" + text + "\n")
     except OSError:
         pass

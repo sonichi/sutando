@@ -4,7 +4,10 @@
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
 # Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
-# · 75 another sender busy · 124 send timed out and revoked · 125 send may have applied (fenced).
+# · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
+#   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
+# · 75 another sender busy · 124 send timed out and revoked (both: before the line was typed)
+# · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
 set -u -o pipefail
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
 SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=()
@@ -62,10 +65,13 @@ if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pan
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8
 fi
 [ -n "$DRY" ] && { echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0; }
+TYPED=""
 keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; local rc=$?
   [ "$rc" = 0 ] && return 0; echo "tmux-send-line: send-keys failed" >&2
+  # Once the line is in the composer, any later failure leaves it there: never a "nothing sent" exit.
+  [ -n "$TYPED" ] && exit 125
   case "$rc" in 75|124|125) exit "$rc" ;; *) exit 1 ;; esac; }
-keys -l "$LINE"
+keys -l "$LINE"; TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25
 # The lock excludes cooperating senders, not operator keystrokes: a picker or dialog
@@ -79,6 +85,14 @@ if [ "$RUNTIME" = codex ]; then
   # from before a gate/dialog appeared beneath it. Nothing may have changed below it either.
   AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — Enter withheld" >&2; exit 7; }
   if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then echo "tmux-send-line: pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}') — Enter withheld" >&2; exit 5; fi
+fi
+# Claude has no paste delay, but the lock does not exclude the operator either: re-read after the
+# write, and press Enter only onto exactly this line on a pane that still waits on the limit.
+if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
+  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || { echo "tmux-send-line: capture-pane failed after the write — Enter withheld" >&2; exit 9; }
+  if ! printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} --staged "$LINE" --width "${WIDTH:-0}" >/dev/null 2>&1; then
+    echo "tmux-send-line: pane changed after the write (composer or limit) — '$LINE' typed, Enter withheld" >&2; exit 9
+  fi
 fi
 keys Enter
 echo "sent '$LINE' to $SESSION"

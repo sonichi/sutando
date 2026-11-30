@@ -992,7 +992,7 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "already")
 
     def test_an_unconfirmed_send_is_never_typed_again_and_never_shown_as_sent(self):
-        for outcome in (125, 1, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
+        for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
             with self.subTest(outcome=outcome):
                 self.setUp()
                 self.panes[self.session(W1)] = BANNER

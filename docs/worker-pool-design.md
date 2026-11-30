@@ -408,8 +408,11 @@ one `continue` through the pool's guarded sender (`pane_gate.deliver`, i.e.
 pane must still wait on the limit alone or show the CLI's stopped-continue line, at an empty
 composer), once per seat and switch (`account-move-continue.<session>.json`,
 claimed before the send, so the seat's watcher and the pass below never both type it). Only
-exit 0 counts as sent. An outcome nobody confirmed (exit 1 or 125, or a sender that did not
-finish) keeps its claim, is never typed again, and the card says continue may not have gone
+exit 0 counts as sent, and only an exit the sender gives before typing anything (2 to 8) is a
+refusal; after typing, the sender re-reads the pane and withholds Enter unless the composer holds
+exactly the line on a pane still stopped (exit 9), and any later failure is 125. An outcome nobody
+confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did not finish) keeps
+its claim, is never typed again, and the card says continue may not have gone
 through while the seat still shows its limit. Claude Code's usage-limit menu takes no typed
 line: nothing is typed and the card says to choose an option on its usage-limit card.
 Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). A session is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. It is not restarted. Only when the seat's folder

@@ -722,6 +722,24 @@ def stopped_by_sign_in(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE)
     return bool(SIGN_IN_STOPPED.search("\n".join(_SGR.sub("", ln) for ln in live_tail(lines))))
 
 
+def staged_stop_holds(capture: Optional[str], adapter: RuntimeAdapter, staged: str,
+                      or_sign_in_stop: bool = True, width: int = 0) -> bool:
+    """After a sender typed `staged`: the composer holds exactly that text, and with it taken out the
+    pane still waits on the limit alone (or, with `or_sign_in_stop`, shows the stopped-continue line)."""
+    line = prompt_line(capture, adapter, width) if capture else None
+    if line is None or line.text != staged:
+        return False
+    rows = capture.splitlines()
+    i = max(n for n, raw in enumerate(rows) if _prompt_glyph(raw, adapter))
+    glyph = _prompt_glyph(rows[i], adapter)
+    rows[i] = rows[i][:rows[i].find(glyph) + len(glyph)] + " "
+    # A line longer than the pane wraps onto rows of its own, which go with it.
+    while width > 0 and i + 1 < len(rows) and staged and rows[i + 1].strip() and _SGR.sub("", rows[i + 1]).strip() in staged:
+        del rows[i + 1]
+    blank = "\n".join(rows)
+    return limit_holds(blank, adapter) or (or_sign_in_stop and stopped_by_sign_in(blank, adapter))
+
+
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
             runner: Callable = subprocess.run, env: Optional[dict] = None, workspace=None,
             probe=False) -> Verdict:
@@ -737,20 +755,21 @@ def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: s
 
 # tmux-send-line.sh's contract; 2 is its own argument rejection.
 EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pending", 6: "queued", 7: "unknown",
-               8: "not-limited"}
+               8: "not-limited", 9: "typed-not-sent"}
 
 
-# Exits after which the keys may have reached the pane (a send-keys step failed, or was fenced):
-# neither confirmed nor refused, so a caller never types the line again on its own.
-SEND_UNKNOWN = frozenset({1, 125})
+# The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
+# key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8}), "codex": frozenset({2, 3, 4, 6, 8})}
 
 
-def send_verdict(code: Optional[int]) -> str:
-    """"sent" for a confirmed send, "unknown" when keys may have reached the pane (or the sender did
-    not finish: `code` None), "refused" when nothing was typed."""
+def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
+    """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
+    "unknown" for every other outcome (9: typed, Enter withheld; 1, 75, 124, 125; an exit no one
+    documented; a sender that did not finish: `code` None), since keys may have reached the pane."""
     if code == 0:
         return "sent"
-    return "unknown" if code is None or code in SEND_UNKNOWN else "refused"
+    return "refused" if code in REFUSED_BEFORE_TYPING.get(runtime, frozenset()) else "unknown"
 
 
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
@@ -926,6 +945,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     lh.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     lh.add_argument("--or-sign-in-stop", action="store_true",
                     help="also accept the CLI's stopped-continue line at an empty composer")
+    lh.add_argument("--staged", default=None,
+                    help="after a write: the composer must hold exactly this text (staged_stop_holds)")
+    lh.add_argument("--width", type=int, default=0, help="pane width, to rejoin a wrapped staged line")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -1026,7 +1048,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if a.cmd == "limit-holds":
         text = _read_stdin()
-        if not (limit_holds(text, adapter) or (a.or_sign_in_stop and stopped_by_sign_in(text, adapter))):
+        if a.staged is not None:
+            held = staged_stop_holds(text, adapter, a.staged, a.or_sign_in_stop, a.width)
+        else:
+            held = limit_holds(text, adapter) or (a.or_sign_in_stop and stopped_by_sign_in(text, adapter))
+        if not held:
             print("pane_gate: the pane does not wait on a usage limit alone", file=sys.stderr)
             return EXIT_UNSAFE
         return 0
