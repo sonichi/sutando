@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from workspace_default import resolve_workspace
+
 # A conversation with no cards, as a worker is given it in place of a room: "text:<source>".
 TEXT = "text:"
 SOURCES = ("telegram", "discord", "slack", "chat", "voice")
@@ -71,7 +73,7 @@ def may_act(headers) -> dict:
     return {"ok": True, "source": source}
 
 
-def say(workspace: Path, room: str, body: str, operation_id: str = "", now=time.time) -> Optional[dict]:
+def say(workspace: Optional[Path], room: str, body: str, operation_id: str = "", now=time.time) -> Optional[dict]:
     """A post to a `text:` address, as one proactive message on that bridge; None for a room (the
     caller posts there). The answer has a room post's shape, with no event."""
     if not is_address(room):
@@ -82,7 +84,7 @@ def say(workspace: Path, room: str, body: str, operation_id: str = "", now=time.
     import result_publish
     name = proactive_routing.proactive_filename(f"switch-{int(now() * 1000)}", room[len(TEXT):])
     try:
-        result_publish.publish_text(Path(workspace) / "results" / name, body.rstrip("\n") + "\n")
+        result_publish.publish_text(Path(workspace or resolve_workspace()) / "results" / name, body.rstrip("\n") + "\n")
     except result_publish.PublishedUnconfirmed:
         pass
     except OSError as e:

@@ -337,6 +337,11 @@ class Say(Base):
         self.assertEqual(set(tc.OUTCOME_SOURCES), set(tc.SOURCES) & set(proactive_routing.PROACTIVE_DESTINATIONS),
                          "a switch starts only where its outcome can be addressed")
 
+    def test_no_workspace_given_is_the_resolved_one(self):
+        with mock.patch.object(tc, "resolve_workspace", lambda: str(self.ws)):
+            self.assertEqual(tc.say(None, TG, "words", "op")["status"], "posted")
+        self.assertEqual([f.read_text() for f in self.proactive()], ["words\n"])
+
     def test_a_room_is_never_answered_here(self):
         for room in (DM, "", "text:", "text:phone", "text:chat", "text:voice", "text:telegram:extra", None):
             self.assertIsNone(tc.say(self.ws, room, "words", "op"))
