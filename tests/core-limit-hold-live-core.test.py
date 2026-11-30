@@ -576,12 +576,14 @@ class ConfigNamesAnotherAccount(_Base):
     def test_a_launch_that_recorded_no_account_then_a_switch_holds_unread_not_on_the_new_account(self):
         """Launched with its account unread while the folder was on A; the owner switches the folder to
         B; the still-running core then shows a limit. It is held unread, so a launch on B is not held."""
-        for tick_after_switch in (True, False):
-            with self.subTest(tick_after_switch=tick_after_switch):
+        for tick_after_switch, read_before_launch in ((True, False), (False, False), (True, True)):
+            with self.subTest(tick_after_switch=tick_after_switch, read_before_launch=read_before_launch):
                 self.setUp()
                 cfg = self._folder()
                 self.sign_in(cfg, "A")
                 t0 = time.time()
+                if read_before_launch:
+                    clh.observe_session_switch(self.ws, None, t0 - 10)
                 clh.record_launch_account(self.ws, None, now=t0)
                 clh.observe_session_switch(self.ws, None, t0 + 1)  # a monitor tick reads A
                 b = self.sign_in(cfg, "B")
@@ -592,22 +594,36 @@ class ConfigNamesAnotherAccount(_Base):
                 self.assertIsNone(clh.binding_hold(self.ws, t0 + 4, identity=("claude-opus-5-5", b)))
 
     def test_a_launch_that_recorded_no_account_keeps_its_hold_without_a_switch_after_the_launch(self):
-        """Launched unread, the folder reads the same account at the limit as after the launch (no
-        switch since, or one only before the launch): that account's limit holds its next launch."""
-        for switched_before_launch in (False, True):
-            with self.subTest(switched_before_launch=switched_before_launch):
+        """Launched unread, with no evidence the folder's account changed after the launch: the limit
+        stays on the account the folder reads, and holds that account's next launch."""
+        cases = {
+            "no switch": ["launch", 1],
+            "switched before the launch and seen then": [-10, "B", -5, "launch", 1],
+            "switched before the launch, first seen at the limit": [-10, "B", "launch"],
+            "switched before the launch, first seen by a tick after it": [-10, "B", "launch", 1],
+            "same-account token refresh after the launch": [-10, "launch", 1, "rewrite"],
+            "metadata rewrite after the launch, never read in between": [-10, "launch", "rewrite"],
+        }
+        for name, steps in cases.items():
+            with self.subTest(name):
                 self.setUp()
                 cfg = self._folder()
                 t0 = time.time()
                 on = self.sign_in(cfg, "A")
-                if switched_before_launch:
-                    clh.observe_session_switch(self.ws, None, t0 - 10)
-                    on = self.sign_in(cfg, "B")
-                    clh.observe_session_switch(self.ws, None, t0 - 5)
-                clh.record_launch_account(self.ws, None, now=t0)
-                clh.observe_session_switch(self.ws, None, t0 + 1)
+                for step in steps:
+                    if step == "launch":
+                        clh.record_launch_account(self.ws, None, now=t0)
+                    elif step == "rewrite":  # the same account, other fields, a newer file
+                        data = json.loads((cfg / ".claude.json").read_text())
+                        data.update(numStartups=7, oauthAccount={**data["oauthAccount"], "displayName": "x"})
+                        (cfg / ".claude.json").write_text(json.dumps(data))
+                        os.utime(cfg / ".claude.json", (t0 + 60, t0 + 60))
+                    elif isinstance(step, str):
+                        on = self.sign_in(cfg, step)
+                    else:
+                        clh.observe_session_switch(self.ws, None, t0 + step)  # a monitor tick
                 hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
-                self.assertEqual(hold.get("account"), on)
+                self.assertEqual((hold.get("account"), hold.get("account_unread")), (on, None))
                 self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 3, identity=("claude-opus-5-5", on)))
 
 class Relaunch(unittest.TestCase):
