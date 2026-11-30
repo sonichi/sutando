@@ -805,12 +805,29 @@ def seat_account_change(workspace: Path, seat: str, now: Optional[float] = None)
     one its running process was launched with, and the one its folder is signed in to now must be
     read and differ. Anything unread is None: nothing restarts. Read-only; digests only."""
     hold = active_hold(workspace, now, seat) if seat else None
-    record = _launch_record(workspace, seat) if seat else {}
     held = (hold or {}).get("account")
-    if not held or held != record.get("account") or not record.get("config_dir"):
+    if not held or held != running_account(workspace, seat):
         return None
-    now_on = account_fingerprint(record["config_dir"])
-    return now_on if now_on and now_on != held else None
+    return launch_account_change(workspace, seat)
+
+
+def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
+    folder it launches in. None when not recorded."""
+    if not seat:
+        return _launch_config_dir()
+    folder = _launch_record(workspace, seat).get("config_dir")
+    return folder if isinstance(folder, str) and folder else None
+
+
+def launch_account_change(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the folder of the core (or worker `seat`) is signed in to now, when it differs
+    from the one that session was launched with; else None. Anything unread is None. Digests only."""
+    launched, folder = running_account(workspace, seat), launch_folder(workspace, seat)
+    if not launched or not folder:
+        return None
+    now_on = account_fingerprint(folder)
+    return now_on if now_on and now_on != launched else None
 
 
 def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],

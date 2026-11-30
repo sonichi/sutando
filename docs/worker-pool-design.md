@@ -430,6 +430,46 @@ down for the owner to start. A seat idle
 under a banner left from a finished turn has no hold and is not restarted: it is not
 blocked until a turn is refused. Codex seats are out of scope.
 
+**A second exception: the owner's account switch moves every session on the shared
+folder** (owner decision, 2026-11-30). A running Claude Code session keeps the sign-in
+it started with, so after the core's folder is signed in to another account, a worker
+launched from that folder keeps spending the old account until it restarts. The pool's
+pass (`pool_account_move.py`, run by every sweep and, for 45 minutes after a switch
+the account card made, once a minute) compares each session's launch record with the
+folder's sign-in now and moves a worker on the old account with
+`pool_manage.py retry <worker> --account-move safe`: the same conversation resumed,
+owed work kept. This restarts a live session that is not wedged, deliberately:
+
+- Only a Claude worker whose run launched from the core's folder; never a Codex worker,
+  a worker on a folder of its own, one whose launch account was not recorded, or one
+  whose account (or the folder's) cannot be read. The core is never restarted here;
+  its own switch path restarts it.
+- Only at a safe moment, re-read under the pool's lock right before the kill: parked
+  at a usage limit (as above), or idle at its prompt with no background work, which is
+  what Claude Code's footer counts below the prompt row ("2 shells, 1 monitor",
+  "← 2 agents", "1 background task") or a running background agent's row. A turn in
+  flight or a dialog waits; the next pass looks again.
+- A worker with background work waits too: a restart ends its shells and agents. The
+  card offers "Move now" for it, which is `--account-move now`: the owner's choice to
+  end that work. It still needs a live run on the old account, not stopped, retired or
+  suspended.
+- The same pause, suspension and lock rules as the parked restart: the pause found is
+  put back; a stop that lands first leaves the seat down. At most 3 moves are asked
+  per worker and account, 10 minutes apart; after that the card keeps "Move now".
+- One HITL card per new account names every session on the folder: "on the new
+  account ✓" only once that session's launch record says so; otherwise waiting (and
+  why), restarting, or still on the old account until it restarts. Each change is a
+  new revision of that one card, which the projector edits in place. One DM reminder
+  after 30 minutes of waiting; the card closes when every session is on the new
+  account, or after 24 hours.
+
+Known limits: the footer wording is Claude Code's and can change; a count it no longer
+shows reads as no background work, so the move would end that work. A worker started
+before launch accounts were recorded is never moved and the card says so. A core with
+no desktop account store can only move onto whatever account the folder is signed in
+to now; nothing here stores or copies a sign-in. The worker's status line names the
+folder's account, which is not yet the one it runs on until it has moved.
+
 A card decision repeats on each tick until the card is actually created, so one
 unreadable capture delays it by a tick rather than suppressing it. The clocks are
 tick-bound: with the 300 s timer the three-sighting sustain, not the 90 s line,

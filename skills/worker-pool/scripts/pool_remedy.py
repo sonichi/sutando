@@ -546,6 +546,14 @@ def _repair_human_cards(workspace, tick) -> None:
             tick["decisions"][w] = ps.CARD_HUMAN
 
 
+def account_move_step(workspace, repo) -> dict:
+    """Sessions on the core's folder move onto the account it is signed in to now (pool_account_move)."""
+    try:
+        return _sibling("pool_account_move").run_pass(workspace, repo)
+    except Exception as e:  # noqa: BLE001 - one step of the sweep: reported, the rest still runs
+        return {"result": "failed", "why": type(e).__name__}
+
+
 def _sweep(a, runner=None) -> int:
     try:
         resumed = resume(a.workspace, a.repo) if a.resume else None
@@ -589,6 +597,7 @@ def _sweep(a, runner=None) -> int:
         acted["cards_closed"] = wc.resolve_cleared(
             a.workspace, clear, wedges=now_asks, observations=tick["observations"], recovered=recovered,
             runner=runner)
+        acted["account_move"] = account_move_step(a.workspace, a.repo)
     if tick.get("sentinels_deferred"):
         acted["sentinels_deferred"] = tick["sentinels_deferred"]
     print(json.dumps({"decisions": tick["decisions"], "auth_expired": tick["auth_expired"],
