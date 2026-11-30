@@ -14,8 +14,10 @@ Whose token is in the folder is told by its fingerprint, never by `.claude.json`
 whose fingerprint is saved under K is K's (the folder is on K, and `.claude.json` is put back to K). An unknown
 token is saved only as a new entry, for an account `.claude.json` names and nothing is saved for yet; it
 never overwrites a saved copy (a late refresh write-back of the previous account looks the same as a
-refresh). The owner may replace a saved copy with it by an explicit tap ("Replace"), and may always
-switch away from it; the card says it was not kept.
+refresh), except as that account's own refresh: later expiry, and no switch (the one into it included)
+since its copy was taken (`switched_at`, recorded before a switch writes the item). The owner may replace
+a saved copy with it by an explicit tap ("Replace", bound to the fingerprint the card showed), and may
+always switch away from it; the card says it was not kept.
 
 Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
@@ -121,9 +123,19 @@ def _index(ws: Path) -> dict:
             and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
 
 
-def _write_index(ws: Path, accounts: dict) -> None:
+def _switched_at(ws: Path) -> float:
+    """When the last switch was made here (0 when none)."""
+    try:
+        at = json.loads(ws.joinpath(*INDEX).read_text(encoding="utf-8")).get("switched_at")
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+
+
+def _write_index(ws: Path, accounts: dict, switched_at: Optional[float] = None) -> None:
     from local_record import write_whole
-    write_whole(ws.joinpath(*INDEX), {"v": 1, "accounts": accounts})
+    at = _switched_at(ws) if switched_at is None else switched_at
+    write_whole(ws.joinpath(*INDEX), {"v": 1, "accounts": accounts, **({"switched_at": at} if at else {})})
 
 
 def _fp(oauth: dict) -> str:
@@ -201,12 +213,31 @@ def _owner(accounts: dict, fp: str) -> Optional[str]:
 def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict) -> None:
     """Save `oauth` as `key`'s sign-in (the caller has proven it is), its fingerprint recorded."""
     secret = json.dumps(oauth, separators=(",", ":"), sort_keys=True)
+    old = accounts.get(key) or {}
+    taken = old.get("taken")
     if _read(SAVED_SERVICE, key) != secret:
         _write(SAVED_SERVICE, key, secret)
+        taken = time.time()
     fp = _fp(oauth)
-    fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
-    accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time())}
+    fps = [f for f in old.get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
+    accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time()),
+                     "taken": taken if isinstance(taken, (int, float)) else time.time(),
+                     **({"expires": oauth["expiresAt"]} if _expiry(oauth) else {})}
     _write_index(ws, accounts)
+
+
+def _expiry(oauth: dict) -> float:
+    at = oauth.get("expiresAt")
+    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+
+
+def _refreshed(ws: Path, entry: dict, oauth: dict) -> bool:
+    """A token new to `entry`'s account is its own refresh only when it expires later than the saved copy
+    and no switch (the one into this account included) was made since that copy was taken."""
+    taken, saved_exp = entry.get("taken"), entry.get("expires")
+    if not isinstance(taken, (int, float)) or not isinstance(saved_exp, (int, float)):
+        return False
+    return _switched_at(ws) < taken and _expiry(oauth) > saved_exp
 
 
 def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
@@ -218,8 +249,9 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
     oauth = _oauth_of(blob)
     accounts = _index(ws)
     if oauth is None:
-        return {"current": named, "kept": False, "label": label_of(acct) if acct else ""}
-    owner = _owner(accounts, _fp(oauth))
+        return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": ""}
+    fp = _fp(oauth)
+    owner = _owner(accounts, fp)
     if owner is not None:
         _keep(ws, accounts, owner, accounts[owner]["account"], oauth)
         if owner != named:
@@ -227,23 +259,24 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
                 _put_identity(cdir, accounts[owner]["account"])  # the token is proven; the settings follow it
             except (OSError, ValueError):
                 pass
-        return {"current": owner, "kept": True, "label": accounts[owner]["label"]}
-    if named and named not in accounts:
+        return {"current": owner, "kept": True, "label": accounts[owner]["label"], "fp": fp}
+    if named and (named not in accounts or _refreshed(ws, accounts[named], oauth)):
         _keep(ws, accounts, named, acct, oauth)
-        return {"current": named, "kept": True, "label": label_of(acct)}
-    return {"current": named, "kept": False, "label": label_of(acct) if acct else ""}
+        return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
+    return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
 
 
 def unsaved_note(label: str) -> str:
     return (f"The sign-in in use isn't saved: it is new to me, so I can't tell it is {label}'s and kept "
             f"{label}'s saved copy as it was. Switching away leaves it unsaved. If you signed in to {label} "
-            "again yourself, tap \"Replace saved sign-in\" to keep it.")
+            "again yourself, or it was refreshed, tap \"Replace saved sign-in\" to keep it.")
 
 
 def save_current(ws: Path, cdir: Optional[Path]) -> dict:
-    """{current, note, replace}: the key the folder is on, a sentence for the card when its sign-in was
-    not saved, and the key whose saved copy the owner may replace with it ("" when none)."""
-    out = {"current": current_key(cdir), "note": "", "replace": ""}
+    """{current, note, replace, seen}: the key the folder is on, a sentence for the card when its sign-in
+    was not saved, the key whose saved copy the owner may replace with it ("" when none), and the
+    fingerprint of the sign-in shown, which a Replace must still find in place."""
+    out = {"current": current_key(cdir), "note": "", "replace": "", "seen": ""}
     if cdir is None or blocked(cdir):
         return out
     try:
@@ -253,13 +286,14 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
         return out
     out["current"] = got["current"]
     if not got["kept"] and got["current"] in _index(ws):
-        out.update(note=unsaved_note(got["label"]), replace=got["current"])
+        out.update(note=unsaved_note(got["label"]), replace=got["current"], seen=got["fp"])
     return out
 
 
-def replace(ws: Path, cdir: Optional[Path], key: str) -> tuple:
+def replace(ws: Path, cdir: Optional[Path], key: str, seen: str) -> tuple:
     """(ok, words): the owner's choice to keep the folder's unknown token as `key`'s saved sign-in, only
-    while `.claude.json` names `key` and the token is no other saved account's."""
+    while it is the very sign-in the card showed (`seen`, its fingerprint), `.claude.json` names `key`
+    and the token is no other saved account's."""
     try:
         with _locked(ws):
             accounts = _index(ws)
@@ -270,6 +304,9 @@ def replace(ws: Path, cdir: Optional[Path], key: str) -> tuple:
             owner = _owner(accounts, _fp(oauth)) if oauth else None
             if oauth is None or owner not in (None, key):
                 return False, "The sign-in in use is not one I can save as that account's, so I changed nothing."
+            if not seen or _fp(oauth) != seen:
+                return False, ("The sign-in in use changed since that card, so I changed nothing. Ask me for the "
+                               "account card again.")
             _keep(ws, accounts, key, acct, oauth)
     except (KeychainError, OSError) as e:
         return False, f"Couldn't save it ({type(e).__name__}). The saved copy is as it was."
@@ -331,21 +368,44 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
                                    "may need a new sign-in.")
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
     try:
+        _write_index(ws, _index(ws), time.time())  # before the item: a write-back after it is never a refresh
+    except OSError as e:
+        return False, f"Couldn't switch to {label}: my list could not be updated ({type(e).__name__}). Nothing changed."
+    try:
         _write(service, account, after)
     except Unwritable as e:
         return False, f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed."
     except KeychainError as e:
         return False, _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).")
+    was_acct = _identity(oauth_account(str(cdir)))
     try:
         _put_identity(cdir, entry["account"])
     except (OSError, ValueError) as e:
-        return False, _undo(service, account, before, f"Couldn't switch to {label}: the folder's settings could not be "
-                                                      f"updated ({type(e).__name__}).")
+        return _reconcile(cdir, service, account, before, entry["account"], was_acct, label, left,
+                          f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
     try:
         _write_index(ws, {**_index(ws), key: dict(entry, at=int(time.time()))})
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+def _reconcile(cdir: Path, service: str, account: str, before: str, want: dict, was: Optional[dict], label: str,
+               left: str, words: str) -> tuple:
+    """After a settings write that failed, possibly after its rename: the outcome both stores show, read back."""
+    now = _identity(oauth_account(str(cdir)))
+    if now == want:
+        return True, f"Switched to {label}. {ADOPT}{left}"
+    words = _undo(service, account, before, words)
+    if now != was and was is not None:
+        try:
+            _put_identity(cdir, was)
+        except (OSError, ValueError):
+            pass
+        if _identity(oauth_account(str(cdir))) != was:
+            return False, (words.replace(" Nothing changed.", "") + " The folder's settings may name another account "
+                           "now; ask me for the account card to check.")
+    return False, words
 
 
 def _undo(service: str, account: str, before: str, words: str) -> str:
@@ -368,7 +428,11 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
                 return False, f"{entry['label']} is the account in use, so I kept it."
             _delete(SAVED_SERVICE, key)
             accounts.pop(key)
-            _write_index(ws, accounts)
+            try:
+                _write_index(ws, accounts)
+            except OSError as e:
+                return False, (f"I removed {entry['label']}'s saved sign-in, but couldn't update my list "
+                               f"({type(e).__name__}), so the card may still show it. Tap Forget again to tidy it.")
     except (KeychainError, OSError) as e:
         return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
     return True, f"Forgot {entry['label']}. It is no longer saved on this computer."

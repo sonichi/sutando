@@ -2140,7 +2140,7 @@ class SelfRunClaudeEdges(SelfRunBase):
         self.assertIsNone(self.sg._parsed("{not json"))
         with mock.patch.object(self.sg, "_read", side_effect=self.sg.KeychainError("x")):
             self.assertEqual(self.sg.save_current(self.ws, self.cdir)["note"], "")
-        self.assertEqual(self.sg.save_current(self.ws, None), {"current": "", "note": "", "replace": ""})
+        self.assertEqual(self.sg.save_current(self.ws, None), {"current": "", "note": "", "replace": "", "seen": ""})
 
     def test_switch_refusals_change_nothing(self):
         self.both_saved()
@@ -2208,10 +2208,10 @@ class SelfRunClaudeEdges(SelfRunBase):
         ka = self.sg.account_digest(ACCT_A)
         real = self.sg._write_index
 
-        def last_write_fails(ws, accounts):
+        def last_write_fails(ws, accounts, switched_at=None):
             if self.item(self.service) and self.live_oauth() == OAUTH_A:
                 raise OSError("disk")
-            return real(ws, accounts)
+            return real(ws, accounts, switched_at)
         with mock.patch.object(self.sg, "_write_index", last_write_fails):
             ok, words = self.sg.switch(self.ws, self.cdir, ka)
         self.assertTrue(ok, words)
@@ -2341,7 +2341,7 @@ class SelfRunClaudeProof(SelfRunBase):
         self.assertIn("If you signed in to bob@work.io again yourself", card["text"])
         self.assertEqual(self.saved_token(self.kb), SECRET_B)              # never automatic
         replace = next(b for b in card["buttons"] if b["label"] == acc.REPLACE_WORDS)
-        self.assertIn("Only if you signed in to bob@work.io again yourself", replace["confirm"])
+        self.assertIn("Choose this if you signed in again or it was refreshed", replace["confirm"])
         rc, out = self.use(acc.REPLACE_WORDS, "$t2")
         self.assertEqual((rc, out["say"]), (0, "Saved the sign-in in use as bob@work.io's."))
         self.assertEqual(self.saved_token(self.kb), SECRET_B + "-new")
@@ -2352,21 +2352,23 @@ class SelfRunClaudeProof(SelfRunBase):
 
     def test_replace_refuses_a_token_that_is_another_accounts_or_settings_that_moved_on(self):
         self.put_token(dict(OAUTH_B, refreshToken=SECRET_B + "-new-r"))
+        seen = self.sg.save_current(self.ws, self.cdir)["seen"]
         self.post()
         self.put_token(OAUTH_A)                                            # now A's known token
-        self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb),
+        self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb, seen),
                          (False, "The sign-in in use is not one I can save as that account's, so I changed nothing."))
         self.put_identity(ACCT_A)
-        self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb),
+        self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb, seen),
                          (False, "The sign-in in use is no longer that account's, so I changed nothing."))
         with mock.patch.object(self.sg, "_locked", side_effect=PermissionError("lock")):
-            self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb),
+            self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb, seen),
                              (False, "Couldn't save it (PermissionError). The saved copy is as it was."))
         self.assertEqual(self.saved_token(self.kb), SECRET_B)
 
     def test_a_refresh_that_keeps_the_refresh_token_updates_its_owners_copy(self):
         self.put_token(dict(OAUTH_B, accessToken=SECRET_B + "-2"))
-        self.assertEqual(self.sg.save_current(self.ws, self.cdir), {"current": self.kb, "note": "", "replace": ""})
+        self.assertEqual(self.sg.save_current(self.ws, self.cdir),
+                         {"current": self.kb, "note": "", "replace": "", "seen": ""})
         self.assertEqual(self.saved_token(self.kb), SECRET_B + "-2")
         self.assertNotIn(SECRET_B, (self.ws / "state" / "claude-signins.json").read_text())
 
@@ -2377,12 +2379,170 @@ class SelfRunClaudeProof(SelfRunBase):
         self.post()
         self.assertEqual(self.saved_token(self.sg.account_digest(acct_c)), SECRET_C)
         move = self.ws / "pool_account_move.py"
-        move.write_text("")
+        move.write_text("import x\n\ndef adopts(folder):\n    return True\n")
         with mock.patch.object(acc, "MOVE_SCRIPT", move):
             rc, out = self.use("Use bob@work.io", "$t5")
         self.assertEqual(out["say"], "Switched to bob@work.io. Sessions move on their next request, within about a "
                                      "minute." + acc.WORKERS_FOLLOW)
         self.assertEqual([c[0][-1] for c in self.launch.calls], ["follow"])
+
+
+class SelfRunClaudeHolds(SelfRunBase):
+    """Every write whose outcome is in doubt is read back and told as it is; nothing restarts a worker."""
+
+    def setUp(self):
+        super().setUp()
+        self.sg = acc.signins
+        self.both_saved()
+        self.ka, self.kb = self.sg.account_digest(ACCT_A), self.sg.account_digest(ACCT_B)
+
+    def saved_token(self, key):
+        return json.loads(self.item(self.sg.SAVED_SERVICE, key))["accessToken"]
+
+    def put_token(self, oauth):
+        self.put_raw(json.dumps({"claudeAiOauth": oauth, **MCP}))
+
+    def test_replace_acts_only_on_the_sign_in_the_card_showed(self):
+        self.put_token(dict(OAUTH_B, accessToken=SECRET_B + "-new", refreshToken=SECRET_B + "-new-r"))
+        self.post()                                                         # Replace offered for this one
+        event = f"$card{len(self.fake.calls)}"
+        self.assertNotIn(SECRET_B, (self.ws.joinpath(*acc.ISSUED)).read_text())
+        self.put_token(dict(OAUTH_B, accessToken=SECRET_B + "-other", refreshToken=SECRET_B + "-other-r"))
+        rc, out = self.tap(acc.REPLACE_WORDS, event=event, source_message_id="$t2")
+        self.assertEqual((rc, out["say"]), (1, "The sign-in in use changed since that card, so I changed nothing. "
+                                               "Ask me for the account card again."))
+        self.assertEqual(self.saved_token(self.kb), SECRET_B)
+        self.assertEqual(self.sg.replace(self.ws, self.cdir, self.kb, "")[0], False)
+
+    def test_a_settings_write_that_fails_after_its_rename_is_told_as_the_switch_it_made(self):
+        import local_record
+        real = local_record.write_text_whole
+
+        def renamed_then_failed(path, text):
+            real(path, text)
+            if Path(path).name == ".claude.json":
+                raise OSError("directory sync failed")
+        with mock.patch.object(local_record, "write_text_whole", renamed_then_failed):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual((ok, words), (True, "Switched to alice@example.com · Acme. Sessions move on their next "
+                                             "request, within about a minute."))
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_A, ACCT_A))  # both stores agree
+
+    def test_a_settings_write_that_left_something_else_is_put_back_and_said(self):
+        import local_record
+        real = local_record.write_text_whole
+
+        first = []
+
+        def wrote_other(path, text):
+            if Path(path).name != ".claude.json" or first:
+                return real(path, text)
+            first.append(path)
+            real(path, json.dumps({"oauthAccount": {"emailAddress": "x@y.z"}}))
+            raise OSError("disk")
+        with mock.patch.object(local_record, "write_text_whole", wrote_other):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: the folder's settings could "
+                                              "not be updated (OSError). Nothing changed."))
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B))
+        calls = []
+
+        def never_writes(path, text):
+            if Path(path).name != ".claude.json":
+                return real(path, text)
+            calls.append(path)
+            if len(calls) == 1:
+                real(path, json.dumps({"oauthAccount": {"emailAddress": "x@y.z"}}))
+            raise OSError("disk")
+        with mock.patch.object(local_record, "write_text_whole", never_writes):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertFalse(ok)
+        self.assertNotIn("Nothing changed", words)
+        self.assertIn("The folder's settings may name another account now; ask me for the account card to check.", words)
+
+    def test_a_forget_whose_list_could_not_be_updated_says_so_and_can_be_finished(self):
+        with mock.patch.object(self.sg, "_write_index", side_effect=OSError("disk")):
+            ok, words = self.sg.forget(self.ws, self.cdir, self.ka)
+        self.assertEqual((ok, words), (False, "I removed alice@example.com · Acme's saved sign-in, but couldn't update "
+                                              "my list (OSError), so the card may still show it. Tap Forget again to "
+                                              "tidy it."))
+        self.assertIsNone(self.item(self.sg.SAVED_SERVICE, self.ka))
+        self.assertEqual(self.sg.forget(self.ws, self.cdir, self.ka)[0], True)
+        self.assertNotIn(self.ka, [s["key"] for s in self.sg.saved(self.ws, self.cdir)])
+
+    def test_a_pool_that_would_restart_workers_holds_the_switch(self):
+        move = self.ws / "pool_account_move.py"
+        move.write_text("def follow():\n    pass\n")                      # this base's pool: restarts to move
+        before = (self.item(self.service), self.identity())
+        with mock.patch.object(acc, "MOVE_SCRIPT", move):
+            self.post()
+            self.assertIn(acc.POOL_RESTARTS, self.fake.cards()[-1]["text"])
+            rc, out = self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}",
+                               source_message_id="$t2")
+        self.assertEqual((rc, out["say"]), (1, acc.POOL_RESTARTS))
+        self.assertEqual((self.item(self.service), self.identity()), before)
+        self.assertEqual(self.launch.calls, [])
+        move.write_bytes(b"\xff")
+        with mock.patch.object(acc, "MOVE_SCRIPT", move):
+            self.assertFalse(acc.pool_adopts())
+
+
+class SelfRunClaudeRefresh(SelfRunBase):
+    """A rotated refresh of the saved account is kept automatically only while no switch, the one into that
+    account included, was made after its saved copy was taken."""
+
+    def setUp(self):
+        super().setUp()
+        self.sg = acc.signins
+        self.both_saved()
+        self.ka, self.kb = self.sg.account_digest(ACCT_A), self.sg.account_digest(ACCT_B)
+
+    def saved_token(self, key):
+        return json.loads(self.item(self.sg.SAVED_SERVICE, key))["accessToken"]
+
+    def put_token(self, oauth):
+        self.put_raw(json.dumps({"claudeAiOauth": oauth, **MCP}))
+
+    def rotated(self, oauth, secret, expires):
+        return dict(oauth, accessToken=secret, refreshToken=secret + "-r", expiresAt=expires)
+
+    def test_a_rotated_refresh_with_no_switch_since_the_copy_was_taken_is_kept(self):
+        self.put_token(self.rotated(OAUTH_B, SECRET_B + "-2", 50))
+        self.assertEqual(self.sg.save_current(self.ws, self.cdir)["note"], "")
+        self.assertEqual(self.saved_token(self.kb), SECRET_B + "-2")
+        self.put_token(self.rotated(OAUTH_B, SECRET_B + "-3", 50))       # not later than the saved copy
+        self.assertIn("isn't saved", self.sg.save_current(self.ws, self.cdir)["note"])
+        self.assertEqual(self.saved_token(self.kb), SECRET_B + "-2")
+        self.assertFalse(self.sg._refreshed(self.ws, {}, OAUTH_B))      # a copy with no record of when it was taken
+
+    def test_a_write_back_after_the_switch_into_the_account_is_never_taken_for_its_refresh(self):
+        self.tap("Use alice@example.com · Acme", event="$card2")         # B -> A
+        self.put_token(self.rotated(OAUTH_B, SECRET_B + "-late", 99))     # B's session writes back, later expiry
+        with mock.patch.object(self.sg.time, "time", return_value=time.time() + 601):
+            self.post()
+        self.assertIn("The sign-in in use isn't saved", self.fake.cards()[-1]["text"])
+        self.assertEqual(self.saved_token(self.ka), SECRET_A)
+        self.put_token(OAUTH_A)                                           # A's own copy back in place
+        self.post()
+        self.put_token(self.rotated(OAUTH_A, SECRET_A + "-2", 99))       # A rotated: still a switch after its copy
+        self.assertIn("isn't saved", self.sg.save_current(self.ws, self.cdir)["note"])
+        self.assertEqual(self.saved_token(self.ka), SECRET_A)
+
+    def test_a_switch_that_cannot_be_recorded_is_not_made(self):
+        before = self.item(self.service)
+        with mock.patch.object(self.sg, "_write_index", side_effect=[None, OSError("disk")]):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: my list could not be "
+                                              "updated (OSError). Nothing changed."))
+        self.assertEqual(self.item(self.service), before)
+
+    def test_the_replace_confirm_covers_a_refresh_and_warns_after_a_switch(self):
+        self.put_token(dict(OAUTH_B, accessToken=SECRET_B + "-n", refreshToken=SECRET_B + "-n-r"))
+        self.post()
+        replace = next(b for b in self.fake.cards()[-1]["buttons"] if b["label"] == acc.REPLACE_WORDS)
+        self.assertEqual(replace["confirm"], "Keep this as the saved sign-in for bob@work.io? Choose this if you "
+                                             "signed in again or it was refreshed; don't if you just switched away "
+                                             "from another account.")
 
 
 class Identity(unittest.TestCase):

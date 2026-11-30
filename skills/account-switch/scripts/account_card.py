@@ -41,7 +41,8 @@ ones ("Use", the account in use marked), a "Saved" row's "Forget" menu (never th
 sign-in new to this computer on an account already saved, "Replace saved sign-in" (the owner's choice), and a
 "Use" pick is made at once, no restart: the current sign-in is saved first when it can be, the saved one into
 the folder's Claude Code Keychain item and verified, and `.claude.json` `oauthAccount` takes its identity.
-Running sessions pick it up on their next request; the pool's move is started as after a desktop switch.
+Running sessions pick it up on their next request. While the worker pool's account move would restart
+idle workers (no `adopts` in it), "Use" is held; otherwise its move is started as after a desktop switch.
 A folder with a `.credentials.json`, or with no Claude Code Keychain item, is refused, untouched.
 
 "Add another account" never signs in from chat: it points the owner to Settings → Connections →
@@ -148,6 +149,9 @@ RECOVERED = "recovered"
 STOPPED = "The previous switch stopped before it finished."
 FORGET, FORGET_ROW, REPLACE = "forget-", "Saved", "replace-"
 REPLACE_WORDS = "Replace saved sign-in"
+POOL_RESTARTS = ("I can't switch this core here yet: on this version the worker pool would restart idle workers "
+                 "after the account changes, and this switch restarts nothing. Switch in Settings, or update "
+                 "Sutando first.")
 LOCAL_PICK = " Pick an account to switch to; sessions move to it on their next request, with no restart."
 LOCAL_NONE = (" No other account is saved on this computer yet. The account in use is saved each time you ask "
               "for this card.")
@@ -661,8 +665,9 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         name = (names or {}).get(cur["replace"]) or "that account"
         buttons.append(ac.button(REPLACE_WORDS, "reply", style="secondary", reply=REPLACE_WORDS,
                                  command=ac.reply(KIND, TARGET, REPLACE + cur["replace"]),
-                                 confirm=(f"Keep the sign-in in use as {name}'s saved sign-in? Only if you signed in "
-                                          f"to {name} again yourself.")[: ac.LIMITS["confirm"]]))
+                                 confirm=(f"Keep this as the saved sign-in for {name}? Choose this if you signed in "
+                                          "again or it was refreshed; don't if you just switched away from another "
+                                          "account.")[: ac.LIMITS["confirm"]]))
     if signed_out:
         lead = lead or SIGNED_OUT
     if cur.get("local"):
@@ -750,8 +755,9 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def remember_keys(ws: Path, event_id: str, keys: list, now: float) -> None:
-    """Keep which saved keys the card posted as `event_id` offered; fixed once kept."""
+def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "") -> None:
+    """Keep which saved keys the card posted as `event_id` offered, and the fingerprint of the sign-in its
+    Replace was shown for; fixed once kept."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
@@ -759,9 +765,16 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float) -> None:
         cards = _read_json(path).get("cards")
         cards = cards if isinstance(cards, dict) else {}
         if event_id not in cards:
-            cards[event_id] = {"keys": list(keys), "ts": now}
+            cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
         write_whole(path, {"cards": dict(newest)})
+
+
+def offered_seen(ws: Path, event_id: str) -> str:
+    """The fingerprint of the sign-in the card posted as `event_id` offered Replace for, "" when none."""
+    entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
+    seen = entry.get("seen") if isinstance(entry, dict) else None
+    return seen if isinstance(seen, str) else ""
 
 
 def offered_keys(ws: Path, event_id: str) -> list:
@@ -788,8 +801,9 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
         # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
         got = signins.save_current(ws, cdir)
         every = signins.saved(ws, cdir, got["current"])
-        cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=got["note"],
-                   replace=got["replace"])
+        note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS) if w)
+        cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
+                   replace=got["replace"], seen=got["seen"])
     else:
         every = saved(store, cur["key"])
     others = [s for s in every if not s["current"]]
@@ -820,7 +834,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
             remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown
-                          + ([cur["replace"]] if cur.get("replace") else []), now())
+                          + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "")
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
     return _emit(out, 0 if out["status"] == "posted" else 1)
@@ -1062,9 +1076,11 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         outcome, state, status = ("forgot" if ok else "refused:forget"), ("done" if ok else "error"), \
             ("Forgotten" if ok else "Kept")
     elif act == REPLACE:
-        ok, words = signins.replace(ws, cdir, key)
+        ok, words = signins.replace(ws, cdir, key, offered_seen(ws, event))
         outcome, state, status = ("replaced" if ok else "refused:replace"), ("done" if ok else "error"), \
             ("Saved" if ok else "Not saved")
+    elif not pool_adopts():
+        ok, words, outcome, state, status = False, POOL_RESTARTS, "refused:pool_restarts", "error", "Not switched"
     else:
         ok, words = signins.switch(ws, cdir, key)
         if ok is None:
@@ -1205,6 +1221,17 @@ def _tell(ws: Path, room: str, state: str, words: str, op: str, *, core, execute
             return out
         sleep(SETTLE_PAUSE_S)
     return out
+
+
+def pool_adopts() -> bool:
+    """Whether a sign-in changed in place moves no worker by restart: no pool installed, or one whose
+    account move adopts it (its `adopts`); the sweep runs that move after any change, tapped or not."""
+    try:
+        return "\ndef adopts(" in MOVE_SCRIPT.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def start_moves(ws: Path, popen=subprocess.Popen) -> Optional[int]:

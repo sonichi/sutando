@@ -68,18 +68,30 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
 - **Use.** Made at once, no restart: the current sign-in is saved first (so a switch can always be undone
   with "Use" on the previous account), the saved one replaces `claudeAiOauth` in the folder's item (the
   rest of the item kept) and is read back, then `.claude.json` `oauthAccount` takes the saved identity
-  (written whole). A failure puts the previous item back. Answer: "Switched to <label>. Sessions move on
-  their next request, within about a minute." Running sessions re-read the item within about 30 s; the
-  core is not restarted. The pool's move (`pool_account_move.py follow`) is started as after a desktop
-  switch, and the answer then adds its one sentence about the workers.
+  (written whole). The switch is recorded before the item is written. A failure puts the previous item
+  back; a settings write that failed is read back first: when the new identity is in place the switch is
+  told as made, otherwise both stores are put back and checked, and the answer says "Nothing changed."
+  only when they were. Answer: "Switched to <label>. Sessions move on their next request, within about a
+  minute." Running sessions re-read the item within about 30 s; the core is not restarted.
+- **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
+  change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
+  "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists
+  without `adopts` (the no-restart move). With no pool installed, or a pool whose move adopts the
+  sign-in in place, the switch is made and the pool's move (`follow`) is started as after a desktop
+  switch, adding its one sentence about the workers.
 - **Whose sign-in is in the folder** is told by the token, never by `.claude.json` or by time: the index
   keeps a fingerprint (16 hex of a hash) of each refresh token saved. A token saved under K means the
   folder is on K: the card marks K as current, K's copy is refreshed, and `.claude.json` is put back to K
   if something rewrote it. A token new to this computer is saved only as a new entry, for an account
-  `.claude.json` names that has no saved copy yet; it never overwrites one (a late refresh write-back of
-  the previous account looks the same as a refresh). The card then says "The sign-in in use isn't saved:
-  …" and offers **Replace saved sign-in** (it asks to confirm): the owner's explicit choice, after signing
-  in to that account again themselves, to keep it as that account's copy. Switching away is always
+  `.claude.json` names that has no saved copy yet, or as a refresh of that account's copy: one that
+  expires later than the saved copy, when no switch (the one into that account included) was made after
+  that copy was taken. Claude Code stores the refresh token a refresh answers with, so a refresh may
+  rotate it. Otherwise it never overwrites a saved copy (a late refresh write-back of the previous
+  account looks the same). The card then says "The sign-in in use isn't saved: …" and offers **Replace
+  saved sign-in** with a confirm ("Keep this as the saved sign-in for <label>? Choose this if you signed in
+  again or it was refreshed; don't if you just switched away from another account."). The tap acts only
+  on the sign-in the card showed (its fingerprint is kept with the card); a changed one is refused.
+  Switching away is always
   allowed; when the sign-in left was not saved, the answer adds "The sign-in you left wasn't saved, so
   going back to <label> may need a new sign-in."
 - **Refused** when `<folder>/.credentials.json` exists (sessions read that file, not the Keychain, so a
@@ -87,7 +99,8 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   when the folder has no Claude Code Keychain item (none is created), and when a record is too large for
   one `security -i` line; nothing changed.
 - **Forget.** A third row, "Saved", has a "Forget" menu of the saved accounts other than the one in use;
-  each asks to confirm, then deletes that account's Keychain item and index entry.
+  each asks to confirm, then deletes that account's Keychain item and index entry. When the item is gone
+  but the list could not be updated, the answer says so, and Forget again finishes it.
 
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action
   of `reply` items (agent_panel v1; no client needs v2 for it). Saved accounts are not repeated as buttons; "Add another
