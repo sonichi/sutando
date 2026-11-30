@@ -9,14 +9,18 @@ their one source. `derive()` is pure; `gather()` reads the records other modules
 
     input                                  owner
     state/core-runtime.json                the core launchers (which runtime)
-    the seat's model (settings, switch)    core_limit_hold.launch_model
+    the model in use                       core_session_model.in_use (the session's own report,
+                                           else the launch's settings and switch record)
     state/runtime-models.<runtime>.json    runtime_models (the runtime's own model list)
     state/quota-state.json                 its last request's model only, for the core's own login
     state/core-limit-hold.json             core_limit_hold (the held model is not offered as a switch)
     the CLI's signed-in account            core_limit_hold.oauth_account (digest and plan name)
 
-The quota record names the version of a model alias only when it is the signed-in account's: a
-proxy record by its `acct_` label, a status line record by `quota_availability.from_statusline`.
+A session's report is a full model id, so it needs no list to be named; with no list the block
+goes out with no switch options. The quota record is the last resort for the version of a bare
+alias, and only when it is the signed-in account's: a proxy record by its `acct_` label, a status
+line record by `quota_availability.from_statusline`. Every session on that sign-in writes it, so
+it can name a pool worker's version of the same family; the session's report never does.
 
 Unknown is null, never guessed: a Codex core reports no plan, an unknown core model sends no
 block at all (the schema requires one), and `workers` stays [] until a worker reports its own
@@ -280,6 +284,7 @@ def _own_record(payload: Any, digest: Optional[str]) -> Optional[dict]:
 def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     """The block as the next heartbeat would send it. Read-only."""
     import core_limit_hold
+    import core_session_model
     import quota_availability as qa
     import recovery_actions
     import runtime_models
@@ -300,7 +305,8 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     keys = recovery_actions.switch_offer(workspace, runtime, avoid=hold.get("model") if hold else None,
                                          launch_model=value)
     hint = qa.record_model(_own_record(record.payload if record else None, digest))
-    return derive(runtime=runtime, model=claude_model(value, rows, hint),
+    running = core_session_model.in_use(workspace, value)["model"]
+    return derive(runtime=runtime, model=claude_model(running, rows, hint),
                   offered=[by_key[k] for k in keys if k in by_key],
                   plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest, now=at)
 

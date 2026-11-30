@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code status line command: records the input's `rate_limits` into
-state/quota-state.json (src/quota_record.py), then prints the passthrough status
+state/quota-state.json (src/quota_record.py) and, in the core's own session, its model
+(src/core_session_model.py), then prints the passthrough status
 line's output unchanged, or a short line of its own. Never fails, never waits long.
 """
 from __future__ import annotations
@@ -57,6 +58,11 @@ def main() -> None:
         import statusline_config as cfg
         import quota_record
         quota_record.record_statusline(cfg.workspace(), status)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import core_session_model
+        core_session_model.record_statusline(cfg.workspace(), status)
     except Exception:  # noqa: BLE001
         pass
     try:

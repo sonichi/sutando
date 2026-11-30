@@ -173,6 +173,38 @@ class Carriage(Base):
         self.assertIsNone(self.beat(core_row(), force=False), "checked again only after the check interval")
 
 
+class SelfRunCore(Base):
+    """The reader the adapter injects (src/runtime_profile.read), on a core nobody manages."""
+
+    def test_a_self_run_claude_core_puts_a_valid_block_on_the_beat(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import core_session_model
+        import runtime_profile
+        ws, cfg = self.state / "ws", self.state / "cfg"
+        (ws / "state").mkdir(parents=True)
+        cfg.mkdir()
+        now = time.time()
+        (ws / "state" / "core-runtime.json").write_text(json.dumps(
+            {"runtime": "claude", "session": "s", "started_at": now - 600}))
+        (cfg / "settings.json").write_text(json.dumps({"model": "sonnet"}))
+        (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "u-1"}}))
+        core_session_model.record_statusline(ws, {"model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"}},
+                                             env={"SUTANDO_CORE_SESSION": "1"}, now=now - 5)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}), \
+                mock.patch.object(rgb, "_RUNTIME_PROFILE_READER", lambda: runtime_profile.read(ws)):
+            body = self.beat(core_row())
+        block = body["runtime_profile"]
+        self.assertIn(rgb.RUNTIME_PROFILE_CAPABILITY, body["capabilities"])
+        self.assertEqual(block["model"], {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "runtime": "claude"})
+        self.assertEqual((block["switch_options"], block["plan"], block["workers"]), ([], None, []))
+        self.assertEqual(runtime_profile.coerce(block), block)
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        jsonschema.Draft202012Validator(json.loads((FIXTURES / "schema.json").read_text())).validate(block)
+
+
 class RefusingBroker(Base):
     """A broker that rejects the unknown block still gets its liveness beat."""
 
