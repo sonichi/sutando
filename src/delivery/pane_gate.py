@@ -702,6 +702,25 @@ def limit_holds(capture: Optional[str], adapter: RuntimeAdapter) -> bool:
     return abn is not None and abn.kind == "provider-limit"
 
 
+# Claude Code's line when a sign-in change cancels the automatic continue it set at a usage limit.
+SIGN_IN_STOPPED = re.compile(r"Automatic continue stopped\s*·\s*your login changed or ended", re.I)
+
+
+def stopped_by_sign_in(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The CLI says a sign-in change stopped its automatic continue, below the last turn row, and
+    the pane is at an empty composer with no turn running."""
+    if not capture or not capture.strip():
+        return False
+    lines = _tail_lines(capture)
+    tail = "\n".join(_SGR.sub("", ln) for ln in lines)
+    if frame_working(tail) or turn_running(capture, adapter, waits=False):
+        return False
+    line = prompt_line(capture, adapter)
+    if line is None or line.text:
+        return False
+    return bool(SIGN_IN_STOPPED.search("\n".join(_SGR.sub("", ln) for ln in live_tail(lines))))
+
+
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
             runner: Callable = subprocess.run, env: Optional[dict] = None, workspace=None,
             probe=False) -> Verdict:

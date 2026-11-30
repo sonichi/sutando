@@ -465,7 +465,10 @@ its limit; continue not sent yet", tried again on the next pass. It offers no Mo
 "On the new account ✓" needs evidence: a launch record on the new account. A session
 that adopted the sign-in in place keeps its old launch record, so the card never claims
 it; it closes once nothing is left to send (or after 24 hours), and is not raised again
-for that account (`account-move-adopted.json`).
+for that account (`account-move-adopted.json`). The core is not restarted either: its
+own monitor types it one `continue` when it is stopped at its limit
+(`docs/core-recovery-record.md`, "A sign-in to another account while the core waits on
+its limit").
 
 With a stored sign-in file there, sessions keep the old sign-in until about five minutes
 before its token expires, so the pass falls back to restarting, and the card says why

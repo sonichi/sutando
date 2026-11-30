@@ -166,6 +166,19 @@ posts no other, and no action asks again until the state changes. While the moni
 cards, a paused seat or live core gets no text notice too: the card is the incident's one
 surface. A relaunch-hold card whose retry time moves is edited in place.
 
+**A sign-in to another account while the core waits on its limit.** Claude Code picks up a sign-in
+another session made in the same folder on its next request, unless the folder holds a stored
+sign-in file (`.credentials.json`, only checked for, never opened). A core parked at its limit sends
+no request of its own (the change stops its automatic continue), so its monitor types one `continue`
+into its pane through the path it types its other answers with (`send_keys`): only when the pane
+waits on the limit alone at an empty composer (`pane_gate.limit_holds`) or shows the CLI's "Automatic
+continue stopped · your login changed or ended" line at one (`pane_gate.stopped_by_sign_in`), the
+folder is signed in to another account than the core launched on, and no continue was sent for that
+account yet (`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed
+before the send and given back when the send fails). The core is never restarted for it. With a
+stored sign-in file nothing is typed: the core's own switch path applies. A passive monitor
+(`--no-auto-answer`) and a worker seat's monitor never type it (the worker pool sends a seat its own).
+
 **One message per limit episode.** A usage-limit card (the monitor's card for a session at a
 limit screen, core or worker seat) is one message for as long as the limit stands on the pane. A
 tap that does not end the episode never closes it: Refresh options, a refused or failed action, a

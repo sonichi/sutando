@@ -791,6 +791,48 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
     return clear(workspace, now, by="account-change", seat=seat)
 
 
+# A sign-in file Claude Code keeps in plain text: while it is there, a running session does not pick
+# up another session's new sign-in by itself.
+STORED_SIGNIN = ".credentials.json"
+ACCOUNT_CONTINUE_FILE = "core-account-continue.json"
+
+
+def stored_signin(folder) -> bool:
+    """Whether `folder` holds a stored sign-in file. Existence only: the file is never opened."""
+    return bool(folder) and os.path.lexists(os.path.join(str(folder), STORED_SIGNIN))
+
+
+def claim_account_continue(workspace: Path, now: Optional[float] = None) -> Optional[str]:
+    """The account to send the core's one "continue" for, claimed, else None: the core's folder is
+    signed in to another account than the core launched on, holds no stored sign-in file, and no
+    continue was claimed for that account yet. A claim that cannot be recorded is None."""
+    to = launch_account_change(workspace)
+    if not to or stored_signin(_launch_config_dir()):
+        return None
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        done = {}
+    if isinstance(done, dict) and done.get("to") == to:
+        return None
+    try:
+        write_status(ACCOUNT_CONTINUE_FILE, {"to": to, "at": time.time() if now is None else now},
+                     workspace=Path(workspace))
+    except (OSError, ValueError):
+        return None
+    return to
+
+
+def release_account_continue(workspace: Path, to: str) -> None:
+    """Give back a claim whose continue was not typed, so the next pass may try. Never raises."""
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        if isinstance(done, dict) and done.get("to") == to:
+            write_status(ACCOUNT_CONTINUE_FILE, {}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+
+
 # A seat held on one account while its folder is signed in to another is restarted, at most this
 # many times per new account, each try this much later than the last (doubling).
 SEAT_RESTART_FILE = "core-seat-account-restart.json"

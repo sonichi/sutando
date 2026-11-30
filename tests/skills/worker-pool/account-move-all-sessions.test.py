@@ -888,6 +888,114 @@ class Adoption(Pool):
         self.assertEqual((self.kills, len(self.continues())), ([], 1))
 
 
+class AdoptionEdges(Pool):
+    """The adoption path's refusals and fallbacks, one at a time."""
+
+    STORED_SIGNIN = False
+
+    def go(self, **kw):
+        return pam.continue_parked(self.ws, REPO, W1, kw.pop("to", self.digest()), runner=self.runner, **kw)
+
+    def test_continue_refusals(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.assertEqual(pam.continue_parked(self.ws, REPO, W1, None)["result"], "refused")
+        with patch.object(sup, "_open_tmux", return_value=(None, self.session(W1))):
+            self.assertEqual(self.go()["why"], "it has no open run")
+        sup.set_paused(self.ws, W1, True)
+        self.assertIn("stopped", self.go()["why"])
+        sup.set_paused(self.ws, W1, False)
+        self.panes[self.session(W1)] = IDLE
+        self.assertEqual(self.go()["result"], "not-stopped")
+        self.panes[self.session(W1)] = BANNER
+        with patch.object(clh, "write_status", side_effect=OSError):
+            self.assertEqual(self.go()["why"], "its record could not be written")
+        with patch.object(sup.pane_gate, "deliver", side_effect=OSError):
+            self.assertEqual(self.go()["why"], "the sender could not be run")
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "a send that did not happen gives its claim back")
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.go()["result"], "sent")
+        self.assertEqual(self.go()["result"], "already")
+
+    def test_a_send_that_may_have_applied_is_not_typed_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 125
+        self.assertEqual(self.go()["result"], "sent")
+        self.assertEqual(self.go()["result"], "already")
+
+    def test_records_that_cannot_be_read(self):
+        (self.ws / "state" / f"account-move-continue.{self.session(W1)}.json").write_text("[]")
+        self.assertEqual(pam.continued_for(self.ws, W1), {})
+        (self.ws / "state" / pam.ADOPTED_FILE).write_text("[]")
+        self.assertEqual(pam._adopted(self.ws), "")
+
+    def test_the_folder_a_worker_signs_in_from(self):
+        self.assertEqual(pam.signin_folder(self.ws, W1), str(self.cfg))
+        (self.ws / "state" / f"core-launch-account.{self.session(W1)}.json").unlink()
+        self.assertEqual(pam.signin_folder(self.ws, W1), str(self.cfg), "no record and no folder of its own")
+        own = worker_claude_folder.folder(self.cfg, W1)
+        own.mkdir(parents=True)
+        self.assertEqual(pam.signin_folder(self.ws, W1), str(own))
+        self.assertEqual(pam.signin_folder(self.ws, "../x"), str(self.cfg))
+
+    def test_the_seat_watchers_command_with_no_account_change_sends_nothing(self):
+        self.panes[self.session(W1)] = BANNER
+        out = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.assertEqual(out["result"], "skipped")
+        self.assertEqual(self.typed, [])
+
+    def test_a_press_and_the_give_up(self):
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        self.sign_in("B")
+        self.cycle()
+        self.press(pam.CHECK)
+        self.cycle()
+        self.assertFalse(self.card().terminal, "still one left to send")
+        self.cycle(advance=pam.CARD_GIVE_UP_S)
+        self.assertTrue(self.card().terminal)
+
+    def test_a_worker_on_the_new_account_or_continued_by_its_watcher(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        pm._continue_instead(self.ws, REPO, W1, self.runner)  # the seat's watcher got there first
+        self.panes[self.session(W1)] = IDLE
+        self.cycle()
+        self.assertIn("sent continue", self.row(W1))
+        sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))  # restarted since
+        self.cycle()
+        self.assertEqual(self.row(W1), "Mars: on the new account ✓")
+        self.assertEqual(len(self.continues_typed()), 1)
+
+    def test_nothing_to_show_and_records_that_cannot_be_written(self):
+        self.sign_in("B")
+        clh.record_launch_account(self.ws, self.digest())  # the core started on B
+        sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))
+        self.assertEqual(self.cycle()["result"], "settled", "every session is on it already")
+        self.sign_in("C")
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.panes[self.session(W1)] = IDLE
+        with patch.object(clh, "write_status", side_effect=OSError):
+            self.assertEqual(self.cycle()["result"], "closed", "an unkept close record still closes it")
+        self.assertEqual(self.card().subject["workers"][W1]["why"], "", "the new reading is kept")
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        real = clh.write_status
+
+        def first_only(name, *a, **k):  # the claim is written, giving it back fails
+            if getattr(first_only, "done", False):
+                raise OSError("disk full")
+            first_only.done = True
+            return real(name, *a, **k)
+        with patch.object(clh, "write_status", side_effect=first_only):
+            self.assertEqual(self.go(to=self.digest())["result"], "refused")
+
+    def continues_typed(self):
+        return [t for t in self.typed if t[1] == "continue"]
+
+
 class CardWording(unittest.TestCase):
     def rows(self, mode, status, **w):
         state = {"mode": mode, "core": None,

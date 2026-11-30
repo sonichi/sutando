@@ -65,14 +65,11 @@ ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "
 # Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
 ADOPTING, CONTINUED, STOPPED = "adopting", "continued", "stopped"
 ADOPT, RESTART = "adopt", "restart"
-STORED_SIGNIN = ".credentials.json"
 CONTINUE_LINE = "continue"
 CONTINUE_FILE = "account-move-continue.json"
 ADOPTED_FILE = "account-move-adopted.json"
 FALLBACK_WHY = ("A stored sign-in file stops sessions picking up the new account by themselves; "
                 "they restart instead.")
-# Claude Code's line when a sign-in change cancels the automatic continue at a usage limit.
-_LOGIN_STOPPED = re.compile(r"Automatic continue stopped\s*·\s*your login changed or ended", re.I)
 BUSY, BACKGROUND, DIALOG, UNREAD = "busy", "background", "dialog", "unread"
 WAITING = (BUSY, BACKGROUND, DIALOG, UNREAD)
 # Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
@@ -112,21 +109,17 @@ def parked(text: str) -> bool:
 
 def stopped_at_limit(text: str) -> str:
     """"limit" when parked(); "login" when the CLI says a sign-in change stopped its automatic continue
-    and the prompt is idle with no turn after that line; "" otherwise."""
+    (pane_gate.stopped_by_sign_in); "" otherwise."""
     if parked(text):
         return "limit"
-    if not text or not text.strip():
-        return ""
     gate = sup.pane_gate
-    tail = "\n".join(gate.live_tail(sup.plain_text(text).splitlines()))
-    if _LOGIN_STOPPED.search(tail) and sup.classify_pane_text(text, "claude") == ps.PANE_IDLE:
-        return "login"
-    return ""
+    return "login" if gate.stopped_by_sign_in(text, gate.CLAUDE) else ""
 
 
 def stored_signin(folder) -> bool:
-    """Whether `folder` holds a stored sign-in file. Existence only: the file is never opened."""
-    return bool(folder) and os.path.lexists(os.path.join(str(folder), STORED_SIGNIN))
+    """Whether `folder` holds a stored sign-in file (core_limit_hold.stored_signin: existence only)."""
+    import core_limit_hold as clh
+    return clh.stored_signin(folder)
 
 
 def adopts(folder) -> bool:
@@ -549,10 +542,9 @@ def _adopt_pass(workspace, repo, manager, card, to: str, now: float, runner) -> 
     pressed = card.status == STATUS_IN_PROGRESS
     done = (all(w["status"] != STOPPED for w in state["workers"].values())
             or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S)
-    if pressed or message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]:
-        _set(manager, card, message, actions, state, reopen=pressed or not done)
-    elif state != card.subject:
-        _set(manager, card, card.message, actions, state, reopen=False)
+    changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
+    if pressed or changed or state != card.subject:
+        _set(manager, card, message, actions, state, reopen=pressed or (changed and not done))
     if done:
         manager.resolve(card.id)
         try:
