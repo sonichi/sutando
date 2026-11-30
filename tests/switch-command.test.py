@@ -2,9 +2,9 @@
 """The owner's model, runtime and account commands as plain text (src/switch_command.py).
 
 - Only the owner, in a private conversation with no cards: an owner-tier task with no collaborator
-  mark, or a Telegram task (its bridge writes no tier). Team and guest senders, a missing tier on any
-  other bridge, a group, and a header-looking line in the body are all refused, and no card script is
-  run for them. A task that came through s.space is left to the cards (exit 3).
+  mark. Team and guest senders, a missing tier on any bridge, a group, and a header-looking line in the
+  body are all refused, and no card script is run for them. A task that came through s.space is left
+  to the cards (exit 3).
 - Every fact and every switch is a card script's own: this module only words the JSON it prints.
 - `account switch` is refused in words that name where it can be done; nothing is read for it but the list.
 - A switch's outcome is one proactive message on the bridge it was asked on; a room is never answered here.
@@ -59,8 +59,9 @@ CORE = {"instance": "s_dspace", "owner_mxid": OWNER}
 SIMPLE = "opus=Opus;sonnet[1m]=Sonnet (1M context);default=Default"
 
 
-def telegram(words="/model", chat="4242", **extra):
-    head = {"id": "task-1", "source": "telegram", "interaction_type": "message", "chat_id": chat, **extra}
+def telegram(words="/model", chat="4242", tier="owner", **extra):
+    head = {"id": "task-1", "source": "telegram", **({"access_tier": tier} if tier else {}),
+            "interaction_type": "message", "chat_id": chat, **extra}
     return "\n".join(f"{k}: {v}" for k, v in head.items()) + f"\ntask: [Telegram @someone] {words}\n"
 
 
@@ -119,11 +120,12 @@ class Gate(Base):
                            (discord(tier="other"), "guest"), (discord(tier="ambient"), "guest"),
                            (discord(tier="owner", collaborator="true"), "team"),
                            (discord(tier="team", collaborator="true"), "team"),
-                           (telegram(access_tier="team"), "team"), (telegram(collaborator="true"), "guest")):
+                           (telegram(tier="team"), "team"), (telegram(collaborator="true"), "team"),
+                           (telegram(tier=""), "guest")):
             self.assertEqual(self.verdict(text), {"ok": False, "why": "not_owner", "tier": tier}, text)
 
-    def test_a_missing_tier_is_the_owner_only_on_a_bridge_that_admits_no_one_else(self):
-        self.assertTrue(self.verdict(telegram())["ok"])
+    def test_a_missing_tier_is_refused_on_every_bridge(self):
+        self.assertEqual(self.verdict(telegram(tier=""))["why"], "not_owner")
         for source, extra in (("discord", "channel_name: DM\nguild_name: DM\n"), ("slack", ""), ("chat", ""), ("voice", "")):
             text = f"id: t\nsource: {source}\nchannel_id: local-{source}\n{extra}task: /model\n"
             self.assertEqual(self.verdict(text)["why"], "not_owner", source)

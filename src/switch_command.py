@@ -9,9 +9,9 @@ The core runs it for a task from Telegram, Discord, Slack, local chat or local v
 prints as the task's answer. Which command the owner's words ask for is the core's reading; who may ask
 is decided here, from the task's own headers:
 
-- the owner only (`may_act`): an `access_tier: owner` task with no `collaborator`, or a Telegram task,
-  whose bridge admits no one but its allowlist and writes no tier. Anyone else gets the one line the
-  cards give them (src/card_words.py), and nothing is read or switched for them;
+- the owner only (`may_act`): an `access_tier: owner` task with no `collaborator`. A task with no tier
+  is refused on every bridge. Anyone else gets the one line the cards give them (src/card_words.py),
+  and nothing is read or switched for them;
 - a private conversation only: a group or a channel is answered with the cards' own "ask me in our DM";
 - a task that came through s.space is not answered here (exit 3): there the cards answer.
 
@@ -46,8 +46,6 @@ RUN_TIMEOUT_S = 90
 # A conversation with no cards, as the card scripts are given it in place of a room: "text:<source>".
 TEXT = "text:"
 SOURCES = ("telegram", "discord", "slack", "chat", "voice")
-# Bridges whose admission is the owner's allowlist alone and whose tasks therefore carry no tier.
-OWNER_ONLY_SOURCES = ("telegram",)
 SPACE_SOURCES = ("ag2space",)
 # The line a switch answers with is the task's own answer, so it is not sent a second time.
 ANSWERED_BY_TASK = ":switching"
@@ -107,11 +105,8 @@ def may_act(headers) -> dict:
         return {"ok": False, "why": "cards"}
     if source not in SOURCES:
         return {"ok": False, "why": "source"}
-    raw = str(headers.get("access_tier") or "").strip()
-    tier = ltp.canonical_access_tier(raw)
-    collaborator = bool(str(headers.get("collaborator") or "").strip())
-    owner = (tier == "owner" and not collaborator) or (not raw and not collaborator and source in OWNER_ONLY_SOURCES)
-    if not owner:
+    tier = ltp.canonical_access_tier(headers.get("access_tier"))
+    if tier != "owner" or str(headers.get("collaborator") or "").strip():
         return {"ok": False, "why": "not_owner", "tier": card_words.sender_tier(headers) or "guest"}
     if not is_private(headers):
         return {"ok": False, "why": "room"}

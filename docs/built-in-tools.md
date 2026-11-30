@@ -450,8 +450,8 @@ python3 src/switch_command.py --task-file <task file> account [list | switch <na
 
 **Send what it prints as the task's answer.** Exit 3 means the task came through s.space: post the
 card. The script decides who may ask from the task's own headers: the owner only (`access_tier: owner`
-with no `collaborator`, or a Telegram task, whose bridge admits only its allowlist), in a private
-conversation only. Anyone else gets one line and nothing is read or switched. A switch answers at once
+with no `collaborator`; a task with no tier is refused, and the Telegram bridge writes the tier only
+for the owner it resolves, never for another allowed sender), in a private conversation only. Anyone else gets one line and nothing is read or switched. A switch answers at once
 that it started; how it ended arrives as a proactive message on the same bridge. `account switch` is
 refused with where it can be done; a sign-in code or token is never asked for or accepted in chat.
 The facts and the switches are the card scripts' own (`skills/model-switch/`, `skills/runtime-switch/`,
