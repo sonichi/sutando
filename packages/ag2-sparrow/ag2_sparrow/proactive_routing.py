@@ -31,12 +31,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
 # Bridges that deliver proactive files; any other activity channel (voice, github-commits)
 # still routes to a default bridge rather than stranding the file.
 BRIDGE_CHANNELS = frozenset({"discord", "telegram", "ag2space", "slack"})
+
+# Activity surfaces a bridge carries: the owner on one is on that bridge.
+ACTIVITY_BRIDGE = {"matrixrtc-voice": "ag2space"}
+
+
+def activity_bridge(data) -> "str | None":
+    """The bridge an owner-activity record routes to, or None when it names none: a bridge
+    channel, a surface a bridge carries, else the `bridge` its writer was docked on."""
+    if not isinstance(data, dict):
+        return None
+    channel = data.get("channel")
+    if not isinstance(channel, str) or not channel:
+        return None
+    if channel in BRIDGE_CHANNELS:
+        return channel
+    if channel in ACTIVITY_BRIDGE:
+        return ACTIVITY_BRIDGE[channel]
+    docked = data.get("bridge")
+    return docked if isinstance(docked, str) and docked in BRIDGE_CHANNELS else None
 
 
 def should_claim_proactive(state_file_path: Path, this_channel: str) -> bool:
@@ -51,13 +71,13 @@ def should_claim_proactive(state_file_path: Path, this_channel: str) -> bool:
         ``True`` iff the calling bridge is the destination for proactive
         messages right now. The decision rule:
 
-          1. State file says ``data["channel"]`` is a known BRIDGE
-             channel (discord / telegram / ag2space / slack) → claim only when
-             ``last_channel == this_channel``. This is the message-
-             routing match — owner was last reading there, follow-up
-             goes there.
+          1. The record routes to a bridge (``activity_bridge``: a bridge
+             channel, a surface a bridge carries such as an s.space voice
+             call, or the ``bridge`` a docked voice session recorded) → claim
+             only when that bridge is ``this_channel``. Owner was last
+             there, follow-up goes there.
           2. State file missing / unreadable / malformed / no-channel
-             / channel-not-a-string / channel-not-a-bridge (e.g.
+             / channel-not-a-string / no bridge named (e.g. a local
              ``voice``, ``github-commits``) → default Discord. Owner
              messages must not get stranded when the last activity
              was on a non-bridge surface; Discord is the canonical
@@ -73,19 +93,11 @@ def should_claim_proactive(state_file_path: Path, this_channel: str) -> bool:
     except (OSError, json.JSONDecodeError):
         return this_channel == "discord"
 
-    if not isinstance(data, dict):
-        return this_channel == "discord"
+    routed = activity_bridge(data)
+    if routed is not None:
+        return routed == this_channel
 
-    last_channel = data.get("channel", "")
-    if not isinstance(last_channel, str) or not last_channel:
-        return this_channel == "discord"
-
-    # If the last-active channel is a known bridge, match strictly so
-    # only that bridge claims.
-    if last_channel in BRIDGE_CHANNELS:
-        return last_channel == this_channel
-
-    # Non-bridge channel: the owner was last on a surface that delivers no DMs,
+    # No bridge named: the owner was last on a surface that delivers no DMs,
     # so default to Discord rather than strand the file.
     return this_channel == "discord"
 
@@ -125,9 +137,14 @@ def proactive_worker(name) -> "str | None":
     return m.group(1) if m else None
 
 
+# The bridge a worker's own lane runs on; a name destined for any other bridge is that bridge's.
+WORKER_LANE_CHANNEL = "ag2space"
+
+
 def stamp_worker(name, worker: str) -> str:
     """`name` as `worker`'s session publishes it: a proactive name gains the `.by-<worker>` tag
-    unless it carries one; a task result, or a name published by the core ("" worker), is unchanged."""
+    unless it carries one; a task result, a name published by the core ("" worker), and a name
+    destined for a bridge other than the worker lane's own are unchanged, so that bridge delivers it."""
     base = Path(name).name
     if not worker or not base.startswith("proactive-") or not base.endswith(".txt") \
             or proactive_worker(base) is not None:
@@ -135,6 +152,8 @@ def stamp_worker(name, worker: str) -> str:
     if not _WORKER_ID_RE.match(worker):
         raise ValueError(f"not a worker id: {worker!r}")
     dest = proactive_destination(base)
+    if dest not in (None, WORKER_LANE_CHANNEL):
+        return base
     head = base[: -len(f".to-{dest}.txt")] if dest else base[: -len(".txt")]
     return f"{head}.by-{worker}" + (f".to-{dest}.txt" if dest else ".txt")
 
@@ -144,6 +163,13 @@ def lane_claims_proactive(name, lane_worker: str = "") -> bool:
     session stamped is that worker's own lane's alone; an unstamped file is never a worker lane's.
     `lane_worker` is the worker the claiming lane runs as, "" for a core lane or any other bridge."""
     return (proactive_worker(name) or "") == (lane_worker or "")
+
+
+def lane_claims_card(by_worker, lane_worker: str = "", primary: bool = False) -> bool:
+    """Which lane posts a decision card: one a worker's session asked (`by_worker`) is that worker's own
+    lane's alone; any other is the primary lane's, as before."""
+    by = by_worker if isinstance(by_worker, str) else ""
+    return by == (lane_worker or "") and (bool(by) or primary)
 
 
 # A message about one task (a named instance's id included) names it: proactive-about-<task id>--<ts>
@@ -163,10 +189,48 @@ def about_task_filename(task_id: str, ts, channel: "str | None" = None, worker: 
 PROACTIVE_OUTBOX_DIRNAME = ".outbox-ag2space-proactive"
 
 
-def proactive_item_id(stem: str, body: str) -> str:
-    """One outbox item per file name and body: a new body under a delivered name is a new send.
-    The room and thread are left out, since they are re-resolved on every pass."""
-    return f"{stem}~{hashlib.sha256(body.encode('utf-8')).hexdigest()[:16]}"
+def resolve_attachment_path(path: str) -> str:
+    """The file an attach marker names, as an uploader opens it: `~` expanded, links resolved."""
+    return os.path.realpath(os.path.expanduser(path.strip()))
+
+
+def read_attachment(path: str, admit, max_bytes: int) -> "tuple[str, bytes | None, str]":
+    """(resolved path, its bytes, "") for a regular file `admit` allows, of at most `max_bytes`,
+    read through one descriptor proven to be the admitted file; (resolved path, None, reason) else."""
+    try:  # pragma: no cover - imported here so a routing-only caller needs no reader
+        from .bounded_file_read import read_regular_bytes
+    except ImportError:  # pragma: no cover - flat src/ import path
+        from bounded_file_read import read_regular_bytes
+    resolved = resolve_attachment_path(path)
+    if admit is None or not admit(resolved):
+        return resolved, None, "path not allowlisted"
+
+    def same_file(info) -> str:
+        try:
+            ok = os.path.samestat(info, os.stat(resolved)) and admit(resolved)
+        except OSError:
+            ok = False
+        return "" if ok else "changed after its check"
+    data, reason = read_regular_bytes(resolved, max_bytes, follow=False, verify=same_file)
+    return (resolved, data, "") if data is not None else (resolved, None, reason or "not found")
+
+
+def attachment_identity(path: str, admit=None, max_bytes: int = 0) -> str:
+    """`<resolved path> <size> <sha256>` of what read_attachment would send, or the path and
+    why it would refuse: a changed file under the same path is a different attachment."""
+    resolved, data, reason = read_attachment(path, admit, max_bytes)
+    if data is None:
+        return f"{resolved} {reason}"
+    return f"{resolved} {len(data)} {hashlib.sha256(data).hexdigest()}"
+
+
+def proactive_item_id(stem: str, body: str, attachments=(), admit=None, max_bytes: int = 0) -> str:
+    """One outbox item per file name, body and attachments: a new body or a changed attachment
+    under a delivered name is a new send. The room and thread are re-resolved on every pass.
+    Only files `admit` allows, up to `max_bytes`, are read: the uploader's own gate."""
+    key = body if not attachments else "\0".join(
+        [body, *(attachment_identity(a, admit, max_bytes) for a in attachments)])
+    return f"{stem}~{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
 
 
 def about_task(name) -> "str | None":
@@ -220,10 +284,10 @@ def claims_unless_routed_elsewhere(name, state_file_path: Path, this_channel: st
     try:
         with open(state_file_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        last = data.get("channel") if isinstance(data, dict) else None
+        last = activity_bridge(data)
     except (OSError, ValueError, AttributeError):
         last = None
-    if isinstance(last, str) and last in BRIDGE_CHANNELS:
+    if last is not None:
         return last == this_channel
     return not other_bridges_configured
 
