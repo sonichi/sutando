@@ -247,6 +247,16 @@ class Surfaces(Workspace):
                     pass
         return out.getvalue()
 
+    def test_read_quota_routes_the_record_of_the_core_still_on_its_launch_account(self):
+        import core_limit_hold as clh
+        clh.record_launch_account(self.ws, self.a)
+        self.sl(self.core)
+        self._login(Path(self.core), ORG_B)  # the folder switches; the core has not restarted
+        out = json.loads(self._read_quota(["read-quota.py", "--json"]))
+        self.assertTrue(out["routed"], out)
+        self.assertTrue(out["available"], out)
+        self.assertIsNone(out["unavailable_reason"])
+
     def test_read_quota_default_and_json_output_carry_no_name(self):
         self.sl(self.other, five=90)
         self.sl(self.core)

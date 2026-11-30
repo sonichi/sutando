@@ -262,11 +262,13 @@ def availability_decision(
     *,
     base_url: "str | None",
     stale: bool,
+    account: Any = _CURRENT,
 ) -> dict[str, Any]:
-    """Return the one authoritative routed/fresh/accepted quota decision."""
+    """Return the one authoritative routed/fresh/accepted quota decision. `account` is the core's
+    account a status line record must be (default: its config dir's)."""
     payload = quota if isinstance(quota, dict) else {}
     statusline = payload.get("source") == STATUSLINE_SOURCE
-    verified = statusline and from_statusline(payload)
+    verified = statusline and from_statusline(payload, account)
     headers = payload.get("headers")
     headers = headers if isinstance(headers, dict) else {}
     status = headers.get("anthropic-ratelimit-unified-status", "unknown")

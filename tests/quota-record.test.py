@@ -336,6 +336,21 @@ class Writer(Base):
         self.assertTrue(clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
                                    launch_account=c).launch)  # A's hold never stops a launch onto C
 
+    def test_the_next_accounts_own_429_holds_its_launch_while_the_core_runs_on_another(self):
+        import core_limit_hold as clh
+        a = claude_account.account_fingerprint(self.core)
+        clh.record_launch_account(self.ws, a)
+        b = self._switch_folder("acct-C")
+        self.sl(_status(five=40), now=None)  # the new account's session writes its own record
+        self.rl(detail="usage limit reached")
+        rec = self.rec()
+        self.assertEqual(rec["accounts"][b]["limit_state"], "rejected")
+        self.path.write_text(json.dumps(dict(rec["accounts"][b], account=b)))
+        projects = Path(self._tmp.name) / "projects"
+        projects.mkdir()
+        self.assertFalse(clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
+                                    launch_account=b).launch)
+
     def test_with_the_launch_account_unknown_the_folder_decides_as_before(self):
         self.sl(_status(five=40), now=None)
         rec = self.rec()

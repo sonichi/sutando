@@ -303,7 +303,8 @@ def main():
     if "--accounts" in sys.argv:
         print_accounts(data, _current_account())
         return
-    if trusted_record(data, workspace=_workspace()) is None:
+    account = _current_account()  # one account for the trust check and the routing decision
+    if trusted_record(data, account) is None:
         print("quota-state.json holds another login's status line record, not this core's. Nothing guessed.")
         sys.exit(1)
     headers = data.get("headers", {})
@@ -336,6 +337,7 @@ def main():
         data,
         base_url=os.environ.get("ANTHROPIC_BASE_URL"),
         stale=stale,
+        account=account,
     )
     routed = decision["routed"]
     available = decision["available"]
