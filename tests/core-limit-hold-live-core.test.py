@@ -603,6 +603,8 @@ class ConfigNamesAnotherAccount(_Base):
             "switched before the launch, first seen by a tick after it": [-10, "B", "launch", 1],
             "same-account token refresh after the launch": [-10, "launch", 1, "rewrite"],
             "metadata rewrite after the launch, never read in between": [-10, "launch", "rewrite"],
+            "a round trip back to the launch's account (A to B to A)": [-10, "launch", 1, "B", 1.5, "A"],
+            "a round trip seen only at its end": [-10, "launch", 1, "B", "A"],
         }
         for name, steps in cases.items():
             with self.subTest(name):

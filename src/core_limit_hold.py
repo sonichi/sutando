@@ -782,14 +782,13 @@ def hold_while_wedged(workspace: Path, text: Optional[str], now: Optional[float]
 
 
 def _switched_since(workspace: Path, record: dict, now: float) -> bool:
-    """Whether the core's folder switched to another account after the launch `record` was written:
-    the account it reads now was not the last one seen, and that one was read at or after the launch.
-    A token refresh keeps the account, so it is no switch; a switch before any reading since is unknown."""
+    """Whether the core's folder now reads another account than the first one read after the launch
+    `record` was written. A token refresh keeps the account, a return to it is no switch, and a switch
+    before that first reading cannot be placed after the launch: each keeps the hold."""
     at = record.get("at")
-    switch = observe_session_switch(workspace, None, now)
-    prev = (switch or {}).get("prev_seen_at")
-    return bool(switch) and int(switch.get("gen") or 0) >= 1 and isinstance(at, (int, float)) \
-        and isinstance(prev, (int, float)) and prev >= at
+    switch = observe_session_switch(workspace, None, now) or {}
+    return isinstance(at, (int, float)) and switch.get("base_launch_at") == at \
+        and bool(switch.get("base_account")) and switch.get("account") != switch["base_account"]
 
 
 def release_on_account_change(workspace: Path, now: Optional[float] = None, account: Optional[str] = None,
@@ -841,8 +840,8 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
     """The latest switch of `folder`'s sign-in, as {"key", "gen", "since", "account"}, recorded when
     the account read now differs from the last one seen. A folder seen for the first time counts as
     switched when `launched` (the session's launch account) differs from it. None when unread.
-    `seen_at` is the first reading of the account at or after `launch_at`, kept on a switch as
-    `prev_seen_at`: the old account was still signed in then, so the switch came later."""
+    `base_account` is the first account read after the launch at `launch_at` (`base_launch_at`):
+    the one that launch's session is known to have had signed in at or after it started."""
     import fcntl
     if not folder:
         return None
@@ -863,14 +862,14 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 data = {}
             data = data if isinstance(data, dict) else {}
             seen = data.get(fk) if isinstance(data.get(fk), dict) else None
+            base = {k: seen[k] for k in ("base_launch_at", "base_account") if seen and k in seen}
             if seen is None:
-                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now,
-                        "seen_at": now}
+                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
             elif seen.get("account") != account:
-                seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
-                        "seen_at": now, "prev_seen_at": seen.get("seen_at")}
-            elif isinstance(launch_at, (int, float)) and not float(seen.get("seen_at") or 0) >= launch_at:
-                seen = {**seen, "seen_at": now}  # once per launch, not per tick
+                seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now}
+            if isinstance(launch_at, (int, float)) and base.get("base_launch_at") != launch_at:
+                base = {"base_launch_at": launch_at, "base_account": account}  # once per launch
+            seen = {**seen, **base}
             if data.get(fk) != seen:
                 data[fk] = seen
                 write_status(SWITCH_FILE, data, workspace=Path(workspace))
