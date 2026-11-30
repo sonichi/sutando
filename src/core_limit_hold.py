@@ -46,6 +46,7 @@ it holds nothing unless its text names a usage limit or a time to retry. The CLI
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -830,6 +831,17 @@ SWITCH_FILE = "core-signin-switches.json"
 SWITCH_FRESH_S = 30 * 60.0
 
 
+@contextlib.contextmanager
+def _state_lock(workspace: Path, name: str):
+    """Exclusive lock for a read-then-write of state record `name` across processes."""
+    import fcntl
+    lock = Path(workspace) / "state" / f".{name}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
 def _folder_key(folder) -> str:
     import hashlib
     return hashlib.sha256(os.path.realpath(str(folder)).encode()).hexdigest()[:16]
@@ -843,16 +855,12 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
     Given `core_launch_at` (the core's own launch record time; never a seat's), the first account
     read after that launch is kept once as the core's baseline (CORE_BASELINE_FILE), returned as
     `base_account`/`base_launch_at`: the account the core is known to have had at or after it started."""
-    import fcntl
     if not folder:
         return None
     now = time.time() if now is None else now
     fk = _folder_key(folder)
-    lock = Path(workspace) / "state" / f".{SWITCH_FILE}.lock"
     try:
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock, "a+b") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
+        with _state_lock(workspace, SWITCH_FILE):
             # Read under the lock: an account read before it could record a switch back that never was.
             account = account_fingerprint(str(folder))
             if not account:
@@ -923,30 +931,58 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
         return None
     key = switch["key"]
     try:
-        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        done = {}
-    if isinstance(done, dict) and done.get("key") == key:
-        return None
-    try:
-        write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
-                                             "state": "claimed"}, workspace=Path(workspace))
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            try:
+                done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                done = {}
+            if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
+                return None
+            # The switch lock is held through the claim write, so no switch is recorded between them.
+            with _state_lock(workspace, SWITCH_FILE):
+                if not _current_switch(workspace, key):
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
+                                                     "state": "claimed"}, workspace=Path(workspace))
     except (OSError, ValueError):
         return None
     return key
 
 
+def _current_switch(workspace: Path, key: str) -> bool:
+    """Whether `key` ("<folder>:<gen>") is still its folder's latest recorded switch (the caller holds
+    the switch record's lock): an observation older than a switch recorded since claims nothing."""
+    try:
+        fk, gen = key.rsplit(":", 1)
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        return int((data.get(fk) or {}).get("gen")) == int(gen)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _newer_switch(held, key: str) -> bool:
+    """Whether claim key `held` names a later switch of the same folder than `key` ("<folder>:<gen>"):
+    an observation made before another monitor's newer claim never replaces it."""
+    try:
+        hf, hg = str(held).rsplit(":", 1)
+        kf, kg = key.rsplit(":", 1)
+        return hf == kf and int(hg) > int(kg)
+    except (TypeError, ValueError):
+        return False
+
+
 def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
     "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
-    next pass may try. Never raises."""
+    next pass may try. The owner is told of an unknown one once per switch. Never raises."""
     try:
-        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
-        if isinstance(done, dict) and done.get("key") == key:
-            write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
-                         workspace=Path(workspace))
-            if verdict == "unknown" and done.get("state") != "unknown":
-                _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            if isinstance(done, dict) and done.get("key") == key:
+                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
+                             workspace=Path(workspace))
+                if verdict == "unknown" and done.get("state") != "unknown":
+                    _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
     except (OSError, ValueError):
         pass
 
