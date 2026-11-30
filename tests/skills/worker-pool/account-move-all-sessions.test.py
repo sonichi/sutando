@@ -53,6 +53,7 @@ def _load(name, path):
 
 pm = _load("pool_manage", SCRIPTS / "pool_manage.py")
 pam = _load("pool_account_move", SCRIPTS / "pool_account_move.py")
+_REAL_CORE_RUNS_CLAUDE = pam.core_runs_claude
 rem = pm.rem
 sup, wi, sw = rem.sup, rem.wi, rem.sw
 import core_limit_hold as clh  # noqa: E402
@@ -474,6 +475,138 @@ class OneMessage(Pool):
         for uuid, email in ACCOUNTS.values():
             for secret in (uuid, email, "org-A", "org-B"):
                 self.assertNotIn(secret, said)
+
+
+class Edges(Pool):
+    """Each refusal and fallback of the pass and the pool's re-check, one at a time."""
+
+    WORKERS = {W1: "claude", W2: "codex"}
+
+    def not_movable(self, w=W1, move="safe", runner=None):
+        with pm.rem.pool_lock(self.ws, 5):
+            return pm._not_movable(self.ws, w, runner or self.runner, move)
+
+    def test_the_pools_re_check_refuses_each_case(self):
+        self.sign_in("B")
+        self.assertEqual(self.not_movable(W2), "it does not run on Claude Code")
+        self.panes[self.session(W1)] = ""
+        self.assertEqual(self.not_movable(), "its pane could not be read")
+
+        def broken(argv, **kw):
+            if "capture-pane" in argv:
+                raise subprocess.TimeoutExpired(argv, 10)
+            return self.runner(argv, **kw)
+        self.assertEqual(self.not_movable(runner=broken), "its pane could not be read")
+        self.panes[self.session(W1)] = IDLE
+        rem.suspend(self.ws, "test")
+        self.assertEqual(self.not_movable(), "the pool is suspended")
+        self.assertEqual(self.cycle()["result"], "suspended")
+
+    def test_a_worker_with_no_open_run_or_its_own_folder_is_refused(self):
+        self.sign_in("B")
+        own = worker_claude_folder.folder(self.cfg, W1)
+        own.mkdir(parents=True)
+        clh.record_launch_account(self.ws, self.digest(), seat=self.session(W1), config_dir=str(own))
+        self.assertEqual(self.not_movable(), "it signs in from a folder of its own")
+        with patch.object(sup, "_open_tmux", return_value=(None, self.session(W1))):
+            self.assertEqual(self.not_movable(), "it has no open run")
+
+    def test_shared_folder_fallback_for_a_run_with_no_launch_record(self):
+        (self.ws / "state" / f"core-launch-account.{self.session(W1)}.json").unlink(missing_ok=True)
+        self.assertTrue(pam.shares_folder(self.ws, W1, self.session(W1)))
+        worker_claude_folder.folder(self.cfg, W1).mkdir(parents=True)
+        self.assertFalse(pam.shares_folder(self.ws, W1, self.session(W1)))
+        self.assertFalse(pam.shares_folder(self.ws, "../x", self.session(W1)))
+
+    def test_core_runtime_reading(self):
+        import sutando_config
+        with patch.object(sutando_config, "resolve_core_runtime", return_value="codex"):
+            self.assertFalse(_REAL_CORE_RUNS_CLAUDE())
+        with patch.object(sutando_config, "resolve_core_runtime", side_effect=RuntimeError):
+            self.assertTrue(_REAL_CORE_RUNS_CLAUDE())
+
+    def test_a_codex_core_has_no_row(self):
+        with patch.object(pam, "core_runs_claude", return_value=False):
+            self.sign_in("B")
+            self.cycle()
+            self.assertNotIn("The core:", self.card().message)
+
+    def test_pane_readings(self):
+        self.assertEqual(pam.unsafe(""), (pam.UNREAD, ""))
+        self.assertEqual(pam.unsafe("Do you want to proceed?\n❯ 1. Yes\n  2. No\n")[0], pam.DIALOG)
+        row = "  ◯ general-purpose  Reviewing the diff · 3m 1s · ↓ 1.2k tokens\n"
+        self.assertEqual(pam.background_work(row + "no prompt here\n"), "an agent")
+        self.assertEqual(pam.capture("s", "x", lambda *a, **k: (_ for _ in ()).throw(OSError())), "")
+
+    def test_rows_for_a_stopped_and_an_unanswering_worker(self):
+        self.sign_in("B")
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        with patch.object(rem.sw, "session_state", return_value="unknown"):
+            self.cycle()
+        self.assertIn("its screen shows something other than the prompt", self.row(W1))
+        sup.set_paused(self.ws, W1, True)
+        self.cycle()
+        self.assertIn("not running", self.row(W1))
+
+    def test_a_dispatch_that_cannot_start_is_looked_at_again(self):
+        self.sign_in("B")
+        with patch.object(pm, "dispatch_retry", side_effect=OSError):
+            self.run_pass()
+        self.assertEqual(self.dispatched, [])
+        self.assertNotIn("restarting", self.row(W1))
+
+    def test_a_reminder_that_cannot_be_written_is_tried_again(self):
+        blocked = self.ws / "blocked"
+        blocked.mkdir()
+        (blocked / "results").write_text("a file where the folder should be")
+        self.assertFalse(pam._remind(blocked, ["Mars"]))
+
+    def test_a_card_for_an_older_account_is_withdrawn_and_one_gives_up_after_a_day(self):
+        self.panes[self.session(W1)] = WORKING
+        self.sign_in("B")
+        self.cycle()
+        first = self.card().id
+        ACCOUNTS["C"] = ("uuid-cccc-3333", "third@example.test")
+        self.addCleanup(ACCOUNTS.pop, "C")
+        self.sign_in("C")
+        self.run_pass()
+        cards = [r for r in self.manager.store.all() if (r.subject or {}).get("source") == pam.SOURCE]
+        self.assertTrue(next(r for r in cards if r.id == first).terminal)
+        live = next(r for r in cards if not r.terminal)
+        self.run_pass(advance=pam.CARD_GIVE_UP_S + 1)
+        self.assertTrue(self.manager.get(live.id).terminal)
+        self.assertIn("I stopped tracking this", self.manager.get(live.id).message)
+
+    def test_follow_and_the_command_line(self):
+        clock = [0.0]
+
+        def sleep(s):
+            clock[0] += s
+        self.sign_in("B")
+        self.panes[self.session(W1)] = WORKING
+        with patch.object(pam, "run_pass", side_effect=lambda *a, **k: {"result": "updated"}) as rp:
+            out = pam.follow(self.ws, REPO, for_s=120, every_s=60, sleep=sleep, clock=lambda: clock[0])
+        self.assertEqual((out["result"], rp.call_count), ("updated", 3))
+        with patch.object(pam, "run_pass", return_value={"result": "settled"}), \
+                patch("sys.stdout", new=io.StringIO()) as o:
+            self.assertEqual(pam.main(["--workspace", str(self.ws), "pass"]), 0)
+        self.assertEqual(json.loads(o.getvalue())["result"], "settled")
+        with patch.object(pam, "follow", side_effect=OSError), patch("sys.stdout", new=io.StringIO()) as o:
+            self.assertEqual(pam.main(["--workspace", str(self.ws), "follow", "--every", "1"]), 1)
+
+    def test_the_sweep_step_reports_a_failure_and_goes_on(self):
+        with patch.object(pam, "run_pass", side_effect=RuntimeError):
+            self.assertEqual(rem.account_move_step(self.ws, REPO), {"result": "failed", "why": "RuntimeError"})
+
+
+class Launch(unittest.TestCase):
+    def test_a_core_with_no_launch_record_or_folder_is_never_changed(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(clh.launch_account_change(Path(td)))
+            clh.record_launch_account(Path(td), "abc")
+            with patch.object(clh, "_launch_config_dir", return_value=None):
+                self.assertIsNone(clh.launch_account_change(Path(td)))
 
 
 if __name__ == "__main__":

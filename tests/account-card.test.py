@@ -736,6 +736,27 @@ class ClaudeCoreSwitch(Base):
         self.assertEqual((out["late"]["status"], rc), ("posted", 0))
         self.assertFalse(receipt.exists(), "taken once its own outcome was told")
 
+    def test_a_late_switch_starts_the_pools_move_too(self):
+        receipt = self.cdir / (acc.RESULT % NONCE)
+        real = acc._post
+
+        def post(ws, room, body, card, op, **kw):
+            if op.endswith(":outcome"):
+                receipt.write_text(json.dumps({"v": 2, "nonce": NONCE, "ok": True, "label": "bob@work.io",
+                                               "verified": True}))
+            return real(ws, room, body, card, op, **kw)
+        with mock.patch.object(acc, "_post", post), mock.patch.object(acc, "start_moves", return_value=7) as moves:
+            _, out, _ = self.watch(claim=True)
+        self.assertEqual(out["late"]["say"], "After all: Now using bob@work.io." + acc.WORKERS_FOLLOW)
+        self.assertEqual(moves.call_count, 1, "only the late answer moved anything")
+
+    def test_a_move_that_cannot_start_is_not_claimed(self):
+        script = self.ws.parent / "pool2" / "pool_account_move.py"
+        script.parent.mkdir()
+        script.write_text("")
+        with mock.patch.object(acc, "MOVE_SCRIPT", script):
+            self.assertIsNone(acc.start_moves(self.ws, popen=mock.Mock(side_effect=OSError)))
+
     def test_a_receipt_after_not_known_is_told_after_all(self):
         rc, out, waited = self.watch({"ok": False, "error": "the sign-in was refused"}, claim=True,
                                      write_at=acc.CLAIMED_GIVE_UP_S + 120)
