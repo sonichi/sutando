@@ -29,6 +29,7 @@ case " $* " in
     # 2nd+ call: TMUX_PANE_TEXT_AFTER, when set, simulates the pane having moved
     # since the first read (a real terminal reflects typing or an appearing dialog).
     n=$(( $(cat "$TMUX_LOG.n" 2>/dev/null || echo 0) + 1 )); printf %s "$n" > "$TMUX_LOG.n"
+    [ "$n" -ge 2 ] && [ -n "${TMUX_HANG_LATER_CAPTURE:-}" ] && exec sleep 60
     if [ "$n" -ge 2 ] && [ -n "${TMUX_PANE_TEXT_AFTER+x}" ]; then printf '%b' "$TMUX_PANE_TEXT_AFTER"
     else printf '%b' "${TMUX_PANE_TEXT:-────\n❯ \n────\n}"; fi ;;
   *" display-message "*) printf '%s\n' "${TMUX_PANE_WIDTH:-80}";;
@@ -64,13 +65,36 @@ for f in "$HERE"/src/*; do [ "${f##*/}" = tmux-pane-keys.sh ] || ln -s "$f" "$FK
 cat > "$FK/src/tmux-pane-keys.sh" <<'SH'
 #!/usr/bin/env bash
 for a in "$@"; do last="$a"; done; printf 'pane-keys %s\n' "$*" >> "$TMUX_LOG"
-[ "$last" = Enter ] && exit "${PANEKEYS_ENTER_RC:-0}"; exit 0
+[ "$last" = Enter ] && exit "${PANEKEYS_ENTER_RC:-0}"
+case " $* " in *" -l "*) exit "${PANEKEYS_LITERAL_RC:-0}";; esac; exit 0
 SH
 for erc in 75 124 1 125; do
   : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"
   PATH="$T/bin:$PATH" PANEKEYS_ENTER_RC=$erc TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="$STOPPED_TYPED" bash "$FK/scripts/tmux-send-line.sh" probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped > "$T/out" 2> "$T/err"; rc=$?
   [ "$rc" = 125 ] && grep -q -- "-l continue" "$TMUX_LOG" && ok "RS9 Enter step fails ($erc) after the line was typed → 125 (unknown), never a refusal" || fail "RS9 Enter $erc" "rc=$rc $(cat "$T/err")"
 done
+# The line's own write fails: what it may have left in a composer that was empty is removed, and only that.
+fk(){ : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"; local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  env PATH="$T/bin:$PATH" "${e[@]}" bash "$FK/scripts/tmux-send-line.sh" probe continue --socket "$T/rs.sock" "$@" > "$T/out" 2> "$T/err"; echo $?; }
+bspaces(){ grep -o BSpace "$TMUX_LOG" | wc -l | tr -d ' '; }
+for c in "1 cont 4" "125 continue 8" "1 contin 6"; do set -- $c
+  rc=$(fk PANEKEYS_LITERAL_RC=$1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $2\\n}" -- --refuse-if-pending --require-stopped)
+  [ "$rc" = "$1" ] && [ "$(bspaces)" = "$3" ] && ! grep -q -- "-- Enter" "$TMUX_LOG" && grep -q "removed the partly typed '$2'" "$T/err" && ok "U1 the write fails ($1) leaving '$2' → $3 backspaces, no Enter, exit $1" || fail "U1 $c" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
+done
+for after in "cont and mine" "my own words" ""; do
+  rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $after\\n}" -- --refuse-if-pending --require-stopped)
+  [ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U2 the composer holds '$after', not a prefix of the line → left as it is" || fail "U2 '$after'" "rc=$rc bs=$(bspaces)"
+done
+for erc in 75 124; do
+  rc=$(fk PANEKEYS_LITERAL_RC=$erc TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ cont\\n}" -- --refuse-if-pending --require-stopped)
+  [ "$rc" = "$erc" ] && [ "$(bspaces)" = 0 ] && [ "$(cat "$TMUX_LOG.n")" = 1 ] && ok "U3 exit $erc typed nothing → the pane is not read again or touched" || fail "U3 $erc" "rc=$rc bs=$(bspaces)"
+done
+start=$SECONDS; rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_HANG_LATER_CAPTURE=1 TMUX_PANE_TEXT="$STOPPED_PANE" -- --refuse-if-pending --require-stopped)
+[ "$rc" = 125 ] && [ "$(bspaces)" = 0 ] && [ $((SECONDS - start)) -lt 20 ] && ok "U6 a server that does not answer the re-read → bounded, nothing touched, 125" || fail "U6" "rc=$rc bs=$(bspaces) took $((SECONDS - start))s"
+rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT='────\n❯ co\n────\n' TMUX_PANE_TEXT_AFTER='────\n❯ co\n────\n' --)
+[ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U4 text already in the composer is never cleared, even a prefix of the line" || fail "U4" "rc=$rc bs=$(bspaces)"
+rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT='some build output\n' TMUX_PANE_TEXT_AFTER='some build output\n❯ cont\n' --)
+[ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U5 a pane with no prompt line before the write is never cleared" || fail "U5" "rc=$rc bs=$(bspaces)"
 rc=$(TMUX_PANE_TEXT="$LIMIT_MENU" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS3 Claude Code's limit menu → refused, nothing typed into it" || fail "RS3" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='────\n❯ \n────\n' run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 8 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS4 an idle prompt is not stopped → 8" || fail "RS4" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-limit); [ "$rc" = 8 ] && ok "RS5 --require-limit alone still refuses the stopped line" || fail "RS5" "rc=$rc"

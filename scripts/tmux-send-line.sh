@@ -66,11 +66,30 @@ if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pan
 fi
 [ -n "$DRY" ] && { echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0; }
 TYPED=""
-keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; local rc=$?
+pane_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
+# A write that failed part-way can leave some of the line in a composer that was empty. Remove it only
+# when the composer holds nothing but a prefix of this line, so text anyone else typed is never touched.
+unstage() {
+  [ "$PRC" = 0 ] && [ -z "$PENDING" ] || return 0
+  local now n bs=()
+  # Bounded: after an uncertain write the server may not answer, and a read must not hang on it.
+  source "$REPO/src/bounded-wait.sh"
+  now="$(run_bounded 5 -- "$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null \
+    | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || return 0
+  [ -n "$now" ] && [ "${LINE#"$now"}" != "$LINE" ] || return 0
+  n="$("$PY" -c 'import sys; print(len(sys.argv[1]))' "$now")" || return 0
+  while [ "${#bs[@]}" -lt "$n" ]; do bs+=(BSpace); done
+  if pane_keys "${bs[@]}"; then
+    echo "tmux-send-line: removed the partly typed '${now:0:60}' from the composer" >&2
+  else echo "tmux-send-line: could not remove the partly typed '${now:0:60}'" >&2; fi
+}
+keys() { pane_keys "$@"; local rc=$?
   [ "$rc" = 0 ] && return 0; echo "tmux-send-line: send-keys failed" >&2
   # Once the line is in the composer, any later failure leaves it there: never a "nothing sent" exit.
   [ -n "$TYPED" ] && exit 125
-  case "$rc" in 75|124|125) exit "$rc" ;; *) exit 1 ;; esac; }
+  case "$rc" in 75|124) exit "$rc" ;; esac
+  unstage
+  [ "$rc" = 125 ] && exit 125; exit 1; }
 keys -l "$LINE"; TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25
