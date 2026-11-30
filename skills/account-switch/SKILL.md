@@ -35,7 +35,10 @@ encrypted box (a self-run Claude core) or in Settings, in the app's own box.
 
 - **In use.** A Codex core (TUI or app-server seat) is read by `src/codex_account.py`; a Claude core
   by `claude auth status --json` under the core's config dir. Addresses are masked (first letter and
-  domain) on the card.
+  domain) on the card. The account in use reads "email · organisation" (one email can be in several
+  organisations): a Claude core's from the folder's `.claude.json` `oauthAccount` organisation name when it
+  names that email, a Codex core's from the workspace name Codex reports; the email alone when there is no
+  name, never an id. A label too long for a button keeps the email whole and cuts the organisation ("…").
 - **Saved accounts (Codex core only).** The desktop keeps a copy of each ChatGPT sign-in the core has
   had in `<app support>/accounts/codex/<key>.json` (ag2space-cinny-desktop#1264; `<app support>` is
   `$SUTANDO_APP_SUPPORT`, else the folder of the desktop's `runtime.json`). `post` saves the

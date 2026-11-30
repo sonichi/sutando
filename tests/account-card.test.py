@@ -345,6 +345,14 @@ class CodexCard(Base):
                           "card:account:core:add"])
         self.assertEqual(self.fake.calls[0][3], DM)
 
+    def test_the_in_use_line_names_the_workspace_codex_reports(self):
+        for workspace, want in (("Acme", "alice@example.com · Acme"), (None, "alice@example.com")):
+            with self.subTest(workspace=workspace):
+                cur = acc.current("codex", codex_read=lambda home: {"kind": "chatgpt", "verified": True,
+                                                                    "email": "alice@example.com", "workspace": workspace})
+                self.assertEqual((cur["shown"], cur["email"]), (want, "alice@example.com"))
+                self.assertEqual(acc.in_use_words(cur), f"I'm using {want}.")
+
     def test_post_saves_the_signed_in_account_in_the_desktop_format_privately(self):
         self.signed_in(A)
         self.post()
@@ -2108,6 +2116,43 @@ class SelfRunClaude(SelfRunBase):
     def test_labels_never_show_an_id(self):
         self.assertEqual(acc.signins.label_of(ACCT_B), "bob@work.io")
         self.assertEqual(acc.signins.label_of({"accountUuid": "u", "organizationUuid": "o"}), "Claude account")
+
+    def test_the_in_use_line_and_row_name_the_organisation(self):
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertIn("I'm using alice@example.com · Acme.", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], "alice@example.com · Acme")
+
+    def test_an_unknown_organisation_shows_the_email_alone_and_never_its_id(self):
+        self.sign_in(ACCT_B, OAUTH_B)
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertIn("I'm using bob@work.io.", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], "bob@work.io")
+        self.assertNotIn("44444444", json.dumps(card))
+        self.assertNotIn("org ", json.dumps(card))
+
+    def test_one_email_in_two_organisations_shows_two_distinct_accounts(self):
+        self.post()
+        self.sign_in(dict(ACCT_A, organizationUuid="55555555-eeee-4eee-8eee-555555555555", organizationName="Globex"),
+                     OAUTH_B)
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertIn("I'm using alice@example.com · Globex.", card["text"])
+        menu = account_menu(card)
+        self.assertEqual([i["label"] for i in menu[:2]],
+                         ["alice@example.com · Globex (current)", "alice@example.com · Acme"])
+        self.assertEqual(menu[1]["reply"], "Use alice@example.com · Acme")
+        forget = card["groups"][0]["rows"][2]["actions"][0]["items"]
+        self.assertEqual([i["label"] for i in forget], ["Forget alice@example.com · Acme"])
+
+    def test_a_long_organisation_name_is_cut_and_the_email_kept_whole(self):
+        long_a, long_b = "alice@example.com · Acme " + "x" * 80, "alice@example.com · Globex " + "x" * 80
+        cut_a, cut_b = (acc._fit(n, "", acc.CURRENT_TAG) for n in (long_a, long_b))
+        self.assertTrue(len(cut_a) <= ac.LIMITS["label"] and len(cut_b) <= ac.LIMITS["label"])
+        self.assertTrue(cut_a.startswith("alice@example.com · Acme") and cut_a.endswith("…" + acc.CURRENT_TAG))
+        self.assertNotEqual(cut_a, cut_b)
+        self.assertEqual(acc._fit("Forget " + "y" * 90 + "@example.com", ""), ("Forget " + "y" * 90)[:80])
 
 
 class SelfRunClaudeEdges(SelfRunBase):
