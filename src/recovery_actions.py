@@ -475,9 +475,9 @@ def _answer_card(manager, req, line: str, outcome: str, now: float, check: Optio
         cur.message = f"{cur.message}\n\n{line}"
         subject = {k: v for k, v in (cur.subject or {}).items() if k != "receipt"}
         subject["verify"] = {"at": now, "outcome": outcome, **(check or {})}
-        if not (outcome == "done" and (check or {}).get("detached")):
-            # A detached restart's card carries no receipt until its outcome is known (verify_step):
-            # a client reading the card never sees "done" for a restart that then failed.
+        if not (outcome == "done" and _pending(check)):
+            # A pending action's card carries no receipt until its result is known (verify_step), by
+            # the rule its disk receipt uses: a client never sees "done" for one that then failed.
             subject["receipt"] = {"outcome": outcome, "at": int(now)}
         cur.subject = subject
         cur.revision += 1
@@ -625,6 +625,8 @@ def verify_step(manager, workspace: Path, session: str, blocked: bool, now: Opti
                 continue
             cur.message = f"{cur.message}\n\n{line}"
             cur.subject = {**(cur.subject or {}), "verify": {**check, "seen": seen}}
+            # What was pending is now seen: the card gets its receipt as the disk receipt turns final.
+            cur.subject.setdefault("receipt", {"outcome": str(check.get("outcome") or "done"), "at": int(at)})
             cur.revision += 1
             cur.updated_at = time.time()
             manager.store.save(cur)
@@ -747,8 +749,9 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
 
 
 def _pending(check: Optional[Dict]) -> Optional[Dict]:
-    """The part of a done action's check its receipt keeps: only an action finishing elsewhere (a
-    detached restart, or a worker's Escape owed its restart) is still pending once its receipt is saved."""
+    """Whether a done action's result is still to be seen, and the check that will see it: an action
+    finishing elsewhere (a detached restart, or a worker's Escape owed its restart). The one rule
+    for the disk receipt (`pending`) and for the card (no receipt shown until verify_step sees it)."""
     return dict(check) if check and (check.get("detached") or check.get("fallback")) else None
 
 

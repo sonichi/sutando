@@ -197,7 +197,8 @@ An action that finishes in a detached child (Restart core, Switch runtime, Retry
 core, a worker's restart, and a worker's Escape while its restart is still owed) is only started
 when its receipt is saved. That receipt is `done` with the optional object `pending`: what the
 executor still has to check (the detached action's key, the hold to put back, the fallback owed).
-The card shows no result while `pending` stands. Once the child's result is seen, the receipt is
+The card shows no result while `pending` stands: one rule (`recovery_actions._pending`) decides it
+for the receipt on disk and for the card, so the two never disagree. Once the child's result is seen, the receipt is
 rewritten without `pending`: unchanged when it succeeded, `failed` with its sentence when it did
 not, and the same card says which. A monitor that stopped after saving a pending receipt takes
 the check back up from the receipt on restart ("This was started before I was interrupted;
