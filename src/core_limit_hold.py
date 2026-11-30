@@ -768,15 +768,25 @@ def hold_while_wedged(workspace: Path, text: Optional[str], now: Optional[float]
     if hold.get("status") != "held" and isinstance(released, (int, float)) and 0 <= now - released < REARM_GRACE_S:
         return None
     model, account = (None, None) if seat else launch_identity(workspace)
-    # The screen is the running core's: its limit is the account it was launched with, not the one the
-    # config may name since (a switch not yet restarted on). Unknown: the config's, as before.
-    # A seat's is the one its own launch recorded; unknown stays unknown, so it is never released on it.
-    account = running_account(workspace, seat) if seat else (running_account(workspace) or account)
+    # A limit is the account its session launched on (a seat's: unknown stays unknown), not one named since.
+    # A core launched unread takes the folder's, unless the folder was seen switching after that launch.
+    record = {} if seat else _launch_record(workspace)
+    account = running_account(workspace, seat) if seat else (_record_account(record) or account)
+    if not seat and "account" in record and not _record_account(record) and _switched_since(workspace, record, now):
+        account = None
     # The caller has judged the screen a limit; text that names none is still this core's limit.
     limit = classify_text(text or "", now, model, PANE_SOURCE) or Limit("usage-limit", now, None, model, PANE_SOURCE)
     decide(workspace, now, evidence=(limit,), launch_model=limit.model or model, launch_account=account,
            seat=seat, seat_label=seat_label, card_surface=card_surface, account_card=account_card)
     return active_hold(workspace, now, seat)
+
+
+def _switched_since(workspace: Path, record: dict, now: float) -> bool:
+    """Whether the core's folder was seen switching sign-in after the launch `record` was written."""
+    at = record.get("at")
+    switch = observe_session_switch(workspace, None, now)
+    return bool(switch) and int(switch.get("gen") or 0) >= 1 and isinstance(at, (int, float)) \
+        and float(switch.get("since") or 0) > at
 
 
 def release_on_account_change(workspace: Path, now: Optional[float] = None, account: Optional[str] = None,
