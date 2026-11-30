@@ -136,10 +136,19 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   Esc or Ctrl+C Claude Code refuses plugin input until the person sends input (a Stop stands), and a
   submit answers `{ drop }`. The Mod then submits nothing and resends nothing: announcements are held
   in order, the status line under the prompt reads `N tasks waiting — type anything to resume`, and
-  one toast is shown per wait. The person's next main turn ends the hold, and what was held is
-  submitted once, in order, when that turn ends. The same status line is shown while submits resolve
-  but start no turn (those are still resent). `session.stop` is not hooked: the Mod's floor
-  (`MIN_CLAUDE_VERSION`) is below the engine that has the event, and naming it there stops the Mod loading.
+  one toast is shown per wait. The person's next input ends the hold (a `prompt.submit` whose
+  `origin.kind` is `composer`, `bridge` or `sdk`), and what was held is submitted once, in order,
+  when that turn ends. A turn the engine injects (`scheduled-trigger`, such as a session cron's
+  `/proactive-loop`, `task-notification` or `plugin`) does not clear the engine's Stop, so it never
+  lifts the hold. Any other main turn, or one with no origin, may try the held tasks once per hold;
+  refused for the Stop again, the hold stays until the person's input, so a recurring cron cannot
+  make it resubmit and re-hold on every fire. A hold that keeps tasks waiting for more than 5 minutes
+  (`SUTANDO_TASK_WATCH_HOLD_NOTICE_S` sets another number of seconds) writes one owner message,
+  `results/proactive-<ms>.txt` through `result_publish.py`, saying messages are held and that typing
+  anything into the core terminal releases them; nothing more is sent for that hold, and nothing
+  once it ends. The same status line is shown while submits resolve but start no turn (those are
+  still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
+  engine that has the event, and naming it there stops the Mod loading.
 - The Mod keeps a delivery trail in `<workspace>/logs/task-watch-mod.log`: each watcher start and
   end, each announcement and stderr line the watcher printed, and each submit's start and outcome
   (`ok`, `failed`, `timeout`, settled late). The watcher itself appends one line per start to
@@ -345,6 +354,7 @@ how `tests/watch-tasks-stream-shutdown-leaves-inflight-claim.test.py` interrupts
 - `tests/seat-inbox.test.py`: which inboxes are a registered seat, and the label each gets.
 - `src/agent/claude/task-watch-mod/tests/task-watch.test.ts` (`claude plugin test`, in CI): the Mod's
   spawn, announcement, restart, hand-off and session-end rules, that a task body is never submitted,
-  and that a submit which never settles is timed out and sent again.
+  that a submit which never settles is timed out and sent again, and that a session cron's turn
+  neither lifts a standing Stop nor goes without one owner notice once the hold runs long.
 - `tests/task-watch-mod-launch.test.sh`: the launchers' defaults and opt-outs, version floor and session marker.
 - `scripts/task-watch-mod-witness.sh` (local, needs a logged-in `claude`): the Mod in a real headless session.

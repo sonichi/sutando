@@ -180,6 +180,7 @@ class Base(unittest.TestCase):
                                     (acc, "codex_home", lambda: self.home),
                                     (acc, "claude_core_dir", lambda: self.cdir),
                                     (acc, "local_codex_homes", lambda user_home=None: list(self.agent_homes)),
+                                    (acc, "MOVE_SCRIPT", root / "no-pool" / "pool_account_move.py"),
                                     (connections, "read_rows", lambda ws=None: [CORE])):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -735,6 +736,27 @@ class ClaudeCoreSwitch(Base):
         self.assertEqual((out["late"]["status"], rc), ("posted", 0))
         self.assertFalse(receipt.exists(), "taken once its own outcome was told")
 
+    def test_a_late_switch_starts_the_pools_move_too(self):
+        receipt = self.cdir / (acc.RESULT % NONCE)
+        real = acc._post
+
+        def post(ws, room, body, card, op, **kw):
+            if op.endswith(":outcome"):
+                receipt.write_text(json.dumps({"v": 2, "nonce": NONCE, "ok": True, "label": "bob@work.io",
+                                               "verified": True}))
+            return real(ws, room, body, card, op, **kw)
+        with mock.patch.object(acc, "_post", post), mock.patch.object(acc, "start_moves", return_value=7) as moves:
+            _, out, _ = self.watch(claim=True)
+        self.assertEqual(out["late"]["say"], "After all: Now using bob@work.io." + acc.WORKERS_FOLLOW)
+        self.assertEqual(moves.call_count, 1, "only the late answer moved anything")
+
+    def test_a_move_that_cannot_start_is_not_claimed(self):
+        script = self.ws.parent / "pool2" / "pool_account_move.py"
+        script.parent.mkdir()
+        script.write_text("")
+        with mock.patch.object(acc, "MOVE_SCRIPT", script):
+            self.assertIsNone(acc.start_moves(self.ws, popen=mock.Mock(side_effect=OSError)))
+
     def test_a_receipt_after_not_known_is_told_after_all(self):
         rc, out, waited = self.watch({"ok": False, "error": "the sign-in was refused"}, claim=True,
                                      write_at=acc.CLAIMED_GIVE_UP_S + 120)
@@ -868,6 +890,38 @@ class ClaudeCoreSwitch(Base):
         state, words = acc.await_core(self.cdir, NONCE, "bob@work.io", sleep=sleep, clock=lambda: clock[0])
         self.assertEqual((state, words), ("done", "Now using bob@work.io."))
         self.assertGreaterEqual(clock[0], 100.0)
+
+    def test_a_switch_the_app_made_starts_the_pools_move_of_the_workers_on_that_folder(self):
+        script = self.ws.parent / "pool" / "pool_account_move.py"
+        script.parent.mkdir()
+        script.write_text("")
+        started = []
+
+        def popen(argv, **kw):
+            started.append((argv, kw.get("start_new_session")))
+            return mock.Mock(pid=77)
+        self.launch = popen
+        with mock.patch.object(acc, "MOVE_SCRIPT", script):
+            for answer, moved in (({"ok": True, "label": "bob@work.io", "verified": True}, True),
+                                  ({"ok": False, "error": "not saved"}, False)):
+                with self.subTest(answer=answer):
+                    started.clear()
+                    acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
+                    (self.cdir / (acc.RESULT % NONCE)).write_text(json.dumps({"v": 2, "nonce": NONCE, **answer}))
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        acc.main(["--workspace", str(self.ws), "await-core", "--room", DM, "--key",
+                                  ckey("bob@work.io"), "--nonce", NONCE], core=CORE, popen=popen,
+                                 execute=lambda *a, **k: self.fake.execute(*a, **k), sleep=lambda s: None)
+                    (self.cdir / acc.REQUEST).unlink(missing_ok=True)
+                    said = json.loads(out.getvalue())["say"]
+                    self.assertEqual(bool(started), moved)
+                    self.assertEqual(acc.WORKERS_FOLLOW.strip() in said, moved)
+                    if moved:
+                        argv, own_session = started[0]
+                        self.assertEqual(argv[1:], [str(script), "--workspace", str(self.ws), "--repo",
+                                                    str(acc._REPO), "follow"])
+                        self.assertTrue(own_session, "it outlives the core's restart")
 
     def test_the_watcher_without_the_cores_folder_refuses(self):
         with mock.patch.object(acc, "claude_core_dir", lambda: None):

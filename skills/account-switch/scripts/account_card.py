@@ -119,6 +119,9 @@ ACCOUNT_ROW, RUNTIME_ROW, MENU_LABEL = "Account", "Runs on", "Change"
 # in the "Runs on" row is that card's tap: `reply` hands it to that card's handler.
 RUNTIME_KIND, RUNTIMES = "runtime", (("claude", "Claude Code"), ("codex", "Codex"))
 RUNTIME_SCRIPT = _REPO / "skills" / "runtime-switch" / "scripts" / "runtime_card.py"
+# The pool's move of the workers that share the core's Claude folder (skills/worker-pool), when installed.
+MOVE_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "pool_account_move.py"
+WORKERS_FOLLOW = " Workers that share this sign-in move to it once their work is done; a card shows each."
 SETTINGS = ("Settings → Connections → the Sutando (on this computer) row → \"Switch account\". "
             "A sign-in opens there; paste the code only into that box in the app, never in this chat.")
 NO_CODE = "Never send me a sign-in code or token here."
@@ -1102,13 +1105,33 @@ def _tell(ws: Path, room: str, state: str, words: str, op: str, *, core, execute
     return out
 
 
-def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time) -> int:
+def start_moves(ws: Path, popen=subprocess.Popen) -> Optional[int]:
+    """Start the pool's move of the workers on the core's folder, detached; its pid, None without a pool.
+    It restarts each one only at a safe moment and keeps one card of where each session is."""
+    if not MOVE_SCRIPT.is_file():
+        return None
+    log = ws / "logs" / "account-move.log"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as fh:
+            proc = popen([sys.executable, str(MOVE_SCRIPT), "--workspace", str(ws), "--repo", str(_REPO), "follow"],
+                         cwd=str(_REPO), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    except OSError:
+        return None
+    return int(proc.pid)
+
+
+def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time,
+                   popen=subprocess.Popen) -> int:
     cdir = claude_core_dir()
     if cdir is None:
         return _emit({"status": "refused", "why": "the core's Claude folder is not known"}, 2)
     label = shown_names(claude_saved()).get(args.key) or "that account"
     path = cdir / (RESULT % args.nonce)
     state, words = await_core(cdir, args.nonce, label, sleep=sleep, clock=clock)
+    if state in ("done", "info") and words != UNTOLD and start_moves(ws, popen) is not None:
+        words += WORKERS_FOLLOW
     told_from = receipt(cdir, args.nonce) if words not in (UNTOLD, UNCLAIMED) else {}
     out = _tell(ws, args.room, state, words, f"account-card:{args.nonce}:outcome", core=core, execute=execute,
                 sleep=sleep)
@@ -1120,6 +1143,8 @@ def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep,
         late = late_answer(cdir, args.nonce, label, sleep=sleep, clock=clock)
         if late:
             state, words = late[0], f"After all: {late[1]}"
+            if state in ("done", "info") and start_moves(ws, popen) is not None:
+                words += WORKERS_FOLLOW
             lout = _tell(ws, args.room, state, words, f"account-card:{args.nonce}:late", core=core, execute=execute,
                          sleep=sleep)
             if lout["status"] == "posted":
@@ -1371,7 +1396,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     if args.cmd == "await-core":
         if not KEY_RE.fullmatch(args.key) or not NONCE_RE.fullmatch(args.nonce):
             return _emit({"status": "refused", "why": "that is not a request this card made"}, 2)
-        return cmd_await_core(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
+        return cmd_await_core(ws, args, core=core, execute=execute, sleep=sleep, clock=clock, popen=popen)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None

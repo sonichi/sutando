@@ -312,13 +312,18 @@ def _served_turn(entry: dict) -> Optional[str]:
 
 # ---- the hold record ----------------------------------------------------------
 
-def _hold_file(seat: Optional[str] = None) -> str:
-    """The core's record, or a worker seat's own, named by its tmux session."""
+def _seat_file(base: str, seat: Optional[str] = None) -> str:
+    """`base` for the core, or a worker seat's own copy of it, named by its tmux session."""
     if not seat:
-        return HOLD_FILE
+        return base
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", seat):
         raise ValueError(f"not a seat session name: {seat!r}")
-    return f"core-limit-hold.{seat}.json"
+    return f"{base[:-len('.json')]}.{seat}.json"
+
+
+def _hold_file(seat: Optional[str] = None) -> str:
+    """The core's record, or a worker seat's own, named by its tmux session."""
+    return _seat_file(HOLD_FILE, seat)
 
 
 def read_hold(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
@@ -439,6 +444,11 @@ def _launch_config_dir() -> Optional[str]:
         return None
 
 
+def launch_config_dir() -> Optional[str]:
+    """The config dir the core launches in, for a pool that derives its seats' folders from it."""
+    return _launch_config_dir()
+
+
 def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
     """(model, account) the next launch would run as, read the way the gate reads them."""
     config_dir = _launch_config_dir() if config_dir is None else config_dir
@@ -454,24 +464,35 @@ def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
 LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 
-def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None) -> None:
-    """Keep the account the core is being launched with; nothing when it cannot be read. Never raises."""
-    if not account:
+def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
+                          seat: Optional[str] = None, config_dir: Optional[str] = None) -> None:
+    """Keep the account the core is being launched with; nothing when it cannot be read. Never raises.
+    A worker `seat` has its own record, rewritten at every launch with the folder it signs in from
+    (`config_dir`), so an account that cannot be read never leaves the last run's in place."""
+    if not account and not seat:
         return
+    record = {"account": account or None, "at": time.time() if now is None else now}
+    if seat:
+        record["config_dir"] = str(config_dir) if config_dir else None
     try:
-        write_status(LAUNCH_ACCOUNT_FILE, {"account": account, "at": time.time() if now is None else now},
-                     workspace=Path(workspace))
-    except OSError:
+        write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
+    except (OSError, ValueError):
         pass
 
 
-def running_account(workspace: Path) -> Optional[str]:
-    """The account the running core was launched with (record_launch_account), else None."""
+def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
     try:
-        data = json.loads(status_read_path(LAUNCH_ACCOUNT_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        data = json.loads(status_read_path(_seat_file(LAUNCH_ACCOUNT_FILE, seat),
+                                           Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    account = data.get("account") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the running core (or worker `seat`) was launched with (record_launch_account),
+    else None."""
+    account = _launch_record(workspace, seat).get("account")
     return account if isinstance(account, str) and account else None
 
 
@@ -742,7 +763,8 @@ def hold_while_wedged(workspace: Path, text: Optional[str], now: Optional[float]
     model, account = (None, None) if seat else launch_identity(workspace)
     # The screen is the running core's: its limit is the account it was launched with, not the one the
     # config may name since (a switch not yet restarted on). Unknown: the config's, as before.
-    account = (running_account(workspace) or account) if not seat else account
+    # A seat's is the one its own launch recorded; unknown stays unknown, so it is never released on it.
+    account = running_account(workspace, seat) if seat else (running_account(workspace) or account)
     # The caller has judged the screen a limit; text that names none is still this core's limit.
     limit = classify_text(text or "", now, model, PANE_SOURCE) or Limit("usage-limit", now, None, model, PANE_SOURCE)
     decide(workspace, now, evidence=(limit,), launch_model=limit.model or model, launch_account=account,
@@ -767,6 +789,89 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
     if not held or not now_on or held == now_on:
         return None
     return clear(workspace, now, by="account-change", seat=seat)
+
+
+# A seat held on one account while its folder is signed in to another is restarted, at most this
+# many times per new account, each try this much later than the last (doubling).
+SEAT_RESTART_FILE = "core-seat-account-restart.json"
+SEAT_RESTART_MAX = 3
+SEAT_RESTART_RETRY_S = 300.0
+# Tries the pool skipped are given back, but only this many: a seat always skipped is let be.
+SEAT_RESTART_MAX_SKIPS = 12
+
+
+def seat_account_change(workspace: Path, seat: str, now: Optional[float] = None) -> Optional[str]:
+    """The account a held worker `seat` would restart on, else None. Its hold's account must be the
+    one its running process was launched with, and the one its folder is signed in to now must be
+    read and differ. Anything unread is None: nothing restarts. Read-only; digests only."""
+    hold = active_hold(workspace, now, seat) if seat else None
+    held = (hold or {}).get("account")
+    if not held or held != running_account(workspace, seat):
+        return None
+    return launch_account_change(workspace, seat)
+
+
+def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
+    folder it launches in. None when not recorded."""
+    if not seat:
+        return _launch_config_dir()
+    folder = _launch_record(workspace, seat).get("config_dir")
+    return folder if isinstance(folder, str) and folder else None
+
+
+def launch_account_change(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the folder of the core (or worker `seat`) is signed in to now, when it differs
+    from the one that session was launched with; else None. Anything unread is None. Digests only."""
+    launched, folder = running_account(workspace, seat), launch_folder(workspace, seat)
+    if not launched or not folder:
+        return None
+    now_on = account_fingerprint(folder)
+    return now_on if now_on and now_on != launched else None
+
+
+def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],
+                                   now: Optional[float] = None, spawn=None) -> bool:
+    """Start `command` (the restart the seat's pool injected) when seat_account_change() names an
+    account and a try is due. The try is recorded first: one that cannot be counted is not started,
+    so a failing restart is bounded. True when a restart was started."""
+    now = time.time() if now is None else now
+    workspace = Path(workspace)
+    to = seat_account_change(workspace, seat, now) if command else None
+    if not to:
+        return False
+    launched = _launch_record(workspace, seat).get("at")
+    name = _seat_file(SEAT_RESTART_FILE, seat)
+    try:
+        tried = json.loads(status_read_path(name, workspace).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        tried = {}
+    # Counted per launch and per new account: a restarted seat, or a third account, starts afresh.
+    if not isinstance(tried, dict) or tried.get("to") != to or tried.get("launched") != launched:
+        tried = {}
+    tries, next_at = int(tried.get("tries") or 0), tried.get("next_at")
+    if tries >= SEAT_RESTART_MAX or (isinstance(next_at, (int, float)) and now < next_at):
+        return False
+    try:
+        write_status(name, {**tried, "to": to, "launched": launched, "tries": tries + 1,
+                            "next_at": now + SEAT_RESTART_RETRY_S * 2 ** tries}, workspace=workspace)
+    except OSError:
+        return False
+    return bool((spawn or _spawn_relaunch)(workspace, {"command": list(command)}, None))
+
+
+def refund_seat_restart(workspace: Path, seat: str) -> None:
+    """A try the seat's pool skipped before touching anything is not spent; its wait still stands,
+    so the next one is no sooner. Never raises."""
+    try:
+        name = _seat_file(SEAT_RESTART_FILE, seat)
+        tried = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+        skips = int(tried.get("skips") or 0) if isinstance(tried, dict) else SEAT_RESTART_MAX_SKIPS
+        if skips < SEAT_RESTART_MAX_SKIPS and int(tried.get("tries") or 0) > 0:
+            write_status(name, dict(tried, tries=int(tried["tries"]) - 1, skips=skips + 1),
+                         workspace=Path(workspace))
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def release_pane_hold(workspace: Path, now: Optional[float] = None,

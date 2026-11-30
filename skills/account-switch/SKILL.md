@@ -65,6 +65,19 @@ lists them), which only the desktop can put in place, so its card offers only "A
     with the core runtime card's own words and commands (`card:runtime:core:<claude|codex>`).
   The card keeps `account_controls`, by which the desktop on the core's computer draws its own controls.
 
+## The workers on the same sign-in
+
+A running Claude Code session keeps the sign-in it started with. When the desktop's answer says a
+Claude core's switch is made, `await-core` also starts the worker pool's move
+(`skills/worker-pool/scripts/pool_account_move.py follow`, detached; only when that skill is installed)
+and its outcome adds one sentence saying so. The pool restarts each worker that shares the core's
+folder into its own conversation once its turn and background work have ended, and keeps one card,
+"Moving sessions to the new account", that says per session whether it is on the new account, waiting
+(and why, with "Move now"), or still on the old account until it restarts. Nothing claims a session is on
+the new account before it has restarted on it. Codex workers and workers with their own Claude folder
+are not part of it. No sign-in is copied or stored for this: a core with no desktop store moves its
+workers onto whatever account the folder is signed in to.
+
 ## A tap
 
 `src/agent_card.py click` routes a tap to `account_card.py reply` (the recorded handler). A "Runs on"
