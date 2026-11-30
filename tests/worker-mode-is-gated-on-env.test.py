@@ -79,7 +79,7 @@ def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
         shutil.copytree(REPO / "src", root / "src", symlinks=True)
         shutil.copytree(REPO / "scripts", root / "scripts", symlinks=True)
         (root / "skills" / "worker-pool" / "scripts").mkdir(parents=True)
-        for name in ("launch-worker-session.sh", "worker-mcp-credential.sh"):
+        for name in ("launch-worker-session.sh", "worker-mcp-credential.sh", "worker-claude-folder.sh"):
             shutil.copy2(REPO / "skills" / "worker-pool" / "scripts" / name,
                          root / "skills" / "worker-pool" / "scripts" / name)
         delivery_script = root / "skills" / "worker-pool" / "scripts" / "pool_delivery.py"
@@ -96,7 +96,7 @@ def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
         (ws / "state" / "core-supervisor-relay-loop.pid").write_text(str(os.getpid()))
         bind = td / "bin"; bind.mkdir(); (td / "home").mkdir()
         sock = td / "t.sock"
-        for stub, body in (("claude", 'echo $$ > "$HOME/claude.pid"\nsleep 300\n'), ("pgrep", pgrep_stub),
+        for stub, body in (("claude", '[ "$1" = --version ] && exit 0\necho $$ > "$HOME/claude.pid"\nsleep 300\n'), ("pgrep", pgrep_stub),
                            ("lsof", "exit 1\n"), ("launchctl", "exit 1\n")):
             (bind / stub).write_text("#!/bin/bash\n" + body); (bind / stub).chmod(0o755)
         tm = lambda *a: subprocess.run([tmux, "-S", str(sock), *a], capture_output=True, text=True)
@@ -270,7 +270,7 @@ def _worker_env(extra_env: dict, td: Path) -> list[str]:
         shutil.copytree(REPO / "src", root / "src", symlinks=True)
         shutil.copytree(REPO / "scripts", root / "scripts", symlinks=True)
     (root / "skills" / "worker-pool" / "scripts").mkdir(parents=True, exist_ok=True)
-    for name in ("launch-worker-session.sh", "worker-mcp-credential.sh"):
+    for name in ("launch-worker-session.sh", "worker-mcp-credential.sh", "worker-claude-folder.sh"):
         shutil.copy2(REPO / "skills" / "worker-pool" / "scripts" / name,
                      root / "skills" / "worker-pool" / "scripts" / name)
     ws = td / "ws"; ws.mkdir(exist_ok=True)
