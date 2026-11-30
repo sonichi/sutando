@@ -466,11 +466,9 @@ LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
                           seat: Optional[str] = None, config_dir: Optional[str] = None) -> None:
-    """Keep the account the core is being launched with; nothing when it cannot be read. Never raises.
-    A worker `seat` has its own record, rewritten at every launch with the folder it signs in from
-    (`config_dir`), so an account that cannot be read never leaves the last run's in place."""
-    if not account and not seat:
-        return
+    """Keep the account the core (or worker `seat`) is being launched with. Never raises.
+    Rewritten at every launch, so an account that cannot be read never leaves the last run's in
+    place; a seat's record also names the folder it signs in from (`config_dir`)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
@@ -489,11 +487,15 @@ def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _record_account(record: dict) -> Optional[str]:
+    account = record.get("account")
+    return account if isinstance(account, str) and account else None
+
+
 def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account the running core (or worker `seat`) was launched with (record_launch_account),
     else None."""
-    account = _launch_record(workspace, seat).get("account")
-    return account if isinstance(account, str) and account else None
+    return _record_account(_launch_record(workspace, seat))
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,
@@ -941,20 +943,52 @@ def seat_switch_due(workspace: Path, seat: str, now: Optional[float] = None) -> 
 def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
     folder it launches in. None when not recorded."""
+    return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
+
+
+def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
     if not seat:
         return _launch_config_dir()
-    folder = _launch_record(workspace, seat).get("config_dir")
+    folder = record.get("config_dir")
     return folder if isinstance(folder, str) and folder else None
+
+
+def _account_change(workspace: Path, seat: Optional[str]) -> Optional[tuple]:
+    # One read of the launch record: a launch replacing it mid-check cannot pair two runs' accounts.
+    record = _launch_record(workspace, seat)
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    if not launched or not folder:
+        return None
+    now_on = account_fingerprint(folder)
+    return (launched, now_on) if now_on and now_on != launched else None
 
 
 def launch_account_change(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account the folder of the core (or worker `seat`) is signed in to now, when it differs
     from the one that session was launched with; else None. Anything unread is None. Digests only."""
-    launched, folder = running_account(workspace, seat), launch_folder(workspace, seat)
-    if not launched or not folder:
+    change = _account_change(workspace, seat)
+    return change[1] if change else None
+
+
+def session_seat(env=None) -> tuple:
+    """(is the core or a pool worker, its seat) for the Claude session whose environment is `env`:
+    the core by its launcher's mark (seat None), a worker by its tmux session. (False, None) else."""
+    env = os.environ if env is None else env
+    if env.get("SUTANDO_WORKER_ID"):
+        seat = env.get("SUTANDO_TMUX_SESSION") or ""
+        return (True, seat) if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", seat) else (False, None)
+    if env.get("SUTANDO_CORE_SESSION") == "1" and not env.get("SUTANDO_INSTANCE_ID"):
+        return True, None
+    return False, None
+
+
+def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
+    """(launched, now_on) when the session `env` describes (session_seat) was launched on one account
+    and its folder is signed in to another now; else None. Anything unread is None. Digests only."""
+    known, seat = session_seat(env)
+    if not known:
         return None
-    now_on = account_fingerprint(folder)
-    return now_on if now_on and now_on != launched else None
+    return _account_change(workspace, seat)
 
 
 def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],

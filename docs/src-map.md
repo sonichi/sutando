@@ -95,6 +95,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core_recovery_state.py`** — The core's recovery record (`core_recovery.v1`): one derivation, one writer.
 - **`core_restart_intent.py`** — core_restart_intent.py — the owner's easy-restart intent file (sonichi#2401).
 - **`core_runtime_record.py`** — Atomic publication of a confirmed core launch observation shared by CLI adapters.
+- **`core_session_model.py`** — The model the Claude core is running, as its own session reports it; the one answer for every reader.
 - **`correlation_log.py`** — One writer for task-correlation records: <workspace>/state/correlation.jsonl.
 - **`crash-only.ts`** — crash-only.ts — voice-agent fatal-path helpers (design 1d; impl plan WS1 Steps 1–2, amendments R1/R2).
 - **`credential-resolver.ts`** — Credential resolver — capability, not key (G8, desktop-parity plan).

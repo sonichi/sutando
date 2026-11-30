@@ -104,6 +104,15 @@ def in_use(rec: dict, now: Optional[float] = None) -> str:
     return working(rec)
 
 
+def named(rec: dict) -> str:
+    """The model a reader names as the core's: `in_use` while the pick is pending or was not taken,
+    else the record's own pick ('' for none). Never a pick Codex has not run."""
+    if rec.get("status") in ("pending", *NOT_TAKEN):
+        return in_use(rec)
+    model = rec.get("model")
+    return model if isinstance(model, str) else ""
+
+
 def current(state_dir) -> str:
     """The model the Codex core is to use, '' for none: the last pick, or, once Codex refused it,
     the last model Codex took."""
