@@ -981,7 +981,83 @@ def main() -> int:
     for _f in ("core-runtime.json", "runtime-models.codex.json"):
         (_st / _f).unlink()
     check(_wrtc._QUOTA_STATUS_READER is None and rtc._QUOTA_STATUS_READER is not None,
-          "quota-tracker's switch is on by default; a pool worker's lane carries no core quota")
+          "quota-tracker's switch is on by default; a lane of an unknown pool worker carries no quota")
+    # A pool worker's own lane carries the quota of the account its seat was launched on.
+    import connections as _conn
+    _lane_worker = _conn.lane_worker
+    _wl.lane_dirs = lambda ws, inst: (Path(tmp, "wtasks"), Path(tmp, "wresults"), True)
+    _conn.lane_worker = lambda inst, ws=None: "w1"
+    try:
+        _w1spec = importlib.util.spec_from_file_location("rtc_worker_quota", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _w1rtc = importlib.util.module_from_spec(_w1spec)
+        _w1spec.loader.exec_module(_w1rtc)
+    finally:
+        _wl.lane_dirs, _conn.lane_worker = _lane_dirs, _lane_worker
+    check(_w1rtc._QUOTA_STATUS_READER is not None, "a pool worker's own lane gets a seat-bound quota reader")
+    from unittest import mock as _wmock
+    import core_limit_hold as _wclh
+    _w1dir = rtc.WS / "state" / "workers" / "w1"
+    _w1dir.mkdir(parents=True, exist_ok=True)
+
+    def _w1run(run_id):
+        (_w1dir / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": run_id}))
+        (_w1dir / "incarnations.json").write_text(json.dumps({"incarnations": [
+            {"incarnation_id": run_id, "started_at": "2026-11-20T11:00:00Z",
+             "tmux": {"session_name": "sutando-worker-w1"}, "ended_at": None}]}))
+
+    def _w1beat():
+        _w1rtc._last_heartbeat_at = 0.0
+        STATE["heartbeats"].clear()
+        _w1rtc._post_heartbeat(set(), force=True)
+        return STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+
+    def _w1pct(beat):
+        return (beat.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct")
+
+    _w1run("i1")
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
+        "accounts": {"abababababab": {"source": "statusline", "utilization_5h": 0.17, "limit_state": "allowed"},
+                     "cdcdcdcdcdcd": {"source": "statusline", "utilization_5h": 0.172, "limit_state": "allowed"}}}))
+    _own_folder = _w1rtc._sutando_worker_has_own_folder
+    _w1rtc._sutando_worker_has_own_folder = lambda w: True
+    with _wmock.patch.object(_wclh, "launch_identity", return_value=("opus", "c0c0c0c0c0c0")), \
+            _wmock.patch("claude_account.core_account", return_value="c0c0c0c0c0c0"):
+        _hbw = _w1beat()
+        check("quota" not in (_hbw.get("health") or {}) and "quota_status.v1" not in _hbw.get("capabilities", []),
+              "an own-folder worker whose launch account is unrecorded sends no quota block and no capability")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i0")
+        _hbw = _w1beat()
+        check("quota" not in (_hbw.get("health") or {}),
+              "a launch record written for the worker's previous run never speaks for its current one")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i1")
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 17.0 and "quota_status.v1" in _hbw.get("capabilities", []),
+              "an own-folder worker's lane sends its own launch account's quota, with quota_status.v1")
+        _w1run("i2")
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2")
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 17.2,
+              "a new run on another account replaces the held block at once, however close its numbers")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: False
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir())
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 90.0 and "quota_status.v1" in _hbw.get("capabilities", []),
+              "a worker on the core's Claude folder sends the core's quota, its own account unread")
+    _w1rtc._sutando_worker_has_own_folder = _own_folder
+    _cfg = Path(tmp, "claude-core")
+    with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):
+        check(_own_folder("w1") is False, "the pool gave the worker no Claude folder of its own")
+        (Path(tmp, "claude-core-workers") / "w1").mkdir(parents=True)
+        check(_own_folder("w1") is True, "the pool gave the worker a Claude folder of its own")
+    with _wmock.patch.object(_wclh, "launch_config_dir", return_value=None):
+        check(_own_folder("w1") is None, "without the core's folder, whether a worker has its own is unknown")
+    (rtc.WS / "state" / "quota-state.json").unlink()
+    shutil.rmtree(_w1dir)
+    (rtc.WS / "state" / "core-launch-account.sutando-worker-w1.json").unlink()
     # A proxy record speaks for the core only with the core's own acct_ label (none while unread).
     import core_limit_hold as _clh
     import quota_availability as _qa
