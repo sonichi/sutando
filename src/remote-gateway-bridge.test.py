@@ -1026,17 +1026,19 @@ def main() -> int:
         _hbw = _w1beat()
         check("quota" not in (_hbw.get("health") or {}) and "quota_status.v1" not in _hbw.get("capabilities", []),
               "an own-folder worker whose launch account is unrecorded sends no quota block and no capability")
-        _wclh.record_launch_account(rtc.WS, "abababababab", now=time.time() - 10 ** 9,
-                                    seat="sutando-worker-w1", config_dir="cfg")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i0")
         _hbw = _w1beat()
         check("quota" not in (_hbw.get("health") or {}),
-              "a launch record written before the worker's current run never speaks for it")
-        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg")
+              "a launch record written for the worker's previous run never speaks for its current one")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i1")
         _hbw = _w1beat()
         check(_w1pct(_hbw) == 17.0 and "quota_status.v1" in _hbw.get("capabilities", []),
               "an own-folder worker's lane sends its own launch account's quota, with quota_status.v1")
         _w1run("i2")
-        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg")
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2")
         _hbw = _w1beat()
         check(_w1pct(_hbw) == 17.2,
               "a new run on another account replaces the held block at once, however close its numbers")

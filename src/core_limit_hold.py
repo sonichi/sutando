@@ -469,13 +469,17 @@ LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 
 def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
-                          seat: Optional[str] = None, config_dir: Optional[str] = None) -> None:
+                          seat: Optional[str] = None, config_dir: Optional[str] = None,
+                          run: Optional[str] = None) -> None:
     """Keep the account the core (or worker `seat`) is being launched with. Never raises.
     Rewritten at every launch, so an account that cannot be read never leaves the last run's in
-    place; a seat's record also names the folder it signs in from (`config_dir`)."""
+    place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
+    the worker run (incarnation id) it was written for (`run`)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
+        if run:
+            record["run"] = str(run)
     try:
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
@@ -496,19 +500,19 @@ def _record_account(record: dict) -> Optional[str]:
     return account if isinstance(account, str) and account else None
 
 
-def running_account(workspace: Path, seat: Optional[str] = None,
-                    since: Optional[float] = None) -> Optional[str]:
+def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account the running core (or worker `seat`) was launched with (record_launch_account),
-    else None. With `since`, only a launch recorded at or after it (epoch) counts."""
-    return _record_account(_launch_record_since(workspace, seat, since))
+    else None."""
+    return _record_account(_launch_record(workspace, seat))
 
 
-def _launch_record_since(workspace: Path, seat: Optional[str], since: Optional[float]) -> dict:
+def seat_launch(workspace: Path, seat: str, run: str) -> tuple:
+    """(account, folder) worker `seat`'s launch record names, from one read, only when it was written
+    for worker run `run`; (None, None) for another run's, an unnamed run's or none."""
     record = _launch_record(workspace, seat)
-    at = record.get("at")
-    if since is not None and (isinstance(at, bool) or not isinstance(at, (int, float)) or at < since):
-        return {}
-    return record
+    if not run or record.get("run") != run:
+        return None, None
+    return _record_account(record), _record_folder(record, seat)
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,
@@ -1025,10 +1029,10 @@ def seat_switch_due(workspace: Path, seat: str, now: Optional[float] = None) -> 
     return switch["key"] if switch_due(switch, now) else None
 
 
-def launch_folder(workspace: Path, seat: Optional[str] = None, since: Optional[float] = None) -> Optional[str]:
-    """The Claude folder a worker `seat` was launched from (its launch record, with `since` only one
-    recorded at or after it); the core's is the folder it launches in. None when not recorded."""
-    return _record_folder(_launch_record_since(workspace, seat, since) if seat else {}, seat)
+def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
+    folder it launches in. None when not recorded."""
+    return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
 
 
 def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:

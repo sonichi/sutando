@@ -283,9 +283,9 @@ class WorkerSeat(unittest.TestCase):
         (base / "incarnations.json").write_text(json.dumps({"incarnations": [old, run]}))
         (base / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": run_id}))
 
-    def launched(self, digest, folder=OWN_DIR, at=NOW):
+    def launched(self, digest, folder=OWN_DIR, at=NOW, run="i2"):
         import core_limit_hold
-        core_limit_hold.record_launch_account(self.ws, digest, now=at, seat=SEAT, config_dir=folder)
+        core_limit_hold.record_launch_account(self.ws, digest, now=at, seat=SEAT, config_dir=folder, run=run)
 
     def write(self, rec):
         (self.ws / "state" / "quota-state.json").write_text(json.dumps(rec))
@@ -311,7 +311,7 @@ class WorkerSeat(unittest.TestCase):
         self.write(self.core_record())
         core = qs.read(self.ws, now=NOW)
         self.assertEqual(self.read(own=False), core)  # no launch record; the pool gave it no folder
-        self.launched(WORKER_DIGEST, folder=OWN_DIR, at=NOW - 7200)  # the previous run's, on another folder
+        self.launched(WORKER_DIGEST, folder=OWN_DIR, run="i1")  # the previous run's, on another folder
         self.assertEqual(self.read(own=False), core)
         self.launched(None, folder=CORE_DIR)  # this run's, its account unread
         self.assertEqual(self.read(own=True), core)
@@ -345,10 +345,13 @@ class WorkerSeat(unittest.TestCase):
 
     def test_a_previous_runs_launch_record_never_speaks_for_the_new_run(self):
         self.write(self.core_record())
-        self.launched(WORKER_DIGEST, at=NOW - 7200)  # written before this run started
+        # Written in the same second the new run started: only the run id tells them apart.
+        self.launched(WORKER_DIGEST, at=NOW - 3600 + 0.4, run="i1")
         self.assertIsNone(self.read())
         self.assertIsNone(self.read(own=None))  # folder unknown too: still no guess
-        self.launched(WORKER_DIGEST, at=NOW - 3600)  # at the run's start: this run's
+        self.launched(WORKER_DIGEST, at=NOW - 3600 + 0.4, run=None)  # a record naming no run
+        self.assertIsNone(self.read())
+        self.launched(WORKER_DIGEST, at=NOW - 7200, run="i2")  # this run's, whatever its time
         self.assertEqual(self.read()["five_hour"]["used_pct"], 61.0)
 
     def test_an_unknown_account_sends_no_block(self):
@@ -365,8 +368,9 @@ class WorkerSeat(unittest.TestCase):
         for bad in ("../w1", "W1", ""):
             self.assertIsNone(self.read(worker=bad))
         self.assertIsNone(self.read(worker="w2", own=False))  # no records at all
-        self.run_record(started=None)
-        self.assertIsNone(self.read())
+        self.run_record(run_id="")  # a run with no id cannot be matched to its launch record
+        self.launched(WORKER_DIGEST, run="")
+        self.assertIsNone(self.read(own=False))
         self.run_record(ended="2026-11-20T11:30:00Z")
         self.assertIsNone(self.read(own=False))
         (self.ws / "state" / "workers" / "w1" / "incarnations.json").write_text("{ nope")
@@ -393,12 +397,27 @@ class WorkerSeat(unittest.TestCase):
             self.write(other)
             self.assertIsNone(self.read())
 
-    def test_the_key_names_run_account_and_folder(self):
+    def test_the_identity_names_run_account_and_folder(self):
+        self.write(self.core_record())
         self.launched(WORKER_DIGEST)
-        self.assertEqual(qs.worker_key(self.ws, "w1", lambda _w: True), ("i2", WORKER_DIGEST, False))
+        self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: True, NOW)[0], ("i2", WORKER_DIGEST, False))
         self.launched(None, folder=CORE_DIR)
-        self.assertEqual(qs.worker_key(self.ws, "w1", lambda _w: False), ("i2", DIGEST, True))
-        self.assertEqual(qs.worker_key(self.ws, "w9"), (None, None, False))
+        self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: False, NOW)[0], ("i2", DIGEST, True))
+        self.assertEqual(qs.read_worker(self.ws, "w9", None, NOW), (None, None))
+
+    def test_a_change_between_the_identity_and_quota_reads_gives_nothing(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        real = qs._quota_record
+
+        def relaunch_midway(ws):
+            raw = real(ws)
+            self.run_record(run_id="i3")  # a new run starts while the quota is being read
+            self.launched(DIGEST, run="i3")
+            return raw
+        with mock.patch.object(qs, "_quota_record", side_effect=relaunch_midway):
+            self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: True, NOW), (None, None))
+        self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: True, NOW)[0], ("i3", DIGEST, False))
 
     def test_the_core_path_is_unchanged(self):
         self.write(self.core_record())
@@ -407,28 +426,39 @@ class WorkerSeat(unittest.TestCase):
 
 
 class DebounceKey(unittest.TestCase):
-    """A block held for one run or account is never kept for another, however close the numbers."""
+    """A keyed block is held only for the identity it was read with, however close the numbers."""
 
-    def test_a_changed_key_replaces_the_held_block_at_once(self):
+    def test_a_changed_identity_replaces_the_held_block_at_once(self):
         clock, key = [0.0], ["i1"]
         blocks = [{"v": 1, "five_hour": {"used_pct": 40.0, "resets_at": 1}, "limit_state": "allowed",
                    "last_checked": 1}]
-        d = qs.Debounced(lambda: blocks[0], clock=lambda: clock[0], key=lambda: key[0])
+        d = qs.Debounced(lambda: (key[0], blocks[0]), clock=lambda: clock[0], keyed=True)
         self.assertEqual(d()["last_checked"], 1)
         blocks[0] = dict(blocks[0], five_hour={"used_pct": 40.2, "resets_at": 2}, last_checked=2)
         clock[0] = 10.0
-        self.assertEqual(d()["last_checked"], 1)  # same key, under a point: held
+        self.assertEqual(d()["last_checked"], 1)  # same identity, under a point: held
         key[0] = "i2"
-        self.assertEqual(d()["last_checked"], 2)  # new run: replaced, not held
-        key[0] = "i2"
+        self.assertEqual(d()["last_checked"], 2)  # new identity: replaced, not held
         blocks[0] = dict(blocks[0], last_checked=3)
         self.assertEqual(d()["last_checked"], 2)
 
-    def test_a_failing_key_keeps_the_last_block(self):
-        d = qs.Debounced(lambda: {"v": 1}, key=lambda: 1 / 0)
+    def test_an_unknown_identity_or_a_failed_read_holds_nothing(self):
+        state = {"got": ("i1", {"v": 1})}
+
+        def reader():
+            if isinstance(state["got"], Exception):
+                raise state["got"]
+            return state["got"]
+        d = qs.Debounced(reader, keyed=True)
+        self.assertEqual(d(), {"v": 1})
+        state["got"] = (None, {"v": 1})
+        self.assertIsNone(d())
+        state["got"] = ("i1", {"v": 1})
+        self.assertEqual(d(), {"v": 1})
+        state["got"] = OSError("unread")
         self.assertIsNone(d())
 
-    def test_without_a_key_nothing_changes(self):
+    def test_unkeyed_nothing_changes(self):
         d = qs.Debounced(lambda: {"v": 1})
         self.assertEqual(d(), {"v": 1})
 

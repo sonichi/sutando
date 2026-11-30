@@ -63,11 +63,11 @@ def settled_launch(before: tuple, after: tuple) -> tuple:
     return before if before == after and before[0] else (None, after[1])
 
 
-def record_launch_account(workspace, session: str, launch: tuple) -> None:
-    """Keep, for the seat's limit hold, the account its run was launched under (launch_account)."""
+def record_launch_account(workspace, session: str, launch: tuple, run=None) -> None:
+    """Keep, for the seat's limit hold, the account its run (incarnation id `run`) was launched under."""
     try:
         import core_limit_hold
-        core_limit_hold.record_launch_account(workspace, launch[0], seat=session, config_dir=launch[1])
+        core_limit_hold.record_launch_account(workspace, launch[0], seat=session, config_dir=launch[1], run=run)
     except Exception:  # noqa: BLE001 - the launch is done; unrecorded, the seat waits for its reset
         pass
 
@@ -555,7 +555,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             after, detail = session_probe(name, socket, runner)
             if after != "absent":
                 if runtime == "claude":
-                    record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])))
+                    record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),
+                                          (run or rec).get("incarnation_id"))
                 fate = ("is alive" if after == "exists"
                         else f"could not be checked ({detail})")
                 raise SpawnRetained(
@@ -577,7 +578,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
 
         # Only once a session is up, so a failed start leaves the last run's record as it was.
         if runtime == "claude":
-            record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])))
+            record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),
+                                  (run or rec).get("incarnation_id"))
         # Best-effort: a beat that fails to start is `state: live, beat: absent`,
         # which the roster's own three-state design already tolerates.
         beat_started = False

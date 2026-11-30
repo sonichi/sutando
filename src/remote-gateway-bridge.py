@@ -166,9 +166,9 @@ def _sutando_worker_has_own_folder(worker):
 
 
 def _sutando_worker_quota_status(worker):
-    """A reader of pool worker `worker`'s quota block (quota_status.read with `worker`)."""
+    """A reader of pool worker `worker`'s (identity, quota block), read together (quota_status.read_worker)."""
     import quota_status
-    return lambda: quota_status.read(WS, worker=worker, own_folder=_sutando_worker_has_own_folder)
+    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder)
 
 
 def _sutando_quota_status_reader():
@@ -184,9 +184,7 @@ def _sutando_quota_status_reader():
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
         if not worker:
             return None
-        return quota_status.Debounced(_sutando_worker_quota_status(worker),
-                                      key=lambda: quota_status.worker_key(
-                                          WS, worker, _sutando_worker_has_own_folder))
+        return quota_status.Debounced(_sutando_worker_quota_status(worker), keyed=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
