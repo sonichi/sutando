@@ -4,7 +4,8 @@
 Several sessions on one machine share one sign-in. A seat hit the usage limit and parked at the
 CLI's limit menu; the owner signed in to another account; the seat stayed parked, and its blocked
 card stayed up, until somebody typed into its pane. A new sign-in does not change a running
-session's menu, so the seat has to be restarted.
+session's menu. With no stored sign-in file in the folder the session picks the new sign-in up on
+its next prompt, so the seat is sent continue once (NoStoredSignin); with one, it is restarted.
 
 Driven through the production pieces, with only tmux, the seat start and the detached spawn faked:
 the seat's input watcher (`core-input-watch.py --seat`, one real tick at a time, started with the

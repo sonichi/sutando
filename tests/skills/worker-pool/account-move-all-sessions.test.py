@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""One account switch moves every Claude session on the core's sign-in folder, each at a safe moment.
+"""One account switch moves every Claude session on the core's sign-in folder onto the new account.
 
-A running Claude Code session keeps the sign-in it started with, so a new sign-in in the shared
-folder reaches a worker only when the pool restarts it. Driven through the production pieces with
+With no stored sign-in file in the folder, sessions pick the new sign-in up by themselves (class
+Adoption): nothing restarts, and a worker stopped at its usage limit is sent continue once. With one,
+a running session keeps the sign-in it started with, so the pool falls back to restarting each worker
+at a safe moment (every class with STORED_SIGNIN True). Driven through the production pieces with
 only tmux, the seat start and the detached spawn faked: the pool's pass (pool_account_move.run_pass),
 the pool's own restart (`pool_manage.py retry --account-move`, run in place as its detached child
 would), the launch records (core_limit_hold) and the HITL card with its projector.
