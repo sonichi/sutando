@@ -86,6 +86,8 @@ class _RH:
 class Seat(unittest.TestCase):
     """One Claude worker on a fake tmux server, its folder signed in to account A."""
 
+    STORED_SIGNIN = True
+
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
@@ -98,6 +100,8 @@ class Seat(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.sign_in("A")
+        if self.STORED_SIGNIN:  # the restart fallback: sessions keep the old sign-in
+            (self.cfg / ".credentials.json").write_text("{}")
         (self.ws / "state" / "roster.json").write_text(json.dumps(
             {"workers": {WID: {"state": "live", "runtime": "claude", "label": LABEL}}}))
         self.socket = str(self.ws / "tmux.sock")
@@ -107,7 +111,7 @@ class Seat(unittest.TestCase):
         rem.pd.deliveries_dir(self.ws, WID).mkdir(parents=True)
         # The seat's companions: its inbox supervisor and this input watcher.
         self.alive = {self.session + "-watcher", self.session + "-input"}
-        self.pane, self.kills, self.spawned, self.asked = IDLE, [], [], []
+        self.pane, self.kills, self.spawned, self.asked, self.typed = IDLE, [], [], [], []
         self.kill_works, self.spawn_error = True, None
         self.start_run("s0")
         self.now = 1_000_000.0
@@ -130,6 +134,9 @@ class Seat(unittest.TestCase):
         self.pane = IDLE
 
     def runner(self, argv, **kwargs):
+        if argv[:1] == ["bash"] and argv[1].endswith("tmux-send-line.sh"):
+            self.typed.append((argv[2], argv[3]))  # the pool's guarded sender
+            return subprocess.CompletedProcess(argv, 0, "", "")
         name = argv[argv.index("-t") + 1].lstrip("=").split(":")[0] if "-t" in argv else ""
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.pane, "")
@@ -328,6 +335,7 @@ class NeverOtherwise(Seat):
         import worker_claude_folder
         own = worker_claude_folder.folder(self.cfg, WID)
         own.mkdir(parents=True)
+        (own / ".credentials.json").write_text("{}")  # its own folder's fallback, checked separately
         self.sign_in("A", own)
         self.start_run("s0")
         self.tick(MENU)
@@ -338,6 +346,25 @@ class NeverOtherwise(Seat):
         self.sign_in("B", own)
         self.tick(MENU)
         self.assertEqual(self.spawned, ["s0"])
+
+
+class NoStoredSignin(Seat):
+    """With no stored sign-in file the session picks the new sign-in up by itself: the seat is sent
+    continue once per account, never restarted."""
+
+    STORED_SIGNIN = False
+
+    def test_a_parked_seat_is_sent_continue_once_and_not_restarted(self):
+        self.tick(BANNER)
+        self.sign_in("B")
+        self.tick(BANNER)
+        self.assertEqual(len(self.asked), 1, "the watcher ran the pool's command")
+        self.assertEqual((self.kills, self.spawned), ([], []))
+        self.assertEqual(self.typed, [(self.session, "continue")])
+        for _ in range(3):
+            self.tick(BANNER, advance=clh.SEAT_RESTART_RETRY_S * 4)
+        self.assertEqual(len(self.typed), 1, "once per account")
+        self.assertEqual((self.kills, self.spawned), ([], []))
 
 
 class ThePoolsOwnChecks(Seat):

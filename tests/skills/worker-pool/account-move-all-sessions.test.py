@@ -76,7 +76,14 @@ BACKGROUND = f"{DONE}{RULE}❯ \n{RULE}  ⏵⏵ bypass permissions on · 2 shell
 ONE_MONITOR = f"{DONE}{RULE}❯ \n{RULE}  ⏵⏵ bypass permissions on · 1 monitor · ← for agents\n"
 # Parked at its usage limit, with a shell it started still running.
 PARKED_SHELL = MENU.rstrip("\n") + "\n  ⏵⏵ bypass permissions on · 1 shell\n"
-ACCOUNTS = {"A": ("uuid-aaaa-1111", "first@example.test"), "B": ("uuid-bbbb-2222", "second@example.test")}
+ACCOUNTS = {"A": ("uuid-aaaa-1111", "first@example.test"), "B": ("uuid-bbbb-2222", "second@example.test"),
+            "C": ("uuid-cccc-3333", "third@example.test")}
+# Parked on the wait banner, its composer empty (the form the CLI shows when set to continue by itself).
+BANNER = ("❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
+          f"{RULE}❯ \n{RULE}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n{FOOTER}")
+# The same seat once its session saw the sign-in change: the automatic continue is stopped.
+LOGIN_STOPPED = (f"{DONE}  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n"
+                 f"{RULE}❯ \n{RULE}{FOOTER}")
 W1, W2, W3, W4 = "1" * 32, "2" * 32, "3" * 32, "4" * 32
 LABELS = {W1: "Mars", W2: "Venus", W3: "Ceres", W4: "Pluto"}
 DM = "!owner-dm:example.test"
@@ -86,6 +93,7 @@ class Pool(unittest.TestCase):
     """A core and Claude workers on one fake tmux server, the core's folder signed in to account A."""
 
     WORKERS = {W1: "claude"}
+    STORED_SIGNIN = True
 
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -102,12 +110,14 @@ class Pool(unittest.TestCase):
         core.start()
         self.addCleanup(core.stop)
         self.sign_in("A")
+        if self.STORED_SIGNIN:  # the restart fallback: sessions keep the old sign-in
+            (self.cfg / ".credentials.json").write_text("{}")
         clh.record_launch_account(self.ws, self.digest())  # the core launched on A
         (self.ws / "state" / "roster.json").write_text(json.dumps({"workers": {
             w: {"state": "live", "runtime": rt, "label": LABELS[w]} for w, rt in self.WORKERS.items()}}))
         self.socket = str(self.ws / "tmux.sock")
         self.alive, self.panes, self.kills, self.spawned, self.dispatched = set(), {}, [], [], []
-        self.sent, self.printed = [], ""
+        self.sent, self.printed, self.typed, self.send_code = [], "", [], 0
         # How each seat's launcher hosted its task watcher (its tmux env), and who holds its inbox.
         self.watch_mod, self.holders = {}, {}
         for w, rt in self.WORKERS.items():
@@ -140,6 +150,11 @@ class Pool(unittest.TestCase):
         self.panes[name] = IDLE
 
     def runner(self, argv, **kwargs):
+        if argv[:1] == ["bash"] and argv[1].endswith("tmux-send-line.sh"):
+            # The pool's guarded sender: what it was asked to type, and the exit code it gives.
+            self.typed.append((argv[2], argv[3], tuple(a for a in argv[4:] if a.startswith("--require")
+                                                       or a.startswith("--refuse"))))
+            return subprocess.CompletedProcess(argv, self.send_code, "", "")
         name = argv[argv.index("-t") + 1].lstrip("=").split(":")[0] if "-t" in argv else ""
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.panes.get(name, "") if name in self.alive else "", "")
@@ -641,7 +656,7 @@ class OneMessage(Pool):
         files = "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
         said = files + self.printed + json.dumps(self.sent)
         for uuid, email in ACCOUNTS.values():
-            for secret in (uuid, email, "org-A", "org-B"):
+            for secret in (uuid, email, "org-A", "org-B", "org-C"):
                 self.assertNotIn(secret, said)
 
 
@@ -766,6 +781,161 @@ class Edges(Pool):
     def test_the_sweep_step_reports_a_failure_and_goes_on(self):
         with patch.object(pam, "run_pass", side_effect=RuntimeError):
             self.assertEqual(rem.account_move_step(self.ws, REPO), {"result": "failed", "why": "RuntimeError"})
+
+
+class Adoption(Pool):
+    """No stored sign-in file in the folder: sessions pick the new sign-in up by themselves, so nothing
+    restarts; a worker stopped at its usage limit is sent continue, once per worker and account."""
+
+    WORKERS = {W1: "claude", W2: "claude"}
+    STORED_SIGNIN = False
+
+    def continues(self, w=W1):
+        return [t for t in self.typed if t[0] == self.session(w)]
+
+    def test_idle_and_busy_workers_are_never_restarted(self):
+        self.panes[self.session(W2)] = WORKING
+        self.sign_in("B")
+        for _ in range(4):
+            self.cycle(advance=pam.MOVE_AGAIN_S + 1)
+        self.assertEqual((self.kills, self.spawned, self.dispatched, self.typed), ([], [], [], []))
+        for w in (W1, W2):
+            self.assertEqual(self.row(w), f"{LABELS[w]}: will use the new account from its next request")
+        msg = self.card().message
+        self.assertIn("The core: will use the new account from its next request", msg)
+        for claim in ("restarting", "until it restarts", "on the new account ✓", "Move now"):
+            self.assertNotIn(claim, msg)
+        self.assertEqual([a.id for a in self.card().actions], [pam.CHECK])
+
+    def test_a_worker_parked_at_its_limit_is_sent_continue_exactly_once(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(self.continues(), [(self.session(W1), "continue",
+                                             ("--refuse-if-pending", "--require-limit"))])
+        self.assertEqual(self.row(W1), "Mars: sent continue (was stopped at its limit); switching on its next request")
+        for _ in range(4):  # still on the banner: it is not typed again
+            self.cycle(advance=900.0)
+        self.assertEqual(len(self.continues()), 1)
+        self.assertEqual(self.continues(W2), [], "an idle worker is sent nothing")
+        self.assertEqual((self.kills, self.spawned), ([], []))
+
+    def test_a_seat_whose_automatic_continue_the_login_change_stopped_is_sent_continue(self):
+        self.panes[self.session(W1)] = LOGIN_STOPPED
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(self.continues(), [(self.session(W1), "continue", ("--refuse-if-pending",))])
+
+    def test_a_second_switch_sends_one_more(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        self.sign_in("C")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.continues()), 2)
+
+    def test_a_refused_send_is_tried_again_and_the_card_says_so(self):
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5  # a draft at its prompt
+        self.sign_in("B")
+        self.cycle()
+        self.assertIn("Mars: stopped at its limit; continue not sent yet (pending)", self.row(W1))
+        self.cycle()
+        self.assertFalse(self.card().terminal, "the card waits while one is left to send")
+        self.send_code = 0
+        self.cycle()
+        self.assertEqual(len(self.continues()), 3)
+        self.assertIn("sent continue", self.row(W1))
+        self.cycle(advance=900.0)
+        self.assertEqual(len(self.continues()), 3, "sent once it went through")
+
+    def test_the_pass_and_the_seat_watcher_send_one_continue_between_them(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        out = pm._continue_instead(self.ws, REPO, W1, self.runner)
+        self.assertEqual((out["result"], out["continue"]), ("continued", "already"))
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_the_card_closes_once_nothing_is_left_to_send_and_is_not_raised_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.assertEqual(self.cycle()["result"], "carded")
+        self.assertEqual(self.cycle()["result"], "closed")
+        self.assertTrue(self.card().terminal)
+        for _ in range(3):
+            self.assertEqual(self.cycle(advance=900.0)["result"], "settled")
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_with_a_stored_signin_file_it_falls_back_to_restarting(self):
+        (self.cfg / ".credentials.json").write_text("{}")
+        self.panes[self.session(W2)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.assertEqual(sorted(w for w, _ in self.spawned), [W1, W2], "the safe-moment restart")
+        self.assertEqual(self.typed, [], "no continue on the fallback")
+        self.assertIn(pam.FALLBACK_WHY, self.card().message)
+
+    def test_the_seat_watchers_command_restarts_only_with_a_stored_signin_file(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        with self.pool():
+            pm.retry(self.ws, REPO, W1, runner=self.runner, parked_only=True)
+        self.assertEqual((self.kills, len(self.continues())), ([], 1))
+
+
+class CardWording(unittest.TestCase):
+    def rows(self, mode, status, **w):
+        state = {"mode": mode, "core": None,
+                 "workers": {W1: {"label": "Mars", "status": status, "why": "", "detail": "", **w}}}
+        return pam.render(state)[0].splitlines()[-1]
+
+    def test_each_state(self):
+        A = pam.ADOPT
+        self.assertEqual(self.rows(A, pam.ADOPTING), "Mars: will use the new account from its next request")
+        self.assertEqual(self.rows(A, pam.CONTINUED),
+                         "Mars: sent continue (was stopped at its limit); switching on its next request")
+        self.assertEqual(self.rows(A, pam.STOPPED, detail="pending"),
+                         "Mars: stopped at its limit; continue not sent yet (pending)")
+        self.assertEqual(self.rows(A, pam.ON_NEW), "Mars: on the new account ✓")
+        self.assertIn("from its next request", self.rows(A, pam.UNKNOWN))
+        R = pam.RESTART
+        self.assertIn("restarting into the same conversation", self.rows(R, pam.MOVING))
+        self.assertIn("until it restarts", self.rows(R, pam.OLD))
+        self.assertIn(pam.FALLBACK_WHY, pam.render({"mode": R, "core": None, "workers": {}})[0])
+        self.assertNotIn("restart", pam.render({"mode": A, "core": pam.OLD, "workers": {}})[0].replace(
+            "nothing restarted", ""))
+
+
+class StoredSigninCheck(unittest.TestCase):
+    def test_the_check_reads_existence_and_never_opens_the_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self.assertTrue(pam.adopts(folder))
+            f = folder / ".credentials.json"
+            f.write_text("{}")
+            f.chmod(0)
+            real_open, real_os_open = open, os.open
+
+            def refuse(path, *a, **k):
+                if str(path).endswith(".credentials.json"):
+                    raise AssertionError("the stored sign-in file was opened")
+                return real_open(path, *a, **k)
+
+            def refuse_os(path, *a, **k):
+                if str(path).endswith(".credentials.json"):
+                    raise AssertionError("the stored sign-in file was opened")
+                return real_os_open(path, *a, **k)
+            with patch("builtins.open", refuse), patch("io.open", refuse), patch("os.open", refuse_os):
+                self.assertTrue(pam.stored_signin(folder))
+                self.assertFalse(pam.adopts(folder))
+            f.chmod(0o600)
+            f.unlink()
+            f.symlink_to(folder / "elsewhere")  # a link to nothing still counts
+            self.assertFalse(pam.adopts(folder))
+        self.assertFalse(pam.adopts(None), "an unknown folder is not assumed to adopt")
 
 
 class Launch(unittest.TestCase):

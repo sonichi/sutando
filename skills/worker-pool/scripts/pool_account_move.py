@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Move every Claude session on the core's sign-in folder onto the account that folder is signed in to now.
 
-A running Claude Code session keeps the sign-in it started with, so a new sign-in in the shared folder
-reaches a session only when it restarts. One pass compares, for the core and each Claude worker that
-launched from the core's folder, the account it was launched with (core_limit_hold's launch record) with
-the folder's account now. Codex workers and workers on a folder of their own are never touched.
+Claude Code picks up a sign-in made by another session on the same folder by itself, on its next
+request, unless the folder holds a stored sign-in file (`.credentials.json`). One pass compares, for the
+core and each Claude worker that launched from the core's folder, the account it was launched with
+(core_limit_hold's launch record) with the folder's account now. Codex workers and workers on a folder
+of their own are never touched.
 
-A worker on the old account moves (the pool's own `retry --account-move safe`, the same conversation
+With no stored sign-in file, nothing is restarted. A worker parked at its usage limit has its automatic
+continue stopped by the change, so it is sent one "continue" through the pool's guarded sender, once per
+worker and account; an idle or busy worker uses the new account from its next request.
+
+With that file in the folder, sessions keep the old sign-in, so the pass falls back to restarting: a
+worker on the old account moves (the pool's own `retry --account-move safe`, the same conversation
 resumed) only at a safe moment: parked at a usage limit, or idle at its prompt with no background work.
 A busy one, or one with background work (shells, monitors, agents), waits and is looked at again on the
-next pass; the card offers "Move now" for it, the owner's choice to end that work. The core is never
-restarted here: its own switch path (the account card, the desktop) restarts it, and this pass only
-shows where it is.
+next pass; the card offers "Move now" for it, the owner's choice to end that work. The file is only
+checked for; it is never opened, moved or removed. The core is never restarted here.
 
-One HITL card per new account names every session ("on the new account ✓", "waiting (…)", "still on the
-old account until it restarts"); each change is a new revision of that one card, which the projector
-edits in place. Nothing says a session is on the new account before its launch record says so.
+One HITL card per new account names every session; each change is a new revision of that one card,
+which the projector edits in place. Nothing says a session is on the new account before its launch
+record says so.
 
     python3 pool_account_move.py [--workspace WS] [--repo REPO] pass
     python3 pool_account_move.py [--workspace WS] [--repo REPO] follow [--for S] [--every S]
@@ -26,6 +31,8 @@ time is up (the account card starts it after a switch). One JSON line; digests o
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -55,6 +62,17 @@ FOLLOW_FOR_S, FOLLOW_EVERY_S = 45 * 60.0, 60.0
 LABEL_MAX = 40
 
 ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "unknown", "not-running", "failed"
+# Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
+ADOPTING, CONTINUED, STOPPED = "adopting", "continued", "stopped"
+ADOPT, RESTART = "adopt", "restart"
+STORED_SIGNIN = ".credentials.json"
+CONTINUE_LINE = "continue"
+CONTINUE_FILE = "account-move-continue.json"
+ADOPTED_FILE = "account-move-adopted.json"
+FALLBACK_WHY = ("A stored sign-in file stops sessions picking up the new account by themselves; "
+                "they restart instead.")
+# Claude Code's line when a sign-in change cancels the automatic continue at a usage limit.
+_LOGIN_STOPPED = re.compile(r"Automatic continue stopped\s*·\s*your login changed or ended", re.I)
 BUSY, BACKGROUND, DIALOG, UNREAD = "busy", "background", "dialog", "unread"
 WAITING = (BUSY, BACKGROUND, DIALOG, UNREAD)
 # Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
@@ -90,6 +108,110 @@ def parked(text: str) -> bool:
     plain = sup.plain_text(text) if text else ""
     return bool(text.strip()) and not sup.cw.frame_working(plain) and (
         gate.limit_holds(text, gate.CLAUDE) or gate.is_usage_limit("selection", plain))
+
+
+def stopped_at_limit(text: str) -> str:
+    """"limit" when parked(); "login" when the CLI says a sign-in change stopped its automatic continue
+    and the prompt is idle with no turn after that line; "" otherwise."""
+    if parked(text):
+        return "limit"
+    if not text or not text.strip():
+        return ""
+    gate = sup.pane_gate
+    tail = "\n".join(gate.live_tail(sup.plain_text(text).splitlines()))
+    if _LOGIN_STOPPED.search(tail) and sup.classify_pane_text(text, "claude") == ps.PANE_IDLE:
+        return "login"
+    return ""
+
+
+def stored_signin(folder) -> bool:
+    """Whether `folder` holds a stored sign-in file. Existence only: the file is never opened."""
+    return bool(folder) and os.path.lexists(os.path.join(str(folder), STORED_SIGNIN))
+
+
+def adopts(folder) -> bool:
+    """Whether sessions on `folder` pick a new sign-in up by themselves: a known folder with no stored
+    sign-in file."""
+    return bool(folder) and not stored_signin(folder)
+
+
+def signin_folder(workspace, wid: str):
+    """The folder worker `wid`'s run signs in from: its launch record's, else the core's when it has
+    none of its own, else its own."""
+    import core_limit_hold as clh
+    import worker_claude_folder
+    session = wi.tmux_session_name(wid)
+    core = clh.launch_config_dir()
+    try:
+        own = worker_claude_folder.folder(core, wid) if core else None
+    except ValueError:
+        own = None
+    return clh.launch_folder(workspace, session) or (str(own) if own and own.is_dir() else core)
+
+
+@contextlib.contextmanager
+def _seat_lock(workspace, name: str):
+    path = Path(workspace) / "state" / f".{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def continued_for(workspace, wid: str) -> dict:
+    """The record of the continue sent to `wid`, {} when none."""
+    import core_limit_hold as clh
+    try:
+        name = clh._seat_file(CONTINUE_FILE, wi.tmux_session_name(wid))
+        data = json.loads(clh.status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def continue_parked(workspace, repo, wid: str, to: str, *, runner=subprocess.run, now=None) -> dict:
+    """Type "continue" into worker `wid`'s pane, stopped at its usage limit, at most once for sign-in `to`,
+    through the pool's guarded sender (refused on a typed draft; on the wait banner, also once the pane
+    no longer waits on the limit). {"result": sent|already|not-stopped|refused, "why"}."""
+    import core_limit_hold as clh
+    if not to:
+        return {"result": "refused", "why": "the account could not be read"}
+    name = clh._seat_file(CONTINUE_FILE, wi.tmux_session_name(wid))
+    with _seat_lock(workspace, name):
+        if continued_for(workspace, wid).get("to") == to:
+            return {"result": "already"}
+        if rem.suspension(workspace) or sup.is_paused(workspace, wid):
+            return {"result": "refused", "why": "the pool is suspended or the worker is stopped"}
+        socket, session = sup._open_tmux(workspace, wid)
+        if not socket:
+            return {"result": "refused", "why": "it has no open run"}
+        how = stopped_at_limit(capture(socket, session, runner))
+        if not how:
+            return {"result": "not-stopped"}
+        before = continued_for(workspace, wid)
+        try:  # claimed before the send, so a record that cannot be kept never lets it go twice
+            clh.write_status(name, {"to": to, "at": time.time() if now is None else now},
+                             workspace=Path(workspace))
+        except (OSError, ValueError):
+            return {"result": "refused", "why": "its record could not be written"}
+        try:
+            sent = sup.pane_gate.deliver(CONTINUE_LINE, session, "claude", socket_path=str(socket),
+                                         refuse_if_pending=True, require_limit=how == "limit", runner=runner,
+                                         script=Path(repo) / "scripts" / "tmux-send-line.sh")
+            code, why = sent.code, sent.status
+        except (OSError, subprocess.TimeoutExpired):
+            code, why = None, "the sender could not be run"
+        # 125: the send may have applied, so it keeps its claim and is not typed again.
+        if code in (0, 125):
+            return {"result": "sent"}
+        try:
+            clh.write_status(name, before, workspace=Path(workspace))
+        except (OSError, ValueError):
+            pass
+        return {"result": "refused", "why": why}
 
 
 WATCHER_MAY_COUNT = "its task watcher may be one of them"
@@ -175,8 +297,8 @@ def _workers(workspace) -> dict:
 
 
 def look(workspace, to: str, runner=subprocess.run) -> dict:
-    """{"core": status, "workers": {wid: {status, label, why, detail}}} for the sessions on the core's
-    folder. Read only."""
+    """{"core": status, "workers": {wid: {status, label, why, detail, stopped}}} for the sessions on the
+    core's folder (`stopped`: at its usage limit, see stopped_at_limit). Read only."""
     import core_limit_hold as clh
     core = clh.running_account(workspace) or UNKNOWN if core_runs_claude() else None
     out = {"core": core if core in (None, UNKNOWN) else ON_NEW if core == to else OLD, "workers": {}}
@@ -198,28 +320,36 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
         elif state != "exists":  # tmux could not answer: it may be running, so it waits
             entry.update(status=OLD, why=UNREAD)
         else:
-            why, detail = unsafe(capture(socket, session, runner), workspace=workspace, socket=socket,
-                                 session=session,
+            text = capture(socket, session, runner)
+            why, detail = unsafe(text, workspace=workspace, socket=socket, session=session,
                                  watcher=lambda: watcher_is_monitor(workspace, wid, socket, session, runner))
-            entry.update(status=OLD, why=why, detail=detail)
+            entry.update(status=OLD, why=why, detail=detail, stopped=bool(stopped_at_limit(text)))
         out["workers"][wid] = entry
     return out
 
 
 # ── the card ──────────────────────────────────────────────────────────────────────────────────────
 
-def line(name: str, status: str, why: str = "", detail: str = "", note: str = "") -> str:
-    text = _line(name, status, why, detail)
+def line(name: str, status: str, why: str = "", detail: str = "", note: str = "", mode: str = RESTART) -> str:
+    text = _line(name, status, why, detail, mode)
     return f"{text} {note}" if note else text
 
 
-def _line(name: str, status: str, why: str, detail: str) -> str:
+def _line(name: str, status: str, why: str, detail: str, mode: str = RESTART) -> str:
     if status == ON_NEW:
         return f"{name}: on the new account ✓"
+    if status == ADOPTING:
+        return f"{name}: will use the new account from its next request"
+    if status == CONTINUED:
+        return f"{name}: sent continue (was stopped at its limit); switching on its next request"
+    if status == STOPPED:
+        return f"{name}: stopped at its limit; continue not sent yet ({detail or 'its screen did not allow it'})"
     if status == MOVING:
         return f"{name}: restarting into the same conversation; still on the old account until it is back"
     if status == NOT_RUNNING:
         return f"{name}: not running; it signs in from the folder when it starts"
+    if status == UNKNOWN and mode == ADOPT:
+        return f"{name}: its account was not recorded at launch; it uses the folder's sign-in from its next request"
     if status == UNKNOWN:
         return f"{name}: its account was not recorded at launch; it moves at its next restart"
     if status == FAILED:
@@ -236,18 +366,26 @@ def _line(name: str, status: str, why: str, detail: str) -> str:
 
 def render(state: dict) -> tuple:
     """(message, actions) of the card for `state` (the card's subject)."""
+    mode = state.get("mode") or RESTART
+    old_core = "will use the new account from its next request" if mode == ADOPT \
+        else "still on the old account until it restarts"
     rows = [] if state.get("core") is None else [
         "The core: " + {ON_NEW: "on the new account ✓", UNKNOWN: "its account was not recorded at launch"}
-        .get(state["core"], "still on the old account until it restarts")]
+        .get(state["core"], old_core)]
     actions = []
     for wid, w in sorted(state["workers"].items(), key=lambda kv: kv[1]["label"]):
         rows.append(line(w["label"], w["status"], w.get("why", ""), w.get("detail", ""),
-                         (state.get("notes") or {}).get(wid, "")))
-        if offers_move_now(w):
+                         (state.get("notes") or {}).get(wid, ""), mode))
+        if mode != ADOPT and offers_move_now(w):
             actions.append({"id": MOVE + wid, "label": f"Move {w['label']} now"[:LABEL_MAX + 9],
                             "kind": "confirmation"})
-    head = ("The sign-in folder these sessions share is now on another account. A session moves to it "
-            "only when it restarts; a worker restarts by itself once its turn and background work have ended.")
+    if mode == ADOPT:
+        head = ("The sign-in folder these sessions share is now on another account. Each session picks it "
+                "up by itself from its next request, with nothing restarted; one stopped at its usage limit "
+                "is sent \"continue\" once.")
+    else:
+        head = ("The sign-in folder these sessions share is now on another account. " + FALLBACK_WHY + " A "
+                "worker restarts by itself once its turn and background work have ended.")
     actions.append({"id": CHECK, "label": "Check again", "kind": "confirmation"})
     return head + "\n\n" + "\n".join(rows), actions
 
@@ -361,10 +499,73 @@ def _remind(workspace, waiting: list) -> bool:
         return False
 
 
+def _adopted(workspace) -> str:
+    """The account whose adoption card already closed, "" when none."""
+    import core_limit_hold as clh
+    try:
+        data = json.loads(clh.status_read_path(ADOPTED_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("to") or "") if isinstance(data, dict) else ""
+
+
+def _adopt_pass(workspace, repo, manager, card, to: str, now: float, runner) -> dict:
+    """The pass with no stored sign-in file: nothing restarts. Each worker on the old account that is
+    stopped at its usage limit is sent continue once; the card closes once none is left to send."""
+    import core_limit_hold as clh
+    from hitl.cards import choice_request
+    from hitl.schema import STATUS_IN_PROGRESS
+    if card is None and _adopted(workspace) == to:
+        return {"result": "settled", "to": to}
+    seen = look(workspace, to, runner)
+    if card is None and settled(seen):
+        return {"result": "settled", "to": to}
+    subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "started": now}
+    continued = dict(subj.get("continued") or {})
+    sent = []
+    for wid, w in seen["workers"].items():
+        if w["status"] != OLD:
+            continued.pop(wid, None)
+            continue
+        if wid not in continued and w.get("stopped"):
+            out = continue_parked(workspace, repo, wid, to, runner=runner, now=now)
+            if out["result"] == "sent":
+                sent.append(wid)
+            if out["result"] in ("sent", "already"):
+                continued[wid] = now
+            elif out["result"] == "refused":
+                w.update(status=STOPPED, detail=str(out.get("why") or ""))
+                continue
+        elif wid not in continued and continued_for(workspace, wid).get("to") == to:
+            continued[wid] = now  # the seat's own watcher sent it
+        w["status"] = CONTINUED if wid in continued else ADOPTING
+    state = {**subj, "mode": ADOPT, "core": seen["core"], "workers": seen["workers"], "continued": continued}
+    message, actions = render(state)
+    if card is None:
+        req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",
+                             title="Moving sessions to the new account", turn_on_action=False)
+        card = manager.create(req)
+        return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
+    pressed = card.status == STATUS_IN_PROGRESS
+    done = (all(w["status"] != STOPPED for w in state["workers"].values())
+            or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S)
+    if pressed or message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]:
+        _set(manager, card, message, actions, state, reopen=pressed or not done)
+    elif state != card.subject:
+        _set(manager, card, card.message, actions, state, reopen=False)
+    if done:
+        manager.resolve(card.id)
+        try:
+            clh.write_status(ADOPTED_FILE, {"to": to, "at": now}, workspace=Path(workspace))
+        except (OSError, ValueError):
+            pass
+    return {"result": "closed" if done else "updated", "to": to, "continued": sent, "hitl_id": card.id}
+
+
 def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, now=None, manager=None) -> dict:
-    """Look at every session on the core's folder, move the workers that are at a safe moment, act on a
-    pressed "Move now", and bring the one card up to date. Nothing is restarted when the folder's account
-    cannot be read."""
+    """Look at every session on the core's folder and bring the one card up to date. With no stored
+    sign-in file nothing restarts (_adopt_pass). With one, move the workers that are at a safe moment
+    and act on a pressed "Move now". Nothing is done when the folder's account cannot be read."""
     import core_limit_hold as clh
     from hitl.cards import choice_request, manager_for
     from hitl.schema import STATUS_IN_PROGRESS
@@ -379,6 +580,8 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     card, others = _card(manager, to)
     for old in others:  # the folder moved on again: that card's account is not the one to move to
         _withdraw(manager, old)
+    if adopts(clh.launch_config_dir()):
+        return _adopt_pass(workspace, repo, manager, card, to, now, runner)
     seen = look(workspace, to, runner)
     if card is None and settled(seen):
         return {"result": "settled", "to": to}
@@ -425,8 +628,8 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
             asked[wid] = {"at": now, "ref": ref, "mode": "safe"}
             w["status"] = MOVING
             moved.append(wid)
-    state = {**subj, "core": seen["core"], "workers": seen["workers"], "tries": tries, "asked": asked,
-             "since": since, "notes": notes}
+    state = {**subj, "mode": RESTART, "core": seen["core"], "workers": seen["workers"], "tries": tries,
+             "asked": asked, "since": since, "notes": notes}
     message, actions = render(state)
     if card is None:
         req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",

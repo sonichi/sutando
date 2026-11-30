@@ -243,6 +243,19 @@ def _account_move():
     return pool_account_move
 
 
+def _continue_instead(workspace, repo, wid, runner) -> dict:
+    """A seat whose folder lets its session pick up the new sign-in by itself is not restarted: if it
+    is stopped at its limit it is sent continue, once per account (pool_account_move.continue_parked)."""
+    import core_limit_hold
+    to = core_limit_hold.launch_account_change(workspace, wi.tmux_session_name(wid))
+    if not to:
+        return {"result": "skipped", "why": "it is not on another account than the one signed in now"}
+    out = _account_move().continue_parked(workspace, repo, wid, to, runner=runner)
+    done = out["result"] in ("sent", "already")
+    return {"result": "continued" if done else "skipped", "continue": out["result"],
+            **({"why": out["why"]} if out.get("why") else {})}
+
+
 def _not_movable(workspace, wid, runner, move: str, expect: str | None = None) -> str | None:
     """Why this seat must not be moved onto its folder's new account right now, else None: a Claude
     seat on the core's folder, not stopped or retired, launched on another account than the folder's
@@ -588,7 +601,8 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
     for the take-down is lifted again, and every ending (restarted, failed, or an error raised on
     the way) has one terminal result: for a card's tap, reported under its detached key (the card
     says it); for a bare reply, one DM line. `parked_only` is the restart for a sign-in to another
-    account (_parked_take_down): a seat it does not apply to is skipped, untouched and unannounced.
+    account (_parked_take_down): a seat it does not apply to is skipped, untouched and unannounced; a
+    seat whose folder has no stored sign-in file is sent continue instead (_continue_instead).
     `account_move` ("safe" or "now") is the same restart for a seat on the core's folder that is not
     parked: "safe" only at a safe moment, "now" the owner's Move now on the account move card; either
     only onto `account_to` when given, its outcome recorded under `account_ref` for the card."""
@@ -609,6 +623,10 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
         out = {**base, "result": "failed", "why": "the worker is stopped or retired; enable it first"}
         _retry_ended(workspace, row.get("name") or wid, out, key, tell=False)  # nothing was attempted
         return out
+    if parked_only:
+        pam = _account_move()
+        if pam.adopts(pam.signin_folder(workspace, wid)):
+            return {**base, **_continue_instead(workspace, repo, wid, runner)}
     out = None
     try:
         socket = sup.run_socket(workspace, wid)
@@ -750,7 +768,8 @@ def main(argv=None, *, runner=subprocess.run) -> int:
                             help="run the restart in this process (the detached child of a retry)")
             sp.add_argument("--after", type=float, default=0.0, help="seconds to wait before the take-down")
             sp.add_argument("--parked-only", action="store_true",
-                            help="restart only a seat still waiting on a limit its folder's sign-in no longer has")
+                            help="for a seat still waiting on a limit its folder's sign-in no longer has: send it "
+                                 "continue once, or restart it when the folder holds a stored sign-in file")
             sp.add_argument("--account-move", choices=("safe", "now"), default=None,
                             help="restart a seat on the core's folder onto the account it is signed in to now: "
                                  "\"safe\" only when parked or idle with no background work, \"now\" also "
