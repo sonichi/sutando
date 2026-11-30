@@ -10,6 +10,7 @@ Run:
 """
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -503,6 +504,171 @@ class AddAccountTest(unittest.TestCase):
         self.assertFalse(run.alive())
         run.end()       # twice is safe
         self.assertFalse(agy_signin.SignIn(["/bin/sh", "-c", STAND_IN]).give("4/0Aé"))
+
+
+class RefusalsAndFailures(AddAccountTest):
+    """Each way the add can be refused, or a step of it fail, says so and leaves nothing half-done."""
+
+    def ready(self):
+        self.app(ALICE, BOB)
+        self.dm("task-ask", "/account")
+        self.serve()
+        acc = self.connector.accounts
+        said, logged = [], []
+        acc.say = lambda room, built, result_file, edit="": said.append(built[1]["text"])
+        acc.publish = lambda result_file, body: said.append(body.strip())
+        acc.log = lambda *words: logged.append(" ".join(str(w) for w in words))
+        return acc, said, logged
+
+    SENT = {"channel_id": tc.DM, "access_tier": "owner", "user_id": "@alice:s.space", "channel_kind": "dm"}
+
+    def test_add_account_refuses_before_anything_is_asked_of_the_app(self):
+        acc, said, logged = self.ready()
+        with mock.patch.object(acc, "offered", lambda *a: False):
+            self.assertEqual(acc.add_account(agy_account.ADD, self.SENT, "r"), "account-unknown")
+        with mock.patch.object(acc, "offered", lambda *a: True), mock.patch.object(acc, "adds", lambda: False):
+            self.assertEqual(acc.add_account(agy_account.ADD_OK, self.SENT, "r"), "account-switch-where")
+            self.assertIn("Never send a sign-in code in this chat", said[-1])
+        with mock.patch.object(acc, "offered", lambda *a: True), mock.patch.object(acc, "busy", lambda: True):
+            self.assertEqual(acc.add_account(agy_account.ADD_OK, self.SENT, "r"), "account-busy")
+            self.assertEqual(said[-1], agy_account.SWITCH_BUSY)
+        # The request for the app cannot be written: said, and the Mac-wide lock is let go again.
+        with mock.patch.object(acc, "offered", lambda *a: True), \
+                mock.patch.object(account_request, "write_keep", side_effect=OSError("disk full")):
+            self.assertEqual(acc.add_account(agy_account.ADD_OK, self.SENT, "r"), "account-not-asked")
+        self.assertIn("the request for the app could not be written", said[-1])
+        self.assertIn("keep request not written: OSError", logged)
+        self.assertIsNone(acc.change)
+        self.assertIsNone(self.request())
+        # An agent whose Antigravity command is not one a sign-in can be run with: not offered.
+        with mock.patch.object(agy_signin, "login_argv", side_effect=agy_signin.Refused("not agy")):
+            self.assertFalse(acc.adds())
+        # A marker that cannot be read: the item is not offered at all.
+        with mock.patch.object(account_request, "consumer_keeps", side_effect=RuntimeError("unreadable")):
+            self.assertFalse(acc.adds())
+        self.assertIn("add account not checked: RuntimeError", logged)
+        (self.state / account_request.CONSUMER).write_text("{not json")
+        self.assertFalse(account_request.consumer_keeps(self.state, "antigravity"))
+        # A code from anyone but the owner in their own DM is not a tap on this card.
+        self.assertEqual(acc.code_tapped("code.0123456789abcdef", {"channel_id": tc.DM, "access_tier": "guest"}, "r"),
+                         "account-unknown")
+
+    def test_a_switch_waits_while_another_agent_changes_the_account(self):
+        acc, said, _ = self.ready()
+        key = next(k for k, e in desktop_accounts.agy_saved([self.data]).items() if e == BOB)
+        other = desktop_accounts.agy_change_lock([self.data], "@other:s.example")
+        with mock.patch.object(acc, "offered", lambda *a: True):
+            self.assertEqual(acc.switch_all(key, self.SENT, "r"), "account-busy")
+        self.assertEqual(said[-1], agy_account.ADD_ELSEWHERE)
+        self.assertIsNone(self.request())
+        desktop_accounts.agy_change_unlock(other)
+
+    def test_the_lock_helpers_fail_closed(self):
+        acc, _, logged = self.ready()
+        self.assertEqual(acc.hold_change(), "")
+        self.assertEqual(acc.hold_change(), "", "held already: the same hold")
+        with mock.patch.object(desktop_accounts, "agy_change_delegate", side_effect=OSError("read-only")):
+            acc.keep_switch({})
+        self.assertIn("lock not updated: OSError", logged)
+        acc.settle()
+        self.assertIsNone(acc.change)
+        with mock.patch.object(desktop_accounts, "agy_switch_marker", side_effect=RuntimeError("unreadable")):
+            self.assertEqual(acc.switch_mark(), "?", "an unreadable list is its own answer, never 'unchanged'")
+        import fcntl
+        with mock.patch.object(fcntl, "flock", side_effect=OSError("not supported")), self.assertRaises(OSError):
+            desktop_accounts.agy_change_lock([self.data])
+        with mock.patch.object(os, "pwrite", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            desktop_accounts.agy_change_lock([self.data], "@a:s.example")
+        free = desktop_accounts.agy_change_lock([self.data])
+        self.assertIsNotNone(free, "neither failure left the lock held")
+        desktop_accounts.agy_change_unlock(free)
+
+    def test_the_apps_answer_to_a_keep_is_said_for_each_way_it_can_end(self):
+        acc, _, _ = self.ready()
+        posted = []
+        acc.post = lambda room, built, key="", edit="", below=False: posted.append(built[1]["text"]) or True
+        nonce = "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f"
+        result = self.state / (account_request.RESULT % nonce)
+        # After the sign-in, the app answers without naming an account: said as not yet confirmed.
+        result.write_text(json.dumps({"v": 2, "nonce": nonce, "ok": True, "label": "", "verified": False}))
+        rec = {"nonce": nonce, "op": "keep", "stage": "after", "room": tc.DM, "edit": "", "at": time.time()}
+        self.assertEqual(acc.keep_tick(rec, time.time()), agy_account.ADDED_UNLISTED)
+        # Claimed by the app and never answered: given up on, before a sign-in and after one.
+        for stage, text in (("before", agy_account.ADD_UNCLAIMED), ("after", agy_account.ADDED_UNLISTED)):
+            claimed = self.state / (account_request.CLAIMED % nonce)
+            claimed.write_text("{}")
+            rec = {"nonce": nonce, "op": "keep", "stage": stage, "room": tc.DM, "edit": "", "at": 0.0}
+            self.assertEqual(acc.keep_tick(rec, agy_account.SWITCH_GIVE_UP_S + 1.0), text)
+            self.assertFalse(claimed.exists(), "its claim no longer holds later requests back")
+
+    def test_a_sign_in_whose_key_or_record_cannot_be_written(self):
+        acc, _, logged = self.ready()
+        ended = []
+
+        class Run:
+            link = LINK
+
+            def alive(self):
+                return not ended
+
+            def expired(self):
+                return False
+
+            def end(self):
+                ended.append(1)
+        acc.signin = lambda argv, env=None: Run()
+        with mock.patch.object(card_seal, "new_key", side_effect=OSError("read-only")):
+            built = acc.start_sign_in(tc.DM)
+        self.assertIn("this sign-in's key could not be made", built[1]["text"])
+        self.assertEqual(ended, [1], "the sign-in that was started is ended")
+        self.assertIsNone(acc.login)
+        self.assertIn("sign-in key not made: OSError", logged)
+        # The card is made, but that a sign-in was started cannot be recorded: still one sign-in, and said in the log.
+        ended.clear()
+        rec = {"nonce": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", "op": "keep", "stage": "before", "room": tc.DM}
+        with mock.patch.object(acc, "keep_switch", side_effect=OSError("read-only")):
+            card = acc.sign_in_card(rec, tc.DM)
+        self.assertTrue(card[1].get("input"))
+        self.assertIn("sign-in start not recorded: OSError", logged)
+        self.assertIs(acc.sign_in_card(rec, tc.DM), card, "sent again as it is")
+        acc.end_sign_in()
+
+    def test_the_runner_ends_cleanly_whatever_the_process_does(self):
+        agy_signin._own_terminal()      # outside a new session it is refused, and that is not an error
+        # A process that exits without a page, and one that closes its terminal: no sign-in, nothing left.
+        for script in ("exit 3", "exec 0<&- 1>&- 2>&-; sleep 1"):
+            with self.assertRaises(agy_signin.Refused):
+                agy_signin.SignIn(["/bin/sh", "-c", script], link_wait_s=3)
+        gone = agy_signin.SignIn(["/bin/sh", "-c", STAND_IN])
+        os.close(gone.master)           # its terminal is gone: read as closed, never as "nothing yet"
+        self.assertIsNone(gone._read(0.1))
+        with self.assertRaises(agy_signin.Refused):
+            gone._read_link(1.0)
+        gone.master = None
+        gone.end()
+        run = agy_signin.SignIn(["/bin/sh", "-c", STAND_IN])
+        with mock.patch.object(os, "write", side_effect=OSError("closed")):
+            self.assertFalse(run.give(GOOD), "a terminal that cannot be written is no sign-in")
+        self.assertFalse(run.alive())
+
+        class Stuck:
+            """A process that ignores every signal and whose calls fail."""
+            def poll(self):
+                return None
+
+            def terminate(self):
+                raise OSError("gone")
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("agy", timeout)
+
+            def kill(self):
+                raise OSError("gone")
+        left = agy_signin.SignIn.__new__(agy_signin.SignIn)
+        left.proc, left.master = Stuck(), os.open(os.devnull, os.O_RDONLY)
+        os.close(left.master)           # closed under it: the close fails, and that is not an error either
+        left.end()
+        self.assertIsNone(left.master)
 
 
 if __name__ == "__main__":
