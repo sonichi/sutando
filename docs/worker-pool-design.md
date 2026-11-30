@@ -396,6 +396,40 @@ deduplicates the login request onto it; cleanup closes it after the pane recover
 not merely because its older card type differs. Other legacy acknowledgments keep
 their existing behavior. No login warning restarts or types into a worker session.
 
+**One exception: a sign-in to another account.** A usage limit belongs to the account,
+and a new sign-in does not change a session already parked on the old account's limit:
+its menu or banner stays until something types into it. So a Claude seat that is held
+on a limit under one account, while its Claude folder is signed in to another, is
+restarted into its own session with its owed work kept, and its card closes when the
+restarted pane is idle. Nothing else restarts a wedged live session.
+
+- Each Claude run that starts records the account it launched under, for its seat only
+  (`core-launch-account.<session>.json`: a digest of the account and the folder it
+  signs in from, the worker's own folder when it has one). The seat's limit hold
+  carries that account.
+- The seat's input watcher compares it with the folder's sign-in on each pass while
+  the seat stands at a limit screen, and starts the command the pool injected,
+  `pool_manage.py retry <worker> --parked-only`. The core's own monitor never does.
+- That command re-checks under the pool's lock, right before the kill: the pool is
+  not suspended, the owner has not stopped or retired the worker, the hold's
+  account still differs from the sign-in, and the pane
+  still waits on the limit and nothing else (the wait banner or the CLI's limit
+  menu; a running turn or any other dialog is left alone). A seat it skips is not
+  touched or announced. Its runs close `crashed`, so a seat whose start then fails
+  reads as dead and the death ladder starts it again.
+- An account that cannot be read, on either side, restarts nothing. At most
+  `SEAT_RESTART_MAX` (3) tries are started per sign-in, 5 then 10 minutes apart;
+  after that the card and the owner's "retry now" remain.
+
+Known limits: a seat started before its account was recorded, or by a watcher
+started before this command existed, waits for its reset or the owner's tap. A try
+the pool skipped is not counted, up to 12 of them, and the next one still waits its
+turn. This restart never lifts a pause: it puts back the state it found, under the
+lock the owner's stop takes, and a stop that lands before the start leaves the seat
+down for the owner to start. A seat idle
+under a banner left from a finished turn has no hold and is not restarted: it is not
+blocked until a turn is refused. Codex seats are out of scope.
+
 A card decision repeats on each tick until the card is actually created, so one
 unreadable capture delays it by a tick rather than suppressing it. The clocks are
 tick-bound: with the 300 s timer the three-sighting sustain, not the 90 s line,
