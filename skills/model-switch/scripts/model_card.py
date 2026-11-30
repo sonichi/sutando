@@ -258,9 +258,12 @@ def _claude_in_use(ws: Path, switched: Optional[str], source: Optional[str]) -> 
     if switched == "default" and seen["source"] == core_session_model.SESSION \
             and core_session_model.launch_model(ws) in (None, "default"):
         return switched, source  # the default resolves to some model; the pick still stands
+    listed = [m for m, _, _ in choices()]
     fam, big = core_session_model.family(running), core_session_model.tagged(running)
-    pick = next((m for m, _, _ in choices() if fam and core_session_model.family(m) == fam
-                 and core_session_model.tagged(m) == big), running)
+    # A listed full id is that version only; a bare alias ("opus") stands for whichever version runs.
+    aliases = [m for m in listed if fam and not m.startswith("claude-")
+               and core_session_model.family(m) == fam and core_session_model.tagged(m) == big]
+    pick = running if running in listed else next(iter(aliases), running)
     return pick, seen["source"]
 
 

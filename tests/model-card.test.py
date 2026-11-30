@@ -1226,6 +1226,20 @@ class InUse(Base):
         _, card = mc.menu_card(got["model"], mc.choices())
         self.assertEqual({b["style"] for b in card["buttons"]}, {"secondary"})
 
+    def test_a_listed_full_id_is_never_taken_for_another_version_of_its_family(self):
+        self.choose("claude-sonnet-4-5=Sonnet 4.5;claude-sonnet-5=Sonnet 5;opus=Opus")
+        self.using("opus")
+        self.reported("claude-sonnet-6")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"], got["source"]), ("claude-sonnet-6", "claude-sonnet-6", "session"))
+        _, card = mc.menu_card(got["model"], mc.choices())
+        self.assertEqual({b["style"] for b in card["buttons"]}, {"secondary"}, "an older Sonnet is not in use")
+        self.reported("claude-sonnet-5")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"]), ("claude-sonnet-5", "Sonnet 5"), "the exact id is")
+        self.using("claude-sonnet-4-5")
+        self.assertEqual(mc.current_model(self.ws)["model"], "claude-sonnet-5", "nor is a recorded older id")
+
 
 class Source(unittest.TestCase):
     def test_the_model_in_use_never_comes_from_a_settings_file_and_no_path_is_hardcoded(self):

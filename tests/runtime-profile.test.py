@@ -532,6 +532,14 @@ class SelfRunCore(unittest.TestCase):
         self.write("core-runtime.json", {"runtime": "codex", "session": "s", "started_at": 1})
         self.assertIsNone(core_session_model.observed(self.ws), "a Codex core has no Claude session")
 
+    def test_a_quick_restart_on_the_same_model_keeps_the_first_report_of_the_new_launch(self):
+        self.assertTrue(self.report("claude-opus-5-5", ago=40))
+        self.write("core-runtime.json", {"runtime": "claude", "session": "s", "started_at": self.now - 20})
+        self.assertIsNone(core_session_model.observed(self.ws), "the saved report is the previous launch's")
+        self.assertTrue(self.report("claude-opus-5-5", ago=10), "30 s after the last write, and still kept")
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["id"], "claude-opus-5-5")
+        self.assertFalse(self.report("claude-opus-5-5", ago=5), "within this launch the throttle holds")
+
     def test_a_report_is_kept_whole_or_not_at_all(self):
         self.assertFalse(self.report("gpt-5.5"))
         self.assertFalse(self.report("claude-opus; rm -rf"))

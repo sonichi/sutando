@@ -30,7 +30,7 @@ from workspace_default import status_read_path, write_status  # noqa: E402
 
 VERSION = 1
 FILE = "core-session-model.json"
-#: An unchanged model is rewritten at most this often; a changed one at once.
+#: An unchanged model is rewritten at most this often within one launch; a changed one at once.
 REWRITE_AFTER_S = 60.0
 SESSION, LAUNCH = "session", "settings"
 FAMILIES = ("opus", "sonnet", "haiku", "fable")
@@ -83,7 +83,8 @@ def record_statusline(workspace: Path, status: Any, env: Optional[Mapping[str, s
         return False
     at = time.time() if now is None else now
     prev = _read(workspace)
-    if prev and prev["id"] == mid and 0 <= at - prev["at"] < REWRITE_AFTER_S:
+    # Throttled only while the saved report still counts: one from before this launch is replaced.
+    if prev and prev["id"] == mid and 0 <= at - prev["at"] < REWRITE_AFTER_S and observed(workspace) == mid:
         return False
     write_status(FILE, {"v": VERSION, "id": mid, "at": at}, workspace=Path(workspace))
     return True
