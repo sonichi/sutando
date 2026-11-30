@@ -465,8 +465,8 @@ class Executor(Base):
         self.assertEqual((receipt["outcome"], receipt["reason"], run.calls, self.keys), ("refused", why, [], []))
         card = self.mgr.get(req.id)
         self.assertTrue(card.message.endswith(why), "the card says why, in place")
-        self.assertEqual((card.status, card.subject.get("superseded")), (STATUS_RESOLVED, True),
-                         "a card takes one tap: it says why and is closed for a fresh one")
+        self.assertEqual((card.status, card.subject.get("superseded")), ("pending", None),
+                         "a limit card is one message: it says why and takes the next tap")
 
     def test_restart_and_runtime_switch_run_detached_from_the_monitor_they_restart(self):
         # The launcher's --restart closes the tmux session the monitor runs in: it is never the
@@ -504,7 +504,7 @@ class Executor(Base):
         self.assertEqual(RA.verify_step(self.mgr, self.ws, CORE, blocked=True, now=now + 1), [req.id])
         card = self.mgr.get(req.id)
         self.assertIn("not recorded in time, so nothing was restarted", card.message)
-        self.assertEqual(card.subject["receipt"]["outcome"], "failed")
+        self.assertEqual(recovery.read_receipt(self.ws, req.id)["outcome"], "failed")
         self.assertIsNotNone(core_limit_hold.active_hold(self.ws, now + 2), "the lifted hold is back")
 
     def test_a_seats_retry_hands_its_gate_claim_to_the_pool(self):
@@ -567,7 +567,7 @@ class Executor(Base):
                   (recovery.recovery_dir(self.ws) / RA.AUDIT_FILE).read_text()]
         for text in stored:
             self.assertNotIn(SECRET, text)
-        self.assertEqual(sorted(receipt), sorted(json.loads((CONTRACTS / "receipt.json").read_text())))
+        self.assertEqual(sorted(receipt), sorted(json.loads((CONTRACTS / "receipt.tap.json").read_text())))
 
     def test_retry_lifts_a_hold(self):
         now = time.time()
@@ -672,17 +672,19 @@ class OneCardPerIncident(Base):
         self.assertEqual(RA.verify_step(self.mgr, self.ws, CORE, blocked=True, now=later), [req.id])
         self.assertEqual(RA.verify_step(self.mgr, self.ws, CORE, blocked=True, now=later + 60), [], "said once")
         card = self.mgr.get(req.id)
-        self.assertEqual(card.message.count(RA.STILL_BLOCKED), 1)
+        self.assertEqual(card.message.count(RA.STILL_BLOCKED_HERE), 1)
+        self.assertNotIn("new card", card.message, "a limit card is kept, so it promises no other")
+        self.assertEqual(card.status, "pending", "the same card takes the next tap")
         self.assertNotIn("✓ Done.", fallback_body(card))
-        self.assertIn("— Still blocked.", fallback_body(card))
-        fresh = M.escalate(self.mgr, "blocked-human", "awaiting user: usage-limit", "usage-limit", LIMIT,
+        again = M.escalate(self.mgr, "blocked-human", "awaiting user: usage-limit", "usage-limit", LIMIT,
                            CORE, runtime="claude", workspace=self.ws)
-        self.assertNotEqual(fresh.id, req.id, "the still-blocked card is closed; its text points at this one")
-        self.assertEqual([r.id for r in self.mgr.active() if (r.subject or {}).get("session") == CORE], [fresh.id])
+        self.assertEqual(again.id, req.id, "a second card for the same limit episode")
+        self.assertEqual(again.message.count(RA.STILL_BLOCKED_HERE), 1)
+        self.assertEqual([r.id for r in self.mgr.active() if (r.subject or {}).get("session") == CORE], [req.id])
 
-    def test_after_a_failed_action_a_fresh_card_takes_the_next_tap(self):
-        # A card takes one tap (in_progress -> terminal only): a failed action closes it, and the
-        # next tick's card has live controls, so the owner can act again from their phone.
+    def test_after_a_failed_action_the_same_limit_card_takes_the_next_tap(self):
+        # A limit card is one message per episode: a failed action puts it back to pending, and
+        # the next tick gives it live controls, so the owner can act again from their phone.
         now = self._hold_live()
         self.spawned.fail = True
         req = self.card()
@@ -692,12 +694,14 @@ class OneCardPerIncident(Base):
         msg = self.mgr.get(req.id).message
         self.assertIn("still paused", msg)
         self.assertNotIn('reply "retry now" here', msg, "never tells the owner to tap a card that takes no tap")
-        self.assertIn(RA.NEW_CARD, msg)
+        self.assertNotIn("new card", msg)
+        self.assertIn("this card shows what you can do now", msg)
         again = M.escalate(self.mgr, "blocked-human", "awaiting user: usage-limit", "usage-limit", LIMIT,
                            CORE, runtime="claude", workspace=self.ws)
-        self.assertNotEqual(again.id, req.id)
+        self.assertEqual((again.id, again.status), (req.id, "pending"))
+        self.assertGreater(again.revision, req.revision)
         self.spawned.fail = False
-        self.assertEqual(self.click(again, "retry_now"), "applied", "the fresh card takes the tap")
+        self.assertEqual(self.click(again, "retry_now"), "applied", "the same card takes the tap")
         [receipt] = self.run_pending(Run(), now=now)
         self.assertEqual(receipt["outcome"], "done")
 
@@ -884,16 +888,25 @@ class ExecutorEdges(Base):
         junk.write_text("{")
         self.assertEqual(RA._interrupted(self.mgr, RA.Target(self.ws, SOCK, CORE), junk, time.time()), [])
 
-    def test_a_tap_whose_hand_off_never_landed_closes_its_card_for_a_fresh_one(self):
-        req = self.card()
+    def _orphaned(self, **card):
+        req = self.card(**card)
         self.click(req, "restart_core")
         for p in recovery.actions_dir(self.ws).glob("*.json"):
             p.unlink()
         later = time.time() + RA.ORPHAN_CLICK_S + 5
         [receipt] = RA.run_pending(self.mgr, RA.Target(self.ws, SOCK, CORE), runner=Run(), now=later)
         self.assertEqual(receipt["outcome"], "failed")
-        card = self.mgr.get(req.id)
+        return self.mgr.get(req.id)
+
+    def test_a_tap_whose_hand_off_never_landed_closes_its_card_for_a_fresh_one(self):
+        card = self._orphaned(kind="unknown", prompt=UNKNOWN)
         self.assertTrue(card.terminal and card.subject.get("superseded"), "the next tick raises its replacement")
+        self.assertTrue(card.message.endswith(RA.ORPHANED))
+
+    def test_a_limit_cards_tap_whose_hand_off_never_landed_leaves_it_open_for_the_next_tap(self):
+        card = self._orphaned()
+        self.assertEqual(card.status, "pending")
+        self.assertTrue(card.message.endswith("The tap did not reach this Mac; tap again on this card."))
 
     def test_unlink_of_a_missing_file_is_quiet(self):
         RA._unlink(self.ws / "nope")
@@ -1129,7 +1142,8 @@ class SeatRetryCopy(Base):
         RA.verify_step(self.mgr, self.ws, CORE, blocked=False)
         card = self.mgr.get(req.id)
         self.assertNotIn(RA.WORKING_AGAIN, card.message, "it claimed the interrupted action worked")
-        self.assertIn("— Not done.", fallback_body(card))
+        self.assertTrue(card.message.endswith("check its state before tapping again."))
+        self.assertEqual(card.status, "pending", "a limit card stays the one card, open for the next tap")
 
 
 class SeatRetryEscFirst(Base):
@@ -1198,7 +1212,10 @@ class SeatRetryEscFirst(Base):
         receipt = recovery.read_receipt(self.ws, req.id)
         self.assertEqual((receipt["outcome"], receipt["recovery"]["path"]), ("failed", RA.PATH_FALLBACK))
         self.assertIsNotNone(core_limit_hold.active_hold(self.ws, now + RA.VERIFY_S + 2, SEAT_SESSION))
-        self.assertTrue(self.mgr.get(req.id).terminal, "closed for a fresh card")
+        card = self.mgr.get(req.id)
+        self.assertEqual(card.status, "pending", "the worker's one limit card takes the next tap")
+        self.assertIn("still paused", card.message)
+        self.assertNotIn("new card", card.message)
 
     def test_a_dead_session_is_restarted_at_once(self):
         now, req, _ = self._tap()
@@ -1256,7 +1273,7 @@ class SeatRetryEscFirst(Base):
         self.assertEqual(detached_action.status(self.ws, key, now + RA.VERIFY_S + 1).state, detached_action.RUNNING)
         self.assertEqual(self.mgr.get(req.id).subject["verify"]["detached"], key)
 
-    def test_one_fallback_only_a_worker_still_blocked_after_its_restart_gets_a_new_card(self):
+    def test_one_fallback_only_a_worker_still_blocked_after_its_restart_keeps_its_card_open(self):
         now, req, target = self._escaped()
         run = Run()
         RA.verify_step(self.mgr, self.ws, SEAT_SESSION, blocked=True, now=now + RA.VERIFY_S + 1,
@@ -1267,8 +1284,8 @@ class SeatRetryEscFirst(Base):
                            target=target, runner=run)
         self.assertEqual(len(run.calls), 1, "a second fallback restart ran")
         card = self.mgr.get(req.id)
-        self.assertIn(RA.STILL_BLOCKED, card.message)
-        self.assertTrue(card.terminal, "closed for a fresh card")
+        self.assertEqual(card.message.count(RA.STILL_BLOCKED_HERE), 1, "said once")
+        self.assertEqual(card.status, "pending", "the worker's one limit card takes the next tap")
 
     def test_another_sessions_target_never_restarts_this_worker(self):
         now, req, target = self._escaped()
@@ -1277,7 +1294,7 @@ class SeatRetryEscFirst(Base):
         RA.verify_step(self.mgr, self.ws, SEAT_SESSION, blocked=True, now=now + RA.VERIFY_S + 1,
                        target=other, runner=run)
         self.assertEqual(run.calls, [])
-        self.assertIn(RA.STILL_BLOCKED, self.mgr.get(req.id).message)
+        self.assertIn(RA.STILL_BLOCKED_HERE, self.mgr.get(req.id).message)
 
     def test_the_monitor_loop_hands_its_retry_cmd_to_verify(self):
         out = self.ws / "state" / f"core-supervisor.{SEAT_SESSION}.json"
@@ -1658,8 +1675,8 @@ class ResumeReported(Base):
 
 
 class StillBlockedThenRecovered(Base):
-    """A card that said "still blocked" is closed for a fresh one; when the block later lifts, the
-    fresh card carries the incident's one closing notice, so nothing is suppressed."""
+    """A limit card that said "still blocked" stays the episode's one card; when the block later
+    lifts, that card carries the incident's one closing notice, so nothing is suppressed."""
 
     def test_timeout_then_later_recovery_still_gets_its_notice(self):
         from hitl import renotify
@@ -1667,16 +1684,16 @@ class StillBlockedThenRecovered(Base):
         self.click(req, sw(self.ws, "haiku"))
         self.run_pending(Run())
         RA.verify_step(self.mgr, self.ws, CORE, blocked=True, now=time.time() + RA.VERIFY_S + 1)
-        old = self.mgr.get(req.id)
-        self.assertTrue(old.terminal)
-        proj = {"event_id": "$card", "revision": old.revision, "notified_at": time.time() - 60}
-        self.assertIsNone(renotify.due(old, proj, time.time()), "the closed card owes nothing")
-        fresh = self.card(fresh=False)
-        self.assertNotEqual(fresh.id, req.id)
+        kept = self.mgr.get(req.id)
+        self.assertEqual(kept.status, "pending")
+        proj = {"event_id": "$card", "revision": kept.revision, "notified_at": time.time() - 60}
+        self.assertIsNone(renotify.due(kept, proj, time.time()), "an open limit card owes nothing yet")
+        self.assertEqual(self.card(fresh=False).id, req.id)
         M.resolve_escalations(self.mgr, CORE, "❯ \n", "claude", workspace=self.ws)
-        closed = self.mgr.get(fresh.id)
+        closed = self.mgr.get(req.id)
         self.assertEqual(closed.status, STATUS_RESOLVED)
-        proj = {"event_id": "$card2", "revision": closed.revision, "notified_at": time.time() - 60}
+        self.assertIn("✓ Resolved", fallback_body(closed))
+        proj = {"event_id": "$card", "revision": closed.revision, "notified_at": time.time() - 60}
         self.assertEqual(renotify.due(closed, proj, time.time()), renotify.RECOVERY,
                          "the recovery after a still-blocked card is told once")
 
@@ -1726,13 +1743,18 @@ class Contract(Base):
         self.assertEqual({k: body[k] for k in wire}, wire)
 
     def test_receipt_writer_produces_the_fixture(self):
-        fixture = json.loads((CONTRACTS / "receipt.json").read_text())
+        fixture = json.loads((CONTRACTS / "receipt.tap.json").read_text())  # the shape written today
+        legacy = json.loads((CONTRACTS / "receipt.json").read_text())
+        self.assertEqual({k: v for k, v in fixture.items() if k != recovery.TAP_REVISION}, legacy,
+                         "the legacy body plus the one optional field")
         req = self.card()
         self.click(req, fixture["action_id"])
         [handoff] = list(recovery.actions_dir(self.ws).glob("*.json"))
         handoff.write_text(json.dumps({**json.loads(handoff.read_text()), "at": fixture["at"] - 5}))  # tapped then
         [receipt] = self.run_pending(Run(), now=fixture["at"])
-        self.assertEqual(receipt, {**fixture, "hitl_id": req.id, "incident": RA.incident_for(req)})
+        tapped = req.revision  # the optional field: the revision the tap answered
+        self.assertEqual(receipt, {**fixture, "hitl_id": req.id, "incident": RA.incident_for(req),
+                                   recovery.TAP_REVISION: tapped})
         self.assertEqual(recovery.read_receipt(self.ws, req.id), receipt)
         self.assertEqual(set(recovery.OUTCOMES), {"done", "refused", "stale", "failed"})
 
