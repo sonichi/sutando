@@ -894,7 +894,12 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
             req = _name_seat(req, session, seat)
-        return manager.create(req)
+        got = manager.create(req)
+        if got.id == req.id:
+            return got
+        # A limit card kept open after a tap is rewritten from this screen, as the same message.
+        import recovery_actions as _ra
+        return _ra.reread_card(manager, got, req)
     except Exception as exc:  # noqa: BLE001 — never let the card take down the monitor
         print(f"hitl escalation failed: {exc}", file=_sys.stderr)
         return None
@@ -1071,9 +1076,15 @@ def settle_driven(manager, session, prompt, state):
         return []
 
 
+def _ask_again(manager, req_id, note):
+    import recovery_actions
+    return recovery_actions.ask_again(manager, req_id, note)
+
+
 def drive_escalations(manager, session, prompt, state, send):
     """Realise a click as keys against the dialog on screen NOW, once; a dialog that
-    changed since the click expires the card. Returns [(req_id, keys or None)]."""
+    changed since the click expires the card (a usage-limit card asks again instead).
+    Returns [(req_id, keys or None)]."""
     if manager is None:
         return []
     acted = []
@@ -1083,6 +1094,9 @@ def drive_escalations(manager, session, prompt, state, send):
         from hitl.schema import STATUS_IN_PROGRESS
 
         def _expire(req_id, note):
+            # A limit card is one message per episode: it asks again with the note, never a new card.
+            if _ask_again(manager, req_id, note):
+                return
             with manager.store.locked():
                 cur = manager.get(req_id)
                 if cur is not None:

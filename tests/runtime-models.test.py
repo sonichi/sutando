@@ -32,7 +32,7 @@ import runtime_models as RM
 from hitl import recovery, tui_gate
 from hitl.manager import HitlManager, HitlStore
 from hitl.replies import REPLY_FIELD, HitlReplyHandler
-from hitl.schema import STATUS_PENDING, STATUS_RESOLVED
+from hitl.schema import STATUS_PENDING
 
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 MENU = (REPO / "tests" / "fixtures" / "core_recovery" / "seat-rate-limit-options.txt").read_text().rstrip("\n")
@@ -356,7 +356,7 @@ class Menu(Base):
 
 
 class Refresh(Base):
-    def test_refresh_closes_the_card_and_the_next_card_carries_the_runtimes_list(self):
+    def test_refresh_keeps_the_limit_card_and_it_then_carries_the_runtimes_list(self):
         req = self.card()
         self.assertFalse([a for a in req.actions if a.id.startswith("switch_model:")], "no list read yet")
         self.assertIn("Tap Refresh options", req.message)
@@ -364,12 +364,12 @@ class Refresh(Base):
         target = RA.Target(self.ws, "/tmp/x.sock", CORE)
         [receipt] = RA.run_pending(self.mgr, target)
         self.assertEqual(receipt["outcome"], "done")
-        self.assertEqual(self.mgr.get(req.id).status, STATUS_RESOLVED, "the owner asked: this card gives way")
+        self.assertEqual(self.mgr.get(req.id).status, STATUS_PENDING, "a limit card is one message: it stays")
         sent = []
         send = lambda k: sent.append(k) or True  # noqa: E731
         self.assertEqual(RM.probe_step(self.ws, CORE, "claude", False, "blocked-human", True, LIMIT, send), "probing")
         fresh = self.card()
-        self.assertNotEqual(fresh.id, req.id)
+        self.assertEqual(fresh.id, req.id, "the next tick rewrites the same card")
         self.assertEqual(RM.probe_step(self.ws, CORE, "claude", False, "blocked-human", True, PICKER, send), "ours")
         RA.refresh_limit_card(self.mgr, self.ws, CORE, "claude")
         card = self.mgr.get(fresh.id)
