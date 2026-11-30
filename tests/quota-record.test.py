@@ -310,6 +310,8 @@ class Writer(Base):
         self.assertIs(qa.trusted_record(rec, workspace=self.ws), rec)
         self.assertTrue(qa.from_statusline(rec, workspace=self.ws))
         self.assertEqual(qa.core_current_account(self.ws), a)
+        with mock.patch.object(clh, "running_account", side_effect=OSError):  # unread: the folder decides
+            self.assertEqual(qa.core_current_account(self.ws), self._switch_folder("acct-C"))
         self.assertIs(qa.record_for_account(rec, self._switch_folder("acct-C"), self.ws), rec)
         projects = Path(self._tmp.name) / "projects"
         projects.mkdir()
