@@ -123,8 +123,8 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   failure is one of a fixed set of reasons. Before the Keychain is written, an intent (the account's key, its
   non-secret identity and the new token's fingerprint) goes in `state/claude-signins.pending.json`, and is cleared
   once the item and the list agree. A failed write puts the item back as it was (removed, or the previous copy
-  restored) and says whether the Keychain or the list failed (a Keychain write that cannot be put back
-  either is told as unconfirmed, never as saved); one that cannot be put back, or an add cut off by a
+  restored) and says whether the Keychain or the list failed (one that cannot be put back is told as saved
+  only when a fresh read finds the new item with its fingerprint, else as unconfirmed); one that cannot be put back, or an add cut off by a
   crash, is finished by the next card or tap: the item is listed only when its fingerprint and account match the
   intent, and that card says so once. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and

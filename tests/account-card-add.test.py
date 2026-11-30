@@ -570,6 +570,24 @@ class PartialSave(AddBase):
         self.assertNotIn(self.key(), signins._index(self.ws), "nothing was written, so nothing is listed")
         self.assertNotIn("cut off", self.fake.cards()[-1]["text"])
 
+    def test_a_list_write_whose_rollback_cannot_be_verified_says_saved_only_when_a_fresh_read_shows_it(self):
+        label = "carol@example.org · Carol Co"
+        removed = lambda key, previous: signins._delete(signins.SAVED_SERVICE, key) or False   # noqa: E731
+        for name, put_back, words in (("rollback removed it", removed, signins.UNCONFIRMED),
+                                      ("still there", lambda key, previous: False, signins.LISTED_LATER)):
+            with self.subTest(name):
+                self.add(source_message_id=f"$add-{name}")
+                with self.failing_index(), mock.patch.object(signins, "_put_back", put_back):
+                    rc, out = self.submit()
+                self.assertEqual((rc, out["say"]), (1, words.format(label=label)))
+                self.post()
+                listed = self.key() in signins._index(self.ws)
+                self.assertEqual(listed, words is signins.LISTED_LATER)
+                if listed:
+                    signins.forget(self.ws, None, self.key())
+        with mock.patch.object(signins, "_read", side_effect=signins.KeychainError("locked")):
+            self.assertFalse(signins._holds_saved(self.key(), "0" * 16), "an unreadable Keychain is never 'saved'")
+
     def intend_and_store(self, account, secret):
         oauth = dict(OAUTH_C, refreshToken="tok-SECRET-charlie-r")
         signins._intend(self.ws, self.key(), {"account": signins._identity(account), "fp": signins._fp(oauth)})

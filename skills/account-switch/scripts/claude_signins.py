@@ -485,12 +485,21 @@ def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
             _keep(ws, accounts, key, acct, oauth)
         except (OSError, KeychainError) as e:
             if not _put_back(key, previous):
-                said = UNCONFIRMED if isinstance(e, KeychainError) else LISTED_LATER
+                said = LISTED_LATER if _holds_saved(key, _fp(oauth)) else UNCONFIRMED
                 raise PartialSave(said.format(label=label_of(acct))) from None
             _forget_intent(ws, key)
             raise PartialSave(NOT_KEPT if isinstance(e, KeychainError) else NOT_LISTED) from None
         _forget_intent(ws, key)
     return {"key": key, "label": label_of(acct), "replaced": replaced}
+
+
+def _holds_saved(key: str, fp: str) -> bool:
+    """Whether a fresh read finds `key`'s saved item to be the sign-in with fingerprint `fp`."""
+    try:
+        oauth = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except KeychainError:
+        return False
+    return oauth is not None and _fp(oauth) == fp
 
 
 def _put_back(key: str, previous: Optional[str]) -> bool:
