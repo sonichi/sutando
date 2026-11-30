@@ -75,18 +75,18 @@ unstage() {
   local cap now at row n bs=() pred
   # Bounded: after an uncertain write the server may not answer, and a read must not hang on it.
   source "$REPO/src/bounded-wait.sh"
-  at="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{cursor_y}' 2>/dev/null)" || return 0
+  at="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{cursor_y} #{pane_in_mode}' 2>/dev/null)" || return 0
   cap="$(run_bounded 5 -- "$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 0
   now="$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || return 0
   [ -n "$now" ] && [ "${LINE#"$now"}" != "$LINE" ] || return 0
-  # Focus: the same pane, nothing new below the prompt (a picker or dialog), the cursor on the prompt row.
+  # Focus: the same pane, out of copy mode, nothing new below the prompt (a picker or dialog), cursor on its row.
   [ "$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" = "$AFTER_BASELINE" ] || return 0
   row="$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" prompt-row --runtime "$RUNTIME")" || return 0
-  [ "$at" = "$PANE0 $row" ] || { echo "tmux-send-line: the composer is not in focus — partly typed '${now:0:60}' left as it is" >&2; return 0; }
+  [ "$at" = "$PANE0 $row 0" ] || { echo "tmux-send-line: the composer is not in focus — partly typed '${now:0:60}' left as it is" >&2; return 0; }
   n="$("$PY" -c 'import sys; print(len(sys.argv[1]))' "$now")" || return 0
   while [ "${#bs[@]}" -lt "$n" ]; do bs+=(BSpace); done
-  # Checked again by the server as the keys go: still that pane, cursor still on that row.
-  pred="#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_y},$row}}"
+  # Checked again by the server as the keys go; a pane in a mode is left in it, never taken out.
+  pred="#{&&:#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_y},$row}},#{==:#{pane_in_mode},0}}"
   [ -n "${EXPECT[1]:-}" ] && pred="#{&&:$pred,#{==:#{pane_pid},${EXPECT[1]}}}"
   if pane_keys --fence-keys "$pred" "${bs[@]}"; then
     echo "tmux-send-line: removed the partly typed '${now:0:60}' from the composer" >&2

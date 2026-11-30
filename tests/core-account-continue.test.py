@@ -266,35 +266,43 @@ class CoreContinue(unittest.TestCase):
         got = self._race(lambda: clh.claim_account_continue(self.ws, stopped_line=True))
         self.assertEqual(len([k for k in got if k]), 1, "one claim per switch, whichever monitor takes it")
 
-    def test_a_delayed_monitor_never_replaces_a_newer_switchs_claim(self):
-        """A monitor observes switch 1 (to B) and stalls; meanwhile the folder moves to C and another
-        monitor claims and sends for switch 2. The stalled one, resuming, claims nothing."""
+    def test_a_delayed_monitor_never_claims_an_older_switch(self):
+        """A monitor observes switch 1 (to B) and stalls; meanwhile the folder moves to C and switch 2 is
+        recorded: claimed and sent, only observed (no claim yet), or claimed and refused (claim cleared).
+        The stalled one, resuming, claims nothing, and switch 2 stays claimable exactly as it was."""
         import threading
-        real, observed, go = clh.observe_session_switch, threading.Event(), threading.Event()
+        for newer in ("sent", "absent", "cleared"):
+            with self.subTest(newer=newer):
+                self.setUp()
+                real, observed, go = clh.observe_session_switch, threading.Event(), threading.Event()
 
-        def observe(*a, **k):
-            seen = real(*a, **k)
-            if threading.current_thread().name == "slow":
-                observed.set()
-                go.wait(1.0)
-            return seen
-        self.sign_in("B")
-        got = []
-        with mock.patch.object(clh, "observe_session_switch", side_effect=observe):
-            slow = threading.Thread(target=lambda: got.append(clh.claim_account_continue(self.ws, stopped_line=True)),
-                                    name="slow")
-            slow.start()
-            observed.wait(1.0)
-            self.sign_in("C")
-            newer = clh.claim_account_continue(self.ws, stopped_line=True)
-            clh.settle_account_continue(self.ws, newer, "sent")
-            go.set()
-            slow.join()
-        self.assertEqual(got, [None], "the stale observation claims nothing")
-        self.assertEqual((self.claim()["key"], self.claim()["state"]), (newer, "sent"))
-        self.assertIsNone(clh.claim_account_continue(self.ws, stopped_line=True), "switch 2 is not claimable again")
+                def observe(*a, **k):
+                    seen = real(*a, **k)
+                    if threading.current_thread().name == "slow":
+                        observed.set()
+                        go.wait(1.0)
+                    return seen
+                self.sign_in("B")
+                got = []
+                with mock.patch.object(clh, "observe_session_switch", side_effect=observe):
+                    slow = threading.Thread(name="slow", target=lambda: got.append(
+                        clh.claim_account_continue(self.ws, stopped_line=True)))
+                    slow.start()
+                    observed.wait(1.0)
+                    self.sign_in("C")
+                    if newer == "absent":
+                        current = clh.observe_session_switch(self.ws)["key"]
+                    else:
+                        current = clh.claim_account_continue(self.ws, stopped_line=True)
+                        clh.settle_account_continue(self.ws, current, "sent" if newer == "sent" else "refused")
+                    go.set()
+                    slow.join()
+                self.assertEqual(got, [None], "the stale observation claims nothing")
+                again = clh.claim_account_continue(self.ws, stopped_line=True)
+                self.assertEqual(again, None if newer == "sent" else current)
         self.assertFalse(clh._newer_switch(None, "f:1"))
         self.assertFalse(clh._newer_switch("g:9", "f:1"), "another folder's claim is not newer")
+        self.assertFalse(clh._current_switch(self.ws, "not-a-key"))
 
     def test_two_monitors_settling_an_unknown_send_at_once_tell_the_owner_once(self):
         self.sign_in("B")

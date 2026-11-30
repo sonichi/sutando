@@ -903,11 +903,26 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
                 done = {}
             if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
                 return None
-            write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
-                                                 "state": "claimed"}, workspace=Path(workspace))
+            # The switch lock is held through the claim write, so no switch is recorded between them.
+            with _state_lock(workspace, SWITCH_FILE):
+                if not _current_switch(workspace, key):
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
+                                                     "state": "claimed"}, workspace=Path(workspace))
     except (OSError, ValueError):
         return None
     return key
+
+
+def _current_switch(workspace: Path, key: str) -> bool:
+    """Whether `key` ("<folder>:<gen>") is still its folder's latest recorded switch (the caller holds
+    the switch record's lock): an observation older than a switch recorded since claims nothing."""
+    try:
+        fk, gen = key.rsplit(":", 1)
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        return int((data.get(fk) or {}).get("gen")) == int(gen)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def _newer_switch(held, key: str) -> bool:
