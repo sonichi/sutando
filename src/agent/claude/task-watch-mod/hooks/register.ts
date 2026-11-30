@@ -38,8 +38,6 @@ const HOLD_RECHECK_MS = 60_000
 const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
 // result_publish.py's exit when the file was renamed into place but its directory sync failed: it is visible.
 const PUBLISHED_UNCONFIRMED = 3
-// $1 the results dir, $2 a notice's name without `.txt`: prints a path when it, or a claimed/archived form, exists.
-const FIND_SH = 'find "$1" -maxdepth 4 -name "$2.*" -print 2>/dev/null | head -n 1'
 // proactive_routing's grammar: argv 3 is the destination ("" lets owner routing pick), argv 4 the pool worker.
 const NOTICE_NAME_PY = 'import sys; sys.path.insert(0, sys.argv[1]); from proactive_routing import proactive_filename; print(proactive_filename(sys.argv[2], sys.argv[3] or None, sys.argv[4] or None))'
 // A pool worker's own lane delivers its notices (proactive_routing.WORKER_LANE_CHANNEL); a core leaves it to routing.
@@ -138,10 +136,9 @@ export function midTurnNotice(names: readonly string[]): string {
   ].join('\n')
 }
 
-/** One hold's owner notice: its result name, fixed at the first try, and whether a try's outcome is unknown. */
+/** One hold's owner notice: its result name, fixed at the first try. */
 interface Notice {
   name: string | null
-  unsure: boolean
 }
 
 /** The owner's one message about tasks held behind a Stop: what is wrong and the one step that fixes it. */
@@ -378,7 +375,7 @@ export class TaskWatch {
   /** Past holdNoticeMs with tasks still held, the owner is told once per hold through a proactive result. */
   private async watchHold(hold: number): Promise<void> {
     const since = await this.host.now()
-    const notice: Notice = { name: null, unsure: false }
+    const notice: Notice = { name: null }
     let wait = this.holdNoticeMs
     for (;;) {
       await this.host.sleep(wait)
@@ -396,7 +393,7 @@ export class TaskWatch {
 
   /**
    * One owner notice per hold, under one name chosen at the first try, so a retry can never make a second one.
-   * True when the notice is out (or the hold ended, so none is owed); false to try again in a minute.
+   * True when it is out, its outcome is unknown, or the hold ended; false (a definite non-publish) to try again.
    */
   private async tellOwner(hold: number, notice: Notice): Promise<boolean> {
     const py = this.py
@@ -411,14 +408,6 @@ export class TaskWatch {
       if (!name || name.includes('/') || !name.endsWith('.txt')) return false
       notice.name = name
     }
-    const stem = notice.name.slice(0, -'.txt'.length)
-    if (notice.unsure) {
-      const seen = (await this.host.run(['bash', '-c', FIND_SH, 'bash', results, stem]))?.trim()
-      if (seen) {
-        this.note('the owner notice from the unsure try is there: not sent again')
-        return true
-      }
-    }
     // Checked after the last await: input that ended the hold meanwhile means no notice, and the count is current.
     if (!this.holding(hold)) return true
     const n = this.ann.count()
@@ -429,9 +418,14 @@ export class TaskWatch {
       this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)
       return true
     }
-    // No rc line: the run failed or timed out, maybe after the rename, so the next try looks before it publishes.
-    if (rc === null) notice.unsure = true
-    this.note(`could not tell the owner about the held task(s) (${rc === null ? 'outcome unknown' : `exit ${rc}`}); trying again in a minute`)
+    // No rc line: the run failed or timed out, maybe after the rename. A bridge may already have delivered and
+    // removed it, so nothing can prove it absent: no retry for this hold.
+    if (rc === null) {
+      this.note('the owner notice about the held task(s) may or may not have gone out (outcome unknown); not retried for this hold')
+      await this.host.log('the owner notice about tasks held behind a Stop has an unknown outcome; not retrying it for this hold')
+      return true
+    }
+    this.note(`could not tell the owner about the held task(s) (exit ${rc}); trying again in a minute`)
     await this.host.log('could not publish the owner notice about tasks held behind a Stop; retrying')
     return false
   }

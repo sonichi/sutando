@@ -73,7 +73,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[]; found?: boolean } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[] } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -93,7 +93,6 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   const tierAsks: string[][] = []
   const publishes: string[][] = []
   const names: string[][] = []
-  const finds: string[][] = []
   const outcomes = [...(opts.publishOutcomes ?? [])]
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
@@ -110,10 +109,6 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
         if (opts.nameDelay) await clock.sleep(opts.nameDelay)
         const [ts, channel, worker] = argv.slice(4)
         return `proactive-${ts}${worker ? `.by-${worker}` : ''}${channel ? `.to-${channel}` : ''}.txt\n`
-      }
-      if (argv[0] === 'bash' && argv[2].startsWith('find ')) {
-        finds.push(argv.slice(4))
-        return opts.found ? `${argv[4]}/${argv[5]}.sending\n` : ''
       }
       if (argv[2] === 'workspace') return '/ws\n'
       if (argv[2] === 'watch-argv') return WATCH_ARGV.join('\n') + '\n'
@@ -168,7 +163,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, finds }
+  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -601,13 +596,14 @@ test('input that ends the hold while the notice is being named publishes no noti
   expect(h.publishes).toEqual([])
 })
 
-test('an unknown publish outcome is checked under the same name before any retry; found, nothing is published again', async () => {
-  const h = setup({ dropSubmits: 1, publishOutcomes: [null], found: true })
+test('an unclear publish a bridge then delivered and removed is never published again in that hold', async () => {
+  // The run gives no exit line; the fake results dir then has no trace of the file, as after a delivery.
+  const h = setup({ dropSubmits: 1, publishOutcomes: [null] })
   await holdOne(h)
   await h.clock.advance(3_600_000)
   expect(h.publishes.length).toBe(1)
-  expect(h.names.length).toBe(1)
-  expect(h.finds).toEqual([['/ws/results', h.publishes[0][0].replace(/^\/ws\/results\//, '').replace(/\.txt$/, '')]])
+  expect(trailOf(h).some((l) => l.includes('outcome unknown'))).toBe(true)
+  expect(h.logs.some((l) => l.includes('unknown outcome'))).toBe(true)
 })
 
 test('a publish whose directory sync is unconfirmed counts as sent; a definite failure retries under the same name', async () => {
@@ -615,13 +611,12 @@ test('a publish whose directory sync is unconfirmed counts as sent; a definite f
   await holdOne(sent)
   await sent.clock.advance(3_600_000)
   expect(sent.publishes.length).toBe(1)
-  const failed = setup({ dropSubmits: 1, publishOutcomes: ['rc=1\n', null] })
+  const failed = setup({ dropSubmits: 1, publishOutcomes: ['rc=1\n', 'rc=2\n', null] })
   await holdOne(failed)
   await failed.clock.advance(3_600_000)
   expect(failed.publishes.length).toBe(3)
   expect(new Set(failed.publishes.map((p) => p[0])).size).toBe(1)
   expect(failed.names.length).toBe(1)
-  expect(failed.finds.length).toBe(1)
 })
 
 test('a core leaves the notice to owner routing; a pool worker tags it for its own s.space lane', async () => {
