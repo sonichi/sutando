@@ -89,7 +89,7 @@ fi
 # Claude has no paste delay, but the lock does not exclude the operator either: re-read after the
 # write, and press Enter only onto exactly this line on a pane that still waits on the limit.
 if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
-  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || { echo "tmux-send-line: capture-pane failed after the write — Enter withheld" >&2; exit 9; }
+  RECAP="$(_capture)" || { echo "tmux-send-line: capture-pane failed after the write — Enter withheld" >&2; exit 9; }
   if ! printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} --staged "$LINE" --width "${WIDTH:-0}" >/dev/null 2>&1; then
     echo "tmux-send-line: pane changed after the write (composer or limit) — '$LINE' typed, Enter withheld" >&2; exit 9
   fi
