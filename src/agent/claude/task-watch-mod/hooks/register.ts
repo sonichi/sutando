@@ -35,6 +35,8 @@ export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
 // $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin).
 const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"'
+// The owner notice goes to the s.space DM, tagged with the pool worker that wrote it (proactive_routing's grammar).
+const NOTICE_NAME_PY = 'import os,sys; sys.path.insert(0, sys.argv[1]); from proactive_routing import proactive_filename; print(proactive_filename(sys.argv[2], "ag2space", os.environ.get("SUTANDO_WORKER_ID") or None))'
 // The delivery trail, under the workspace: what the watcher said, what was submitted, and how each submit ended.
 const TRAIL_FILE = 'logs/task-watch-mod.log'
 const TRAIL_LINE_MAX = 2_000
@@ -378,7 +380,11 @@ export class TaskWatch {
     const py = this.py
     const ws = this.ws
     if (!py || !ws) return false
-    const file = `${ws.replace(/\/+$/, '')}/results/proactive-${Math.floor(await this.host.now())}.txt`
+    const ts = Math.floor(await this.host.now())
+    const named = await this.host.run([py, '-c', NOTICE_NAME_PY, `${this.repo}/src`, String(ts)])
+    const name = named?.trim()
+    if (!name) return false
+    const file = `${ws.replace(/\/+$/, '')}/results/${name}`
     const ok = (await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, file, holdNotice(n)])) !== null
     this.note(ok ? `told the owner: ${n} task(s) held behind a Stop` : 'could not tell the owner about the held task(s); trying again in a minute')
     if (!ok) await this.host.log('could not publish the owner notice about tasks held behind a Stop; retrying')

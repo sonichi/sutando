@@ -100,6 +100,10 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
+      if (argv[0] === '/py' && argv[1] === '-c' && argv[2].includes('proactive_filename')) {
+        expect(argv[3]).toBe('/repo/src')
+        return `proactive-${argv[4]}.to-ag2space.txt\n`
+      }
       if (argv[2] === 'workspace') return '/ws\n'
       if (argv[2] === 'watch-argv') return WATCH_ARGV.join('\n') + '\n'
       if (argv[2] === 'role-present') return `${held.length ? held.shift() : 'no'}\n`
@@ -527,7 +531,7 @@ test('a session cron\'s turn does not end a standing Stop: the hold stays, nothi
   expect(trailOf(h).filter((l) => l.includes('the person sent input')).length).toBe(0)
   expect(h.statuses[h.statuses.length - 1]).toBe('1 task waiting — type anything to resume')
   expect(h.publishes.length).toBe(1)
-  expect(h.publishes[0][0]).toMatch(/^\/ws\/results\/proactive-[0-9]+\.txt$/)
+  expect(h.publishes[0][0]).toMatch(/^\/ws\/results\/proactive-[0-9]+\.to-ag2space\.txt$/)
   expect(h.publishes[0][1]).toMatch(/^1 new message is waiting .*type anything .* into my core terminal/)
   expect(h.publishes[0][1]).not.toContain('task-1.txt')
   h.w.promptSubmitted('composer')
