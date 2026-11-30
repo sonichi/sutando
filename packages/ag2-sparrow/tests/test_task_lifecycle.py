@@ -3291,9 +3291,11 @@ class LocalClaimTest(Base):
         for name in ("isolated-turns.json", "model-switch.json", "model-switch.lock", "model.json", "account.json",
                      "model-apply.log", "model-apply.lock"):
             (state / name).write_text("{}")
-        for name in ("agent-cards", "card-marks", "room-tools"):     # room-tools: hold.ROOM_TOOLS_DIR
+        for name in ("agent-cards", "card-marks", "room-tools", "account-sign-in"):     # room-tools: hold.ROOM_TOOLS_DIR
             (state / name).mkdir()
             (state / name / "anything.json").write_text("{}")
+        # Live 2026-11-30: the 0-byte lock a phone sign-in leaves stopped two agents from starting.
+        (state / "account-sign-in.lock").write_bytes(b"")
         (state / "model.json.tmp").write_text("{}")             # a record's own temp, mid-replace
         self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
         self.assertTrue((state / "model.json.tmp").exists(), "a fresh temp is a live writer's")
