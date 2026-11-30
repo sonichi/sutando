@@ -292,6 +292,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`sutando_config.ts`** — Canonical loader for `sutando.config.json` / `sutando.config.local.json`.
 - **`sutando_platform.py`** — Cross-platform OS abstraction for Sutando Python services.
 - **`switch_card_intercept.py`** — The owner's bare "switch account / model / core" request answered with its card, in code.
+- **`switch_command.py`** — The owner's model, runtime and account commands as plain text, for a conversation that has no cards.
 - **`switch_worker.py`** — The detached worker a card's switch starts: its pid on record, and whether it has died before finishing.
 - **`system_load.py`** — Sustained system load: one reading per health-check pass, a warning only when the last K passes all ran above a ratio of the core count, the top CPU users, and their cause.
 - **`task-bridge.ts`** — Voice → Claude Code session bridge.

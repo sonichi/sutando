@@ -7,6 +7,7 @@
     python3 runtime_card.py [--workspace WS] settle --room ROOM --runtime RT --since EPOCH [--attempt ID]
     python3 runtime_card.py [--workspace WS] status
     python3 runtime_card.py [--workspace WS] resume     # restart the sign-in waiter if it is gone
+    python3 runtime_card.py [--workspace WS] pick --to text:SOURCE --runtime RT
 
 `post` sends the menu to the owner's checked DM and records it (src/issued_cards.py), so only the
 owner's tap on it, in that DM, acts (agent_card.click_verdict). It has two buttons, "Codex" and
@@ -44,6 +45,10 @@ other way), to say so. Where an edit cannot be made the answer is posted as a ca
 
 One switch runs at a time (a lock and a record, as the account card). Every command prints one JSON
 object. Exit 0 done, 1 a negative answer, 2 refused. Stdlib only.
+
+`pick` serves a conversation with no cards (src/switch_command.py, which checks who asks): the same
+sign-in check and the same detached `switch`, with a `text:` address where a room goes, so every later
+answer is told there in words. A runtime that is not signed in is refused; nothing waits for a sign-in.
 """
 from __future__ import annotations
 
@@ -68,6 +73,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 
 import agent_card as ac  # noqa: E402
 import issued_cards  # noqa: E402
+import switch_command  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-runtime-switch", "runtime", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -251,6 +257,9 @@ def _owner_dm(ws: Path, core: dict) -> str:
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
           execute=None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
+    said = switch_command.say(ws, room, body, operation_id)
+    if said is not None:
+        return said
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -831,6 +840,28 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     return _emit(out, 1 if out["status"] == "failed" else 0)
 
 
+SIGN_IN_THERE = ("Sign in to {name} on the computer that runs the core, then ask me to switch again. "
+                 "Never send me a sign-in code or token here.")
+
+
+def cmd_pick(ws: Path, args, *, popen=subprocess.Popen, now=time.time, run=subprocess.run, codex_read=None) -> int:
+    """Start the switch to `--runtime` for a conversation with no cards; `say` is its answer."""
+    rt = args.runtime
+    if not switch_command.is_address(args.to):
+        return _emit({"status": "refused", "why": "pick answers a text: address; a room has the card"}, 2)
+    current = runtime()
+    if rt == current:
+        return _emit({"status": "say", "say": f"The core is already running on {name(rt)}. Nothing changed."})
+    state = signed_in(rt, run=run, codex_read=codex_read)
+    if state is not True:
+        why = (f"{name(rt)} is not signed in on this computer" if state is False
+               else f"I could not confirm {name(rt)} is signed in on this computer")
+        return _emit({"status": "needs_sign_in", "runtime": rt,
+                      "say": f"{why}, so I have not restarted the core. " + SIGN_IN_THERE.format(name=name(rt))}, 1)
+    out = begin_switch(ws, args.to, rt, current, now(), core={}, popen=popen, tell_failure=False)
+    return _emit(out, 1 if out["status"] == "failed" else 0)
+
+
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────
 
 def restart_core(rt: str, run=subprocess.run) -> int:
@@ -1131,6 +1162,9 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     t.add_argument("--card", default="")
     sub.add_parser("status")
     sub.add_parser("resume")
+    k = sub.add_parser("pick")
+    k.add_argument("--to", required=True)
+    k.add_argument("--runtime", required=True, choices=ORDER)
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)
@@ -1148,6 +1182,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         return cmd_post(ws, args, core=core, execute=execute)
     if args.cmd == "reply":
         return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read, now=clock)
+    if args.cmd == "pick":
+        return cmd_pick(ws, args, popen=popen, run=run, codex_read=codex_read, now=clock)
     if args.cmd == "switch":
         return cmd_switch(ws, args, core=core, execute=execute, restart=restart, sleep=sleep, clock=clock, run=run)
     if args.cmd == "await-sign-in":

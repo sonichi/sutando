@@ -72,3 +72,19 @@ beside the engine). If that fails, the outcome on the card says messages may not
 The sign-in waiter runs in a session of its own and holds a lock for as long as it lives. If something
 stops it anyway (a restart that kills every process of the core, a reboot), `runtime_card.py resume`
 starts one again for the sign-in still waited for; `post` and `status` do the same on their way.
+
+## Outside s.space: plain text
+
+A task from Telegram, Discord, Slack, local chat or local voice has no cards. For the owner's ask there,
+run the one command below and send what it prints as the task's answer (exit 3: the task came through
+s.space, so post the card instead):
+
+```bash
+python3 src/switch_command.py --task-file <task file> runtime [list | switch <codex|claude>]
+```
+
+It checks the sender from the task's own headers (the owner only, in a private conversation). `switch`
+runs `runtime_card.py pick --to text:<source> --runtime <rt>`: the same sign-in check, the same one
+switch at a time and the same detached `switch`, whose answers reach the owner as proactive messages on
+that bridge. A runtime that is not signed in is refused in words that say to sign in on the computer
+that runs the core; nothing waits for the sign-in, and a sign-in code is never asked for in chat.

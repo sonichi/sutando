@@ -436,6 +436,27 @@ sent, the worker needs a folder of its own and a restart; 14 = whose session to 
 told, and the core was not switched in its place.
 The capability lives in `skills/model-switch/`.
 
+## Model, runtime and account from a conversation with no cards
+
+Triggers: the owner asks from Telegram, Discord, Slack, local chat or local voice to see or change the
+core's model, runtime or account ("/model", "which model are you on", "switch to opus", "/runtime",
+"switch core to codex", "/account", "which account"). On s.space the cards answer instead.
+
+```bash
+python3 src/switch_command.py --task-file <task file> model   [list | switch <name>]
+python3 src/switch_command.py --task-file <task file> runtime [list | switch <codex|claude>]
+python3 src/switch_command.py --task-file <task file> account [list | switch <name>]
+```
+
+**Send what it prints as the task's answer.** Exit 3 means the task came through s.space: post the
+card. The script decides who may ask from the task's own headers: the owner only (`access_tier: owner`
+with no `collaborator`, or a Telegram task, whose bridge admits only its allowlist), in a private
+conversation only. Anyone else gets one line and nothing is read or switched. A switch answers at once
+that it started; how it ended arrives as a proactive message on the same bridge. `account switch` is
+refused with where it can be done; a sign-in code or token is never asked for or accepted in chat.
+The facts and the switches are the card scripts' own (`skills/model-switch/`, `skills/runtime-switch/`,
+`skills/account-switch/`).
+
 ## Which account the core is on
 
 Triggers: "which account are you on", "what account is Codex signed in to", "whose login is this",

@@ -212,3 +212,20 @@ One card, updated in place: the "switching" answer is an edit of the tapped menu
 card), and the outcome edits that same event again. A tap adds no message. Only where the edit cannot
 be made (a tap with no card event, or the edit refused) are the "switching" answer and the outcome
 posted as cards of their own, as above.
+
+## Outside s.space: plain text
+
+A task from Telegram, Discord, Slack, local chat or local voice has no cards. For the owner's ask there,
+run the one command below and send what it prints as the task's answer (exit 3: the task came through
+s.space, so post the card instead):
+
+```bash
+python3 src/switch_command.py --task-file <task file> model [list | switch <name>]
+```
+
+It checks the sender from the task's own headers (the owner only, in a private conversation; anyone else
+gets the cards' one line and nothing is read or switched). `list` prints this card's choices, and
+`switch <name>` (an id, a slug, a title, or a title's family such as "sonnet") runs
+`model_card.py pick --to text:<source> --model <name>`: the same detached `switch-model.sh … --confirm`
+and the same `settle`, whose outcome words reach the owner as one proactive message on that bridge.
+It switches the core only, never a pool worker.
