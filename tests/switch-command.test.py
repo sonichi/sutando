@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import card_words  # noqa: E402
 import switch_card_intercept as sci  # noqa: E402
+
 import switch_command as sc  # noqa: E402
 
 
