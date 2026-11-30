@@ -558,6 +558,18 @@ class PartialSave(AddBase):
         self.assertIsNone(self.item(signins.SAVED_SERVICE, self.key()))
         self.assertFalse(self.ws.joinpath(*signins.PENDING).exists())
 
+    def test_a_keychain_write_and_rollback_that_cannot_be_confirmed_is_told_unconfirmed(self):
+        self.add()
+        with mock.patch.object(signins, "_write", side_effect=signins.KeychainError("it did not read back")), \
+                mock.patch.object(signins, "_put_back", return_value=False):
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, signins.UNCONFIRMED.format(label="carol@example.org · Carol Co")))
+        self.assertNotIn("is saved", out["say"])
+        self.assertTrue(self.ws.joinpath(*signins.PENDING).exists(), "the next card checks the Keychain")
+        self.post()
+        self.assertNotIn(self.key(), signins._index(self.ws), "nothing was written, so nothing is listed")
+        self.assertNotIn("cut off", self.fake.cards()[-1]["text"])
+
     def intend_and_store(self, account, secret):
         oauth = dict(OAUTH_C, refreshToken="tok-SECRET-charlie-r")
         signins._intend(self.ws, self.key(), {"account": signins._identity(account), "fp": signins._fp(oauth)})

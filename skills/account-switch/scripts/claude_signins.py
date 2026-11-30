@@ -441,6 +441,9 @@ NOT_LISTED = ("I couldn't update my list of saved accounts, so I put the saved s
               "Nothing changed in the core. Tap Add account… to try again.")
 LISTED_LATER = ("The new sign-in for {label} is saved in this Mac's Keychain, but my list of saved accounts couldn't "
                 "be updated; I'll add it the next time you ask for the account card. Nothing changed in the core.")
+UNCONFIRMED = ("I couldn't confirm the new sign-in for {label} was saved in this Mac's Keychain, nor put the saved "
+               "sign-ins back as they were. Nothing changed in the core. The next account card lists it only if it "
+               "is there; ask me for the card to check.")
 FINISHED = "An add of {labels} was cut off before my list was updated; it's saved and listed now, not in use."
 
 
@@ -482,7 +485,8 @@ def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
             _keep(ws, accounts, key, acct, oauth)
         except (OSError, KeychainError) as e:
             if not _put_back(key, previous):
-                raise PartialSave(LISTED_LATER.format(label=label_of(acct))) from None
+                said = UNCONFIRMED if isinstance(e, KeychainError) else LISTED_LATER
+                raise PartialSave(said.format(label=label_of(acct))) from None
             _forget_intent(ws, key)
             raise PartialSave(NOT_KEPT if isinstance(e, KeychainError) else NOT_LISTED) from None
         _forget_intent(ws, key)
