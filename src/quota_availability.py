@@ -57,24 +57,38 @@ STATUSLINE_SOURCE = "statusline"
 _CURRENT = object()
 
 
-def from_statusline(record: Any, account: Any = _CURRENT) -> bool:
+def core_current_account(workspace: Any = None) -> Optional[str]:
+    """The digest of the account the core runs on: the account it was launched with (recorded in
+    `workspace`), else the one its config dir is signed in to now. Digests only."""
+    if workspace is not None:
+        try:
+            from core_limit_hold import running_account
+            launched = running_account(Path(workspace))
+        except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
+            launched = None
+        if launched:  # the core keeps its launch account until it restarts
+            return launched
+    from claude_account import core_account
+    return core_account()
+
+
+def from_statusline(record: Any, account: Any = _CURRENT, workspace: Any = None) -> bool:
     """Whether the record was written by Claude Code's own status line (src/quota_record.py) for
-    the account the core is signed in to now (`account`; default: read from its config dir).
+    the account the core runs on (`account`; default: `core_current_account(workspace)`).
     Only then does it speak for the core whatever the seat's routing; otherwise it is advisory."""
     if not isinstance(record, dict) or record.get("source") != STATUSLINE_SOURCE:
         return False
     if account is _CURRENT:
-        from claude_account import core_account
-        account = core_account()
+        account = core_current_account(workspace)
     return isinstance(account, str) and bool(account) and record.get("account") == account
 
 
-def trusted_record(record: Any, account: Any = _CURRENT) -> Optional[dict]:
+def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) -> Optional[dict]:
     """The record a decision may use: a proxy record as before; a status line record only
     when it is the core's current login's (`from_statusline`); else None."""
     if not isinstance(record, dict):
         return None
-    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account):
+    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account, workspace):
         return None
     return record
 
@@ -171,13 +185,13 @@ def account_rows(payload: Any, current: Any = None) -> list:
     return rows
 
 
-def record_for_account(payload: Any, digest: Any) -> Optional[dict]:
+def record_for_account(payload: Any, digest: Any, workspace: Any = None) -> Optional[dict]:
     """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
     with that account. With the account unknown, only an unlabeled record, as before labels existed."""
     if not isinstance(payload, dict):
         return None
     if payload.get("source") == STATUSLINE_SOURCE:  # bound to the core's login by its own rule
-        return trusted_record(payload)
+        return trusted_record(payload, workspace=workspace)
     label = account_label(digest)
     return payload if payload.get("account") == label or (label is None and not payload.get("account")) else None
 

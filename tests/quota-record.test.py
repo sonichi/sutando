@@ -295,6 +295,44 @@ class Writer(Base):
         self.assertIsNone(qa.record_for_account(rec, other))
         self.assertIsNone(clh.record_evidence(rec, _t.time(), other))
 
+    def _switch_folder(self, uuid):
+        Path(self.core, ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": uuid}}))
+        return claude_account.account_fingerprint(self.core)
+
+    def test_a_core_still_on_its_launch_account_trusts_its_own_record_after_the_folder_switches(self):
+        import core_limit_hold as clh
+        a = claude_account.account_fingerprint(self.core)
+        clh.record_launch_account(self.ws, a)
+        self.sl(_status(five=40), now=None)
+        self.rl(detail="usage limit reached")
+        rec = self.rec()
+        self._switch_folder("acct-C")
+        self.assertIs(qa.trusted_record(rec, workspace=self.ws), rec)
+        self.assertTrue(qa.from_statusline(rec, workspace=self.ws))
+        self.assertEqual(qa.core_current_account(self.ws), a)
+        self.assertIs(qa.record_for_account(rec, self._switch_folder("acct-C"), self.ws), rec)
+        projects = Path(self._tmp.name) / "projects"
+        projects.mkdir()
+        decision = clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
+                              launch_account=claude_account.account_fingerprint(self.core))
+        self.assertTrue(decision.launch, decision)  # the restart onto the new account is not held by A's 429
+
+    def test_with_the_launch_account_unknown_the_folder_decides_as_before(self):
+        self.sl(_status(five=40), now=None)
+        rec = self.rec()
+        self._switch_folder("acct-C")
+        self.assertIsNone(qa.trusted_record(rec, workspace=self.ws))
+        self.assertIsNone(qa.trusted_record(rec))
+
+    def test_a_core_restarted_on_the_new_account_trusts_that_accounts_record(self):
+        import core_limit_hold as clh
+        b = self._switch_folder("acct-C")
+        clh.record_launch_account(self.ws, b)
+        self.sl(_status(five=40), now=None)
+        rec = self.rec()
+        self.assertEqual(rec["account"], b)
+        self.assertIs(qa.trusted_record(rec, workspace=self.ws), rec)
+
     def test_promotion_keeps_the_accounts_existing_evidence(self):
         self.sl(_status(five=40), now=T0)
         self.sl(_status(five=70), now=T0 + 10, cd=self.other)
@@ -942,6 +980,13 @@ class HealthCheck(Base):
         self.assertEqual(self.hc.check_quota_telemetry("down")["status"], "ok")
         status.unlink()
         self.assertEqual(self.hc.check_quota_telemetry("down")["status"], "ok")
+
+    def test_the_core_on_its_launch_account_is_not_read_as_another_login(self):
+        import core_limit_hold as clh
+        clh.record_launch_account(self.ws, claude_account.account_fingerprint(self.core))
+        Path(self.core, ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-C"}}))
+        self.assertTrue(self.hc._quota_record_from_statusline())
+        self.assertNotIn("another login", self.hc.check_core_request_rejections()["detail"])
 
 
 if __name__ == "__main__":

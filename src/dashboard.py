@@ -181,7 +181,7 @@ def get_quota_status() -> dict:
     try:
         data = json.loads(quota_file.read_text())
         from quota_availability import trusted_record
-        if trusted_record(data) is None:  # another login's numbers are not this core's
+        if trusted_record(data, workspace=WORKSPACE_DIR) is None:  # another login's numbers are not this core's
             return {"available": True}
         headers = data.get("headers", {})
         # Parse reset timestamps PER WINDOW: one malformed value degrades
