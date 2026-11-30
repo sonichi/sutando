@@ -15,7 +15,7 @@ and the only thing read is the model's name for a team member's question about t
 The facts and the switches are the card scripts' own (`SCRIPTS`, one JSON object each): this script
 only words them. A switch answers at once that it started; how it ended is sent to the same bridge as
 a proactive message, which the card scripts write for the `text:` address they are given in place of a
-room. So a switch is started only from a bridge that has such an address: local chat and local voice
+room. The address carries the task's id, and the outcome is held until that task's reply is delivered. So a switch is started only from a bridge that has such an address: local chat and local voice
 can show and list, and are told where to ask for a switch.
 `account switch` is refused in words that name where it can be done: no saved sign-in is read here.
 
@@ -139,7 +139,7 @@ def refusal(verdict: dict, kind: str, verb: str, words: str, model_name=lambda: 
 # ── one command ───────────────────────────────────────────────────────────────────────────────────
 
 def answer(kind: str, verb: str, name: str, source: str, workspace: Path, repo: Path = _REPO,
-           run=subprocess.run) -> tuple:
+           run=subprocess.run, task_id: str = "") -> tuple:
     """(exit code, words) for the owner's command; every fact and every switch is a card script's."""
     if kind == "account":
         out = ask(kind, ["list"], workspace, repo, run)
@@ -157,9 +157,9 @@ def answer(kind: str, verb: str, name: str, source: str, workspace: Path, repo: 
         rt = RUNTIME_WORDS.get(" ".join(name.lower().split()))
         if not rt:
             return 0, f"I can switch the core to {' or '.join(RUNTIME_NAMES.values())}, not to {name!r}."
-        out = ask(kind, ["pick", "--to", tc.address(source), "--runtime", rt], workspace, repo, run)
+        out = ask(kind, ["pick", "--to", tc.address(source, task_id), "--runtime", rt], workspace, repo, run)
     else:
-        out = ask(kind, ["pick", "--to", tc.address(source), "--model", name], workspace, repo, run)
+        out = ask(kind, ["pick", "--to", tc.address(source, task_id), "--model", name], workspace, repo, run)
     if _failed(out):
         return 1, _failed(out)
     return (1 if out.get("status") == "failed" else 0), str(out.get("say") or out.get("why") or "Nothing changed.")
@@ -173,7 +173,10 @@ def command(task_text: str, kind: str, verb: str, name: str, workspace: Path, re
     parsed = task_envelope.attested_task_headers(task_text, workspace)
     verdict = tc.may_act(parsed.headers)
     if verdict["ok"]:
-        return answer(kind, verb, name, verdict["source"], workspace, repo, run)
+        task_id = str(parsed.headers.get("id") or "").strip()
+        # The outcome waits for this task's reply; an id that cannot be looked up is left out, never guessed.
+        task_id = task_id if ltp.valid_archive_lookup_id(task_id) else ""
+        return answer(kind, verb, name, verdict["source"], workspace, repo, run, task_id)
     if verdict["why"] == "cards":
         return 3, NOT_HERE
     _reply, words = ltp.split_reply_context(ltp.sender_words(parsed))

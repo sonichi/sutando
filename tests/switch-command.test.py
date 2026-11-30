@@ -214,7 +214,7 @@ class Command(Base):
         code, words, scripts = self.run_cmd(telegram(), "model", "switch", "sonnet",
                                             pick={"status": "started", "say": "Switching the core to Sonnet."})
         self.assertEqual((code, words), (0, "Switching the core to Sonnet."))
-        self.assertEqual(scripts.ran(), [("model_card.py", ["pick", "--to", TG, "--model", "sonnet"])])
+        self.assertEqual(scripts.ran(), [("model_card.py", ["pick", "--to", TG + ":task-1", "--model", "sonnet"])])
         code, words, _ = self.run_cmd(telegram(), "model", "switch", "nope",
                                       pick={"status": "refused", "say": "nope is not on my list of models."})
         self.assertEqual((code, words), (0, "nope is not on my list of models."))
@@ -236,7 +236,7 @@ class Command(Base):
             code, words, scripts = self.run_cmd(discord(), "runtime", "switch", said,
                                                 pick={"status": "started", "say": "Switching the core."})
             self.assertEqual((code, words), (0, "Switching the core."))
-            self.assertEqual(scripts.ran(), [("runtime_card.py", ["pick", "--to", "text:discord", "--runtime", "codex"])])
+            self.assertEqual(scripts.ran(), [("runtime_card.py", ["pick", "--to", "text:discord:task-2", "--runtime", "codex"])])
         code, words, scripts = self.run_cmd(discord(), "runtime", "switch", "Claude Code", pick={"status": "say", "say": "x"})
         self.assertEqual(scripts.ran()[0][1][-1], "claude")
         code, words, scripts = self.run_cmd(discord(), "runtime", "switch", "gemini")
@@ -256,6 +256,11 @@ class Command(Base):
             for kind, name in (("model", "opus"), ("runtime", "codex")):
                 code, words, scripts = self.run_cmd(text, kind, "switch", name, pick={"status": "started", "say": "x"})
                 self.assertEqual((code, words, scripts.calls), (0, sc.NO_OUTCOME_PATH.format(kind=kind), []))
+
+    def test_an_id_that_cannot_be_looked_up_is_left_out_of_the_address(self):
+        text = telegram().replace("id: task-1", "id: ../../etc")
+        code, words, scripts = self.run_cmd(text, "model", "switch", "opus", pick={"status": "started", "say": "x"})
+        self.assertEqual(scripts.ran(), [("model_card.py", ["pick", "--to", TG, "--model", "opus"])])
 
     def test_account_show_and_list_are_labels_only(self):
         listed = {"runtime": "codex", "signed_in": True, "shown": "a@example.com", "words": "I'm using a@example.com.",
@@ -337,13 +342,66 @@ class Say(Base):
         self.assertEqual(set(tc.OUTCOME_SOURCES), set(tc.SOURCES) & set(proactive_routing.PROACTIVE_DESTINATIONS),
                          "a switch starts only where its outcome can be addressed")
 
+    def deliver_reply(self, task_id="task-1"):
+        """What the bridge does once it has sent the task's reply: the result moves to the archive."""
+        month = self.ws / "results" / "archive" / "2026-11"
+        month.mkdir(parents=True, exist_ok=True)
+        (month / f"{task_id}.txt").write_text("Switching the core to Opus.\n")
+
+    def test_the_outcome_is_held_until_the_tasks_reply_is_delivered(self):
+        seen, t = [], [0.0]
+
+        def sleep(s):
+            seen.append(list(self.proactive()))
+            t[0] += s
+            if len(seen) == 3:
+                self.deliver_reply()
+        out = tc.say(self.ws, TG + ":task-1", "Switched to Opus ✓", "model-card:1:outcome", sleep=sleep, clock=lambda: t[0])
+        self.assertEqual(out["status"], "posted")
+        self.assertEqual(seen, [[], [], []], "nothing was written while the reply was still on its way")
+        self.assertEqual([f.read_text() for f in self.proactive()], ["Switched to Opus ✓\n"])
+        self.assertTrue(self.proactive()[0].name.endswith(".to-telegram.txt"))
+
+    def test_a_reply_already_delivered_costs_no_wait(self):
+        self.deliver_reply()
+        waits = []
+        tc.say(self.ws, TG + ":task-1", "done", "op", sleep=waits.append, clock=lambda: 0.0)
+        self.assertEqual((waits, len(self.proactive())), ([], 1))
+
+    def test_a_reply_that_never_appears_does_not_lose_the_outcome(self):
+        t, waits = [0.0], []
+
+        def sleep(s):
+            waits.append(s)
+            t[0] += s
+        out = tc.say(self.ws, TG + ":task-1", "Switched to Opus ✓", "op", sleep=sleep, clock=lambda: t[0])
+        self.assertEqual(out["status"], "posted")
+        self.assertEqual(sum(waits), tc.REPLY_WAIT_S)
+        self.assertEqual(len(self.proactive()), 1)
+        (self.ws / "results" / "live-only").mkdir()
+        (self.ws / "results" / "task-9.txt").write_text("published, not sent yet\n")
+        self.assertFalse(tc.reply_delivered(self.ws, "task-9"), "a result still in the live folder is not delivered")
+
+    def test_an_unreadable_archive_does_not_lose_the_outcome(self):
+        with mock.patch.object(tc, "reply_delivered", side_effect=OSError("unreadable")):
+            waits = []
+            out = tc.say(self.ws, TG + ":task-1", "done", "op", sleep=waits.append, clock=lambda: 0.0)
+        self.assertEqual((out["status"], waits, len(self.proactive())), ("posted", [], 1))
+
+    def test_an_address_names_a_bridge_and_at_most_one_task(self):
+        self.assertEqual(tc.address("telegram", "task-1"), TG + ":task-1")
+        self.assertEqual(tc.parts(TG + ":task-1"), ("telegram", "task-1"))
+        self.assertEqual(tc.parts(TG), ("telegram", ""))
+        for room in (TG + ":", TG + ":../x", TG + ":a/b", "text:chat:task-1", DM):
+            self.assertEqual(tc.parts(room), ("", ""), room)
+
     def test_no_workspace_given_is_the_resolved_one(self):
         with mock.patch.object(tc, "resolve_workspace", lambda: str(self.ws)):
             self.assertEqual(tc.say(None, TG, "words", "op")["status"], "posted")
         self.assertEqual([f.read_text() for f in self.proactive()], ["words\n"])
 
     def test_a_room_is_never_answered_here(self):
-        for room in (DM, "", "text:", "text:phone", "text:chat", "text:voice", "text:telegram:extra", None):
+        for room in (DM, "", "text:", "text:phone", "text:chat", "text:voice", "text:telegram:../x", None):
             self.assertIsNone(tc.say(self.ws, room, "words", "op"))
         self.assertEqual(self.proactive(), [])
 
@@ -446,6 +504,22 @@ class ModelCardText(Base):
         self.assertEqual(again["status"], "already_told")
         self.assertEqual(len(self.proactive()), 1)
         self.assertEqual(self.room.calls, [])
+
+    def test_the_cards_settle_holds_the_outcome_until_the_reply_is_delivered(self):
+        room = TG + ":task-1"
+        _, out = self.main("pick", "--to", room, "--model", "opus")
+        self.assertEqual(self.launch.calls[0][0][12], room, "the detached settle is given the task with the bridge")
+        order = []
+
+        def sleep(s):
+            order.append(len(self.proactive()))
+            month = self.ws / "results" / "archive" / "2026-11"
+            month.mkdir(parents=True, exist_ok=True)
+            (month / "task-1.txt").write_text("Switching the core to Opus.\n")
+        with mock.patch.object(tc.time, "sleep", sleep):
+            rc, told = self.main("settle", "--room", room, "--model", "opus", "--rc", "0", "--attempt", out["attempt"])
+        self.assertEqual((told["status"], order), ("posted", [0]), "the outcome was not out while the reply was not")
+        self.assertEqual([f.read_text() for f in self.proactive()], ["Switched to Opus ✓\n"])
 
     def test_a_failed_switch_says_why_in_the_cards_words(self):
         _, out = self.main("pick", "--to", TG, "--model", "opus")
@@ -562,6 +636,19 @@ class RuntimeCardText(Base):
         self.assertEqual((rc, out["status"], out["say"]), (1, "failed", rtc.FAILED_TO_START))
         self.assertFalse(self.ws.joinpath(*rtc.RUNNING).exists())
         self.assertEqual(self.proactive(), [], "the answer is the task's; no second message")
+
+    def test_the_detached_switchs_answer_is_held_until_the_reply_is_delivered(self):
+        order = []
+
+        def sleep(s):
+            order.append(len(self.proactive()))
+            month = self.ws / "results" / "archive" / "2026-11"
+            month.mkdir(parents=True, exist_ok=True)
+            (month / "task-1.txt").write_text("Switching the core.\n")
+        with mock.patch.object(tc.time, "sleep", sleep):
+            out = rtc._answer(self.ws, TG + ":task-1", "", "done", "Switched", "Switched to Codex.",
+                              "runtime-card:1:outcome", execute=self.room.execute)
+        self.assertEqual((out["status"], order, len(self.proactive())), ("posted", [0], 1))
 
     def test_the_detached_switchs_answers_are_told_on_the_bridge(self):
         out = rtc._answer(self.ws, TG, "", "done", "Switched", "Switched to Codex.", "runtime-card:1:outcome",
