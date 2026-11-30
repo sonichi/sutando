@@ -63,8 +63,8 @@ RUNTIME_WORDS = {"codex": "codex", "claude": "claude", "claude code": "claude", 
 ACCOUNT_SWITCH_CLAUDE = ("I can't switch the account from here: a Claude Code core's saved sign-ins are kept by "
                          "the desktop app, and only it switches them. Switch there (Settings → Connections), or "
                          "sign in to the other account on the computer that runs the core. " + NO_CODE)
-ACCOUNT_SWITCH_CODEX = ("I can't switch the account from here yet. Use the account card in s.space or the "
-                        "desktop app (Settings → Connections), on the computer that runs the core. " + NO_CODE)
+ACCOUNT_SWITCH_CODEX = ("I can't switch the account from here yet. Use the desktop app (Settings → Connections) "
+                        "or the account card in a conversation that has cards. " + NO_CODE)
 ACCOUNT_SWITCH_NO_STORE = ("I can't switch the account from here: no saved accounts exist on this computer, "
                            "because the desktop app that keeps them is not installed. Sign in to the other "
                            "account on the computer that runs the core. " + NO_CODE)
