@@ -477,6 +477,26 @@ class LaunchAccount(Workspace):
         self.assertEqual(rec["accounts"][self.a]["utilization_5h"], 0.55)
         self.assertEqual((rec["account"], rec["utilization_5h"]), (self.b, 0.1))
 
+    def test_a_core_on_a_keeps_the_top_level_while_a_worker_moved_to_b_writes_between_its_writes(self):
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        self.clh.record_launch_account(self.ws, self.b, seat=self.SEAT, config_dir=self.core)
+        for i, env in enumerate([self.CORE_ENV, self.WORKER_ENV] * 2):
+            rec = self.record(env, T0 + 60 * (i + 1), 50 + i)
+            self.assertEqual((rec["account"], rec["utilization_5h"]), (self.a, 0.5 if i < 2 else 0.52), i)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.53)
+
+    def test_the_folder_decides_the_top_level_only_while_the_cores_account_is_unknown(self):
+        self.switch(self.core)
+        self.clh.record_launch_account(self.ws, self.b, seat=self.SEAT, config_dir=self.core)
+        self.clh.record_launch_account(self.ws, None)
+        self.assertEqual(self.record(self.WORKER_ENV)["account"], self.b, "unknown: the shared folder's")
+        self.clh.record_launch_account(self.ws, self.a)
+        rec = self.record(self.WORKER_ENV, T0 + 120, 60)
+        self.assertEqual((rec["account"], rec["utilization_5h"]), (self.b, 0.55), "a core on A: B is not the core's")
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.6)
+
     def test_an_unknown_or_unchanged_launch_account_files_under_the_folders_as_today(self):
         self.switch(self.core)
         self.assertEqual(self.record(self.CORE_ENV)["accounts"][self.b]["utilization_5h"], 0.55, "none recorded")

@@ -336,11 +336,15 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str]) -> tuple
     config_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
     core_dir = core_dir if core_dir is not None else core_config_dir()
     key = account_key(config_dir)
-    bound = is_identified(key)
     launched = _launch_account(workspace, key)
     if launched:  # still on its launch account: never the folder's new sign-in, nor its name
-        return launched, launched == _core_running(workspace), True, None
-    return key, bound and same_login(config_dir, core_dir), bound, identity_for(config_dir, key) if bound else None
+        key, bound, identity = launched, True, None
+    else:
+        bound = is_identified(key)
+        identity = identity_for(config_dir, key) if bound else None
+    running = _core_running(workspace)  # the core keeps its launch account until it restarts
+    is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
+    return key, is_core, bound, identity
 
 
 def _launch_account(workspace, key: str) -> Optional[str]:
