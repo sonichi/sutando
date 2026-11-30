@@ -21,7 +21,13 @@ argv the pool injects), the hold record (core_limit_hold), and the pool's own re
 
 Run: python3 tests/skills/worker-pool/seat-account-change-restart.test.py
 """
-from __future__ import annotations
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import contextlib
 import importlib.util as u
@@ -30,18 +36,11 @@ import json
 import os
 import shlex
 import subprocess
-import sys
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO / "tests"))
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
-
-isolate_os_environ()
-
 SRC, SCRIPTS = REPO / "src", REPO / "skills" / "worker-pool" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SRC))
