@@ -782,6 +782,40 @@ def update_desktop_runtime_json(path: Path, mutate, check: bool = False) -> str:
     return _update_json_object(path, mutate, check=check)
 
 
+def restore_desktop_runtime_selection(expected: str, previous: str,
+                                      repo_root: Optional[Path] = None) -> str:
+    """Undo a switch that did not take: set ``coreRuntime`` back to ``previous`` (drop the key
+    when it is empty) only while it still says ``expected``; every other key is kept as read.
+
+    Goes through ``update_desktop_runtime_json``, so the file is re-read under its lock and replaced
+    only while it holds those bytes: a setting another writer saved meanwhile survives. Returns
+    ``"restored"``, ``"superseded"`` (it no longer says ``expected``), ``"missing"``,
+    ``"unreadable"`` (left as it is) or ``"no-desktop"``.
+    """
+    path = desktop_runtime_selection_path(repo_root)
+    if path is None or not path.parent.is_dir():
+        return "no-desktop"
+    if not path.exists():
+        print(f"sutando config: {path} is gone; runtime rollback skipped", file=sys.stderr)
+        return "missing"
+
+    def mutate(body: Dict[str, Any]) -> bool:
+        if body.get("coreRuntime") != expected:
+            return False
+        if previous:
+            body["coreRuntime"] = previous
+        else:
+            body.pop("coreRuntime", None)
+        return True
+
+    try:
+        result = update_desktop_runtime_json(path, mutate)
+    except ValueError as exc:
+        print(f"sutando config: runtime rollback skipped, file left as it is: {exc}", file=sys.stderr)
+        return "unreadable"
+    return "restored" if result == "updated" else "superseded"
+
+
 def resolve_core_runtime(repo_root: Optional[Path] = None) -> str:
     """Return the selected persistent core CLI runtime.
 
