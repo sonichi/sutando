@@ -316,6 +316,14 @@ class WorkerSeat(unittest.TestCase):
         self.launched(None, folder=CORE_DIR)  # this run's, its account unread
         self.assertEqual(self.read(own=True), core)
 
+    def test_a_shared_folder_worker_of_a_codex_core_sends_no_stale_claude_block(self):
+        self.write(self.core_record())
+        self.launched(DIGEST, folder=CORE_DIR)
+        (self.ws / "state" / "core-runtime.json").write_text(json.dumps({"runtime": "codex"}))
+        self.assertIsNone(self.read())
+        (self.ws / "state" / "core-runtime.json").write_text(json.dumps({"runtime": "claude"}))
+        self.assertEqual(self.read()["five_hour"]["used_pct"], 30.0)
+
     def test_a_shared_folder_codex_worker_has_no_claude_quota(self):
         self.write(self.core_record())
         self.run_record(runtime="codex")

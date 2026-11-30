@@ -121,8 +121,9 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
         _run, account, runtime, shared = worker_account(workspace, worker, own_folder)
         if runtime is None or runtime == "codex" or (account is None and not shared):
             return None
-        if shared:  # it follows the folder's sign-in, which is the core's account
-            return read(workspace, now=now)
+        if shared:  # it follows the folder's sign-in: exactly the core's block, under the core's runtime
+            import core_recovery_state
+            return read(workspace, runtime=core_recovery_state.recorded_runtime(Path(workspace)), now=now)
     if runtime == "codex":
         return None
     try:
