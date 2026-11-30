@@ -145,21 +145,31 @@ def _sutando_quota_status():
     return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS))
 
 
+def _sutando_worker_quota_status(worker):
+    """A reader of pool worker `worker`'s own quota block: its seat's launch account, else none."""
+    import quota_status
+    return lambda: quota_status.read(WS, worker=worker)
+
+
 def _sutando_quota_status_reader():
     """The debounced reader, or None; a broken quota module costs the block, never the start."""
     try:
         import skill_config
-        if _OWN_DIRS or not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
+        if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
             return None
         import quota_status
-        return quota_status.Debounced(_sutando_quota_status)
+        if not _OWN_DIRS:
+            return quota_status.Debounced(_sutando_quota_status)
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+        return quota_status.Debounced(_sutando_worker_quota_status(worker)) if worker else None
     except Exception as exc:  # noqa: BLE001
         print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
         return None
 
 
-# Like the recovery record, the core's lanes only; off without quota-tracker or with its switch off.
+# A pool worker's lane carries its own seat's quota, the core's lanes the core's; off without quota-tracker.
 _SUTANDO_QUOTA_STATUS_READER = _sutando_quota_status_reader()
 
 # Logged recovery commands name the workspace through its resolver, never its absolute path.

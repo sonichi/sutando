@@ -244,6 +244,105 @@ def block(pct5=40.0, state="allowed", checked=1):
     return {"v": 1, "five_hour": {"used_pct": pct5, "resets_at": 1}, "limit_state": state, "last_checked": checked}
 
 
+WORKER_DIGEST = "5e5e5e" + "0" * 10
+SEAT = "sutando-worker-w1"
+
+
+class WorkerSeat(unittest.TestCase):
+    """read(worker=...) speaks for the account the worker's seat was launched on, never another."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        (self.ws / "state").mkdir()
+        self.run_record()
+
+    def run_record(self, runtime=None, ended=None, session=SEAT):
+        base = self.ws / "state" / "workers" / "w1"
+        base.mkdir(parents=True, exist_ok=True)
+        run = {"incarnation_id": "i2", "tmux": {"socket": "", "session_name": session}, "ended_at": ended}
+        if runtime:
+            run["runtime"] = runtime
+        old = {"incarnation_id": "i1", "tmux": {"session_name": "old"}, "ended_at": "x"}
+        (base / "incarnations.json").write_text(json.dumps({"incarnations": [old, run]}))
+        (base / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": "i2"}))
+
+    def launched(self, digest):
+        import core_limit_hold
+        core_limit_hold.record_launch_account(self.ws, digest, now=NOW, seat=SEAT, config_dir="cfg")
+
+    def write(self, rec):
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(rec))
+
+    def core_record(self, **kw):
+        return record(**{"account": DIGEST, "limit_state": "allowed", "utilization_5h": 0.3, "accounts": {
+            DIGEST: {"source": "statusline", "utilization_5h": 0.3},
+            WORKER_DIGEST: {"source": "statusline", "utilization_5h": 0.61, "utilization_7d": 0.2,
+                            "limit_state": "allowed", "last_checked": "2026-11-20T11:00:00.000Z"}}, **kw})
+
+    def test_a_worker_on_the_cores_account_gets_that_accounts_numbers(self):
+        self.write(self.core_record())
+        self.launched(DIGEST)
+        self.assertEqual(qs.read(self.ws, worker="w1", now=NOW), qs.project(self.core_record(), NOW))
+
+    def test_a_worker_on_its_own_account_gets_its_own_numbers(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        block = qs.read(self.ws, worker="w1", now=NOW)
+        self.assertEqual(block["five_hour"]["used_pct"], 61.0)
+        self.assertEqual(block["seven_day"]["used_pct"], 20.0)
+        self.assertNotIn("30.0", json.dumps(block))
+
+    def test_an_unknown_account_sends_no_block(self):
+        self.write(self.core_record())
+        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))  # no launch record
+        self.launched(None)  # a launch whose account could not be read
+        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        self.launched("9d9d9d" + "0" * 10)  # an account the record holds nothing for
+        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+
+    def test_an_unread_seat_sends_no_block(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        for bad in ("../w1", "W1", "", None):
+            self.assertIsNone(qs.read(self.ws, worker=bad, now=NOW))
+        self.assertIsNone(qs.read(self.ws, worker="w2", now=NOW))  # no records at all
+        self.run_record(ended="2026-11-20T10:00:00Z")
+        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+        (self.ws / "state" / "workers" / "w1" / "incarnations.json").write_text("{ nope")
+        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+
+    def test_a_codex_worker_has_no_claude_quota(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        self.run_record(runtime="codex")
+        self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+
+    def test_a_stale_entry_projects_as_the_cores_would(self):
+        stale = {"source": "statusline", "utilization_5h": 0.61, "limit_state": "allowed",
+                 "last_checked": "2026-11-01T00:00:00.000Z"}
+        self.write(self.core_record(accounts={WORKER_DIGEST: stale}))
+        self.launched(WORKER_DIGEST)
+        self.assertEqual(qs.read(self.ws, worker="w1", now=NOW), qs.project(dict(stale, account=WORKER_DIGEST), NOW))
+
+    def test_a_proxy_record_speaks_for_a_worker_only_with_its_label(self):
+        self.launched(WORKER_DIGEST)
+        self.write(proxy(qs.qa.account_label(WORKER_DIGEST)))
+        self.assertIsNotNone(qs.read(self.ws, worker="w1", now=NOW))
+        for other in (proxy(qs.qa.account_label(DIGEST)), proxy()):
+            self.write(other)
+            self.assertIsNone(qs.read(self.ws, worker="w1", now=NOW))
+
+    def test_the_core_path_is_unchanged(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        import core_limit_hold
+        with mock.patch.object(core_limit_hold, "launch_identity", return_value=("opus", DIGEST)), \
+                mock.patch("claude_account.core_account", return_value=DIGEST):
+            self.assertEqual(qs.read(self.ws, now=NOW), qs.project(self.core_record(), NOW))
+
+
 class Debounce(unittest.TestCase):
     def setUp(self):
         self.now = 1000.0

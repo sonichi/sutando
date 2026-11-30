@@ -460,6 +460,11 @@ exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers
 a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
 only if that beat is refused too are `health.recovery` and `health.quota` dropped.
 
+`health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
+the account the lane's agent runs on: on the core's lanes the core's, on a pool worker's own lane
+the account that worker's seat was launched on. A lane whose account is unknown or has no reading
+sends no block and no capability.
+
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
 - **Ack** adds `worker_id` (one lease-holder id per install, `state/relay-lease-worker-id`) and

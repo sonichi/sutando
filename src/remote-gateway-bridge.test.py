@@ -981,7 +981,46 @@ def main() -> int:
     for _f in ("core-runtime.json", "runtime-models.codex.json"):
         (_st / _f).unlink()
     check(_wrtc._QUOTA_STATUS_READER is None and rtc._QUOTA_STATUS_READER is not None,
-          "quota-tracker's switch is on by default; a pool worker's lane carries no core quota")
+          "quota-tracker's switch is on by default; a lane of an unknown pool worker carries no quota")
+    # A pool worker's own lane carries the quota of the account its seat was launched on.
+    import connections as _conn
+    _lane_worker = _conn.lane_worker
+    _wl.lane_dirs = lambda ws, inst: (Path(tmp, "wtasks"), Path(tmp, "wresults"), True)
+    _conn.lane_worker = lambda inst, ws=None: "w1"
+    try:
+        _w1spec = importlib.util.spec_from_file_location("rtc_worker_quota", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _w1rtc = importlib.util.module_from_spec(_w1spec)
+        _w1spec.loader.exec_module(_w1rtc)
+    finally:
+        _wl.lane_dirs, _conn.lane_worker = _lane_dirs, _lane_worker
+    check(_w1rtc._QUOTA_STATUS_READER is not None, "a pool worker's own lane gets a seat-bound quota reader")
+    _w1dir = rtc.WS / "state" / "workers" / "w1"
+    _w1dir.mkdir(parents=True, exist_ok=True)
+    (_w1dir / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": "i1"}))
+    (_w1dir / "incarnations.json").write_text(json.dumps({"incarnations": [
+        {"incarnation_id": "i1", "tmux": {"session_name": "sutando-worker-w1"}, "ended_at": None}]}))
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
+        "accounts": {"abababababab": {"source": "statusline", "utilization_5h": 0.17, "limit_state": "allowed"}}}))
+    _w1rtc._last_heartbeat_at = 0.0
+    STATE["heartbeats"].clear()
+    _w1rtc._post_heartbeat(set(), force=True)
+    _hbw = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check("quota" not in (_hbw.get("health") or {}) and "quota_status.v1" not in _hbw.get("capabilities", []),
+          "a worker whose launch account is unrecorded sends no quota block and no capability")
+    import core_limit_hold as _wclh
+    _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg")
+    _w1rtc._QUOTA_STATUS_READER._held_at = None
+    _w1rtc._last_heartbeat_at = 0.0
+    STATE["heartbeats"].clear()
+    _w1rtc._post_heartbeat(set(), force=True)
+    _hbw = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((_hbw.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct") == 17.0
+          and "quota_status.v1" in _hbw.get("capabilities", []),
+          "a worker's lane sends its own launch account's quota, with quota_status.v1")
+    (rtc.WS / "state" / "quota-state.json").unlink()
+    shutil.rmtree(_w1dir)
+    (rtc.WS / "state" / "core-launch-account.sutando-worker-w1.json").unlink()
     # A proxy record speaks for the core only with the core's own acct_ label (none while unread).
     import core_limit_hold as _clh
     import quota_availability as _qa

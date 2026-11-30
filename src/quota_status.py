@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""The core's Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
+"""The core's (or a pool worker's) Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
 
 `project()` turns the quota record (`state/quota-state.json`) into the small block the gateway
 bridge sends as `health.quota` on its heartbeat, for the s.space agent sidebar. `read()` projects
 only a record of the core's own login, by the rule the recovery record and the limit hold use
 (`quota_availability.record_for_account`, which holds a status line record to `trusted_record`
-and a proxy record to its `acct_` label). The block carries only the 5-hour and
-7-day used percentages and reset times, the limit state, when a limit resumes, and when the
+and a proxy record to its `acct_` label). With `worker`, it projects instead the record of the
+account that pool worker's seat was launched on (`core_limit_hold.running_account`): the top level
+when it is that login's, else its entry under `accounts`; an unknown account has no block.
+The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
 record was last checked. Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
 
@@ -21,6 +23,7 @@ The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -107,16 +110,71 @@ def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
     return block
 
 
-def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None) -> Optional[dict]:
-    """The block for the core's current login, or None (a Codex core has no Claude quota)."""
+def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None,
+         worker: Optional[str] = None) -> Optional[dict]:
+    """The block for the core's current login, or with `worker` for the account that pool worker's
+    seat was launched on; None when that is unknown (a Codex core or worker has no Claude quota)."""
+    if worker is not None:
+        seat, runtime = worker_seat(workspace, worker)
+        if seat is None:
+            return None
     if runtime == "codex":
         return None
     try:
         raw = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if worker is not None:
+        return project(record_for_seat(raw, _seat_account(workspace, seat)), now)
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
+
+
+def record_for_seat(payload: Any, digest: Optional[str]) -> Optional[dict]:
+    """The record of account `digest` only: the top level when it is that login's (by its own
+    trust rule), else that login's entry under `accounts`. An unknown account has none."""
+    if not isinstance(payload, dict) or not isinstance(digest, str) or not digest:
+        return None
+    if payload.get("source") == qa.STATUSLINE_SOURCE:
+        top = qa.trusted_record(payload, account=digest)
+    else:
+        top = payload if payload.get("account") == qa.account_label(digest) else None
+    if top is not None:
+        return top
+    held = payload.get("accounts")
+    entry = held.get(digest) if isinstance(held, dict) else None
+    # An `accounts` entry is keyed by its login and carries no `account` of its own.
+    return qa.trusted_record({**entry, "account": digest}, account=digest) if isinstance(entry, dict) else None
+
+
+_WORKER_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def worker_seat(workspace: Path, worker: str) -> tuple:
+    """(tmux session, runtime) of the pool worker's current run, as its records name them; (None, None)
+    when unread. The session is the seat its launch account is recorded under."""
+    if not isinstance(worker, str) or not _WORKER_ID.fullmatch(worker):
+        return None, None
+    base = Path(workspace) / "state" / "workers" / worker
+    try:
+        current = json.loads((base / "current.json").read_text(encoding="utf-8"))
+        runs = json.loads((base / "incarnations.json").read_text(encoding="utf-8")).get("incarnations")
+        run = next(r for r in runs if isinstance(r, dict) and r.get("incarnation_id") == current["incarnation_id"])
+        seat = run["tmux"]["session_name"]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, StopIteration):
+        return None, None
+    if not isinstance(seat, str) or not seat or run.get("ended_at") is not None:
+        return None, None
+    return seat, run.get("runtime") or "claude"
+
+
+def _seat_account(workspace: Path, seat: str) -> Optional[str]:
+    """The digest of the account the worker seat was launched with; None when unrecorded or unread."""
+    try:
+        import core_limit_hold
+        return core_limit_hold.running_account(Path(workspace), seat)
+    except Exception:  # noqa: BLE001 -- an unreadable launch record is an unknown account
+        return None
 
 
 def _core_account(workspace: Path) -> Optional[str]:
