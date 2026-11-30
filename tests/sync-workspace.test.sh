@@ -1487,11 +1487,15 @@ head -c 2097152 /dev/zero > "$T29_WS/notes/life/big.bin"
 echo "small db" > "$T29_WS/notes/life/life.sqlite3"
 echo "wal" > "$T29_WS/notes/life/life.sqlite3-wal"
 echo "keep" > "$T29_WS/notes/life/keep.md"
+echo "upper" > "$T29_WS/notes/life/LIFE.DB"
+echo "v1" > "$T29_WS/notes/life/tracked.db"
+git -C "$T29_WS" add -f notes/life/tracked.db; git -C "$T29_WS" commit -qm "tracked small db"
+echo "v2" > "$T29_WS/notes/life/tracked.db"
 t29_out=$(env "${t29_env[@]}" bash "$SYNC" --vault-url "$T29_VAULT" --push-only 2>&1) || true
 t29_tree=$(git --git-dir="$T29_VAULT" ls-tree -r --name-only "$T29_BR" 2>/dev/null)
 case "$t29_tree" in *notes/life/keep.md*) echo "  OK: ordinary file beside the refused ones is pushed"; pass=$((pass+1)) ;;
   *) echo "  FAIL: keep.md not pushed: $t29_out"; fail=$((fail+1)) ;; esac
-for _f in big.bin life.sqlite3 life.sqlite3-wal; do
+for _f in big.bin life.sqlite3 life.sqlite3-wal LIFE.DB; do
   case "$t29_tree" in *"notes/life/$_f"*) echo "  FAIL: $_f reached the vault"; fail=$((fail+1)) ;;
     *) echo "  OK: $_f kept out of the vault"; pass=$((pass+1)) ;; esac
 done
@@ -1502,6 +1506,8 @@ else
   echo "  OK: oversized file never hashed into the object store"; pass=$((pass+1))
 fi
 assert_file_exists "refused file stays on disk" "$T29_WS/notes/life/big.bin"
+assert_eq "an already-tracked small SQLite file keeps syncing" "v2" \
+  "$(git --git-dir="$T29_VAULT" show "$T29_BR:notes/life/tracked.db" 2>/dev/null || echo missing)"
 case "$t29_out" in *SIZE-GUARD*) echo "  OK: run warns about the refused files"; pass=$((pass+1)) ;;
   *) echo "  FAIL: no SIZE-GUARD warning: $t29_out"; fail=$((fail+1)) ;; esac
 
@@ -1574,6 +1580,197 @@ if [ -e "$T31_WS/.git/sutando-push-failures" ]; then
   echo "  FAIL: failure count not reset by a successful push"; fail=$((fail+1))
 else
   echo "  OK: a successful push resets the failure count"; pass=$((pass+1))
+fi
+
+# ============================================================================
+echo
+echo "==== Test 32: the squash keeps already-published over-cap files, its own and a peer's (#5107) ===="
+T32_ROOT="$TEST_ROOT/t32"; mkdir -p "$T32_ROOT"
+T32_VAULT="$T32_ROOT/vault.git"; git init -q --bare "$T32_VAULT"
+T32_A="$T32_ROOT/wsA"; mkdir -p "$T32_A/notes"; echo a > "$T32_A/notes/a.md"
+T32_B="$T32_ROOT/wsB"; mkdir -p "$T32_B/notes"; echo b > "$T32_B/notes/b.md"
+t32_a=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T32_A" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t32a SUTANDO_HOST_OVERRIDE=t32hostA
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+t32_b=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T32_B" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t32b SUTANDO_HOST_OVERRIDE=t32hostB
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+T32_BR="host/t32hostA/t32a"
+env "${t32_a[@]}" bash "$SYNC" --vault-url "$T32_VAULT" --init >/dev/null 2>&1
+env "${t32_b[@]}" bash "$SYNC" --vault-url "$T32_VAULT" --init >/dev/null 2>&1
+# Published under a 5 MB cap: B's file, and A's own first version of a-pub.bin.
+head -c 2097152 /dev/urandom > "$T32_B/notes/peer-big.bin"
+env "${t32_b[@]}" SUTANDO_SYNC_MAX_FILE_MB=5 bash "$SYNC" --vault-url "$T32_VAULT" --push-only >/dev/null 2>&1
+head -c 2097152 /dev/urandom > "$T32_A/notes/a-pub.bin"
+env "${t32_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=5 bash "$SYNC" --vault-url "$T32_VAULT" --push-only >/dev/null 2>&1
+env "${t32_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=5 bash "$SYNC" --vault-url "$T32_VAULT" --pull-only >/dev/null 2>&1
+t32_pub=$(git -C "$T32_A" rev-parse HEAD:notes/a-pub.bin)
+t32_peer=$(git -C "$T32_A" rev-parse HEAD:notes/peer-big.bin 2>/dev/null || echo missing)
+# A pre-guard commit: a new over-cap file and a new over-cap version of a-pub.bin.
+head -c 2097152 /dev/urandom > "$T32_A/notes/a-new.bin"
+head -c 2097152 /dev/urandom > "$T32_A/notes/a-pub.bin"
+echo edit > "$T32_A/notes/a-edit.md"
+git -C "$T32_A" add -f notes/a-new.bin notes/a-pub.bin notes/a-edit.md
+git -C "$T32_A" commit -qm "pre-guard sync"
+t32_newblob=$(git -C "$T32_A" rev-parse HEAD:notes/a-new.bin)
+t32_out=$(env "${t32_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T32_VAULT" --push-only 2>&1) || true
+assert_eq "peer's published over-cap file survives the squash" "$t32_peer" \
+  "$(git --git-dir="$T32_VAULT" rev-parse "$T32_BR:notes/peer-big.bin" 2>/dev/null || echo gone)"
+assert_eq "own modified over-cap file goes back to its published version" "$t32_pub" \
+  "$(git --git-dir="$T32_VAULT" rev-parse "$T32_BR:notes/a-pub.bin" 2>/dev/null || echo gone)"
+if git --git-dir="$T32_VAULT" cat-file -e "$t32_newblob" 2>/dev/null; then
+  echo "  FAIL: the new over-cap file reached the vault"; fail=$((fail+1))
+else
+  echo "  OK: the new over-cap file stayed out of the vault"; pass=$((pass+1))
+fi
+assert_eq "the small edit in the same commit is pushed" "edit" \
+  "$(git --git-dir="$T32_VAULT" show "$T32_BR:notes/a-edit.md" 2>/dev/null || echo gone)"
+
+# ============================================================================
+echo
+echo "==== Test 33: a size scan that cannot finish stages nothing (#5107) ===="
+T33_ROOT="$TEST_ROOT/t33"; mkdir -p "$T33_ROOT/bin"
+T33_VAULT="$T33_ROOT/vault.git"; git init -q --bare "$T33_VAULT"
+T33_WS="$T33_ROOT/ws"; mkdir -p "$T33_WS/notes"; echo n > "$T33_WS/notes/t33.md"
+t33_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T33_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t33ws SUTANDO_HOST_OVERRIDE=t33host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+env "${t33_env[@]}" bash "$SYNC" --vault-url "$T33_VAULT" --init >/dev/null 2>&1
+printf '#!/bin/sh\nexit 1\n' > "$T33_ROOT/bin/find"; chmod +x "$T33_ROOT/bin/find"
+head -c 2097152 /dev/zero > "$T33_WS/notes/big.bin"
+t33_rc=0
+t33_out=$(env "${t33_env[@]}" PATH="$T33_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T33_VAULT" --push-only 2>&1) || t33_rc=$?
+if git -C "$T33_WS" cat-file -e "$(git hash-object "$T33_WS/notes/big.bin")" 2>/dev/null; then
+  echo "  FAIL: an interrupted scan still staged the oversized file"; fail=$((fail+1))
+else
+  echo "  OK: an interrupted scan staged nothing"; pass=$((pass+1))
+fi
+case "$t33_rc:$t33_out" in 0:*) echo "  FAIL: run reported success: $t33_out"; fail=$((fail+1)) ;;
+  *"scan failed"*) echo "  OK: run fails and says the scan failed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: no scan-failure message: $t33_out"; fail=$((fail+1)) ;; esac
+
+# ============================================================================
+echo
+echo "==== Test 34: unchanged offline ticks keep counting toward the alert (#5107) ===="
+T34_ROOT="$TEST_ROOT/t34"; mkdir -p "$T34_ROOT"
+T34_VAULT="$T34_ROOT/vault.git"; git init -q --bare "$T34_VAULT"
+T34_WS="$T34_ROOT/ws"; mkdir -p "$T34_WS/notes"; echo n > "$T34_WS/notes/t34.md"
+t34_env=(SUTANDO_REPO_DIR="$T31_REPO" SUTANDO_WORKSPACE="$T34_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t34ws SUTANDO_HOST_OVERRIDE=t34host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_PUSH_FAIL_ALERT=3)
+env "${t34_env[@]}" bash "$SYNC" --vault-url "$T34_VAULT" --init >/dev/null 2>&1
+mv "$T34_VAULT" "$T34_VAULT.away"
+echo edit > "$T34_WS/notes/t34-edit.md"
+for _i in 1 2 3; do
+  env "${t34_env[@]}" bash "$SYNC" --vault-url "$T34_VAULT" --push-only >/dev/null 2>&1 || true
+done
+assert_eq "one edit then two unchanged offline ticks raise the alert" "1" \
+  "$(ls "$T34_WS/results" 2>/dev/null | grep -c '^proactive-' || true)"
+mv "$T34_VAULT.away" "$T34_VAULT"
+
+# ============================================================================
+echo
+echo "==== Test 35: first push to a vault with no host branch still drops an oversized commit (#5107) ===="
+T35_ROOT="$TEST_ROOT/t35"; mkdir -p "$T35_ROOT"
+T35_VAULT="$T35_ROOT/vault.git"; git init -q --bare "$T35_VAULT"
+T35_WS="$T35_ROOT/ws"; mkdir -p "$T35_WS/notes"; echo n > "$T35_WS/notes/t35.md"
+t35_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T35_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t35ws SUTANDO_HOST_OVERRIDE=t35host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+T35_BR="refs/heads/host/t35host/t35ws"
+env "${t35_env[@]}" bash "$SYNC" --vault-url "$T35_VAULT" --init >/dev/null 2>&1
+git --git-dir="$T35_VAULT" update-ref -d "$T35_BR"
+git -C "$T35_WS" for-each-ref --format='%(refname)' refs/remotes/ | xargs -n1 git -C "$T35_WS" update-ref -d 2>/dev/null || true
+head -c 2097152 /dev/urandom > "$T35_WS/notes/huge.bin"
+git -C "$T35_WS" add -f notes/huge.bin; git -C "$T35_WS" commit -qm "pre-guard sync"
+t35_big=$(git -C "$T35_WS" rev-parse HEAD:notes/huge.bin)
+env "${t35_env[@]}" bash "$SYNC" --vault-url "$T35_VAULT" --push-only >/dev/null 2>&1 || true
+if git --git-dir="$T35_VAULT" show-ref --quiet "$T35_BR" && ! git --git-dir="$T35_VAULT" cat-file -e "$t35_big" 2>/dev/null; then
+  echo "  OK: host branch created without the oversized blob"; pass=$((pass+1))
+else
+  echo "  FAIL: first push skipped the squash or never landed"; fail=$((fail+1))
+fi
+
+# ============================================================================
+echo
+echo "==== Test 36: a refused pull keeps local edits the size guard left uncommitted (#5107) ===="
+T36_ROOT="$TEST_ROOT/t36"; mkdir -p "$T36_ROOT"
+T36_VAULT="$T36_ROOT/vault.git"; git init -q --bare "$T36_VAULT"
+T36_A="$T36_ROOT/wsA"; mkdir -p "$T36_A/notes"; echo a > "$T36_A/notes/a.md"
+T36_B="$T36_ROOT/wsB"; mkdir -p "$T36_B/notes"
+for _i in 1 2 3; do echo "$_i" > "$T36_B/notes/n$_i.md"; done
+t36_a=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T36_A" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t36a SUTANDO_HOST_OVERRIDE=t36hostA
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+t36_b=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T36_B" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t36b SUTANDO_HOST_OVERRIDE=t36hostB
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+env "${t36_a[@]}" bash "$SYNC" --vault-url "$T36_VAULT" --init >/dev/null 2>&1
+env "${t36_b[@]}" bash "$SYNC" --vault-url "$T36_VAULT" --init >/dev/null 2>&1
+# Tracked before the guard: a small SQLite file and a small file that will grow past the cap.
+echo v1 > "$T36_A/notes/t.db"; echo small > "$T36_A/notes/grow.bin"
+git -C "$T36_A" add -f notes/t.db notes/grow.bin; git -C "$T36_A" commit -qm "pre-guard tracked"
+env "${t36_a[@]}" bash "$SYNC" --vault-url "$T36_VAULT" --push-only >/dev/null 2>&1 || true
+env "${t36_a[@]}" bash "$SYNC" --vault-url "$T36_VAULT" --pull-only >/dev/null 2>&1 || true
+rm -f "$T36_B"/notes/n*.md
+env "${t36_b[@]}" bash "$SYNC" --vault-url "$T36_VAULT" --push-only >/dev/null 2>&1 || true
+echo v2 > "$T36_A/notes/t.db"
+head -c 2097152 /dev/urandom > "$T36_A/notes/grow.bin"
+t36_grow=$(git hash-object "$T36_A/notes/grow.bin")
+t36_out=$(env "${t36_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T36_VAULT" --pull-only 2>&1) || true
+case "$t36_out" in *"REFUSING pull"*) echo "  OK: the peer's mass deletion is refused"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: pull was not refused: $t36_out"; fail=$((fail+1)) ;; esac
+assert_eq "local edit to a tracked SQLite file survives the rollback" "v2" "$(cat "$T36_A/notes/t.db")"
+assert_eq "local edit that crossed the cap survives the rollback" "$t36_grow" "$(git hash-object "$T36_A/notes/grow.bin")"
+
+# ============================================================================
+echo
+echo "==== Test 37: a SQLite file staged before the run is unstaged, not committed (#5107) ===="
+T37_ROOT="$TEST_ROOT/t37"; mkdir -p "$T37_ROOT"
+T37_VAULT="$T37_ROOT/vault.git"; git init -q --bare "$T37_VAULT"
+T37_WS="$T37_ROOT/ws"; mkdir -p "$T37_WS/notes"; echo n > "$T37_WS/notes/t37.md"
+t37_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T37_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t37ws SUTANDO_HOST_OVERRIDE=t37host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
+T37_BR="host/t37host/t37ws"
+env "${t37_env[@]}" bash "$SYNC" --vault-url "$T37_VAULT" --init >/dev/null 2>&1
+echo db > "$T37_WS/notes/staged.sqlite"; echo keep > "$T37_WS/notes/keep.md"
+git -C "$T37_WS" add -f notes/staged.sqlite
+env "${t37_env[@]}" bash "$SYNC" --vault-url "$T37_VAULT" --push-only >/dev/null 2>&1 || true
+t37_tree=$(git --git-dir="$T37_VAULT" ls-tree -r --name-only "$T37_BR" 2>/dev/null)
+case "$t37_tree" in *notes/staged.sqlite*) echo "  FAIL: pre-staged SQLite file reached the vault"; fail=$((fail+1)) ;;
+  *notes/keep.md*) echo "  OK: pre-staged SQLite file unstaged; the rest pushed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: nothing pushed"; fail=$((fail+1)) ;; esac
+assert_file_exists "unstaged SQLite file stays on disk" "$T37_WS/notes/staged.sqlite"
+# The opt-in syncs a deliberate SQLite snapshot.
+env "${t37_env[@]}" SUTANDO_SYNC_ALLOW_SQLITE=1 bash "$SYNC" --vault-url "$T37_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "SUTANDO_SYNC_ALLOW_SQLITE=1 syncs a new SQLite file" "db" \
+  "$(git --git-dir="$T37_VAULT" show "$T37_BR:notes/staged.sqlite" 2>/dev/null || echo missing)"
+
+# ============================================================================
+echo
+echo "==== Test 38: an unreachable remote never yields a parentless squash (#5107) ===="
+T38_ROOT="$TEST_ROOT/t38"; mkdir -p "$T38_ROOT"
+T38_VAULT="$T38_ROOT/vault.git"; git init -q --bare "$T38_VAULT"
+T38_WS="$T38_ROOT/ws"; mkdir -p "$T38_WS/notes"; echo n > "$T38_WS/notes/t38.md"
+t38_env=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$T38_WS" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE=t38ws SUTANDO_HOST_OVERRIDE=t38host
+  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
+T38_BR="refs/heads/host/t38host/t38ws"
+env "${t38_env[@]}" bash "$SYNC" --vault-url "$T38_VAULT" --init >/dev/null 2>&1
+t38_root=$(git -C "$T38_WS" rev-parse HEAD)
+# The only tracking ref points at an unrelated commit.
+t38_other=$(git -C "$T38_WS" commit-tree "$(git -C "$T38_WS" mktree </dev/null)" -m unrelated)
+git -C "$T38_WS" for-each-ref --format='%(refname)' refs/remotes/ | xargs -n1 git -C "$T38_WS" update-ref -d 2>/dev/null || true
+git -C "$T38_WS" update-ref refs/remotes/origin/host/t38host/t38ws "$t38_other"
+head -c 2097152 /dev/urandom > "$T38_WS/notes/huge.bin"
+git -C "$T38_WS" add -f notes/huge.bin; git -C "$T38_WS" commit -qm "pre-guard sync"
+mv "$T38_VAULT" "$T38_VAULT.away"
+echo edit > "$T38_WS/notes/t38-edit.md"
+env "${t38_env[@]}" bash "$SYNC" --vault-url "$T38_VAULT" --push-only >/dev/null 2>&1 || true
+if git -C "$T38_WS" merge-base --is-ancestor "$t38_root" HEAD; then
+  echo "  OK: offline tick kept HEAD's history (no parentless squash)"; pass=$((pass+1))
+else
+  echo "  FAIL: offline squash cut HEAD off from the pushed history"; fail=$((fail+1))
+fi
+mv "$T38_VAULT.away" "$T38_VAULT"
+env "${t38_env[@]}" bash "$SYNC" --vault-url "$T38_VAULT" --push-only >/dev/null 2>&1 || true
+if git --git-dir="$T38_VAULT" merge-base --is-ancestor "$t38_root" "$T38_BR" \
+   && ! git --git-dir="$T38_VAULT" cat-file -e "$(git -C "$T38_WS" hash-object notes/huge.bin)" 2>/dev/null; then
+  echo "  OK: back online, the squash fast-forwards the branch without the oversized file"; pass=$((pass+1))
+else
+  echo "  FAIL: online push after the offline tick did not land cleanly"; fail=$((fail+1))
 fi
 
 # ============================================================================

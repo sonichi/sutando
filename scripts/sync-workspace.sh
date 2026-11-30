@@ -76,9 +76,13 @@
 #   SUTANDO_SYNC_MAX_DELETE_PCT — mass-deletion percentage tripwire (default 50;
 #                                  catches small-workspace catastrophic deletes)
 #   SUTANDO_FORCE_SYNC        — bypass mass-deletion tripwire (set =1)
-#   SUTANDO_SYNC_MAX_FILE_MB  — files larger than this are never committed (default 50;
-#                               GitHub refuses any file over 100 MB). SQLite files
-#                               (*.sqlite*, *.db, -wal/-shm/-journal) are never committed.
+#   SUTANDO_SYNC_MAX_FILE_MB  — new or changed files larger than this are never committed
+#                               (default 50; GitHub refuses any file over 100 MB). A tracked
+#                               file that grows past it stays at its last committed version.
+#                               New SQLite files (*.sqlite*, *.db, -wal/-shm/-journal, any
+#                               case) are never committed; already-tracked ones keep syncing.
+#   SUTANDO_SYNC_ALLOW_SQLITE — =1 lets new SQLite files sync too. Sync a consistent copy
+#                               (`sqlite3 live.db ".backup notes/snap.db"`), not a live file.
 #   SUTANDO_SYNC_PUSH_FAIL_ALERT — tell the owner after this many failed pushes in a row
 #                               (default 3)
 
@@ -849,46 +853,88 @@ _refuse_staged_secrets() {
 _max_file_bytes() { echo $(( ${SUTANDO_SYNC_MAX_FILE_MB:-50} * 1048576 )); }
 
 # A live SQLite file copied mid-write is corrupt, and these grow past any size cap.
-_is_sqlite_path() {
-    case "$1" in
+_refused_sqlite_path() {
+    local _lc
+    [ "${SUTANDO_SYNC_ALLOW_SQLITE:-0}" = "1" ] && return 1
+    _lc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$_lc" in
         *.sqlite|*.sqlite3|*.db|*.sqlite-*|*.sqlite3-*|*.db-wal|*.db-shm|*.db-journal) return 0 ;;
     esac
     return 1
 }
 
-# Untracked or modified carrier files that must never be staged, NUL-separated.
+# Carrier files that must never be staged, NUL-separated: new SQLite files, and any
+# new or modified file over the cap. Fails when the scan could not finish.
 _oversize_candidates() {
-    local _p
-    git ls-files -z -o -m --exclude-standard | while IFS= read -r -d '' _p; do
-        if _is_sqlite_path "$_p"; then printf '%s\0' "$_p"; fi
-    done
-    git ls-files -z -o -m --exclude-standard | while IFS= read -r -d '' _p; do
-        _is_sqlite_path "$_p" || printf './%s\0' "$_p"
-    done | xargs -0 sh -c 'm=$1; shift; [ $# -eq 0 ] || find "$@" -prune -type f -size +"$m"c -print0' \
-        sh "$(_max_file_bytes)" | while IFS= read -r -d '' _p; do printf '%s\0' "${_p#./}"; done
+    local _p _list
+    _list="$(git rev-parse --git-dir)/sutando-stage-candidates"
+    git ls-files -z -o --exclude-standard > "$_list" || return 1
+    while IFS= read -r -d '' _p; do
+        if _refused_sqlite_path "$_p"; then printf '%s\0' "$_p"; fi
+    done < "$_list"
+    git ls-files -z -m --exclude-standard >> "$_list" || return 1
+    while IFS= read -r -d '' _p; do
+        if [ -f "$_p" ] && [ ! -L "$_p" ]; then printf './%s\0' "$_p"; fi
+    done < "$_list" \
+        | xargs -0 sh -c 'm=$1; shift; [ $# -eq 0 ] || find "$@" -prune -type f -size +"$m"c -print0' \
+            sh "$(_max_file_bytes)" \
+        | while IFS= read -r -d '' _p; do printf '%s\0' "${_p#./}"; done
 }
 
 # `git add` that never hashes a refused file: hashing a 200 MB SQLite file every tick
 # fills the object store, and committing it makes every later push fail.
+# Returns 2, staging nothing, when the size scan fails.
 _stage_carrier() {
-    local _p _n=0 _specs
+    local _p _n=0 _specs _cands
     _specs="$(git rev-parse --git-dir)/sutando-stage-pathspec"
+    _cands="$_specs.candidates"
+    if ! _oversize_candidates > "$_cands"; then
+        log "_stage_carrier: size scan failed; staged nothing"
+        color_warn "sync-workspace: SIZE-GUARD scan failed, so nothing was staged this run; see $LOG"
+        return 2
+    fi
     printf '.\0' > "$_specs"
     while IFS= read -r -d '' _p; do
         printf ':(exclude,literal)%s\0' "$_p" >> "$_specs"
         _n=$((_n + 1))
         log "_stage_carrier: refused '$_p' (SQLite file or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB)"
-    done < <(_oversize_candidates)
+    done < "$_cands"
     if [ "$_n" -gt 0 ]; then
         color_warn "sync-workspace: SIZE-GUARD kept $_n file(s) out of the vault (SQLite, or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB); they stay on disk. See $LOG"
     fi
-    git add "$@" --pathspec-from-file="$_specs" --pathspec-file-nul
+    git add "$@" --pathspec-from-file="$_specs" --pathspec-file-nul || return
+    _unstage_refused
+}
+
+# The pathspec only filters this run's `git add`; an entry staged earlier must be checked too.
+# New SQLite files leave the index; an over-cap blob goes back to HEAD's version, or out.
+_unstage_refused() {
+    local _max _st _p _size
+    _max="$(_max_file_bytes)"
+    while IFS= read -r -d '' _st && IFS= read -r -d '' _p; do
+        _size="$(git cat-file -s ":$_p" 2>/dev/null || echo 0)"
+        if [ "$_st" = "A" ] && _refused_sqlite_path "$_p"; then :
+        elif [ "$_size" -gt "$_max" ]; then :
+        else continue
+        fi
+        if [ "$_st" = "M" ]; then git reset -q HEAD -- "$_p"; else git rm -q --cached -- "$_p"; fi
+        log "_unstage_refused: unstaged '$_p' (SQLite file or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB; kept on disk)"
+        color_warn "sync-workspace: SIZE-GUARD unstaged '$_p' (SQLite, or over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB); it stays on disk"
+    done < <(git diff --cached --no-renames --name-status -z --diff-filter=AM)
 }
 
 # Unpushed commits can still hold a file GitHub refuses, committed before the guard
 # existed. Replace them with one commit without it, so the next push can succeed.
 _drop_unpushed_oversize() {
-    local _max _seg="$1" _remote_sha="$2" _bases=() _ref _big _new _tree _n _parents=() _p
+    local _max _seg="$1" _remote_sha="$2" _bases=() _not=() _ref _bigs _new _tree _n
+    local _parents=() _parent_shas=() _rec _meta _mode _type _sha _p _pub _gbase
+    # Without a confirmed remote tip (or its confirmed absence) a squash could orphan the branch.
+    [ "${3:-}" != "unverified" ] || return 0
+    if [ -n "$_remote_sha" ] && ! git merge-base --is-ancestor "$_remote_sha" HEAD 2>/dev/null \
+        && git cat-file -e "$_remote_sha^{commit}" 2>/dev/null; then
+        log "_drop_unpushed_oversize: remote tip $_remote_sha is not in HEAD's history; not squashing"
+        return 1
+    fi
     _max="$(_max_file_bytes)"
     if [ -n "$_remote_sha" ] && ! git cat-file -e "$_remote_sha^{commit}" 2>/dev/null; then
         _log_cmd git fetch -q origin "refs/heads/host/${_seg}" || return 0
@@ -896,41 +942,67 @@ _drop_unpushed_oversize() {
     [ -n "$_remote_sha" ] && _bases+=("$_remote_sha")
     while IFS= read -r _ref; do _bases+=("$_ref"); done \
         < <(git for-each-ref --format='%(objectname)' refs/remotes/origin/)
-    _big="$(git rev-list --objects HEAD --not "${_bases[@]:-}" 2>/dev/null | cut -d ' ' -f 1 \
-        | git cat-file --batch-check='%(objecttype) %(objectsize)' \
-        | awk -v max="$_max" '$1 == "blob" && $2 > max { print $2; exit }')"
-    [ -n "$_big" ] || return 0
-    _n="$(git rev-list --count HEAD --not "${_bases[@]:-}")"
-    local _rec _size
-    while IFS= read -r -d '' _rec; do
-        _size="${_rec%%$'\t'*}"; _size="${_size##* }"; _p="${_rec#*$'\t'}"
-        case "$_size" in ''|*[!0-9]*) continue ;; esac
-        [ "$_size" -gt "$_max" ] || continue
-        git rm -q --cached -- "$_p" 2>/dev/null || true
-        log "_drop_unpushed_oversize: untracked '$_p' (kept on disk)"
-    done < <(git ls-tree -r -l -z HEAD)
-    _tree="$(git write-tree)"
+    [ "${#_bases[@]}" -gt 0 ] && _not=(--not "${_bases[@]}")
+    _bigs="$(git rev-list --objects HEAD ${_not[@]+"${_not[@]}"} | cut -d ' ' -f 1 \
+        | git cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' \
+        | awk -v max="$_max" '$2 == "blob" && $3 > max { print $1 }')" || return 1
+    [ -n "$_bigs" ] || return 0
+    _n="$(git rev-list --count HEAD ${_not[@]+"${_not[@]}"})"
     # Parents already on the remote keep merge bases intact without re-sending their objects.
     if [ -n "$_remote_sha" ] && git merge-base --is-ancestor "$_remote_sha" HEAD; then
-        _parents+=(-p "$_remote_sha")
+        _parent_shas+=("$_remote_sha")
     fi
-    for _ref in "${_bases[@]:-}"; do
-        [ -n "$_ref" ] && [ "$_ref" != "$_remote_sha" ] || continue
+    for _ref in ${_bases[@]+"${_bases[@]}"}; do
+        [ "$_ref" != "$_remote_sha" ] || continue
         git merge-base --is-ancestor "$_ref" HEAD 2>/dev/null || continue
         if [ -n "$_remote_sha" ] && git merge-base --is-ancestor "$_ref" "$_remote_sha" 2>/dev/null; then continue; fi
-        case " ${_parents[*]:-} " in *" $_ref "*) continue ;; esac
-        _parents+=(-p "$_ref")
+        case " ${_parent_shas[*]:-} " in *" $_ref "*) continue ;; esac
+        _parent_shas+=("$_ref")
     done
-    _new="$(git commit-tree "$_tree" ${_parents[@]+"${_parents[@]}"} \
-        -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR} (squashed $_n unpushed commit(s) holding files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB)")"
-    git update-ref -m "sync-workspace: drop oversized files from unpushed commits" HEAD "$_new"
-    log "_drop_unpushed_oversize: replaced $_n unpushed commit(s) with $_new (largest blob $_big bytes)"
+    # Only paths holding an unpublished over-cap blob change: back to a parent's
+    # published version when one exists, otherwise out of the index.
+    while IFS= read -r -d '' _rec; do
+        _meta="${_rec%%$'\t'*}"; _p="${_rec#*$'\t'}"
+        read -r _mode _type _sha <<< "$_meta"
+        case $'\n'"$_bigs"$'\n' in *$'\n'"$_sha"$'\n'*) ;; *) continue ;; esac
+        _pub=""
+        for _ref in ${_parent_shas[@]+"${_parent_shas[@]}"}; do
+            _pub="$(git ls-tree -z "$_ref" -- "$_p" | tr -d '\0')"
+            [ -n "$_pub" ] && break
+        done
+        if [ -n "$_pub" ]; then
+            read -r _mode _type _sha <<< "${_pub%%$'\t'*}"
+            git update-index --cacheinfo "$_mode,$_sha,$_p" || { git read-tree HEAD; return 1; }
+            log "_drop_unpushed_oversize: '$_p' back to its published version (local copy kept on disk)"
+        else
+            git rm -q --cached -- "$_p" || { git read-tree HEAD; return 1; }
+            log "_drop_unpushed_oversize: untracked '$_p' (kept on disk)"
+        fi
+    done < <(git ls-tree -r -z HEAD)
+    _gbase="${_remote_sha:-HEAD}"
+    if ! _refuse_foreign_host_deletions "$_gbase" || ! _refuse_mass_deletion "$_gbase"; then
+        git read-tree HEAD
+        return 1
+    fi
+    for _ref in ${_parent_shas[@]+"${_parent_shas[@]}"}; do _parents+=(-p "$_ref"); done
+    if ! _tree="$(git write-tree)" \
+        || ! _new="$(git commit-tree "$_tree" ${_parents[@]+"${_parents[@]}"} \
+            -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR} (squashed $_n unpushed commit(s) holding files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB)")" \
+        || ! git update-ref -m "sync-workspace: drop oversized files from unpushed commits" HEAD "$_new"; then
+        git read-tree HEAD
+        return 1
+    fi
+    log "_drop_unpushed_oversize: replaced $_n unpushed commit(s) with $_new"
     color_warn "sync-workspace: SIZE-GUARD squashed $_n unpushed commit(s) that held files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB; those files stay on disk"
 }
 
 # Pushes HEAD to this host's branch; every outcome feeds the consecutive-failure alert.
+# $3 = "unverified" when ls-remote failed.
 _push_host_branch() {
-    _drop_unpushed_oversize "$1" "$2" || true
+    if ! _drop_unpushed_oversize "$1" "$2" "${3:-}"; then
+        _record_push_result fail
+        return 1
+    fi
     if _log_cmd git push origin "HEAD:refs/heads/host/$1"; then
         _record_push_result ok
         return 0
@@ -942,6 +1014,10 @@ _push_host_branch() {
 # Failed pushes went unnoticed for weeks when only stderr knew; count them and tell the owner.
 _record_push_result() {
     local _f _n=0 _limit="${SUTANDO_SYNC_PUSH_FAIL_ALERT:-3}" _msg
+    case "$_limit" in ''|*[!0-9]*|0)
+        color_warn "sync-workspace: SUTANDO_SYNC_PUSH_FAIL_ALERT='$_limit' is not a positive number; using 3"
+        _limit=3 ;;
+    esac
     _f="$(git rev-parse --git-dir)/sutando-push-failures"
     if [ "$1" = "ok" ]; then rm -f "$_f"; return 0; fi
     [ -f "$_f" ] && _n="$(tr -dc '0-9' < "$_f")"
@@ -959,6 +1035,36 @@ _record_push_result() {
     return 0
 }
 
+# Mass-deletion tripwire (carried over from sync-memory.sh), counted against $1 (default HEAD).
+_refuse_mass_deletion() {
+    local _base="${1:-HEAD}" deleted staged_d untracked_by_policy max_delete _p
+    # `-M` for rename detection: legitimate moves (refactor) don't count as
+    # deletions. Mirrors pull-side tripwire fix. Mini #1445 v4 Low.
+    staged_d=$(git diff -M --cached "$_base" --name-only --diff-filter=D | wc -l | tr -d ' ')
+    # A policy untrack leaves the file on disk; a real deletion does not. Both
+    # stage a D under an excluded path, so disk presence is the discriminator.
+    untracked_by_policy=0
+    while IFS= read -r -d '' _p; do
+        if [ -e "$_p" ] || [ -L "$_p" ]; then
+            untracked_by_policy=$(( untracked_by_policy + 1 ))
+        fi
+    done < <(git diff -M --cached "$_base" --name-only --diff-filter=D -z \
+        | git check-ignore -z --stdin --no-index 2>/dev/null || true)
+    deleted=$(( staged_d - untracked_by_policy ))
+    [ "$deleted" -ge 0 ] || deleted=0
+    if [ "$untracked_by_policy" -gt 0 ]; then
+        log "_push_only_impl: tripwire counts $deleted real deletion(s); $untracked_by_policy staged D(s) are policy untracks still on disk"
+    fi
+    max_delete="${SUTANDO_SYNC_MAX_DELETE:-50}"
+    if [ "$deleted" -gt "$max_delete" ] && [ "${SUTANDO_FORCE_SYNC:-0}" != "1" ]; then
+        log "_push_only_impl: ABORT — would delete $deleted files (>$max_delete tripwire)"
+        echo "sync-workspace: refusing push — would delete $deleted files (>SUTANDO_SYNC_MAX_DELETE=$max_delete). Set SUTANDO_FORCE_SYNC=1 to override." >&2
+        git reset -q
+        return 1
+    fi
+    return 0
+}
+
 # A host owns its own hosts/<label>/ subtree. This deletion-focused guard
 # refuses any staged removal below a foreign label before commit/push,
 # including the source side of a rename. It catches both stale carrier rules
@@ -968,6 +1074,7 @@ _record_push_result() {
 # operator escape hatch for intentional recovery.
 _refuse_foreign_host_deletions() {
     [ "${SUTANDO_FORCE_SYNC:-0}" = "1" ] && return 0
+    local _base="${1:-HEAD}"
 
     local own_host foreign_hits=0 path relative path_host first_path=""
     own_host="$(_host)"
@@ -982,7 +1089,7 @@ _refuse_foreign_host_deletions() {
                 fi
                 ;;
         esac
-    done < <(git diff --cached --no-renames --name-only --diff-filter=D -z)
+    done < <(git diff --cached "$_base" --no-renames --name-only --diff-filter=D -z)
 
     if [ "$foreign_hits" -eq 0 ]; then
         return 0
@@ -1150,7 +1257,9 @@ _init_impl() {
     # `git add -A` honors the un-ignore rules without crossing the
     # inner/outer boundary that the in-tree .gitignore previously breached
     # (2026-06-04 leak fix).
-    _stage_carrier -A 2>/dev/null || true
+    local _stage_rc=0
+    _stage_carrier -A 2>/dev/null || _stage_rc=$?
+    [ "$_stage_rc" -ne 2 ] || die "init: size scan failed, nothing committed; see $LOG"
     _refuse_staged_secrets
     # First-init must push a host branch to the vault even on an empty
     # workspace (no carrier-set files yet). The pre-(6) layout had an
@@ -1185,9 +1294,11 @@ _init_impl() {
         local host_ws_seg
         host_ws_seg="$(_host_ws_segment)"
         if _log_cmd git push origin "HEAD:refs/heads/host/${host_ws_seg}"; then
+            _record_push_result ok
             log "_init_impl: pushed to origin host/${host_ws_seg}"
             echo "sync-workspace: initialized + pushed to host/${host_ws_seg}"
         else
+            _record_push_result fail
             log "_init_impl: push failed (may need to set up tracking on first push)"
             echo "sync-workspace: initialized but push failed; check $LOG" >&2
             return 1
@@ -1276,6 +1387,7 @@ _migrate_flat_branch() {
             if [ "$_mp_rc" -eq 0 ]; then
                 log "_migrate_flat_branch: retired remote flat $flat_branch, pushed $wsid_branch"
             else
+                _record_push_result fail
                 log "_migrate_flat_branch: push of $wsid_branch failed (exit $_mp_rc) after retiring flat; content is local, next sync re-pushes"
                 echo "sync-workspace: WARNING — retired vault flat branch but $wsid_branch push failed; content safe locally, will retry next sync (see $LOG)" >&2
             fi
@@ -1424,11 +1536,27 @@ _migrate_flat_anchor() {
 # so an out-of-carrier path cannot ride into the vault on this commit.
 _commit_local_pre_pull() {
     generate_exclude 2>/dev/null || true
-    _stage_carrier --ignore-removal 2>/dev/null || true
+    local _stage_rc=0
+    _stage_carrier --ignore-removal 2>/dev/null || _stage_rc=$?
+    [ "$_stage_rc" -ne 2 ] || return 1
     if ! git diff --cached --quiet 2>/dev/null; then
         git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}" \
             && log "_pull_only_impl: committed local edits before the pull (a refused pull now resets to a commit that holds them)"
     fi
+}
+
+# `reset --hard` that keeps uncommitted edits to tracked files. The size guard leaves
+# some edits out of the pre-pull commit, so the reset alone would revert them.
+_reset_keeping_local_edits() {
+    local _keep _p
+    _keep="$(git rev-parse --git-dir)/sutando-rollback-keep"
+    rm -rf "$_keep" && mkdir -p "$_keep"
+    while IFS= read -r -d '' _p; do
+        [ -f "$_p" ] || continue
+        mkdir -p "$_keep/$(dirname "$_p")" && cp -p "$_p" "$_keep/$_p"
+    done < <(git diff --name-only -z)
+    git reset --hard "$1" 2>&1 | tee -a "$LOG" >/dev/null
+    cp -pR "$_keep/." . && rm -rf "$_keep"
 }
 
 _pull_only_impl() {
@@ -1481,7 +1609,8 @@ _pull_only_impl() {
 
     # A refused pull resets to pre_pull_sha, so local edits must already be IN
     # it; deletions stay unstaged for the push-side tripwire to count.
-    _commit_local_pre_pull
+    # A pull without that commit could reset uncommitted edits away.
+    _commit_local_pre_pull || { log "_pull_only_impl: skipped the pull (size scan failed)"; return 1; }
 
     # Pro #1445 review fix #2: snapshot pre-pull state for the mass-deletion
     # tripwire on the pull side. The push-side tripwire only catches staged
@@ -1572,7 +1701,7 @@ _pull_only_impl() {
     if [ "$tripped" = "1" ] && [ "${SUTANDO_FORCE_SYNC:-0}" != "1" ]; then
         log "_pull_only_impl: ABORT — pull $tripped_reason; resetting to $pre_pull_sha"
         if [ -n "$pre_pull_sha" ]; then
-            git reset --hard "$pre_pull_sha" 2>&1 | tee -a "$LOG" >/dev/null
+            _reset_keeping_local_edits "$pre_pull_sha"
         fi
         echo "sync-workspace: REFUSING pull — peer $tripped_reason. Reset to pre-pull state. Set SUTANDO_FORCE_SYNC=1 to override." >&2
         return 1
@@ -1618,7 +1747,7 @@ _push_only_impl() {
     # enough: the hazard is carrier enforcement, and both entry points run it.
     _migrate_flat_anchor
     _enforce_carrier_set_pre
-    _stage_carrier -A
+    _stage_carrier -A || return 1
     _refuse_staged_secrets
     if ! _refuse_foreign_host_deletions; then
         return 1
@@ -1652,11 +1781,18 @@ _push_only_impl() {
         fi
         if [ "$ls_rc" -ne 0 ]; then
             # Couldn't reach the remote to verify — don't thrash a push that
-            # would also fail; report softly and let the next tick retry.
+            # would also fail; let the next tick retry.
+            # A standing failure count means a commit is still unpushed, so this tick failed too.
+            if [ -s "$(git rev-parse --git-dir)/sutando-push-failures" ]; then
+                _record_push_result fail
+                echo "sync-workspace: push still pending (could not reach remote); check $LOG" >&2
+                return 1
+            fi
             echo "sync-workspace: nothing to push (clean tree; could not reach remote to verify)"
             return 0
         fi
         if [ "$remote_sha" = "$local_sha" ]; then
+            _record_push_result ok
             echo "sync-workspace: nothing to push (clean working tree, remote up to date)"
             return 0
         fi
@@ -1672,41 +1808,16 @@ _push_only_impl() {
         return 1
     fi
 
-    # Mass-deletion tripwire (carried over from sync-memory.sh)
-    local deleted staged_d untracked_by_policy max_delete _p
-    # `-M` for rename detection: legitimate moves (refactor) don't count as
-    # deletions. Mirrors pull-side tripwire fix. Mini #1445 v4 Low.
-    staged_d=$(git diff -M --cached --name-only --diff-filter=D | wc -l | tr -d ' ')
-    # A policy untrack leaves the file on disk; a real deletion does not. Both
-    # stage a D under an excluded path, so disk presence is the discriminator.
-    untracked_by_policy=0
-    while IFS= read -r -d '' _p; do
-        if [ -e "$_p" ] || [ -L "$_p" ]; then
-            untracked_by_policy=$(( untracked_by_policy + 1 ))
-        fi
-    done < <(git diff -M --cached --name-only --diff-filter=D -z \
-        | git check-ignore -z --stdin --no-index 2>/dev/null || true)
-    deleted=$(( staged_d - untracked_by_policy ))
-    [ "$deleted" -ge 0 ] || deleted=0
-    if [ "$untracked_by_policy" -gt 0 ]; then
-        log "_push_only_impl: tripwire counts $deleted real deletion(s); $untracked_by_policy staged D(s) are policy untracks still on disk"
-    fi
-    max_delete="${SUTANDO_SYNC_MAX_DELETE:-50}"
-    if [ "$deleted" -gt "$max_delete" ] && [ "${SUTANDO_FORCE_SYNC:-0}" != "1" ]; then
-        log "_push_only_impl: ABORT — would delete $deleted files (>$max_delete tripwire)"
-        echo "sync-workspace: refusing push — would delete $deleted files (>SUTANDO_SYNC_MAX_DELETE=$max_delete). Set SUTANDO_FORCE_SYNC=1 to override." >&2
-        git reset -q
-        return 1
-    fi
+    _refuse_mass_deletion || return 1
 
     # Same path= suffix as _init_impl — see comment there. Cross-host
     # wsId → folder discovery works from `git log host/<host>/<wsId>`.
     git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}"
 
-    local host_ws_seg _rs=""
+    local host_ws_seg _rs="" _rs_ok=""
     host_ws_seg="$(_host_ws_segment)"
-    _rs="$(git ls-remote --heads origin "host/${host_ws_seg}" 2>/dev/null | awk 'NR==1{print $1}')" || _rs=""
-    if _push_host_branch "$host_ws_seg" "$_rs"; then
+    _rs="$(git ls-remote --heads origin "host/${host_ws_seg}" 2>/dev/null | awk 'NR==1{print $1}')" || _rs_ok="unverified"
+    if _push_host_branch "$host_ws_seg" "$_rs" "$_rs_ok"; then
         log "_push_only_impl: pushed to origin host/${host_ws_seg}"
         echo "sync-workspace: pushed to host/${host_ws_seg}"
         return 0
