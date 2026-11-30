@@ -72,13 +72,16 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   their next request, within about a minute." Running sessions re-read the item within about 30 s; the
   core is not restarted. The pool's move (`pool_account_move.py follow`) is started as after a desktop
   switch, and the answer then adds its one sentence about the workers.
-- **Saved only when proven.** A token is filed under the account `.claude.json` names only when it is
-  proven to be that account's: the index keeps a fingerprint (16 hex of a hash) of each refresh token
-  saved. A token whose fingerprint is another saved account's (settings rewritten by Claude Code, a switch
-  cut off between the item and the settings) is never saved, and a token new to an account already saved
-  is saved only once the folder has been on that account for 10 minutes after a switch (a late refresh
-  write-back of the previous account). Otherwise the card says "I didn't save the sign-in in use: … Your
-  saved copy is kept as it was.", and a "Use" refuses to switch away until it can save the current one.
+- **Whose sign-in is in the folder** is told by the token, never by `.claude.json` or by time: the index
+  keeps a fingerprint (16 hex of a hash) of each refresh token saved. A token saved under K means the
+  folder is on K: the card marks K as current, K's copy is refreshed, and `.claude.json` is put back to K
+  if something rewrote it. A token new to this computer is saved only as a new entry, for an account
+  `.claude.json` names that has no saved copy yet; it never overwrites one (a late refresh write-back of
+  the previous account looks the same as a refresh). The card then says "The sign-in in use isn't saved:
+  …" and offers **Replace saved sign-in** (it asks to confirm): the owner's explicit choice, after signing
+  in to that account again themselves, to keep it as that account's copy. Switching away is always
+  allowed; when the sign-in left was not saved, the answer adds "The sign-in you left wasn't saved, so
+  going back to <label> may need a new sign-in."
 - **Refused** when `<folder>/.credentials.json` exists (sessions read that file, not the Keychain, so a
   switch would not reach them); the card says so, and that file is never read or changed. Refused too
   when the folder has no Claude Code Keychain item (none is created), and when a record is too large for

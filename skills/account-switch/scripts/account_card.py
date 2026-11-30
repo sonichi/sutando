@@ -37,8 +37,9 @@ after the core's restart, and withdraws a request the desktop has not claimed wi
 
 Without that marker (a self-run core) the core keeps its own sign-ins in this computer's Keychain
 (claude_signins.py beside this file): `post` saves the folder's current sign-in, the menu lists the saved
-ones ("Use", the account in use marked) and a "Saved" row's "Forget" menu (never the account in use), and a
-"Use" pick is made at once, no restart: the current sign-in is saved first, the saved one is written into
+ones ("Use", the account in use marked), a "Saved" row's "Forget" menu (never the account in use) and, for a
+sign-in new to this computer on an account already saved, "Replace saved sign-in" (the owner's choice), and a
+"Use" pick is made at once, no restart: the current sign-in is saved first when it can be, the saved one into
 the folder's Claude Code Keychain item and verified, and `.claude.json` `oauthAccount` takes its identity.
 Running sessions pick it up on their next request; the pool's move is started as after a desktop switch.
 A folder with a `.credentials.json`, or with no Claude Code Keychain item, is refused, untouched.
@@ -145,7 +146,8 @@ ACTED = "I already acted on that tap. Ask me for the account card again to switc
 # admit()'s answer when the attempt on record had lost its worker: that record is replaced.
 RECOVERED = "recovered"
 STOPPED = "The previous switch stopped before it finished."
-FORGET, FORGET_ROW = "forget-", "Saved"
+FORGET, FORGET_ROW, REPLACE = "forget-", "Saved", "replace-"
+REPLACE_WORDS = "Replace saved sign-in"
 LOCAL_PICK = " Pick an account to switch to; sessions move to it on their next request, with no restart."
 LOCAL_NONE = (" No other account is saved on this computer yet. The account in use is saved each time you ask "
               "for this card.")
@@ -655,6 +657,12 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         buttons.append(ac.button("Retry", "reply", style="secondary", reply=RETRY_WORDS))
     buttons.append(ac.button(ADD_WORDS, "reply", style="primary", reply=ADD_WORDS,
                              command=ac.reply(KIND, TARGET, ADD)))
+    if cur.get("local") and cur.get("replace"):
+        name = (names or {}).get(cur["replace"]) or "that account"
+        buttons.append(ac.button(REPLACE_WORDS, "reply", style="secondary", reply=REPLACE_WORDS,
+                                 command=ac.reply(KIND, TARGET, REPLACE + cur["replace"]),
+                                 confirm=(f"Keep the sign-in in use as {name}'s saved sign-in? Only if you signed in "
+                                          f"to {name} again yourself.")[: ac.LIMITS["confirm"]]))
     if signed_out:
         lead = lead or SIGNED_OUT
     if cur.get("local"):
@@ -778,9 +786,10 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
     elif cdir is not None:
         # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
-        _, note = signins.save_current(ws, cdir)
-        every = signins.saved(ws, cdir)
-        cur = dict(cur, local=True, key=signins.current_key(cdir), blocked=signins.blocked(cdir), note=note)
+        got = signins.save_current(ws, cdir)
+        every = signins.saved(ws, cdir, got["current"])
+        cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=got["note"],
+                   replace=got["replace"])
     else:
         every = saved(store, cur["key"])
     others = [s for s in every if not s["current"]]
@@ -810,7 +819,8 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
-            remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown, now())
+            remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown
+                          + ([cur["replace"]] if cur.get("replace") else []), now())
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
     return _emit(out, 0 if out["status"] == "posted" else 1)
@@ -1027,20 +1037,17 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
 
 def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: float, *, core=None, execute=None,
                now=time.time, popen=subprocess.Popen) -> int:
-    """A "Use" or "Forget" tap on a Claude core no desktop switches: done here at once, no restart, and
-    its outcome posted under the card."""
+    """A "Use", "Forget" or "Replace saved sign-in" tap on a Claude core no desktop switches: done here
+    at once, no restart, and its outcome posted under the card."""
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
-    forgetting = verb.startswith(FORGET)
-    key = verb[len(FORGET):] if forgetting else verb
+    act = next((a for a in (FORGET, REPLACE) if verb.startswith(a)), "")
+    key = verb[len(act):]
     every = signins.saved(ws, cdir) if cdir is not None else []
     names = shown_names(every)
     audit_key = key if KEY_RE.fullmatch(key) else "-"
     if cdir is None or not KEY_RE.fullmatch(key) or key not in offered_keys(ws, event) or key not in names:
         audit(ws, headers, audit_key, "refused:gone", t)
         return _emit({"status": "refused", "say": GONE}, 2)
-    if not forgetting and any(s["current"] and s["key"] == key for s in every):
-        audit(ws, headers, audit_key, "already_using", t)
-        return _emit({"status": "say", "say": f"Already using {names[key]} — nothing to change."})
     tap = str(headers.get("source_message_id") or "")
     try:
         if tap and not take_tap(ws, tap, t):
@@ -1050,14 +1057,21 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         audit(ws, headers, audit_key, "failed", t)
         return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
                       "why": type(e).__name__}, 1)
-    if forgetting:
+    if act == FORGET:
         ok, words = signins.forget(ws, cdir, key)
         outcome, state, status = ("forgot" if ok else "refused:forget"), ("done" if ok else "error"), \
             ("Forgotten" if ok else "Kept")
+    elif act == REPLACE:
+        ok, words = signins.replace(ws, cdir, key)
+        outcome, state, status = ("replaced" if ok else "refused:replace"), ("done" if ok else "error"), \
+            ("Saved" if ok else "Not saved")
     else:
         ok, words = signins.switch(ws, cdir, key)
+        if ok is None:
+            release_tap(ws, tap)
+            audit(ws, headers, audit_key, "already_using", t)
+            return _emit({"status": "say", "say": words})
         if ok:
-            signins.save_current(ws, cdir)
             words += WORKERS_FOLLOW if start_moves(ws, popen) is not None else ""
         outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \
             ("Switched" if ok else "Not switched")
