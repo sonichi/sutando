@@ -2098,6 +2098,134 @@ class SelfRunClaude(Base):
         self.assertEqual(acc.signins.label_of({"accountUuid": "u", "organizationUuid": "o"}), "Claude account")
 
 
+class SelfRunClaudeEdges(SelfRunClaude):
+    """Each refusal of the Keychain path says what it could not do and leaves the core's sign-in as it was."""
+
+    def setUp(self):
+        super().setUp()
+        self.sg = acc.signins
+
+    def rc(self, code, out=""):
+        import subprocess as sp
+        return sp.CompletedProcess([], code, stdout=out, stderr="")
+
+    def test_security_failures_are_keychain_errors_naming_no_secret(self):
+        import subprocess as sp
+        with mock.patch.object(self.sg.subprocess, "run", side_effect=OSError("no security")):
+            with self.assertRaises(self.sg.KeychainError):
+                self.sg._read("s")
+        with mock.patch.object(self.sg.subprocess, "run", side_effect=sp.TimeoutExpired("security", 1)):
+            with self.assertRaises(self.sg.KeychainError):
+                self.sg._read("s")
+        with mock.patch.object(self.sg, "_security", return_value=self.rc(51)):
+            with self.assertRaisesRegex(self.sg.KeychainError, "exited 51"):
+                self.sg._read("s")
+            with self.assertRaisesRegex(self.sg.KeychainError, "exited 51"):
+                self.sg._delete("s", "a")
+        with self.assertRaises(self.sg.Unwritable):
+            self.sg._write('bad"name', "a", "x")
+        self.assertIsNone(self.sg._identity(None))
+        self.assertIsNone(self.sg._parsed("{not json"))
+        with mock.patch.object(self.sg, "_read", side_effect=self.sg.KeychainError("x")):
+            self.assertIsNone(self.sg.save_current(self.ws, self.cdir))
+        self.assertIsNone(self.sg.save_current(self.ws, None))
+
+    def test_switch_refusals_change_nothing(self):
+        self.both_saved()
+        ka = self.sg.account_digest(ACCT_A)
+        before = (self.item(self.service), self.identity())
+        self.assertEqual(self.sg.switch(self.ws, self.cdir, "0" * 16),
+                         (False, "That account is no longer saved here. Nothing changed."))
+        real = self.sg._read
+
+        def unreadable_saved(service, account=""):
+            if service == self.sg.SAVED_SERVICE:
+                raise self.sg.KeychainError("x")
+            return real(service, account)
+        with mock.patch.object(self.sg, "_read", unreadable_saved):
+            ok, words = self.sg.switch(self.ws, self.cdir, ka)
+        self.assertIn("its saved sign-in could not be read. Nothing changed.", words)
+
+        def unreadable_live(service, account=""):
+            if service == self.service:
+                raise self.sg.KeychainError("security exited 51")
+            return real(service, account)
+        with mock.patch.object(self.sg, "_read", unreadable_live):
+            ok, words = self.sg.switch(self.ws, self.cdir, ka)
+        self.assertIn("the current sign-in could not be kept (security exited 51). Nothing changed.", words)
+        with mock.patch.object(self.sg, "_locked", side_effect=PermissionError("lock")):
+            self.assertEqual(self.sg.switch(self.ws, self.cdir, ka),
+                             (False, "Couldn't switch: PermissionError. Nothing changed."))
+        self.sign_in(ACCT_B, {"accessToken": SECRET_B})   # no refresh token: not one to switch back to
+        ok, words = self.sg.switch(self.ws, self.cdir, ka)
+        self.assertIn("the current sign-in is not one I can save to switch back to", words)
+        self.assertFalse(ok)
+        self.sign_in(ACCT_B, OAUTH_B)
+        self.assertEqual((self.item(self.service), self.identity()), before)
+
+    def test_unwritable_settings_put_the_previous_sign_in_back(self):
+        self.both_saved()
+        ka = self.sg.account_digest(ACCT_A)
+        before = self.item(self.service)
+        with mock.patch.object(self.sg, "_put_identity", side_effect=PermissionError("ro")):
+            ok, words = self.sg.switch(self.ws, self.cdir, ka)
+        self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: the folder's settings "
+                                              "could not be updated (PermissionError). Nothing changed."))
+        (self.cdir / ".claude.json").write_text("[]")
+        with self.assertRaises(ValueError):
+            self.sg._put_identity(self.cdir, ACCT_A)
+        self.assertEqual(self.item(self.service), before)
+        with mock.patch.object(self.sg, "_write", side_effect=self.sg.KeychainError("x")):
+            self.assertIn("could not be put back", self.sg._undo(self.service, "me", before, "W."))
+
+    def test_a_signed_out_folder_switches_in_and_its_undo_removes_the_item(self):
+        self.both_saved()
+        ka = self.sg.account_digest(ACCT_A)
+        self.keychain.write_text(json.dumps([i for i in self.items() if i["s"] != self.service]))
+        (self.cdir / ".claude.json").unlink()
+        with mock.patch.object(self.sg, "_write_index", side_effect=OSError("disk")) as w:
+            ok, words = self.sg.switch(self.ws, self.cdir, ka)
+        self.assertTrue(ok, words)
+        self.assertEqual(w.call_count, 1)  # no current sign-in to save; the saved time alone is missed
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_A, ACCT_A))
+        self.assertEqual(self.sg._undo(self.service, self.sg._account_attr(self.service), None, "W."), "W. Nothing changed.")
+        self.assertIsNone(self.item(self.service))
+
+    def test_forget_refusals(self):
+        self.both_saved()
+        ka = self.sg.account_digest(ACCT_A)
+        self.assertEqual(self.sg.forget(self.ws, self.cdir, "0" * 16), (False, "That account is no longer saved here."))
+        with mock.patch.object(self.sg, "_delete", side_effect=self.sg.KeychainError("x")):
+            self.assertEqual(self.sg.forget(self.ws, self.cdir, ka),
+                             (False, "Couldn't forget that account (KeychainError). It is still saved."))
+        self.assertIsNotNone(self.item(self.sg.SAVED_SERVICE, ka))
+
+    def test_a_tap_on_the_account_in_use_or_twice_or_unrecordable_changes_nothing(self):
+        self.both_saved()
+        kb, ka = self.sg.account_digest(ACCT_B), self.sg.account_digest(ACCT_A)
+        headers = {"channel_id": DM, "reply_to_event": "$card2", "source_message_id": "$t1"}
+
+        def pick(verb, **kw):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = acc.local_pick(self.ws, {**headers, **kw}, verb, self.cdir, 100.0, core=CORE,
+                                    execute=self.fake.execute)
+            return rc, json.loads(out.getvalue())
+        self.assertEqual(pick(kb), (0, {"status": "say", "say": "Already using bob@work.io — nothing to change."}))
+        acc.take_tap(self.ws, "$t1", 1.0)
+        self.assertEqual(pick(ka)[1]["say"], acc.ACTED)
+        with mock.patch.object(acc, "take_tap", side_effect=OSError("disk")):
+            rc, out = pick(ka, source_message_id="$t2")
+        self.assertEqual((rc, out["say"]), (1, "I couldn't act on that tap. Nothing changed."))
+        self.assertEqual(self.identity(), ACCT_B)
+
+    def test_more_saved_accounts_than_the_menu_holds_are_counted(self):
+        cur = {"runtime": "claude", "signed_in": True, "shown": "bob@work.io", "key": "f" * 16, "local": True}
+        others = [{"key": f"{i:016x}", "label": f"u{i}@example.com", "current": False} for i in range(8)]
+        body, card = acc.menu_card(cur, others)
+        self.assertIn("2 more saved accounts are not listed here.", card["text"])
+
+
 class Identity(unittest.TestCase):
     def test_key_and_label_follow_the_desktop_rule(self):
         self.assertEqual(acc.identity(A), (key_of("acct-a"), "alice@example.com"))

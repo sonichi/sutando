@@ -28,8 +28,7 @@ from pathlib import Path
 from typing import Optional
 
 _REPO = Path(__file__).resolve().parents[3]
-if str(_REPO / "src") not in sys.path:
-    sys.path.insert(0, str(_REPO / "src"))
+sys.path[:0] = [] if str(_REPO / "src") in sys.path else [str(_REPO / "src")]
 
 from claude_account import account_digest, account_identity, keychain_service, oauth_account  # noqa: E402
 
@@ -58,9 +57,9 @@ class Unwritable(KeychainError):
 
 # ── the Keychain, through the `security` command ──────────────────────────────────────────────────
 
-def _security(args: list, stdin: Optional[str] = None, run=subprocess.run) -> subprocess.CompletedProcess:
+def _security(args: list, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
     try:
-        return run(["security", *args], input=stdin, capture_output=True, text=True, timeout=TIMEOUT_S)
+        return subprocess.run(["security", *args], input=stdin, capture_output=True, text=True, timeout=TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as e:
         raise KeychainError(type(e).__name__) from None
 
