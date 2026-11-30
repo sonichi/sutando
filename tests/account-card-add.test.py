@@ -244,6 +244,24 @@ class Add(AddBase):
                 self.left_nothing()
                 self.assertEqual([x["argv"][:2] for x in self.logins()].count(["auth", "status"]), 0)
 
+    def test_a_code_without_its_state_is_refused_before_it_reaches_the_cli(self):
+        # It fits the handoff's CODE_RE; only the code#state shape check keeps it from the CLI.
+        self.add()
+        claude = self.pids()["claude"]
+        rc, out = self.submit("good-code-without-its-state")
+        self.assertEqual((rc, out["say"]), (1, claude_add.BAD))
+        self.assertTrue(handoff.CODE_RE.fullmatch("good-code-without-its-state"))
+        self.assertTrue(self.gone(claude))
+        self.left_nothing()
+
+    def test_a_desktop_switching_the_core_keeps_the_settings_pointer(self):
+        (self.cdir / acc.CONSUMER).write_text(json.dumps(suite.live()))
+        rc, out = self.add()
+        self.assertEqual((rc, out["status"]), (0, "say"))
+        self.assertIn("Settings → Connections", out["say"])
+        self.assertEqual((self.logins(), self.launch.calls), ([], []))
+        self.assertFalse(self.signin_dir.exists() or self.staging.exists())
+
     def test_cancel_ends_the_sign_in_and_says_nothing_changed(self):
         self.add()
         pids = self.pids()
