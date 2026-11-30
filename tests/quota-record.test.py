@@ -327,8 +327,8 @@ class Writer(Base):
         rec = self.rec()
         c = self._switch_folder("acct-C")
         trusted = qa.trusted_record(rec, workspace=self.ws)
-        self.assertIsNotNone(clh.record_evidence(trusted, _t.time(), a, self.ws))
-        self.assertIsNone(clh.record_evidence(trusted, _t.time(), c, self.ws))  # never evidence for C
+        self.assertIsNotNone(clh.record_evidence(trusted, _t.time(), a))
+        self.assertIsNone(clh.record_evidence(trusted, _t.time(), c))  # never evidence for C
         projects = Path(self._tmp.name) / "projects"
         projects.mkdir()
         self.assertFalse(clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
@@ -350,6 +350,27 @@ class Writer(Base):
         projects.mkdir()
         self.assertFalse(clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
                                     launch_account=b).launch)
+
+    def _gate_unknown_next(self):
+        import core_limit_hold as clh
+        projects = Path(self._tmp.name) / "projects"
+        projects.mkdir(exist_ok=True)
+        return clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5", launch_account=None)
+
+    def test_with_the_next_account_unknown_the_gate_judges_by_the_folder(self):
+        import core_limit_hold as clh
+        clh.record_launch_account(self.ws, claude_account.account_fingerprint(self.core))
+        self.sl(_status(five=40), now=None)
+        self.rl(detail="usage limit reached")
+        self._switch_folder("acct-C")  # the next launch signs in as C, so A's 429 is not its limit
+        self.assertTrue(self._gate_unknown_next().launch)
+
+    def test_with_the_next_account_unknown_the_folders_own_429_holds(self):
+        import core_limit_hold as clh
+        clh.record_launch_account(self.ws, claude_account.account_fingerprint(self.core))
+        self.sl(_status(five=40), now=None)
+        self.rl(detail="usage limit reached")
+        self.assertFalse(self._gate_unknown_next().launch)
 
     def test_with_the_launch_account_unknown_the_folder_decides_as_before(self):
         self.sl(_status(five=40), now=None)
