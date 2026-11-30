@@ -317,6 +317,25 @@ class Writer(Base):
                               launch_account=claude_account.account_fingerprint(self.core))
         self.assertTrue(decision.launch, decision)  # the restart onto the new account is not held by A's 429
 
+    def test_the_launch_gate_sees_a_429_of_the_core_still_on_its_launch_account(self):
+        import core_limit_hold as clh
+        import time as _t
+        a = claude_account.account_fingerprint(self.core)
+        clh.record_launch_account(self.ws, a)
+        self.sl(_status(five=40), now=None)
+        self.rl(detail="usage limit reached")
+        rec = self.rec()
+        c = self._switch_folder("acct-C")
+        trusted = qa.trusted_record(rec, workspace=self.ws)
+        self.assertIsNotNone(clh.record_evidence(trusted, _t.time(), a, self.ws))
+        self.assertIsNone(clh.record_evidence(trusted, _t.time(), c, self.ws))  # never evidence for C
+        projects = Path(self._tmp.name) / "projects"
+        projects.mkdir()
+        self.assertFalse(clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
+                                    launch_account=a).launch)
+        self.assertTrue(clh.decide(self.ws, projects_dir=projects, launch_model="claude-opus-5-5",
+                                   launch_account=c).launch)  # A's hold never stops a launch onto C
+
     def test_with_the_launch_account_unknown_the_folder_decides_as_before(self):
         self.sl(_status(five=40), now=None)
         rec = self.rec()

@@ -205,10 +205,14 @@ def _record_reset(headers: dict, now: float) -> Optional[float]:
     return max(ahead) if ahead else None
 
 
-def record_evidence(payload, now: float, account: Optional[str] = None) -> Optional[Limit]:
+def record_evidence(payload, now: float, account: Optional[str] = None,
+                    workspace: Optional[Path] = None) -> Optional[Limit]:
     """A recent 429 in the proxy's record, unless the provider served since then.
     With the seat's `account` digest known, only a record labeled with it is evidence."""
-    payload = qa.record_for_account(payload, account)
+    if account and isinstance(payload, dict) and payload.get("source") == qa.STATUSLINE_SOURCE:
+        payload = payload if qa.from_statusline(payload, account) else None
+    else:
+        payload = qa.record_for_account(payload, account, workspace)
     if payload is None:
         return None
     newest = None
@@ -652,7 +656,7 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     if quota is None and not seat:
         rec = qa.read_quota_record(workspace, now)
         quota = rec.payload if rec else None
-    own = () if seat else (record_evidence(qa.trusted_record(quota), now, launch_account),
+    own = () if seat else (record_evidence(qa.trusted_record(quota, workspace=workspace), now, launch_account, workspace),
                            transcript_evidence(projects_dir, now))
     found = [lim for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
     limit = max(found, key=lambda lim: lim.at) if found else None
