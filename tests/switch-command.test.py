@@ -144,6 +144,10 @@ class Gate(Base):
         for text in (space(), space(kind="room"), discord(channel_kind="dm")):
             self.assertEqual(self.verdict(text), {"ok": False, "why": "cards"}, text)
 
+    def test_a_source_with_no_private_form_is_never_private(self):
+        self.assertFalse(sc.is_private({"source": "phone", "channel_id": "local-chat"}))
+        self.assertEqual(sc.refusal({"ok": False, "why": "cards"}, "model", "show", "/model"), "")
+
     def test_an_unknown_source_is_refused(self):
         for source in ("phone", "cron", "context-drop", ""):
             text = f"id: t\nsource: {source}\naccess_tier: owner\ntask: /model\n"
@@ -257,6 +261,31 @@ class Command(Base):
             self.assertEqual(code, 1, (kind, verb))
             self.assertIn("Nothing changed", words)
 
+    def test_a_script_that_cannot_run_or_prints_no_json_is_a_failed_answer(self):
+        def broken(argv, **kw):
+            raise OSError("no interpreter")
+        self.assertEqual(sc.ask("model", ["status"], self.ws, ROOT, broken), {"status": "failed", "why": "OSError"})
+        silent = lambda argv, **kw: mock.Mock(returncode=0, stdout="[]\n")
+        self.assertEqual(sc.ask("model", ["status"], self.ws, ROOT, silent), {"status": "failed", "why": "no answer"})
+        self.assertEqual(sc.model_words("list", {"name": "Opus", "choices": []}),
+                         "I'm using Opus. I can't read the list of models right now.")
+
+    def test_the_cli_resolves_the_workspace_and_refuses_an_unreadable_task(self):
+        task = self.ws / "task-1.txt"
+        task.write_text(telegram())
+        seen, out = [], io.StringIO()
+
+        def scripts(argv, **kw):
+            seen.append(argv[3])
+            return mock.Mock(returncode=0, stdout=json.dumps({"model": None, "name": "the default model"}) + "\n")
+        with mock.patch("workspace_default.resolve_workspace", lambda: str(self.ws)), contextlib.redirect_stdout(out):
+            self.assertEqual(sc.main(["--task-file", str(task), "model"], run=scripts), 0)
+        self.assertEqual(seen, [str(self.ws)])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = sc.main(["--task-file", str(self.ws / "gone.txt"), "--workspace", str(self.ws), "model"], run=scripts)
+        self.assertEqual(code, 2)
+        self.assertIn("unreadable", err.getvalue())
+
     def test_the_cli_prints_the_answer_and_keeps_a_cards_task_off_stdout(self):
         task = self.ws / "task-1.txt"
         task.write_text(telegram())
@@ -291,6 +320,11 @@ class Say(Base):
     def test_the_switching_line_is_the_tasks_own_answer(self):
         self.assertEqual(sc.say(self.ws, TG, "Switching…", "runtime-card:1:switching"), {"status": "posted", "event_id": ""})
         self.assertEqual(self.proactive(), [])
+
+    def test_a_message_published_but_unconfirmed_counts_as_sent(self):
+        import result_publish
+        with mock.patch.object(result_publish, "publish_text", side_effect=result_publish.PublishedUnconfirmed("x")):
+            self.assertEqual(sc.say(self.ws, TG, "words", "op"), {"status": "posted", "event_id": ""})
 
     def test_a_message_that_cannot_be_written_is_a_failed_post(self):
         (self.ws / "results").write_text("not a folder")
@@ -399,6 +433,28 @@ class ModelCardText(Base):
         rc, out = self.main("pick", "--to", DM, "--model", "sonnet")
         self.assertEqual((rc, out["status"]), (2, "refused"))
         self.assertEqual(self.launch.calls, [])
+
+    def test_pick_starts_nothing_without_choices_or_a_record(self):
+        with mock.patch.object(mc, "_raw_choices", lambda manifest=None: ""):
+            rc, out = self.main("pick", "--to", TG, "--model", "opus")
+        self.assertEqual((rc, out["say"]), (1, mc.NO_CHOICES))
+        with mock.patch.object(mc, "save_outcome", side_effect=OSError("read-only")):
+            rc, out = self.main("pick", "--to", TG, "--model", "opus")
+        self.assertEqual((rc, out["say"]), (1, mc.UNRECORDED))
+        self.assertEqual(self.launch.calls, [])
+
+    def test_a_switch_that_cannot_start_or_be_recorded_still_says_so(self):
+        self.launch.fail = OSError("no nohup")
+        real, calls = mc.save_outcome, []
+
+        def once(*a, **kw):
+            calls.append(a)
+            if len(calls) > 1:
+                raise OSError("read-only")
+            return real(*a, **kw)
+        with mock.patch.object(mc, "save_outcome", once):
+            rc, out = self.main("pick", "--to", TG, "--model", "opus")
+        self.assertEqual((rc, out["status"], len(calls)), (1, "failed", 2))
 
     def test_a_switch_that_cannot_start_says_so_and_owes_nothing(self):
         self.launch.fail = OSError("no nohup")

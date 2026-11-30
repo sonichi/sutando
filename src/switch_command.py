@@ -34,8 +34,7 @@ from typing import Optional
 
 _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parent
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
+sys.path.insert(0, str(_SRC))
 
 KINDS = ("model", "runtime", "account")
 VERBS = ("show", "list", "switch")
