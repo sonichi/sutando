@@ -1,6 +1,6 @@
 ---
 name: account-switch
-description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and a pointer to Settings to add another. Owner-only, DM-only; a sign-in code never travels as a chat message."
+description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code never travels as a chat message."
 user-invocable: true
 ---
 
@@ -28,8 +28,8 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 "isn't signed in anymore" line.
 
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code or
-token in chat. If the owner pastes one, do not use it; tell them to paste it in Settings, in the
-app's own box.
+token in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
+encrypted box (a self-run Claude core) or in Settings, in the app's own box.
 
 ## The card
 
@@ -46,7 +46,8 @@ app's own box.
   A file an earlier engine filed under the workspace id alone is read too and listed once under the
   account's current key. A button made before then never switches (that file was shared by everyone in
   the workspace, so it may hold another person now): it asks for a fresh card.
-- **Add another account.** Answers with where to sign in: Settings → Connections → the Sutando (on this
+- **Add another account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
+  Anywhere else it answers with where to sign in: Settings → Connections → the Sutando (on this
   computer) row → "Switch account". The app's sign-in terminal shows the link and takes the code in its
   own box. Then the owner asks for the card again.
 
@@ -102,6 +103,25 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   each asks to confirm, then deletes that account's Keychain item and index entry. When the item is gone
   but the list could not be updated, the answer says so, and Forget again finishes it.
 
+- **Add account… on a self-run Claude core** (`scripts/claude_add.py`, through the shared
+  `src/claude_signin_handoff.py` the claude-local adapter signs in with too). Subscription (claude.ai)
+  accounts only. The tap starts `claude auth login --claudeai` under a detached supervisor with
+  `CLAUDE_CONFIG_DIR` a new folder `<workspace>/state/claude-add/home` (0700), `BROWSER=/usr/bin/true`, stdin a
+  private FIFO, and no `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_OAUTH_*`, `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. A card ("Add account", its own id) shows "Open sign-in page", a
+  code box sealed to a public key made for this sign-in (`card_seal`), "Submit code" and "Cancel". The client
+  encrypts the pasted `code#state`; the gateway keeps only that ciphertext (`card_input`, `card_click.input_ref`);
+  the card opens it once and writes it to the sign-in's stdin. A value that is missing or not sealed for this
+  sign-in is dropped unread and ends it. On exit 0, `claude auth status --json` in that folder must say
+  claude.ai; then `claude_signins.adopt` saves the folder's Keychain item as that account's saved sign-in
+  (replacing a saved copy of the same account; the account the core is already on is not added again,
+  since every card refreshes its saved copy from the core's folder), the folder's item is deleted and the folder removed. The
+  code card becomes "Added <label>. It's saved and not in use yet." and a fresh account card follows; adding
+  never switches. A refused code, Cancel, or the 600 s wait (told by a detached `add-watch`) ends the sign-in by
+  its recorded pid and start time, deletes the key, the folder's item and the folder, and the card says nothing
+  changed in the core; whatever a crash leaves is swept on the next card or tap. One add at a time; refused
+  while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
+  `.credentials.json` are never read or written by an add.
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action
   of `reply` items (agent_panel v1; no client needs v2 for it). Saved accounts are not repeated as buttons; "Add another
   account" is also a button, for a client that draws no row menus. On the quota card (`--retry`) the
@@ -140,7 +160,8 @@ holds; a tap on the account already in use changes nothing; a second switch whil
 refused. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
-(`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core.
+(`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
+on a self-run Claude core (above).
 
 A "Use" tap answers at once ("Switching the core to X. It restarts once this turn has finished…") and
 starts `account_card.py switch` detached, in its own session, because the core restarts. `switch`:

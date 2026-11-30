@@ -6,6 +6,7 @@
     python3 account_card.py [--workspace WS] reply --task-file PATH
     python3 account_card.py [--workspace WS] switch --room ROOM --key KEY --attempt ID
     python3 account_card.py [--workspace WS] await-core --room ROOM --key KEY --nonce NONCE
+    python3 account_card.py [--workspace WS] add-watch --room ROOM --nonce NONCE --event EVENT
     python3 account_card.py [--workspace WS] status
 
 `post` sends the card to the owner's checked DM and records it (src/issued_cards.py), so only the
@@ -45,9 +46,13 @@ Running sessions pick it up on their next request. While the worker pool's accou
 idle workers (no `adopts` in it), "Use" is held; otherwise its move is started as after a desktop switch.
 A folder with a `.credentials.json`, or with no Claude Code Keychain item, is refused, untouched.
 
-"Add another account" never signs in from chat: it points the owner to Settings → Connections →
-the Sutando core's row → "Switch account", where the sign-in terminal takes the code in the app's
-own box. A sign-in code or token never goes in a message, a card or a log.
+"Add another account" never signs in from chat. On a self-run Claude core it starts Claude Code's
+sign-in in a new folder of its own (claude_add.py): a card shows its page and a code box sealed to a key
+made for that one sign-in, the gateway keeps only ciphertext, and the new account is saved beside the
+others, never put in use (`add-watch`, detached, tells the owner when the sign-in ends unfinished).
+Anywhere else it points the owner to Settings → Connections → the Sutando core's row → "Switch
+account", where the sign-in terminal takes the code in the app's own box. A sign-in code or token
+never goes in a message, a card or a log.
 
 A "Use" pick answers "switching" at once and starts `switch` detached, because the core restarts.
 It comes from any client the owner uses (the desktop app, the web, a phone): it carries only the
@@ -92,6 +97,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import claude_add  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
@@ -784,6 +790,11 @@ def offered_keys(ws: Path, event_id: str) -> list:
 
 
 def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subprocess.run, codex_read=None) -> int:
+    return _emit(*post_menu(ws, args, core=core, execute=execute, now=now, run=run, codex_read=codex_read))
+
+
+def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=subprocess.run, codex_read=None) -> tuple:
+    """(what `post` prints, its exit code): the card built, then printed or posted and recorded."""
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
@@ -799,6 +810,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
     elif cdir is not None:
         # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
+        claude_add.sweep(ws, cdir, _log(ws))
         got = signins.save_current(ws, cdir)
         every = signins.saved(ws, cdir, got["current"])
         note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS) if w)
@@ -811,18 +823,18 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
         body, card = menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "",
                                retry=args.retry, names=shown_names(every))
     except ac.CardError as e:
-        return _emit({"status": "failed", "why": str(e)}, 1)
+        return {"status": "failed", "why": str(e)}, 1
     if args.print:
-        return _emit({"body": body, "card": card, "handler": HANDLER})
+        return {"body": body, "card": card, "handler": HANDLER}, 0
     room = args.room
     if not room:
         try:
             core = core if core is not None else _core(ws)
             room = _owner_dm(ws, core)
         except Exception as e:  # noqa: BLE001 - no core lane: named, nothing posted
-            return _emit({"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1)
+            return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
         if not room:
-            return _emit({"status": "failed", "why": "the owner's DM is not known"}, 1)
+            return {"status": "failed", "why": "the owner's DM is not known"}, 1
     in_use, listed_others, _ = listed(cur, others, args.signed_out)
     shown = [s["key"] for s in listed_others]
     tag = hashlib.sha256(",".join(shown).encode()).hexdigest()[:12]
@@ -837,7 +849,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
                           + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "")
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
-    return _emit(out, 0 if out["status"] == "posted" else 1)
+    return out, 0 if out["status"] == "posted" else 1
 
 
 # ── a tap ─────────────────────────────────────────────────────────────────────────────────────────
@@ -873,7 +885,7 @@ def release_tap(ws: Path, tap: str) -> None:
         pass
 
 
-def audit(ws: Path, headers: dict, key: str, outcome: str, now: float) -> None:
+def audit(ws: Path, headers: dict, key: str, outcome: str, now: float, action: str = "switch_account") -> None:
     """One line in the owner-action audit for a "Use" tap: ids and the outcome, never an address or
     message text. A line that cannot be written stops nothing (the cards are the record)."""
     try:
@@ -881,7 +893,7 @@ def audit(ws: Path, headers: dict, key: str, outcome: str, now: float) -> None:
     except ImportError:
         return
     recovery.audit(ws, {"at": int(now), "card": CARD_ID, "event": str(headers.get("reply_to_event") or ""),
-                        "tap": str(headers.get("source_message_id") or ""), "action_id": f"switch_account:{key}",
+                        "tap": str(headers.get("source_message_id") or ""), "action_id": f"{action}:{key}",
                         "outcome": outcome, "sender": str(headers.get("user_id") or ""),
                         "room": str(headers.get("channel_id") or "")})
 
@@ -985,6 +997,12 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     event = str(headers.get("reply_to_event") or "")
     if verdict.command.target != TARGET:
         return _emit({"status": "refused", "say": GONE}, 2)
+    if runtime() != "codex":
+        cdir = claude_core_dir()
+        if cdir is not None and not core_consumer(cdir):
+            claude_add.sweep(ws, cdir, _log(ws))
+            if verb == ADD or ADD_VERB_RE.fullmatch(verb):
+                return add_reply(ws, headers, verb, cdir, core=core, execute=execute, popen=popen, now=now, run=run)
     if verb == ADD:
         words = (f"Adding an account needs the computer that runs the core. There, open {SETTINGS} "
                  "Then ask me for the account card again.")
@@ -1100,6 +1118,141 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
     out = {"status": "done" if ok else "refused", "say": words}
     out.update({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})
     return _emit(out, 0 if ok else 1)
+
+
+# ── a self-run Claude core's "Add account…" (claude_add.py) ──────────────────────────────────────
+
+ADD_CARD_ID = "core-account-add"
+ADD_VERB_RE = re.compile(r"(code|cancel)\.([0-9a-f]{16})")
+SUBMIT_WORDS, CANCEL_WORDS = "Submit code", "Cancel"
+SIGN_IN_TEXT = ("Open the sign-in page and sign in with the Claude account you want to add. Then paste the code it "
+                "shows into the box below and tap Submit code. The box is encrypted: only this core can read the "
+                "code, and it never appears in the chat. The code works once. Adding an account doesn't switch the "
+                "core.")
+# What a client that cannot draw the card shows: never an invitation to send the code as text.
+SIGN_IN_FALLBACK = "Sign in on the computer that runs the core: this app can't send a sign-in code encrypted."
+NOT_SHOWN = "I couldn't show the sign-in card, so I ended the sign-in. Nothing changed."
+ALREADY_ENDED = "That sign-in already ended. Nothing changed in the core."
+
+
+def _log(ws: Path):
+    """A line-writer to the card's log; it never raises and is never given a code or token."""
+    def log(*parts) -> None:
+        try:
+            path = ws / "logs" / "account-card.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(str(p) for p in parts)}\n")
+        except OSError:
+            pass
+    return log
+
+
+def add_card(state: str, status: str, words: str) -> tuple:
+    """The add's outcome, under the code card's own id so it takes that card's place."""
+    return ac.build(ADD_CARD_ID, state, title="Add account", avatar_=ac.avatar(initial="A"), status=status,
+                    text=words, body=words)
+
+
+def code_card(link: str, nonce: str, seal: dict, expires_at: float) -> tuple:
+    return ac.build(ADD_CARD_ID, "pending", title="Add account", avatar_=ac.avatar(initial="A"),
+                    body=SIGN_IN_FALLBACK, text=SIGN_IN_TEXT, expires_at_ms=int(expires_at * 1000),
+                    input_={"name": claude_add.CODE_INPUT, "label": "Sign-in code",
+                            "hint": "The code the sign-in page shows",
+                            "pattern": "^(?:%s)$" % claude_add.CODE_WORDS, "seal": seal},
+                    buttons=[ac.button("Open sign-in page", "url", url=link),
+                             ac.button(SUBMIT_WORDS, "reply", style="primary", reply=SUBMIT_WORDS, uses_input=True,
+                                       command=ac.reply(KIND, TARGET, f"code.{nonce}")),
+                             ac.button(CANCEL_WORDS, "reply", style="secondary", reply=CANCEL_WORDS,
+                                       command=ac.reply(KIND, TARGET, f"cancel.{nonce}"))])
+
+
+def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, execute=None, popen=subprocess.Popen,
+              now=time.time, run=subprocess.run) -> int:
+    """"Add account…", "Submit code" or "Cancel" on a self-run Claude core: a new sign-in saved, never used."""
+    room, event, t = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or ""), now()
+    log = _log(ws)
+    if verb == ADD:
+        try:
+            got = claude_add.begin(ws, cdir, log=log)
+        except claude_add.Refused as e:
+            audit(ws, headers, "-", "refused", t, action="add_account")
+            body, card = notice_card("error", "Not started", str(e))
+            tap = str(headers.get("source_message_id") or "")
+            posted = _post(ws, room, body, card, f"account-card:add:{ac.send_key(room, tap, now)}", reply_to=event,
+                           core=core or None, execute=execute)
+            return _emit({"status": "refused", "say": str(e), **_where(posted)}, 1)
+        nonce = got["nonce"]
+        try:
+            body, card = code_card(got["link"], nonce, got["seal"], t + claude_add.handoff.LOGIN_WAIT_S)
+            posted = _post(ws, room, body, card, f"account-card:add:{nonce}", reply_to=event, core=core or None,
+                           execute=execute)
+        except ac.CardError as e:
+            posted = {"status": "failed", "why": str(e)}
+        if not posted.get("event_id") or posted.get("why"):
+            claude_add.end(ws, cdir, nonce, log)
+            audit(ws, headers, "-", "failed", t, action="add_account")
+            return _emit({"status": "failed", "say": NOT_SHOWN, "why": posted.get("why", "")}, 1)
+        try:
+            start_add_watch(ws, room, nonce, posted["event_id"], popen)
+        except OSError as e:
+            log(f"add: no watch on the sign-in ({type(e).__name__}); the next card cleans it up")
+        audit(ws, headers, "-", "started", t, action="add_account")
+        return _emit({"status": "started", "say": SIGN_IN_TEXT, "event_id": posted["event_id"]})
+    kind, nonce = ADD_VERB_RE.fullmatch(verb).groups()
+    op = f"account-card:add-outcome:{nonce}"
+    if kind == "cancel":
+        if not claude_add.end(ws, cdir, nonce, log):
+            audit(ws, headers, "-", "refused:ended", t, action="add_account")
+            body, card = notice_card("info", "Ended", ALREADY_ENDED)
+            posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
+            return _emit({"status": "say", "say": ALREADY_ENDED, **_where(posted)})
+        audit(ws, headers, "-", "cancelled", t, action="add_account")
+        body, card = add_card("expired", "Cancelled", claude_add.CANCELLED)
+        posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "done", "say": claude_add.CANCELLED, **_where(posted)})
+    got = claude_add.give(ws, cdir, nonce, ac.card_click(headers) or {}, log=log)
+    audit(ws, headers, got.get("key") or "-", got["outcome"], t, action="add_account")
+    if got["outcome"] == "stale":
+        body, card = notice_card("error", "Not used", got["words"])
+        posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "refused", "say": got["words"], **_where(posted)}, 1)
+    added = got["outcome"] == "added"
+    body, card = add_card("done" if added else "error", "Added" if added else "Not added", got["words"])
+    posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+    out = {"status": "done" if added else "refused", "say": got["words"], **_where(posted)}
+    if added:
+        menu, _ = post_menu(ws, argparse.Namespace(room=room, reply_to="", print=False, signed_out=False, lead="",
+                                                  retry=False), core=core or None, execute=execute, now=now, run=run)
+        out["menu"] = {k: menu[k] for k in ("status", "event_id", "why") if k in menu}
+    return _emit(out, 0 if added else 1)
+
+
+def _where(posted: dict) -> dict:
+    return {"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")}
+
+
+def start_add_watch(ws: Path, room: str, nonce: str, event: str, popen=subprocess.Popen) -> int:
+    """Start `add-watch` in a session of its own: it tells the owner when the sign-in ends unfinished."""
+    log = ws / "logs" / "account-card.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    argv = ["nohup", sys.executable, str(Path(__file__).resolve()), "--workspace", str(ws), "add-watch",
+            "--room", room, "--nonce", nonce, "--event", event]
+    with open(log, "ab") as fh:
+        proc = popen(argv, cwd=str(ws), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    return int(proc.pid)
+
+
+def cmd_add_watch(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time) -> int:
+    cdir = claude_core_dir()
+    got = claude_add.watch(ws, cdir, args.nonce, sleep=sleep, clock=clock, log=_log(ws))
+    if got["outcome"] == "gone":
+        return _emit({"status": "gone"})
+    body, card = add_card("expired", "Ended", got["words"])
+    posted = _post(ws, args.room, body, card, f"account-card:add-outcome:{args.nonce}", reply_to=args.event,
+                   core=core, execute=execute)
+    return _emit({"status": got["outcome"], "say": got["words"], **_where(posted)})
 
 
 # ── a Claude core's pick, switched by the desktop ─────────────────────────────────────────────────
@@ -1507,6 +1660,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     a.add_argument("--room", required=True)
     a.add_argument("--key", required=True)
     a.add_argument("--nonce", required=True)
+    aw = sub.add_parser("add-watch")
+    aw.add_argument("--room", required=True)
+    aw.add_argument("--nonce", required=True)
+    aw.add_argument("--event", required=True)
     sub.add_parser("status")
     args = p.parse_args(argv)
     if args.workspace:
@@ -1526,6 +1683,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         if not KEY_RE.fullmatch(args.key) or not NONCE_RE.fullmatch(args.nonce):
             return _emit({"status": "refused", "why": "that is not a request this card made"}, 2)
         return cmd_await_core(ws, args, core=core, execute=execute, sleep=sleep, clock=clock, popen=popen)
+    if args.cmd == "add-watch":
+        if not re.fullmatch(r"[0-9a-f]{16}", args.nonce):
+            return _emit({"status": "refused", "why": "that is not a sign-in this card started"}, 2)
+        return cmd_add_watch(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None

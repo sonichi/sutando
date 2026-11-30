@@ -18,6 +18,10 @@ the token and a sign-in made elsewhere look the same, and no non-secret fact tel
 may replace a saved copy with it by an explicit tap ("Replace", bound to the fingerprint the card showed),
 and may always switch away from it; the card says it was not kept.
 
+An account added from the card (claude_add.py) is signed in in a folder of its own; `adopt` saves that
+folder's sign-in as its account's saved one (replacing a saved copy: it is known to be the owner's new
+sign-in) and `drop_staging` deletes that folder's item and the folder. Neither reads the core's folder.
+
 Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
 `security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
@@ -395,6 +399,70 @@ def _undo(service: str, account: str, before: str, words: str) -> str:
     except KeychainError:
         return words + " The previous sign-in could not be put back; ask me for the account card to check."
     return words + " Nothing changed."
+
+
+def busy(ws: Path) -> bool:
+    """Whether a save, switch or forget holds the saved sign-ins' lock right now."""
+    from file_lock import try_lock_fd, unlock_fd
+    path = ws.joinpath(*LOCK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if try_lock_fd(fd):
+            unlock_fd(fd)
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+# ── an account added in a folder of its own ───────────────────────────────────────────────────────
+
+class NotAdded(Exception):
+    """The new sign-in could not be saved; the words name no secret."""
+
+
+def staging_service(staging: Path, cdir: Optional[Path]) -> str:
+    """The staging folder's Keychain service, only when it is not the core folder's (nor the same folder)."""
+    service = keychain_service(str(staging))
+    if not service or (cdir is not None and (service == keychain_service(str(cdir))
+                                             or os.path.realpath(staging) == os.path.realpath(cdir))):
+        raise NotAdded("the new sign-in's folder is the core's own")
+    return service
+
+
+def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
+    """{key, label, replaced}: the sign-in Claude Code made in `staging` saved as that account's saved
+    sign-in, replacing a saved copy for the same account (its provenance is known: the owner just made
+    it). Reads only the staging folder's own item and `.claude.json`; the core's are never touched."""
+    service = staging_service(staging, cdir)
+    acct = _identity(oauth_account(str(staging)))
+    key = account_digest(acct)
+    if not key:
+        raise NotAdded("the new sign-in names no account")
+    oauth = _oauth_of(_read(service))
+    if oauth is None:
+        raise NotAdded("the new sign-in is not in the Keychain")
+    with _locked(ws):
+        accounts = _index(ws)
+        if _owner(accounts, _fp(oauth)) not in (None, key):
+            raise NotAdded("that sign-in is saved for another account")
+        replaced = key in accounts
+        _keep(ws, accounts, key, acct, oauth)
+    return {"key": key, "label": label_of(acct), "replaced": replaced}
+
+
+def drop_staging(staging: Path, cdir: Optional[Path] = None) -> None:
+    """Delete the staging folder's Keychain item(s) and the folder itself; never the core's."""
+    import shutil
+    service = staging_service(staging, cdir)
+    for _ in range(8):
+        r = _security(["delete-generic-password", "-s", service])
+        if r.returncode == NOT_FOUND:
+            break
+        if r.returncode != 0:
+            raise KeychainError(f"security exited {r.returncode}")
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
