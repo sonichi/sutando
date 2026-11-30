@@ -1226,6 +1226,18 @@ class InUse(Base):
         _, card = mc.menu_card(got["model"], mc.choices())
         self.assertEqual({b["style"] for b in card["buttons"]}, {"secondary"})
 
+    def test_a_recorded_1m_pick_is_not_named_while_the_session_runs_the_standard_context(self):
+        self.choose(SHIPPED + ";sonnet=Sonnet")
+        self.using("sonnet[1m]")
+        self.configured("sonnet[1m]")
+        self.reported("claude-sonnet-5", shown="Sonnet 5")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"], got["source"]), ("sonnet", "Sonnet", "session"))
+        _, card = mc.menu_card(got["model"], mc.choices())
+        self.assertEqual([b["label"] for b in card["buttons"] if b["style"] == "primary"], ["Sonnet"])
+        self.reported("claude-sonnet-5", shown="Sonnet 5 (1M context)")
+        self.assertEqual(mc.current_model(self.ws)["model"], "sonnet[1m]", "matching context keeps the pick")
+
     def test_a_listed_full_id_is_never_taken_for_another_version_of_its_family(self):
         self.choose("claude-sonnet-4-5=Sonnet 4.5;claude-sonnet-5=Sonnet 5;opus=Opus")
         self.using("opus")

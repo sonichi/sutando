@@ -252,7 +252,11 @@ def _claude_in_use(ws: Path, switched: Optional[str], source: Optional[str]) -> 
     choice (or the plain name) of the model the core runs."""
     seen = core_session_model.in_use(ws)
     running = seen["model"]
-    if not running or running == switched or (switched != "default" and core_session_model.same(switched, running)):
+    # Against the session's own report, the pick stands only at the context size the session runs.
+    sized = seen["source"] != core_session_model.SESSION \
+        or core_session_model.tagged(switched) == core_session_model.tagged(running)
+    if not running or running == switched \
+            or (switched != "default" and sized and core_session_model.same(switched, running)):
         return switched, source
     if switched == "default" and seen["source"] == core_session_model.SESSION \
             and core_session_model.launch_model(ws) in (None, "default"):
