@@ -433,6 +433,21 @@ class LaunchAccount(Workspace):
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
             self.assertEqual(self.line(self.core, self.CORE_ENV), self.new)
 
+    def test_a_launch_replacing_the_record_mid_check_never_pairs_two_runs(self):
+        """A launch on B rewrites the record while the folder is read: the pair stays one snapshot's."""
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        real = self.clh.account_fingerprint
+
+        def read_while_relaunched(folder):
+            self.clh.record_launch_account(self.ws, self.b)
+            return real(folder)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core}), \
+                mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
+            change = self.clh.session_account_change(self.ws, self.CORE_ENV)
+        self.assertEqual(change, (self.a, self.b))
+
     def test_a_core_launch_whose_account_is_unread_replaces_the_last_runs(self):
         self.clh.record_launch_account(self.ws, self.a)
         self.clh.record_launch_account(self.ws, None)
