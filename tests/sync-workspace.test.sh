@@ -1804,6 +1804,11 @@ case "$t39_rc:$t39_out" in 0:*) echo "  FAIL: run reported success: $t39_out"; f
   *) echo "  FAIL: no rollback-failure message: $t39_out"; fail=$((fail+1)) ;; esac
 assert_eq "the unsaved local edit is not reset away" "$t39_grow" "$(git hash-object "$T39_A/notes/grow.bin")"
 assert_eq "nothing is pushed after an unfinished rollback" "$t39_tip" "$(git --git-dir="$T39_VAULT" rev-parse "$T39_BR")"
+# The next ordinary run (copy works again) must finish the rollback, not publish the refused merge.
+env "${t39_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T39_VAULT" >/dev/null 2>&1 || true
+assert_eq "the next run does not publish the refused peer deletion" "present" \
+  "$(git --git-dir="$T39_VAULT" cat-file -e "$T39_BR:notes/n1.md" 2>/dev/null && echo present || echo gone)"
+assert_eq "the local edit survives the finished rollback" "$t39_grow" "$(git hash-object "$T39_A/notes/grow.bin")"
 
 # ============================================================================
 echo
@@ -1929,6 +1934,26 @@ echo small > "$T_A/notes/grow.bin"; SYNC_MODE=(--push-only); _sync_a
 head -c 2097152 /dev/urandom > "$T_A/notes/grow.bin"
 _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
 assert_eq "one owner alert across two ticks" "1" "$(ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true)"
+
+echo
+echo "==== Test 46: size alerts in one tick each arrive, and a failed queue write is retried (#5107) ===="
+T46_REPO="$TEST_ROOT/t46-repo"; cp -R "$T31_REPO" "$T46_REPO"
+cat > "$T46_REPO/src/result_publish.py" <<'PY'
+import os, sys
+if os.environ.get("T46_PUBLISH_FAIL"):
+    sys.exit(1)
+open(sys.argv[1], "w").write(sys.stdin.read())
+PY
+_two_hosts t46 "$T46_REPO"
+echo s > "$T_A/notes/g1.bin"; echo s > "$T_A/notes/g2.bin"; echo s > "$T_A/notes/g3.bin"
+SYNC_MODE=(--push-only); _sync_a
+head -c 2097152 /dev/urandom > "$T_A/notes/g1.bin"; head -c 2097152 /dev/urandom > "$T_A/notes/g2.bin"
+_sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "two files over the cap in one tick give two alerts" "2" "$(ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true)"
+head -c 2097152 /dev/urandom > "$T_A/notes/g3.bin"
+_sync_a SUTANDO_SYNC_MAX_FILE_MB=1 T46_PUBLISH_FAIL=1
+_sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+assert_eq "an alert whose queue write failed is sent on the next tick" "3" "$(ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true)"
 
 # ============================================================================
 echo

@@ -1058,17 +1058,24 @@ _record_push_result() {
     [ "$_n" -eq "$_limit" ] || return 0
     _msg="Workspace backup has failed to push $_n times in a row, so nothing new reaches your vault. Details: $LOG. Retry: bash $REPO_DIR/scripts/sync-workspace.sh --push-only"
     log "_record_push_result: alerting owner after $_n consecutive push failures"
-    _alert_owner "$_msg"
+    _alert_owner "$_msg" || true
     return 0
 }
 
+ALERT_SEQ=0
+# Fails when the alert could not be queued. Each alert gets its own result name.
 _alert_owner() {
+    local _ts _rc=0
     color_warn "sync-workspace: $1"
     mkdir -p "$WORKSPACE_DIR/results" 2>/dev/null || true
+    ALERT_SEQ=$((ALERT_SEQ + 1))
+    _ts=$(( $(date +%s) * 1000 + ALERT_SEQ ))
+    while [ -e "$WORKSPACE_DIR/results/proactive-$_ts.txt" ]; do _ts=$((_ts + 1)); done
     printf '%s\n' "$1" | python3 "$REPO_DIR/src/result_publish.py" \
-        "$WORKSPACE_DIR/results/proactive-$(date +%s)000.txt" >/dev/null 2>&1 \
-        || log "_alert_owner: could not queue the owner alert"
+        "$WORKSPACE_DIR/results/proactive-$_ts.txt" >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 0 ] || log "_alert_owner: could not queue the owner alert"
     bash "$REPO_DIR/src/macos-notify.sh" "$1" "Sutando sync" >/dev/null 2>&1 || true
+    return "$_rc"
 }
 
 # A tracked file that grows past the cap silently stops syncing; tell the owner once per path.
@@ -1076,8 +1083,9 @@ _alert_tracked_oversize() {
     local _seen
     _seen="$(git rev-parse --git-dir)/sutando-size-alerted"
     grep -Fxq -- "$1" "$_seen" 2>/dev/null && return 0
-    printf '%s\n' "$1" >> "$_seen"
-    _alert_owner "Workspace backup stopped syncing '$1': it grew past ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB. The vault keeps its last version and the file stays on disk."
+    _alert_owner "Workspace backup stopped syncing '$1': it grew past ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB. The vault keeps its last version and the file stays on disk." \
+        && printf '%s\n' "$1" >> "$_seen"
+    return 0
 }
 
 # Mass-deletion tripwire (carried over from sync-memory.sh), counted against $1 (default HEAD).
@@ -1606,11 +1614,30 @@ _reset_keeping_local_edits() {
     rm -rf "$_keep" "$_list"
 }
 
+_rollback_marker() { echo "$(git rev-parse --git-dir)/sutando-rollback-pending"; }
+
+# A run that stopped between the merge and its rollback leaves HEAD on a refused merge.
+# Finish that rollback before anything else, or stop: nothing may publish that HEAD.
+_finish_pending_rollback() {
+    local _m _sha
+    _m="$(_rollback_marker)"
+    [ -f "$_m" ] || return 0
+    _sha="$(tr -d '[:space:]' < "$_m")"
+    git cat-file -e "${_sha}^{commit}" 2>/dev/null \
+        || die "an earlier pull did not finish its rollback, and its pre-pull commit '$_sha' is gone; fix by hand, then remove $_m"
+    _reset_keeping_local_edits "$_sha" \
+        || die "an earlier pull did not finish its rollback to $_sha, and it still cannot; nothing pushed"
+    rm -f "$_m"
+    log "_finish_pending_rollback: finished the rollback to $_sha left by an earlier run"
+    color_warn "sync-workspace: finished an earlier pull's rollback to $_sha before syncing"
+}
+
 _pull_only_impl() {
     cd "$WORKSPACE_DIR" || die "pull-only: cannot cd to $WORKSPACE_DIR"
     [ -d ".git" ] || die "pull-only: $WORKSPACE_DIR is not a git repo; run --init first"
 
     _assert_sync_initialized "pull-only"
+    _finish_pending_rollback
 
     # Rescue this host's anchor BEFORE any peer deletion can merge in (#2567).
     _migrate_flat_anchor
@@ -1667,6 +1694,10 @@ _pull_only_impl() {
     local pre_pull_sha pre_pull_count
     pre_pull_sha="$(git rev-parse HEAD 2>/dev/null || echo "")"
     pre_pull_count="$(git ls-files | wc -l | tr -d ' ')"
+    # Cleared only when the pull ends cleanly or its rollback finishes; see _finish_pending_rollback.
+    if [ -n "$pre_pull_sha" ]; then
+        echo "$pre_pull_sha" > "$(_rollback_marker)" || die "pull-only: cannot record the pre-pull state; nothing merged"
+    fi
 
     # Sort peer branches by last-push time, oldest first (per design)
     local peers
@@ -1751,10 +1782,12 @@ _pull_only_impl() {
             # Stop the whole run: pushing an unfinished rollback would publish the refused merge.
             die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(git rev-parse --git-dir)/sutando-rollback-keep.*; nothing pushed"
         fi
+        rm -f "$(_rollback_marker)"
         echo "sync-workspace: REFUSING pull — peer $tripped_reason. Reset to pre-pull state. Set SUTANDO_FORCE_SYNC=1 to override." >&2
         return 1
     fi
 
+    rm -f "$(_rollback_marker)"
     echo "sync-workspace: pull-only complete (merged $merged peer branches)"
     return 0
 }
@@ -1772,6 +1805,7 @@ _push_only_impl() {
     [ -d ".git" ] || die "push-only: $WORKSPACE_DIR is not a git repo; run --init first"
 
     _assert_sync_initialized "push-only"
+    _finish_pending_rollback
 
     if [ "$DRY_RUN" = "1" ]; then
         echo "DRY-RUN: would stage + commit + push to refs/heads/host/$(_host_ws_segment)" >&2
