@@ -242,6 +242,18 @@ def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=No
     return (CONTINUE_AFTER_ACCOUNT_CHANGE, key) if key else (None, None)
 
 
+def still_stopped(styled) -> bool:
+    """The pane, read again right before the send, still waits on the limit at an empty composer or
+    shows the CLI's stopped-continue line at one."""
+    return bool(styled) and (limit_holds(styled, CLAUDE) or stopped_by_sign_in(styled, CLAUDE))
+
+
+def continue_typed(styled) -> bool:
+    """The composer holds exactly the continue this monitor typed, its Enter not yet taken."""
+    line = _pg_prompt_line(styled, CLAUDE) if styled else None
+    return line is not None and (line.text or "").strip() == CONTINUE_AFTER_ACCOUNT_CHANGE[0]
+
+
 def typed_episode(prev_at, prev_episode, now):
     """The episode a typed answer at `now` belongs to: the previous one's when it was typed
     within TYPED_EPISODE_GAP_S, else a new episode named by `now`."""
@@ -1494,12 +1506,20 @@ def main():
         if rkey and send_keys(a.socket, a.session, rkey):
             resumed_at = time.time()
             last_answered = {"kind": "signed-in", "key": rkey, "at": resumed_at}
+        if not (attempted or rkey or a.seat) and a.auto_answer and core_limit_hold.enter_owed(workspace):
+            core_limit_hold.owe_enter(workspace, None, False)  # one retry only, onto the line it typed
+            if continue_typed(capture_styled(a.socket, a.session)) and send_keys(a.socket, a.session, "Enter"):
+                last_answered = {"kind": "account-continue", "key": "Enter", "at": time.time()}
         ckey, cto = (None, None) if attempted or rkey else account_continue_step(
             workspace, styled_pane, runtime, a.seat, a.auto_answer)
-        if ckey and send_keys(a.socket, a.session, ckey):
-            last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
-        elif ckey:
+        if ckey and not still_stopped(capture_styled(a.socket, a.session)):
+            core_limit_hold.release_account_continue(workspace, cto)  # the pane moved since the capture
+        elif ckey and not send_keys(a.socket, a.session, ckey[:1]):
             core_limit_hold.release_account_continue(workspace, cto)
+        elif ckey:
+            if not send_keys(a.socket, a.session, "Enter"):
+                core_limit_hold.owe_enter(workspace, cto, True)
+            last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)

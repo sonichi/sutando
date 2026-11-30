@@ -820,8 +820,7 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
     the account read now differs from the last one seen. A folder seen for the first time counts as
     switched when `launched` (the session's launch account) differs from it. None when unread."""
     import fcntl
-    account = account_fingerprint(str(folder)) if folder else None
-    if not account:
+    if not folder:
         return None
     now = time.time() if now is None else now
     fk = _folder_key(folder)
@@ -830,6 +829,10 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
         lock.parent.mkdir(parents=True, exist_ok=True)
         with open(lock, "a+b") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
+            # Read under the lock: an account read before it could record a switch back that never was.
+            account = account_fingerprint(str(folder))
+            if not account:
+                return None
             try:
                 data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -887,6 +890,26 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
     except (OSError, ValueError):
         return None
     return key
+
+
+def owe_enter(workspace: Path, key: Optional[str], owed: bool) -> None:
+    """Mark the claim for `key` (any claim when None) as typed with its Enter not taken, or clear
+    that. Never raises."""
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        if isinstance(done, dict) and done.get("key") and (key is None or done.get("key") == key):
+            write_status(ACCOUNT_CONTINUE_FILE, {**done, "enter_owed": owed}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+
+
+def enter_owed(workspace: Path) -> bool:
+    """Whether the core's continue was typed and its Enter failed (owe_enter)."""
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(done, dict) and done.get("enter_owed") is True
 
 
 def release_account_continue(workspace: Path, key: str) -> None:
