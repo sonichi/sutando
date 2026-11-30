@@ -50,7 +50,6 @@ IDLE = f"{DONE}{RULE}❯ \n{RULE}{FOOTER}"
 WORKING = f"● Reading the task.\n✳ Thinking… (12s · esc to interrupt)\n{RULE}❯ \n{RULE}{FOOTER}"
 DRAFT = (f"{DONE}  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n"
          f"{RULE}❯ half a thought\n{RULE}{FOOTER}")
-TYPED = f"{DONE}{RULE}❯ continue\n{RULE}{FOOTER}"
 MENU = (REPO / "tests" / "fixtures" / "core_recovery" / "seat-rate-limit-options.txt").read_text()
 ACCOUNTS = {"A": "uuid-aaaa-1111", "B": "uuid-bbbb-2222", "C": "uuid-cccc-3333"}
 
@@ -77,7 +76,7 @@ class CoreContinue(unittest.TestCase):
         self.sign_in("A")
         clh.record_launch_account(self.ws, clh.account_fingerprint(str(self.cfg)))  # the core launched on A
         self.out = str(self.ws / "state" / "core-supervisor.json")
-        self.typed, self.send_ok, self.enter_ok, self.restarts = [], True, True, []
+        self.typed, self.calls, self.outcome, self.live, self.restarts = [], [], None, None, []
         real = subprocess.Popen
 
         def popen(cmd, **kw):
@@ -94,11 +93,29 @@ class CoreContinue(unittest.TestCase):
             {"oauthAccount": {"accountUuid": ACCOUNTS[which], "emailAddress": f"{which}@example.test",
                               "organizationUuid": f"org-{which}"}}))
 
-    def send(self, socket, session, key):
-        self.typed.append(key)
-        return self.enter_ok if key == "Enter" else self.send_ok
+    def deliver(self, line, session, runtime, socket_path=None, refuse_if_pending=False, require_stopped=False,
+                **kw):
+        """The guarded sender: its flags recorded; by default its own checks on the live pane (the real
+        pane_gate readers), else the outcome a test set."""
+        self.calls.append((line, refuse_if_pending, require_stopped))
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        code = self.outcome
+        if code is None:
+            line_now = pane_gate.prompt_line(self.live, pane_gate.CLAUDE) if self.live else None
+            if line_now is None or line_now.text:
+                code = 5
+            elif not (pane_gate.limit_holds(self.live, pane_gate.CLAUDE)
+                      or pane_gate.stopped_by_sign_in(self.live, pane_gate.CLAUDE)):
+                code = 8
+            else:
+                code = 0
+        if code == 0:
+            self.typed.append(line)
+        return pane_gate.Outcome(pane_gate.EXIT_STATUS.get(code, "failed"), code, "")
 
-    def tick(self, pane, extra=()):
+    def tick(self, pane, extra=(), live=None):
+        self.live = pane if live is None else live
         argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", SESSION,
                 "--out", self.out, "--once", "--stable", "1", "--no-chat-escalation", "--quota-card-script=", *extra]
         with mock.patch.object(M, "capture_styled", lambda s, sess: pane), \
@@ -106,26 +123,17 @@ class CoreContinue(unittest.TestCase):
                 mock.patch.object(M, "gateway_alive", lambda *a: True), \
                 mock.patch.object(M, "_ensure_tmux_on_path", lambda: None), \
                 mock.patch.object(M, "session_runtime", lambda *a: "claude"), \
-                mock.patch.object(M, "send_keys", side_effect=self.send), \
-                mock.patch.object(sys, "argv", argv):
-            M.main()
-
-    def tick_raw(self):
-        """One tick with the capture the caller patched."""
-        argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", SESSION,
-                "--out", self.out, "--once", "--stable", "1", "--no-chat-escalation", "--quota-card-script="]
-        with mock.patch.object(M, "_load_runtime_health", lambda: _RH()), \
-                mock.patch.object(M, "gateway_alive", lambda *a: True), \
-                mock.patch.object(M, "_ensure_tmux_on_path", lambda: None), \
-                mock.patch.object(M, "session_runtime", lambda *a: "claude"), \
-                mock.patch.object(M, "send_keys", side_effect=self.send), \
+                mock.patch.object(M, "send_keys", lambda *a: False), \
+                mock.patch.object(M, "_pg_deliver", side_effect=self.deliver), \
                 mock.patch.object(sys, "argv", argv):
             M.main()
 
     def continues(self):
-        """Each continue typed and entered: its text, then its Enter."""
-        return [M.CONTINUE_AFTER_ACCOUNT_CHANGE for i, k in enumerate(self.typed)
-                if k == M.CONTINUE_AFTER_ACCOUNT_CHANGE[:1] and self.typed[i + 1:i + 2] == ["Enter"]]
+        """Each continue the guarded sender confirmed."""
+        return [M.CONTINUE_AFTER_ACCOUNT_CHANGE for line in self.typed if line == "continue"]
+
+    def claim(self):
+        return json.loads((self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).read_text())
 
     def test_a_core_parked_on_the_wait_banner_is_sent_continue_exactly_once(self):
         self.tick(BANNER)
@@ -178,15 +186,45 @@ class CoreContinue(unittest.TestCase):
         self.tick(BANNER)
         self.assertEqual(len(self.continues()), 2)
 
-    def test_a_send_that_failed_is_tried_again_and_then_not_again(self):
+    def test_a_refused_send_is_tried_again_and_then_not_again(self):
         self.sign_in("B")
-        self.send_ok = False
+        self.outcome = 5  # a draft appeared under the sender's lock
         self.tick(BANNER)
-        self.send_ok = True
+        self.outcome = None
         self.tick(BANNER)
         self.tick(BANNER)
-        self.assertEqual(self.typed.count(("continue",)), 2, "the failed one, then the one that went through")
+        self.assertEqual(len(self.calls), 2, "the refused one, then the one that went through")
         self.assertEqual(len(self.continues()), 1)
+        self.assertEqual(self.claim()["state"], "sent")
+        self.assertEqual(self.calls[0], ("continue", True, True), "through the one guarded sender, both guards on")
+
+    def test_an_unknown_outcome_stays_claimed_and_is_never_typed_again(self):
+        for outcome in (125, 1, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.sign_in("B")
+                self.outcome = outcome
+                self.tick(BANNER)
+                self.outcome = None
+                self.tick(BANNER)
+                self.tick(BANNER)
+                self.assertEqual(len(self.calls), 1, "an outcome nobody confirmed is not replayed")
+                self.assertEqual(self.claim()["state"], "unknown")
+                self.assertNotIn("auto_answered", json.loads(Path(self.out).read_text()),
+                                 "never reported as answered without confirmation")
+
+    def test_a_sender_that_could_not_run_is_tried_again(self):
+        self.sign_in("B")
+        self.outcome = OSError("no bash")
+        self.tick(BANNER)
+        self.outcome = None
+        self.tick(BANNER)
+        self.assertEqual(len(self.continues()), 1)
+
+    def test_a_confirmed_send_is_reported_answered(self):
+        self.sign_in("B")
+        self.tick(BANNER)
+        self.assertEqual(json.loads(Path(self.out).read_text())["auto_answered"]["kind"], "account-continue")
 
     def test_nothing_is_typed_unless_the_core_is_stopped_at_its_limit_with_an_empty_composer(self):
         self.sign_in("B")
@@ -239,7 +277,7 @@ class CoreContinue(unittest.TestCase):
             self.tick(BANNER)
         self.assertEqual(self.continues(), [], "nothing is typed without a kept claim")
         (self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).write_text("{ torn")
-        self.send_ok = False
+        self.outcome = 5
         real, reads = clh.status_read_path, []
 
         def second_read_fails(name, ws):
@@ -250,8 +288,7 @@ class CoreContinue(unittest.TestCase):
             return real(name, ws)
         with mock.patch.object(clh, "status_read_path", side_effect=second_read_fails):
             self.tick(BANNER)
-        self.assertEqual(self.typed.count(("continue",)), 1,
-                         "a torn record reads as none, and a failed give-back is quiet")
+        self.assertEqual(len(self.calls), 1, "a torn record reads as none, and a failed give-back is quiet")
 
     def test_the_switch_record_and_the_claim_read_failures(self):
         with mock.patch.object(clh, "launch_folder", side_effect=RuntimeError):
@@ -273,39 +310,19 @@ class CoreContinue(unittest.TestCase):
 
     def test_a_pane_that_moved_since_the_capture_is_not_typed_into(self):
         self.sign_in("B")
-        panes = iter([BANNER, DRAFT])  # the tick's capture, then the re-read right before the send
-        with mock.patch.object(M, "capture_styled", lambda s, sess: next(panes, DRAFT)):
-            self.tick_raw()
-        self.assertEqual(self.typed, [], "an owner who started typing is never typed over")
+        self.tick(BANNER, live=DRAFT)  # the owner started typing after the monitor's capture
+        self.assertEqual(self.typed, [], "the sender re-reads the pane under its lock: a draft is never typed over")
+        self.tick(BANNER, live=IDLE)  # it left the limit by itself
+        self.assertEqual(self.typed, [])
         self.tick(BANNER)
-        self.assertEqual(len(self.continues()), 1, "the claim was given back")
+        self.assertEqual(len(self.continues()), 1, "each refusal gave the claim back")
 
-    def test_an_enter_that_failed_is_tried_once_more_onto_its_own_line(self):
-        self.sign_in("B")
-        self.enter_ok = False
-        self.tick(BANNER)
-        self.assertEqual(self.typed, [("continue",), "Enter"])
-        self.enter_ok = True
-        self.tick(TYPED)
-        self.assertEqual(self.typed, [("continue",), "Enter", "Enter"])
-        self.tick(TYPED)
-        self.assertEqual(len(self.typed), 3, "one retry only")
-
-    def test_a_retried_enter_needs_exactly_its_own_line(self):
-        self.sign_in("B")
-        self.enter_ok = False
-        self.tick(BANNER)
-        self.enter_ok = True
-        self.tick(DRAFT.replace("half a thought", "continue and more"))
-        self.tick(TYPED)
-        self.assertEqual(self.typed, [("continue",), "Enter"], "never onto anything else, never later")
-
-    def test_the_composer_reading(self):
-        self.assertTrue(M.continue_typed(TYPED))
-        for pane in (BANNER, DRAFT, IDLE, "", None):
-            self.assertFalse(M.continue_typed(pane))
-        self.assertTrue(M.still_stopped(BANNER) and M.still_stopped(LOGIN_STOPPED))
-        self.assertFalse(M.still_stopped(DRAFT) or M.still_stopped(None))
+    def test_the_send_verdicts(self):
+        self.assertEqual(pane_gate.send_verdict(0), "sent")
+        for code in (1, 125, None):
+            self.assertEqual(pane_gate.send_verdict(code), "unknown")
+        for code in (2, 3, 4, 5, 6, 7, 8, 75, 124):
+            self.assertEqual(pane_gate.send_verdict(code), "refused")
 
     def test_a_reader_that_saw_the_old_account_never_records_a_switch_back(self):
         import threading
@@ -332,12 +349,18 @@ class CoreContinue(unittest.TestCase):
         self.assertEqual(max(g["gen"] for g in gens), 1, "one real switch is one switch")
         self.assertEqual(gens[-1]["account"], "acct-B")
 
-    def test_the_owed_enter_record_reads_and_writes(self):
+    def test_a_settle_that_cannot_read_its_record_is_quiet(self):
         self.assertIsNone(clh.observe_switch(self.ws, None))
-        self.assertFalse(clh.enter_owed(self.ws))
         (self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).write_text("{ torn")
-        clh.owe_enter(self.ws, None, True)  # a torn record is left alone, quietly
-        self.assertFalse(clh.enter_owed(self.ws))
+        clh.settle_account_continue(self.ws, "k:1", "sent")
+        self.assertEqual((self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).read_text(), "{ torn")
+
+    def test_the_senders_stopped_check_on_the_command_line(self):
+        import io
+        for pane, flags, want in ((LOGIN_STOPPED, ["--or-sign-in-stop"], 0), (LOGIN_STOPPED, [], pane_gate.EXIT_UNSAFE),
+                                  (BANNER, [], 0), (MENU, ["--or-sign-in-stop"], pane_gate.EXIT_UNSAFE)):
+            with mock.patch.object(sys, "stdin", io.StringIO(pane)), mock.patch.object(sys, "stderr", io.StringIO()):
+                self.assertEqual(pane_gate.main(["limit-holds", "--runtime", "claude", *flags]), want)
 
     def test_the_stopped_continue_reading(self):
         self.assertTrue(pane_gate.stopped_by_sign_in(LOGIN_STOPPED))

@@ -252,7 +252,7 @@ def _continue_instead(workspace, repo, wid, runner) -> dict:
         return {"result": "skipped", "why": "its folder's sign-in has not switched"}
     out = _account_move().continue_parked(workspace, repo, wid, switch["key"], runner=runner,
                                           fresh=core_limit_hold.switch_due(switch))
-    done = out["result"] in ("sent", "already")
+    done = out["result"] == "sent" or (out["result"] == "already" and out.get("state") == "sent")
     return {"result": "continued" if done else "skipped", "continue": out["result"],
             **({"why": out["why"]} if out.get("why") else {})}
 

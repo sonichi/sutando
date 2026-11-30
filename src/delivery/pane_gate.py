@@ -32,6 +32,7 @@ CLI:
     python3 src/delivery/pane_gate.py deliver <session> <line> --runtime codex
         [--socket PATH] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit] [--dry-run]
     python3 src/delivery/pane_gate.py limit-holds --runtime claude < capture.txt   # exit 0 = limit alone
+    (--or-sign-in-stop: or the CLI's stopped-continue line at an empty composer)
 """
 
 from __future__ import annotations
@@ -739,10 +740,23 @@ EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pend
                8: "not-limited"}
 
 
+# Exits after which the keys may have reached the pane (a send-keys step failed, or was fenced):
+# neither confirmed nor refused, so a caller never types the line again on its own.
+SEND_UNKNOWN = frozenset({1, 125})
+
+
+def send_verdict(code: Optional[int]) -> str:
+    """"sent" for a confirmed send, "unknown" when keys may have reached the pane (or the sender did
+    not finish: `code` None), "refused" when nothing was typed."""
+    if code == 0:
+        return "sent"
+    return "unknown" if code is None or code in SEND_UNKNOWN else "refused"
+
+
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
     The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
     if runtime not in ADAPTERS:
@@ -756,6 +770,8 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--skip-if-queued", skip_if_queued]
     if require_limit:
         argv.append("--require-limit")
+    if require_stopped:
+        argv.append("--require-stopped")
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)
@@ -908,6 +924,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     hp.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
     lh = sub.add_parser("limit-holds")
     lh.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
+    lh.add_argument("--or-sign-in-stop", action="store_true",
+                    help="also accept the CLI's stopped-continue line at an empty composer")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -1007,7 +1025,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
         return 0
     if a.cmd == "limit-holds":
-        if not limit_holds(_read_stdin(), adapter):
+        text = _read_stdin()
+        if not (limit_holds(text, adapter) or (a.or_sign_in_stop and stopped_by_sign_in(text, adapter))):
             print("pane_gate: the pane does not wait on a usage limit alone", file=sys.stderr)
             return EXIT_UNSAFE
         return 0

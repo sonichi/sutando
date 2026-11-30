@@ -43,6 +43,17 @@ rc=$(run probe hello --socket "$T/s.sock"); [ "$rc" = 0 ] && grep -q -- "send-ke
 # A claimed send that times out may have applied: its 125 reaches the caller, never a plain 1.
 rc=$(TMUX_HANG_LITERAL=1 run probe hello --socket "$T/u1.sock"); [ "$rc" = 125 ] && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "S11 uncertain literal → 125, no Enter" || fail "S11" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_HANG_ENTER=1 run probe hello --socket "$T/u2.sock"); [ "$rc" = 125 ] && ok "S12 uncertain Enter → 125" || fail "S12" "rc=$rc $(cat "$T/err")"
+# --require-stopped: the account-switch continue. Typed only into an empty composer that waits on the
+# limit alone or shows the CLI's stopped-continue line; Claude Code's limit menu is never typed into.
+R=$'────────────────────────────────────────\n'
+STOPPED_PANE="● done.\n✻ Worked for 27s · done 6:54 PM\n  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n${R}❯ \n${R}  ⏵⏵ bypass permissions on\n"
+BANNER_PANE="❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n${R}❯ \n${R}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n"
+LIMIT_MENU="$(cat "$HERE/tests/fixtures/core_recovery/seat-rate-limit-options.txt")"
+rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l continue" "$TMUX_LOG" && ok "RS1 stopped-continue line at an empty composer → sent" || fail "RS1" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT="$BANNER_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && ok "RS2 the wait banner alone → sent" || fail "RS2" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT="$LIMIT_MENU" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS3 Claude Code's limit menu → refused, nothing typed into it" || fail "RS3" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n❯ \n────\n' run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 8 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS4 an idle prompt is not stopped → 8" || fail "RS4" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-limit); [ "$rc" = 8 ] && ok "RS5 --require-limit alone still refuses the stopped line" || fail "RS5" "rc=$rc"
 rc=$(TMUX_PANE_TEXT='❯ half typed\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S2 shim: pending text → 5, nothing sent" || fail "S2" "rc=$rc"
 rc=$(TMUX_PANE_TEXT='❯ watcher\n' run probe watcher --socket "$T/s.sock" --skip-if-queued watcher); [ "$rc" = 6 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S3 shim: queued word → 6" || fail "S3" "rc=$rc"
 rc=$(TMUX_NO_SESSION=1 run probe x --socket "$T/s.sock"); [ "$rc" = 3 ] && ok "S4 shim: no session → 3" || fail "S4" "rc=$rc"

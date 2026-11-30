@@ -64,6 +64,7 @@ LABEL_MAX = 40
 ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "unknown", "not-running", "failed"
 # Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
 ADOPTING, CONTINUED, STOPPED = "adopting", "continued", "stopped"
+UNCONFIRMED, MENU = "unconfirmed", "menu"
 ADOPT, RESTART = "adopt", "restart"
 CONTINUE_LINE = "continue"
 CONTINUE_FILE = "account-move-continue.json"
@@ -108,11 +109,16 @@ def parked(text: str) -> bool:
 
 
 def stopped_at_limit(text: str) -> str:
-    """"limit" when parked(); "login" when the CLI says a sign-in change stopped its automatic continue
-    (pane_gate.stopped_by_sign_in); "" otherwise."""
-    if parked(text):
-        return "limit"
+    """"limit" on the wait banner alone at an empty composer; "menu" on Claude Code's usage-limit menu,
+    which takes no typed line; "login" on the CLI's stopped-continue line (pane_gate.stopped_by_sign_in);
+    "" otherwise."""
     gate = sup.pane_gate
+    if not text or not text.strip():
+        return ""
+    if gate.limit_holds(text, gate.CLAUDE):
+        return "limit"
+    if parked(text):
+        return "menu"
     return "login" if gate.stopped_by_sign_in(text, gate.CLAUDE) else ""
 
 
@@ -170,14 +176,17 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
     """Type "continue" into worker `wid`'s pane, stopped at its usage limit, at most once for switch `key`
     (core_limit_hold.observe_switch), through the pool's guarded sender (refused on a typed draft; on the
     wait banner, also once the pane no longer waits on the limit). A banner alone counts only while the
-    switch is `fresh`; the CLI's stopped-continue line always. {"result": sent|already|not-stopped|refused}."""
+    switch is `fresh`; the CLI's stopped-continue line always; never into the limit menu ("menu").
+    {"result": sent|unknown|already|menu|not-stopped|refused}: "unknown" (keys may have reached the pane)
+    keeps its claim and is never typed again."""
     import core_limit_hold as clh
     if not key:
         return {"result": "refused", "why": "the account could not be read"}
     name = clh._seat_file(CONTINUE_FILE, wi.tmux_session_name(wid))
     with _seat_lock(workspace, name):
-        if continued_for(workspace, wid).get("key") == key:
-            return {"result": "already"}
+        record = continued_for(workspace, wid)
+        if record.get("key") == key:
+            return {"result": "already", "state": record.get("state") or "sent"}
         if rem.suspension(workspace) or sup.is_paused(workspace, wid):
             return {"result": "refused", "why": "the pool is suspended or the worker is stopped"}
         socket, session = sup._open_tmux(workspace, wid)
@@ -186,22 +195,30 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         how = stopped_at_limit(capture(socket, session, runner))
         if not how or (how == "limit" and not fresh):
             return {"result": "not-stopped"}
+        if how == "menu":
+            return {"result": "menu"}
         before = continued_for(workspace, wid)
         try:  # claimed before the send, so a record that cannot be kept never lets it go twice
-            clh.write_status(name, {"key": key, "at": time.time() if now is None else now},
+            clh.write_status(name, {"key": key, "at": time.time() if now is None else now, "state": "claimed"},
                              workspace=Path(workspace))
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
+        gate = sup.pane_gate
         try:
-            sent = sup.pane_gate.deliver(CONTINUE_LINE, session, "claude", socket_path=str(socket),
-                                         refuse_if_pending=True, require_limit=how == "limit", runner=runner,
-                                         script=Path(repo) / "scripts" / "tmux-send-line.sh")
-            code, why = sent.code, sent.status
-        except (OSError, subprocess.TimeoutExpired):
-            code, why = None, "the sender could not be run"
-        # 125: the send may have applied, so it keeps its claim and is not typed again.
-        if code in (0, 125):
-            return {"result": "sent"}
+            sent = gate.deliver(CONTINUE_LINE, session, "claude", socket_path=str(socket), refuse_if_pending=True,
+                                require_stopped=True, runner=runner,
+                                script=Path(repo) / "scripts" / "tmux-send-line.sh")
+            verdict, why = gate.send_verdict(sent.code), sent.status
+        except subprocess.TimeoutExpired:
+            verdict, why = "unknown", "the sender did not finish"
+        except OSError:
+            verdict, why = "refused", "the sender could not be run"
+        if verdict != "refused":  # an outcome nobody confirmed keeps its claim and is never replayed
+            try:
+                clh.write_status(name, {**continued_for(workspace, wid), "state": verdict}, workspace=Path(workspace))
+            except (OSError, ValueError):
+                pass
+            return {"result": verdict, **({"why": why} if verdict == "unknown" else {})}
         try:
             clh.write_status(name, before, workspace=Path(workspace))
         except (OSError, ValueError):
@@ -343,6 +360,13 @@ def _line(name: str, status: str, why: str, detail: str, mode: str = RESTART) ->
         return f"{name}: will use the new account from its next request"
     if status == CONTINUED:
         return f"{name}: sent continue (was stopped at its limit); switching on its next request"
+    if status == UNCONFIRMED:
+        return (f"{name}: still stopped at its limit; continue may not have gone through (the sender could "
+                "not confirm it), so it is not typed again. Send it a message to resume it")
+    if status == MENU:
+        return (f"{name}: on Claude Code's usage-limit menu, which takes no typed continue. Choose an option "
+                "on its usage-limit card (or press Esc in its pane); it then uses the new account from its "
+                "next request")
     if status == STOPPED:
         return f"{name}: stopped at its limit; continue not sent yet ({detail or 'its screen did not allow it'})"
     if status == MOVING:
@@ -511,6 +535,11 @@ def _adopted(workspace) -> str:
     return str(data.get("key") or "") if isinstance(data, dict) else ""
 
 
+def _settled_state(state) -> str:
+    """A continue record's state as the card reads it: "sent" only once confirmed."""
+    return "sent" if state in ("sent", None) else "unknown"
+
+
 def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     """The pass with no stored sign-in file: nothing restarts. For each switch of the folder's sign-in
     (core_limit_hold.observe_switch), each worker stopped at its usage limit is sent continue once; the
@@ -539,16 +568,22 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
             continue
         if wid not in continued and w.get("stopped"):
             out = continue_parked(workspace, repo, wid, key, runner=runner, now=now, fresh=fresh)
-            if out["result"] == "sent":
+            result = out["result"]
+            if result == "sent":
                 sent.append(wid)
-            if out["result"] in ("sent", "already"):
-                continued[wid] = now
-            elif out["result"] == "refused":
+            if result in ("sent", "unknown", "already"):
+                continued[wid] = _settled_state(out.get("state") or result)
+            elif result == "menu":
+                w["status"] = MENU
+                continue
+            elif result == "refused":
                 w.update(status=STOPPED, detail=str(out.get("why") or ""))
                 continue
         elif wid not in continued and continued_for(workspace, wid).get("key") == key:
-            continued[wid] = now  # the seat's own watcher sent it
-        w["status"] = CONTINUED if wid in continued else UNKNOWN if w["status"] == UNKNOWN else ADOPTING
+            continued[wid] = _settled_state(continued_for(workspace, wid).get("state"))  # its watcher sent it
+        st = continued.get(wid)
+        w["status"] = (CONTINUED if st == "sent" else UNCONFIRMED if st and w.get("stopped")
+                       else UNKNOWN if w["status"] == UNKNOWN else ADOPTING)
     core = seen["core"]
     if core == ON_NEW and float(seen.get("core_at") or 0) < since:
         core = OLD
@@ -563,7 +598,7 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
     pressed = card.status == STATUS_IN_PROGRESS
-    done = (all(w["status"] != STOPPED for w in state["workers"].values())
+    done = (all(w["status"] not in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
             or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S)
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
     if pressed or changed or state != card.subject:

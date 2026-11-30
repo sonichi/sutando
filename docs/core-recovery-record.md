@@ -170,15 +170,17 @@ surface. A relaunch-hold card whose retry time moves is edited in place.
 another session made in the same folder on its next request, unless the folder holds a stored
 sign-in file (`.credentials.json`, only checked for, never opened). A core parked at its limit sends
 no request of its own (the change stops its automatic continue), so its monitor types one `continue`
-into its pane through the path it types its other answers with (`send_keys`): only when the pane
+into its pane through the one guarded sender (`scripts/tmux-send-line.sh --refuse-if-pending
+--require-stopped`, which re-reads the pane under its send lock and types the line and Enter only into
+an empty composer that still waits on the limit or shows the stopped line): only when the pane
 waits on the limit alone at an empty composer (`pane_gate.limit_holds`) or shows the CLI's "Automatic
 continue stopped · your login changed or ended" line at one (`pane_gate.stopped_by_sign_in`), the
 folder's sign-in has switched, and no continue was sent for that switch yet
 (`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
-send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. The pane is read again right before the send, and nothing is typed
-if it no longer shows the limit or the stopped line at an empty composer. If the text went in but
-its Enter failed, the next tick presses Enter once more, only while the composer holds exactly
-`continue`. The core is never restarted for it. With a
+send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. A send the sender refused gives the claim back; one whose keys may
+have reached the pane (a failed send-keys step, exit 125, or a sender that did not finish) keeps
+its claim as `unknown` and is never typed again; only a confirmed send is reported as answered.
+The limit menu takes no typed line, so a core on it is left to its usage-limit card. The core is never restarted for it. With a
 stored sign-in file nothing is typed: the core's own switch path applies. A passive monitor
 (`--no-auto-answer`) and a worker seat's monitor never type it (the worker pool sends a seat its own).
 

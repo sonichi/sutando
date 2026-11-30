@@ -120,7 +120,7 @@ class Pool(unittest.TestCase):
             w: {"state": "live", "runtime": rt, "label": LABELS[w]} for w, rt in self.WORKERS.items()}}))
         self.socket = str(self.ws / "tmux.sock")
         self.alive, self.panes, self.kills, self.spawned, self.dispatched = set(), {}, [], [], []
-        self.sent, self.printed, self.typed, self.send_code = [], "", [], 0
+        self.sent, self.printed, self.typed, self.send_code = [], "", [], None
         # How each seat's launcher hosted its task watcher (its tmux env), and who holds its inbox.
         self.watch_mod, self.holders = {}, {}
         for w, rt in self.WORKERS.items():
@@ -157,7 +157,15 @@ class Pool(unittest.TestCase):
             # The pool's guarded sender: what it was asked to type, and the exit code it gives.
             self.typed.append((argv[2], argv[3], tuple(a for a in argv[4:] if a.startswith("--require")
                                                        or a.startswith("--refuse"))))
-            return subprocess.CompletedProcess(argv, self.send_code, "", "")
+            if isinstance(self.send_code, BaseException):
+                raise self.send_code
+            code = self.send_code
+            if code is None:  # the sender's own checks on the live pane, with the real pane_gate readers
+                pane, gate = self.panes.get(argv[2], ""), sup.pane_gate
+                line = gate.prompt_line(pane, gate.CLAUDE)
+                code = 5 if line is None or line.text else 0 if (
+                    gate.limit_holds(pane, gate.CLAUDE) or gate.stopped_by_sign_in(pane, gate.CLAUDE)) else 8
+            return subprocess.CompletedProcess(argv, code, "", "")
         name = argv[argv.index("-t") + 1].lstrip("=").split(":")[0] if "-t" in argv else ""
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.panes.get(name, "") if name in self.alive else "", "")
@@ -821,7 +829,7 @@ class Adoption(Pool):
         self.sign_in("B")
         self.cycle()
         self.assertEqual(self.continues(), [(self.session(W1), "continue",
-                                             ("--refuse-if-pending", "--require-limit"))])
+                                             ("--refuse-if-pending", "--require-stopped"))])
         self.assertEqual(self.row(W1), "Mars: sent continue (was stopped at its limit); switching on its next request")
         for _ in range(4):  # still on the banner: it is not typed again
             self.cycle(advance=900.0)
@@ -833,7 +841,8 @@ class Adoption(Pool):
         self.panes[self.session(W1)] = LOGIN_STOPPED
         self.sign_in("B")
         self.cycle()
-        self.assertEqual(self.continues(), [(self.session(W1), "continue", ("--refuse-if-pending",))])
+        self.assertEqual(self.continues(), [(self.session(W1), "continue",
+                                             ("--refuse-if-pending", "--require-stopped"))])
 
     def test_a_switch_back_to_the_launch_account_sends_one_more(self):
         self.panes[self.session(W1)] = BANNER
@@ -911,7 +920,7 @@ class Adoption(Pool):
         self.assertIn("Mars: stopped at its limit; continue not sent yet (pending)", self.row(W1))
         self.cycle()
         self.assertFalse(self.card().terminal, "the card waits while one is left to send")
-        self.send_code = 0
+        self.send_code = None
         self.cycle()
         self.assertEqual(len(self.continues()), 3)
         self.assertIn("sent continue", self.row(W1))
@@ -982,12 +991,65 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "sent")
         self.assertEqual(self.go()["result"], "already")
 
-    def test_a_send_that_may_have_applied_is_not_typed_again(self):
+    def test_an_unconfirmed_send_is_never_typed_again_and_never_shown_as_sent(self):
+        for outcome in (125, 1, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.panes[self.session(W1)] = BANNER
+                self.sign_in("B")
+                self.send_code = outcome
+                self.cycle()
+                self.send_code = None
+                for _ in range(3):
+                    self.cycle()
+                self.assertEqual(len(self.typed), 1, "an outcome nobody confirmed is not replayed")
+                self.assertIn("continue may not have gone through", self.row(W1))
+                self.assertNotIn("sent continue", self.row(W1))
+                self.assertFalse(self.card().terminal, "the card stays while it is still stopped")
+                self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["result"], "skipped")
+                self.panes[self.session(W1)] = IDLE  # it left the limit
+                self.cycle()
+                self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
+
+    def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
         self.panes[self.session(W1)] = BANNER
         self.sign_in("B")
         self.send_code = 125
+        real = clh.write_status
+
+        def second_fails(name, *a, **k):
+            if name.startswith("account-move-continue") and getattr(second_fails, "n", 0):
+                raise OSError("disk full")
+            second_fails.n = getattr(second_fails, "n", 0) + (name.startswith("account-move-continue"))
+            return real(name, *a, **k)
+        with patch.object(clh, "write_status", side_effect=second_fails):
+            self.assertEqual(self.go()["result"], "unknown")
+        self.assertEqual(self.go()["result"], "already", "its claim stands")
+        self.assertEqual(pam.stopped_at_limit(""), "")
+
+    def test_a_sender_that_could_not_run_is_tried_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = OSError("no bash")
+        self.assertEqual(self.go()["result"], "refused")
+        self.send_code = None
         self.assertEqual(self.go()["result"], "sent")
-        self.assertEqual(self.go()["result"], "already")
+
+    def test_the_limit_menu_is_never_typed_into_and_the_card_says_how_to_unblock_it(self):
+        self.panes[self.session(W1)] = MENU
+        self.assertEqual(pam.stopped_at_limit(MENU), "menu")
+        gate = sup.pane_gate
+        self.assertFalse(gate.limit_holds(MENU, gate.CLAUDE) or gate.stopped_by_sign_in(MENU, gate.CLAUDE),
+                         "the sender's own guard refuses this frame")
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(self.typed, [])
+        self.assertIn("usage-limit menu, which takes no typed continue", self.row(W1))
+        self.assertIn("Choose an option on its usage-limit card", self.row(W1))
+        self.assertFalse(self.card().terminal)
+        self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "menu")
+
 
     def test_records_that_cannot_be_read(self):
         (self.ws / "state" / f"account-move-continue.{self.session(W1)}.json").write_text("[]")

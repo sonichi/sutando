@@ -885,39 +885,22 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
     if isinstance(done, dict) and done.get("key") == key:
         return None
     try:
-        write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now},
-                     workspace=Path(workspace))
+        write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
+                                             "state": "claimed"}, workspace=Path(workspace))
     except (OSError, ValueError):
         return None
     return key
 
 
-def owe_enter(workspace: Path, key: Optional[str], owed: bool) -> None:
-    """Mark the claim for `key` (any claim when None) as typed with its Enter not taken, or clear
-    that. Never raises."""
-    try:
-        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
-        if isinstance(done, dict) and done.get("key") and (key is None or done.get("key") == key):
-            write_status(ACCOUNT_CONTINUE_FILE, {**done, "enter_owed": owed}, workspace=Path(workspace))
-    except (OSError, ValueError):
-        pass
-
-
-def enter_owed(workspace: Path) -> bool:
-    """Whether the core's continue was typed and its Enter failed (owe_enter)."""
-    try:
-        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(done, dict) and done.get("enter_owed") is True
-
-
-def release_account_continue(workspace: Path, key: str) -> None:
-    """Give back a claim whose continue was not typed, so the next pass may try. Never raises."""
+def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
+    """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
+    "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
+    next pass may try. Never raises."""
     try:
         done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
         if isinstance(done, dict) and done.get("key") == key:
-            write_status(ACCOUNT_CONTINUE_FILE, {}, workspace=Path(workspace))
+            write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
+                         workspace=Path(workspace))
     except (OSError, ValueError):
         pass
 
