@@ -427,7 +427,7 @@ def _old_card_key(store: Path, key: str) -> bool:
 
 
 def claude_status(run=subprocess.run) -> dict:
-    """{signed_in, email, plan} of the Claude core's config dir, by `claude auth status --json`;
+    """{signed_in, email, plan, org_id} of the Claude core's config dir, by `claude auth status --json`;
     signed_in None when it could not be read."""
     env = dict(os.environ)
     try:
@@ -440,11 +440,11 @@ def claude_status(run=subprocess.run) -> dict:
                 stdin=subprocess.DEVNULL)
         data = json.loads(r.stdout or "")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     if not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     return {"signed_in": data["loggedIn"], "email": str(data.get("email") or ""),
-            "plan": str(data.get("subscriptionType") or "")}
+            "plan": str(data.get("subscriptionType") or ""), "org_id": str(data.get("orgId") or "")}
 
 
 def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
@@ -474,18 +474,19 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
                 or "a ChatGPT account", "email": email, "key": ident[0] if ident else ""}
     st = claude_status(run)
     email = masked(st["email"]) if st["signed_in"] else ""
-    shown = with_org(email) or "an Anthropic account"  # no plan name: the owner reads none
+    shown = with_org(email, st.get("org_id", "")) or "an Anthropic account"  # no plan name: the owner reads none
     return {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "email": email,
             "key": ""}
 
 
-def with_org(email: str) -> str:
-    """`email` as "email · organisation" when the core folder's `.claude.json` names that address and an
-    organisation name; else `email` alone (an organisation id is never shown)."""
+def with_org(email: str, org_id: str = "") -> str:
+    """`email` as "email · organisation" when the core folder's `.claude.json` names that address, the
+    CLI's `org_id` (when given) and an organisation name; else `email` alone (an id is never shown)."""
     cdir = claude_core_dir() if email else None
     acct = signins.oauth_account(str(cdir)) if cdir else None
     ident = signins.account_identity(acct) or {}
-    return signins.label_of(acct) if str(ident.get("email") or "").lower() == email.lower() else email
+    same_org = not org_id or str((acct or {}).get("organizationUuid") or "").lower() == org_id.lower()
+    return signins.label_of(acct) if same_org and str(ident.get("email") or "").lower() == email.lower() else email
 
 
 # ── a Claude core the desktop switches ────────────────────────────────────────────────────────────

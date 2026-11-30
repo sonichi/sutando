@@ -2123,6 +2123,19 @@ class SelfRunClaude(SelfRunBase):
         self.assertIn("I'm using alice@example.com · Acme.", card["text"])
         self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], "alice@example.com · Acme")
 
+    def test_the_organisation_is_named_only_when_the_clis_org_id_matches_the_config(self):
+        new_org = "55555555-eeee-4eee-8eee-555555555555"
+        for org_id, config_org, want in ((ACCT_A["organizationUuid"], ACCT_A["organizationUuid"], "alice@example.com · Acme"),
+                                         (new_org, ACCT_A["organizationUuid"], "alice@example.com"),
+                                         (new_org, None, "alice@example.com")):
+            with self.subTest(org_id=org_id, config_org=config_org):
+                acct = {k: v for k, v in ACCT_A.items() if k != "organizationUuid" or config_org}
+                (self.cdir / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+                self.claude_json = {"loggedIn": True, "email": "alice@example.com", "orgId": org_id}
+                cur = acc.current("claude", run=self.claude_run)
+                self.assertEqual(cur["shown"], want)
+                self.assertNotIn("55555555", cur["shown"])
+
     def test_an_unknown_organisation_shows_the_email_alone_and_never_its_id(self):
         self.sign_in(ACCT_B, OAUTH_B)
         self.post()
