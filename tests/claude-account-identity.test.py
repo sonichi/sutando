@@ -371,6 +371,80 @@ class Dashboard(Workspace):
         self.assertEqual(self.dash._quota_account_label({"available": True}), "")
 
 
+class LaunchAccount(Workspace):
+    """A running session keeps the account it launched with; its folder's new sign-in reaches it
+    only on a restart, so the status line names the launch account and the restart."""
+
+    CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
+    SEAT = "sutando-w1"
+    WORKER_ENV = {"SUTANDO_WORKER_ID": "w1", "SUTANDO_TMUX_SESSION": SEAT, "SUTANDO_CORE_SESSION": ""}
+
+    def setUp(self):
+        super().setUp()
+        import core_limit_hold as clh
+        import statusline_config as cfg
+        self.clh = clh
+        patch = mock.patch.object(cfg, "workspace", return_value=self.ws)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
+        self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
+
+    def line(self, folder, env):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": folder, **env}):
+            return self.mod._account_label()
+
+    def switch(self, folder):
+        self._login(Path(folder), ORG_B)
+
+    def test_the_core_after_a_switch_names_its_launch_account_and_the_restart(self):
+        self.sl(self.core)                                  # the quota record names A
+        self.clh.record_launch_account(self.ws, self.a)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.old)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"{self.old} · restart to use {self.new}")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.assertEqual(self.mod._short_line(_status()),
+                             f"Opus · 5h 42% · 7d 7% · {self.old} · restart to use {self.new}")
+
+    def test_a_worker_after_a_switch_names_its_launch_account_and_the_restart(self):
+        self.sl(self.core)
+        self.clh.record_launch_account(self.ws, self.a, seat=self.SEAT, config_dir=self.core)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.WORKER_ENV), f"{self.old} · restart to use {self.new}")
+
+    def test_a_launch_account_the_record_does_not_name_is_the_previous_account(self):
+        self.clh.record_launch_account(self.ws, self.a)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), "previous account · restart to switch")
+        self.assertNotIn(self.a, self.line(self.core, self.CORE_ENV))
+
+    def test_unknown_launch_account_or_no_change_keeps_todays_label(self):
+        self.sl(self.core)
+        self.switch(self.core)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "no launch on record")
+        self.clh.record_launch_account(self.ws, None)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "launch account unread")
+        self.clh.record_launch_account(self.ws, self.b)
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "launched on the folder's account")
+        self.clh.record_launch_account(self.ws, self.a)
+        self.assertEqual(self.line(self.core, {}), self.new, "neither the core nor a worker")
+        self.assertEqual(self.line(self.core, {"SUTANDO_WORKER_ID": "w1"}), self.new, "a worker with no seat")
+        with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
+            self.assertEqual(self.line(self.core, self.CORE_ENV), self.new)
+
+    def test_a_core_launch_whose_account_is_unread_replaces_the_last_runs(self):
+        self.clh.record_launch_account(self.ws, self.a)
+        self.clh.record_launch_account(self.ws, None)
+        self.assertIsNone(self.clh.running_account(self.ws))
+
+    def test_the_record_label_is_read_only_for_the_digest_asked(self):
+        self.sl(self.core)
+        self.assertEqual(qr.recorded_label(self.ws, self.a), self.old)
+        self.assertIsNone(qr.recorded_label(self.ws, self.b))
+        self.assertIsNone(qr.recorded_label(self.ws, None))
+
+
 class OwnerOnly(Workspace):
     def mode(self):
         return self.path.stat().st_mode & 0o777
