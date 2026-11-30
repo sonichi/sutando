@@ -22,6 +22,10 @@ REPO = Path(__file__).resolve().parent.parent
 os.environ["SUTANDO_WORKSPACE"] = tempfile.mkdtemp(prefix="sutando-telegram-tier-test-")
 os.environ["SUTANDO_TEST_MODE"] = "1"
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token-not-real")
+os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ccd-telegram-tier-test-")
+_cfg = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "channels" / "telegram"
+_cfg.mkdir(parents=True, exist_ok=True)
+(_cfg / "access.json").write_text('{"allowFrom": []}')
 sys.path.insert(0, str(REPO / "src"))
 
 _spec = importlib.util.spec_from_file_location("tbridge", REPO / "src" / "telegram-bridge.py")
