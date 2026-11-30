@@ -104,3 +104,18 @@ starts `account_card.py switch` detached, in its own session, because the core r
 
 Its log is `<workspace>/logs/account-card.log`; nothing in it, in the cards or in the JSON output is a
 token or a code.
+
+## Outside s.space: plain text
+
+A task from Telegram, Discord, Slack, local chat or local voice has no cards. For the owner's ask there,
+run the one command below and send what it prints as the task's answer (exit 3: the task came through
+s.space, so post the card instead):
+
+```bash
+python3 skills/switch-command/scripts/switch.py --task-file <task file> account [list | switch <name>]
+```
+
+It checks the sender from the task's own headers (the owner only, in a private conversation). `show` and
+`list` run `account_card.py list`, which reads what this card would offer and prints labels only (no key,
+nothing saved). `switch` is refused in words that name where the switch can be made; no saved sign-in is
+read, copied or switched from a text conversation.

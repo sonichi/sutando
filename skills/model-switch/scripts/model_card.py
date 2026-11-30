@@ -5,6 +5,8 @@
     python3 model_card.py [--workspace WS] reply --task-file PATH
     python3 model_card.py [--workspace WS] settle --room ROOM --model ALIAS --rc N [--attempt ID]
     python3 model_card.py [--workspace WS] status
+    python3 model_card.py [--workspace WS] list
+    python3 model_card.py [--workspace WS] pick --to text:SOURCE --model NAME
 
 `post` sends the menu to the owner's checked DM and records it (src/issued_cards.py), so only a tap on
 it acts. Its buttons are the skill manifest's MODEL_SWITCH_CHOICES (`id=Title;…`, what the menu-bar
@@ -41,6 +43,10 @@ cards, as before.
 The model in use is read only from `<workspace>/state/model-switch.json`, the record switch-model.sh
 writes; with no record it is "the default model". Every command prints one JSON object.
 Exit 0 done, 1 a negative answer, 2 refused.
+
+`list` and `pick` serve a conversation with no cards (skills/switch-command, which checks who asks):
+`list` prints the choices, and `pick` starts the same detached switch for a choice named by id, slug or
+title, with a `text:` address where a room goes, so `settle` tells the outcome there in words.
 """
 from __future__ import annotations
 
@@ -66,6 +72,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 import agent_card as ac  # noqa: E402
 import codex_core_model  # noqa: E402
 import issued_cards  # noqa: E402
+import text_conversation  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-model-switch", "model", "core"
 # The "switching" answer and the outcome are cards of their own: recorded under the menu's id they
@@ -356,6 +363,9 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
           execute=None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
+    said = text_conversation.say(ws, room, body, operation_id)
+    if said is not None:
+        return said
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -643,6 +653,58 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     return _emit(out)
 
 
+NOT_LISTED = "{name} is not on my list of models. Ask me for the model list to see the choices."
+
+
+def named_model(name: str, picks: list) -> str:
+    """The exact id `name` stands for: an id, then a slug, a title, or a title's family, each only when
+    one choice has it; "" for none."""
+    said = " ".join((name or "").lower().split())
+    if name in [m for m, _, _ in picks]:
+        return name
+    for key in (lambda m, t, g: m.lower(), lambda m, t, g: g, lambda m, t, g: t.lower(),
+                lambda m, t, g: split_title(t)[0].lower()):
+        found = [m for m, t, g in picks if key(m, t, g) == said]
+        if len(found) == 1:
+            return found[0]
+    return ""
+
+
+def cmd_list(ws: Path) -> int:
+    picks, cur = choices(), current_model(ws)
+    return _emit({**cur, "choices": [{"id": m, "title": t, "current": m == cur["model"]} for m, t, _ in picks]})
+
+
+def cmd_pick(ws: Path, args, *, popen=subprocess.Popen, now=time.time) -> int:
+    """Start the switch to the named choice for a conversation with no cards; `say` is its answer."""
+    if not text_conversation.is_address(args.to):
+        return _emit({"status": "refused", "why": "pick answers a text: address; a room has the card"}, 2)
+    picks = choices()
+    if not picks:
+        return _emit({"status": "failed", "say": NO_CHOICES}, 1)
+    alias = named_model(args.model, picks)
+    if not alias:
+        return _emit({"status": "refused", "say": NOT_LISTED.format(name=" ".join(args.model.split())[:80])}, 2)
+    if current_model(ws)["model"] == alias:
+        return _emit({"status": "say", "say": f"I'm already using {name_of(alias)}. Nothing changed."})
+    attempt = new_attempt(now())
+    try:
+        save_outcome(ws, attempt, args.to, alias, None, now())
+    except OSError as e:
+        return _emit({"status": "failed", "say": UNRECORDED,
+                      "why": f"the attempt could not be recorded ({type(e).__name__})"}, 1)
+    try:
+        pid = start_switch(ws, alias, args.to, attempt, popen)
+    except OSError as e:
+        try:
+            save_outcome(ws, attempt, args.to, alias, -1, now(), add=False)
+        except OSError:
+            pass
+        return _emit({"status": "failed", "attempt": attempt, "say": outcome(ws, alias, -1)[1],
+                      "why": f"the switch could not be started ({type(e).__name__}: {e})"}, 1)
+    return _emit({"status": "started", "model": alias, "attempt": attempt, "pid": pid, "say": switching_words(alias)})
+
+
 def cmd_turn(ws: Path, args, *, call=subprocess.call) -> int:
     """Run an attempt's switch in its turn, one at a time, and only while it is the newest accepted
     attempt. Two taps start two detached lines in no fixed order: without this the older switch could
@@ -698,6 +760,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=ti
     u.add_argument("--attempt", required=True)
     u.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("status")
+    sub.add_parser("list")
+    k = sub.add_parser("pick")
+    k.add_argument("--to", required=True)
+    k.add_argument("--model", required=True)
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)
@@ -712,6 +778,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=ti
         return cmd_settle(ws, args, core=core, execute=execute, sleep=sleep)
     if args.cmd == "turn":
         return cmd_turn(ws, args)
+    if args.cmd == "list":
+        return cmd_list(ws)
+    if args.cmd == "pick":
+        return cmd_pick(ws, args, popen=popen)
     return _emit(current_model(ws))
 
 

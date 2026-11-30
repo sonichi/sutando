@@ -436,6 +436,30 @@ sent, the worker needs a folder of its own and a restart; 14 = whose session to 
 told, and the core was not switched in its place.
 The capability lives in `skills/model-switch/`.
 
+## Model, runtime and account from a conversation with no cards
+
+Triggers: the owner asks from Telegram, Discord, Slack, local chat or local voice to see or change the
+core's model, runtime or account ("/model", "which model are you on", "switch to opus", "/runtime",
+"switch core to codex", "/account", "which account"). On s.space the cards answer instead.
+
+```bash
+python3 skills/switch-command/scripts/switch.py --task-file <task file> model   [list | switch <name>]
+python3 skills/switch-command/scripts/switch.py --task-file <task file> runtime [list | switch <codex|claude>]
+python3 skills/switch-command/scripts/switch.py --task-file <task file> account [list | switch <name>]
+```
+
+**Send what it prints as the task's answer.** Exit 3 means the task came through s.space: post the
+card. The script decides who may ask from the task's own headers: the owner only (`access_tier: owner`
+with no `collaborator`; a task with no tier is refused, and the Telegram bridge writes the tier only
+for the owner it resolves, never for another allowed sender), in a private conversation only. Anyone else gets one line and nothing is switched; the only thing read for them is the
+model's name, for a team member's question about the model, as the cards do. A switch answers at once
+that it started; how it ended arrives as a proactive message on the same bridge, so a switch is started
+only from Telegram, Discord or Slack (local chat and local voice can show and list, and are told so). `account switch` is
+refused with where it can be done; a sign-in code or token is never asked for or accepted in chat.
+The facts and the switches are the card scripts' own (`skills/model-switch/`, `skills/runtime-switch/`,
+`skills/account-switch/`); the command itself is the `switch-command` skill, and the owner and
+private-conversation check is `src/text_conversation.py`.
+
 ## Which account the core is on
 
 Triggers: "which account are you on", "what account is Codex signed in to", "whose login is this",

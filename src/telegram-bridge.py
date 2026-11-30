@@ -266,6 +266,20 @@ def _resolve_proactive_owner_id(env_override: str | None, access_data: dict) -> 
     return str(allow_list[0])
 
 
+def owner_tier_header(sender_id, env_override: "str | None" = None, access_data: "dict | None" = None) -> str:
+    """`access_tier: owner` for a task the resolved owner sent; nothing for any other allowed sender,
+    whose task stays as it was. The owner is the one `_resolve_proactive_owner_id` names."""
+    if access_data is None:
+        try:
+            access_data = json.loads(ACCESS_FILE.read_text())
+        except Exception:
+            access_data = {}
+    if env_override is None:
+        env_override = (config_get_env_first("SUTANDO_DM_OWNER_ID", "") or "").strip()
+    owner = _resolve_proactive_owner_id(env_override, access_data if isinstance(access_data, dict) else {})
+    return "access_tier: owner\n" if owner is not None and str(sender_id) == str(owner) else ""
+
+
 def tofu_onboard(sender_id, username):
     """First-time auto-onboard: write access.json with this sender as owner.
 
@@ -1023,6 +1037,7 @@ def main():  # pragma: no cover
                     f"timestamp: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
                     f"local_time: {local_task_protocol.local_time_value()}\n"
                     f"source: telegram\n"
+                    f"{owner_tier_header(sender_id)}"
                     f"interaction_type: message\n"
                     f"{media_headers}"
                     f"chat_id: {chat_id}\n"

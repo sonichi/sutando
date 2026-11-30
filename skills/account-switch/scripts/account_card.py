@@ -7,6 +7,7 @@
     python3 account_card.py [--workspace WS] switch --room ROOM --key KEY --attempt ID
     python3 account_card.py [--workspace WS] await-core --room ROOM --key KEY --nonce NONCE
     python3 account_card.py [--workspace WS] status
+    python3 account_card.py [--workspace WS] list
 
 `post` sends the card to the owner's checked DM and records it (src/issued_cards.py), so only the
 owner's tap on it acts (agent_card.click_verdict); without `--room` it goes to that DM. `--signed-out`
@@ -57,6 +58,9 @@ the restart was requested, whether a fresh heartbeat came, that the saved sign-i
 and that the running core's own account isn't confirmed; or why not. It never says the core
 restarted: a heartbeat shows the session alive, not which process or account answers in it. When the restart definitely did not happen (graceful-restart exit 3/4/5), the
 previous state, absence included, is put back; after any other failure the new sign-in stays.
+
+`list` serves a conversation with no cards (skills/switch-command, which checks who asks): the account in
+use and the saved accounts the card would offer, by label only, with no key. It reads and never saves.
 
 Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refused. Stdlib only.
 """
@@ -773,6 +777,20 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subp
     return _emit(out, 0 if out["status"] == "posted" else 1)
 
 
+def cmd_list(*, run=subprocess.run, codex_read=None) -> int:
+    """The account in use and the saved accounts `post` would offer, as labels; nothing is saved."""
+    rt = runtime()
+    cur = current(rt, run=run, codex_read=codex_read)
+    store = store_dir() if rt == "codex" else None
+    remote = rt == "claude" and core_consumer(claude_core_dir())
+    every = claude_saved(cur["shown"] if cur["signed_in"] else "") if remote else saved(store, cur["key"])
+    names = shown_names(every)
+    return _emit({"runtime": rt, "signed_in": cur["signed_in"], "shown": cur["shown"], "words": in_use_words(cur),
+                  "store": store is not None, "desktop": remote,
+                  "saved": [{"label": names.get(s["key"]) or masked_label(s["label"]), "current": s["current"]}
+                            for s in every]})
+
+
 # ── a tap ─────────────────────────────────────────────────────────────────────────────────────────
 
 def take_tap(ws: Path, tap: str, now: float) -> bool:
@@ -1354,6 +1372,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     a.add_argument("--key", required=True)
     a.add_argument("--nonce", required=True)
     sub.add_parser("status")
+    sub.add_parser("list")
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)
@@ -1372,6 +1391,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         if not KEY_RE.fullmatch(args.key) or not NONCE_RE.fullmatch(args.nonce):
             return _emit({"status": "refused", "why": "that is not a request this card made"}, 2)
         return cmd_await_core(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
+    if args.cmd == "list":
+        return cmd_list(run=run, codex_read=codex_read)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None

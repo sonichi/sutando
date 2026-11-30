@@ -216,6 +216,13 @@ python3 src/result_publish.py "$WORKSPACE/results/task-chat-${_ts}.txt" << EOF
 EOF
 ```
 
+## Guest automation incident
+
+Moved from the "Chat-path task tracking" preamble of `CLAUDE.md`, which keeps the rule (a scheduled or
+one-shot agent that merely opened this repo is a guest and writes no task, result or liveness file).
+
+2026-07-11 incident: a Codex automation with `cwds=[this repo]` auto-loaded AGENTS.md and self-wrote a `task-chat` every 10 min; the core swallowed each one. Fix: run such automations in an isolated `/private/tmp` worktree with no repo cwd, per the safe pattern.
+
 ## Workspace resolution
 
 Moved verbatim from CLAUDE.md "Workspace contract" (2026-10-16 context-budget diet):
