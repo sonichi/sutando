@@ -107,6 +107,27 @@ def write_removal(config_dir, key: str, then, nonce: str, now: float, signs_out:
     write_request(config_dir, key, nonce, now, dict(more, signs_out=True) if signs_out and not then else more)
 
 
+KEEP_VERSION = 3        # {"v": 3, "op": "keep"}: an app that reads only v2 refuses it unread
+NO_KEY = "0" * 16       # a request that names no saved account still carries a well-formed key
+
+
+def write_keep(config_dir, nonce: str, now: float) -> None:
+    """Ask the app to keep the account the runtime is signed in with (its name, and a copy of its sign-in), so
+    it can be switched back to after a sign-in the connector runs replaces it."""
+    write_request(config_dir, NO_KEY, nonce, now, {"v": KEEP_VERSION, "op": "keep"})
+
+
+def consumer_keeps(config_dir, runtime: str, now=None) -> bool:
+    """Whether the app says it keeps `runtime`'s sign-in in use on request (the live marker's `keep`)."""
+    text, _ = read_regular(str(Path(config_dir) / CONSUMER), FILE_MAX, follow=False)
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        return False
+    keeps = data.get("keep") if isinstance(data, dict) else None
+    return consumer_live(data, runtime, now) and isinstance(keeps, list) and runtime in keeps
+
+
 def write_request(config_dir, key: str, nonce: str, now: float, more=None) -> None:
     """The request, whole and owner-only, linked in only where there is none (two writers cannot both win)."""
     path = Path(config_dir) / REQUEST

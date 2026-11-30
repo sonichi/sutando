@@ -299,6 +299,16 @@ Anywhere else the client shows "Open this on the computer that runs <agent> to s
   and its receipt is shown in place of the card. Without the app, or with an older one, the request is taken
   back after 90 s and the card says nothing changed. The long-lived agy starts afresh on the next turn
   after any switch the app made.
+- **Add account, from any device.** Where the desktop app keeps the account in use on request (its marker's
+  `"keep": ["antigravity"]`), "Add account…" asks first: the sign-in changes the account of every Antigravity
+  agent on this Mac, and the account in use stays saved. Its yes writes a `{"v":3,"op":"keep"}` request; only
+  the app can write the Keychain copy that lets the replaced account be switched back to. Once the app answers,
+  the connector runs `agy acp --login` on a pty (`agy_signin`), takes only a link to Google's own OAuth page, and
+  shows it with a box sealed for this sign-in (`card_seal`). The code typed there is opened once and written to
+  agy; nothing agy prints is logged or kept, since a terminal echoes what is typed. A code that is not sealed,
+  or is for an earlier sign-in, never reaches agy. After a sign-in the app is asked to keep again, so the new
+  account is listed. A sign-in not finished in ten minutes is ended. Without that marker the item says to
+  sign in on the computer, as before.
 - **The turn after a switch says so.** Each owner turn reads the account agy authenticated as from agy's own
   log (`~/.gemini/antigravity-cli/log/acp-server-*-<pid>.log`, `applyAuthResult: email=...`); when it differs
   from the last one seen the answer starts with (Switched to the <a…@domain> account.). Only the shortened address is kept
