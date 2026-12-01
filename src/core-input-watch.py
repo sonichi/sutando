@@ -740,9 +740,16 @@ def capture_styled(socket, session):
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
 
+# Set by --hold-file: while that file exists no key reaches the pane.
+_HOLD_FILE = None
+
+
 def send_keys(socket, session, key):
     """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
     when tmux accepted every step."""
+    if _HOLD_FILE and os.path.exists(_HOLD_FILE):
+        print(f"hold file present: not sending {key!r}", file=_sys.stderr, flush=True)
+        return False
     import tmux_pane_keys
     target = cli_wedge.core_target(socket, session)
     if not target:
@@ -889,6 +896,11 @@ def _name_seat(req, session, seat):
     req.actions = [Action(id=a.id, kind=a.kind, label=f"Open terminal ({session})")
                    if a.kind == "open_terminal" else a for a in req.actions]
     return req
+
+
+def host_reports(state, kind, states=(), kinds=()):
+    """True when the host said (--no-card-state / --no-card-kind) it reports this block itself."""
+    return state in states or (kind is not None and kind in kinds)
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
@@ -1364,7 +1376,15 @@ def main():
                     help="the core's account card script (default: this checkout's), so a usage-limit "
                          "screen sends the owner that card whichever launcher started this monitor (one "
                          "started while the core ran on Codex outlives a switch to Claude Code); '' for none")
+    ap.add_argument("--no-card-state", action="append", default=[], metavar="STATE",
+                    help="raise no card for this state: the host reports it itself (repeatable)")
+    ap.add_argument("--no-card-kind", action="append", default=[], metavar="KIND",
+                    help="raise no card for this gate kind: the host reports it itself (repeatable)")
+    ap.add_argument("--hold-file", default="",
+                    help="send no keys to the pane while this file exists (a host re-launching the core)")
     a = ap.parse_args()
+    global _HOLD_FILE
+    _HOLD_FILE = a.hold_file or None
     if a.helper_receipt_dir:
         from external_core_helpers import publish
         from workspace_default import resolve_workspace
@@ -1559,8 +1579,9 @@ def main():
                                   lambda k: send_keys(a.socket, a.session, k))
                 # Only the core's own seat owns tasks/; a worker's queue lives elsewhere.
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
-                req = escalate(hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                               queued=queued, runtime=runtime, workspace=workspace)
+                req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
+                    hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
+                    queued=queued, runtime=runtime, workspace=workspace)
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
