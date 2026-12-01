@@ -131,7 +131,7 @@ It rebuilds the unpushed work as one new commit on top of what the vault already
 - The new commit is built before anything in the workspace changes. If a run stops part way, run it again to finish; until then a normal sync refuses to run.
 - It stops and changes nothing when something is staged but not committed, when one of this host's changes does not apply cleanly to the vault's version, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
 
-A normal sync also never commits a credential-shaped file, including in the commit it makes before each pull; it alerts once per file.
+A normal sync also never commits a credential-shaped file, including in the commit it makes before each pull; it alerts once per file. If the vault already has such a file (it got in before this guard), an edit to it is not synced: the vault keeps its version, other hosts keep their copies, and the owner is alerted once. To take it out of the vault on purpose, first move it out of the workspace (or add it to `vault.sync.exclude`) on every host, then `git -C <workspace> rm --cached -- <file>` and sync: that removal reaches the other hosts too.
 
 **When recovery stops on a credential file.** Recovery publishes commits that never reached the vault, so it checks every file it would add or change. If one is credential-shaped (`.env`, `credentials*.json`, `token.json` and similar), it stops, changes nothing, and names the file. First move the file out of the workspace, or add it to `vault.sync.exclude`, so no later sync picks it up. Then untrack it, commit, and run recovery again:
 

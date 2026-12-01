@@ -1537,10 +1537,30 @@ echo v0 > "$T_A/notes/x-token.json"; git -C "$T_A" add -f notes/x-token.json; gi
 _sync_a
 echo secret > "$T_A/secret.txt"; rm "$T_A/notes/x-token.json"; ln -s ../secret.txt "$T_A/notes/x-token.json"
 _sync_a
-# The guard refuses the change by untracking the file (as for any credential-shaped edit).
-assert_eq "the vault never gets the symlink" "no-symlink" \
-  "$([ "$(git --git-dir="$T_VAULT" ls-tree "$T_BR_A" -- notes/x-token.json | awk '{print $1}')" = 120000 ] && echo symlink || echo no-symlink)"
+assert_eq "the vault keeps the old regular file, not the symlink" "100644" \
+  "$(git --git-dir="$T_VAULT" ls-tree "$T_BR_A" -- notes/x-token.json | awk '{print $1}')"
 assert_eq "the symlink stays on disk" "symlink" "$([ -L "$T_A/notes/x-token.json" ] && echo symlink || echo other)"
+
+
+echo
+echo "==== Test 72: an edit to a credential file the vault already has is not synced, and the peer keeps its copy (#5107) ===="
+_two_hosts t72 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+# Got into the vault before the guard, by a commit made outside the sync.
+echo v1 > "$T_A/notes/credentials.json"; git -C "$T_A" add -f notes/credentials.json; git -C "$T_A" commit -qm "pre-guard credentials"
+_sync_a
+SYNC_MODE=(--default); _sync_b
+assert_eq "setup: the peer has the file" "v1" "$(cat "$T_B/notes/credentials.json" 2>/dev/null || echo missing)"
+t72_alerts=$(_alerts_a)
+echo v2 > "$T_A/notes/credentials.json"
+for _i in 1 2; do _sync_a; _sync_b; done
+assert_eq "the peer keeps its copy" "v1" "$(cat "$T_B/notes/credentials.json" 2>/dev/null || echo missing)"
+assert_eq "the vault keeps the old version" "v1" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/credentials.json" 2>/dev/null || echo missing)"
+assert_eq "this host keeps its edit on disk" "v2" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "one alert" "$((t72_alerts + 1))" "$(_alerts_a)"
+case "$(cat "$(ls "$T_A/results"/proactive-*.txt | sort | tail -n 1)")" in *"already in the vault; your edit was not synced"*)
+  echo "  OK: the alert says the edit was not synced"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: alert wording"; fail=$((fail+1)) ;; esac
 
 # ============================================================================
 echo

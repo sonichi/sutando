@@ -838,12 +838,17 @@ _credential_shaped_path() {
 }
 
 # Tell the owner once per path that a credential-shaped file is being kept out of the backup.
+# $2 = "tracked" when the vault already has the file.
 _alert_secret_once() {
-    local _seen
+    local _seen _msg
     _seen="$(git rev-parse --git-dir)/sutando-secret-alerted"
     grep -Fxq -- "$1" "$_seen" 2>/dev/null && return 0
-    _alert_owner "Workspace backup is keeping '$1' out of the vault: it looks like a credential file. It stays on disk. To stop this alert for good, move it out of the workspace or add it to vault.sync.exclude." \
-        && printf '%s\n' "$1" >> "$_seen"
+    if [ "${2:-}" = "tracked" ]; then
+        _msg="'$1' looks like a credential and is already in the vault; your edit was not synced. Remove it from the vault deliberately (see docs/workspace-sync.md), or add it to vault.sync.exclude."
+    else
+        _msg="Workspace backup is keeping '$1' out of the vault: it looks like a credential file. It stays on disk. To stop this alert for good, move it out of the workspace or add it to vault.sync.exclude."
+    fi
+    _alert_owner "$_msg" && printf '%s\n' "$1" >> "$_seen"
     return 0
 }
 
@@ -851,11 +856,17 @@ _refuse_staged_secrets() {
     local _secret_hits=0 _sf
     while IFS= read -r -d '' _sf; do
         if _credential_shaped_path "$_sf"; then
-            # rm --cached works for both newly-added and tracked files;
-            # reset is the fallback for an added-but-never-committed path.
-            git rm -q --cached -- "$_sf" 2>/dev/null || git reset -q HEAD -- "$_sf" 2>/dev/null || true
-            color_warn "sync-workspace: SECRET-GUARD refused '$_sf' (credential-shaped path) — kept on disk, never synced"
-            _alert_secret_once "$_sf"
+            # A file the vault already has keeps its committed version: untracking it would
+            # commit a deletion that removes the peers' working copies.
+            if git cat-file -e "HEAD:$_sf" 2>/dev/null; then
+                git reset -q HEAD -- ":(literal)$_sf" 2>/dev/null || true
+                color_warn "sync-workspace: SECRET-GUARD kept the vault's version of '$_sf' (credential-shaped path); the edit stays on disk, unsynced"
+                _alert_secret_once "$_sf" tracked
+            else
+                git rm -q --cached -- ":(literal)$_sf" 2>/dev/null || git reset -q HEAD -- ":(literal)$_sf" 2>/dev/null || true
+                color_warn "sync-workspace: SECRET-GUARD refused '$_sf' (credential-shaped path) — kept on disk, never synced"
+                _alert_secret_once "$_sf"
+            fi
             _secret_hits=$((_secret_hits + 1))
         fi
     done < <(git diff --cached --name-only --diff-filter=AMT -z)
@@ -864,7 +875,6 @@ _refuse_staged_secrets() {
     # loop matched those D entries and its reset fallback RESTORED the .env
     # files to the index, silently undoing the heal (caught 2026-06-11).
     [ "$_secret_hits" -gt 0 ] && log "_refuse_staged_secrets: refused $_secret_hits credential-shaped file(s)"
-    return 0
     return 0
 }
 
