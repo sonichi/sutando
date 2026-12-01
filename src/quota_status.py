@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""The core's Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
+"""The core's (or a pool worker's) Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
 
 `project()` turns the quota record (`state/quota-state.json`) into the small block the gateway
 bridge sends as `health.quota` on its heartbeat, for the s.space agent sidebar. `read()` projects
 only a record of the core's own login, by the rule the recovery record and the limit hold use
 (`quota_availability.record_for_account`, which holds a status line record to `trusted_record`
-and a proxy record to its `acct_` label). The block carries only the 5-hour and
-7-day used percentages and reset times, the limit state, when a limit resumes, and when the
+and a proxy record to its `acct_` label). With `worker`, a pool worker on the core's Claude folder
+gets the core's block; one on its own folder the record of the account its current run was launched
+on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
+`accounts`; an unknown account has no block.
+The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
 record was last checked. Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
 
@@ -21,6 +24,8 @@ The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -107,16 +112,112 @@ def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
     return block
 
 
-def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None) -> Optional[dict]:
-    """The block for the core's current login, or None (a Codex core has no Claude quota)."""
+def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None,
+         worker: Optional[str] = None,
+         own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+    """The block for the core's current login, or for pool worker `worker` (`read_worker`): a worker
+    on the core's Claude folder the core's, one on its own folder its own; None when unknown or Codex."""
+    if worker is not None:
+        return read_worker(workspace, worker, own_folder, now)[1]
     if runtime == "codex":
         return None
+    raw = _quota_record(workspace)
+    if raw is None:
+        return None
+    # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
+    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
+
+
+def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
+                now: Optional[float] = None) -> tuple:
+    """(identity, block) for pool worker `worker` from one consistent read: the identity (run id,
+    account digest, shared folder) is read before and after the quota, and a change between gives (None, None)."""
+    before = worker_account(workspace, worker, own_folder)
+    run, account, runtime, shared = before
+    if run is None or runtime == "codex" or (account is None and not shared):
+        block = None
+    elif shared:  # it follows the folder's sign-in: exactly the core's block, under the core's runtime
+        import core_recovery_state
+        block = read(workspace, runtime=core_recovery_state.recorded_runtime(Path(workspace)), now=now)
+    else:
+        raw = _quota_record(workspace)
+        block = project(record_for_seat(raw, account), now) if raw is not None else None
+    if worker_account(workspace, worker, own_folder) != before:
+        return None, None
+    return ((run, account, shared) if block is not None else None), block
+
+
+def _quota_record(workspace: Path) -> Optional[dict]:
     try:
         raw = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
-    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
+    return raw if isinstance(raw, dict) else None
+
+
+def record_for_seat(payload: Any, digest: Optional[str]) -> Optional[dict]:
+    """The record of account `digest` only: the top level when it is that login's (by its own
+    trust rule), else that login's entry under `accounts`. An unknown account has none."""
+    if not isinstance(payload, dict) or not isinstance(digest, str) or not digest:
+        return None
+    if payload.get("source") == qa.STATUSLINE_SOURCE:
+        top = qa.trusted_record(payload, account=digest)
+    else:
+        top = payload if payload.get("account") == qa.account_label(digest) else None
+    if top is not None:
+        return top
+    held = payload.get("accounts")
+    entry = held.get(digest) if isinstance(held, dict) else None
+    # An `accounts` entry is keyed by its login and carries no `account` of its own.
+    return qa.trusted_record({**entry, "account": digest}, account=digest) if isinstance(entry, dict) else None
+
+
+_WORKER_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def worker_run(workspace: Path, worker: str) -> Optional[dict]:
+    """The pool worker's current, unended run as its records name it (incarnation id, tmux session,
+    runtime); None when unread. The session is the seat its launch account is recorded under."""
+    if not isinstance(worker, str) or not _WORKER_ID.fullmatch(worker):
+        return None
+    base = Path(workspace) / "state" / "workers" / worker
+    try:
+        current = json.loads((base / "current.json").read_text(encoding="utf-8"))
+        runs = json.loads((base / "incarnations.json").read_text(encoding="utf-8")).get("incarnations")
+        run = next(r for r in runs if isinstance(r, dict) and r.get("incarnation_id") == current["incarnation_id"])
+        seat = run["tmux"]["session_name"]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, StopIteration):
+        return None
+    rid = run.get("incarnation_id")
+    if not isinstance(seat, str) or not seat or run.get("ended_at") is not None or not isinstance(rid, str) or not rid:
+        return None
+    return {"id": run["incarnation_id"], "seat": seat, "runtime": run.get("runtime") or "claude"}
+
+
+def worker_account(workspace: Path, worker: str,
+                   own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> tuple:
+    """(run id, account digest, runtime, shares the core's Claude folder) of the worker's current run.
+    Only a launch record naming this run's incarnation id counts; a previous run's never does.
+    Without one, the worker shares the core's folder only when `own_folder(worker)` says it has none."""
+    run = worker_run(workspace, worker)
+    if run is None:
+        return None, None, None, False
+    try:
+        import core_limit_hold as clh
+        account, folder = clh.seat_launch(Path(workspace), run["seat"], run["id"])
+        core = clh.launch_config_dir()
+    except Exception:  # noqa: BLE001 -- an unreadable launch record is an unknown account
+        account = folder = core = None
+    if folder:
+        shared = bool(core) and os.path.realpath(folder) == os.path.realpath(core)
+    else:
+        try:
+            shared = own_folder is not None and own_folder(worker) is False
+        except Exception:  # noqa: BLE001 -- unknown is not shared
+            shared = False
+    if shared:
+        account = _core_account(workspace)
+    return run["id"], account, run["runtime"], shared
 
 
 def _core_account(workspace: Path) -> Optional[str]:
@@ -146,24 +247,34 @@ def moved(old: Optional[dict], new: Optional[dict], min_points: float = MIN_POIN
 
 
 class Debounced:
-    """A reader whose value changes only on `moved()` or after `max_hold_s`. Never raises."""
+    """A reader whose value changes only on `moved()` or after `max_hold_s`. Never raises.
+    With `keyed`, the reader returns (identity, block) from one read: a block is held only for its
+    own identity, and a failed read or an unknown identity holds nothing."""
 
-    def __init__(self, reader: Callable[[], Optional[dict]], *, min_points: float = MIN_POINTS,
-                 max_hold_s: float = MAX_HOLD_S, clock: Callable[[], float] = time.time):
+    def __init__(self, reader: Callable[[], Any], *, min_points: float = MIN_POINTS,
+                 max_hold_s: float = MAX_HOLD_S, clock: Callable[[], float] = time.time,
+                 keyed: bool = False):
         self._reader, self._min, self._max, self._clock = reader, min_points, max_hold_s, clock
+        self._keyed = keyed
         self._held: Optional[dict] = None
         self._held_at: Optional[float] = None
+        self._held_key: Any = None
 
     def __call__(self) -> Optional[dict]:
         now = self._clock()
         try:
-            new = self._reader()
-        except Exception:  # noqa: BLE001 -- a failed read keeps the last published block
+            got = self._reader()
+            key, new = got if self._keyed else (None, got)
+        except Exception:  # noqa: BLE001 -- a failed read keeps the last block, unless it is keyed
+            if self._keyed:
+                self._held = self._held_at = self._held_key = None
             return self._held
         new = new if isinstance(new, dict) else None
-        if (self._held_at is None or moved(self._held, new, self._min)
+        if self._keyed and key is None:
+            new = None
+        if (self._held_at is None or key != self._held_key or moved(self._held, new, self._min)
                 or now - self._held_at >= self._max):
-            self._held, self._held_at = new, now
+            self._held, self._held_at, self._held_key = new, now, key
         return self._held
 
 

@@ -114,7 +114,8 @@ Times are epoch seconds. `limit_state` is `allowed`, `overage` or `rejected`. `r
 
 - The block changes when a used percentage moves by at least 1 point or the limit state flips, and is otherwise refreshed at most every 5 minutes; a change sends a heartbeat early, nothing else does. The status line never sends anything.
 - A failed read keeps the last block; a broker that refuses the block (400/422) gets beats without it for an hour.
-- Not sent from a pool worker's lane, a Codex core, or a standalone Sparrow.
+- A pool worker's own lane sends its worker's block instead. A worker on the core's Claude folder follows that folder's sign-in, so it sends the core's block, whatever its launch record says. A worker on a Claude folder of its own sends the record of the account its current run was launched on (`core_limit_hold.seat_launch`: only a launch record naming that run's incarnation id), the top level when it is that login's, else its entry under `accounts`, by the same trust rule; with that account unknown or without a reading it sends none. A Codex worker sends none. The block and the run, account and folder it belongs to are read together; it is replaced at once when any of them changes, and nothing is held while they are unknown or change mid-read.
+- Not sent from a Codex core or a standalone Sparrow.
 - `QUOTA_STATUS_PUBLISH` (`manifest.json` `config`, default `true`; env overrides): `false` stops it at the gateway's next start.
 
 `python3 src/quota_status.py show` prints the block as it would be sent now.

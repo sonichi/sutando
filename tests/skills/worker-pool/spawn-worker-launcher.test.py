@@ -408,6 +408,13 @@ class TestSpawn(Base):
         inc = wi.incarnations(self.ws, got["worker_id"])[0]
         self.assertEqual(inc["tmux"]["session_name"], got["tmux"]["session_name"])
 
+    def test_the_launch_record_names_the_run_it_was_written_for(self):
+        import core_limit_hold
+        got = sw.spawn(self.ws, REPO, runner=FakeTmux(), require_sentinel=False)
+        seat = got["tmux"]["session_name"]
+        self.assertEqual(core_limit_hold._launch_record(self.ws, seat).get("run"), got["incarnation_id"])
+        self.assertEqual(core_limit_hold.seat_launch(self.ws, seat, "another-run"), (None, None))
+
     def test_two_workers_do_not_collide(self):
         t = FakeTmux()
         a = sw.spawn(self.ws, REPO, runner=t, require_sentinel=False)
@@ -474,6 +481,18 @@ class TestRuntimeStartFailure(Base):
         self.assertIn(wid, str(e.exception))
         self.assertIn("KEPT", str(e.exception))
         self.assertIn("attach", str(e.exception))
+
+    def test_a_retained_worker_records_its_launch_for_its_own_run(self):
+        import core_limit_hold
+        wid = "a" * 32
+        orig, wi.new_worker_id = wi.new_worker_id, lambda: wid
+        try:
+            with self.assertRaises(sw.SpawnRetained):
+                sw.spawn(self.ws, REPO, runner=FakeTmuxSlowStart(), require_sentinel=False)
+        finally:
+            wi.new_worker_id = orig
+        run = wi.current(self.ws, wid)["incarnation_id"]
+        self.assertEqual(core_limit_hold._launch_record(self.ws, wi.tmux_session_name(wid)).get("run"), run)
 
     def test_a_retained_worker_is_still_a_refusal_to_every_caller(self):
         """Callers catch SpawnRefused; a retained worker must not slip past them
