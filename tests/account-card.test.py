@@ -39,6 +39,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -1089,7 +1090,7 @@ class Taps(Base):
         def moving():
             raise DataDirUnsettled("moving")
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "active_app_data_dir", side_effect=moving):
+                mock.patch.object(acc, "settled_app_data_dir", side_effect=moving):
             self.assertIsNone(acc.store_dir())
             rc, out = self.tap(self.use_b)
             self.assertEqual((rc, out["status"], out["say"]), (2, "refused", acc.UNSETTLED))
@@ -1101,6 +1102,38 @@ class Taps(Base):
             self.assertIn(acc.UNSETTLED, json.dumps(card))
             self.assertEqual([b for b in picks(card) if b["reply"].startswith("Use ")], [], "no saved account offered")
         self.assertEqual(self.launch.calls, [])
+
+    def test_a_self_run_switch_holds_the_move_lock_only_while_writing(self):
+        import functools
+        from ag2_sparrow.desktop_accounts import move_lock
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        (home / "Library" / "Application Support").mkdir(parents=True)
+        path = home / "Library" / "Application Support" / ".space.ag2.desktop.lock"
+        seen = {}
+        real_save, real_restart = acc.save_current, self.restart
+
+        def save(store, text):
+            seen["writing"] = _can_lock(path)
+            return real_save(store, text)
+
+        def restart():
+            seen["restart"] = _can_lock(path)
+            return real_restart()
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "store_dir", return_value=self.store), \
+                mock.patch.object(acc, "move_lock", functools.partial(move_lock, home, "darwin")), \
+                mock.patch.object(acc, "save_current", side_effect=save):
+            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
+                                         live=self.live_account, held=lambda home, key: False)
+            self.assertEqual(self.live(), B, words)
+            self.assertEqual(seen, {"writing": False, "restart": True}, "held for the writes, free before the restart")
+            self.assertTrue(_can_lock(path), "released after")
+            with _held_lock(home):
+                self.signed_in(A)
+                state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
+                                             live=self.live_account, held=lambda home, key: False)
+                self.assertEqual((state, words, self.live()), ("error", acc.UNSETTLED, A), "nothing written")
 
     def test_a_key_the_store_no_longer_holds_is_gone(self):
         (self.store / f"{key_of('acct-b')}.json").unlink()
@@ -2615,6 +2648,28 @@ class Identity(unittest.TestCase):
         self.assertEqual(acc.masked_label("ChatGPT account (pro)"), "ChatGPT account (pro)")
 
 
+_LOCK_TRY = "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)"
+
+
+def _can_lock(path) -> bool:
+    """Whether another process can take the desktop's move lock now, without waiting."""
+    return subprocess.run([sys.executable, "-c", _LOCK_TRY, str(path)], stderr=subprocess.DEVNULL).returncode == 0
+
+
+@contextlib.contextmanager
+def _held_lock(home):
+    """Another process holding the desktop's move lock, as a desktop launch moving the folder does."""
+    path = Path(home) / "Library" / "Application Support" / ".space.ag2.desktop.lock"
+    code = _LOCK_TRY + "; print('held', flush=True); sys.stdin.read()"
+    child = subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        yield path
+    finally:
+        child.stdin.close()
+        child.wait()
+
+
 class SelfRunCoreStore(unittest.TestCase):
     """A core run from the user's own checkout (no SUTANDO_APP_SUPPORT, not under <app>/engine)
     finds the store the desktop keeps for it: accounts/codex-external/<16 hex of its real path>."""
@@ -2680,7 +2735,7 @@ class SelfRunCoreStore(unittest.TestCase):
     def _folders(self, *, old=False, new=False, marker=False, copied=False):
         """A home with the desktop's data folders as asked; (home, renamed, older, rule for this home on macOS)."""
         import functools
-        from ag2_sparrow.desktop_accounts import active_app_data_dir
+        from ag2_sparrow.desktop_accounts import settled_app_data_dir
         home = self.tmp / "home"
         base = home / "Library" / "Application Support"
         renamed, older = base / "space.ag2.desktop", base / "space.ag2.app"
@@ -2692,7 +2747,7 @@ class SelfRunCoreStore(unittest.TestCase):
             (base / ".space.ag2.desktop.ready").write_text("")
         if copied:
             (renamed / ".copied-from-space.ag2.app").write_text("x")
-        return home, renamed, older, functools.partial(active_app_data_dir, home=home, environ={}, platform="darwin")
+        return home, renamed, older, functools.partial(settled_app_data_dir, home=home, environ={}, platform="darwin")
 
     def _store_in(self, folder):
         key = hashlib.sha256(os.path.realpath(str(self.checkout)).encode()).hexdigest()[:16]
@@ -2716,31 +2771,69 @@ class SelfRunCoreStore(unittest.TestCase):
         _, renamed, older, rule = self._folders(old=True, new=True)
         self._store_in(renamed)
         mine = self._store_in(older)
-        with mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
+        with mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
             self.assertEqual(acc.external_store_dir(self.checkout), mine, "the desktop is still on the older folder")
 
     def test_a_moved_desktop_never_offers_the_older_folders_store(self):
         _, renamed, older, rule = self._folders(old=True, new=True, marker=True)
         self._store_in(older)
-        with mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
+        with mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
             self.assertIsNone(acc.external_store_dir(self.checkout), "the renamed folder has none")
             mine = self._store_in(renamed)
             self.assertEqual(acc.external_store_dir(self.checkout), mine)
 
-    def test_a_move_in_progress_is_not_guessed(self):
+    def test_a_leftover_staging_folder_alone_is_not_a_move(self):
+        home, renamed, older, rule = self._folders(old=True, new=True, marker=True)
+        mine = self._store_in(renamed)
+        (home / "Library" / "Application Support" / ".space.ag2.desktop.migrating").mkdir()
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+            self.assertFalse(acc.store_unsettled())
+            self.assertEqual(acc.external_store_dir(self.checkout), mine)
+
+    def test_the_desktops_move_lock_held_elsewhere_is_not_guessed(self):
         from ag2_sparrow.desktop_accounts import DataDirUnsettled
         home, renamed, older, rule = self._folders(old=True, new=True)
         self._store_in(older)
-        (home / "Library" / "Application Support" / ".space.ag2.desktop.migrating").mkdir()
-        with self.assertRaises(DataDirUnsettled):
-            rule()
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
-            self.assertTrue(acc.store_unsettled())
-            self.assertIsNone(acc.store_dir())
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(older)}), \
-                mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
-            self.assertFalse(acc.store_unsettled(), "a hosted engine is told its folder by the launcher")
+        with _held_lock(home) as path:
+            with self.assertRaises(DataDirUnsettled):
+                rule()
+            with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                    mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+                self.assertTrue(acc.store_unsettled())
+                with self.assertRaises(DataDirUnsettled):
+                    acc.external_store_dir(self.checkout)
+            with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(older)}), \
+                    mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+                self.assertFalse(acc.store_unsettled(), "a hosted engine is told its folder by the launcher")
+        self.assertTrue(_can_lock(path), "the holder let go")
+        self.assertEqual(rule(), older)
+
+    def test_the_lock_is_not_inherited_by_a_child(self):
+        from ag2_sparrow.desktop_accounts import move_lock
+        home, renamed, older, rule = self._folders(new=True)
+        path = home / "Library" / "Application Support" / ".space.ag2.desktop.lock"
+        opened, real_open = [], os.open
+
+        def spy(file, *a, **kw):
+            fd = real_open(file, *a, **kw)
+            if str(file) == str(path):
+                opened.append(fd)
+            return fd
+        with mock.patch("os.open", side_effect=spy), move_lock(home, "darwin"):
+            self.assertEqual(len(opened), 1)
+            self.assertFalse(os.get_inheritable(opened[0]), "a restarted core never gets the lock's fd")
+            self.assertFalse(_can_lock(path), "held while inside")
+            with move_lock(home, "darwin"):
+                pass  # re-entrant in one process
+            self.assertFalse(_can_lock(path), "an inner exit does not let go")
+            child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                     stdin=subprocess.PIPE, close_fds=False)
+        try:
+            self.assertTrue(_can_lock(path), "the child started inside does not keep the lock")
+        finally:
+            child.stdin.close()
+            child.wait()
 
     def test_other_platforms_use_the_one_folder_tauri_names(self):
         from ag2_sparrow.desktop_accounts import active_app_data_dir

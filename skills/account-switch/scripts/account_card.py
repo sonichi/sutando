@@ -77,6 +77,7 @@ Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refuse
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -101,7 +102,7 @@ import claude_add  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
-from ag2_sparrow.desktop_accounts import DataDirUnsettled, active_app_data_dir  # noqa: E402 - the desktop's folder rule
+from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -247,10 +248,23 @@ def store_unsettled() -> bool:
     if hosted_app():
         return False
     try:
-        active_app_data_dir()
+        settled_app_data_dir()
     except DataDirUnsettled:
         return True
     return False
+
+
+@contextlib.contextmanager
+def store_write(store: Path):
+    """Held around a write into a self-run core's store: the desktop's move lock, then the store still the
+    one it uses. Raises DataDirUnsettled otherwise. A hosted engine's folder is fixed by its launcher."""
+    if hosted_app():
+        yield
+        return
+    with move_lock():
+        if store_dir() != store:
+            raise DataDirUnsettled("the desktop's data folder changed")
+        yield
 
 
 def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None) -> Optional[Path]:
@@ -264,7 +278,7 @@ def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None)
         root = None
     if root is None:
         return None
-    data = data or active_app_data_dir()
+    data = data or settled_app_data_dir()
     if data is None:
         return None
     key = hashlib.sha256(os.path.realpath(str(root)).encode()).hexdigest()[:16]
@@ -844,7 +858,10 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     if store is not None:
         import codex_account
         try:
-            save_current(store, _live_auth(codex_home()))
+            with store_write(store):
+                save_current(store, _live_auth(codex_home()))
+        except DataDirUnsettled:
+            store, cur = None, dict(cur, note=UNSETTLED)
         except (OSError, codex_account.NoHome):
             pass  # the card still names the account; only the copy for switching back is missing
     cdir = claude_core_dir() if rt == "claude" else None
@@ -1600,10 +1617,13 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
                          "switch back to (an API key or an unreadable file), so I left it in place. Nothing changed.")
     was = masked_label(identity(before)[1]) if before else "no account"
     try:
-        save_current(store, before)
-        if before is not None and _saved_auth(store, identity(before)[0]) != before:
-            raise OSError("the current sign-in was not saved")
-        write_text_whole(home / "auth.json", want)
+        with store_write(store):
+            save_current(store, before)
+            if before is not None and _saved_auth(store, identity(before)[0]) != before:
+                raise OSError("the current sign-in was not saved")
+            write_text_whole(home / "auth.json", want)
+    except DataDirUnsettled:
+        return "error", UNSETTLED
     except OSError as e:
         try:
             _restore(home, before)
