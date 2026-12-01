@@ -35,10 +35,8 @@ def seed(ccd, trust_dirs=(), accept_bypass=False):
     if cfg.get("hasCompletedOnboarding") is not True:
         cfg["hasCompletedOnboarding"] = True
         changed = True
-    # Claude-in-Chrome onboarding seed: a session launched with --chrome shows a
-    # "Claude in Chrome" acknowledgement prompt on first run in a fresh scoped
-    # config, which --dangerously-skip-permissions does not bypass. Pre-accept it
-    # the same way as hasCompletedOnboarding.
+    # A --chrome session asks a "Claude in Chrome" acknowledgement on first run in a
+    # fresh config; --dangerously-skip-permissions does not bypass it.
     if cfg.get("hasCompletedClaudeInChromeOnboarding") is not True:
         cfg["hasCompletedClaudeInChromeOnboarding"] = True
         changed = True
@@ -67,13 +65,8 @@ def seed(ccd, trust_dirs=(), accept_bypass=False):
             entry["hasTrustDialogAccepted"] = True
             changed = True
             trusted_dirs.append(d)
-    # Dangerous-mode seed (env-gated, detached-only). A session launched with
-    # --dangerously-skip-permissions shows a "Bypass Permissions mode / Yes, I
-    # accept" prompt on first run in a fresh scoped config, which that flag does
-    # NOT bypass — a detached no-TTY session hangs on it forever. Pre-accept by
-    # seeding skipDangerousModePermissionPrompt in <ccd>/settings.json, gated on
-    # the dedicated SUTANDO_ACCEPT_BYPASS_PERMISSIONS opt-in so only a caller that
-    # explicitly asked for headless auto-accept gets it.
+    # --dangerously-skip-permissions does NOT bypass its own "Bypass Permissions mode"
+    # acknowledgement, so a detached session hangs on it; opt-in, never by default.
     if accept_bypass:
         settings_path = os.path.join(ccd, "settings.json")
         try:
