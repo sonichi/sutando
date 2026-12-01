@@ -373,7 +373,9 @@ class Reply(Base):
 
     def forged(self, *a, **kw):
         rc, out = self.reply(*a, **kw)
-        self.assertEqual((rc, out["status"], out["say"]), (1, "forged_or_stale_click", ac.UNMATCHED_CLICK), (a, kw))
+        # A tap on a card this agent finished is refused too, with the out-of-date line rather than the unmatched one.
+        say = ac.STALE_CLICK if out.get("stale") else ac.UNMATCHED_CLICK
+        self.assertEqual((rc, out["status"], out["say"]), (1, "forged_or_stale_click", say), (a, kw))
         return out
 
     def first_click(self, kind, target, verb, words, event="$confirm"):

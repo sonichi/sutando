@@ -6,7 +6,9 @@ agent posted it), in the room it was posted in, replies to that card's own event
 that card offered. One JSON file per workspace: event id -> {card id, room, lane, handler, offered reply
 text -> its command ("" for plain words), picker, expiry}. A newer card with the same id in the same
 room replaces the older record, so a settled card's buttons stop acting; the replaced event is kept as
-retired, so a retried send the platform answers with it is a no-op and never displaces the newer card. The caller passes the
+retired, so a retried send the platform answers with it is a no-op and never displaces the newer card. A retired
+record keeps what its card offered and which event replaced it (`by`), so a tap on it can be told apart from
+a forgery and followed to the card that shows now (`successor`). The caller passes the
 workspace; nothing here resolves it. Standard library only, plus file_lock and local_record.
 """
 from __future__ import annotations
@@ -144,7 +146,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
                 return False
             for k, v in same.items():
                 cards.pop(k)
-                retired[k] = _retire(v, "replaced", now)
+                retired[k] = _retire(v, "replaced", now, by=event_id)
         if payloads or picker:
             cards[event_id] = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room,
                                "lane": lane, "handler": handler, "expires_at": now + ttl_s, "issued_at": order}
@@ -167,10 +169,15 @@ def _retire_until(entry: object, now: float) -> float:
     return max(own, now + TTL_S)
 
 
-def _retire(entry: object, why: str, now: float) -> dict:
-    """A retired id's record; it keeps the room its card was posted in, when that is known."""
-    room = str(entry.get("room") or "") if isinstance(entry, dict) else ""
-    return {"why": why, "expires_at": _retire_until(entry, now), **({"room": room} if room else {})}
+# What a retired record keeps of its card, so a later tap on it is still known as one on this agent's card.
+_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker")
+
+
+def _retire(entry: object, why: str, now: float, by: str = "") -> dict:
+    """A retired id's record: the room, card id, connection, handler and offers its card had, when known,
+    and `by`, the event that replaced it."""
+    kept = {k: entry[k] for k in _KEPT if isinstance(entry, dict) and entry.get(k) not in (None, "")}
+    return {"why": why, "expires_at": _retire_until(entry, now), **kept, **({"by": by} if by else {})}
 
 
 def settle(workspace: Path, event_id: str, *, now: Optional[float] = None) -> bool:
@@ -196,6 +203,31 @@ def live(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Opti
     if not isinstance(entry, dict) or float(entry.get("expires_at") or 0) <= now:
         return None
     return entry if isinstance(entry.get("offers"), dict) else None
+
+
+def retired(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[dict]:
+    """The record of the card this agent posted as `event_id` that is no longer live (replaced or settled),
+    while it is still remembered; None for a live card or an id it does not know."""
+    now = time.time() if now is None else now
+    entry = _retired(ledger_path(workspace), now).get(str(event_id or ""))
+    return entry if isinstance(entry, dict) else None
+
+
+def successor(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[tuple]:
+    """(event id, record) of the live card that replaced the retired card `event_id`, through any chain of
+    replacements; None when it was settled, or nothing that replaced it is live now."""
+    now = time.time() if now is None else now
+    path = ledger_path(workspace)
+    gone, cards, seen = _retired(path, now), _read(path), set()
+    at = str(event_id or "")
+    while at in gone and at not in seen:
+        seen.add(at)
+        nxt = str(gone[at].get("by") or "")
+        if not nxt or gone[at].get("why") != "replaced":
+            return None
+        at = nxt
+    entry = live(workspace, at, now=now) if at != str(event_id or "") else None
+    return (at, entry) if entry is not None and isinstance(cards.get(at), dict) else None
 
 
 def issued(workspace: Path, event_id: str, room: str = "", *, now: Optional[float] = None) -> bool:
