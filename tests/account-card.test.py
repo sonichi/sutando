@@ -1677,6 +1677,7 @@ class Edges(Base):
         with mock.patch.object(codex_account, "home", return_value=self.home):
             self.assertEqual(_real_codex_home(), self.home)
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}):
+            (self.app / "runtime.json").write_text("{}")
             with mock.patch.object(sutando_config, "desktop_runtime_selection_path",
                                    return_value=self.app / "runtime.json"):
                 self.assertEqual(acc.store_dir(), self.store)
@@ -2634,6 +2635,22 @@ class SelfRunCoreStore(unittest.TestCase):
                 self.assertEqual(acc.store_dir(), self.store)
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.data)}):
             self.assertEqual(acc.store_dir(), self.data / "accounts" / "codex", "a hosted engine keeps the core's store")
+
+    def test_an_engine_parent_without_runtime_json_is_not_a_hosted_engine(self):
+        checkout = self.tmp / "engine" / "sutando"
+        checkout.mkdir(parents=True)
+        key = hashlib.sha256(os.path.realpath(str(checkout)).encode()).hexdigest()[:16]
+        own = self.data / "accounts" / "codex-external" / key
+        own.mkdir(parents=True)
+        (self.tmp / "accounts" / "codex").mkdir(parents=True)
+        real = acc.external_store_dir
+        import sutando_config
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(sutando_config, "_find_repo_root", return_value=checkout), \
+                mock.patch.object(acc, "external_store_dir", side_effect=lambda: real(None, self.data)):
+            self.assertEqual(acc.store_dir(), own, "no runtime.json: the checkout's own store")
+            (self.tmp / "runtime.json").write_text('{"coreRuntime": "codex"}')
+            self.assertEqual(acc.store_dir(), self.tmp.resolve() / "accounts" / "codex", "runtime.json: the bundled store")
 
     def test_no_checkout_means_no_store(self):
         import sutando_config

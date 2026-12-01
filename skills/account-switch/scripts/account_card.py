@@ -230,7 +230,8 @@ def store_dir() -> Optional[Path]:
             path = desktop_runtime_selection_path()
         except Exception:  # noqa: BLE001 - no config: no desktop
             path = None
-        app = str(path.parent) if path else ""
+        # The path is inferred from an `engine` parent folder; only a runtime.json there proves a desktop hosts it.
+        app = str(path.parent) if path is not None and path.is_file() else ""
     return Path(app).joinpath(*STORE_SUB) if app else external_store_dir()
 
 
