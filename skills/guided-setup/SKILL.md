@@ -36,7 +36,7 @@ read, and `answers` on the update. Everything else works on platform steps too.
 On `onboarding.welcome`, read the profile. Go on only if all of these hold:
 
 - `lead.agent` is you
-- `lead.run_id` matches the task's `onboarding.run_id`
+- `lead.run_id` matches the run id in the task's platform note or text, when it has one
 - `lead.state` is `pending` or `in_progress`
 
 Otherwise this is an ordinary message. Answer it as usual and run no step.
