@@ -413,7 +413,9 @@ LOCK_DIR="${SUTANDO_SYNC_LOCK_DIR:-/tmp/sync-workspace.lock.d}"
 
 # Holder identity = pid + process start time, so a pid recycled after a reboot
 # (/tmp survives reboots on macOS) fails the check instead of passing kill -0.
-_proc_start() { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'; }
+# Empty, not a failure, when the process is gone: under pipefail a failed ps would end the
+# caller, so a killed run's lock was never reclaimed.
+_proc_start() { { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'; } || true; }
 
 acquire_lock() {
     # Stale means the HOLDER IS GONE (or its identity does not match), not
@@ -1568,24 +1570,43 @@ _rollback_dir() { echo "$WORKSPACE_DIR/.git/sutando-rollback"; }
 HELD_DIR=""
 _hold_back_edits() {
     local _p _sha _list _peer _touched
-    HELD_DIR="$(git rev-parse --git-dir)/sutando-held-back/$(date +%Y%m%dT%H%M%S)-$$"
+    HELD_DIR="$(git rev-parse --absolute-git-dir)/sutando-held-back/$(date +%Y%m%dT%H%M%S)-$$"
     _list="$HELD_DIR.scan"; _touched="$HELD_DIR.touched"
-    mkdir -p "$(dirname "$HELD_DIR")" && : > "$HELD_DIR.list" && : > "$_touched" || return 1
+    mkdir -p "$(dirname "$HELD_DIR")" && : > "$HELD_DIR.list.tmp" && : > "$_touched" || return 1
     for _peer in "$@"; do
-        { git diff --name-only --no-renames "HEAD...$_peer" 2>/dev/null || git diff --name-only --no-renames HEAD "$_peer"; } >> "$_touched" || return 1
+        # -z keeps non-ASCII paths unquoted, so they match the worktree list below.
+        { git diff --name-only --no-renames -z "HEAD...$_peer" 2>/dev/null || git diff --name-only --no-renames -z HEAD "$_peer"; } \
+            | tr '\0' '\n' >> "$_touched" || return 1
     done
     git diff --name-only --no-renames --diff-filter=M -z > "$_list" || return 1
     while IFS= read -r -d '' _p; do
         [ -f "$_p" ] && [ ! -L "$_p" ] || continue
         grep -Fxq -- "$_p" "$_touched" || continue
         _sha="$(git rev-parse -q --verify "HEAD:$_p")" || continue
-        { mkdir -p "$(dirname "$HELD_DIR/$_p")" && cp -p "$_p" "$HELD_DIR/$_p.tmp" \
+        { mkdir -p "$(dirname "$HELD_DIR/$_p")" && cp -p -- "$_p" "$HELD_DIR/$_p.tmp" \
             && mv "$HELD_DIR/$_p.tmp" "$HELD_DIR/$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; } || return 1
-        printf '%s\t%s\n' "$_sha" "$_p" >> "$HELD_DIR.list" || return 1
-        git checkout -q HEAD -- ":(literal)$_p" || return 1
-        log "_hold_back_edits: '$_p' held in $HELD_DIR during the merge"
+        printf '%s\t%s\n' "$_sha" "$_p" >> "$HELD_DIR.list.tmp" || return 1
     done < "$_list"
     rm -f "$_list" "$_touched"
+    # The manifest is in place before any file is reset, so a stopped run can be reconciled.
+    mv "$HELD_DIR.list.tmp" "$HELD_DIR.list" || return 1
+    while IFS="$(printf '\t')" read -r _sha _p; do
+        git checkout -q HEAD -- ":(literal)$_p" || return 1
+        log "_hold_back_edits: '$_p' held in $HELD_DIR during the merge"
+    done < "$HELD_DIR.list"
+}
+
+# A run stopped between holding edits back and putting them back leaves its manifest;
+# finish each one the same way, never writing over a file changed since.
+_reconcile_held_back() {
+    local _m _keep="$HELD_DIR"
+    for _m in "$(git rev-parse --absolute-git-dir)"/sutando-held-back/*.list; do
+        [ -f "$_m" ] || continue
+        HELD_DIR="${_m%.list}"
+        log "_reconcile_held_back: finishing held edits left by an earlier run in $HELD_DIR"
+        _restore_held_back
+    done
+    HELD_DIR="$_keep"
 }
 
 # Puts each held edit back unless a merge changed or removed that file; then the local
@@ -1594,16 +1615,18 @@ _restore_held_back() {
     local _sha _p _now
     [ -n "$HELD_DIR" ] && [ -f "$HELD_DIR.list" ] || return 0
     while IFS="$(printf '\t')" read -r _sha _p; do
+        # Never reset (a stop before its checkout): the edit is still on disk.
+        if [ -f "$_p" ] && cmp -s -- "$_p" "$HELD_DIR/$_p"; then rm -f "$HELD_DIR/$_p"; continue; fi
         _now="$(git rev-parse -q --verify "HEAD:$_p" || true)"
         if [ "$_now" = "$_sha" ] && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null; then
-            if cp -p "$HELD_DIR/$_p" "$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; then
+            if cp -p -- "$HELD_DIR/$_p" "$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; then
                 rm -f "$HELD_DIR/$_p"; continue
             fi
         fi
-        log "_restore_held_back: '$_p' changed in the merge; the local edit stays at $HELD_DIR/$_p"
-        _alert_owner "'$_p': a peer changed it while your local edit was held back; your version is at $HELD_DIR/$_p." || true
+        log "_restore_held_back: '$_p' changed while held back; the local edit stays at $HELD_DIR/$_p"
+        _alert_owner "'$_p' changed while your local edit was held back (a peer changed it, or it was edited after an interrupted sync); your version is at $HELD_DIR/$_p." || true
     done < "$HELD_DIR.list"
-    rm -f "$HELD_DIR.list"
+    rm -f "$HELD_DIR.list" "$HELD_DIR.list.tmp"
     find "$HELD_DIR" -type d -empty -delete 2>/dev/null || true
 }
 
@@ -1668,6 +1691,8 @@ _finish_pending_rollback() {
         || die "an earlier pull did not finish its rollback to $_sha, and it still cannot; local edits are saved under $_d/keep; nothing pushed"
     log "_finish_pending_rollback: finished the rollback to $_sha left by an earlier run"
     color_warn "sync-workspace: finished an earlier pull's rollback to $_sha before syncing"
+    # That run also stopped before putting held-back edits back.
+    _reconcile_held_back
 }
 
 _pull_only_impl() {
@@ -1685,6 +1710,7 @@ _pull_only_impl() {
         echo "DRY-RUN: would fetch + merge peer branches" >&2
         return 0
     fi
+    _reconcile_held_back
 
     log "_pull_only_impl: fetching all peer branches"
     # --prune: without it, a peer's branch rename (e.g. the #1459 flat →
@@ -1745,8 +1771,10 @@ _pull_only_impl() {
     peers=$(git for-each-ref --format='%(committerdate:unix) %(refname:short)' refs/remotes/origin/host/ 2>/dev/null \
                 | sort -n | awk '{print $2}')
     # shellcheck disable=SC2086
-    _hold_back_edits $(printf '%s\n' $peers | grep -vFx "origin/${current_branch}") \
-        || die "pull-only: could not hold back local edits for the merge, nothing merged; saved copies are under $HELD_DIR"
+    if ! _hold_back_edits $(printf '%s\n' $peers | grep -vFx "origin/${current_branch}"); then
+        _restore_held_back
+        die "pull-only: could not hold back local edits for the merge, nothing merged; any saved copies are under $HELD_DIR"
+    fi
 
     local merged=0 _mfail=""
     for peer in $peers; do
@@ -1771,7 +1799,7 @@ _pull_only_impl() {
             # git refused before merging (a local file in the way): nothing from this peer arrived.
             log "_pull_only_impl: git refused to merge $peer; nothing from it was merged"
             color_warn "sync-workspace: could not merge $peer (a local file is in the way); see $LOG"
-            _mfail="$_mfail $peer"
+            _mfail="$_mfail $peer (a local file is in the way)"
         else
             log "_pull_only_impl: conflict merging $peer; resolving via --ours (use-local fallback)"
             # NUL-delimited walk: the previous `for f in $(git diff ...)` form
@@ -1788,7 +1816,7 @@ _pull_only_impl() {
                 log "_pull_only_impl: merge of $peer did NOT conclude; aborting it"
                 color_warn "sync-workspace: conflict resolution for $peer failed to conclude — aborted that merge; will retry next tick"
                 git merge --abort 2>/dev/null || true
-                _mfail="$_mfail $peer"
+                _mfail="$_mfail $peer (its conflicts could not be resolved)"
                 continue
             fi
             merged=$((merged + 1))
@@ -1830,7 +1858,8 @@ _pull_only_impl() {
         log "_pull_only_impl: ABORT — pull $tripped_reason; resetting to $pre_pull_sha"
         if [ -n "$pre_pull_sha" ] && ! _run_rollback; then
             # Stop the whole run: pushing an unfinished rollback would publish the refused merge.
-            die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(_rollback_dir)/keep; nothing pushed"
+            _restore_held_back
+            die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(_rollback_dir)/keep${HELD_DIR:+, and held-back edits under $HELD_DIR}; nothing pushed"
         fi
         _restore_held_back
         echo "sync-workspace: REFUSING pull — peer $tripped_reason. Reset to pre-pull state. Set SUTANDO_FORCE_SYNC=1 to override." >&2
@@ -1844,7 +1873,7 @@ _pull_only_impl() {
     if [ -n "$_mfail" ]; then
         log "_pull_only_impl: could not merge:$_mfail"
         if [ ! -f "$_mmark" ]; then
-            _alert_owner "Workspace backup could not bring in changes from:$_mfail. A local file is in the way; see $LOG." && : > "$_mmark"
+            _alert_owner "Workspace backup could not bring in changes from:$_mfail. See $LOG." && : > "$_mmark"
         fi
         echo "sync-workspace: pull-only incomplete (merged $merged peer branches; could not merge:$_mfail)" >&2
         return 1
@@ -2105,6 +2134,7 @@ _push_only_impl() {
         echo "DRY-RUN: would stage + commit + push to refs/heads/host/$(_host_ws_segment)" >&2
         return 0
     fi
+    _reconcile_held_back
 
     # Whitelist enforcement lives in .git/info/exclude (see _init_impl
     # rationale + the 2026-06-04 leak fix that motivated moving it there).
@@ -2254,11 +2284,14 @@ cmd_default_bidirectional() {
         return 0
     fi
     acquire_lock
-    _pull_only_impl || true   # pull failures shouldn't block push
+    # A failed pull doesn't block the push, but it keeps the run's exit code nonzero.
+    local _prc=0
+    _pull_only_impl || _prc=$?
     # `|| _rc=$?`, NOT a bare call then `$?`: under `set -e` a non-zero
     # `_push_only_impl` would exit before the reporter below ever runs.
     local _rc=0
     _push_only_impl || _rc=$?
+    [ "$_rc" -ne 0 ] || _rc="$_prc"
     # Report rather than auto-merge: a union merge loses no line but resurrects
     # an in-place retraction beneath its own correction, where it reads as current.
     _report_unmerged_conflicts || true   # fail-open: never change sync's outcome
