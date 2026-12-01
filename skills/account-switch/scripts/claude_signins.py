@@ -44,7 +44,7 @@ _REPO = Path(__file__).resolve().parents[3]
 sys.path[:0] = [] if str(_REPO / "src") in sys.path else [str(_REPO / "src")]
 
 from claude_account import account_digest, account_identity, keychain_service, oauth_account  # noqa: E402
-from claude_account import LABEL_SEPARATOR as SEP  # noqa: E402
+from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  # noqa: E402
 
 SAVED_SERVICE = "Sutando saved Claude sign-in"
 INDEX = ("state", "claude-signins.json")

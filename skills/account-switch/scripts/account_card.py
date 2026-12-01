@@ -469,7 +469,7 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
         if not acct.get("kind") and ident is None:
             return {"runtime": rt, "signed_in": False, "shown": "", "key": ""}
         email = masked(str(acct.get("email") or "")) or (masked_label(ident[1]) if ident else "")
-        org = str(acct.get("workspace") or "").strip() if email else ""
+        org = signins.one_line(acct.get("workspace")) if email else ""
         return {"runtime": rt, "signed_in": signed, "shown": signins.SEP.join(p for p in (email, org) if p)
                 or "a ChatGPT account", "email": email, "key": ident[0] if ident else ""}
     st = claude_status(run)

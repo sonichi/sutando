@@ -346,12 +346,14 @@ class CodexCard(Base):
         self.assertEqual(self.fake.calls[0][3], DM)
 
     def test_the_in_use_line_names_the_workspace_codex_reports(self):
-        for workspace, want in (("Acme", "alice@example.com · Acme"), (None, "alice@example.com")):
+        for workspace, want in (("Acme", "alice@example.com · Acme"), (None, "alice@example.com"),
+                                (" Ac\nme\x1b[2J ", "alice@example.com · Ac me [2J"), ("A" * 200, "alice@example.com · " + "A" * 120),
+                                (42, "alice@example.com")):
             with self.subTest(workspace=workspace):
                 cur = acc.current("codex", codex_read=lambda home: {"kind": "chatgpt", "verified": True,
                                                                     "email": "alice@example.com", "workspace": workspace})
                 self.assertEqual((cur["shown"], cur["email"]), (want, "alice@example.com"))
-                self.assertEqual(acc.in_use_words(cur), f"I'm using {want}.")
+                self.assertEqual(acc.in_use_words(cur), f"I'm using {ac.md_escape(want)}.")
 
     def test_post_saves_the_signed_in_account_in_the_desktop_format_privately(self):
         self.signed_in(A)
@@ -745,6 +747,22 @@ class ClaudeCoreSwitch(Base):
                                  execute=self.fake.execute, popen=self.launch, run=self.claude_run)
         self.assertEqual(json.loads(out.getvalue())["say"], "Already using susan@example.com — nothing to change.")
         self.assertEqual(rc, 0)
+        self.assertFalse((self.cdir / acc.REQUEST).exists())
+
+    def test_an_organisation_in_the_config_still_marks_the_account_in_use(self):
+        (self.cdir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "77777777-aaaa-4aaa-8aaa-777777777777", "emailAddress": "susan@example.com",
+            "organizationUuid": "88888888-bbbb-4bbb-8bbb-888888888888", "organizationName": "Acme"}}))
+        self.post()
+        card = self.fake.cards()[0]
+        self.assertIn("I'm using susan@example.com · Acme.", card["text"])
+        self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
+                         [("susan@example.com (current)", True), ("bob@work.io", False)])
+        headers = {"channel_id": DM, "reply_to_event": "$card1", "source_message_id": "$t"}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            acc.claude_pick(self.ws, headers, ckey("susan@example.com"), self.cdir, 100.0, core=CORE,
+                            execute=self.fake.execute, popen=self.launch, run=self.claude_run)
+        self.assertEqual(json.loads(out.getvalue())["say"], "Already using susan@example.com — nothing to change.")
         self.assertFalse((self.cdir / acc.REQUEST).exists())
 
     def watch(self, answer=None, *, claim=False, write_at=0.0):
