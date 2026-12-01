@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared setup for the sync-workspace suites: deny-by-default for the real memory repo, a
 # private git config, the fixture repo and vault, and the assert helpers. Source it first.
 _SWH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

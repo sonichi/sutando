@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Multi-host helpers for the sync-workspace suites. Source after sync-workspace-harness.sh.
 
 # A fixture repo whose result publisher records alerts, and fails when T46_PUBLISH_FAIL is set.
