@@ -92,7 +92,23 @@ test('(b) client attached with the upstream ACTIVE: a voice.seconds bucket every
 	h.advance(3 * TICK);
 	const recs = voiceSeconds();
 	assert.deepEqual(recs.map((r) => r.quantity), [30, 30, 30]);
-	assert.deepEqual(recs.map((r) => r.usage_id), [0, 1, 2].map((i) => `voice.seconds:sess-live:b${(T0 + 5_000 + i * TICK) / 1000}`));
+	assert.deepEqual(recs.map((r) => r.usage_id), [0, 1, 2].map((i) => `voice.seconds:sess-live:b${T0 + 5_000 + i * TICK}`));
+});
+
+test('a sub-second resumption blip: the restarted bucket keeps its own usage_id', () => {
+	// The receiver dedups on usage_id: a bucket sharing the previous one's id would be dropped.
+	const h = harness('sess-blip');
+	h.to('CONNECTING');
+	h.to('ACTIVE');
+	h.attach();
+	h.advance(600);
+	h.to('RECONNECTING');
+	h.advance(200);
+	h.to('ACTIVE');
+	h.advance(TICK);
+	const recs = voiceSeconds();
+	assert.deepEqual(recs.map((r) => r.quantity), [1, 30]);
+	assert.equal(new Set(recs.map((r) => r.usage_id)).size, 2, `colliding ids: ${recs.map((r) => r.usage_id).join(', ')}`);
 });
 
 test('(c) upstream lost or parked while metering: records stop', () => {
