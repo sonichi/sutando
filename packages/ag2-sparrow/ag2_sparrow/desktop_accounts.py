@@ -73,6 +73,34 @@ def app_data_dirs(agent: str, login_dir: str, leaf: str, home=None, environ=None
     return list(dict.fromkeys(found))
 
 
+READY_MARKER = ".space.ag2.desktop.ready"
+COPIED_FROM = ".copied-from-space.ag2.app"
+MOVING = ".space.ag2.desktop.migrating"
+
+
+class DataDirUnsettled(Exception):
+    """The desktop is moving its data folder, so which one it uses cannot be told yet."""
+
+
+def active_app_data_dir(home=None, environ=None, platform=None):
+    """The one data folder the desktop app uses for this user, by its own rule (engine/app-support.sh
+    `ag2_app_support_dir`): on macOS `space.ag2.desktop` once the app moved there (its ready marker, or
+    the copy's own record) or on a new install, else `space.ag2.app`; elsewhere `space.ag2.app`.
+    None when there is none to name; raises DataDirUnsettled while a move is in progress."""
+    env = os.environ if environ is None else environ
+    home = Path(home) if home is not None else Path.home()
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        base = home / "Library" / "Application Support"
+        if (base / MOVING).exists():
+            raise DataDirUnsettled(f"{base / MOVING} exists")
+        new, old = base / "space.ag2.desktop", base / "space.ag2.app"
+        return new if (base / READY_MARKER).exists() or (new / COPIED_FROM).is_file() or not old.is_dir() else old
+    if plat.startswith("win"):
+        return Path(env["APPDATA"]) / "space.ag2.app" if env.get("APPDATA") else None
+    return Path(env.get("XDG_DATA_HOME") or home / ".local" / "share") / "space.ag2.app"
+
+
 def codex_saved(agent: str, codex_home: str, dirs=None) -> dict:
     """{key: address} of the Codex accounts the desktop saved for `agent`, from the first app data dir that
     has its folder; {} for none. Each file's label is all that is taken from it."""

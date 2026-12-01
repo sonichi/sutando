@@ -1083,6 +1083,25 @@ class Taps(Base):
             self.assertEqual(out["status"], ac.FORGED, kw)
         self.assertEqual(self.launch.calls, [])
 
+    def test_a_self_run_core_changes_nothing_while_the_desktop_moves_its_data_folder(self):
+        from ag2_sparrow.desktop_accounts import DataDirUnsettled
+
+        def moving():
+            raise DataDirUnsettled("moving")
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "active_app_data_dir", side_effect=moving):
+            self.assertIsNone(acc.store_dir())
+            rc, out = self.tap(self.use_b)
+            self.assertEqual((rc, out["status"], out["say"]), (2, "refused", acc.UNSETTLED))
+            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
+                                         live=self.live_account, held=lambda home, key: False)
+            self.assertEqual((state, words, self.live(), self.restarts), ("error", acc.UNSETTLED, A, []))
+            self.post()
+            card = self.fake.cards()[-1]
+            self.assertIn(acc.UNSETTLED, json.dumps(card))
+            self.assertEqual([b for b in picks(card) if b["reply"].startswith("Use ")], [], "no saved account offered")
+        self.assertEqual(self.launch.calls, [])
+
     def test_a_key_the_store_no_longer_holds_is_gone(self):
         (self.store / f"{key_of('acct-b')}.json").unlink()
         rc, out = self.tap(self.use_b)
@@ -2658,18 +2677,81 @@ class SelfRunCoreStore(unittest.TestCase):
             self.assertEqual(acc.store_dir(), self.tmp / "accounts" / "codex", "the launcher's env: the bundled store")
             self.assertEqual(acc.claude_index(), self.tmp / "accounts" / "claude" / "index.json")
 
-    @unittest.skipUnless(sys.platform == "darwin", "the macOS data folder names")
-    def test_the_older_app_data_folder_is_looked_in_too(self):
+    def _folders(self, *, old=False, new=False, marker=False, copied=False):
+        """A home with the desktop's data folders as asked; (home, renamed, older, rule for this home on macOS)."""
+        import functools
+        from ag2_sparrow.desktop_accounts import active_app_data_dir
         home = self.tmp / "home"
-        key = hashlib.sha256(os.path.realpath(str(self.checkout)).encode()).hexdigest()[:16]
         base = home / "Library" / "Application Support"
-        old = base / "space.ag2.app" / "accounts" / "codex-external" / key
-        old.mkdir(parents=True)
-        with mock.patch.object(Path, "home", return_value=home):
-            self.assertEqual(acc.external_store_dir(self.checkout), old, "only the older folder has it")
-            new = base / "space.ag2.desktop" / "accounts" / "codex-external" / key
-            new.mkdir(parents=True)
-            self.assertEqual(acc.external_store_dir(self.checkout), new, "the current folder first")
+        renamed, older = base / "space.ag2.desktop", base / "space.ag2.app"
+        base.mkdir(parents=True, exist_ok=True)
+        for want, folder in ((new, renamed), (old, older)):
+            if want:
+                folder.mkdir(exist_ok=True)
+        if marker:
+            (base / ".space.ag2.desktop.ready").write_text("")
+        if copied:
+            (renamed / ".copied-from-space.ag2.app").write_text("x")
+        return home, renamed, older, functools.partial(active_app_data_dir, home=home, environ={}, platform="darwin")
+
+    def _store_in(self, folder):
+        key = hashlib.sha256(os.path.realpath(str(self.checkout)).encode()).hexdigest()[:16]
+        store = folder / "accounts" / "codex-external" / key
+        store.mkdir(parents=True)
+        return store
+
+    def test_the_desktop_folder_rule(self):
+        cases = [  # (old, new, marker, copied) -> which folder the desktop uses
+            ((True, False, False, False), "older"), ((False, True, False, False), "renamed"),
+            ((False, False, False, False), "renamed"), ((True, True, False, False), "older"),
+            ((True, True, True, False), "renamed"), ((True, True, False, True), "renamed")]
+        for (old, new, marker, copied), want in cases:
+            with self.subTest(old=old, new=new, marker=marker, copied=copied):
+                import shutil
+                shutil.rmtree(self.tmp / "home", ignore_errors=True)
+                _, renamed, older, rule = self._folders(old=old, new=new, marker=marker, copied=copied)
+                self.assertEqual(rule(), renamed if want == "renamed" else older)
+
+    def test_both_folders_with_a_store_and_no_marker_use_the_older_one(self):
+        _, renamed, older, rule = self._folders(old=True, new=True)
+        self._store_in(renamed)
+        mine = self._store_in(older)
+        with mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
+            self.assertEqual(acc.external_store_dir(self.checkout), mine, "the desktop is still on the older folder")
+
+    def test_a_moved_desktop_never_offers_the_older_folders_store(self):
+        _, renamed, older, rule = self._folders(old=True, new=True, marker=True)
+        self._store_in(older)
+        with mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
+            self.assertIsNone(acc.external_store_dir(self.checkout), "the renamed folder has none")
+            mine = self._store_in(renamed)
+            self.assertEqual(acc.external_store_dir(self.checkout), mine)
+
+    def test_a_move_in_progress_is_not_guessed(self):
+        from ag2_sparrow.desktop_accounts import DataDirUnsettled
+        home, renamed, older, rule = self._folders(old=True, new=True)
+        self._store_in(older)
+        (home / "Library" / "Application Support" / ".space.ag2.desktop.migrating").mkdir()
+        with self.assertRaises(DataDirUnsettled):
+            rule()
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
+            self.assertTrue(acc.store_unsettled())
+            self.assertIsNone(acc.store_dir())
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(older)}), \
+                mock.patch.object(acc, "active_app_data_dir", side_effect=rule):
+            self.assertFalse(acc.store_unsettled(), "a hosted engine is told its folder by the launcher")
+
+    def test_other_platforms_use_the_one_folder_tauri_names(self):
+        from ag2_sparrow.desktop_accounts import active_app_data_dir
+        home = self.tmp / "home"
+        self.assertEqual(active_app_data_dir(home=home, environ={}, platform="linux"),
+                         home / ".local" / "share" / "space.ag2.app")
+        self.assertEqual(active_app_data_dir(home=home, environ={"XDG_DATA_HOME": "/x"}, platform="linux"),
+                         Path("/x") / "space.ag2.app")
+        self.assertEqual(active_app_data_dir(home=home, environ={"APPDATA": "/a"}, platform="win32"),
+                         Path("/a") / "space.ag2.app")
+        self.assertIsNone(active_app_data_dir(home=home, environ={}, platform="win32"))
 
     def test_no_checkout_means_no_store(self):
         import sutando_config
