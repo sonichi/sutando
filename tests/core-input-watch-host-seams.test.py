@@ -186,27 +186,25 @@ class HostSeams(unittest.TestCase):
         self.assertEqual((ok, len(sent)), (True, 1), "released: the next send goes through")
 
     def test_the_launchers_set_waits_out_a_key_being_sent(self):
-        """`core_input_hold.py set` returns only when no key is inside the lock."""
+        """`core_input_hold.py set` cannot return, nor the hold exist, while a key is inside
+        the lock. Which key it lands after is the scheduler's; that it lands between keys is not."""
         import subprocess
         import core_input_hold
         hold = os.path.join(self.tmp.name, "hold")
-        seen = {}
+        seen = {"inside_a_key": []}
 
-        def mid_key(n, hold):
-            p = subprocess.Popen([sys.executable, core_input_hold.__file__, "set", hold])
-            try:
-                p.wait(timeout=1.0)
-                seen["returned_mid_key"] = True
-            except subprocess.TimeoutExpired:
-                seen["returned_mid_key"] = False
-            seen["held_mid_key"] = os.path.exists(hold)
-            seen["proc"] = p
-        ok, sent, _ = self._send(on_key=mid_key)
+        def in_key(n, hold):
+            if n == 1:
+                seen["proc"] = subprocess.Popen([sys.executable, core_input_hold.__file__, "set", hold])
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    seen["proc"].wait(timeout=1.0)
+            seen["inside_a_key"].append((seen["proc"].poll(), os.path.exists(hold)))
+        self._send(on_key=in_key)
         self.assertEqual(seen["proc"].wait(timeout=10), 0)
-        self.assertEqual((seen["returned_mid_key"], seen["held_mid_key"]), (False, False))
+        self.assertEqual(set(seen["inside_a_key"]), {(None, False)})
         self.assertTrue(os.path.exists(hold))
-        self.assertFalse(ok)
-        self.assertEqual(len(sent), 1, "the key in flight finished; nothing followed the hold")
+        ok, sent, _ = self._send("Enter")
+        self.assertEqual((ok, sent), (False, []))
 
     def test_clear_releases_the_hold(self):
         import core_input_hold
