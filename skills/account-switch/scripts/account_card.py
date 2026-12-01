@@ -481,7 +481,7 @@ def _old_card_key(store: Path, key: str) -> bool:
 
 
 def claude_status(run=subprocess.run) -> dict:
-    """{signed_in, email, plan} of the Claude core's config dir, by `claude auth status --json`;
+    """{signed_in, email, plan, org_id} of the Claude core's config dir, by `claude auth status --json`;
     signed_in None when it could not be read."""
     env = claude_setup_token.strip_client_secret(dict(os.environ))
     try:
@@ -494,11 +494,11 @@ def claude_status(run=subprocess.run) -> dict:
                 stdin=subprocess.DEVNULL)
         data = json.loads(r.stdout or "")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     if not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     return {"signed_in": data["loggedIn"], "email": str(data.get("email") or ""),
-            "plan": str(data.get("subscriptionType") or "")}
+            "plan": str(data.get("subscriptionType") or ""), "org_id": str(data.get("orgId") or "")}
 
 
 def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
@@ -523,12 +523,25 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
         if not acct.get("kind") and ident is None:
             return {"runtime": rt, "signed_in": False, "shown": "", "key": ""}
         email = masked(str(acct.get("email") or "")) or (masked_label(ident[1]) if ident else "")
-        return {"runtime": rt, "signed_in": signed, "shown": email or "a ChatGPT account",
-                "key": ident[0] if ident else ""}
+        org = signins.one_line(acct.get("workspace")) if email else ""
+        return {"runtime": rt, "signed_in": signed, "shown": signins.SEP.join(p for p in (email, org) if p)
+                or "a ChatGPT account", "email": email, "key": ident[0] if ident else ""}
     st = claude_status(run)
-    shown = masked(st["email"]) or "an Anthropic account"  # the email only: the owner reads no plan name
-    out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "key": ""}
+    email = masked(st["email"]) if st["signed_in"] else ""
+    shown = with_org(email, st.get("org_id", "")) or "an Anthropic account"  # no plan name: the owner reads none
+    out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "email": email,
+           "key": ""}
     return dict(out, setup_token=True) if st["signed_in"] and core_setup_token() else out
+
+
+def with_org(email: str, org_id: str = "") -> str:
+    """`email` as "email · organisation" when the core folder's `.claude.json` names that address, the
+    CLI's `org_id` (when given) and an organisation name; else `email` alone (an id is never shown)."""
+    cdir = claude_core_dir() if email else None
+    acct = signins.oauth_account(str(cdir)) if cdir else None
+    ident = signins.account_identity(acct) or {}
+    same_org = not org_id or str((acct or {}).get("organizationUuid") or "").lower() == org_id.lower()
+    return signins.label_of(acct) if same_org and str(ident.get("email") or "").lower() == email.lower() else email
 
 
 def core_setup_token() -> bool:
@@ -649,7 +662,15 @@ def in_use_words(cur: dict) -> str:
 def _fit(name: str, tag: str, suffix: str = "") -> str:
     """`name` + `suffix` within a label's limit; `tag` (the " #N" at the end of `name`) kept whole."""
     room = ac.LIMITS["label"] - len(tag) - len(suffix)
-    return name[: len(name) - len(tag)][:room] + tag + suffix
+    return _cut(name[: len(name) - len(tag)], room) + tag + suffix
+
+
+def _cut(name: str, room: int) -> str:
+    """`name` within `room`: an "email · organisation" cuts the organisation, marked "…", so the email stays whole."""
+    head, sep, org = name.partition(signins.SEP)
+    if len(name) <= room or not sep or len(head) + len(sep) + 2 > room:
+        return name[:room]
+    return head + sep + org[: room - len(head) - len(sep) - 1] + "…"
 
 
 def listed(cur: dict, others: list, signed_out: bool = False) -> tuple:
@@ -880,7 +901,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
             pass  # the card still names the account; only the copy for switching back is missing
     cdir = claude_core_dir() if rt == "claude" else None
     if rt == "claude" and core_consumer(cdir):
-        every = claude_saved(cur["shown"] if cur["signed_in"] else "")
+        every = claude_saved(cur["email"])
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
     elif cdir is not None:
         # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
@@ -1341,7 +1362,7 @@ def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, cor
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     key = verb if KEY_RE.fullmatch(verb) else "-"
     cur = current("claude", run=run)
-    every = claude_saved(cur["shown"] if cur["signed_in"] else "")
+    every = claude_saved(cur["email"])
     names = shown_names(every)
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or verb not in names:
         audit(ws, headers, key, "refused:gone", t)
