@@ -77,6 +77,7 @@ Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refuse
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -102,6 +103,7 @@ import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
+from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -147,6 +149,8 @@ SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
 GONE = "That account is no longer on my list. Ask me for the account card again."
+UNSETTLED = ("The desktop app is moving its data folder, so I can't tell which saved accounts it uses. "
+             "Nothing changed; open the desktop app, then ask me for the account card again.")
 # A button keyed by the workspace id alone: that file may since hold another person of the workspace.
 OLD_CARD = "That card is from before an update, so nothing changed. Ask me for the account card again."
 BUSY = "An account switch is already under way. I'll confirm here when it has finished."
@@ -221,17 +225,66 @@ class Unreadable(Exception):
     """The live sign-in exists but cannot be read, so it must not be replaced."""
 
 
-def store_dir() -> Optional[Path]:
-    """The desktop's saved-account store for the core on Codex; None when no desktop hosts this engine."""
+def hosted_app() -> Optional[Path]:
+    """The desktop's data folder when it hosts this engine: $SUTANDO_APP_SUPPORT, which its launcher
+    exports. Not the inferred `<engine>/../runtime.json`: `codex-app-server-select` writes that file too."""
     app = os.environ.get("SUTANDO_APP_SUPPORT", "").strip()
-    if not app:
-        try:
-            from sutando_config import desktop_runtime_selection_path
-            path = desktop_runtime_selection_path()
-        except Exception:  # noqa: BLE001 - no config: no desktop
-            path = None
-        app = str(path.parent) if path else ""
-    return Path(app).joinpath(*STORE_SUB) if app else None
+    return Path(app) if app else None
+
+
+def store_dir() -> Optional[Path]:
+    """The desktop's saved-account store for the core on Codex; None when no desktop keeps one for it,
+    or when which data folder the desktop uses cannot be told (`store_unsettled`)."""
+    app = hosted_app()
+    if app:
+        return app.joinpath(*STORE_SUB)
+    try:
+        return external_store_dir()
+    except DataDirUnsettled:
+        return None
+
+
+def store_unsettled() -> bool:
+    """Whether a self-run core's store is withheld because the desktop is moving its data folder."""
+    if hosted_app():
+        return False
+    try:
+        settled_app_data_dir()
+    except DataDirUnsettled:
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def store_write(store: Path):
+    """Held around a write into a self-run core's store: the desktop's move lock, then the store still the
+    one it uses. Raises DataDirUnsettled otherwise. A hosted engine's folder is fixed by its launcher."""
+    if hosted_app():
+        yield
+        return
+    with move_lock():
+        if store_dir() != store:
+            raise DataDirUnsettled("the desktop's data folder changed")
+        yield
+
+
+def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None) -> Optional[Path]:
+    """A self-run core's store, which the desktop keeps apart from the bundled core's: accounts/
+    codex-external/<first 16 hex of the SHA-256 of this checkout's real path> under its data folder
+    (`data`, else the one the desktop uses; raises DataDirUnsettled while it is moving it)."""
+    try:
+        from sutando_config import _find_repo_root
+        root = root or _find_repo_root()
+    except Exception:  # noqa: BLE001 - no config: no checkout to key it by
+        root = None
+    if root is None:
+        return None
+    data = data or settled_app_data_dir()
+    if data is None:
+        return None
+    key = hashlib.sha256(os.path.realpath(str(root)).encode()).hexdigest()[:16]
+    store = Path(data) / STORE_SUB[0] / (STORE_SUB[1] + "-external") / key
+    return store if store.is_dir() else None
 
 
 def _claims(jwt: str) -> dict:
@@ -508,8 +561,9 @@ def core_consumer(cdir: Optional[Path]) -> bool:
 
 def claude_index() -> Optional[Path]:
     """The desktop's saved-account index of the core on Claude Code, beside the Codex store."""
-    store = store_dir()
-    return store.parent.parent.joinpath(*CLAUDE_SUB) if store else None
+    app = hosted_app()
+    # A self-run core has no Claude index of its own in the desktop's data folder.
+    return app.joinpath(*CLAUDE_SUB) if app else None
 
 
 def claude_saved(email: str = "") -> list:
@@ -703,6 +757,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         if left:
             more += (f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here; "
                      "switch in Settings on the computer that runs the core.")
+        more += f" {cur['note']}" if cur.get("note") else ""
     else:
         more = ""
     note = NO_CODE
@@ -812,10 +867,15 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
+    if rt == "codex" and store is None and store_unsettled():
+        cur = dict(cur, note=UNSETTLED)
     if store is not None:
         import codex_account
         try:
-            save_current(store, _live_auth(codex_home()))
+            with store_write(store):
+                save_current(store, _live_auth(codex_home()))
+        except DataDirUnsettled:
+            store, cur = None, dict(cur, note=UNSETTLED)
         except (OSError, codex_account.NoHome):
             pass  # the card still names the account; only the copy for switching back is missing
     cdir = claude_core_dir() if rt == "claude" else None
@@ -1033,6 +1093,9 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
             return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now, popen=popen)
         return claude_pick(ws, headers, verb, cdir, t, core=core, execute=execute, popen=popen, run=run)
     store = store_dir()
+    if store is None and store_unsettled():
+        audit(ws, headers, key, "refused:data_dir_moving", t)
+        return _emit({"status": "refused", "say": UNSETTLED}, 2)
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or store is None:
         audit(ws, headers, key, "refused:gone", t)
         return _emit({"status": "refused", "say": GONE}, 2)
@@ -1548,6 +1611,8 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         home = codex_home()
     except codex_account.NoHome as e:
         return "error", f"Couldn't switch: the core's Codex home is not usable ({e}). Nothing changed."
+    if store is None and store_unsettled():
+        return "error", UNSETTLED
     want = _saved_auth(store, key) if store else None
     if want is None:
         return "error", "Couldn't switch: that account is no longer saved here. Nothing changed."
@@ -1566,10 +1631,13 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
                          "switch back to (an API key or an unreadable file), so I left it in place. Nothing changed.")
     was = masked_label(identity(before)[1]) if before else "no account"
     try:
-        save_current(store, before)
-        if before is not None and _saved_auth(store, identity(before)[0]) != before:
-            raise OSError("the current sign-in was not saved")
-        write_text_whole(home / "auth.json", want)
+        with store_write(store):
+            save_current(store, before)
+            if before is not None and _saved_auth(store, identity(before)[0]) != before:
+                raise OSError("the current sign-in was not saved")
+            write_text_whole(home / "auth.json", want)
+    except DataDirUnsettled:
+        return "error", UNSETTLED
     except OSError as e:
         try:
             _restore(home, before)
