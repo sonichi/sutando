@@ -105,8 +105,8 @@ def active_app_data_dir(home=None, environ=None, platform=None):
 def move_lock(home=None, platform=None):
     """Holds the desktop's data-folder move lock without waiting: `<Application Support>/.space.ag2.desktop.lock`,
     flock(LOCK_EX), as data_dir_migrate.rs `lock` takes it for the whole move. Raises DataDirUnsettled when
-    another process holds it. Nothing is held off macOS, with no such folder, or when the file cannot be
-    opened (the desktop then moves nothing either). Re-entrant in one process; the fd is close-on-exec."""
+    another process holds it or the file cannot be opened. Nothing is held off macOS or with no such folder.
+    Re-entrant in one process; the fd is close-on-exec."""
     plat = sys.platform if platform is None else platform
     base = (Path(home) if home is not None else Path.home()) / "Library" / "Application Support"
     path = str(base / MOVE_LOCK)
@@ -122,9 +122,8 @@ def move_lock(home=None, platform=None):
     import fcntl
     try:
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
-    except OSError:
-        yield
-        return
+    except OSError as e:
+        raise DataDirUnsettled(f"the desktop's move lock {path} could not be opened") from e
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

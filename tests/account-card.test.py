@@ -1094,6 +1094,8 @@ class Taps(Base):
             self.assertIsNone(acc.store_dir())
             rc, out = self.tap(self.use_b)
             self.assertEqual((rc, out["status"], out["say"]), (2, "refused", acc.UNSETTLED))
+            audit = self.ws / "state" / "recovery" / "audit.jsonl"
+            self.assertEqual(json.loads(audit.read_text().splitlines()[-1])["outcome"], "refused:data_dir_moving")
             state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
                                          live=self.live_account, held=lambda home, key: False)
             self.assertEqual((state, words, self.live(), self.restarts), ("error", acc.UNSETTLED, A, []))
@@ -1134,6 +1136,46 @@ class Taps(Base):
                 state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
                                              live=self.live_account, held=lambda home, key: False)
                 self.assertEqual((state, words, self.live()), ("error", acc.UNSETTLED, A), "nothing written")
+
+    def _refused_switch(self, why, **patches):
+        """A self-run switch under `patches` is refused before anything is written."""
+        self.signed_in(A)
+        before = sorted(p.name for p in self.store.iterdir())
+        saves = []
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "save_current", side_effect=lambda *a: saves.append(a)), \
+                contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(acc, name, value))
+            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
+                                         live=self.live_account, held=lambda home, key: False)
+        self.assertEqual((state, words), ("error", acc.UNSETTLED), why)
+        self.assertEqual((saves, self.live(), self.restarts), ([], A, []), why)
+        self.assertEqual(sorted(p.name for p in self.store.iterdir()), before, why)
+
+    def test_a_lock_file_that_cannot_be_opened_refuses_the_switch(self):
+        import functools
+        from ag2_sparrow import desktop_accounts
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        (home / "Library" / "Application Support").mkdir(parents=True)
+        real_open = os.open
+
+        def no_lock_file(file, *a, **kw):
+            if str(file).endswith(desktop_accounts.MOVE_LOCK):
+                raise PermissionError(13, "denied", str(file))
+            return real_open(file, *a, **kw)
+        with mock.patch("os.open", side_effect=no_lock_file):
+            self._refused_switch("the lock file cannot be opened", store_dir=lambda: self.store,
+                                 move_lock=functools.partial(desktop_accounts.move_lock, home, "darwin"))
+
+    def test_a_store_that_moved_before_the_write_refuses_the_switch(self):
+        resolved = iter([self.store])
+        moved = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(moved, ignore_errors=True))
+        self._refused_switch("the folder moved between choosing the store and writing",
+                             store_dir=lambda: next(resolved, moved),
+                             move_lock=contextlib.nullcontext)
 
     def test_a_key_the_store_no_longer_holds_is_gone(self):
         (self.store / f"{key_of('acct-b')}.json").unlink()
