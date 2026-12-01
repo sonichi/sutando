@@ -92,6 +92,69 @@ assert_eq "the file is back to this host's version, not conflict markers" "mine"
 assert_eq "the uncommitted local edit survives" "local" "$(cat "$T_A/notes/a.md")"
 assert_eq "the vault gets this host's version" "mine" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/c.md" 2>/dev/null || echo missing)"
 
+
+# Both hosts and the vault have notes/credentials.json (it got in before the guard); A then
+# edits it, and the guard keeps that edit local. $1 = test id.
+_held_cred_scenario() {
+  _two_hosts "$1" "$PUB_REPO"
+  SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+  echo v1 > "$T_A/notes/credentials.json"; git -C "$T_A" add -f notes/credentials.json; git -C "$T_A" commit -qm "pre-guard credentials"
+  _sync_a
+  SYNC_MODE=(--default); _sync_b
+  echo v2-local > "$T_A/notes/credentials.json"; _sync_a
+  t_v2=$(echo v2-local | git hash-object --stdin)
+}
+_held_copy() { cat "$T_A"/.git/sutando-held-back/*/notes/credentials.json 2>/dev/null || echo none; }
+_vault_has_v2() { git --git-dir="$T_VAULT" cat-file -e "$t_v2" 2>/dev/null && echo present || echo absent; }
+
+echo
+echo "==== Test 75: a held-back credential edit does not block a peer that removed the file (#5107) ===="
+_held_cred_scenario t75
+mv "$T_B/notes/credentials.json" "$T_ROOT/moved-out.json"; git -C "$T_B" rm -q --cached notes/credentials.json
+echo other > "$T_B/notes/other.md"; SYNC_MODE=(--default); _sync_b
+t75_alerts=$(_alerts_a); _sync_a
+assert_eq "this host gets the peer's other changes on the first sync" "other" "$(cat "$T_A/notes/other.md" 2>/dev/null || echo missing)"
+assert_eq "the local edit is kept in the held-back folder" "v2-local" "$(_held_copy)"
+case "$(cat "$(ls "$T_A/results"/proactive-*.txt | sort | tail -n 1)")" in *"a peer changed it while your local edit was held back"*)
+  echo "  OK: the owner is told where the edit is"; pass=$((pass+1)) ;; *) echo "  FAIL: no held-back alert"; fail=$((fail+1)) ;; esac
+assert_eq "the vault never gets the local edit" "absent" "$(_vault_has_v2)"
+
+echo
+echo "==== Test 76: a held-back credential edit does not block a peer that edited the file (#5107) ===="
+_held_cred_scenario t76
+# A peer on an older version commits its edit.
+echo v3-peer > "$T_B/notes/credentials.json"; git -C "$T_B" commit -qam "older peer edits credentials"
+echo other > "$T_B/notes/other.md"; SYNC_MODE=(--default); _sync_b
+_sync_a
+assert_eq "this host gets the peer's other changes" "other" "$(cat "$T_A/notes/other.md" 2>/dev/null || echo missing)"
+assert_eq "the peer's version is on disk" "v3-peer" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "the local edit is kept in the held-back folder" "v2-local" "$(_held_copy)"
+assert_eq "the vault never gets the local edit" "absent" "$(_vault_has_v2)"
+
+echo
+echo "==== Test 77: a held-back edit to a file the peer did not touch stays on disk (#5107) ===="
+_held_cred_scenario t77
+echo other > "$T_B/notes/other.md"; SYNC_MODE=(--default); _sync_b
+_sync_a
+assert_eq "this host gets the peer's change" "other" "$(cat "$T_A/notes/other.md" 2>/dev/null || echo missing)"
+assert_eq "the local edit is still on disk" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "the vault never gets the local edit" "absent" "$(_vault_has_v2)"
+
+echo
+echo "==== Test 78: a merge git refuses is reported as a failure, with one alert (#5107) ===="
+_two_hosts t78 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+# A file this host never committed (over the cap) sits where the peer adds one.
+head -c 2097152 /dev/urandom > "$T_A/notes/clash.bin"
+echo small > "$T_B/notes/clash.bin"; echo other > "$T_B/notes/other.md"; SYNC_MODE=(--push-only); _sync_b
+t78_alerts=$(_alerts_a)
+t78_rc=0; t78_out=$(env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --pull-only 2>&1) || t78_rc=$?
+assert_eq "the pull reports failure" "nonzero" "$([ "$t78_rc" -ne 0 ] && echo nonzero || echo zero)"
+case "$t78_out" in *"could not merge"*) echo "  OK: it says which merge failed"; pass=$((pass+1)) ;;
+  *) echo "  FAIL: no failure message: $t78_out"; fail=$((fail+1)) ;; esac
+env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+assert_eq "one alert across two pulls" "$((t78_alerts + 1))" "$(_alerts_a)"
+
 # ============================================================================
 echo
 echo "===================="

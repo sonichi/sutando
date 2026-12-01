@@ -1562,6 +1562,51 @@ _commit_local_pre_pull() {
 # save is complete. It is cleared only after the edits are restored.
 _rollback_dir() { echo "$WORKSPACE_DIR/.git/sutando-rollback"; }
 
+# Edits a guard kept out of the commit (credential or over-cap files the vault already has)
+# stay on disk, and git refuses to merge a peer change over them. Those the peers ($@) change
+# wait in a per-run folder during the merges; $HELD_DIR.list has "<HEAD blob>\t<path>" each.
+HELD_DIR=""
+_hold_back_edits() {
+    local _p _sha _list _peer _touched
+    HELD_DIR="$(git rev-parse --git-dir)/sutando-held-back/$(date +%Y%m%dT%H%M%S)-$$"
+    _list="$HELD_DIR.scan"; _touched="$HELD_DIR.touched"
+    mkdir -p "$(dirname "$HELD_DIR")" && : > "$HELD_DIR.list" && : > "$_touched" || return 1
+    for _peer in "$@"; do
+        { git diff --name-only --no-renames "HEAD...$_peer" 2>/dev/null || git diff --name-only --no-renames HEAD "$_peer"; } >> "$_touched" || return 1
+    done
+    git diff --name-only --no-renames --diff-filter=M -z > "$_list" || return 1
+    while IFS= read -r -d '' _p; do
+        [ -f "$_p" ] && [ ! -L "$_p" ] || continue
+        grep -Fxq -- "$_p" "$_touched" || continue
+        _sha="$(git rev-parse -q --verify "HEAD:$_p")" || continue
+        { mkdir -p "$(dirname "$HELD_DIR/$_p")" && cp -p "$_p" "$HELD_DIR/$_p.tmp" \
+            && mv "$HELD_DIR/$_p.tmp" "$HELD_DIR/$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; } || return 1
+        printf '%s\t%s\n' "$_sha" "$_p" >> "$HELD_DIR.list" || return 1
+        git checkout -q HEAD -- ":(literal)$_p" || return 1
+        log "_hold_back_edits: '$_p' held in $HELD_DIR during the merge"
+    done < "$_list"
+    rm -f "$_list" "$_touched"
+}
+
+# Puts each held edit back unless a merge changed or removed that file; then the local
+# version stays in the held folder and the owner is told where.
+_restore_held_back() {
+    local _sha _p _now
+    [ -n "$HELD_DIR" ] && [ -f "$HELD_DIR.list" ] || return 0
+    while IFS="$(printf '\t')" read -r _sha _p; do
+        _now="$(git rev-parse -q --verify "HEAD:$_p" || true)"
+        if [ "$_now" = "$_sha" ] && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null; then
+            if cp -p "$HELD_DIR/$_p" "$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; then
+                rm -f "$HELD_DIR/$_p"; continue
+            fi
+        fi
+        log "_restore_held_back: '$_p' changed in the merge; the local edit stays at $HELD_DIR/$_p"
+        _alert_owner "'$_p': a peer changed it while your local edit was held back; your version is at $HELD_DIR/$_p." || true
+    done < "$HELD_DIR.list"
+    rm -f "$HELD_DIR.list"
+    find "$HELD_DIR" -type d -empty -delete 2>/dev/null || true
+}
+
 # 0 when every file the rollback is about to overwrite still holds what it saved, so an edit
 # made after the save (a run stopped, the owner kept working) is never lost.
 _rollback_overwrites_nothing_new() {
@@ -1699,8 +1744,11 @@ _pull_only_impl() {
     local peers
     peers=$(git for-each-ref --format='%(committerdate:unix) %(refname:short)' refs/remotes/origin/host/ 2>/dev/null \
                 | sort -n | awk '{print $2}')
+    # shellcheck disable=SC2086
+    _hold_back_edits $(printf '%s\n' $peers | grep -vFx "origin/${current_branch}") \
+        || die "pull-only: could not hold back local edits for the merge, nothing merged; saved copies are under $HELD_DIR"
 
-    local merged=0
+    local merged=0 _mfail=""
     for peer in $peers; do
         [ "$peer" = "origin/${current_branch}" ] && continue
         # P1.3 fix (Codex review on #1454): when two hosts each ran `--init`
@@ -1719,6 +1767,11 @@ _pull_only_impl() {
         log "_pull_only_impl: merging $peer into $current_branch"
         if git merge "${merge_args[@]}" "$peer" 2>&1 | tee -a "$LOG" >/dev/null; then
             merged=$((merged + 1))
+        elif [ ! -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
+            # git refused before merging (a local file in the way): nothing from this peer arrived.
+            log "_pull_only_impl: git refused to merge $peer; nothing from it was merged"
+            color_warn "sync-workspace: could not merge $peer (a local file is in the way); see $LOG"
+            _mfail="$_mfail $peer"
         else
             log "_pull_only_impl: conflict merging $peer; resolving via --ours (use-local fallback)"
             # NUL-delimited walk: the previous `for f in $(git diff ...)` form
@@ -1735,6 +1788,7 @@ _pull_only_impl() {
                 log "_pull_only_impl: merge of $peer did NOT conclude; aborting it"
                 color_warn "sync-workspace: conflict resolution for $peer failed to conclude — aborted that merge; will retry next tick"
                 git merge --abort 2>/dev/null || true
+                _mfail="$_mfail $peer"
                 continue
             fi
             merged=$((merged + 1))
@@ -1778,11 +1832,24 @@ _pull_only_impl() {
             # Stop the whole run: pushing an unfinished rollback would publish the refused merge.
             die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(_rollback_dir)/keep; nothing pushed"
         fi
+        _restore_held_back
         echo "sync-workspace: REFUSING pull — peer $tripped_reason. Reset to pre-pull state. Set SUTANDO_FORCE_SYNC=1 to override." >&2
         return 1
     fi
 
+    _restore_held_back
     rm -rf "$(_rollback_dir)"
+    local _mmark
+    _mmark="$(git rev-parse --git-dir)/sutando-merge-failed-alerted"
+    if [ -n "$_mfail" ]; then
+        log "_pull_only_impl: could not merge:$_mfail"
+        if [ ! -f "$_mmark" ]; then
+            _alert_owner "Workspace backup could not bring in changes from:$_mfail. A local file is in the way; see $LOG." && : > "$_mmark"
+        fi
+        echo "sync-workspace: pull-only incomplete (merged $merged peer branches; could not merge:$_mfail)" >&2
+        return 1
+    fi
+    rm -f "$_mmark"
     echo "sync-workspace: pull-only complete (merged $merged peer branches)"
     return 0
 }
