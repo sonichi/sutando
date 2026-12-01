@@ -230,11 +230,21 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
 _HOLD_FILE = None
 
 
+def _held(what):
+    """An early no under --hold-file. The sender itself (tmux_pane_keys.hold_gate, which every
+    child script reaches too) is what locks and re-reads the hold as each key goes."""
+    import core_input_hold
+    if not core_input_hold.held(_HOLD_FILE):
+        return False
+    print(f"hold file present: not sending {what}", file=_sys.stderr, flush=True)
+    return True
+
+
 @contextlib.contextmanager
 def _hold_open(what):
-    """The one gate every path that types into the pane passes: True when it may type now.
-    Under --hold-file the launcher's lock is held for the block and the hold re-read in it, so
-    the block is one key or one claim, never a handler or a wait on a child."""
+    """The gate on a recovery tap's claim: True when it may be claimed now. Under --hold-file
+    the launcher's lock is held for the block and the hold re-read in it; one claim, never a
+    handler or a wait on a child."""
     if not _HOLD_FILE:
         yield True
         return
@@ -269,17 +279,16 @@ def send_account_continue(socket, session) -> str:
     """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
     its send lock it re-reads the pane and types only into an empty composer that still waits on
     the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
-    with _hold_open("the account continue") as may:
-        if not may:
-            return "refused"
-        try:
-            out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
-                              refuse_if_pending=True, require_stopped=True)
-        except subprocess.TimeoutExpired:
-            return "unknown"
-        except OSError:
-            return "refused"
-        return send_verdict(out.code)
+    if _held("the account continue"):
+        return "refused"
+    try:
+        out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
+                          refuse_if_pending=True, require_stopped=True)
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    except OSError:
+        return "refused"
+    return send_verdict(out.code)
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -788,10 +797,9 @@ def _send_step(socket, target, keys, expected_pid=None):
 
 
 def _send_step_held(socket, pane, keys):
-    """One key under the hold lock: the hold is re-read inside it, and tmux itself compares
-    the pane's pid as it sends, so a held or replaced pane gets nothing."""
-    with _hold_open(repr(keys[-1])) as may:
-        return bool(may) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
+    """One key to the pane read at the start: the sender locks and re-reads the hold, and tmux
+    compares the pane's pid as it sends, so a held or replaced pane gets nothing."""
+    return not _held(repr(keys[-1])) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
 
 
 def send_keys(socket, session, key):
@@ -1432,6 +1440,9 @@ def main():
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None
+    if _HOLD_FILE:
+        import tmux_pane_keys
+        os.environ[tmux_pane_keys.HOLD_ENV] = _HOLD_FILE  # every sender this monitor starts
     if a.helper_receipt_dir:
         from external_core_helpers import publish
         from workspace_default import resolve_workspace

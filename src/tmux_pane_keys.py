@@ -2,6 +2,8 @@
 pending ticket record, revocation, uncertainty fence and explicit recovery.
 Stdlib only; vendored byte-identical into ag2-sparrow beside its shell script."""
 from pathlib import Path
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -222,7 +224,65 @@ def replace_unreadable_guard(socket):
         guard.unlink()
 
 
+# Names a hold file: while it exists, or its lock is another's, no key leaves this sender.
+HOLD_ENV = "SUTANDO_CORE_INPUT_HOLD"
+
+
+def hold_held(hold):
+    return bool(hold) and os.path.exists(hold)
+
+
+@contextlib.contextmanager
+def hold_lock(hold, wait=False):
+    """Yield True holding the exclusive lock on `<hold>.lock`, False when it cannot be had:
+    another holds it (wait=False) or it cannot be opened. Not re-entrant; never raises."""
+    path = f"{hold}.lock"
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        print(f"hold lock unavailable ({path}): {exc}", file=sys.stderr, flush=True)
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def hold_gate(hold=None):
+    """True when a key may be sent now. With a hold named (HOLD_ENV by default) the lock is
+    held for the block and the hold read inside it, so a launcher's `set` waits the send out."""
+    hold = hold if hold is not None else os.environ.get(HOLD_ENV)
+    if not hold:
+        yield True
+        return
+    with hold_lock(hold) as mine:
+        yield bool(mine) and not hold_held(hold)
+
+
+def _sends_keys(args):
+    """False for `--fence PREDICATE ACTION`: an action is its caller's, not a key into the pane."""
+    head = args[:args.index("--")] if "--" in args else args
+    return "--fence" not in head
+
+
 def run_guarded(socket, args):
+    """One guarded send; with a hold in force (hold_gate) nothing is sent and it is WITHHELD."""
+    with hold_gate() if _sends_keys(list(args)) else contextlib.nullcontext(True) as may:
+        if not may:
+            print(f"tmux-pane-keys: input held ({os.environ.get(HOLD_ENV)}); nothing sent", file=sys.stderr)
+            return WITHHELD
+        return _run_guarded(socket, args)
+
+
+def _run_guarded(socket, args):
     with prepare_guard(socket).open("ab") as mutex:
         rc = acquire_guard(socket, mutex.fileno())
         if rc:

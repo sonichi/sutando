@@ -1,48 +1,28 @@
 #!/usr/bin/env python3
 """The hold file a host sets around a core re-launch, and the lock that makes it exact.
 
-core-input-watch.py (--hold-file) sends each key under an exclusive lock on
-`<hold-file>.lock`, after re-reading the hold inside it. A launcher that sets the hold
-through `set` takes the same lock, so when `set` returns no key is in flight and none
-will start until `clear`. A hold file created any other way still stops later keys, but
-one key already being sent can land after it.
+The one key sender (tmux_pane_keys.py, behind tmux-pane-keys.sh) sends under an exclusive
+lock on `<hold-file>.lock`, after reading the hold inside it, whenever SUTANDO_CORE_INPUT_HOLD
+names the hold file. core-input-watch.py --hold-file sets that for itself and every script it
+starts; a host exports it for every other sender (task notifier, a model switch run by hand).
+A launcher that sets the hold through `set` takes the same lock, so when `set` returns no key
+is in flight and none will start until `clear`. A hold file created any other way still stops
+later keys, but one key already being sent can land after it.
 
 usage: core_input_hold.py set|clear <hold-file>
 `set` exits 0 when the hold is exact, 1 when it is not (the hold file is still created if it
 can be): the launcher should then wait before it replaces the pane.
 """
 import contextlib
-import fcntl
 import os
 import sys
 
-
-def held(hold):
-    return bool(hold) and os.path.exists(hold)
+from tmux_pane_keys import HOLD_ENV, hold_held as held, hold_lock  # noqa: F401  (the sender owns the lock)
 
 
-@contextlib.contextmanager
 def locked(hold, wait=True):
-    """Yield True holding the exclusive lock, False when it cannot be had: another holds it
-    (wait=False) or the lock file cannot be opened. Not re-entrant; never raises. Hold it for one
-    key or one claim only: a launcher's `set` blocks on it."""
-    path = f"{hold}.lock"
-    try:
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError as exc:
-        print(f"hold lock unavailable ({path}): {exc}", file=sys.stderr, flush=True)
-        yield False
-        return
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except OSError:
-            yield False
-            return
-        yield True
-    finally:
-        os.close(fd)
+    """The sender's lock, waiting by default: hold it for one claim only, never across a child."""
+    return hold_lock(hold, wait=wait)
 
 
 def set_hold(hold):
