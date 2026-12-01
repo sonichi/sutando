@@ -7,6 +7,11 @@ this record and runs nothing: the recorded answer, or, for a claim whose outcome
 handler that timed out, crashed or printed nothing it could read), that the outcome is unconfirmed. Only
 the claim's own run (its nonce in CLAIM_ENV) is let through by the handler.
 
+A claim whose owner can still finish (its process alive, or still inside the handler's time limit) is
+live: another watcher holds the task rather than answer it. The task's one result has one writer: whoever
+first creates its reply record (`<task>.reply.json`, the line to say) publishes it; a writer that died
+before publishing is taken over once, with the same line.
+
 One JSON file per task under <workspace>/state/card-taps/, written whole. A file that exists but cannot
 be read counts as a claim with no outcome. Standard library plus local_record.
 """
@@ -24,9 +29,10 @@ DIR = ("state", "card-taps")
 CLAIM_ENV = "SUTANDO_CARD_TAP_CLAIM"
 KEEP_S = 14 * 86400
 STARTED, DONE = "started", "done"
+MARGIN_S = 30.0
 UNCONFIRMED = ("I started acting on that tap but couldn't confirm how it ended, so I won't run it again. "
                "Ask me for the account card to see where things stand now.")
-_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,199}")
+_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~-]{0,199}")
 
 
 def _path(workspace, task: str) -> Path:
@@ -56,19 +62,93 @@ def answer(rec: dict) -> str:
     return line if isinstance(line, str) and line.strip() else UNCONFIRMED
 
 
-def claim(workspace, task: str, now: Optional[float] = None) -> Optional[str]:
+def claim(workspace, task: str, now: Optional[float] = None, limit_s: float = 0.0) -> Optional[str]:
     """Claim the tap before its handler runs: the claim's nonce, or None when it was not written (one
-    already exists, or the write failed), so the handler must not run."""
+    already exists, or the write failed), so the handler must not run. `limit_s`: how long the handler
+    may run; the claim stays live that long past `now` even if this process is gone."""
     from local_record import create_text_whole
     nonce = secrets.token_hex(16)
     now = time.time() if now is None else now
     try:
         path = _path(workspace, task)
         _prune(path.parent, now)
-        create_text_whole(path, json.dumps({"state": STARTED, "claim": nonce, "at": now}))
+        create_text_whole(path, json.dumps({"state": STARTED, "claim": nonce, "at": now,
+                                            "until": now + limit_s + MARGIN_S, **_me()}))
     except (OSError, ValueError):
         return None
     return nonce
+
+
+def live(rec: dict, now: Optional[float] = None) -> bool:
+    """Whether a claim with no outcome can still get one: inside its time limit, or its process runs."""
+    if rec.get("state") != STARTED:
+        return False
+    now = time.time() if now is None else now
+    try:
+        if now < float(rec.get("until") or 0):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return _alive(rec)
+
+
+def _me() -> dict:
+    import holder_lock
+    return {"pid": os.getpid(), "start": holder_lock.start_time(os.getpid())}
+
+
+def _alive(rec: dict) -> bool:
+    import holder_lock
+    try:
+        return holder_lock.verify_lineage(int(rec.get("pid")), rec.get("start")) is True
+    except (TypeError, ValueError):
+        return False
+
+
+def settle_reply(workspace, task: str, line: str) -> tuple:
+    """(what to do, the line): the task's one result. "publish": this call owns it and must publish the
+    line, then call published(); "done": it is published already; "held": another writer owns it and may
+    still publish, or it could not be recorded."""
+    from local_record import create_text_whole, write_whole
+    try:
+        path = _path(workspace, task).with_suffix(".reply.json")
+        create_text_whole(path, json.dumps({"line": line, **_me()}))
+        return "publish", line
+    except FileExistsError:
+        pass
+    except (OSError, ValueError):
+        return "held", ""
+    rec = _load(path)
+    if not isinstance(rec, dict) or not isinstance(rec.get("line"), str):
+        return "held", ""
+    if rec.get("published"):
+        return "done", rec["line"]
+    if _alive(rec):
+        return "held", rec["line"]
+    try:       # the writer died before publishing: one takeover, the same line
+        create_text_whole(path.with_suffix(".takeover"), "")
+        write_whole(path, {"line": rec["line"], **_me()})
+    except (OSError, ValueError):
+        return "held", rec["line"]
+    return "publish", rec["line"]
+
+
+def published(workspace, task: str) -> None:
+    """The reply's writer published it: nobody publishes it again."""
+    from local_record import write_whole
+    try:
+        path = _path(workspace, task).with_suffix(".reply.json")
+        rec = _load(path)
+        write_whole(path, dict(rec if isinstance(rec, dict) else {}, published=True))
+    except (OSError, ValueError):
+        pass
+
+
+def _load(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def finish(workspace, task: str, nonce: str, line: str) -> bool:
@@ -105,7 +185,7 @@ def owned_elsewhere(workspace, task: str) -> Optional[str]:
 
 def _prune(folder: Path, now: float) -> None:
     try:
-        for p in folder.glob("*.json"):
+        for p in list(folder.glob("*.json")) + list(folder.glob("*.takeover")):
             if now - p.stat().st_mtime > KEEP_S:
                 p.unlink(missing_ok=True)
     except OSError:

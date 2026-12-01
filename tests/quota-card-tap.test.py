@@ -272,6 +272,47 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         self.assertEqual(self.click(self.path)["status"], agent_card.COMMAND)
         return self.run_(["reply", "--task-file", str(self.path)])[1]
 
+    @contextlib.contextmanager
+    def abandoned(self):
+        """Later, with the claim's owner gone: past its time limit, its process not running."""
+        later = time.time() + sci.TAP_TIMEOUT_S + card_tap_outcome.MARGIN_S + 60
+        with mock.patch.object(card_tap_outcome, "_alive", return_value=False), \
+                mock.patch.object(card_tap_outcome.time, "time", return_value=later):
+            yield
+
+    @contextlib.contextmanager
+    def published(self):
+        writes, real = [], sci.say_in_room
+
+        def count(results_dir, name, line):
+            writes.append(line)
+            return real(results_dir, name, line)
+        with mock.patch.object(sci, "say_in_room", count):
+            yield writes
+
+    def test_a_second_watcher_holds_a_live_claim_and_the_original_answer_is_the_one_result(self):
+        import threading
+        claimed, release = threading.Event(), threading.Event()
+
+        def paused(argv, **kw):
+            claimed.set()
+            release.wait(10)
+            return mock.Mock(returncode=0, stdout=json.dumps({"status": "done", "say": "Switched to A."}) + "\n")
+        with self.published() as writes:
+            first = []
+            t = threading.Thread(target=lambda: first.append(self.watcher(paused)))
+            t.start()
+            self.assertTrue(claimed.wait(10))
+            self.assertEqual(self.watcher(), sci.HELD)              # a second watcher, same task, meanwhile
+            self.assertEqual(self.answer(self.path), "")
+            release.set()
+            t.join(10)
+            self.assertEqual(first, [sci.ANSWERED])
+            self.assertEqual(self.watcher(), sci.ANSWERED)          # and once more after: nothing rewritten
+        self.assertEqual(writes, ["Switched to A."])
+        self.assertEqual(self.answer(self.path).strip(), "Switched to A.")
+        self.assertEqual(getattr(self, "handler_runs", 0), 0)
+
     def switches(self):
         return [line for line in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()
                 if '"switched"' in line]
@@ -283,9 +324,9 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         self.assertEqual(self.watcher(lost), sci.ANSWERED)
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
         self.assertEqual(self.answer(self.path).strip(), card_tap_outcome.UNCONFIRMED)
-        (self.ws / "results" / self.path.name).unlink()
-        self.assertEqual(self.watcher(), sci.ANSWERED)              # the watcher's retry: from the record
-        self.assertEqual(self.handler_runs, 1)
+        with self.published() as writes:
+            self.assertEqual(self.watcher(), sci.ANSWERED)          # the watcher's retry: told already
+        self.assertEqual((writes, self.handler_runs), ([], 1))
         self.assertEqual(self.core_runs_it()["say"], card_tap_outcome.UNCONFIRMED)
         self.assertEqual(len(self.switches()), 1)
 
@@ -305,7 +346,9 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         with mock.patch.object(card_tap_outcome, "finish", return_value=False):
             self.assertEqual(self.watcher(), sci.HELD)
         self.assertEqual(self.answer(self.path), "")
-        self.assertEqual(self.watcher(), sci.ANSWERED)              # the held retry: unconfirmed, not re-run
+        self.assertEqual(self.watcher(), sci.HELD)                  # its owner may still finish
+        with self.abandoned():
+            self.assertEqual(self.watcher(), sci.ANSWERED)          # an abandoned start: unconfirmed, not re-run
         self.assertEqual(self.answer(self.path).strip(), card_tap_outcome.UNCONFIRMED)
         self.assertEqual(self.handler_runs, 1)
         self.assertEqual(len(self.switches()), 1)
@@ -313,7 +356,9 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
     def test_a_failed_reply_write_holds_the_task_and_its_retry_tells_the_recorded_outcome(self):
         with mock.patch.object(sci, "say_in_room", return_value=False):
             self.assertEqual(self.watcher(), sci.HELD)
-        self.assertEqual(self.watcher(), sci.ANSWERED)
+        self.assertEqual(self.watcher(), sci.HELD)                  # its writer may still publish
+        with self.abandoned():
+            self.assertEqual(self.watcher(), sci.ANSWERED)          # taken over once, the same line
         self.assertIn("alice@example.com", self.answer(self.path))
         self.assertEqual(self.handler_runs, 1)
 
@@ -365,6 +410,30 @@ class OutcomeRecord(unittest.TestCase):
         with mock.patch.object(Path, "unlink", side_effect=OSError):
             card_tap_outcome.release(self.ws, "task-a", nonce)
 
+    def test_a_claim_is_live_inside_its_limit_or_while_its_process_runs(self):
+        nonce = card_tap_outcome.claim(self.ws, "task-l", now=100.0, limit_s=10)
+        rec = card_tap_outcome.read(self.ws, "task-l")
+        self.assertTrue(card_tap_outcome.live(rec, now=105.0))
+        self.assertTrue(card_tap_outcome.live(rec, now=10**9))             # this process still runs
+        self.assertFalse(card_tap_outcome.live(dict(rec, pid=None, until="x"), now=10**9))
+        card_tap_outcome.finish(self.ws, "task-l", nonce, "ok")
+        self.assertFalse(card_tap_outcome.live(card_tap_outcome.read(self.ws, "task-l")))
+
+    def test_the_reply_has_one_writer_and_a_dead_writers_reply_is_taken_over_once(self):
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "A"), ("publish", "A"))
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("held", "A"))
+        with mock.patch.object(card_tap_outcome, "_alive", return_value=False):
+            self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("publish", "A"))
+            self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("held", "A"))
+        card_tap_outcome.published(self.ws, "task-r")
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("done", "A"))
+        folder = self.ws.joinpath(*card_tap_outcome.DIR)
+        (folder / "task-s.reply.json").write_text("{")
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-s", "B"), ("held", ""))
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "../x", "B"), ("held", ""))
+        with mock.patch("local_record.write_whole", side_effect=OSError):
+            card_tap_outcome.published(self.ws, "task-s")
+
     def test_a_record_that_is_not_an_object_is_a_claim_and_old_ones_are_pruned(self):
         folder = self.ws.joinpath(*card_tap_outcome.DIR)
         folder.mkdir(parents=True)
@@ -396,9 +465,17 @@ class TapRace(QuotaCard, suite.SelfRunBase):
         with mock.patch.object(card_tap_outcome, "read", first_empty):
             got = sci.tap(path, path.read_text(), self.ws, self.ws / "results", ROOT, run=self.inproc,
                           log=lambda m: None)
-        self.assertEqual(got, sci.ANSWERED)
-        self.assertEqual(self.answer(path).strip(), card_tap_outcome.UNCONFIRMED)
+        self.assertEqual(got, sci.HELD)
+        self.assertEqual(self.answer(path), "")
         self.assertEqual(getattr(self, "handler_runs", 0), 0)
+
+    def test_a_claimed_tap_that_fails_in_the_watcher_is_held_never_the_cores(self):
+        path = self.tap_task("Use alice@example.com · Acme", self.eid)
+        card_tap_outcome.claim(self.ws, path.stem)
+        with mock.patch.object(sci, "tap", side_effect=RuntimeError):
+            self.assertEqual(sci.intercept(path, self.ws, self.ws / "results", ROOT, log=lambda m: None), sci.HELD)
+            with mock.patch.object(card_tap_outcome, "read", side_effect=RuntimeError):
+                self.assertEqual(sci.intercept(path, self.ws, self.ws / "results", ROOT, log=lambda m: None), "")
 
     def test_a_typed_message_is_no_tap(self):
         path = self.ws / "tasks" / "task-typed.txt"
