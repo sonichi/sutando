@@ -503,6 +503,9 @@ export interface SessionRecorder {
 	/** Start (or restart) the realtime usage ticker for a fresh logical
 	 * session. Stops any lingering ticker first. */
 	startTicker(model: string): void;
+	/** Run the usage ticker exactly while `live`. Idempotent: a repeat neither
+	 * restarts the ticker nor splits a bucket. */
+	setMetering(live: boolean, model: string): void;
 	/** True once flush() has recorded this logical session — the reconnect
 	 * path uses it to decide whether a fresh reset is needed. */
 	readonly wasFlushed: boolean;
@@ -581,5 +584,27 @@ export function createSessionRecorder(
 			ticker?.stop();
 			ticker = makeTicker(model);
 		},
+		setMetering(live: boolean, model: string) {
+			if (live && !ticker) ticker = makeTicker(model);
+			else if (!live && ticker) {
+				try { ticker.stop(); } catch {}
+				ticker = null;
+			}
+		},
 	};
+}
+
+/** The parts of a bodhi VoiceSession the voice usage gate reads. */
+export interface MeteredVoiceSession {
+	readonly clientConnected: boolean;
+	readonly sessionManager: { readonly state: string };
+	readonly eventBus: { subscribe(event: 'session.stateChange', handler: () => void): unknown };
+}
+
+/** Voice is billed by the second: meter only while a real client is attached and the upstream is ACTIVE.
+ *  bodhi publishes no event for client attach or detach, so the caller runs the returned sync there. */
+export function bindVoiceUsageMeter(recorder: SessionRecorder, model: string, session: MeteredVoiceSession): () => void {
+	const sync = (): void => recorder.setMetering(session.clientConnected && session.sessionManager.state === 'ACTIVE', model);
+	session.eventBus.subscribe('session.stateChange', sync);
+	return sync;
 }
