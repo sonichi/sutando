@@ -203,7 +203,9 @@ refused. The tap is the same from any client the owner uses (the desktop app, th
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
-on a self-run Claude core (above).
+on a self-run Claude core (above). While the core cannot answer (out of usage, signed out, held at a limit),
+the task watcher acts on a tap itself (`src/switch_card_intercept.py`), the quota card's Retry goes to the
+limit hold, and a tap is never answered with a new card, which would replace the one tapped.
 
 A "Use" tap answers at once ("Switching the core to X. It restarts once this turn has finished…") and
 starts `account_card.py switch` detached, in its own session, because the core restarts. `switch`:
