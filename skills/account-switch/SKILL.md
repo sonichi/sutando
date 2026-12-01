@@ -79,6 +79,12 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   back as the new sign-in (by fingerprint); otherwise both stores are put back and read back, and the
   answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions move on their next request, within about a
   minute." Running sessions re-read the item within about 30 s; the core is not restarted.
+- **Only a working sign-in is switched to.** Before the write, a saved sign-in expiring within 5 minutes
+  is refreshed with its refresh token at Claude Code's token endpoint; the renewed one is saved back to
+  its item and used. Refused by the endpoint (400/401/403): "<label>'s saved sign-in has expired, so I kept
+  the account in use. Tap "Add another account" to sign <label> in again." No answer, another status or an
+  unreadable answer is "I couldn't check …", never taken as working. Either way the folder is untouched.
+  When the sign-in being left was not saved, the answer names that account, not the one switched to.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists

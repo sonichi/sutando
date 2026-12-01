@@ -26,6 +26,10 @@ Secrets: the live item is read only by `_live_blob` (from `save_current` and `sw
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
 `security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
+
+A saved sign-in is switched to only once it is known to work (`_healthy`): unexpired, or refreshed at
+Claude Code's token endpoint (the refresh token travels only in that HTTPS request's body; the answer's
+tokens go only into the Keychain). Refused, unanswered or unreadable leaves the folder as it was.
 """
 from __future__ import annotations
 
@@ -60,6 +64,15 @@ ADOPT = "Sessions move on their next request, within about a minute."
 FP_KEPT = 8
 CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, which stops its sessions from picking "
                      "up a switch, so I can't switch it here. Switch the account in Settings instead.")
+# Claude Code's own token endpoint and client id (as skills/quota-tracker/scripts/credential-proxy.ts).
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+REFRESH_TIMEOUT_S = 15
+FRESH_FOR_MS = 5 * 60 * 1000
+EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add another account\" to sign "
+           "{label} in again.")
+UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
+             "Try again in a moment, or tap \"Add another account\" to sign {label} in again.")
 
 
 class KeychainError(Exception):
@@ -347,8 +360,20 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
     if was["kept"] and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
-    left = "" if was["kept"] else (f" The sign-in you left wasn't saved, so going back to {was['label'] or 'it'} "
-                                   "may need a new sign-in.")
+    try:
+        fresh = _healthy(want, int(time.time() * 1000))
+    except Unchecked as e:
+        return False, UNCHECKED.format(label=label, why=e)
+    if fresh is None:
+        return False, EXPIRED.format(label=label)
+    if fresh is not want:
+        try:
+            _keep(ws, _index(ws), key, entry["account"], fresh)
+        except (KeychainError, OSError):
+            pass  # the switch still carries it; the next card offers to save it
+        want = fresh
+    left = "" if was["kept"] else (f" The sign-in you left wasn't saved, so going back to "
+                                   f"{_left_label(ws, was, key)} may need a new sign-in.")
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
     try:
         _write(service, account, after)
@@ -367,6 +392,61 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+class Unchecked(Exception):
+    """Whether a saved sign-in works could not be told; the words name no secret."""
+
+
+def _token_post(body: bytes) -> tuple:
+    """(HTTP status, body) from the token endpoint; raises on no answer."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(TOKEN_URL, data=body, method="POST",
+                                 headers={"content-type": "application/json", "accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=REFRESH_TIMEOUT_S) as r:
+            return r.status, r.read(65536)
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+
+
+def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
+    """`oauth` while it is unexpired, a refreshed copy when its refresh token still works, None when the
+    endpoint refuses it; Unchecked when it cannot be told (never taken as working)."""
+    exp = oauth.get("expiresAt")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > now_ms + FRESH_FOR_MS:
+        return oauth
+    body = json.dumps({"grant_type": "refresh_token", "refresh_token": oauth["refreshToken"],
+                       "client_id": CLIENT_ID}).encode("utf-8")
+    try:
+        status, text = _token_post(body)
+    except Exception as e:  # noqa: BLE001 — any failure to get an answer is "not known", never "works"
+        raise Unchecked(f"no answer: {type(e).__name__}") from None
+    if status in (400, 401, 403):
+        return None
+    if status != 200:
+        raise Unchecked(f"HTTP {status}")
+    data = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text)
+    access = data.get("access_token") if isinstance(data, dict) else None
+    if not isinstance(access, str) or not access:
+        raise Unchecked("an answer I couldn't read")
+    renewed = data.get("refresh_token")
+    out = dict(oauth, accessToken=access, refreshToken=renewed if isinstance(renewed, str) and renewed
+               else oauth["refreshToken"])
+    secs = data.get("expires_in")
+    if isinstance(secs, (int, float)) and not isinstance(secs, bool):
+        out["expiresAt"] = now_ms + int(secs * 1000)
+    return out
+
+
+def _left_label(ws: Path, was: dict, key: str) -> str:
+    """The account being left: the folder's own when it is not the target, else the one last switched to."""
+    if was["current"] and was["current"] != key and was["label"]:
+        return was["label"]
+    others = [v for k, v in _index(ws).items() if k != key]
+    last = max(others, key=lambda v: v.get("at") if isinstance(v.get("at"), int) else 0, default=None)
+    return last["label"] if last else "it"
 
 
 def _holds(service: str, oauth: Optional[dict]) -> bool:
