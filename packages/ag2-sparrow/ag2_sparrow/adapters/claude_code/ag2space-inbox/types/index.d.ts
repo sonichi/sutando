@@ -13,7 +13,7 @@ export type KeptOffer = {
   // The submit is known to have reached the session's queue.
   submitted?: boolean
   // Its turn started and the confirmation is not through yet (the CLI asked for a retry).
-  confirming?: { turnId: string; hash: string; completed?: string }
+  confirming?: { turnId: string; hash: string; completed?: string; failureCode?: string }
   // Intake stopped waiting for it (its turn did not start, or its confirmation did not get through): its
   // turn, should it still start, is confirmed; else the next start answers it.
   unconfirmed?: boolean

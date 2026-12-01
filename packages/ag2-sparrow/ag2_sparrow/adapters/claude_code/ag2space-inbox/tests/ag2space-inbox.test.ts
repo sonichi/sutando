@@ -2095,6 +2095,70 @@ test('a confirmation asked to retry, and the turn\'s end seen meanwhile, are bot
   expect(of(writes[writes.length - 1]).confirming.completed).toBe('answer')
 })
 
+let failedReload: { kept: unknown[]; claims: Record<string, Claim> } | undefined
+
+test('reload before confirmation: save only the recognized failure code, not provider text', async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  const writes = seed(on, [])
+  h.files['/in/task-error-reload.txt'] = TASK('task-error-reload')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-error-reload')
+  await $.turn.start({ text: h.submitted[0], turnId: 'turn-error-reload' })
+  await $.classic.StopFailure(fails('p-error-reload', { error_details: 'private provider diagnostic' }))
+  await $.turn.complete({ turnId: 'turn-error-reload', reason: 'error', answer: '' } as any)
+  const kept = JSON.parse(JSON.stringify(writes[writes.length - 1]))
+  failedReload = { kept, claims: JSON.parse(JSON.stringify(h.claims)) }
+  expect(kept[0].confirming).toEqual({ turnId: 'turn-error-reload', hash: h.claims['task-error-reload'].hash,
+    completed: 'error', failureCode: 'billing_error' })
+  expect(JSON.stringify(writes)).not.toContain('private provider diagnostic')
+})
+
+test('reload after restoring the pending confirmation: park exactly once with the recognized cause', async ($, on) => {
+  expect(failedReload !== undefined).toBe(true)
+  const h = host(on)
+  seed(on, failedReload!.kept)
+  Object.assign(h.claims, failedReload!.claims)
+  h.files['/in/task-error-reload.txt'] = TASK('task-error-reload')
+  await arm($, h)
+  await h.clock.advance(3000)
+  expect(h.claims['task-error-reload'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-error-reload.txt']).toContain('(turn error: billing_error)')
+  expect(h.publishes()).toBe(1)
+  expect(h.submitted.length).toBe(0)
+})
+
+test('a late StopFailure while confirmation is still pending saves its safe code for reload', async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  const writes = seed(on, [])
+  h.files['/in/task-late-reload.txt'] = TASK('task-late-reload')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-late-reload')
+  await $.turn.start({ text: h.submitted[0], turnId: 'turn-late-reload' })
+  await $.turn.complete({ turnId: 'turn-late-reload', reason: 'error', answer: '' } as any)
+  await $.classic.StopFailure(fails('p-late-reload', { error_details: 'private late provider diagnostic' }))
+  const kept = JSON.parse(JSON.stringify(writes[writes.length - 1]))
+  expect(kept[0].confirming.failureCode).toBe('billing_error')
+  expect(JSON.stringify(writes)).not.toContain('private late provider diagnostic')
+})
+
+test('a reload ignores legacy diagnostic text and unrecognized saved codes', async ($, on) => {
+  const h = host(on)
+  const msg = 'the submitted text of task-legacy-failure'
+  const hash = h.hash(msg)
+  seed(on, [KEPT('task-legacy-failure', 'CALLING', { msg, hash, submitted: true,
+    confirming: { turnId: 'turn-legacy-failure', hash, completed: 'error',
+      completedError: 'private legacy diagnostic', failureCode: 'not-an-allowed-code' } })])
+  h.files['/in/task-legacy-failure.txt'] = TASK('task-legacy-failure')
+  h.claims['task-legacy-failure'] = { attempt: 1, phase: 'CALLING', token: 'tok', hash }
+  await arm($, h)
+  await h.clock.advance(3000)
+  expect(h.claims['task-legacy-failure'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-legacy-failure.txt']).toContain('(turn error without a reply)')
+  expect(h.publishes()).toBe(1)
+})
+
 test('the body is kept before the CLI is asked to stage it, and stays kept when the stage asks for a retry', async ($, on) => {
   const h = host(on, { stageLinkFailsOnce: true })
   const writes = seed(on, [])
