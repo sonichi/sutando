@@ -433,8 +433,10 @@ heartbeat at once. A broker that answers `400` or `422` to a beat carrying the b
 same beat again without it at once, and beats without it for the next hour.
 
 On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
-`runtime_profile.v1` capability: the core's model, the models it can switch to and its plan's
-name (schema and literal bodies in `contracts/runtime_profile.v1/`). It carries no usage and no
+`runtime_profile.v1` capability: the core's model, the models it can switch to, its plan's
+name and, as `identity`, the email and organisation of the account it is signed in to (a Codex
+core's email only; the key is absent when neither is known; the broker serves it only to the
+agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
 CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
