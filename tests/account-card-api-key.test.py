@@ -265,6 +265,128 @@ class UseKey(KeyBase):
         self.assertEqual(keys.forget(self.ws, self.cdir, keys.key_id(KEY))[0], False)
 
 
+class KeyEdges(KeyBase):
+    """The answers off the main path: each changes nothing it cannot say it changed."""
+
+    def test_a_failed_box_post_closes_the_box(self):
+        with mock.patch.object(acc, "_post", return_value={"status": "failed", "why": "no lane"}):
+            rc, out = self.open_box()
+        self.assertEqual((rc, out["say"]), (1, acc.KEY_NOT_SHOWN))
+        self.assertFalse(list((self.ws / "state" / "claude-api-key-add").iterdir()))
+
+    def test_cancel_twice_and_save_after_the_box_closed_take_nothing(self):
+        self.open_box()
+        card, eid = self.box()
+        nonce = card["buttons"][1]["command"].rsplit(".", 1)[1]
+        keys.end(self.ws, nonce)
+        rc, out = self.tap("Cancel", event=eid, card_id=acc.KEY_CARD_ID, source_message_id="$c")
+        self.assertEqual((rc, out["say"]), (0, acc.KEY_ENDED))
+        self.open_box(tap="$k2")
+        card, _ = self.box()
+        keys.end(self.ws, card["buttons"][1]["command"].rsplit(".", 1)[1])
+        rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, keys.STALE))
+        self.assertEqual(self.key_items(), [])
+
+    def test_a_keychain_that_refuses_the_key_saves_nothing(self):
+        self.open_box()
+        with mock.patch.object(signins, "_write", side_effect=signins.KeychainError("it did not read back")):
+            rc, out = self.submit()
+        self.assertEqual((rc, out["say"]), (1, keys.NOT_KEPT))
+        self.open_box(tap="$k2")
+        with mock.patch.object(keys, "_write_index", side_effect=OSError("disk")):
+            rc, out = self.submit(tap="$s2")
+        self.assertEqual((rc, out["say"]), (1, keys.NOT_KEPT))
+        self.assertEqual(self.key_items(), [], "an item with no list entry is taken back out")
+
+    def test_a_name_that_looks_like_a_key_is_refused(self):
+        self.assertIsNone(keys.parse(KEY + " sk-other"))
+        self.assertEqual(keys.parse(KEY + "  My   key"), (KEY, "My key"))
+
+    def test_status_lists_the_keys_with_no_key_text(self):
+        self.add_key(KEY + " Work")
+        self.use("API key · WXYZ · Work", "$u1")
+        rc, out = self.run_(["status"])
+        self.assertEqual(rc, 0)
+        self.assertIn({"key": keys.PREFIX + keys.key_id(KEY), "label": "API key · WXYZ · Work", "current": True},
+                      out["saved"])
+        self.assertFalse([s for s in out["saved"] if s["current"] and not s["key"].startswith(keys.PREFIX)])
+
+    def test_broken_lists_and_settings_change_nothing(self):
+        (self.ws / "state" / "claude-api-keys.json").write_text("[]")
+        self.assertEqual(keys.saved(self.ws), [])
+        self.add_key(KEY)
+        (self.cdir / "settings.json").write_text("[]")
+        self.assertEqual(keys.use(self.ws, self.cdir, keys.key_id(KEY)), (False, keys.UNREADABLE))
+        self.assertEqual(keys.use(self.ws, self.cdir, "0" * 16)[1], "That key is no longer saved here. " + keys.NOTHING)
+        self.assertEqual(keys.forget(self.ws, self.cdir, "0" * 16), (False, "That key is no longer saved here."))
+        self.assertIsNone(claude_account.api_key_helper(None))
+
+    def test_old_or_stray_boxes_are_swept(self):
+        base = self.ws / "state" / "claude-api-key-add"
+        for name in ("0123456789abcdef", "not-a-box"):
+            (base / name).mkdir(parents=True)
+        self.assertEqual(keys.sweep(self.ws, now=10 ** 12), 2)
+        self.assertEqual(list(base.iterdir()), [])
+
+
+class KeyUseEdges(KeyBase):
+    def setUp(self):
+        super().setUp()
+        self.add_key(KEY + " Work")
+        self.kid = keys.key_id(KEY)
+
+    def test_use_on_the_key_in_use_changes_nothing(self):
+        self.use("API key · WXYZ · Work", "$u1")
+        self.assertEqual(keys.use(self.ws, self.cdir, self.kid)[0], None)
+        with mock.patch.object(keys, "in_use", return_value=""), mock.patch.object(
+                keys, "use", return_value=(None, "Already using API key · WXYZ · Work — nothing to change.")):
+            rc, out = self.use("API key · WXYZ · Work", "$u2")
+        self.assertEqual((rc, out["status"]), (0, "say"))
+
+    def test_a_settings_write_that_fails_says_what_the_file_names(self):
+        from result_publish import publish_text
+
+        def other_writer(path, text, mode=0o600):
+            Path(path).write_text(json.dumps(SETTINGS))
+
+        def wrote_then_failed(path, text, mode=0o600):
+            publish_text(path, text, mode=mode)
+            raise OSError("fsync")
+        with mock.patch("result_publish.publish_text", other_writer):
+            ok, words = keys.use(self.ws, self.cdir, self.kid)
+        self.assertEqual(ok, False)
+        self.assertIn("the core's settings could not be written (OSError). " + keys.NOTHING, words)
+        with mock.patch("result_publish.publish_text", wrote_then_failed):
+            ok, words = keys.use(self.ws, self.cdir, self.kid)
+        self.assertEqual((ok, keys.in_use(self.cdir)), (False, self.kid))
+        self.assertTrue(words.startswith("Switched to API key · WXYZ · Work."))
+
+    def test_a_keychain_that_cannot_answer_switches_nothing(self):
+        with mock.patch.object(signins, "_security", return_value=mock.Mock(returncode=51, stdout="")):
+            ok, words = keys.use(self.ws, self.cdir, self.kid)
+        self.assertEqual((ok, words), (False, "Couldn't switch: KeychainError. " + keys.NOTHING))
+        self.assertNotIn("apiKeyHelper", self.settings())
+
+    def test_a_helper_that_cannot_be_taken_out_is_said(self):
+        self.use("API key · WXYZ · Work", "$u1")
+        with mock.patch.object(keys, "leave", side_effect=OSError("read-only")):
+            rc, out = self.use("bob@work.io", "$u2")
+        self.assertEqual(rc, 1)
+        self.assertIn("so sessions still use the API key", out["say"])
+        self.assertEqual(keys.in_use(self.cdir), self.kid)
+
+    def test_forget_that_cannot_finish_says_so(self):
+        with mock.patch.object(keys, "_write_index", side_effect=OSError("disk")):
+            ok, words = keys.forget(self.ws, self.cdir, self.kid)
+        self.assertEqual(ok, False)
+        self.assertIn("Tap Forget again to tidy it.", words)
+        self.add_key(KEY + " Work", tap="2")
+        with mock.patch.object(signins, "_delete", side_effect=signins.KeychainError("security exited 1")):
+            self.assertEqual(keys.forget(self.ws, self.cdir, self.kid),
+                             (False, "Couldn't forget that key (KeychainError). It is still saved."))
+
+
 class QuotaOnApiKey(unittest.TestCase):
     """While the core's folder names an API key helper, no 5-hour or 7-day window speaks for it."""
 
@@ -302,6 +424,10 @@ class QuotaOnApiKey(unittest.TestCase):
         self.assertIsNone(qa.trusted_record(dict(self.rec, source="proxy")))
         self.assertIsNone(qa.record_for_account(dict(self.rec, source="proxy", account=None), None))
         self.assertIsNone(qs.read(self.ws, now=1795176000.0), "no block, so the sidebar shows nothing, not 0%")
+
+    def test_settings_that_cannot_be_read_leave_the_sign_in_deciding(self):
+        with mock.patch.object(claude_account, "core_uses_api_key", side_effect=OSError("unreadable")):
+            self.assertFalse(qa.core_on_api_key())
 
     def test_read_quota_says_there_is_no_limit_and_prints_no_number(self):
         self.on_key()
