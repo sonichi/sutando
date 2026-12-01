@@ -740,44 +740,58 @@ def capture_styled(socket, session):
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
 
-# Set by --hold-file: while that file exists no key reaches the pane.
+# Set by --hold-file: while that file exists no key reaches the pane (core_input_hold.py).
 _HOLD_FILE = None
 
 
-def _held():
-    return bool(_HOLD_FILE) and os.path.exists(_HOLD_FILE)
+def _hold_pane(socket, target):
+    """(pane_id, pane_pid) of the target's active pane, or None. The id names one pane for
+    good; the pid is what `respawn-pane` changes while the id stays."""
+    try:
+        r = subprocess.run(["tmux", "-S", socket, "display-message", "-p", "-t", target,
+                            "#{pane_id} #{pane_pid}"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    m = re.fullmatch(r"(%\d+) (\d+)", (r.stdout or "").strip()) if r.returncode == 0 else None
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def _send_step(socket, target, keys, expected_pid=None):
+    import tmux_pane_keys
+    try:
+        r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys, expected_pid=expected_pid),
+                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except Exception:
+        return False
+    return r.returncode == 0
+
+
+def _send_step_held(socket, pane, keys):
+    """One key under the hold lock: the hold is re-read inside it, and tmux itself compares
+    the pane's pid as it sends, so a held or replaced pane gets nothing."""
+    import core_input_hold
+    with core_input_hold.locked(_HOLD_FILE, wait=False) as mine:
+        if not mine or core_input_hold.held(_HOLD_FILE):
+            print(f"{'hold file present' if mine else 'hold lock taken'}: not sending {keys[-1]!r}",
+                  file=_sys.stderr, flush=True)
+            return False
+        return _send_step(socket, pane[0], keys, expected_pid=pane[1])
 
 
 def send_keys(socket, session, key):
     """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
-    when tmux accepted every step. Under --hold-file every step is its own decision: a hold
-    that arrives, or a pane replaced, between steps ends the send with no further key."""
-    if _held():
-        print(f"hold file present: not sending {key!r}", file=_sys.stderr, flush=True)
-        return False
-    import tmux_pane_keys
+    when tmux accepted every step; under --hold-file, False whenever a hold was seen."""
     target = cli_wedge.core_target(socket, session)
     if not target:
         return False
-    pane = cli_wedge.pane_identity(socket, target) if _HOLD_FILE else None
+    pane = _hold_pane(socket, target) if _HOLD_FILE else None
     if _HOLD_FILE and pane is None:
         return False
     steps = key if isinstance(key, tuple) else (key,)
     for i, step in enumerate(steps):
-        if _HOLD_FILE and i:
-            why = ("hold file present" if _held() else
-                   "pane changed" if cli_wedge.pane_identity(socket, target) != pane else None)
-            if why:
-                print(f"{why}: stopped after step {i} of {len(steps)}", file=_sys.stderr, flush=True)
-                return False
         literal = isinstance(key, tuple) and step != "Enter"
         keys = (["-l"] if literal else []) + [step]
-        try:
-            r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys),
-                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-        except Exception:
-            return False
-        if r.returncode != 0:
+        if not (_send_step_held(socket, pane, keys) if _HOLD_FILE else _send_step(socket, target, keys)):
             return False
         if step == "Enter" and i < len(steps) - 1:
             time.sleep(1.0)  # let the command settle before the next line is typed
@@ -1395,7 +1409,8 @@ def main():
     ap.add_argument("--no-card-kind", action="append", default=[], metavar="KIND",
                     help="raise no card for this gate kind: the host reports it itself (repeatable)")
     ap.add_argument("--hold-file", default="",
-                    help="send no keys to the pane while this file exists (a host re-launching the core)")
+                    help="send no keys to the pane while this file exists; a host re-launching the core sets "
+                         "it with `core_input_hold.py set`, which waits out a key being sent")
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None

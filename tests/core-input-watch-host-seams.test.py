@@ -98,69 +98,133 @@ class HostSeams(unittest.TestCase):
                              "--no-card-kind", "turn-rejected", "--no-card-kind", "session-limit")
         self.assertEqual(len(calls), 1)
 
-    def test_no_key_is_sent_while_the_hold_file_exists(self):
-        hold = os.path.join(self.tmp.name, "hold")
-        self.tick("--hold-file", hold)
-        sent = []
-
-        def run(argv, **kw):
-            sent.append(argv)
-            return type("R", (), {"returncode": 0})()
-        with patch.object(M.cli_wedge, "core_target", lambda s, sess: "%1"), \
-                patch.object(M.cli_wedge, "pane_identity", lambda s, t: "41:1"), \
-                patch.object(M.subprocess, "run", run):
-            open(hold, "w").close()
-            self.assertFalse(M.send_keys("/tmp/x.sock", "sutando-core", "Enter"))
-            self.assertEqual(sent, [])
-            os.remove(hold)
-            self.assertTrue(M.send_keys("/tmp/x.sock", "sutando-core", "Enter"))
-            self.assertEqual(len(sent), 1)
-
     TWO_LINES = ("/model opus", "Enter", "continue", "Enter")
 
-    def _send(self, on_step, hold_file=True, identity=None):
-        """Send TWO_LINES; `on_step(n, hold)` runs after tmux accepted the n-th step."""
+    def _send(self, key=TWO_LINES, on_probe=None, on_key=None, hold_file=True, pane="%12 4101"):
+        """send_keys against a fake tmux. `on_probe(hold)` runs inside the pane lookup,
+        `on_key(n, hold)` after the n-th key was accepted. Returns (ok, key argvs, probes)."""
         hold = os.path.join(self.tmp.name, "hold")
         if hold_file:
             self.tick("--hold-file", hold)
-        sent, pane = [], ["41:1"]
+        sent, probes = [], []
 
         def run(argv, **kw):
-            sent.append(argv[argv.index("--") + 1:])
-            on_step(len(sent), hold, pane)
+            if "display-message" in argv:
+                probes.append(argv)
+                if on_probe:
+                    on_probe(hold)
+                return type("R", (), {"returncode": 0, "stdout": pane + "\n"})()
+            sent.append(argv)
+            if on_key:
+                on_key(len(sent), hold)
             return type("R", (), {"returncode": 0})()
         with patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
-                patch.object(M.cli_wedge, "pane_identity", identity or (lambda s, t: pane[0])), \
                 patch.object(M.subprocess, "run", run), \
                 patch.object(M.time, "sleep", lambda s: None):
-            return M.send_keys("/tmp/x.sock", "sutando-core", self.TWO_LINES), sent
+            return M.send_keys("/tmp/x.sock", "sutando-core", key), sent, probes
+
+    @staticmethod
+    def _keys(argv):
+        return argv[argv.index("--") + 1:]
+
+    @staticmethod
+    def _touch(path):
+        open(path, "w").close()
+
+    def test_no_key_is_sent_while_the_hold_file_exists(self):
+        ok, sent, _ = self._send("Enter", on_probe=None, on_key=None)
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 1)
+        self._touch(os.path.join(self.tmp.name, "hold"))
+        ok, sent, _ = self._send("Enter")
+        self.assertEqual((ok, sent), (False, []))
+
+    def test_a_hold_set_during_the_pane_lookup_sends_nothing_and_fails(self):
+        ok, sent, probes = self._send("Enter", on_probe=self._touch)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual((ok, sent), (False, []))
 
     def test_a_hold_that_arrives_after_the_first_enter_stops_the_second_line(self):
-        ok, sent = self._send(lambda n, hold, pane: n == 2 and open(hold, "w").close())
+        ok, sent, _ = self._send(on_key=lambda n, hold: n == 2 and self._touch(hold))
         self.assertFalse(ok)
-        self.assertEqual(sent, [["-l", "/model opus"], ["Enter"]])
+        self.assertEqual([self._keys(a) for a in sent], [["-l", "/model opus"], ["Enter"]])
 
-    def test_a_pane_replaced_mid_send_stops_the_second_line(self):
-        ok, sent = self._send(lambda n, hold, pane: n == 2 and pane.__setitem__(0, "97:1"))
+    def test_every_key_goes_to_the_pane_id_fenced_on_its_pid(self):
+        """`respawn-pane` keeps the pane id and changes its pid: the id alone would still
+        type into the re-launched core, so tmux compares the pid as it sends."""
+        ok, sent, probes = self._send()
+        self.assertTrue(ok)
+        self.assertEqual(len(probes), 1, "the pane is read once, never re-resolved per key")
+        self.assertEqual(len(sent), 4)
+        for argv in sent:
+            head = argv[:argv.index("--")]
+            self.assertEqual(head[head.index("-t") + 1], "%12", argv)
+            self.assertEqual(head[head.index("--expected-pid") + 1], "4101", argv)
+            self.assertNotIn("=sutando-core:0", argv)
+
+    def test_a_pane_tmux_refuses_ends_the_send(self):
+        def run_refusing(n, hold):
+            raise RuntimeError("stand-in for tmux withholding the keys (pid changed)")
+        ok, sent, _ = self._send(on_key=run_refusing)
         self.assertFalse(ok)
-        self.assertEqual(sent, [["-l", "/model opus"], ["Enter"]])
+        self.assertEqual(len(sent), 1)
 
-    def test_a_pane_that_cannot_be_read_gets_no_key_on_a_hold_host(self):
-        ok, sent = self._send(lambda n, hold, pane: None)
-        self.assertTrue(ok)
-        self.assertEqual(len(sent), 4)
-        with patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
-                patch.object(M.cli_wedge, "pane_identity", lambda s, t: None), \
-                patch.object(M.subprocess, "run", lambda *a, **k: sent.append("unread pane")):
-            self.assertFalse(M.send_keys("/tmp/x.sock", "sutando-core", "Enter"))
-        self.assertEqual(len(sent), 4)
+    def test_a_pane_that_cannot_be_read_gets_no_key(self):
+        ok, sent, _ = self._send("Enter", pane="")
+        self.assertEqual((ok, sent), (False, []))
+        ok, sent, _ = self._send("Enter", on_probe=lambda hold: 1 / 0)
+        self.assertEqual((ok, sent), (False, []))
 
-    def test_without_a_hold_file_the_send_asks_tmux_nothing_extra(self):
-        def boom(s, t):
-            raise AssertionError("pane identity read on a host with no hold file")
-        ok, sent = self._send(lambda n, hold, pane: None, hold_file=False, identity=boom)
+    def test_a_lock_the_launcher_holds_blocks_the_send(self):
+        import core_input_hold
+        hold = os.path.join(self.tmp.name, "hold")
+        with core_input_hold.locked(hold) as mine:
+            self.assertTrue(mine)
+            ok, sent, _ = self._send("Enter")
+        self.assertEqual((ok, sent), (False, []))
+        ok, sent, _ = self._send("Enter")
+        self.assertEqual((ok, len(sent)), (True, 1), "released: the next send goes through")
+
+    def test_the_launchers_set_waits_out_a_key_being_sent(self):
+        """`core_input_hold.py set` returns only when no key is inside the lock."""
+        import subprocess
+        import core_input_hold
+        hold = os.path.join(self.tmp.name, "hold")
+        seen = {}
+
+        def mid_key(n, hold):
+            p = subprocess.Popen([sys.executable, core_input_hold.__file__, "set", hold])
+            try:
+                p.wait(timeout=1.0)
+                seen["returned_mid_key"] = True
+            except subprocess.TimeoutExpired:
+                seen["returned_mid_key"] = False
+            seen["held_mid_key"] = os.path.exists(hold)
+            seen["proc"] = p
+        ok, sent, _ = self._send(on_key=mid_key)
+        self.assertEqual(seen["proc"].wait(timeout=10), 0)
+        self.assertEqual((seen["returned_mid_key"], seen["held_mid_key"]), (False, False))
+        self.assertTrue(os.path.exists(hold))
+        self.assertFalse(ok)
+        self.assertEqual(len(sent), 1, "the key in flight finished; nothing followed the hold")
+
+    def test_clear_releases_the_hold(self):
+        import core_input_hold
+        hold = os.path.join(self.tmp.name, "hold")
+        self.assertEqual(core_input_hold.main(["x", "set", hold]), 0)
+        self.assertTrue(core_input_hold.held(hold))
+        self.assertEqual(core_input_hold.main(["x", "clear", hold]), 0)
+        self.assertEqual(core_input_hold.main(["x", "clear", hold]), 0)
+        self.assertFalse(core_input_hold.held(hold))
+        self.assertEqual(core_input_hold.main(["x", "toggle", hold]), 2)
+
+    def test_without_a_hold_file_the_send_is_as_before(self):
+        ok, sent, probes = self._send(hold_file=False)
         self.assertTrue(ok)
-        self.assertEqual(len(sent), 4)
+        self.assertEqual(probes, [], "no pane lookup on a host with no hold file")
+        for argv in sent:
+            self.assertIn("=sutando-core:0", argv)
+            self.assertNotIn("--expected-pid", argv)
 
 
 if __name__ == "__main__":
