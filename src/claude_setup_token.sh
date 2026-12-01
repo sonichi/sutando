@@ -12,7 +12,7 @@ claude_drop_setup_token_client() {
 }
 
 # Reads the one-time file $1 (`<secret> <generation>`) into this process's CLAUDE_CODE_OAUTH_TOKEN, deletes it and
-# records "<pid> <generation> <start time>" for session $2 (the caller execs claude). Returns 1, exporting nothing, when unreadable.
+# publishes "<pid> <generation> <start time>" as pid-<session $2>.<generation> (the caller execs claude). Returns 1, exporting nothing, when unreadable.
 claude_take_setup_token_client() {
   _sut_line="$(cat "$1" 2>/dev/null)" || _sut_line=""
   rm -f "$1"
@@ -27,9 +27,9 @@ claude_take_setup_token_client() {
   esac
   _sut_start="$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null)"
   # Written whole and renamed, so the proxy never reads a half-written record.
-  [ -n "$_sut_start" ] && echo "$$ $_sut_gen $_sut_start" > "${1%/*}/.pid-$2.$$" \
-    && mv -f "${1%/*}/.pid-$2.$$" "${1%/*}/pid-$2" \
-    || { rm -f "${1%/*}/.pid-$2.$$"; unset _sut_line _sut_secret _sut_gen _sut_start; return 1; }
+  [ -n "$_sut_start" ] && echo "$$ $_sut_gen $_sut_start" > "${1%/*}/.tmp-pid-$2.$$" \
+    && mv -f "${1%/*}/.tmp-pid-$2.$$" "${1%/*}/pid-$2.$_sut_gen" \
+    || { rm -f "${1%/*}/.tmp-pid-$2.$$"; unset _sut_line _sut_secret _sut_gen _sut_start; return 1; }
   CLAUDE_CODE_OAUTH_TOKEN="$_sut_secret"
   export CLAUDE_CODE_OAUTH_TOKEN
   unset _sut_line _sut_secret _sut_gen _sut_start

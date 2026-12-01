@@ -18,6 +18,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { writeFileSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { statusPath } from '../../../src/workspace_default.js';
 import { vaultLookup, type VaultLookupResult } from '../../../src/vault-secret.js';
 
@@ -556,11 +557,12 @@ export function processStart(pid: number): Promise<string | null> {
 }
 
 /** The secrets of launches still running. A registry line (`session secret generation`) counts only when its
- *  launch's record (`pid-<session>`: pid, generation, start time) carries the same generation, so a record left
- *  by an earlier launch of that session never matches, and its pid is still that same process (start time). */
+ *  launch's own record (`pid-<session>.<generation>`: pid, generation, start time) exists, so a record of an
+ *  earlier launch of that session never counts, and its pid is still that same process (start time).
+ *  `now` is monotonic, so a wall-clock step cannot stretch the START_CACHE_MS window. */
 export function clientRegistry(
 	path: string = statusPath('claude-setup-token/clients'),
-	startOf: (pid: number) => Promise<string | null> = processStart, now: () => number = Date.now,
+	startOf: (pid: number) => Promise<string | null> = processStart, now: () => number = () => performance.now(),
 ): () => Promise<string[]> {
 	const starts = new Map<number, { at: number; value: Promise<string | null> }>();
 	const cachedStart = (pid: number) => {
@@ -579,7 +581,7 @@ export function clientRegistry(
 			if (extra !== undefined || !SESSION_NAME.test(session ?? '') || !CLIENT_SECRET.test(secret ?? '')
 				|| !GENERATION.test(generation ?? '')) continue;
 			let rec: string;
-			try { rec = readFileSync(join(dirname(path), `pid-${session}`), 'utf8').replace(/\s+/g, ' ').trim(); } catch { continue; }
+			try { rec = readFileSync(join(dirname(path), `pid-${session}.${generation}`), 'utf8').replace(/\s+/g, ' ').trim(); } catch { continue; }
 			const [pidText, recGeneration, ...when] = rec.split(' ');
 			const pid = Number(pidText);
 			if (recGeneration !== generation || !Number.isInteger(pid) || pid <= 1 || when.length === 0) continue;

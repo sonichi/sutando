@@ -205,8 +205,8 @@ if len(cmd) > 3:
     subprocess.run(cmd[:3] + ["claude"], env=run_env, timeout=30)
     check(record.read_text() == secret_now, "6 the pane's claude gets exactly the registered secret")
     check(not Path(cmd[1]).exists(), "6 the one-time file is deleted once read")
-    pid_line = (launch_dir / "pid-core-x").read_text().split()
-    gen_now = dict((s, g) for s, _, g in cst.registry_entries(launch_dir)).get("core-x")
+    gen_now = dict((s, g) for s, _, g in cst.registry_entries(launch_dir)).get("core-x", "")
+    pid_line = (launch_dir / cst.record_name("core-x", gen_now)).read_text().split()
     check(len(pid_line) > 2 and pid_line[0].isdigit() and pid_line[1] == gen_now,
           "6 the launch records its pid, its registry line's generation and its start time", repr(pid_line))
 record.unlink(missing_ok=True)
@@ -224,7 +224,24 @@ check(r2.returncode == 78 and not record.exists(), "6 a one-time file without it
 first = secret_now
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="http://localhost:7846")
 check(dict(cst.read_registry(launch_dir)).get("core-x") not in ("", first), "6 a relaunch issues a new secret and retires the old")
-check(not (launch_dir / "pid-core-x").exists(), "6 a relaunch clears the old pid until the new launch starts")
+check(not list(launch_dir.glob("pid-core-x.*")), "6 a relaunch sweeps the old launch's record; none until the new one starts")
+# The superseded launch's pane starts late: it publishes under its own generation, never over the current one.
+older = Path(pane_command(argv)[1])
+older_line = older.read_text()
+r, argv = launch(CORE, ANTHROPIC_BASE_URL="http://localhost:7846")
+cur_secret, cur_gen = dict((s, (v, g)) for s, v, g in cst.registry_entries(launch_dir))["core-x"]
+subprocess.run(pane_command(argv)[:3] + ["claude"], env=run_env, timeout=30)
+cur_record = (launch_dir / cst.record_name("core-x", cur_gen)).read_text()
+late = tmp / "late-launch-file"
+late.write_text(older_line)
+subprocess.run([WRAPPER, str(late), "core-x", "claude"], env=run_env, timeout=30)
+check((launch_dir / cst.record_name("core-x", cur_gen)).read_text() == cur_record
+      and cst.registry_entries(launch_dir)[-1][1:] == (cur_secret, cur_gen),
+      "6 an older launch publishing late leaves the current launch's record and line untouched")
+cst.issue_client(launch_dir, "other-session")
+check(not (launch_dir / cst.record_name("core-x", older_line.split()[1])).exists()
+      and (launch_dir / cst.record_name("core-x", cur_gen)).exists(),
+      "6 the next issue sweeps the late record of no current line, and keeps the current one")
 r, argv = launch(WORKER, ANTHROPIC_BASE_URL="http://localhost:7846")
 check(r.returncode == 0 and argv and pane_command(argv)[:1] == ["claude"], "6 a worker on its own folder: no secret", repr(argv))
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="https://gateway.example.test")

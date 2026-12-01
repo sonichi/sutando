@@ -40,31 +40,34 @@ prints one. The account card says "on its setup token rather than its sign-in" f
   routed through the local proxy, is issued a fresh random secret (32 bytes). The launcher puts it in a
   one-time 0600 file in an owner-only directory (`<workspace>/state/claude-setup-token/`, 0700); the
   pane reads it into `CLAUDE_CODE_OAUTH_TOKEN` for that one `claude` process, deletes the file, and
-  records the process id with its start time. Each launch also gets a random generation, written into
-  both its registry line and that record. It is never on a command line and never in tmux's
-  session or global environment. If the file cannot be read, or is empty, Claude is not started.
-  Concurrent launches update the registry under a lock, so none loses its line.
+  publishes a process record, `pid-<session>.<generation>`, holding the process id and its start
+  time. The generation is random per launch and is also written into the launch's registry line, so
+  each launch has its own record and a superseded launch that starts late cannot replace the current
+  one's. The secret is never on a command line and never in tmux's session or global environment. If
+  the file cannot be read, is empty or lacks its generation, Claude is not started. Concurrent launches
+  update the registry under a lock, so none loses its line; records of no current line are swept then.
 - **The proxy authenticates the caller.** It substitutes a setup token only for a secret listed in the
-  owner-only registry whose launch is still running: the record must carry the registry line's
-  generation (so a record left by an earlier launch of the same session never matches), and the
-  recorded process id must still be the same process (same start time), so a reused process id does
-  not count (constant-time compare).
-- **Expiry after exit is bounded, not immediate.** The proxy reuses a process's start time for
-  `START_CACHE_MS` (5 seconds, in `credential-proxy.ts`) rather than running `ps` on every request, so a
-  secret can still be honoured for up to 5 seconds after its `claude` exits. A secret from an ended or
-  superseded launch, an unknown one, or none at all never gets a setup token: a stale or unknown secret
-  is refused with a 401 and is never forwarded upstream.
-- **Rotation.** A relaunch replaces that session's secret; the previous one stops working at once.
-  Another session (a pool worker) keeps its own.
+  owner-only registry whose launch is still running: that line's own record must exist and carry its
+  generation, and the recorded process id must still be the same process (same start time), so a
+  reused process id does not count (constant-time compare). An unknown secret, a superseded launch's
+  secret, or none at all never gets a setup token; a refused secret gets a 401 and is never forwarded.
+- **Expiry after exit has a grace period of up to 5 seconds.** On purpose, the proxy reuses a process's
+  start time for `START_CACHE_MS` (5 seconds, in `credential-proxy.ts`, timed on a monotonic clock)
+  rather than running `ps` on every request. So a launch's secret is honoured for up to 5 seconds after
+  its `claude` exits, and refused from then on.
+- **Rotation.** A relaunch replaces that session's secret; the previous one stops working at once
+  (its registry line is gone, so the grace period does not apply). Another session (a pool worker)
+  keeps its own.
 - **What Claude Code sees.** Only its own per-launch secret, which is useless outside this proxy and
   that launch. In Claude Code 2.1.322 the variable is not passed to Bash tool processes (checked with a
-  tool call that ran `env`).
+  tool call that ran `env`). The setup token itself is held only by the credential proxy, which
+  reads it from the Keychain asynchronously (re-read every 60 s, at once when Anthropic refuses it).
 - **Scope of the secret.** Hooks, MCP servers and other processes Claude Code starts may inherit it.
   File modes keep it from other users, not from processes of the same user. Such a process can use it
-  only through this proxy, only while that `claude` process runs, and never sees the setup token.
+  only through this proxy, only while that `claude` process runs (plus the grace period above), and
+  never sees the setup token.
   Claude Code's own subprocess scrub (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) is not used: it also forces
-  the permission mode to default. The setup token itself is held only by the credential proxy, which reads
-  it from the Keychain asynchronously (re-read every 60 s, at once when Anthropic refuses it).
+  the permission mode to default.
 - **Accounts.** The proxy reads the folder's account once per request, so the token sent and the
   account its quota is recorded against always match, even during a switch.
 - **Workers on their own Claude folder** never get a secret and keep their own account.

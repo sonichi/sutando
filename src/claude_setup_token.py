@@ -126,6 +126,11 @@ def registry_entries(dir_: Path) -> list:
             and _SECRET.fullmatch(r[1]) and _GENERATION.fullmatch(r[2])]
 
 
+def record_name(session: str, generation: str) -> str:
+    """The process record one launch publishes; named by generation, so a late older launch never replaces it."""
+    return f"pid-{session}.{generation}"
+
+
 def read_registry(dir_: Path) -> list:
     """[(session, secret)] in issue order."""
     return [(s, v) for s, v, _ in registry_entries(dir_)]
@@ -146,11 +151,14 @@ def issue_client(dir_: Path, session: str, now: Callable = time.time) -> Path:
     fd = os.open(dir_ / LOCK, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        # The launch writes its pid here as it starts; until then, and once it exits, the proxy refuses it.
-        with contextlib.suppress(OSError):
-            (dir_ / f"pid-{session}").unlink()
-        kept = [e for e in registry_entries(dir_) if e[0] != session] + [(session, secret, generation)]
-        _write_private(dir_ / REGISTRY, "".join(f"{s} {v} {g}\n" for s, v, g in kept[-REGISTRY_KEEP:]))
+        kept = ([e for e in registry_entries(dir_) if e[0] != session] + [(session, secret, generation)])[-REGISTRY_KEEP:]
+        _write_private(dir_ / REGISTRY, "".join(f"{s} {v} {g}\n" for s, v, g in kept))
+        # Each launch publishes its own `pid-<session>.<generation>`; records of no current line are swept.
+        current = {record_name(s, g) for s, _, g in kept}
+        for old in dir_.glob("pid-*"):
+            if old.name not in current:
+                with contextlib.suppress(OSError):
+                    old.unlink()
     finally:
         os.close(fd)
     for old in dir_.glob("launch-*"):
