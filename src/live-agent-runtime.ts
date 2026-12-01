@@ -486,6 +486,7 @@ export function wireDurableChannels(session: VoiceSession, opts: DurableChannelO
 
 import { recordSession } from './conversation-store.js';
 import { startVoiceTicker, type TickerControl } from './observability/realtime.js';
+import { createWholeSecondCarry } from './observability/ticker.js';
 
 export interface SessionRecorder {
 	events: Array<{ event: string; timestamp: string }>;
@@ -534,12 +535,14 @@ export function createSessionRecorder(
 	let sessionStart = Date.now();
 	let metricsWritten = false;
 	let ticker: TickerControl | null = null;
-	// Default (voice) ticker: verbatim to the pre-extraction startVoiceTicker
-	// call. Phone overrides this with a startPhoneTicker factory.
+	// One carry for every voice ticker this recorder starts: a reconnect's partial bucket is not rounded alone.
+	const billMs = createWholeSecondCarry();
+	// Phone overrides this with a startPhoneTicker factory.
 	const makeTicker = opts.tickerFactory ?? ((model: string) => startVoiceTicker({
 		sessionId,
 		model,
 		toolCallsGetter: () => toolCalls.length,
+		billMs,
 	}));
 
 	return {

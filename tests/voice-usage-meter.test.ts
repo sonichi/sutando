@@ -179,6 +179,39 @@ test('a CLOSED session stops the ticker before onSessionEnd flushes, and flush e
 	assert.deepEqual(voiceSeconds().map((r) => r.quantity), [30, 10]);
 });
 
+/** Attach, then meter `windows` ACTIVE spans separated by resumption blips; returns billed seconds. */
+function meterWindows(sessionId: string, windows: number[]): number {
+	const h = harness(sessionId);
+	h.to('CONNECTING');
+	h.to('ACTIVE');
+	h.attach();
+	windows.forEach((ms, i) => {
+		if (i > 0) h.to('ACTIVE');
+		h.advance(ms);
+		h.to('RECONNECTING');
+		h.advance(200);
+	});
+	return voiceSeconds().reduce((s, r) => s + r.quantity, 0);
+}
+
+test('ten 350 ms ACTIVE windows bill 3 to 4 s in total, not 0', () => {
+	const billed = meterWindows('sess-short', Array(10).fill(350));
+	assert.ok(billed >= 3 && billed <= 4, `3.5 s metered, ${billed} s billed`);
+});
+
+test('ten 600 ms ACTIVE windows bill 6 s in total, not 10', () => {
+	assert.equal(meterWindows('sess-medium', Array(10).fill(600)), 6);
+});
+
+test('any run of windows bills within half a second of the time metered', () => {
+	let seed = 7;
+	const next = () => (seed = (seed * 48_271) % 2_147_483_647);
+	const windows = Array.from({ length: 200 }, () => 1 + (next() % 70_000));
+	const meteredS = windows.reduce((s, ms) => s + ms, 0) / 1000;
+	const billed = meterWindows('sess-mixed', windows);
+	assert.ok(Math.abs(billed - meteredS) <= 0.5, `${meteredS} s metered, ${billed} s billed`);
+});
+
 test('setMetering is level-triggered: repeated calls neither restart nor split a bucket', () => {
 	const rec = runtime.createSessionRecorder('voice', 'sess-level');
 	rec.setMetering(true, MODEL);
