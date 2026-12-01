@@ -131,6 +131,8 @@ It rebuilds the unpushed work as one new commit on top of what the vault already
 - The new commit is built before anything in the workspace changes. If a run stops part way, run it again to finish; until then a normal sync refuses to run.
 - It stops and changes nothing when something is staged but not committed, when one of this host's changes does not apply cleanly to the vault's version, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
 
+Known limit: After `--recover-oversize`, a deletion of a peer-created file made while stuck may be undone by the next pull (the file reappears; nothing is lost). Tracked in [#6993](https://github.com/sonichi/sutando/issues/6993). If that happens, delete the file again.
+
 The old commits stay in `git reflog`. The check can also flag a file that was pushed long ago, deleted, and then re-added in an unpushed commit; `--recover-oversize` handles that the same way.
 
 If the stuck check itself cannot scan the unpushed commits, nothing is pushed, and that tick counts as a failed push.
