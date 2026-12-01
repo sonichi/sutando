@@ -1,14 +1,11 @@
-// Voice usage is metered only while a real client is attached AND the Gemini upstream is ACTIVE.
-//
-// Drives bodhi's real SessionManager/EventBus (the same `session.stateChange` events the voice
-// agent sees), the real SessionRecorder with its default voice ticker, and the real collector
-// map, under fake timers: every POSTed payload is mapped to the `voice.seconds` records billing reads.
+// Voice is metered only while a client is attached AND the upstream is ACTIVE: bodhi's state machine, the
+// real recorder and the real collector map, under fake timers.
 import { test, before, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EventBus, HooksManager, SessionManager } from 'bodhi-realtime-agent';
+import { EventBus, HooksManager, SessionManager, VoiceSession } from 'bodhi-realtime-agent';
 import { mapRealtime, type RawRealtimeUsage } from '../src/observability/realtime-map.js';
 import type { UsageRecord } from '../src/observability/usage.js';
 
@@ -49,19 +46,25 @@ function voiceSeconds(): UsageRecord[] {
 		.filter((u) => u.meter === 'voice.seconds');
 }
 
-/** A voice session as the gate sees it: bodhi's state machine plus the attached-client flag. */
+/** A voice session as the gate sees it: bodhi's state machine plus the client attach/detach handlers. */
 function harness(sessionId: string) {
 	const eventBus = new EventBus();
 	const sessionManager = new SessionManager({ sessionId, userId: 'user', initialAgent: 'main' } as never, eventBus, new HooksManager());
 	let attached = false;
-	const session = { eventBus, sessionManager, get clientConnected() { return attached; } };
+	const session = {
+		eventBus,
+		sessionManager,
+		get clientConnected() { return attached; },
+		handleClientConnected() { attached = true; },
+		handleClientDisconnected() { attached = false; },
+	};
 	const recorder = runtime.createSessionRecorder('voice', sessionId);
-	const sync = runtime.bindVoiceUsageMeter(recorder, MODEL, session);
+	runtime.bindVoiceUsageMeter(recorder, MODEL, session);
 	return {
 		recorder,
 		to: (state: Parameters<SessionManager['transitionTo']>[0]) => sessionManager.transitionTo(state),
-		attach: () => { attached = true; sync(); },
-		detach: () => { attached = false; sync(); },
+		attach: () => session.handleClientConnected(),
+		detach: () => session.handleClientDisconnected(),
 		advance,
 	};
 }
@@ -223,10 +226,25 @@ test('setMetering is level-triggered: repeated calls neither restart nor split a
 	assert.deepEqual(voiceSeconds().map((r) => r.quantity), [30], 'one bucket, no zero-length split');
 });
 
+test("a client attaching to bodhi's VoiceSession with the upstream already ACTIVE starts metering", () => {
+	const session = new VoiceSession({
+		sessionId: 'sess-real', userId: 'user', apiKey: 'test-key', geminiModel: MODEL, port: 0, host: '127.0.0.1',
+		agents: [{ name: 'main', instructions: '', tools: [] }], initialAgent: 'main',
+	} as never);
+	const live: boolean[] = [];
+	runtime.bindVoiceUsageMeter({ setMetering: (on: boolean) => void live.push(on) } as never, MODEL, session);
+	session.sessionManager.transitionTo('CONNECTING');
+	session.sessionManager.transitionTo('ACTIVE');
+	assert.equal(live.at(-1), false, 'nobody attached yet');
+	session.notifyClientConnected();
+	assert.equal(live.at(-1), true, 'the gate is read after the client flag is set');
+	session.notifyClientDisconnected();
+	assert.equal(live.at(-1), false);
+});
+
 test('structural: voice-agent starts the usage ticker only through bindVoiceUsageMeter', () => {
 	// Data pin on the wiring the behavioral tests above cannot reach: voice-agent.ts runs main() on import.
 	const src = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf-8');
 	assert.doesNotMatch(src, /\.startTicker\(/, 'a direct startTicker() meters without the client/upstream gate');
 	assert.match(src, /bindVoiceUsageMeter\(recorder,/);
-	assert.ok((src.match(/syncUsageMeter\(\)/g)?.length ?? 0) >= 2, 'the gate is re-read on client attach and on detach');
 });

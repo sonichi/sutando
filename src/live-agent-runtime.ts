@@ -501,8 +501,8 @@ export interface SessionRecorder {
 	 * sessionId — see conversation-server finalize). Voice calls flush() with no
 	 * args, so its payload is unchanged. */
 	flush(extra?: Record<string, unknown>): void;
-	/** Start (or restart) the realtime usage ticker for a fresh logical
-	 * session. Stops any lingering ticker first. */
+	/** Start (or restart) the usage ticker for a session metered from start to flush (phone; voice uses
+	 * setMetering). Stops any lingering ticker first. */
 	startTicker(model: string): void;
 	/** Run the usage ticker exactly while `live`. Idempotent: a repeat neither
 	 * restarts the ticker nor splits a bucket. */
@@ -605,9 +605,13 @@ export interface MeteredVoiceSession {
 }
 
 /** Voice is billed by the second: meter only while a real client is attached and the upstream is ACTIVE.
- *  bodhi publishes no event for client attach or detach, so the caller runs the returned sync there. */
-export function bindVoiceUsageMeter(recorder: SessionRecorder, model: string, session: MeteredVoiceSession): () => void {
+ *  bodhi publishes no event for client attach or detach, so its handlers are wrapped to sync after they run. */
+export function bindVoiceUsageMeter(recorder: SessionRecorder, model: string, session: MeteredVoiceSession): void {
 	const sync = (): void => recorder.setMetering(session.clientConnected && session.sessionManager.state === 'ACTIVE', model);
 	session.eventBus.subscribe('session.stateChange', sync);
-	return sync;
+	const handlers = session as unknown as Record<'handleClientConnected' | 'handleClientDisconnected', (() => void) | undefined>;
+	for (const name of ['handleClientConnected', 'handleClientDisconnected'] as const) {
+		const run = handlers[name]?.bind(session);
+		if (run) handlers[name] = () => { run(); sync(); };
+	}
 }

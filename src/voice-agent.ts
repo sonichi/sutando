@@ -1228,7 +1228,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 
 	sessionRef = session;
-	const syncUsageMeter = bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
+	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
@@ -1716,7 +1716,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			if (stopped.status === 'stopped') {
 				console.log(`${ts()} [Vision] stopped on client disconnect (${stopped.frames} frame(s))`);
 			}
-			syncUsageMeter();
 			recorder.flush();
 			writeVoiceState(false);
 			// P7 D7.1: final ledger row for the departing epoch — written NOW
@@ -1771,7 +1770,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
 			}
 			origConnect();
-			syncUsageMeter();
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),
 			// then repeats ride the upstream-transition subscription. Also
