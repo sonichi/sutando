@@ -39,6 +39,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -344,6 +345,16 @@ class CodexCard(Base):
                          [f"card:account:core:{key_of('acct-b')}", f"card:account:core:{key_of('acct-c')}",
                           "card:account:core:add"])
         self.assertEqual(self.fake.calls[0][3], DM)
+
+    def test_the_in_use_line_names_the_workspace_codex_reports(self):
+        for workspace, want in (("Acme", "alice@example.com · Acme"), (None, "alice@example.com"),
+                                (" Ac\nme\x1b[2J ", "alice@example.com · Ac me [2J"), ("A" * 200, "alice@example.com · " + "A" * 120),
+                                (42, "alice@example.com")):
+            with self.subTest(workspace=workspace):
+                cur = acc.current("codex", codex_read=lambda home: {"kind": "chatgpt", "verified": True,
+                                                                    "email": "alice@example.com", "workspace": workspace})
+                self.assertEqual((cur["shown"], cur["email"]), (want, "alice@example.com"))
+                self.assertEqual(acc.in_use_words(cur), f"I'm using {ac.md_escape(want)}.")
 
     def test_post_saves_the_signed_in_account_in_the_desktop_format_privately(self):
         self.signed_in(A)
@@ -741,6 +752,22 @@ class ClaudeCoreSwitch(Base):
         self.assertEqual(rc, 0)
         self.assertFalse((self.cdir / acc.REQUEST).exists())
 
+    def test_an_organisation_in_the_config_still_marks_the_account_in_use(self):
+        (self.cdir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "77777777-aaaa-4aaa-8aaa-777777777777", "emailAddress": "susan@example.com",
+            "organizationUuid": "88888888-bbbb-4bbb-8bbb-888888888888", "organizationName": "Acme"}}))
+        self.post()
+        card = self.fake.cards()[0]
+        self.assertIn("I'm using susan@example.com · Acme.", card["text"])
+        self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
+                         [("susan@example.com (current)", True), ("bob@work.io", False)])
+        headers = {"channel_id": DM, "reply_to_event": "$card1", "source_message_id": "$t"}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            acc.claude_pick(self.ws, headers, ckey("susan@example.com"), self.cdir, 100.0, core=CORE,
+                            execute=self.fake.execute, popen=self.launch, run=self.claude_run)
+        self.assertEqual(json.loads(out.getvalue())["say"], "Already using susan@example.com — nothing to change.")
+        self.assertFalse((self.cdir / acc.REQUEST).exists())
+
     def watch(self, answer=None, *, claim=False, write_at=0.0):
         """`await-core` against a fake clock: the desktop's `answer` appears at `write_at` s."""
         acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
@@ -1084,6 +1111,99 @@ class Taps(Base):
             self.assertEqual(rc, 1, kw)
             self.assertEqual(out["status"], ac.FORGED, kw)
         self.assertEqual(self.launch.calls, [])
+
+    def test_a_self_run_core_changes_nothing_while_the_desktop_moves_its_data_folder(self):
+        from ag2_sparrow.desktop_accounts import DataDirUnsettled
+
+        def moving():
+            raise DataDirUnsettled("moving")
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "settled_app_data_dir", side_effect=moving):
+            self.assertIsNone(acc.store_dir())
+            rc, out = self.tap(self.use_b)
+            self.assertEqual((rc, out["status"], out["say"]), (2, "refused", acc.UNSETTLED))
+            audit = self.ws / "state" / "recovery" / "audit.jsonl"
+            self.assertEqual(json.loads(audit.read_text().splitlines()[-1])["outcome"], "refused:data_dir_moving")
+            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
+                                         live=self.live_account, held=lambda home, key: False)
+            self.assertEqual((state, words, self.live(), self.restarts), ("error", acc.UNSETTLED, A, []))
+            self.post()
+            card = self.fake.cards()[-1]
+            self.assertIn(acc.UNSETTLED, json.dumps(card))
+            self.assertEqual([b for b in picks(card) if b["reply"].startswith("Use ")], [], "no saved account offered")
+        self.assertEqual(self.launch.calls, [])
+
+    def test_a_self_run_switch_holds_the_move_lock_only_while_writing(self):
+        import functools
+        from ag2_sparrow.desktop_accounts import move_lock
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        (home / "Library" / "Application Support").mkdir(parents=True)
+        path = home / "Library" / "Application Support" / ".space.ag2.desktop.lock"
+        seen = {}
+        real_save, real_restart = acc.save_current, self.restart
+
+        def save(store, text):
+            seen["writing"] = _can_lock(path)
+            return real_save(store, text)
+
+        def restart():
+            seen["restart"] = _can_lock(path)
+            return real_restart()
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "store_dir", return_value=self.store), \
+                mock.patch.object(acc, "move_lock", functools.partial(move_lock, home, "darwin")), \
+                mock.patch.object(acc, "save_current", side_effect=save):
+            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
+                                         live=self.live_account, held=lambda home, key: False)
+            self.assertEqual(self.live(), B, words)
+            self.assertEqual(seen, {"writing": False, "restart": True}, "held for the writes, free before the restart")
+            self.assertTrue(_can_lock(path), "released after")
+            with _held_lock(home):
+                self.signed_in(A)
+                state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
+                                             live=self.live_account, held=lambda home, key: False)
+                self.assertEqual((state, words, self.live()), ("error", acc.UNSETTLED, A), "nothing written")
+
+    def _refused_switch(self, why, **patches):
+        """A self-run switch under `patches` is refused before anything is written."""
+        self.signed_in(A)
+        before = sorted(p.name for p in self.store.iterdir())
+        saves = []
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "save_current", side_effect=lambda *a: saves.append(a)), \
+                contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(acc, name, value))
+            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
+                                         live=self.live_account, held=lambda home, key: False)
+        self.assertEqual((state, words), ("error", acc.UNSETTLED), why)
+        self.assertEqual((saves, self.live(), self.restarts), ([], A, []), why)
+        self.assertEqual(sorted(p.name for p in self.store.iterdir()), before, why)
+
+    def test_a_lock_file_that_cannot_be_opened_refuses_the_switch(self):
+        import functools
+        from ag2_sparrow import desktop_accounts
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
+        (home / "Library" / "Application Support").mkdir(parents=True)
+        real_open = os.open
+
+        def no_lock_file(file, *a, **kw):
+            if str(file).endswith(desktop_accounts.MOVE_LOCK):
+                raise PermissionError(13, "denied", str(file))
+            return real_open(file, *a, **kw)
+        with mock.patch("os.open", side_effect=no_lock_file):
+            self._refused_switch("the lock file cannot be opened", store_dir=lambda: self.store,
+                                 move_lock=functools.partial(desktop_accounts.move_lock, home, "darwin"))
+
+    def test_a_store_that_moved_before_the_write_refuses_the_switch(self):
+        resolved = iter([self.store])
+        moved = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(moved, ignore_errors=True))
+        self._refused_switch("the folder moved between choosing the store and writing",
+                             store_dir=lambda: next(resolved, moved),
+                             move_lock=contextlib.nullcontext)
 
     def test_a_key_the_store_no_longer_holds_is_gone(self):
         (self.store / f"{key_of('acct-b')}.json").unlink()
@@ -1678,12 +1798,11 @@ class Edges(Base):
             self.assertEqual(_real_runtime(), "claude")
         with mock.patch.object(codex_account, "home", return_value=self.home):
             self.assertEqual(_real_codex_home(), self.home)
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}):
-            with mock.patch.object(sutando_config, "desktop_runtime_selection_path",
-                                   return_value=self.app / "runtime.json"):
-                self.assertEqual(acc.store_dir(), self.store)
-            with mock.patch.object(sutando_config, "desktop_runtime_selection_path", side_effect=RuntimeError("x")):
-                self.assertIsNone(acc.store_dir())
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)}):
+            self.assertEqual(acc.store_dir(), self.store)
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "external_store_dir", return_value=None):
+            self.assertIsNone(acc.store_dir())
 
     def test_saved_skips_what_it_cannot_read(self):
         self.keep(B)
@@ -2111,6 +2230,56 @@ class SelfRunClaude(SelfRunBase):
     def test_labels_never_show_an_id(self):
         self.assertEqual(acc.signins.label_of(ACCT_B), "bob@work.io")
         self.assertEqual(acc.signins.label_of({"accountUuid": "u", "organizationUuid": "o"}), "Claude account")
+
+    def test_the_in_use_line_and_row_name_the_organisation(self):
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertIn("I'm using alice@example.com · Acme.", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], "alice@example.com · Acme")
+
+    def test_the_organisation_is_named_only_when_the_clis_org_id_matches_the_config(self):
+        new_org = "55555555-eeee-4eee-8eee-555555555555"
+        for org_id, config_org, want in ((ACCT_A["organizationUuid"], ACCT_A["organizationUuid"], "alice@example.com · Acme"),
+                                         (new_org, ACCT_A["organizationUuid"], "alice@example.com"),
+                                         (new_org, None, "alice@example.com")):
+            with self.subTest(org_id=org_id, config_org=config_org):
+                acct = {k: v for k, v in ACCT_A.items() if k != "organizationUuid" or config_org}
+                (self.cdir / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+                self.claude_json = {"loggedIn": True, "email": "alice@example.com", "orgId": org_id}
+                cur = acc.current("claude", run=self.claude_run)
+                self.assertEqual(cur["shown"], want)
+                self.assertNotIn("55555555", cur["shown"])
+
+    def test_an_unknown_organisation_shows_the_email_alone_and_never_its_id(self):
+        self.sign_in(ACCT_B, OAUTH_B)
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertIn("I'm using bob@work.io.", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], "bob@work.io")
+        self.assertNotIn("44444444", json.dumps(card))
+        self.assertNotIn("org ", json.dumps(card))
+
+    def test_one_email_in_two_organisations_shows_two_distinct_accounts(self):
+        self.post()
+        self.sign_in(dict(ACCT_A, organizationUuid="55555555-eeee-4eee-8eee-555555555555", organizationName="Globex"),
+                     OAUTH_B)
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertIn("I'm using alice@example.com · Globex.", card["text"])
+        menu = account_menu(card)
+        self.assertEqual([i["label"] for i in menu[:2]],
+                         ["alice@example.com · Globex (current)", "alice@example.com · Acme"])
+        self.assertEqual(menu[1]["reply"], "Use alice@example.com · Acme")
+        forget = card["groups"][0]["rows"][2]["actions"][0]["items"]
+        self.assertEqual([i["label"] for i in forget], ["Forget alice@example.com · Acme"])
+
+    def test_a_long_organisation_name_is_cut_and_the_email_kept_whole(self):
+        long_a, long_b = "alice@example.com · Acme " + "x" * 80, "alice@example.com · Globex " + "x" * 80
+        cut_a, cut_b = (acc._fit(n, "", acc.CURRENT_TAG) for n in (long_a, long_b))
+        self.assertTrue(len(cut_a) <= ac.LIMITS["label"] and len(cut_b) <= ac.LIMITS["label"])
+        self.assertTrue(cut_a.startswith("alice@example.com · Acme") and cut_a.endswith("…" + acc.CURRENT_TAG))
+        self.assertNotEqual(cut_a, cut_b)
+        self.assertEqual(acc._fit("Forget " + "y" * 90 + "@example.com", ""), ("Forget " + "y" * 90)[:80])
 
 
 class SelfRunClaudeEdges(SelfRunBase):
@@ -2598,6 +2767,212 @@ class Identity(unittest.TestCase):
         self.assertEqual(acc.masked_label("alice@example.com"), "alice@example.com")
         self.assertEqual(acc.masked_label("alice@example.com (plus)"), "alice@example.com")
         self.assertEqual(acc.masked_label("ChatGPT account (pro)"), "ChatGPT account (pro)")
+
+
+_LOCK_TRY = "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)"
+
+
+def _can_lock(path) -> bool:
+    """Whether another process can take the desktop's move lock now, without waiting."""
+    return subprocess.run([sys.executable, "-c", _LOCK_TRY, str(path)], stderr=subprocess.DEVNULL).returncode == 0
+
+
+@contextlib.contextmanager
+def _held_lock(home):
+    """Another process holding the desktop's move lock, as a desktop launch moving the folder does."""
+    path = Path(home) / "Library" / "Application Support" / ".space.ag2.desktop.lock"
+    code = _LOCK_TRY + "; print('held', flush=True); sys.stdin.read()"
+    child = subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        yield path
+    finally:
+        child.stdin.close()
+        child.wait()
+
+
+class SelfRunCoreStore(unittest.TestCase):
+    """A core run from the user's own checkout (no SUTANDO_APP_SUPPORT, not under <app>/engine)
+    finds the store the desktop keeps for it: accounts/codex-external/<16 hex of its real path>."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.checkout = self.tmp / "my-sutando"
+        self.checkout.mkdir()
+        self.data = self.tmp / "app-data"
+        key = hashlib.sha256(os.path.realpath(str(self.checkout)).encode()).hexdigest()[:16]
+        self.store = self.data / "accounts" / "codex-external" / key
+
+    def test_the_self_run_cores_store_is_found_by_its_checkout(self):
+        self.assertIsNone(acc.external_store_dir(self.checkout, self.data), "none until the desktop made it")
+        self.store.mkdir(parents=True)
+        self.assertEqual(acc.external_store_dir(self.checkout, self.data), self.store)
+
+    def test_a_path_through_a_link_names_the_same_store(self):
+        self.store.mkdir(parents=True)
+        link = self.tmp / "link-to-checkout"
+        link.symlink_to(self.checkout)
+        self.assertEqual(acc.external_store_dir(link, self.data), self.store)
+
+    def test_another_checkout_never_sees_this_ones_store(self):
+        self.store.mkdir(parents=True)
+        other = self.tmp / "other"
+        other.mkdir()
+        self.assertIsNone(acc.external_store_dir(other, self.data))
+
+    def test_store_dir_falls_back_to_it_only_with_no_desktop_hosting_the_engine(self):
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "external_store_dir", return_value=self.store):
+            self.assertEqual(acc.store_dir(), self.store)
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.data)}):
+            self.assertEqual(acc.store_dir(), self.data / "accounts" / "codex", "a hosted engine keeps the core's store")
+
+    def _engine_checkout(self):
+        checkout = self.tmp / "engine" / "sutando"
+        checkout.mkdir(parents=True)
+        key = hashlib.sha256(os.path.realpath(str(checkout)).encode()).hexdigest()[:16]
+        own = self.data / "accounts" / "codex-external" / key
+        own.mkdir(parents=True)
+        (self.tmp / "accounts" / "codex").mkdir(parents=True)
+        return checkout, own
+
+    def test_an_engine_parent_folder_is_not_a_hosted_engine(self):
+        checkout, own = self._engine_checkout()
+        real = acc.external_store_dir
+        import sutando_config
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(sutando_config, "_find_repo_root", return_value=checkout), \
+                mock.patch.object(acc, "external_store_dir", side_effect=lambda: real(None, self.data)):
+            self.assertEqual(acc.store_dir(), own, "no runtime.json: the checkout's own store")
+            # What `sutando-config.sh codex-app-server-select on` runs in a self-run checkout.
+            sutando_config.persist_codex_app_server(True, repo_root=checkout)
+            self.assertTrue((self.tmp / "runtime.json").is_file(), "the CLI wrote the inferred runtime.json")
+            self.assertEqual(acc.store_dir(), own, "a CLI-written runtime.json is not a desktop")
+            self.assertIsNone(acc.claude_index(), "a self-run core has no Claude index beside its store")
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.tmp)}):
+            self.assertEqual(acc.store_dir(), self.tmp / "accounts" / "codex", "the launcher's env: the bundled store")
+            self.assertEqual(acc.claude_index(), self.tmp / "accounts" / "claude" / "index.json")
+
+    def _folders(self, *, old=False, new=False, marker=False, copied=False):
+        """A home with the desktop's data folders as asked; (home, renamed, older, rule for this home on macOS)."""
+        import functools
+        from ag2_sparrow.desktop_accounts import settled_app_data_dir
+        home = self.tmp / "home"
+        base = home / "Library" / "Application Support"
+        renamed, older = base / "space.ag2.desktop", base / "space.ag2.app"
+        base.mkdir(parents=True, exist_ok=True)
+        for want, folder in ((new, renamed), (old, older)):
+            if want:
+                folder.mkdir(exist_ok=True)
+        if marker:
+            (base / ".space.ag2.desktop.ready").write_text("")
+        if copied:
+            (renamed / ".copied-from-space.ag2.app").write_text("x")
+        return home, renamed, older, functools.partial(settled_app_data_dir, home=home, environ={}, platform="darwin")
+
+    def _store_in(self, folder):
+        key = hashlib.sha256(os.path.realpath(str(self.checkout)).encode()).hexdigest()[:16]
+        store = folder / "accounts" / "codex-external" / key
+        store.mkdir(parents=True)
+        return store
+
+    def test_the_desktop_folder_rule(self):
+        cases = [  # (old, new, marker, copied) -> which folder the desktop uses
+            ((True, False, False, False), "older"), ((False, True, False, False), "renamed"),
+            ((False, False, False, False), "renamed"), ((True, True, False, False), "older"),
+            ((True, True, True, False), "renamed"), ((True, True, False, True), "renamed")]
+        for (old, new, marker, copied), want in cases:
+            with self.subTest(old=old, new=new, marker=marker, copied=copied):
+                import shutil
+                shutil.rmtree(self.tmp / "home", ignore_errors=True)
+                _, renamed, older, rule = self._folders(old=old, new=new, marker=marker, copied=copied)
+                self.assertEqual(rule(), renamed if want == "renamed" else older)
+
+    def test_both_folders_with_a_store_and_no_marker_use_the_older_one(self):
+        _, renamed, older, rule = self._folders(old=True, new=True)
+        self._store_in(renamed)
+        mine = self._store_in(older)
+        with mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+            self.assertEqual(acc.external_store_dir(self.checkout), mine, "the desktop is still on the older folder")
+
+    def test_a_moved_desktop_never_offers_the_older_folders_store(self):
+        _, renamed, older, rule = self._folders(old=True, new=True, marker=True)
+        self._store_in(older)
+        with mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+            self.assertIsNone(acc.external_store_dir(self.checkout), "the renamed folder has none")
+            mine = self._store_in(renamed)
+            self.assertEqual(acc.external_store_dir(self.checkout), mine)
+
+    def test_a_leftover_staging_folder_alone_is_not_a_move(self):
+        home, renamed, older, rule = self._folders(old=True, new=True, marker=True)
+        mine = self._store_in(renamed)
+        (home / "Library" / "Application Support" / ".space.ag2.desktop.migrating").mkdir()
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+            self.assertFalse(acc.store_unsettled())
+            self.assertEqual(acc.external_store_dir(self.checkout), mine)
+
+    def test_the_desktops_move_lock_held_elsewhere_is_not_guessed(self):
+        from ag2_sparrow.desktop_accounts import DataDirUnsettled
+        home, renamed, older, rule = self._folders(old=True, new=True)
+        self._store_in(older)
+        with _held_lock(home) as path:
+            with self.assertRaises(DataDirUnsettled):
+                rule()
+            with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                    mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+                self.assertTrue(acc.store_unsettled())
+                with self.assertRaises(DataDirUnsettled):
+                    acc.external_store_dir(self.checkout)
+            with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(older)}), \
+                    mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
+                self.assertFalse(acc.store_unsettled(), "a hosted engine is told its folder by the launcher")
+        self.assertTrue(_can_lock(path), "the holder let go")
+        self.assertEqual(rule(), older)
+
+    def test_the_lock_is_not_inherited_by_a_child(self):
+        from ag2_sparrow.desktop_accounts import move_lock
+        home, renamed, older, rule = self._folders(new=True)
+        path = home / "Library" / "Application Support" / ".space.ag2.desktop.lock"
+        opened, real_open = [], os.open
+
+        def spy(file, *a, **kw):
+            fd = real_open(file, *a, **kw)
+            if str(file) == str(path):
+                opened.append(fd)
+            return fd
+        with mock.patch("os.open", side_effect=spy), move_lock(home, "darwin"):
+            self.assertEqual(len(opened), 1)
+            self.assertFalse(os.get_inheritable(opened[0]), "a restarted core never gets the lock's fd")
+            self.assertFalse(_can_lock(path), "held while inside")
+            with move_lock(home, "darwin"):
+                pass  # re-entrant in one process
+            self.assertFalse(_can_lock(path), "an inner exit does not let go")
+            child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                     stdin=subprocess.PIPE, close_fds=False)
+        try:
+            self.assertTrue(_can_lock(path), "the child started inside does not keep the lock")
+        finally:
+            child.stdin.close()
+            child.wait()
+
+    def test_other_platforms_use_the_one_folder_tauri_names(self):
+        from ag2_sparrow.desktop_accounts import active_app_data_dir
+        home = self.tmp / "home"
+        self.assertEqual(active_app_data_dir(home=home, environ={}, platform="linux"),
+                         home / ".local" / "share" / "space.ag2.app")
+        self.assertEqual(active_app_data_dir(home=home, environ={"XDG_DATA_HOME": "/x"}, platform="linux"),
+                         Path("/x") / "space.ag2.app")
+        self.assertEqual(active_app_data_dir(home=home, environ={"APPDATA": "/a"}, platform="win32"),
+                         Path("/a") / "space.ag2.app")
+        self.assertIsNone(active_app_data_dir(home=home, environ={}, platform="win32"))
+
+    def test_no_checkout_means_no_store(self):
+        import sutando_config
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=None):
+            self.assertIsNone(acc.external_store_dir(None, self.data))
+        with mock.patch.object(sutando_config, "_find_repo_root", side_effect=RuntimeError("no config")):
+            self.assertIsNone(acc.external_store_dir(None, self.data))
 
 
 if __name__ == "__main__":

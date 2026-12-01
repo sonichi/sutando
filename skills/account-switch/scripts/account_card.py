@@ -79,6 +79,7 @@ Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refuse
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -105,6 +106,7 @@ import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
+from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -157,6 +159,8 @@ SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
 GONE = "That account is no longer on my list. Ask me for the account card again."
+UNSETTLED = ("The desktop app is moving its data folder, so I can't tell which saved accounts it uses. "
+             "Nothing changed; open the desktop app, then ask me for the account card again.")
 # A button keyed by the workspace id alone: that file may since hold another person of the workspace.
 OLD_CARD = "That card is from before an update, so nothing changed. Ask me for the account card again."
 BUSY = "An account switch is already under way. I'll confirm here when it has finished."
@@ -231,17 +235,66 @@ class Unreadable(Exception):
     """The live sign-in exists but cannot be read, so it must not be replaced."""
 
 
-def store_dir() -> Optional[Path]:
-    """The desktop's saved-account store for the core on Codex; None when no desktop hosts this engine."""
+def hosted_app() -> Optional[Path]:
+    """The desktop's data folder when it hosts this engine: $SUTANDO_APP_SUPPORT, which its launcher
+    exports. Not the inferred `<engine>/../runtime.json`: `codex-app-server-select` writes that file too."""
     app = os.environ.get("SUTANDO_APP_SUPPORT", "").strip()
-    if not app:
-        try:
-            from sutando_config import desktop_runtime_selection_path
-            path = desktop_runtime_selection_path()
-        except Exception:  # noqa: BLE001 - no config: no desktop
-            path = None
-        app = str(path.parent) if path else ""
-    return Path(app).joinpath(*STORE_SUB) if app else None
+    return Path(app) if app else None
+
+
+def store_dir() -> Optional[Path]:
+    """The desktop's saved-account store for the core on Codex; None when no desktop keeps one for it,
+    or when which data folder the desktop uses cannot be told (`store_unsettled`)."""
+    app = hosted_app()
+    if app:
+        return app.joinpath(*STORE_SUB)
+    try:
+        return external_store_dir()
+    except DataDirUnsettled:
+        return None
+
+
+def store_unsettled() -> bool:
+    """Whether a self-run core's store is withheld because the desktop is moving its data folder."""
+    if hosted_app():
+        return False
+    try:
+        settled_app_data_dir()
+    except DataDirUnsettled:
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def store_write(store: Path):
+    """Held around a write into a self-run core's store: the desktop's move lock, then the store still the
+    one it uses. Raises DataDirUnsettled otherwise. A hosted engine's folder is fixed by its launcher."""
+    if hosted_app():
+        yield
+        return
+    with move_lock():
+        if store_dir() != store:
+            raise DataDirUnsettled("the desktop's data folder changed")
+        yield
+
+
+def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None) -> Optional[Path]:
+    """A self-run core's store, which the desktop keeps apart from the bundled core's: accounts/
+    codex-external/<first 16 hex of the SHA-256 of this checkout's real path> under its data folder
+    (`data`, else the one the desktop uses; raises DataDirUnsettled while it is moving it)."""
+    try:
+        from sutando_config import _find_repo_root
+        root = root or _find_repo_root()
+    except Exception:  # noqa: BLE001 - no config: no checkout to key it by
+        root = None
+    if root is None:
+        return None
+    data = data or settled_app_data_dir()
+    if data is None:
+        return None
+    key = hashlib.sha256(os.path.realpath(str(root)).encode()).hexdigest()[:16]
+    store = Path(data) / STORE_SUB[0] / (STORE_SUB[1] + "-external") / key
+    return store if store.is_dir() else None
 
 
 def _claims(jwt: str) -> dict:
@@ -438,7 +491,7 @@ def _old_card_key(store: Path, key: str) -> bool:
 
 
 def claude_status(run=subprocess.run) -> dict:
-    """{signed_in, email, plan} of the Claude core's config dir, by `claude auth status --json`;
+    """{signed_in, email, plan, org_id} of the Claude core's config dir, by `claude auth status --json`;
     signed_in None when it could not be read."""
     env = claude_setup_token.strip_client_secret(dict(os.environ))
     try:
@@ -451,11 +504,11 @@ def claude_status(run=subprocess.run) -> dict:
                 stdin=subprocess.DEVNULL)
         data = json.loads(r.stdout or "")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     if not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     return {"signed_in": data["loggedIn"], "email": str(data.get("email") or ""),
-            "plan": str(data.get("subscriptionType") or "")}
+            "plan": str(data.get("subscriptionType") or ""), "org_id": str(data.get("orgId") or "")}
 
 
 def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
@@ -480,12 +533,25 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
         if not acct.get("kind") and ident is None:
             return {"runtime": rt, "signed_in": False, "shown": "", "key": ""}
         email = masked(str(acct.get("email") or "")) or (masked_label(ident[1]) if ident else "")
-        return {"runtime": rt, "signed_in": signed, "shown": email or "a ChatGPT account",
-                "key": ident[0] if ident else ""}
+        org = signins.one_line(acct.get("workspace")) if email else ""
+        return {"runtime": rt, "signed_in": signed, "shown": signins.SEP.join(p for p in (email, org) if p)
+                or "a ChatGPT account", "email": email, "key": ident[0] if ident else ""}
     st = claude_status(run)
-    shown = masked(st["email"]) or "an Anthropic account"  # the email only: the owner reads no plan name
-    out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "key": ""}
+    email = masked(st["email"]) if st["signed_in"] else ""
+    shown = with_org(email, st.get("org_id", "")) or "an Anthropic account"  # no plan name: the owner reads none
+    out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "email": email,
+           "key": ""}
     return dict(out, credential="setup_token" if st["signed_in"] and core_setup_token() else "sign_in")
+
+
+def with_org(email: str, org_id: str = "") -> str:
+    """`email` as "email · organisation" when the core folder's `.claude.json` names that address, the
+    CLI's `org_id` (when given) and an organisation name; else `email` alone (an id is never shown)."""
+    cdir = claude_core_dir() if email else None
+    acct = signins.oauth_account(str(cdir)) if cdir else None
+    ident = signins.account_identity(acct) or {}
+    same_org = not org_id or str((acct or {}).get("organizationUuid") or "").lower() == org_id.lower()
+    return signins.label_of(acct) if same_org and str(ident.get("email") or "").lower() == email.lower() else email
 
 
 def core_setup_token() -> bool:
@@ -518,8 +584,9 @@ def core_consumer(cdir: Optional[Path]) -> bool:
 
 def claude_index() -> Optional[Path]:
     """The desktop's saved-account index of the core on Claude Code, beside the Codex store."""
-    store = store_dir()
-    return store.parent.parent.joinpath(*CLAUDE_SUB) if store else None
+    app = hosted_app()
+    # A self-run core has no Claude index of its own in the desktop's data folder.
+    return app.joinpath(*CLAUDE_SUB) if app else None
 
 
 def claude_saved(email: str = "") -> list:
@@ -617,7 +684,15 @@ def in_use_words(cur: dict) -> str:
 def _fit(name: str, tag: str, suffix: str = "") -> str:
     """`name` + `suffix` within a label's limit; `tag` (the " #N" at the end of `name`) kept whole."""
     room = ac.LIMITS["label"] - len(tag) - len(suffix)
-    return name[: len(name) - len(tag)][:room] + tag + suffix
+    return _cut(name[: len(name) - len(tag)], room) + tag + suffix
+
+
+def _cut(name: str, room: int) -> str:
+    """`name` within `room`: an "email · organisation" cuts the organisation, marked "…", so the email stays whole."""
+    head, sep, org = name.partition(signins.SEP)
+    if len(name) <= room or not sep or len(head) + len(sep) + 2 > room:
+        return name[:room]
+    return head + sep + org[: room - len(head) - len(sep) - 1] + "…"
 
 
 def listed(cur: dict, others: list, signed_out: bool = False) -> tuple:
@@ -732,6 +807,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         if left:
             more += (f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here; "
                      "switch in Settings on the computer that runs the core.")
+        more += f" {cur['note']}" if cur.get("note") else ""
     else:
         more = ""
     note = NO_CODE
@@ -841,15 +917,20 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
+    if rt == "codex" and store is None and store_unsettled():
+        cur = dict(cur, note=UNSETTLED)
     if store is not None:
         import codex_account
         try:
-            save_current(store, _live_auth(codex_home()))
+            with store_write(store):
+                save_current(store, _live_auth(codex_home()))
+        except DataDirUnsettled:
+            store, cur = None, dict(cur, note=UNSETTLED)
         except (OSError, codex_account.NoHome):
             pass  # the card still names the account; only the copy for switching back is missing
     cdir = claude_core_dir() if rt == "claude" else None
     if rt == "claude" and core_consumer(cdir):
-        every = claude_saved(cur["shown"] if cur["signed_in"] else "")
+        every = claude_saved(cur["email"])
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
     elif cdir is not None:
         # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
@@ -1070,6 +1151,9 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
             return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now, popen=popen)
         return claude_pick(ws, headers, verb, cdir, t, core=core, execute=execute, popen=popen, run=run)
     store = store_dir()
+    if store is None and store_unsettled():
+        audit(ws, headers, key, "refused:data_dir_moving", t)
+        return _emit({"status": "refused", "say": UNSETTLED}, 2)
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or store is None:
         audit(ws, headers, key, "refused:gone", t)
         return _emit({"status": "refused", "say": GONE}, 2)
@@ -1433,7 +1517,7 @@ def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, cor
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     key = verb if KEY_RE.fullmatch(verb) else "-"
     cur = current("claude", run=run)
-    every = claude_saved(cur["shown"] if cur["signed_in"] else "")
+    every = claude_saved(cur["email"])
     names = shown_names(every)
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or verb not in names:
         audit(ws, headers, key, "refused:gone", t)
@@ -1703,6 +1787,8 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         home = codex_home()
     except codex_account.NoHome as e:
         return "error", f"Couldn't switch: the core's Codex home is not usable ({e}). Nothing changed."
+    if store is None and store_unsettled():
+        return "error", UNSETTLED
     want = _saved_auth(store, key) if store else None
     if want is None:
         return "error", "Couldn't switch: that account is no longer saved here. Nothing changed."
@@ -1721,10 +1807,13 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
                          "switch back to (an API key or an unreadable file), so I left it in place. Nothing changed.")
     was = masked_label(identity(before)[1]) if before else "no account"
     try:
-        save_current(store, before)
-        if before is not None and _saved_auth(store, identity(before)[0]) != before:
-            raise OSError("the current sign-in was not saved")
-        write_text_whole(home / "auth.json", want)
+        with store_write(store):
+            save_current(store, before)
+            if before is not None and _saved_auth(store, identity(before)[0]) != before:
+                raise OSError("the current sign-in was not saved")
+            write_text_whole(home / "auth.json", want)
+    except DataDirUnsettled:
+        return "error", UNSETTLED
     except OSError as e:
         try:
             _restore(home, before)
