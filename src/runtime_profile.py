@@ -17,7 +17,6 @@ src/quota_status.py) is their one source. `derive()` is pure; `gather()` reads t
     state/core-limit-hold.json             core_limit_hold (the held model is not offered as a switch)
     the CLI's signed-in account            core_limit_hold.oauth_account (digest and plan name);
                                            claude_account.account_identity (email, organisation)
-    a Codex core's signed-in account       codex_account.from_auth_file (email only)
 
 A session's report is a full model id, so it needs no list to be named; with no list the block
 goes out with no switch options. The quota record is the last resort for the version of a bare
@@ -27,7 +26,8 @@ it can name a pool worker's version of the same family; the session's report nev
 
 Unknown is null, never guessed: a Codex core reports no plan, an unknown core model sends no
 block at all (the schema requires one), `identity` is left out when neither its email nor its
-organisation is known, and `workers` stays [] until a worker reports its own model. A switch
+organisation is known (a Codex core sends none: its sign-in file is a cache, not a confirmed
+login), and `workers` stays [] until a worker reports its own model. A switch
 option's `token` is the runtime list's opaque row key, the id a recovery card's
 `switch_model:<token>` click names, so a client's switch reaches the executor's own allowlist.
 The literal wire examples are `contracts/runtime_profile.v1/heartbeat.*.json`.
@@ -320,15 +320,6 @@ def _own_record(payload: Any, digest: Optional[str]) -> Optional[dict]:
     return payload if payload.get("account") == qa.account_label(digest) else None
 
 
-def _codex_account() -> Optional[dict]:
-    """The Codex core home's signed-in email, read from its sign-in file in this process; no child runs."""
-    import codex_account
-    try:
-        return codex_account.from_auth_file(codex_account.home())
-    except codex_account.NoHome:
-        return None
-
-
 def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     """The block as the next heartbeat would send it. Read-only."""
     import claude_account
@@ -342,7 +333,7 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     runtime = _runtime(workspace)
     if runtime == "codex":
         return derive(runtime=runtime, model=codex_model(_codex_rows(workspace)), offered=[], plan_name=None,
-                      account_digest=None, now=at, signed_in=_codex_account())
+                      account_digest=None, now=at)
     rows = runtime_models.entries(workspace, runtime) if runtime else []
     config_dir = core_limit_hold._launch_config_dir()
     acct = core_limit_hold.oauth_account(config_dir)

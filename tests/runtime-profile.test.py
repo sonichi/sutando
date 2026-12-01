@@ -137,7 +137,8 @@ class Contract(unittest.TestCase):
         bad = [None, {}, [], "owner@example.com", {"email": "owner@example.com", "uuid": "u-1"},
                {"email": "not an email"}, {"email": "a@b"}, {"email": "x" * 250 + "@e.co"},
                {"email": "a\n@example.com"}, {"organization": ""}, {"organization": " Org"},
-               {"organization": "x" * 121}, {"organization": "Org\x00"}, {"email": None}]
+               {"organization": "x" * 121}, {"organization": "Org\x00"}, {"email": None},
+               {"email": "a@" + "b" * 260 + ".co"}, {"email": "a\x1b[31m@b.co"}, {"email": "a\u202e@b.co"}]
         for who in bad:
             self.assertIsNone(rp.coerce(dict(good, identity=who)), who)
         try:
@@ -251,7 +252,7 @@ class Identity(unittest.TestCase):
         for account in (None, {}, {"email": "", "organization": ""}, {"label": "owner@example.com"}, "x"):
             self.assertNotIn("identity", claude(1, signed_in=account), account)
 
-    def test_a_codex_core_carries_its_email(self):
+    def test_a_codex_block_carries_an_email_it_is_given(self):
         want = block("heartbeat.codex.json")
         rows = [{"key": "o0123456789ab", "label": "GPT-5.5", "model": "gpt-5.5", "arg": None, "current": True}]
         got = rp.derive(runtime="codex", model=rp.codex_model(rows), offered=[], plan_name=None, account_digest=None,
@@ -391,26 +392,19 @@ class Gather(unittest.TestCase):
         runtime_models.record(self.ws, "codex", rows, now=self.now - 30)
         return home
 
-    def test_a_codex_core_sends_the_email_its_sign_in_file_names_and_never_a_token(self):
+    def test_a_codex_core_never_presents_its_cached_sign_in_as_the_account(self):
+        """A sign-in file can outlive a session the provider has refused, so its email is not sent."""
         payload = json.dumps({"email": "someone@example.com"}).encode()
         jwt = "h." + __import__("base64").urlsafe_b64encode(payload).decode().rstrip("=") + ".s"
-        home = self.codex_core({"tokens": {"id_token": jwt, "access_token": "secret-token"}})
-        with mock.patch.object(codex_account, "home", return_value=home):
-            got = rp.read(self.ws, self.now)
-        self.assertEqual(got["identity"], {"email": "someone@example.com"})
-        self.assertNotIn("secret-token", json.dumps(got))
-
-    def test_a_codex_core_with_no_home_an_api_key_or_no_sign_in_sends_no_identity(self):
-        home = self.codex_core({"OPENAI_API_KEY": "sk-secret"})
-        with mock.patch.object(codex_account, "home", return_value=home):
-            got = rp.read(self.ws, self.now)
-        self.assertNotIn("identity", got)
-        self.assertNotIn("sk-secret", json.dumps(got))
-        with mock.patch.object(codex_account, "home", side_effect=codex_account.NoHome("refused")):
-            self.assertNotIn("identity", rp.read(self.ws, self.now))
-        (home / "auth.json").unlink()
-        with mock.patch.object(codex_account, "home", return_value=home):
-            self.assertNotIn("identity", rp.read(self.ws, self.now))
+        for auth in ({"tokens": {"id_token": jwt, "access_token": "secret-token"}}, {"OPENAI_API_KEY": "sk-secret"}):
+            home = self.codex_core(auth)
+            self.assertFalse(codex_account.from_auth_file(home)["verified"], "the file is a cache")
+            with mock.patch.object(codex_account, "home", return_value=home):
+                got = rp.read(self.ws, self.now)
+            self.assertEqual(got["model"]["id"], "gpt-5.5")
+            self.assertNotIn("identity", got)
+            for private in ("someone@example.com", "secret-token", "sk-secret"):
+                self.assertNotIn(private, json.dumps(got))
 
     def quota(self, at, util, account=True):
         """The proxy's write; `account` True stamps the signed-in account's label, a str another's."""

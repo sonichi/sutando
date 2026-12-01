@@ -434,8 +434,9 @@ same beat again without it at once, and beats without it for the next hour.
 
 On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
 `runtime_profile.v1` capability: the core's model, the models it can switch to, its plan's
-name and, as `identity`, the email and organisation of the account it is signed in to (a Codex
-core's email only; the key is absent when neither is known; the broker serves it only to the
+name and, as `identity`, the email and organisation of the account it is signed in to (a Claude
+core only: a Codex core's sign-in file is a cache that can outlive a refused session, so it sends
+none; the key is absent when neither is known; the broker serves it only to the
 agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
