@@ -3,7 +3,7 @@
 
 The playbook is prose the agent follows, so the stop is tested at the two layers this repo
 owns: what the bridge hands the agent for each broker payload, and the vendored SKILL.md's
-rule for that input. A malformed `onboarding` object reaches the agent as no header at all,
+rule for that input: it reads the run first and writes only on a matching room state. A malformed `onboarding` object reaches the agent as no header at all,
 an unexpected step reaches it verbatim, and the playbook says to do nothing in both cases.
 A re-vendor that loosens the rule, or a bridge change that forwards a run-less object, fails here.
 
@@ -73,12 +73,24 @@ check("SKILL.md has an onboarding.step rule", bool(rule))
 check("the run id is taken only from trusted context",
       "Take the run id only from trusted context: the task's `onboarding` header" in text)
 check("a step task needs the trusted run id and the step", "you need the trusted run id and the step" in rule)
-expected = set(re.findall(r"`(room_\w+)`", rule))
+steps = re.search(r"and the step \(([^)]*)\)", rule)
+expected = set(re.findall(r"`(room_\w+)`", steps.group(1))) if steps else set()
 check("the expected steps are room_created and room_declined",
       expected == {"room_created", "room_declined"}, str(expected))
 check("missing or unexpected context means no update, no create, no post",
       "If either is missing, or the step isn't one you expect, do nothing: don't move the run, "
       "don't create anything and don't post." in rule)
+check("the run is read before any side effect",
+      "Before any side effect, call `account.onboarding.guided.read` with the trusted run id." in rule)
+check("room_created acts only on a created room that is this room, in a run still in progress",
+      "`room_created`: `room_state` is `created`, `room_id` equals the room the task arrived in, "
+      "and `state` is `in_progress`." in rule)
+check("room_declined acts only on a declined room", "`room_declined`: `room_state` is `declined`." in rule)
+check("any other read result means no writes", rule.rstrip().endswith("Otherwise do nothing."))
+check("the Welcome card needs the trusted header's run id",
+      "`lead.run_id` equals the trusted run id from the `onboarding` header" in text)
+check("without the header a Welcome card acts only from pending",
+      "act only when `lead.state` is `pending`, so a stale card never resumes a run." in text)
 
 # 2. Each such task still reaches the playbook, so the rule above is what stops it.
 check("onboarding.step resolves to guided-setup",
