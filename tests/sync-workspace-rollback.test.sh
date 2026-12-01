@@ -172,7 +172,7 @@ case "$t78_out" in *"could not merge"*) echo "  OK: it says which merge failed";
 env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
 assert_eq "one alert across two pulls" "$((t78_alerts + 1))" "$(_alerts_a)"
 t78_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" >/dev/null 2>&1 || t78_rc=$?
-assert_eq "the default sync reports the failed pull too" "nonzero" "$([ "$t78_rc" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "the default sync exits 4: pushed, pull incomplete" "4" "$t78_rc"
 case "$(cat "$(ls "$T_A/results"/proactive-*.txt | sort | tail -n 1)")" in *"a local file is in the way"*)
   echo "  OK: the alert names the cause"; pass=$((pass+1)) ;; *) echo "  FAIL: alert cause"; fail=$((fail+1)) ;; esac
 
@@ -256,6 +256,45 @@ assert_eq "no manifest is left behind" "0" "$(ls "$T_A"/.git/sutando-held-back/*
 SYNC_MODE=(--default); _sync_a
 assert_eq "the next sync gets the peer's changes" "other" "$(cat "$T_A/notes/other.md" 2>/dev/null || echo missing)"
 assert_eq "and keeps the local edit in the held folder" "v2-local" "$(_held_copy)"
+
+
+# Peer edits the held file and deletes two notes, so A's pull trips the deletion tripwire.
+_held_cred_tripwire() {
+  _held_cred_scenario "$1"
+  echo v3-peer > "$T_B/notes/credentials.json"; git -C "$T_B" rm -q notes/a.md notes/b.md
+  git -C "$T_B" commit -qam "older peer edits credentials, deletes notes"; SYNC_MODE=(--push-only); _sync_b
+  mkdir -p "$T_ROOT/bin"
+}
+
+echo
+echo "==== Test 84: a held-back edit whose copy back fails leaves the file whole and is retried (#5107) ===="
+_held_cred_tripwire t84
+# cp out of the held folder writes 2 bytes and fails.
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*) head -c 2 "$src" > "$dst"; exit 1 ;; esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+t84_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || t84_rc=$?
+assert_eq "the pull reports failure" "nonzero" "$([ "$t84_rc" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "the working file is whole (HEAD's version), not truncated" "v1" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "the manifest is kept for a retry" "1" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "the retry puts the edit back" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "and clears the manifest" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+
+echo
+echo "==== Test 85: a rollback whose reset fails keeps held edits for after the rollback finishes (#5107) ===="
+_held_cred_tripwire t85
+printf '#!/bin/sh\n[ "$1" = reset ] && [ "$2" = --hard ] && exit 1\nexec "%s" "$@"\n' "$(type -P git)" > "$T_ROOT/bin/git"; chmod +x "$T_ROOT/bin/git"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+assert_eq "the manifest is kept while HEAD is still on the refused merge" "1" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "once the rollback finishes, the edit is back" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "the refused peer deletion is not published" "present" \
+  "$(git --git-dir="$T_VAULT" cat-file -e "$T_BR_A:notes/a.md" 2>/dev/null && echo present || echo gone)"
 
 # ============================================================================
 echo

@@ -85,6 +85,8 @@
 #                               (`sqlite3 live.db ".backup notes/snap.db"`), not a live file.
 #   SUTANDO_SYNC_PUSH_FAIL_ALERT — tell the owner after this many failed pushes in a row
 #                               (default 3)
+# Exit codes of the default sync: 0 done; 4 pushed, but the pull was incomplete (a peer's
+#   changes could not be merged, or a held-back edit is not back yet); anything else failed.
 # --recover-oversize: when unpushed commits hold a file over the cap, the sync stops
 #   pushing and alerts once; this rebuilds them without that file (it stays on disk).
 
@@ -1611,22 +1613,34 @@ _reconcile_held_back() {
 
 # Puts each held edit back unless a merge changed or removed that file; then the local
 # version stays in the held folder and the owner is told where.
+HELD_INCOMPLETE=0
 _restore_held_back() {
-    local _sha _p _now
+    local _sha _p _now _retry
     [ -n "$HELD_DIR" ] && [ -f "$HELD_DIR.list" ] || return 0
+    _retry="$HELD_DIR.list.retry"; : > "$_retry" || return 0
     while IFS="$(printf '\t')" read -r _sha _p; do
         # Never reset (a stop before its checkout): the edit is still on disk.
         if [ -f "$_p" ] && cmp -s -- "$_p" "$HELD_DIR/$_p"; then rm -f "$HELD_DIR/$_p"; continue; fi
         _now="$(git rev-parse -q --verify "HEAD:$_p" || true)"
         if [ "$_now" = "$_sha" ] && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null; then
-            if cp -p -- "$HELD_DIR/$_p" "$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; then
+            # Copy beside the copy, check it, then rename over the file while it is still
+            # HEAD's version: a failed copy never leaves a truncated working file.
+            if cp -p -- "$HELD_DIR/$_p" "$HELD_DIR/$_p.restore" && cmp -s -- "$HELD_DIR/$_p.restore" "$HELD_DIR/$_p" \
+                && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null && mv -f -- "$HELD_DIR/$_p.restore" "$_p"; then
                 rm -f "$HELD_DIR/$_p"; continue
             fi
+            rm -f "$HELD_DIR/$_p.restore"
+            log "_restore_held_back: could not put '$_p' back yet; kept for the next run"
+            color_warn "sync-workspace: could not put your held-back edit to '$_p' back yet (it is safe in $HELD_DIR); the next sync retries"
+            printf '%s\t%s\n' "$_sha" "$_p" >> "$_retry"
+            HELD_INCOMPLETE=1
+            continue
         fi
         log "_restore_held_back: '$_p' changed while held back; the local edit stays at $HELD_DIR/$_p"
         _alert_owner "'$_p' changed while your local edit was held back (a peer changed it, or it was edited after an interrupted sync); your version is at $HELD_DIR/$_p." || true
     done < "$HELD_DIR.list"
-    rm -f "$HELD_DIR.list" "$HELD_DIR.list.tmp"
+    if [ -s "$_retry" ]; then mv -f "$_retry" "$HELD_DIR.list"; else rm -f "$_retry" "$HELD_DIR.list"; fi
+    rm -f "$HELD_DIR.list.tmp"
     find "$HELD_DIR" -type d -empty -delete 2>/dev/null || true
 }
 
@@ -1858,7 +1872,9 @@ _pull_only_impl() {
         log "_pull_only_impl: ABORT — pull $tripped_reason; resetting to $pre_pull_sha"
         if [ -n "$pre_pull_sha" ] && ! _run_rollback; then
             # Stop the whole run: pushing an unfinished rollback would publish the refused merge.
-            _restore_held_back
+            # Held edits go back only once HEAD is the pre-pull commit again; otherwise the
+            # reconcile after the rollback finishes does it.
+            [ "$(git rev-parse HEAD 2>/dev/null)" != "$pre_pull_sha" ] || _restore_held_back
             die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(_rollback_dir)/keep${HELD_DIR:+, and held-back edits under $HELD_DIR}; nothing pushed"
         fi
         _restore_held_back
@@ -1879,6 +1895,10 @@ _pull_only_impl() {
         return 1
     fi
     rm -f "$_mmark"
+    if [ "$HELD_INCOMPLETE" = 1 ]; then
+        echo "sync-workspace: pull-only incomplete (merged $merged peer branches; a held-back edit is not back on disk yet)" >&2
+        return 1
+    fi
     echo "sync-workspace: pull-only complete (merged $merged peer branches)"
     return 0
 }
@@ -2284,14 +2304,14 @@ cmd_default_bidirectional() {
         return 0
     fi
     acquire_lock
-    # A failed pull doesn't block the push, but it keeps the run's exit code nonzero.
+    # A failed pull doesn't block the push; it exits 4 (see the header) unless the push failed.
     local _prc=0
     _pull_only_impl || _prc=$?
     # `|| _rc=$?`, NOT a bare call then `$?`: under `set -e` a non-zero
     # `_push_only_impl` would exit before the reporter below ever runs.
     local _rc=0
     _push_only_impl || _rc=$?
-    [ "$_rc" -ne 0 ] || _rc="$_prc"
+    [ "$_rc" -ne 0 ] || [ "$_prc" -eq 0 ] || _rc=4
     # Report rather than auto-merge: a union merge loses no line but resurrects
     # an in-place retraction beneath its own correction, where it reads as current.
     _report_unmerged_conflicts || true   # fail-open: never change sync's outcome
