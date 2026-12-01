@@ -20,7 +20,9 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -311,6 +313,84 @@ class ForgetKey(CodexKeyBase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn(words, out["say"])
                 self.assertEqual(len(self.key_items()), 2)
+
+
+
+class Edges(CodexKeyBase):
+    """The refusals between the paths above: each changes nothing and names why."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_key(KEY + " Work")
+        self.kid = codex_keys.key_id(KEY)
+
+    def test_a_forget_tap_not_offered_or_already_acted_on(self):
+        self.post()
+        event = self.menu_event()
+        label = "Forget API key · WXYZ · Work"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = acc.codex_forget(self.ws, {"reply_to_event": "$another-card"}, keys.PREFIX + self.kid, 0.0)
+        self.assertEqual(rc, 2, "a key that card did not offer")
+        self.assertEqual(self.tap(label, event=event, source_message_id="$f1")[1]["status"], "done")
+        rc, out = self.tap(label, event=event, source_message_id="$f1")
+        self.assertEqual((rc, out["say"]), (2, acc.GONE), "the key is gone after the first forget")
+
+    def test_codex_forget_directly(self):
+        self.post()
+        event = self.menu_event()
+        hdr = {"source_message_id": "$d1", "reply_to_event": event, "channel_id": suite.DM}
+        quiet = contextlib.redirect_stdout(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        with mock.patch.object(acc, "take_tap", side_effect=OSError("ro")):
+            self.assertEqual(acc.codex_forget(self.ws, hdr, keys.PREFIX + self.kid, 0.0, core=suite.CORE,
+                                              execute=self.fake.execute), 1)
+        with mock.patch.object(acc, "take_tap", return_value=False):
+            self.assertEqual(acc.codex_forget(self.ws, hdr, keys.PREFIX + self.kid, 0.0, core=suite.CORE,
+                                              execute=self.fake.execute), 0)
+        with mock.patch.object(acc, "codex_home", side_effect=codex_account.NoHome("no")), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": ""}):
+            self.assertEqual(acc.codex_forget(self.ws, dict(hdr, source_message_id="$d2"), keys.PREFIX + self.kid,
+                                              0.0, core=suite.CORE, execute=self.fake.execute), 1)
+        self.assertEqual(len(self.key_items()), 1, "an unknown home keeps the key")
+
+    def test_a_switch_to_a_key_no_longer_saved_or_with_nowhere_to_save_the_sign_in(self):
+        self.assertEqual(acc.do_switch(self.ws, keys.PREFIX + "0" * 16, restart=self.restart)[0], "error")
+        with mock.patch.object(acc, "store_dir", return_value=None), \
+                mock.patch.object(acc, "store_unsettled", return_value=False):
+            state, words = acc.do_switch(self.ws, keys.PREFIX + self.kid, restart=self.restart)
+        self.assertEqual(state, "error")
+        self.assertIn("nowhere on this computer to save", words)
+        self.assertEqual((self.live(), self.restarts), (suite.A, []))
+
+    def test_codex_not_confirming_the_key_after_the_restart_is_an_error(self):
+        for answer, words in (({}, "Codex did not confirm the saved login"),
+                              ({"kind": "chatgpt"}, "But its saved login is not API key · WXYZ · Work")):
+            with self.subTest(words[:10]):
+                self.signed_in(suite.A)
+                self.live_answer = answer
+                state, said = acc.do_switch(self.ws, keys.PREFIX + self.kid, restart=self.restart,
+                                            ready=self.ready, live=self.live_account)
+                self.assertEqual(state, "error")
+                self.assertIn(words, said)
+
+    def test_active_and_login_refuse_what_they_cannot_read_or_run(self):
+        (self.home / "auth.json").unlink()
+        self.assertEqual(codex_keys.active(self.home), "")
+        (self.home / "auth.json").mkdir()
+        self.assertIsNone(codex_keys.active(self.home))
+        self.assertIsNone(codex_keys.active(None))
+        (self.home / "auth.json").rmdir()
+        (self.home / "auth.json").write_text("[]")
+        self.assertIsNone(codex_keys.active(self.home))
+        with mock.patch.object(codex_keys.signins, "_read", side_effect=codex_keys.signins.KeychainError("x")):
+            with self.assertRaisesRegex(keys.Refused, "Keychain didn't give its key"):
+                codex_keys.login(self.home, self.kid)
+        with mock.patch.object(codex_account, "launch_path", lambda repo=None: str(self.home)):
+            with self.assertRaisesRegex(keys.Refused, "Codex isn't installed"):
+                codex_keys.login(self.home, self.kid)
+        with self.assertRaisesRegex(keys.Refused, "could not run"):
+            codex_keys.login(self.home, self.kid, run=mock.Mock(side_effect=OSError("x")))
 
 
 if __name__ == "__main__":
