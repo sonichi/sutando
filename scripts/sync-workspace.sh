@@ -856,7 +856,7 @@ _alert_secret_once() {
 _refuse_staged_secrets() {
     local _secret_hits=0 _sf _list
     _list="$(git rev-parse --git-dir)/sutando-secret-scan"
-    git diff --cached --name-only --diff-filter=AMT -z > "$_list" || return 1
+    git diff --cached --no-renames --name-only --diff-filter=AMT -z > "$_list" || return 1
     while IFS= read -r -d '' _sf; do
         if _credential_shaped_path "$_sf"; then
             # A file the vault already has keeps its committed version: untracking it would
@@ -877,7 +877,7 @@ _refuse_staged_secrets() {
     # carrier-set untrack doing its job — on first live run the unfiltered
     # loop matched those D entries and its reset fallback RESTORED the .env
     # files to the index, silently undoing the heal (caught 2026-06-11).
-    git diff --cached --name-only --diff-filter=AMT -z > "$_list" || return 1
+    git diff --cached --no-renames --name-only --diff-filter=AMT -z > "$_list" || return 1
     while IFS= read -r -d '' _sf; do
         _credential_shaped_path "$_sf" || continue
         log "_refuse_staged_secrets: '$_sf' is still staged after cleanup"

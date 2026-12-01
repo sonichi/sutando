@@ -1584,6 +1584,20 @@ for _k in fail noop; do for _m in --push-only --default; do
   git -C "$T_A" reset -q
 done; done
 
+
+echo
+echo "==== Test 74: a file renamed to a credential-shaped name in the index is still refused (#5107) ===="
+_two_hosts t74 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+git -C "$T_A" config diff.renames true
+echo '{"k":1}' > "$T_A/notes/x.txt"; _sync_a
+t74_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
+git -C "$T_A" mv notes/x.txt notes/credentials.json
+_sync_a
+assert_eq "the vault never gets the renamed file" "missing" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/credentials.json" 2>/dev/null || echo missing)"
+assert_eq "no commit holds it" "" "$(git -C "$T_A" log --all --format=%H -- notes/credentials.json)"
+assert_eq "it stays on disk" '{"k":1}' "$(cat "$T_A/notes/credentials.json")"
+
 # ============================================================================
 echo
 echo "===================="
