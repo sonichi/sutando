@@ -41,10 +41,10 @@ launch() {  # $1: run the route hooks first (yes|no)
     echo "ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-<unset>}"'
 }
 out="$(launch yes)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 check $? "route hook before routing: the first launch after a rollback uses the proxy"
 out="$(launch no)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=<unset>"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=<unset>"
 check $? "control: without the hook first, that launch would go direct ($out)"
 
 echo
