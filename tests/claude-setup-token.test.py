@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -80,27 +81,35 @@ check(f"CLIENT_PREFIX = '{cst.CLIENT_PREFIX}'" in ts and f"SETUP_TOKEN_SERVICE_P
 # 4. Issuing secrets: random, per session, a relaunch retires the old one, private files.
 cdir = tmp / "clients"
 f1 = cst.issue_client(cdir, "core-x")
-s1 = f1.read_text()
+s1, g1 = f1.read_text().split()
 fw = cst.issue_client(cdir, "worker-y")
 f2 = cst.issue_client(cdir, "core-x")
-s2 = f2.read_text()
+s2, g2 = f2.read_text().split()
 reg = dict(cst.read_registry(cdir))
 check(s1 != s2 and s1.startswith(cst.CLIENT_PREFIX) and len(s1) == len(cst.CLIENT_PREFIX) + 64, "4 each launch gets a fresh 32-byte secret")
-check(reg == {"core-x": s2, "worker-y": fw.read_text()}, "4 a relaunch replaces that session's secret; others keep theirs", repr(reg))
+check(reg == {"core-x": s2, "worker-y": fw.read_text().split()[0]}, "4 a relaunch replaces that session's secret; others keep theirs", repr(reg))
 mode = lambda p: stat.S_IMODE(p.stat().st_mode)  # noqa: E731
 check(mode(cdir) == 0o700 and mode(cdir / cst.REGISTRY) == 0o600 and mode(f2) == 0o600, "4 directory 0700, files 0600")
 lines_now = [sess for sess, _ in cst.read_registry(cdir)]
 check(lines_now.count("core-x") == 1 and s1 not in (cdir / cst.REGISTRY).read_text(),
       "4 one registry line per session: the old secret is gone after the new launch", repr(lines_now))
+check(g1 != g2 and dict((s, g) for s, _, g in cst.registry_entries(cdir))["core-x"] == g2,
+      "4 each launch gets its own generation, in its launch file and its registry line", repr((g1, g2)))
+# Eight processes released at the same instant contend for the lock; each prints the last file it was issued.
 conc = tmp / "concurrent-clients"
-procs = [subprocess.Popen([sys.executable, "-c",
-                           "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import claude_setup_token as c;"
-                           " [c.issue_client(Path(sys.argv[2]), sys.argv[3]) for _ in range(25)]",
-                           str(REPO / "src"), str(conc), f"sess-{i}"]) for i in range(4)]
-for pr in procs:
-    pr.wait(timeout=60)
-check(sorted(sess for sess, _ in cst.read_registry(conc)) == [f"sess-{i}" for i in range(4)],
-      "4 concurrent launches all keep their registry line (the write is locked)", repr(cst.read_registry(conc)))
+go = time.time() + 2.0
+racer = ("import sys, time; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import claude_setup_token as c;"
+         " d = Path(sys.argv[2]); time.sleep(max(0.0, float(sys.argv[4]) - time.time()));"
+         " last = [c.issue_client(d, sys.argv[3]) for _ in range(40)][-1]; print(last.read_text().strip())")
+procs = [subprocess.Popen([sys.executable, "-c", racer, str(REPO / "src"), str(conc), f"sess-{i}", repr(go)],
+                          stdout=subprocess.PIPE, text=True) for i in range(8)]
+issued = {f"sess-{i}": tuple(pr.communicate(timeout=120)[0].split()) for i, pr in enumerate(procs)}
+raw = (conc / cst.REGISTRY).read_text().splitlines()
+entries = cst.registry_entries(conc)
+check(len(raw) == len(entries) == 8, "4 racing launches: every registry line is whole (none torn or dropped)", repr(raw))
+check({s: (v, g) for s, v, g in entries} == issued,
+      "4 racing launches: each session's line is the last secret and generation it was issued (no lost update)",
+      repr(entries))
 try:
     cst.issue_client(cdir, "")
     check(False, "4 no session, no secret")
@@ -197,7 +206,9 @@ if len(cmd) > 3:
     check(record.read_text() == secret_now, "6 the pane's claude gets exactly the registered secret")
     check(not Path(cmd[1]).exists(), "6 the one-time file is deleted once read")
     pid_line = (launch_dir / "pid-core-x").read_text().split()
-    check(len(pid_line) > 1 and pid_line[0].isdigit(), "6 the launch records its pid and start time", repr(pid_line))
+    gen_now = dict((s, g) for s, _, g in cst.registry_entries(launch_dir)).get("core-x")
+    check(len(pid_line) > 2 and pid_line[0].isdigit() and pid_line[1] == gen_now,
+          "6 the launch records its pid, its registry line's generation and its start time", repr(pid_line))
 record.unlink(missing_ok=True)
 r2 = subprocess.run([WRAPPER, str(tmp / "no-such-file"), "core-x", "claude"], env=run_env, capture_output=True, text=True, timeout=30)
 check(r2.returncode == 78 and not record.exists() and "not starting Claude" in r2.stderr,
@@ -206,6 +217,10 @@ empty = tmp / "empty-secret"
 empty.write_text("")
 r2 = subprocess.run([WRAPPER, str(empty), "core-x", "claude"], env=run_env, capture_output=True, text=True, timeout=30)
 check(r2.returncode == 78 and not record.exists(), "6 an empty secret file fails closed too")
+nogen = tmp / "secret-without-generation"
+nogen.write_text(secret_now)
+r2 = subprocess.run([WRAPPER, str(nogen), "core-x", "claude"], env=run_env, capture_output=True, text=True, timeout=30)
+check(r2.returncode == 78 and not record.exists(), "6 a one-time file without its generation fails closed")
 first = secret_now
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="http://localhost:7846")
 check(dict(cst.read_registry(launch_dir)).get("core-x") not in ("", first), "6 a relaunch issues a new secret and retires the old")

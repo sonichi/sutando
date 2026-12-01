@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	createProxyServer, scopedKeychainService, setupTokenStore, accountKeyOf, accountSnapshotOf, shouldBind,
-	clientRegistry, processStart, isRegisteredClient, CLIENT_PREFIX, SETUP_TOKEN_SERVICE_PREFIX,
+	clientRegistry, processStart, START_CACHE_MS, isRegisteredClient, CLIENT_PREFIX, SETUP_TOKEN_SERVICE_PREFIX,
 	type ProxyDeps, type SetupTokens,
 } from '../skills/quota-tracker/scripts/credential-proxy.ts';
 
@@ -284,15 +284,16 @@ test('a secret expires with its launch: honoured only while the recorded pid is 
 	const dir = mkdtempSync(join(tmpdir(), 'clients-'));
 	try {
 		const path = join(dir, 'clients');
+		const GEN = '0123456789abcdef';
 		const START = 'Mon Nov 30 14:00:00 2026';
 		const live = new Map<number, string>([[4242, START]]);
 		let t = 0;
 		let probes = 0;
 		const read = clientRegistry(path, async (pid) => { probes++; return live.get(pid) ?? null; }, () => t);
 		assert.deepEqual(await read(), [], 'no registry: nothing');
-		writeFileSync(path, `core-x ${SECRET}\nworker-y junk\nbad line ${SECRET}\n`);
-		assert.deepEqual(await read(), [], 'registered but not yet started (no pid): refused');
-		writeFileSync(join(dir, 'pid-core-x'), `4242 ${START}\n`);
+		writeFileSync(path, `core-x ${SECRET} ${GEN}\nworker-y junk ${GEN}\nbad line ${SECRET} ${GEN}\ncore-z ${SECRET}\n`);
+		assert.deepEqual(await read(), [], 'registered but not yet started (no pid): refused; a line without a generation too');
+		writeFileSync(join(dir, 'pid-core-x'), `4242 ${GEN} ${START}\n`);
 		assert.deepEqual(await read(), [SECRET], 'running launch: honoured');
 		const before = probes;
 		await read();
@@ -303,12 +304,54 @@ test('a secret expires with its launch: honoured only while the recorded pid is 
 		t += 10_000;
 		live.set(4242, 'Mon Nov 30 15:00:00 2026');
 		assert.deepEqual(await read(), [], 'pid reused by another process (other start time): refused');
-		writeFileSync(join(dir, 'pid-core-x'), '4242\n');
+		writeFileSync(join(dir, 'pid-core-x'), `4242 ${START}\n`);
 		live.set(4242, START);
 		t += 10_000;
-		assert.deepEqual(await read(), [], 'a pid without its start time: refused');
+		assert.deepEqual(await read(), [], 'a record without its generation: refused');
+		writeFileSync(join(dir, 'pid-core-x'), `4242 ${GEN}\n`);
+		assert.deepEqual(await read(), [], 'a record without its start time: refused');
 		writeFileSync(join(dir, 'pid-core-x'), 'not-a-pid');
 		assert.deepEqual(await read(), [], 'garbage pid: refused');
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('a record left by an earlier launch of the same session is refused (generation mismatch)', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'clients-'));
+	try {
+		const path = join(dir, 'clients');
+		const START = 'Mon Nov 30 14:00:00 2026';
+		const read = clientRegistry(path, async (pid) => (pid === 4242 ? START : null));
+		// The earlier launch's claude is still running, but the session was relaunched: a new line, a new generation.
+		writeFileSync(path, `core-x ${SECRET} ffffffffffffffff\n`);
+		writeFileSync(join(dir, 'pid-core-x'), `4242 0123456789abcdef ${START}\n`);
+		assert.deepEqual(await read(), [], 'the stale record does not admit the new secret');
+		writeFileSync(join(dir, 'pid-core-x'), `4242 ffffffffffffffff ${START}\n`);
+		assert.deepEqual(await read(), [SECRET], 'the new launch\'s own record does');
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('expiry after exit is bounded by START_CACHE_MS: honoured within the window, refused after it', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'clients-'));
+	try {
+		const path = join(dir, 'clients');
+		const GEN = '0123456789abcdef';
+		const START = 'Mon Nov 30 14:00:00 2026';
+		let alive = true;
+		let t = 1_000;
+		const read = clientRegistry(path, async () => (alive ? START : null), () => t);
+		writeFileSync(path, `core-x ${SECRET} ${GEN}\n`);
+		writeFileSync(join(dir, 'pid-core-x'), `4242 ${GEN} ${START}\n`);
+		assert.deepEqual(await read(), [SECRET]);
+		alive = false; // claude exits right after the probe
+		t += START_CACHE_MS - 1;
+		assert.deepEqual(await read(), [SECRET], 'still within the window: honoured');
+		t += 1;
+		assert.deepEqual(await read(), [], 'at the window\'s end: refused');
+		assert.equal(START_CACHE_MS, 5_000, 'the documented window');
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -52,6 +52,7 @@ LAUNCH_FILE_MAX_AGE_S = 3600
 _KEY = re.compile(r"[0-9a-f]{16}")
 _SECRET = re.compile(re.escape(CLIENT_PREFIX) + r"[0-9a-f]{64}")
 _SESSION = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_GENERATION = re.compile(r"[0-9a-f]{16}")
 _LOCAL_PROXY = re.compile(r"^http://(localhost|127\.0\.0\.1|\[::1\]):7846/?$")
 
 
@@ -114,14 +115,20 @@ def write_index(path: Path, data: dict) -> None:
     _write_private(path, json.dumps(data, indent=2, sort_keys=True))
 
 
-def read_registry(dir_: Path) -> list:
-    """[(session, secret)] in issue order; malformed lines are dropped."""
+def registry_entries(dir_: Path) -> list:
+    """[(session, secret, generation)] in issue order; malformed lines are dropped."""
     try:
         lines = (dir_ / REGISTRY).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
-    pairs = [ln.split() for ln in lines]
-    return [(p[0], p[1]) for p in pairs if len(p) == 2 and _SESSION.fullmatch(p[0]) and _SECRET.fullmatch(p[1])]
+    rows = [ln.split() for ln in lines]
+    return [(r[0], r[1], r[2]) for r in rows if len(r) == 3 and _SESSION.fullmatch(r[0])
+            and _SECRET.fullmatch(r[1]) and _GENERATION.fullmatch(r[2])]
+
+
+def read_registry(dir_: Path) -> list:
+    """[(session, secret)] in issue order."""
+    return [(s, v) for s, v, _ in registry_entries(dir_)]
 
 
 def issue_client(dir_: Path, session: str, now: Callable = time.time) -> Path:
@@ -133,6 +140,8 @@ def issue_client(dir_: Path, session: str, now: Callable = time.time) -> Path:
     dir_.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(dir_, 0o700)
     secret = CLIENT_PREFIX + secrets.token_hex(32)
+    # Binds this launch's registry line to its pid record, so a record of an earlier launch never matches.
+    generation = secrets.token_hex(8)
     # One writer at a time: concurrent launches must not drop each other's registry line.
     fd = os.open(dir_ / LOCK, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
@@ -140,8 +149,8 @@ def issue_client(dir_: Path, session: str, now: Callable = time.time) -> Path:
         # The launch writes its pid here as it starts; until then, and once it exits, the proxy refuses it.
         with contextlib.suppress(OSError):
             (dir_ / f"pid-{session}").unlink()
-        kept = [(s, v) for s, v in read_registry(dir_) if s != session] + [(session, secret)]
-        _write_private(dir_ / REGISTRY, "".join(f"{s} {v}\n" for s, v in kept[-REGISTRY_KEEP:]))
+        kept = [e for e in registry_entries(dir_) if e[0] != session] + [(session, secret, generation)]
+        _write_private(dir_ / REGISTRY, "".join(f"{s} {v} {g}\n" for s, v, g in kept[-REGISTRY_KEEP:]))
     finally:
         os.close(fd)
     for old in dir_.glob("launch-*"):
@@ -149,7 +158,7 @@ def issue_client(dir_: Path, session: str, now: Callable = time.time) -> Path:
             if now() - old.stat().st_mtime > LAUNCH_FILE_MAX_AGE_S:
                 old.unlink()
     launch = dir_ / f"launch-{secrets.token_hex(8)}"
-    _write_private(launch, secret)
+    _write_private(launch, f"{secret} {generation}\n")
     return launch
 
 

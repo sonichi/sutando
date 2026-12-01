@@ -539,8 +539,10 @@ export const SETUP_TOKEN_SERVICE_PREFIX = 'CLAUDE_CODE_OAUTH_TOKEN_';
 const CLIENT_SECRET = /^sutando-client-[0-9a-f]{64}$/;
 
 const SESSION_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
+const GENERATION = /^[0-9a-f]{16}$/;
 
-const START_CACHE_MS = 5_000;
+// How long a process's start time is reused: a secret is honoured for at most this long after its claude exits.
+export const START_CACHE_MS = 5_000;
 
 /** A process's start time as `ps -o lstart=` prints it (C locale, spaces collapsed, as the launch records it),
  *  or null when it is not running. */
@@ -553,8 +555,9 @@ export function processStart(pid: number): Promise<string | null> {
 	});
 }
 
-/** The secrets of launches still running: a registry line (`session secret`) counts only while the process
- *  its launch recorded (`pid-<session>`: pid and start time) is that same process, so a reused pid does not. */
+/** The secrets of launches still running. A registry line (`session secret generation`) counts only when its
+ *  launch's record (`pid-<session>`: pid, generation, start time) carries the same generation, so a record left
+ *  by an earlier launch of that session never matches, and its pid is still that same process (start time). */
 export function clientRegistry(
 	path: string = statusPath('claude-setup-token/clients'),
 	startOf: (pid: number) => Promise<string | null> = processStart, now: () => number = Date.now,
@@ -572,13 +575,14 @@ export function clientRegistry(
 		try { text = readFileSync(path, 'utf8'); } catch { return []; }
 		const out: string[] = [];
 		for (const line of text.split('\n')) {
-			const [session, secret, extra] = line.trim().split(/\s+/);
-			if (extra !== undefined || !SESSION_NAME.test(session ?? '') || !CLIENT_SECRET.test(secret ?? '')) continue;
+			const [session, secret, generation, extra] = line.trim().split(/\s+/);
+			if (extra !== undefined || !SESSION_NAME.test(session ?? '') || !CLIENT_SECRET.test(secret ?? '')
+				|| !GENERATION.test(generation ?? '')) continue;
 			let rec: string;
 			try { rec = readFileSync(join(dirname(path), `pid-${session}`), 'utf8').replace(/\s+/g, ' ').trim(); } catch { continue; }
-			const [pidText, ...when] = rec.split(' ');
+			const [pidText, recGeneration, ...when] = rec.split(' ');
 			const pid = Number(pidText);
-			if (!Number.isInteger(pid) || pid <= 1 || when.length === 0) continue;
+			if (recGeneration !== generation || !Number.isInteger(pid) || pid <= 1 || when.length === 0) continue;
 			if (await cachedStart(pid) === when.join(' ')) out.push(secret);
 		}
 		return out;

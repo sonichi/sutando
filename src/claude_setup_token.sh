@@ -11,19 +11,27 @@ claude_drop_setup_token_client() {
   return 0
 }
 
-# Reads the one-time secret file $1 into this process's CLAUDE_CODE_OAUTH_TOKEN, deletes it and records
-# "<pid> <start time>" for session $2 (the caller execs claude, which keeps both). Returns 1, exporting nothing, when unreadable.
+# Reads the one-time file $1 (`<secret> <generation>`) into this process's CLAUDE_CODE_OAUTH_TOKEN, deletes it and
+# records "<pid> <generation> <start time>" for session $2 (the caller execs claude). Returns 1, exporting nothing, when unreadable.
 claude_take_setup_token_client() {
-  _sut_secret="$(cat "$1" 2>/dev/null)" || _sut_secret=""
+  _sut_line="$(cat "$1" 2>/dev/null)" || _sut_line=""
   rm -f "$1"
+  _sut_secret="${_sut_line%% *}"
+  _sut_gen="${_sut_line#* }"
   case "$_sut_secret" in
     "$SUTANDO_SETUP_TOKEN_CLIENT_PREFIX"?*) ;;
-    *) unset _sut_secret; return 1 ;;
+    *) unset _sut_line _sut_secret _sut_gen; return 1 ;;
+  esac
+  case "$_sut_gen" in
+    ""|*[!0-9a-f]*) unset _sut_line _sut_secret _sut_gen; return 1 ;;
   esac
   _sut_start="$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null)"
-  [ -n "$_sut_start" ] && echo "$$ $_sut_start" > "${1%/*}/pid-$2" || { unset _sut_secret _sut_start; return 1; }
+  # Written whole and renamed, so the proxy never reads a half-written record.
+  [ -n "$_sut_start" ] && echo "$$ $_sut_gen $_sut_start" > "${1%/*}/.pid-$2.$$" \
+    && mv -f "${1%/*}/.pid-$2.$$" "${1%/*}/pid-$2" \
+    || { rm -f "${1%/*}/.pid-$2.$$"; unset _sut_line _sut_secret _sut_gen _sut_start; return 1; }
   CLAUDE_CODE_OAUTH_TOKEN="$_sut_secret"
   export CLAUDE_CODE_OAUTH_TOKEN
-  unset _sut_secret _sut_start
+  unset _sut_line _sut_secret _sut_gen _sut_start
   return 0
 }

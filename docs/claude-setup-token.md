@@ -40,12 +40,18 @@ prints one. The account card says "on its setup token rather than its sign-in" f
   routed through the local proxy, is issued a fresh random secret (32 bytes). The launcher puts it in a
   one-time 0600 file in an owner-only directory (`<workspace>/state/claude-setup-token/`, 0700); the
   pane reads it into `CLAUDE_CODE_OAUTH_TOKEN` for that one `claude` process, deletes the file, and
-  records the process id with its start time. It is never on a command line and never in tmux's
+  records the process id with its start time. Each launch also gets a random generation, written into
+  both its registry line and that record. It is never on a command line and never in tmux's
   session or global environment. If the file cannot be read, or is empty, Claude is not started.
   Concurrent launches update the registry under a lock, so none loses its line.
 - **The proxy authenticates the caller.** It substitutes a setup token only for a secret listed in the
-  owner-only registry whose launch is still running: the recorded process id must still be the same
-  process (same start time), so a reused process id does not count (constant-time compare). A secret from an ended or
+  owner-only registry whose launch is still running: the record must carry the registry line's
+  generation (so a record left by an earlier launch of the same session never matches), and the
+  recorded process id must still be the same process (same start time), so a reused process id does
+  not count (constant-time compare).
+- **Expiry after exit is bounded, not immediate.** The proxy reuses a process's start time for
+  `START_CACHE_MS` (5 seconds, in `credential-proxy.ts`) rather than running `ps` on every request, so a
+  secret can still be honoured for up to 5 seconds after its `claude` exits. A secret from an ended or
   superseded launch, an unknown one, or none at all never gets a setup token: a stale or unknown secret
   is refused with a 401 and is never forwarded upstream.
 - **Rotation.** A relaunch replaces that session's secret; the previous one stops working at once.
