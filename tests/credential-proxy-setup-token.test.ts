@@ -347,14 +347,18 @@ test('the start-time cache runs on a monotonic clock by default', async () => {
 		const path = join(dir, 'clients');
 		const GEN = '0123456789abcdef';
 		let alive = true;
+		// Stubbed before the registry exists, so a default that captured Date.now would get this one.
+		let wallCalls = 0;
+		let wall = realNow();
+		Date.now = () => { wallCalls++; wall -= 3_600_000; return wall; }; // steps back an hour per read
 		const read = clientRegistry(path, async () => (alive ? 'Mon Nov 30 14:00:00 2026' : null));
 		writeFileSync(path, `core-x ${SECRET} ${GEN}\n`);
 		writeFileSync(join(dir, `pid-core-x.${GEN}`), `4242 ${GEN} Mon Nov 30 14:00:00 2026\n`);
 		assert.deepEqual(await read(), [SECRET]);
 		alive = false;
-		Date.now = () => realNow() - 3_600_000; // the wall clock steps back an hour
 		await new Promise((r) => setTimeout(r, START_CACHE_MS + 200));
 		assert.deepEqual(await read(), [], 'refused once the window has really passed, whatever the wall clock says');
+		assert.equal(wallCalls, 0, 'the default clock never reads the wall clock');
 	} finally {
 		Date.now = realNow;
 		rmSync(dir, { recursive: true, force: true });
