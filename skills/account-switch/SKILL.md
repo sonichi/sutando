@@ -1,6 +1,6 @@
 ---
 name: account-switch
-description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code never travels as a chat message."
+description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box, or an Anthropic API key pasted into an encrypted box and used with no restart; Codex core: an OpenAI API key pasted into the same encrypted box, used through Codex's own login and a restart; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code or API key never travels as a chat message."
 user-invocable: true
 ---
 
@@ -27,15 +27,20 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
-Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code or
-token in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
-encrypted box (a self-run Claude core) or in Settings, in the app's own box.
+Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
+token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
+encrypted box (a self-run Claude core, or a Codex core for an API key) or in Settings, in the app's own box. An API
+key pasted in chat is in the room's history: tell them to delete it (Anthropic Console or OpenAI dashboard) and add
+a new key with "Add API key…".
 
 ## The card
 
 - **In use.** A Codex core (TUI or app-server seat) is read by `src/codex_account.py`; a Claude core
   by `claude auth status --json` under the core's config dir. Addresses are masked (first letter and
-  domain) on the card.
+  domain) on the card. The account in use reads "email · organisation" (one email can be in several
+  organisations): a Claude core's from the folder's `.claude.json` `oauthAccount` organisation name when it
+  names that email, a Codex core's from the workspace name Codex reports; the email alone when there is no
+  name, never an id. A label too long for a button keeps the email whole and cuts the organisation ("…").
 - **Saved accounts (Codex core only).** The desktop keeps a copy of each ChatGPT sign-in the core has
   had in `<app support>/accounts/codex/<key>.json` (ag2space-cinny-desktop#1264; `<app support>` is
   `$SUTANDO_APP_SUPPORT`, else the folder of the desktop's `runtime.json`). `post` saves the
@@ -129,13 +134,43 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   intent, and that card says so once. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
   `.credentials.json` are never read or written by an add.
+- **Add API key… on a self-run Claude core** (`scripts/claude_api_keys.py`). A card ("Add API key", its own id)
+  shows a box sealed to a key pair made for that one box (`card_seal`), "Save key" and "Cancel"; the owner pastes
+  an Anthropic key (`sk-ant-…`), optionally followed by a space and a name. The gateway keeps only ciphertext
+  (`card_input`); a value missing, unsealed or sealed for another box is dropped unread, and the answer says an
+  unencrypted key may have travelled in the clear. The key becomes a generic-password item of service
+  `Sutando saved Anthropic API key`, account its id (16 hex of a hash of the key), written with `security -i`;
+  `<workspace>/state/claude-api-keys.json` (0600) keeps only its last four characters and the name. Its label is
+  "API key · <last 4>" (then " · <name>"). Saving never switches. The box closes after 600 s.
+- **Use on an API key.** Claude Code (checked on 2.1.333) signs requests with the key its `apiKeyHelper` setting
+  prints whenever one is set, and leaves the folder's claude.ai sign-in unused meanwhile; it watches the folder's
+  `settings.json` and clears its cached key on a change. So "Use" sets `<folder>/settings.json` `apiKeyHelper`
+  to `/usr/bin/security find-generic-password -s 'Sutando saved Anthropic API key' -a <id> -w` (the rest of the
+  file kept, read back). The core and every worker sharing the folder move on their next request; nothing
+  restarts and the folder's Keychain item and `.claude.json` are untouched. "Use" on a subscription account takes
+  the setting out again, after switching the folder's sign-in when it is another account (a failed switch leaves
+  the key in use). An `apiKeyHelper` this card did not set is never changed: both kinds of "Use" are refused
+  while it is there. "Forget" deletes a key not in use (it still works until revoked in the Console).
+- **Add API key… on a Codex core** (`scripts/codex_api_keys.py`). The same sealed box, index and Keychain code
+  (`claude_api_keys.Kind`), its own card id (`core-account-add-openai-key`): an OpenAI key (`sk-…`, never
+  `sk-ant-…`), kept as service `Sutando saved OpenAI API key`, indexed in `state/codex-api-keys.json` (0600, last
+  four and name only). "Use" on it is a Codex switch (below): the key is read from the Keychain and given to
+  `codex login --with-api-key` on its stdin under the core's `CODEX_HOME`, so Codex's own `auth.json` is the only
+  file that holds it; then the core restarts. After the restart the login is checked in place (that file holds
+  the key's id), never through a Codex lookup, which would copy `auth.json` to a scratch home (`codex_account.snapshot`: the bytes checked are the bytes copied). A "Saved" row forgets a key the core's `auth.json` does not hold,
+  and keeps it when that file can't be read. An API-key `auth.json` whose key is one of these counts as saved, so
+  the core can switch from it to a ChatGPT account; any other API key is still never replaced.
+- **Quota on an API key.** No 5-hour or 7-day window applies, so `quota_availability` treats the core as having
+  no record while its folder names an `apiKeyHelper`: the sidebar block, the dashboard and `read-quota.py` show
+  no numbers (not 0%), and no limit hold binds.
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action
   of `reply` items (agent_panel v1; no client needs v2 for it). Saved accounts are not repeated as buttons; "Add another
   account" is also a button, for a client that draws no row menus. On the quota card (`--retry`) the
   "Account" row says "Not signed in" only for a refused login, never from the probe at the limit:
   - "Account" (its value the account in use): the account in use, marked " (current)" and disabled; each
-    other saved account (`card:account:core:<key>`, words "Use <account>"); "Add account…"
-    (`card:account:core:add`). At most 8 items: the others by label as many as fit, and the card's text
+    other saved account or API key (`card:account:core:<key>` / `card:account:core:apikey-<id>`, words
+    "Use <account>"); "Add account…" (`card:account:core:add`); on a self-run Claude core or a Codex core "Add API key…"
+    (`card:account:core:apikey-add`). At most 8 items: the others by label as many as fit, and the card's text
     says how many more are saved. A signed-out card lists no account in use.
   - "Runs on" (its value the runtime in use): Claude Code / Codex, the one in use marked and disabled,
     with the core runtime card's own words and commands (`card:runtime:core:<claude|codex>`).
@@ -180,8 +215,12 @@ starts `account_card.py switch` detached, in its own session, because the core r
    shares the core's login and is not another holder. The owner signs in to that account with "Add another
    account" instead, which gives the core a login of its own;
 2. refuses, changing nothing, when the current `auth.json` exists but cannot be read or cannot be saved
-   to switch back to (an API key, a broken file); otherwise keeps it in memory and saves it in the store;
-3. writes the saved one as the core's `<CODEX_HOME>/auth.json` (0600);
+   to switch back to (an API key not saved by "Add API key…", a broken file); otherwise keeps it in memory and
+   saves it in the store;
+3. writes the saved one as the core's `<CODEX_HOME>/auth.json` (0600), or, for a saved API key, runs
+   `codex login --with-api-key` there with the key on stdin and reads the file back;
+   if that write fails and the previous sign-in can't be put back, it says "I can't confirm your previous
+   sign-in is back" (card "Not confirmed", audit `switch_account_outcome:<key>` `unknown`) and does not restart;
 4. runs `src/agent/graceful-restart.sh` (it waits for the core's turn to end, then
    `start-cli.sh --restart`; a seat core is replaced as a seat);
 5. waits for a fresh heartbeat from the core session (its session and tmux socket), asks Codex's own

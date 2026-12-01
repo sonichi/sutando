@@ -51,6 +51,7 @@ from quota_availability import (  # noqa: E402
     account_rows,
     availability_decision,
     core_current_account,
+    core_on_api_key,
     points_at_credential_proxy,
     trusted_record,
     resolve_available as _resolve_available,
@@ -299,6 +300,13 @@ def print_accounts(data: dict, current=None) -> None:
 
 
 def main():
+    if "--accounts" not in sys.argv and core_on_api_key():
+        # No window applies, so no number is shown; a 0% here would read as a fresh allowance.
+        if "--json" in sys.argv:
+            print(json.dumps({"status": "api_key", "available": True, "api_key": True}, indent=2))
+        elif "--gate" not in sys.argv:
+            print("The core runs on an API key: no 5-hour or 7-day limit applies, so there is no reading.")
+        return
     data = json.loads(QUOTA_FILE.read_text())
     if "--accounts" in sys.argv:
         print_accounts(data, _current_account())
