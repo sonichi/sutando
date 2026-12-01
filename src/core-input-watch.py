@@ -233,7 +233,8 @@ _HOLD_FILE = None
 @contextlib.contextmanager
 def _hold_open(what):
     """The one gate every path that types into the pane passes: True when it may type now.
-    Under --hold-file the launcher's lock is held for the block and the hold re-read in it."""
+    Under --hold-file the launcher's lock is held for the block and the hold re-read in it, so
+    the block is one key or one claim, never a handler or a wait on a child."""
     if not _HOLD_FILE:
         yield True
         return
@@ -1070,10 +1071,9 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd)
         owed = []
-        # A tap can run a script that types (a model switch); a held tap stays pending.
-        with (_hold_open("recovery taps") if pending else contextlib.nullcontext(True)) as may:
-            if may:
-                recovery_actions.run_pending(manager, target, follow_ups=owed)
+        # A tap can run a script that types (a model switch): the hold is read as it is claimed.
+        recovery_actions.run_pending(manager, target, follow_ups=owed,
+                                     admit=lambda: _hold_open("a recovery tap"))
         if not seat:
             recovery_actions.hold_card_step(manager, workspace, session, runtime,
                                             queued=core_gate_notice.queued_count(workspace) or 0)

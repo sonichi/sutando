@@ -216,22 +216,74 @@ class HostSeams(unittest.TestCase):
         finally:
             os.close(fd)
 
-    def test_a_tap_that_can_type_waits_for_the_hold_to_lift(self):
+    def _taps(self, handler, has_pending=None):
+        """recovery_step over the real run_pending, with one tap on disk and `handler` as the
+        action it runs. Returns (step, tap path, handler calls)."""
         import recovery_actions
+        from hitl import recovery
+        ws = pathlib.Path(self.tmp.name)
+        d = recovery.actions_dir(ws)
+        d.mkdir(parents=True, exist_ok=True)
+        tap = d / "tap-1.json"
+        tap.write_text(json.dumps({"action_id": "retry_now", "hitl_id": "h1"}))
+        ran = []
+
+        def execute(*a, **k):
+            ran.append(handler())
+            return "done", None, "ok", {}
+        admitted = type("Admitted", (), {"ok": True, "why": None})()
+        patches = [patch.object(recovery_actions, n, v) for n, v in (
+            ("_mine", lambda *a: True), ("_answered", lambda *a: False),
+            ("_check", lambda *a: (None, None)), ("_gate_key", lambda data: "k"),
+            ("issued_at", lambda data: 0.0), ("_execute", execute),
+            ("_settle", lambda *a, **k: {}), ("hold_card_step", lambda *a, **k: None),
+            ("_orphans", lambda *a: []))]
+        patches += [patch.object(recovery_actions.recovery_gate, "admit", lambda *a: admitted),
+                    patch.object(recovery_actions.recovery_gate, "finish", lambda *a: None)]
+        if has_pending is not None:
+            patches.append(patch.object(recovery_actions, "has_pending", has_pending))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return (lambda: M.recovery_step(object(), ws, "/tmp/x.sock", "sutando-core", "claude", "")), tap, ran
+
+    def test_a_tap_is_not_claimed_under_a_hold(self):
         hold = os.path.join(self.tmp.name, "hold")
         self.tick("--hold-file", hold)
-        ran = []
-        with patch.object(recovery_actions, "has_pending", lambda ws: True), \
-                patch.object(recovery_actions, "run_pending", lambda *a, **k: ran.append(1)), \
-                patch.object(recovery_actions, "hold_card_step", lambda *a, **k: None):
-            step = lambda: M.recovery_step(object(), pathlib.Path(self.tmp.name), "/tmp/x.sock",  # noqa: E731
-                                           "sutando-core", "claude", "")
-            self._touch(hold)
+        step, tap, ran = self._taps(lambda: 1)
+        self._touch(hold)
+        step()
+        self.assertEqual((ran, tap.exists()), ([], True), "the tap stays pending, unclaimed")
+        os.remove(hold)
+        step()
+        self.assertEqual((ran, tap.exists()), ([1], False))
+
+    def test_a_tap_that_lands_after_the_pending_read_is_still_held(self):
+        """has_pending said no; the tap is on disk by the time run_pending lists it."""
+        hold = os.path.join(self.tmp.name, "hold")
+        self.tick("--hold-file", hold)
+        step, tap, ran = self._taps(lambda: 1, has_pending=lambda ws: False)
+        self._touch(hold)
+        sent = []
+        with patch.object(M, "send_keys", lambda *a: sent.append(a) or True):
             step()
-            self.assertEqual(ran, [], "the tap stays pending")
-            os.remove(hold)
-            step()
-            self.assertEqual(ran, [1])
+        self.assertEqual((ran, sent, tap.exists()), ([], [], True))
+
+    def test_a_handler_whose_child_sets_the_hold_does_not_deadlock(self):
+        """A model switch can re-launch the core, and the launcher then calls `set`: the
+        monitor must not be holding the lock while it waits on that child."""
+        import subprocess
+        import core_input_hold
+        hold = os.path.join(self.tmp.name, "hold")
+        self.tick("--hold-file", hold)
+
+        def handler():
+            return subprocess.run([sys.executable, core_input_hold.__file__, "set", hold],
+                                  timeout=10).returncode
+        step, tap, ran = self._taps(handler)
+        step()
+        self.assertEqual(ran, [0], "the child's set returned while the handler waited on it")
+        self.assertTrue(os.path.exists(hold))
 
     def test_a_missing_lock_folder_is_created(self):
         hold = os.path.join(self.tmp.name, "not", "yet", "hold")

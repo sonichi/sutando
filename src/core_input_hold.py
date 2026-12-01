@@ -21,18 +21,12 @@ def held(hold):
     return bool(hold) and os.path.exists(hold)
 
 
-# Lock paths this process holds: flock would refuse a second descriptor of our own.
-_MINE = set()
-
-
 @contextlib.contextmanager
 def locked(hold, wait=True):
     """Yield True holding the exclusive lock, False when it cannot be had: another holds it
-    (wait=False) or the lock file cannot be opened. Re-entrant in one process; never raises."""
+    (wait=False) or the lock file cannot be opened. Not re-entrant; never raises. Hold it for one
+    key or one claim only: a launcher's `set` blocks on it."""
     path = f"{hold}.lock"
-    if path in _MINE:
-        yield True
-        return
     try:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -46,11 +40,7 @@ def locked(hold, wait=True):
         except OSError:
             yield False
             return
-        _MINE.add(path)
-        try:
-            yield True
-        finally:
-            _MINE.discard(path)
+        yield True
     finally:
         os.close(fd)
 
