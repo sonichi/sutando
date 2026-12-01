@@ -46,15 +46,19 @@ Go on only if all of these hold:
 - `lead.agent` is you
 - `lead.run_id` equals the trusted run id from the `onboarding` header
 - `lead.state` is `pending` or `in_progress`
+- `account.onboarding.guided.read` with that run id says `current` is `true` and
+  `closed` is `false`
 
 If your runtime can't pass that header yet (the Spacer pod), take `lead.run_id`
 from the profile and call `account.onboarding.guided.read` with it. Go on only if
-`current` is `true` and `welcome_event_id` equals this task's own message id (the
-`source_message_id` header, shown on the Spacer pod as `Message: $…` in the turn's
-`[...]` stamp). A null `welcome_event_id` is not enough: the platform records the id
-before the task is queued, so null means this card is not the run's.
+`current` is `true`, `closed` is `false`, and
+`welcome_event_id` equals this task's own message id (the `source_message_id`
+header, shown on the Spacer pod as `Message: $…` in the turn's `[...]` stamp). A null `welcome_event_id` is not
+enough on its own: the platform records the id before the task is queued. If it is
+null, wait a few seconds and read once more (the owner's app records it too); if it
+is still null or different, this card is not the run's.
 
-So an older card never resumes a replaced run.
+So an older card never resumes a replaced run, and a closed run is never resumed.
 
 Otherwise this is an ordinary message. Answer it as usual and run no step.
 
