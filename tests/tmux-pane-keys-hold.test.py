@@ -103,6 +103,25 @@ class SenderHold(unittest.TestCase):
         self.assertTrue(os.path.exists(self.hold), "set landed once the send was over")
         self.assertEqual(self.send("Enter").returncode, tmux_pane_keys.WITHHELD)
 
+    def test_the_gate_in_process(self):
+        """The same three refusals without a child process, and the open case."""
+        from unittest import mock
+        with tmux_pane_keys.hold_gate("") as may:
+            self.assertTrue(may, "no hold named: open, no lock")
+        with tmux_pane_keys.hold_gate(self.hold) as may:
+            self.assertTrue(may)
+            with tmux_pane_keys.hold_gate(self.hold) as second:
+                self.assertFalse(second, "the lock is another descriptor's")
+        blocker = Path(self.tmp.name) / "a-file"
+        blocker.write_text("")
+        with tmux_pane_keys.hold_gate(str(blocker / "hold")) as may:
+            self.assertFalse(may)
+        core_input_hold.set_hold(self.hold)
+        with mock.patch.dict(os.environ, {tmux_pane_keys.HOLD_ENV: self.hold}), \
+                mock.patch.object(tmux_pane_keys, "_run_guarded", side_effect=AssertionError("sent")):
+            self.assertEqual(tmux_pane_keys.run_guarded(self.sock, ["-t", "x", "--", "Enter"]),
+                             tmux_pane_keys.WITHHELD)
+
     def test_a_sender_with_no_hold_named_is_unchanged(self):
         core_input_hold.set_hold(self.hold)
         r = self.send("Enter", hold=False)

@@ -300,6 +300,19 @@ class HostSeams(unittest.TestCase):
         self.assertEqual(sends, [False], "the tick reached the sender, which withheld")
         self.assertEqual(sig["state"], "blocked-human", "and the tick still wrote its state")
 
+    def test_a_tap_another_monitor_took_inside_the_gate_is_skipped(self):
+        import contextlib
+        import recovery_actions
+        step, tap, ran = self._taps(lambda: 1)
+
+        @contextlib.contextmanager
+        def taken_meanwhile():
+            tap.unlink()
+            yield True
+        target = recovery_actions.Target(pathlib.Path(self.tmp.name), "/tmp/x.sock", "sutando-core")
+        self.assertEqual(recovery_actions.run_pending(object(), target, admit=taken_meanwhile), [])
+        self.assertEqual(ran, [])
+
     def test_a_tap_is_not_claimed_when_the_lock_cannot_be_opened(self):
         self.tick("--hold-file", self._unlockable())
         step, tap, ran = self._taps(lambda: 1)
