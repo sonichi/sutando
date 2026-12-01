@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -338,45 +339,67 @@ TAP_TIMEOUT_S = 120
 def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Path = _REPO,
         run=subprocess.run, log=None) -> str:
     """The owner's tap on a card, acted on in code while the core cannot answer: a forged or stale click is
-    refused in the card's fixed words, and an account card's command runs its handler. ANSWERED, or ''
-    (not a tap, the core can answer, or a tap that is the core's: plain words, another card's command)."""
+    refused in the card's fixed words, and an account card's command runs its handler once, under a claim
+    (card_tap_outcome). ANSWERED; HELD when its answer or its outcome record was not written (never the
+    core's: the watcher's retry answers it from the record); '' when the core takes it (not a tap, the core
+    can answer, plain words, another card's command, or a handler that never started)."""
     import agent_card
+    import card_tap_outcome as outcome
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     headers, said = agent_card.reply_words(text)
-    if not agent_card.click_tagged(headers) or not core_waits(workspace):
+    if not agent_card.click_tagged(headers):
         return ""
-    name = Path(task_file).name
-    try:
-        import pool_provision
-        owner = str(pool_provision.core_lane(workspace, None).get("owner_mxid") or "")
-    except Exception:  # noqa: BLE001 - as the handler reads it: a card that records its lane needs no default
-        owner = ""
-    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace, owner))
+    name, task = Path(task_file).name, Path(task_file).stem
+
+    def reply(line: str) -> str:
+        return ANSWERED if say_in_room(results_dir, name, line) else HELD
+
+    rec = outcome.read(workspace, task)
+    if rec:
+        log(f"{name}: a tap already run here; answered from its record ({rec.get('state')})")
+        return reply(outcome.answer(rec))
+    if not core_waits(workspace):
+        return ""
+    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace))
     if verdict.verdict == agent_card.FORGED:
-        say_in_room(results_dir, name, verdict.say)
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
-        return ANSWERED
+        return reply(verdict.say)
     if verdict.verdict != agent_card.COMMAND or verdict.handler not in TAP_HANDLERS:
+        return ""
+    nonce = outcome.claim(workspace, task)
+    if nonce is None:
+        if outcome.read(workspace, task):
+            return reply(outcome.answer(outcome.read(workspace, task)))
+        log(f"{name}: the tap's claim was not written; nothing ran, the core takes it")
         return ""
     script, verb = verdict.handler.split(" ")
     argv = [sys.executable, str(Path(repo) / script), "--workspace", str(workspace), verb, "--task-file",
             str(task_file)]
     try:
         done = run(argv, capture_output=True, text=True, timeout=TAP_TIMEOUT_S, stdin=subprocess.DEVNULL,
-                   cwd=str(repo))
+                   cwd=str(repo), env={**os.environ, outcome.CLAIM_ENV: nonce})
+    except OSError as exc:      # the handler never started: nothing ran
+        outcome.release(workspace, task, nonce)
+        log(f"{name}: the tap's handler did not start ({type(exc).__name__}); the core takes it")
+        return ""
+    except subprocess.SubprocessError as exc:
+        log(f"{name}: the tap's handler gave no outcome ({type(exc).__name__}); told as unconfirmed, never re-run")
+        return reply(outcome.UNCONFIRMED)
+    try:
         out = json.loads((done.stdout or "").strip().splitlines()[-1])
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
-        log(f"{name}: the tap's handler gave no answer ({type(exc).__name__}); the core takes it")
-        return ""
-    if not isinstance(out, dict):
-        return ""
-    line = str(out.get("say") or out.get("why") or "").strip()
-    if not line and not (out.get("event_id") or out.get("status") in ("posted", "asked")):
-        log(f"{name}: the tap's handler said nothing to answer with; the core takes it")
-        return ""
-    say_in_room(results_dir, name, line or "[no-send]")
+    except (ValueError, IndexError):
+        out = None
+    line = str(out.get("say") or out.get("why") or "").strip() if isinstance(out, dict) else ""
+    if not line and isinstance(out, dict) and (out.get("event_id") or out.get("status") in ("posted", "asked")):
+        line = "[no-send]"
+    if not line:
+        log(f"{name}: the tap's handler gave no answer it could read; told as unconfirmed, never re-run")
+        return reply(outcome.UNCONFIRMED)
+    if not outcome.finish(workspace, task, nonce, line):
+        log(f"{name}: the tap's outcome was not recorded; held, its retry tells it as unconfirmed")
+        return HELD
     log(f"{name}: a tap on the {verdict.command.kind} card acted on while the core waits ({out.get('status')})")
-    return ANSWERED
+    return reply(line)
 
 
 def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = _REPO,
@@ -386,8 +409,9 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
-        if tap(task_file, text, workspace, results_dir, repo, run, log) == ANSWERED:
-            return ANSWERED
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log)
+        if tapped:
+            return tapped
         req = request(text, workspace)
     except Exception as exc:  # noqa: BLE001 - never stand between a task and the core
         log(f"{Path(task_file).name}: not read ({type(exc).__name__}); the core takes it")

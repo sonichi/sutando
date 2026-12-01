@@ -23,6 +23,8 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 import contextlib
+import os
+import subprocess
 import importlib.util
 import io
 import json
@@ -40,7 +42,7 @@ suite = add_suite.suite
 acc, ac = suite.acc, suite.ac
 DM, ROOM, OWNER = suite.DM, suite.ROOM, suite.OWNER
 
-import agent_card, core_limit_hold, issued_cards, task_envelope  # noqa: E401,E402
+import agent_card, card_tap_outcome, core_limit_hold, issued_cards, task_envelope  # noqa: E401,E402
 import core_quota_notice as cqn, switch_card_intercept as sci  # noqa: E401,E402
 
 
@@ -57,7 +59,10 @@ class QuotaCard:
     def inproc(self, argv, **kw):
         """subprocess.run for this checkout's account_card.py: run in this process, on the suite's fakes."""
         self.assertEqual(Path(argv[1]).resolve(), suite.SCRIPT.resolve())
-        rc, out = self.run_(argv[2:])
+        self.handler_runs = getattr(self, "handler_runs", 0) + (argv[4:5] == ["reply"])
+        env = {k: v for k, v in (kw.get("env") or {}).items() if k == card_tap_outcome.CLAIM_ENV}
+        with mock.patch.dict(os.environ, env):
+            rc, out = self.run_(argv[2:])
         return mock.Mock(returncode=rc, stdout=json.dumps(out) + "\n", stderr="")
 
     def tick(self):
@@ -213,10 +218,18 @@ class TapEdges(QuotaCard, suite.SelfRunBase):
         return sci.tap(self.path, self.path.read_text(), self.ws, self.ws / "results", ROOT, log=lambda m: None,
                        run=lambda argv, **kw: mock.Mock(returncode=0, stdout=stdout))
 
-    def test_a_handler_with_no_usable_answer_leaves_the_tap_to_the_core(self):
-        for stdout in ("", "not json\n", "[1]\n", json.dumps({"status": "done"}) + "\n"):
-            self.assertEqual(self.handler_says(stdout), "", stdout)
-            self.assertEqual(self.answer(self.path), "", stdout)
+    def test_a_handler_with_no_usable_answer_is_told_unconfirmed_and_never_handed_back(self):
+        for n, stdout in enumerate(("", "not json\n", "[1]\n", json.dumps({"status": "done"}) + "\n")):
+            self.path = self.tap_task("Use alice@example.com · Acme", self.eid, name=f"task-n{n}")
+            self.assertEqual(self.handler_says(stdout), sci.ANSWERED, stdout)
+            self.assertEqual(self.answer(self.path).strip(), card_tap_outcome.UNCONFIRMED, stdout)
+
+    def test_a_handler_that_never_started_leaves_the_tap_to_the_core(self):
+        def boom(argv, **kw):
+            raise FileNotFoundError(argv[0])
+        got = sci.tap(self.path, self.path.read_text(), self.ws, self.ws / "results", ROOT, run=boom, log=lambda m: None)
+        self.assertEqual(got, "")
+        self.assertEqual(card_tap_outcome.read(self.ws, self.path.stem), {})
 
     def test_a_handler_that_posted_its_answer_is_not_answered_twice(self):
         self.assertEqual(self.handler_says(json.dumps({"status": "asked", "event_id": "$x"}) + "\n"), sci.ANSWERED)
@@ -238,6 +251,159 @@ class TapEdges(QuotaCard, suite.SelfRunBase):
         self.assertFalse(core_limit_hold._taps_own_card(suite.task("retry now"), self.ws, hold))
         with mock.patch.object(agent_card, "reply_words", side_effect=ValueError):
             self.assertFalse(core_limit_hold._taps_own_card(self.path.read_text(), self.ws, hold))
+
+
+class TapOutcome(QuotaCard, suite.SelfRunBase):
+    """A tap the watcher ran is never run again, whoever reaches the task next; an outcome it could not
+    record or tell keeps the task with the watcher."""
+
+    def setUp(self):
+        super().setUp()
+        self.both_saved()
+        self.quota_setup()
+        _, self.eid = self.quota_card()
+        self.path = self.tap_task("Use alice@example.com · Acme", self.eid)
+
+    def watcher(self, run=None):
+        return sci.intercept(self.path, self.ws, self.ws / "results", ROOT, run=run or self.inproc, log=lambda m: None)
+
+    def core_runs_it(self):
+        """The core once it is back: the click check, then the handler it names, as CLAUDE.md says."""
+        self.assertEqual(self.click(self.path)["status"], agent_card.COMMAND)
+        return self.run_(["reply", "--task-file", str(self.path)])[1]
+
+    def switches(self):
+        return [line for line in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()
+                if '"switched"' in line]
+
+    def test_a_handled_tap_whose_output_is_lost_is_told_unconfirmed_and_never_run_again(self):
+        def lost(argv, **kw):
+            self.inproc(argv, **kw)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        self.assertEqual(self.watcher(lost), sci.ANSWERED)
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        self.assertEqual(self.answer(self.path).strip(), card_tap_outcome.UNCONFIRMED)
+        (self.ws / "results" / self.path.name).unlink()
+        self.assertEqual(self.watcher(), sci.ANSWERED)              # the watcher's retry: from the record
+        self.assertEqual(self.handler_runs, 1)
+        self.assertEqual(self.core_runs_it()["say"], card_tap_outcome.UNCONFIRMED)
+        self.assertEqual(len(self.switches()), 1)
+
+    def test_a_handler_timeout_after_the_switch_started_is_never_replayed_by_the_core(self):
+        def slow(argv, **kw):
+            self.inproc(argv, **kw)
+            raise subprocess.TimeoutExpired(argv, sci.TAP_TIMEOUT_S)
+        self.assertEqual(self.watcher(slow), sci.ANSWERED)
+        self.assertEqual(self.answer(self.path).strip(), card_tap_outcome.UNCONFIRMED)
+        self.sign_in(suite.ACCT_B, suite.OAUTH_B)                   # the core went back to B meanwhile
+        out = self.core_runs_it()
+        self.assertEqual((out["status"], out["say"]), ("say", card_tap_outcome.UNCONFIRMED))
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+        self.assertEqual(len(self.switches()), 1)
+
+    def test_a_failed_receipt_write_holds_the_task_and_never_marks_it_answered(self):
+        with mock.patch.object(card_tap_outcome, "finish", return_value=False):
+            self.assertEqual(self.watcher(), sci.HELD)
+        self.assertEqual(self.answer(self.path), "")
+        self.assertEqual(self.watcher(), sci.ANSWERED)              # the held retry: unconfirmed, not re-run
+        self.assertEqual(self.answer(self.path).strip(), card_tap_outcome.UNCONFIRMED)
+        self.assertEqual(self.handler_runs, 1)
+        self.assertEqual(len(self.switches()), 1)
+
+    def test_a_failed_reply_write_holds_the_task_and_its_retry_tells_the_recorded_outcome(self):
+        with mock.patch.object(sci, "say_in_room", return_value=False):
+            self.assertEqual(self.watcher(), sci.HELD)
+        self.assertEqual(self.watcher(), sci.ANSWERED)
+        self.assertIn("alice@example.com", self.answer(self.path))
+        self.assertEqual(self.handler_runs, 1)
+
+    def test_a_claim_that_cannot_be_written_runs_nothing_and_leaves_the_tap_to_the_core(self):
+        with mock.patch("local_record.create_text_whole", side_effect=OSError):
+            self.assertEqual(self.watcher(), "")
+        self.assertEqual(getattr(self, "handler_runs", 0), 0)
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+        self.assertIn("alice@example.com", self.core_runs_it()["say"])
+
+    def test_a_record_that_cannot_be_read_counts_as_unconfirmed(self):
+        folder = self.ws.joinpath(*card_tap_outcome.DIR)
+        folder.mkdir(parents=True)
+        (folder / (self.path.stem + ".json")).write_text("{")
+        self.assertEqual(self.core_runs_it()["say"], card_tap_outcome.UNCONFIRMED)
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+
+
+class OutcomeRecord(unittest.TestCase):
+    """card_tap_outcome on its own: names, claims, a lost race, write failures and old records."""
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+
+    def test_a_name_that_is_no_task_id_is_never_a_path(self):
+        self.assertEqual(card_tap_outcome.read(self.ws, "../x"), {})
+        self.assertIsNone(card_tap_outcome.claim(self.ws, "../x"))
+        self.assertFalse(card_tap_outcome.finish(self.ws, "../x", "n", "line"))
+        card_tap_outcome.release(self.ws, "../x", "n")
+
+    def test_one_claim_per_task_and_only_its_nonce_records_or_releases_it(self):
+        nonce = card_tap_outcome.claim(self.ws, "task-a")
+        self.assertIsNone(card_tap_outcome.claim(self.ws, "task-a"))
+        self.assertFalse(card_tap_outcome.finish(self.ws, "task-a", "other", "line"))
+        card_tap_outcome.release(self.ws, "task-a", "other")
+        self.assertEqual(card_tap_outcome.read(self.ws, "task-a")["state"], card_tap_outcome.STARTED)
+        with mock.patch("local_record.write_whole", side_effect=OSError):
+            self.assertFalse(card_tap_outcome.finish(self.ws, "task-a", nonce, "line"))
+        self.assertTrue(card_tap_outcome.finish(self.ws, "task-a", nonce, "Switched."))
+        self.assertEqual(card_tap_outcome.answer(card_tap_outcome.read(self.ws, "task-a")), "Switched.")
+        with mock.patch.dict(os.environ, {card_tap_outcome.CLAIM_ENV: nonce}):
+            self.assertIsNone(card_tap_outcome.owned_elsewhere(self.ws, "task-a"))
+        self.assertEqual(card_tap_outcome.owned_elsewhere(self.ws, "task-a"), "Switched.")
+        card_tap_outcome.release(self.ws, "task-a", nonce)
+        self.assertEqual(card_tap_outcome.read(self.ws, "task-a"), {})
+        with mock.patch.object(Path, "unlink", side_effect=OSError):
+            card_tap_outcome.release(self.ws, "task-a", nonce)
+
+    def test_a_record_that_is_not_an_object_is_a_claim_and_old_ones_are_pruned(self):
+        folder = self.ws.joinpath(*card_tap_outcome.DIR)
+        folder.mkdir(parents=True)
+        (folder / "task-b.json").write_text("[1]")
+        self.assertEqual(card_tap_outcome.read(self.ws, "task-b"), {"state": card_tap_outcome.STARTED})
+        os.utime(folder / "task-b.json", (1, 1))
+        card_tap_outcome.claim(self.ws, "task-c")
+        self.assertFalse((folder / "task-b.json").exists())
+        with mock.patch.object(Path, "glob", side_effect=OSError):
+            card_tap_outcome._prune(folder, 0)
+
+
+class TapRace(QuotaCard, suite.SelfRunBase):
+    def setUp(self):
+        super().setUp()
+        self.both_saved()
+        self.quota_setup()
+        _, self.eid = self.quota_card()
+
+    def test_a_claim_lost_to_another_run_answers_from_its_record(self):
+        path = self.tap_task("Use alice@example.com · Acme", self.eid)
+        real = card_tap_outcome.read
+        calls = []
+
+        def first_empty(ws, task):
+            calls.append(task)
+            return {} if len(calls) == 1 else real(ws, task)
+        card_tap_outcome.claim(self.ws, path.stem)
+        with mock.patch.object(card_tap_outcome, "read", first_empty):
+            got = sci.tap(path, path.read_text(), self.ws, self.ws / "results", ROOT, run=self.inproc,
+                          log=lambda m: None)
+        self.assertEqual(got, sci.ANSWERED)
+        self.assertEqual(self.answer(path).strip(), card_tap_outcome.UNCONFIRMED)
+        self.assertEqual(getattr(self, "handler_runs", 0), 0)
+
+    def test_a_typed_message_is_no_tap(self):
+        path = self.ws / "tasks" / "task-typed.txt"
+        path.write_text(suite.task("hello"))
+        self.assertEqual(sci.tap(path, path.read_text(), self.ws, self.ws / "results", ROOT, log=lambda m: None), "")
 
 
 if __name__ == "__main__":

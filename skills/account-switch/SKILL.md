@@ -205,7 +205,10 @@ resent one starts no second switch), and each tap's outcome is one line in the o
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
 on a self-run Claude core (above). While the core cannot answer (out of usage, signed out, held at a limit),
 the task watcher acts on a tap itself (`src/switch_card_intercept.py`), the quota card's Retry goes to the
-limit hold, and a tap is never answered with a new card, which would replace the one tapped.
+limit hold, and a tap is never answered with a new card, which would replace the one tapped. The watcher
+claims such a tap before it runs the handler (`src/card_tap_outcome.py`): whoever reaches the task later, the
+watcher's retry or the core, answers from that record and never runs the tap again; an outcome that was never
+read (a timeout, lost output) is told as unconfirmed.
 
 A "Use" tap answers at once ("Switching the core to X. It restarts once this turn has finished…") and
 starts `account_card.py switch` detached, in its own session, because the core restarts. `switch`:
