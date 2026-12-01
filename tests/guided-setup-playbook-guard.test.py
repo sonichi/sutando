@@ -112,6 +112,10 @@ check("the headerless path has no state-only fallback",
       bool(headerless) and "`welcome_event_id`" in headerless.group(1)
       and "act only when `lead.state` is `pending`" not in headerless.group(1)
       and "`state` is `pending` or `in_progress`" not in headerless.group(1))
+check("the headerless path says go on exactly once",
+      bool(headerless) and headerless.group(1).lower().count("go on") == 1)
+check("the header path says go on exactly once",
+      bool(welcome) and welcome.group(1).lower().count("go on") == 1)
 
 # 2. Each such task still reaches the playbook, so the rule above is what stops it.
 check("onboarding.step resolves to guided-setup",
