@@ -1562,6 +1562,28 @@ case "$(cat "$(ls "$T_A/results"/proactive-*.txt | sort | tail -n 1)")" in *"alr
   echo "  OK: the alert says the edit was not synced"; pass=$((pass+1)) ;;
   *) echo "  FAIL: alert wording"; fail=$((fail+1)) ;; esac
 
+
+echo
+echo "==== Test 73: when the credential guard cannot clean up, nothing is committed or pushed (#5107) ===="
+_two_hosts t73 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+mkdir -p "$T_ROOT/fail" "$T_ROOT/noop"
+# fail: rm and reset on the credential path exit 1. noop: they exit 0 and do nothing.
+for _k in fail noop; do
+  if [ "$_k" = fail ]; then _rc=1; else _rc=0; fi
+  printf '#!/bin/sh\ncase "$1" in rm|reset) for a in "$@"; do case "$a" in *credentials.json) exit %s ;; esac; done ;; esac\nexec "%s" "$@"\n' \
+    "$_rc" "$(type -P git)" > "$T_ROOT/$_k/git"; chmod +x "$T_ROOT/$_k/git"
+done
+echo '{"k":1}' > "$T_A/notes/credentials.json"
+t73_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
+for _k in fail noop; do for _m in --push-only --default; do
+  t73_rc=0; env "${t_a[@]}" PATH="$T_ROOT/$_k:$PATH" bash "$SYNC" --vault-url "$T_VAULT" "$_m" >/dev/null 2>&1 || t73_rc=$?
+  assert_eq "$_k cleanup, $_m: the run fails" "nonzero" "$([ "$t73_rc" -ne 0 ] && echo nonzero || echo zero)"
+  assert_eq "$_k cleanup, $_m: no commit holds the file" "" "$(git -C "$T_A" log --all --format=%H -- notes/credentials.json)"
+  assert_eq "$_k cleanup, $_m: nothing is pushed" "$t73_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+  git -C "$T_A" reset -q
+done; done
+
 # ============================================================================
 echo
 echo "===================="

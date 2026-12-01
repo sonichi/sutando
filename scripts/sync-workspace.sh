@@ -842,38 +842,47 @@ _credential_shaped_path() {
 _alert_secret_once() {
     local _seen _msg
     _seen="$(git rev-parse --git-dir)/sutando-secret-alerted"
-    grep -Fxq -- "$1" "$_seen" 2>/dev/null && return 0
+    grep -Fxq -- "${2:-new} $1" "$_seen" 2>/dev/null && return 0
     if [ "${2:-}" = "tracked" ]; then
         _msg="'$1' looks like a credential and is already in the vault; your edit was not synced. Remove it from the vault deliberately (see docs/workspace-sync.md), or add it to vault.sync.exclude."
     else
         _msg="Workspace backup is keeping '$1' out of the vault: it looks like a credential file. It stays on disk. To stop this alert for good, move it out of the workspace or add it to vault.sync.exclude."
     fi
-    _alert_owner "$_msg" && printf '%s\n' "$1" >> "$_seen"
+    _alert_owner "$_msg" && printf '%s\n' "${2:-new} $1" >> "$_seen"
     return 0
 }
 
+# Fails when it cannot scan or clean up, or a credential-shaped change is still staged after.
 _refuse_staged_secrets() {
-    local _secret_hits=0 _sf
+    local _secret_hits=0 _sf _list
+    _list="$(git rev-parse --git-dir)/sutando-secret-scan"
+    git diff --cached --name-only --diff-filter=AMT -z > "$_list" || return 1
     while IFS= read -r -d '' _sf; do
         if _credential_shaped_path "$_sf"; then
             # A file the vault already has keeps its committed version: untracking it would
             # commit a deletion that removes the peers' working copies.
             if git cat-file -e "HEAD:$_sf" 2>/dev/null; then
-                git reset -q HEAD -- ":(literal)$_sf" 2>/dev/null || true
+                git reset -q HEAD -- ":(literal)$_sf" 2>/dev/null || return 1
                 color_warn "sync-workspace: SECRET-GUARD kept the vault's version of '$_sf' (credential-shaped path); the edit stays on disk, unsynced"
                 _alert_secret_once "$_sf" tracked
             else
-                git rm -q --cached -- ":(literal)$_sf" 2>/dev/null || git reset -q HEAD -- ":(literal)$_sf" 2>/dev/null || true
+                git rm -q --cached -- ":(literal)$_sf" 2>/dev/null || git reset -q HEAD -- ":(literal)$_sf" 2>/dev/null || return 1
                 color_warn "sync-workspace: SECRET-GUARD refused '$_sf' (credential-shaped path) — kept on disk, never synced"
                 _alert_secret_once "$_sf"
             fi
             _secret_hits=$((_secret_hits + 1))
         fi
-    done < <(git diff --cached --name-only --diff-filter=AMT -z)
+    done < "$_list"
     # --diff-filter=AMT is LOAD-BEARING (T: a file turned into a symlink is a new write): a staged DELETION of a secret is the
     # carrier-set untrack doing its job — on first live run the unfiltered
     # loop matched those D entries and its reset fallback RESTORED the .env
     # files to the index, silently undoing the heal (caught 2026-06-11).
+    git diff --cached --name-only --diff-filter=AMT -z > "$_list" || return 1
+    while IFS= read -r -d '' _sf; do
+        _credential_shaped_path "$_sf" || continue
+        log "_refuse_staged_secrets: '$_sf' is still staged after cleanup"
+        return 1
+    done < "$_list"
     [ "$_secret_hits" -gt 0 ] && log "_refuse_staged_secrets: refused $_secret_hits credential-shaped file(s)"
     return 0
 }
@@ -1263,7 +1272,7 @@ _init_impl() {
     local _stage_rc=0
     _stage_carrier -A 2>/dev/null || _stage_rc=$?
     [ "$_stage_rc" -ne 2 ] || die "init: size scan failed, nothing committed; see $LOG"
-    _refuse_staged_secrets
+    _refuse_staged_secrets || die "init: the credential guard failed, nothing committed; see $LOG"
     # First-init must push a host branch to the vault even on an empty
     # workspace (no carrier-set files yet). The pre-(6) layout had an
     # in-tree .gitignore that always staged a non-empty index; with rules
@@ -1542,7 +1551,7 @@ _commit_local_pre_pull() {
     local _stage_rc=0
     _stage_carrier --ignore-removal 2>/dev/null || _stage_rc=$?
     [ "$_stage_rc" -ne 2 ] || return 1
-    _refuse_staged_secrets
+    _refuse_staged_secrets || { color_warn "sync-workspace: the credential guard failed, so nothing was committed before the pull; see $LOG"; return 1; }
     if ! git diff --cached --quiet 2>/dev/null; then
         git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}" \
             && log "_pull_only_impl: committed local edits before the pull (a refused pull now resets to a commit that holds them)"
@@ -1669,7 +1678,7 @@ _pull_only_impl() {
     # A refused pull resets to pre_pull_sha, so local edits must already be IN
     # it; deletions stay unstaged for the push-side tripwire to count.
     # A pull without that commit could reset uncommitted edits away.
-    _commit_local_pre_pull || { log "_pull_only_impl: skipped the pull (size scan failed)"; return 1; }
+    _commit_local_pre_pull || { log "_pull_only_impl: skipped the pull (a staging guard failed)"; return 1; }
 
     # Pro #1445 review fix #2: snapshot pre-pull state for the mass-deletion
     # tripwire on the pull side. The push-side tripwire only catches staged
@@ -2051,7 +2060,11 @@ _push_only_impl() {
         _record_push_result fail
         return 1
     fi
-    _refuse_staged_secrets
+    if ! _refuse_staged_secrets; then
+        color_warn "sync-workspace: the credential guard failed, so nothing was committed or pushed; see $LOG"
+        _record_push_result fail
+        return 1
+    fi
     if ! _refuse_foreign_host_deletions; then
         return 1
     fi
