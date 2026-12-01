@@ -131,7 +131,20 @@ It rebuilds the unpushed work as one new commit on top of what the vault already
 - The new commit is built before anything in the workspace changes. If a run stops part way, run it again to finish; until then a normal sync refuses to run.
 - It stops and changes nothing when something is staged but not committed, when one of this host's changes does not apply cleanly to the vault's version, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
 
-Known limit: After `--recover-oversize`, a deletion of a peer-created file made while stuck may be undone by the next pull (the file reappears; nothing is lost). Tracked in [#6993](https://github.com/sonichi/sutando/issues/6993). If that happens, delete the file again.
+**When recovery stops on a credential file.** Recovery publishes commits that never reached the vault, so it checks every file it would add or change. If one is credential-shaped (`.env`, `credentials*.json`, `token.json` and similar), it stops, changes nothing, and names the file. Untrack it (it stays on disk), commit, and run recovery again:
+
+```bash
+git -C <workspace> rm -q --cached -- <file> && git -C <workspace> commit -qm 'untrack credentials'
+```
+
+**When recovery stops on files another host created.** If this host edited or deleted a file that another host created while the vault was stuck, or one of its changes conflicts with the vault's version, replaying that change could hide the other host's later edits. So recovery stops, changes nothing, and names those files (in the terminal and in an alert). To continue:
+
+```bash
+bash <repo>/scripts/sync-workspace.sh --recover-oversize --set-aside
+bash <repo>/scripts/sync-workspace.sh
+```
+
+The first command recovers as usual, but it leaves the named files out. It copies this host's versions of them to `<workspace>/.git/sutando-set-aside/` and removes them from disk. The normal sync then brings back the other host's current versions, including its later edits. Then redo this host's changes to those files by hand, from the copies: edit them again, or delete them again.
 
 The old commits stay in `git reflog`. The check can also flag a file that was pushed long ago, deleted, and then re-added in an unpushed commit; `--recover-oversize` handles that the same way.
 

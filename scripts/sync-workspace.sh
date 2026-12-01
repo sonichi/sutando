@@ -824,24 +824,29 @@ _enforce_carrier_set_pre() {
 # depth; the exclude file is config, this is policy). File-level refusal,
 # not run-level: dying here would wedge every future tick behind one bad
 # path — silent staleness, the exact failure mode sync exists to prevent.
+_credential_shaped_path() {
+    case "$1" in
+        # NB: deliberately NOT a bare `*token*.json` — that matched
+        # design-tokens-starter.json (a UI template) on first live run.
+        # Credential-shaped means: .env family, credentials*.json, and
+        # files whose basename is exactly token.json / *_token.json /
+        # *-token.json (cloud-auth.json style lives under state/auth/,
+        # which is never tracked to begin with).
+        .env|*/.env|.env.*|*/.env.*|*credentials*.json|token.json|*/token.json|*_token.json|*-token.json) return 0 ;;
+    esac
+    return 1
+}
+
 _refuse_staged_secrets() {
     local _secret_hits=0 _sf
     while IFS= read -r -d '' _sf; do
-        case "$_sf" in
-            # NB: deliberately NOT a bare `*token*.json` — that matched
-            # design-tokens-starter.json (a UI template) on first live run.
-            # Credential-shaped means: .env family, credentials*.json, and
-            # files whose basename is exactly token.json / *_token.json /
-            # *-token.json (cloud-auth.json style lives under state/auth/,
-            # which is never tracked to begin with).
-            .env|*/.env|.env.*|*/.env.*|*credentials*.json|token.json|*/token.json|*_token.json|*-token.json)
-                # rm --cached works for both newly-added and tracked files;
-                # reset is the fallback for an added-but-never-committed path.
-                git rm -q --cached -- "$_sf" 2>/dev/null || git reset -q HEAD -- "$_sf" 2>/dev/null || true
-                color_warn "sync-workspace: SECRET-GUARD refused '$_sf' (credential-shaped path) — kept on disk, never synced"
-                _secret_hits=$((_secret_hits + 1))
-                ;;
-        esac
+        if _credential_shaped_path "$_sf"; then
+            # rm --cached works for both newly-added and tracked files;
+            # reset is the fallback for an added-but-never-committed path.
+            git rm -q --cached -- "$_sf" 2>/dev/null || git reset -q HEAD -- "$_sf" 2>/dev/null || true
+            color_warn "sync-workspace: SECRET-GUARD refused '$_sf' (credential-shaped path) — kept on disk, never synced"
+            _secret_hits=$((_secret_hits + 1))
+        fi
     done < <(git diff --cached --name-only --diff-filter=AM -z)
     # --diff-filter=AM is LOAD-BEARING: a staged DELETION of a secret is the
     # carrier-set untrack doing its job — on first live run the unfiltered
@@ -1756,6 +1761,15 @@ _pull_only_impl() {
 
 _recover_dir() { echo "$WORKSPACE_DIR/.git/sutando-recover"; }
 
+# Stops recovery, changing nothing; $1 lists the paths, $2 says why. Alerts the owner with
+# the documented way through (--set-aside).
+_recover_refuse() {
+    local _names
+    _names="$(paste -sd ',' "$1" | sed 's/,/, /g')"
+    _alert_owner "Workspace backup recovery stopped, nothing changed: $2 ($_names). To continue, run: bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --recover-oversize --set-aside. It copies this host's versions of those files to $(printf '%q' "$WORKSPACE_DIR/.git/sutando-set-aside"); the next sync brings back the other host's versions, and you redo your changes to them by hand." || true
+    die "recover-oversize: stopped, nothing changed: $2 ($_names); see the alert above"
+}
+
 # An unfinished rebuild leaves HEAD on the vault tip without this host's changes; a normal
 # sync would commit the half-built state as if it were complete.
 _assert_no_pending_recovery() {
@@ -1765,7 +1779,11 @@ _assert_no_pending_recovery() {
 
 cmd_recover_oversize() {
     acquire_lock
-    _recover_oversize_impl
+    case "${1:-}" in
+        '') _recover_oversize_impl ;;
+        --set-aside) _recover_oversize_impl 1 ;;
+        *) die "recover-oversize: unknown option '$1' (only --set-aside)" ;;
+    esac
 }
 
 # Owner-run fix for a stuck vault. Replays this host's own unpushed commits, oldest first,
@@ -1780,7 +1798,8 @@ _recover_oversize_impl() {
         echo "DRY-RUN: would rebuild unpushed commits without files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB, then push" >&2
         return 0
     fi
-    local _seg _out _tip _n _d _old _c _p _host _max _empty _parent _tree _new _resume _sz _ex=()
+    local _seg _out _tip _n _d _old _c _p _st _host _max _empty _parent _tree _new _resume _sz _ex=()
+    local _set_aside="${1:-}" _aside="$WORKSPACE_DIR/.git/sutando-set-aside"
     _seg="$(_host_ws_segment)"
     _d="$(_recover_dir)"
     _max="$(_max_file_bytes)"
@@ -1790,6 +1809,7 @@ _recover_oversize_impl() {
         git cat-file -e "${_old}^{commit}" 2>/dev/null \
             || die "recover-oversize: an earlier run recorded commit '$_old', which is gone; fix by hand, then remove $_d"
         color_warn "sync-workspace: finishing an earlier --recover-oversize run (from $_old)"
+        [ -f "$_d/set-aside" ] && _set_aside=1
     else
         git rev-parse -q --verify HEAD >/dev/null || { echo "sync-workspace: nothing to recover (no commit yet)"; return 0; }
         _old="$(git rev-parse HEAD)"
@@ -1818,33 +1838,59 @@ _recover_oversize_impl() {
     export GIT_INDEX_FILE="$_d.build/index"
     if [ -n "$_tip" ]; then git read-tree "$_tip"; else git read-tree --empty; fi \
         || die "recover-oversize: cannot read the vault tip; nothing changed"
-    : > "$_d.build/left-out"
+    : > "$_d.build/left-out"; : > "$_d.build/own"; : > "$_d.build/added"; : > "$_d.build/peer-files"
     while IFS= read -r _c; do
         [ -z "$(git for-each-ref --contains "$_c" --count=1 refs/remotes/origin/)" ] || continue
-        # Left out for good: blobs over the cap, and SQLite files the vault never had.
-        while IFS= read -r -d '' _p; do
-            _sz="$(git cat-file -s "$_c:$_p" 2>/dev/null || echo 0)"
-            if [ "$_sz" -gt "$_max" ] || { _refused_sqlite_path "$_p" && ! { [ -n "$_tip" ] && git cat-file -e "$_tip:$_p" 2>/dev/null; }; }; then
-                _ex+=(":(exclude,literal)$_p"); printf '%s\n' "$_p" >> "$_d.build/left-out"
-            fi
-        done < <(git diff-tree -r --root --no-renames --no-commit-id --name-only -z "$_c")
-        _parent="$(git rev-parse -q --verify "$_c^" || echo "$_empty")"
-        git diff --binary --full-index --no-renames "$_parent" "$_c" -- . ${_ex[@]+"${_ex[@]}"} > "$_d.build/patch" \
-            || die "recover-oversize: cannot read commit $_c; nothing changed"
-        [ -s "$_d.build/patch" ] || continue
-        # A file a merged peer commit created is not in the vault tip; seed the version this
-        # commit started from so its edit or deletion has something to apply to.
-        while IFS= read -r -d '' _p; do
-            grep -Fxq -- "$_p" "$_d.build/left-out" && continue
-            git ls-files --error-unmatch -- ":(literal)$_p" >/dev/null 2>&1 && continue
-            _sz="$(git ls-tree "$_parent" -- "$_p" | awk -F '\t' 'NR==1{print $1}')"
-            [ -n "$_sz" ] || continue
-            git update-index --add --cacheinfo "$(echo "$_sz" | awk '{print $1","$3}'),$_p" \
-                || die "recover-oversize: cannot seed '$_p'; nothing changed"
-        done < <(git diff-tree -r --no-renames --no-commit-id --name-only --diff-filter=MD -z "$_c")
-        git apply --cached --3way "$_d.build/patch" >> "$LOG" 2>&1 \
-            || die "recover-oversize: this host's commit $_c does not apply cleanly to the vault's version; nothing changed. Resolve it by hand (see $LOG)"
+        echo "$_c" >> "$_d.build/own"
+        # A file this host changed that neither the vault tip nor its own earlier commits have
+        # came in from a peer while stuck; replaying the change would drop the peer's history.
+        while IFS= read -r -d '' _st && IFS= read -r -d '' _p; do
+            case "$_st" in
+                A) printf '%s\n' "$_p" >> "$_d.build/added" ;;
+                *) grep -Fxq -- "$_p" "$_d.build/added" && continue
+                   [ -n "$_tip" ] && git cat-file -e "$_tip:$_p" 2>/dev/null && continue
+                   grep -Fxq -- "$_p" "$_d.build/peer-files" || printf '%s\n' "$_p" >> "$_d.build/peer-files" ;;
+            esac
+        done < <(git diff-tree -r --root --no-renames --no-commit-id --name-status -z "$_c")
     done < "$_d.build/commits"
+    [ ! -s "$_d.build/peer-files" ] || [ "$_set_aside" = "1" ] \
+        || _recover_refuse "$_d.build/peer-files" "this host changed files another host created while the vault was stuck"
+    # Replay. With --set-aside, a path whose change conflicts joins the set-aside list and the
+    # replay starts over; without it, recovery stops and names the paths.
+    local _try=0
+    while :; do
+        _try=$((_try + 1)); _ex=(); : > "$_d.build/left-out"; : > "$_d.build/conflicts"
+        while IFS= read -r _p; do
+            _ex+=(":(exclude,literal)$_p"); printf '%s\n' "$_p" >> "$_d.build/left-out"
+        done < "$_d.build/peer-files"
+        if [ -n "$_tip" ]; then git read-tree "$_tip"; else git read-tree --empty; fi \
+            || die "recover-oversize: cannot read the vault tip; nothing changed"
+        while IFS= read -r _c; do
+            # Left out for good: blobs over the cap, and SQLite files the vault never had.
+            while IFS= read -r -d '' _p; do
+                _sz="$(git cat-file -s "$_c:$_p" 2>/dev/null || echo 0)"
+                if [ "$_sz" -gt "$_max" ] || { _refused_sqlite_path "$_p" && ! { [ -n "$_tip" ] && git cat-file -e "$_tip:$_p" 2>/dev/null; }; }; then
+                    _ex+=(":(exclude,literal)$_p"); printf '%s\n' "$_p" >> "$_d.build/left-out"
+                fi
+            done < <(git diff-tree -r --root --no-renames --no-commit-id --name-only -z "$_c")
+            _parent="$(git rev-parse -q --verify "$_c^" || echo "$_empty")"
+            git diff --binary --full-index --no-renames "$_parent" "$_c" -- . ${_ex[@]+"${_ex[@]}"} > "$_d.build/patch" \
+                || die "recover-oversize: cannot read commit $_c; nothing changed"
+            [ -s "$_d.build/patch" ] || continue
+            git apply --cached --3way "$_d.build/patch" >> "$LOG" 2>&1 && continue
+            git ls-files -u | cut -f 2- | sort -u > "$_d.build/conflicts"
+            [ -s "$_d.build/conflicts" ] \
+                || git diff --name-only --no-renames "$_parent" "$_c" -- . ${_ex[@]+"${_ex[@]}"} > "$_d.build/conflicts"
+            break
+        done < "$_d.build/own"
+        [ -s "$_d.build/conflicts" ] || break
+        if [ "$_set_aside" != "1" ] || [ "$_try" -gt 20 ]; then
+            _recover_refuse "$_d.build/conflicts" "this host's changes to these files conflict with the vault's version"
+        fi
+        while IFS= read -r _p; do
+            grep -Fxq -- "$_p" "$_d.build/peer-files" || printf '%s\n' "$_p" >> "$_d.build/peer-files"
+        done < "$_d.build/conflicts"
+    done
     _tree="$(git write-tree)" || die "recover-oversize: the rebuilt tree has conflicts; nothing changed"
     unset GIT_INDEX_FILE
     if [ -n "$_tip" ] && [ "$_tree" = "$(git rev-parse "$_tip^{tree}")" ]; then
@@ -1852,6 +1898,16 @@ _recover_oversize_impl() {
     else
         _new="$(git commit-tree "$_tree" ${_tip:+-p "$_tip"} -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR} (rebuilt without files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB)")" \
             || die "recover-oversize: cannot write the rebuilt commit; nothing changed"
+    fi
+    # Recovery publishes commits that never reached the vault, so check everything it adds or
+    # changes against the vault tip, not only what is staged.
+    git diff --name-only --no-renames --diff-filter=AM -z "${_tip:-$_empty}" "$_new" \
+        | while IFS= read -r -d '' _p; do if _credential_shaped_path "$_p"; then printf '%s\n' "$_p"; fi; done > "$_d.build/secrets" \
+        || die "recover-oversize: cannot check the rebuilt commit for credentials; nothing changed"
+    if [ -s "$_d.build/secrets" ]; then
+        _p="$(paste -sd ',' "$_d.build/secrets" | sed 's/,/, /g')"
+        _alert_owner "Workspace backup recovery stopped, nothing changed: this host's unpushed commits hold credential-shaped files ($_p), and recovery would publish them. Untrack them (they stay on disk) and commit, then run recovery again: git -C $(printf '%q' "$WORKSPACE_DIR") rm -q --cached -- <file> && git -C $(printf '%q' "$WORKSPACE_DIR") commit -qm 'untrack credentials'" || true
+        die "recover-oversize: stopped, nothing changed: the rebuilt commit would publish credential-shaped files ($_p); see the alert above"
     fi
     # Same rule as the push guard: this host never deletes another host's subtree.
     _host="$(_host)"
@@ -1862,13 +1918,27 @@ _recover_oversize_impl() {
     fi
     # Nothing has changed up to here. From now on, a stop is finished by running this again.
     if [ ! -f "$_d/old" ]; then
-        { mkdir -p "$_d" && echo "$_old" > "$_d/old.tmp" && mv "$_d/old.tmp" "$_d/old"; } \
+        { mkdir -p "$_d" && { [ "$_set_aside" != "1" ] || : > "$_d/set-aside"; } \
+            && echo "$_old" > "$_d/old.tmp" && mv "$_d/old.tmp" "$_d/old"; } \
             || die "recover-oversize: cannot record $_old; nothing changed"
     fi
     _resume="run --recover-oversize again to finish (the old commit is $_old)"
     # A file still as the old commit had it now matches the rebuilt one; a file edited since,
     # one left out, or a big file the old commit held stays as it is on disk.
     while IFS= read -r -d '' _p; do
+        # A set-aside file keeps this host's copy under .git, then waits for the peer's version.
+        if grep -Fxq -- "$_p" "$_d.build/peer-files"; then
+            if [ -e "$_p" ] && ! [ -e "$_aside/$_p" ]; then
+                { mkdir -p "$(dirname "$_aside/$_p")" && cp -p "$_p" "$_aside/$_p"; } \
+                    || die "recover-oversize: could not set aside '$_p'; $_resume"
+            fi
+            if git cat-file -e "$_new:$_p" 2>/dev/null; then
+                git checkout -q "$_new" -- ":(literal)$_p" || die "recover-oversize: could not update '$_p'; $_resume"
+            else
+                rm -f -- "$_p" || die "recover-oversize: could not remove '$_p'; $_resume"
+            fi
+            continue
+        fi
         git diff --quiet "$_old" -- ":(literal)$_p" 2>/dev/null || continue
         grep -Fxq -- "$_p" "$_d.build/left-out" && continue
         _sz="$(git cat-file -s "$_old:$_p" 2>/dev/null || echo 0)"
@@ -1883,6 +1953,9 @@ _recover_oversize_impl() {
         || die "recover-oversize: could not move the branch; $_resume"
     rm -rf "$_d" "$_d.build"
     log "_recover_oversize_impl: rebuilt $_old on ${_tip:-an empty branch} as $_new"
+    if [ -d "$_aside" ]; then
+        echo "sync-workspace: this host's versions of the set-aside files are in $_aside; redo those changes after the next sync"
+    fi
     _push_host_branch "$_seg" "$_tip" || die "recover-oversize: rebuilt locally, but the push failed; see $LOG"
     echo "sync-workspace: recovered and pushed to host/${_seg}; the next sync merges peer changes again"
 }
@@ -2404,7 +2477,7 @@ case "$cmd" in
     --init|init)                       cmd_init ;;
     --pull-only|pull-only)             cmd_pull_only ;;
     --push-only|push-only)             cmd_push_only ;;
-    --recover-oversize)                cmd_recover_oversize ;;
+    --recover-oversize)                cmd_recover_oversize "${2:-}" ;;
     --status|status)                   cmd_status ;;
     --migrate-from-legacy)             cmd_migrate_from_legacy ;;
     --help|-h|help)                    cmd_help ;;
