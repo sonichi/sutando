@@ -199,5 +199,46 @@ class QuotaCardAdd(QuotaCard, add_suite.AddBase):
         self.assertEqual(self.answer(path).strip(), acc.SIGN_IN_TEXT)
 
 
+class TapEdges(QuotaCard, suite.SelfRunBase):
+    """What the watcher does with a tap whose handler gives no usable answer, and when the core waits."""
+
+    def setUp(self):
+        super().setUp()
+        self.both_saved()
+        self.quota_setup()
+        _, self.eid = self.quota_card()
+        self.path = self.tap_task("Use alice@example.com · Acme", self.eid)
+
+    def handler_says(self, stdout):
+        return sci.tap(self.path, self.path.read_text(), self.ws, self.ws / "results", ROOT, log=lambda m: None,
+                       run=lambda argv, **kw: mock.Mock(returncode=0, stdout=stdout))
+
+    def test_a_handler_with_no_usable_answer_leaves_the_tap_to_the_core(self):
+        for stdout in ("", "not json\n", "[1]\n", json.dumps({"status": "done"}) + "\n"):
+            self.assertEqual(self.handler_says(stdout), "", stdout)
+            self.assertEqual(self.answer(self.path), "", stdout)
+
+    def test_a_handler_that_posted_its_answer_is_not_answered_twice(self):
+        self.assertEqual(self.handler_says(json.dumps({"status": "asked", "event_id": "$x"}) + "\n"), sci.ANSWERED)
+        self.assertEqual(self.answer(self.path).strip(), "[no-send]")
+
+    def test_the_core_waits_when_signed_out_or_held_and_not_otherwise(self):
+        record = self.ws.joinpath(*cqn.FILE)
+        record.write_text(json.dumps({"since": 1, "why": cqn.SIGNED_OUT}))
+        self.assertTrue(sci.core_waits(self.ws))
+        record.write_text("{")
+        self.assertFalse(sci.core_waits(self.ws))
+        with mock.patch.object(core_limit_hold, "active_hold", return_value={"kind": "usage-limit"}):
+            self.assertTrue(sci.core_waits(self.ws))
+        with mock.patch.object(core_limit_hold, "active_hold", side_effect=RuntimeError):
+            self.assertFalse(sci.core_waits(self.ws))
+
+    def test_an_unreadable_or_untagged_retry_never_counts_for_the_hold(self):
+        hold = {"kind": "usage-limit"}
+        self.assertFalse(core_limit_hold._taps_own_card(suite.task("retry now"), self.ws, hold))
+        with mock.patch.object(agent_card, "reply_words", side_effect=ValueError):
+            self.assertFalse(core_limit_hold._taps_own_card(self.path.read_text(), self.ws, hold))
+
+
 if __name__ == "__main__":
     unittest.main()
