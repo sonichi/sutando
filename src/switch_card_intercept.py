@@ -425,11 +425,28 @@ def result_out(workspace: Path, results_dir: Path, task: str) -> Optional[bool]:
         if task_disposition.task_disposition(workspace, task) == task_disposition.ANSWERED:
             return True
         roots = [p for p in Path(results_dir).iterdir() if p.is_dir() and p.name.startswith(".outbox")]
-        return any(outbox.item_status(root, task) == "DELIVERED" for root in roots)
     except FileNotFoundError:
         return False
     except Exception:  # noqa: BLE001 - cannot tell: held, never published a second time
         return None
+    seen = [_outbox_says(outbox, root, task) for root in roots]
+    return True if True in seen else None if None in seen else False
+
+
+def _outbox_says(outbox, root: Path, task: str) -> Optional[bool]:
+    """False: this outbox positively has no item for the task. True: it holds one that was delivered or
+    is on its way. None: unreadable, parked, or a send in doubt."""
+    try:
+        item = outbox.read_item(root, task)
+    except Exception:  # noqa: BLE001
+        return None
+    if item is None:
+        return False
+    if item.get("status") == "DELIVERED" and not item.get("unreadable"):
+        return True
+    if item.get("unreadable") or item.get("status") == "PARKED" or outbox.dispatch_unsettled(item):
+        return None
+    return True
 
 
 def _answer_of(stdout) -> str:

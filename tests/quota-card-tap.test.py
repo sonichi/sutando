@@ -365,6 +365,33 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         with mock.patch.object(card_tap_outcome, "settle_reply", return_value=("held", "")):
             self.assertEqual(self.watcher(), sci.HELD)                      # a live lease holder: not ours to write
 
+    def test_the_outbox_is_read_through_its_own_reader_missing_apart_from_unreadable_or_in_doubt(self):
+        import outbox
+        with mock.patch.object(card_tap_outcome, "published"):
+            self.watcher()
+        (self.ws / "results" / self.path.name).unlink()                          # consumed, no archive copy
+        root, task = self.ws / "results" / ".outbox", self.path.stem
+        root.mkdir()
+        self.assertIs(sci.result_out(self.ws, self.ws / "results", task), False)     # positively missing
+        item = outbox._item_path(root, task)
+        item.parent.mkdir(parents=True)
+        for body, want in (("{not json", None),                                       # corrupt
+                           (json.dumps({"item_id": task, "status": "PARKED"}), None),
+                           (json.dumps({"item_id": task, "status": "CLAIMED",
+                                        "dispatching": {"incarnation": "x", "at": 1}}), None),
+                           (json.dumps({"item_id": task, "status": "QUEUED"}), True),
+                           (json.dumps({"item_id": task, "status": "DELIVERED", "provider_ref": "$e"}), True)):
+            item.write_text(body)
+            self.assertIs(sci.result_out(self.ws, self.ws / "results", task), want, body)
+        item.write_text("{not json")
+        with self.abandoned(), self.published() as writes:
+            self.assertEqual(self.watcher(), sci.HELD)                               # in doubt: never written again
+        self.assertEqual(writes, [])
+        with mock.patch.object(outbox, "read_item", side_effect=OSError):
+            self.assertIsNone(sci.result_out(self.ws, self.ws / "results", task))
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
+            self.assertIsNone(sci.result_out(self.ws, self.ws / "results", task))
+
     def switches(self):
         return [line for line in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()
                 if '"switched"' in line]
