@@ -98,6 +98,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 
 import agent_card as ac  # noqa: E402
 import claude_add  # noqa: E402
+import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
@@ -429,7 +430,7 @@ def _old_card_key(store: Path, key: str) -> bool:
 def claude_status(run=subprocess.run) -> dict:
     """{signed_in, email, plan, org_id} of the Claude core's config dir, by `claude auth status --json`;
     signed_in None when it could not be read."""
-    env = dict(os.environ)
+    env = claude_setup_token.strip_client_secret(dict(os.environ))
     try:
         from sutando_config import resolve_claude_sutando_config_dir
         env["CLAUDE_CONFIG_DIR"] = str(resolve_claude_sutando_config_dir())
@@ -475,8 +476,9 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
     st = claude_status(run)
     email = masked(st["email"]) if st["signed_in"] else ""
     shown = with_org(email, st.get("org_id", "")) or "an Anthropic account"  # no plan name: the owner reads none
-    return {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "email": email,
-            "key": ""}
+    out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "email": email,
+           "key": ""}
+    return dict(out, setup_token=True) if st["signed_in"] and core_setup_token() else out
 
 
 def with_org(email: str, org_id: str = "") -> str:
@@ -487,6 +489,16 @@ def with_org(email: str, org_id: str = "") -> str:
     ident = signins.account_identity(acct) or {}
     same_org = not org_id or str((acct or {}).get("organizationUuid") or "").lower() == org_id.lower()
     return signins.label_of(acct) if same_org and str(ident.get("email") or "").lower() == email.lower() else email
+
+
+def core_setup_token() -> bool:
+    """The account the core's folder is on has a setup token, which the credential proxy uses in place
+    of its sign-in (src/claude_setup_token.py); a switch away from it uses the other account's own."""
+    import claude_account
+    try:
+        return claude_setup_token.has_token(claude_account.core_account())
+    except Exception:  # noqa: BLE001 - unknown reads as no token: the card then says only the account
+        return False
 
 
 # ── a Claude core the desktop switches ────────────────────────────────────────────────────────────
@@ -586,6 +598,8 @@ def in_use_words(cur: dict) -> str:
         return ""
     if not cur["signed_in"]:
         return f"The core ({cli}) is not signed in."
+    if cur.get("setup_token"):
+        return f"I'm using {ac.md_escape(cur['shown'])}, on its setup token rather than its sign-in."
     return f"I'm using {ac.md_escape(cur['shown'])}."
 
 

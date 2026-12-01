@@ -332,6 +332,20 @@ def lookup_vault_key(key: str) -> str | None:
     return result.stdout.decode().strip()
 
 
+def vault_key_exists(key: str) -> bool:
+    """True when Keychain holds an item under `key`. Reads attributes only, never the secret;
+    a timeout or any failure reads as absent."""
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-a", _ACCOUNT, "-s", key],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=_KEYCHAIN_READ_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 # Keys double as env-var names via the `env` verb / get_vault_key consumers, so
 # the public setter holds them to env-var-safe naming (the chat-interception
 # path has its own, looser matching + FP guards above).
