@@ -156,7 +156,8 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   `sk-ant-…`), kept as service `Sutando saved OpenAI API key`, indexed in `state/codex-api-keys.json` (0600, last
   four and name only). "Use" on it is a Codex switch (below): the key is read from the Keychain and given to
   `codex login --with-api-key` on its stdin under the core's `CODEX_HOME`, so Codex's own `auth.json` is the only
-  file that holds it; then the core restarts. A "Saved" row forgets a key the core's `auth.json` does not hold,
+  file that holds it; then the core restarts. After the restart the login is checked in place (that file holds
+  the key's id), never through a Codex lookup, which would copy `auth.json` to a scratch home (`codex_account.copyable`). A "Saved" row forgets a key the core's `auth.json` does not hold,
   and keeps it when that file can't be read. An API-key `auth.json` whose key is one of these counts as saved, so
   the core can switch from it to a ChatGPT account; any other API key is still never replaced.
 - **Quota on an API key.** No 5-hour or 7-day window applies, so `quota_availability` treats the core as having
@@ -218,6 +219,8 @@ starts `account_card.py switch` detached, in its own session, because the core r
    saves it in the store;
 3. writes the saved one as the core's `<CODEX_HOME>/auth.json` (0600), or, for a saved API key, runs
    `codex login --with-api-key` there with the key on stdin and reads the file back;
+   if that write fails and the previous sign-in can't be put back, it says "I can't confirm your previous
+   sign-in is back" (card "Not confirmed", audit `switch_account_outcome:<key>` `unknown`) and does not restart;
 4. runs `src/agent/graceful-restart.sh` (it waits for the core's turn to end, then
    `start-cli.sh --restart`; a seat core is replaced as a seat);
 5. waits for a fresh heartbeat from the core session (its session and tmux socket), asks Codex's own

@@ -685,7 +685,9 @@ def codex_mode(ws: Path, cur: dict, store: Optional[Path]) -> tuple:
         return dict(cur, key="", shown="", credential="unknown"), every
     entry = codex_keys.entry(ws, kid) if kid else None
     if entry is not None:
-        cur = dict(cur, key=api_keys.PREFIX + kid, shown=api_keys.label_of(entry), credential="api_key")
+        # Read in place, as Codex itself would: it checks a key only on the first request.
+        cur = dict(cur, key=api_keys.PREFIX + kid, shown=api_keys.label_of(entry), credential="api_key",
+                   signed_in=True)
     return cur, every
 
 
@@ -1874,6 +1876,14 @@ def _restore(home: Path, before: Optional[str]) -> None:
         write_text_whole(home / "auth.json", before)
 
 
+# A switch whose failed write could not be undone: what the core's home holds is not known.
+UNCONFIRMED = "unconfirmed"
+NOT_PUT_BACK = "I can't confirm your previous sign-in is back: putting it back failed"
+# How a switch ended, as its card's state and status and the audit's outcome.
+ENDINGS = {"done": ("done", "Sign-in switched", "switched"), "info": ("info", "Sign-in switched", "switched"),
+           UNCONFIRMED: ("info", "Not confirmed", "unknown"), "error": ("error", "Not switched", "failed")}
+
+
 def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, live=live_account,
               clock=time.time, held=held_elsewhere, login=None) -> tuple:
     """(state, words). The previous `auth.json` is kept in memory and saved in the store first; a
@@ -1934,11 +1944,12 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
     except DataDirUnsettled:
         return "error", UNSETTLED
     except (OSError, api_keys.Refused) as e:
+        why = str(e) if isinstance(e, api_keys.Refused) else f"the sign-in could not be written ({type(e).__name__})"
         try:
             _restore(home, before)
-        except OSError:
-            pass
-        why = str(e) if isinstance(e, api_keys.Refused) else f"the sign-in could not be written ({type(e).__name__})"
+        except OSError as r:
+            return UNCONFIRMED, (f"Couldn't switch to {label}: {why}. {NOT_PUT_BACK} ({type(r).__name__}). "
+                                 "Ask me for the account card to check.")
         return "error", f"Couldn't switch to {label}: {why}. I'm still signed in as {was}."
     started = clock()
     rc = restart()
@@ -1958,14 +1969,16 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
             "I haven't seen a heartbeat from the core session since")
     asked = f"I asked the core to restart with {label}'s sign-in, and {seen}."
     unconfirmed = "The running core's own account isn't confirmed."
-    acct = live(home)
     if kid:
-        if codex_keys.active(home) == kid and acct.get("kind") == "apiKey":
-            return ("done" if beat else "info"), (f"{asked} Saved login verified: Codex confirms it is an API key, "
-                                                  f"and it is {label}. {unconfirmed}")
-        if not acct:
-            return "error", f"{asked} Codex did not confirm the saved login. Ask me for the account card to check."
+        # Read in place: a lookup through Codex would copy the key to a scratch home (codex_account.copyable).
+        now = codex_keys.active(home)
+        if now == kid and (codex_account.from_auth_file(home) or {}).get("kind") == "apiKey":
+            return ("done" if beat else "info"), (f"{asked} Saved login verified: the core's Codex sign-in file "
+                                                  f"holds {label}. {unconfirmed}")
+        if now is None:
+            return "error", f"{asked} I can't read its saved login back. Ask me for the account card to check."
         return "error", f"{asked} But its saved login is not {label}. Ask me for the account card to try again."
+    acct = live(home)
     now_ident = identity(_live_auth(home) or "")
     want_email = _email(want).lower()
     if now_ident and now_ident[0] == key and acct.get("kind") == "chatgpt" and \
@@ -2005,8 +2018,9 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             unlock_fd(fd)
     finally:
         os.close(fd)
-    status = {"done": "Sign-in switched", "info": "Sign-in switched"}.get(state, "Not switched")
-    body, card = notice_card(state, status, words)
+    card_state, status, outcome = ENDINGS[state]
+    audit(ws, {"channel_id": args.room}, args.key, outcome, time.time(), action="switch_account_outcome")
+    body, card = notice_card(card_state, status, words)
     out = {"status": "failed"}
     for i in range(SETTLE_TRIES):
         out = _post(ws, args.room, body, card, f"account-card:{args.attempt}:outcome", core=core, execute=execute)

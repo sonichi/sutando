@@ -140,11 +140,30 @@ def account_of(envelope) -> Optional[dict]:
     return None
 
 
+def copyable(codex_home: Path) -> bool:
+    """Whether the home's `auth.json` may be copied for a lookup: not when it names an API key, or can't be read.
+    An API key stays in the one file Codex keeps it in; its login is read in place (`from_auth_file`)."""
+    try:
+        text = (Path(codex_home) / "auth.json").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    try:
+        auth = json.loads(text)
+    except ValueError:
+        return "OPENAI_API_KEY" not in text   # unparsed: a key may still be in it
+    return not (isinstance(auth, dict) and auth.get("OPENAI_API_KEY"))
+
+
 def from_app_server(codex_home: Path, codex: str = "codex", timeout: float = 20.0) -> Optional[dict]:
     """The account by Codex's own `account/read`, None when Codex names none (signed out, or a sign-in a
     copy of the home cannot reach) or cannot answer. It runs on a private copy of READ_FILES that lives,
-    preparation included, only inside this call, so nothing is written into the running core's home."""
+    preparation included, only inside this call, so nothing is written into the running core's home.
+    None, with nothing copied, for a home whose `auth.json` is not `copyable`."""
     from codex_rpc import Rpc
+    if not copyable(codex_home):
+        return None
     path = launch_path()
     if os.sep not in codex:
         codex = shutil.which(codex, path=path) or codex

@@ -25,6 +25,8 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import tempfile
 import stat
 import unittest
 from pathlib import Path
@@ -204,8 +206,7 @@ class UseKey(CodexKeyBase):
         rc, out = self.switch()
         self.assertEqual((rc, out["outcome"]), (0, "done"), out)
         self.assertEqual(out["restart"], "requested")
-        self.assertIn("Saved login verified: Codex confirms it is an API key, and it is API key · WXYZ · Work.",
-                      out["say"])
+        self.assertIn("Saved login verified: the core's Codex sign-in file holds API key · WXYZ · Work.", out["say"])
         self.assertEqual(json.loads(self.live()), {"auth_mode": "apikey", "OPENAI_API_KEY": KEY})
         self.assertEqual(stat.S_IMODE((self.home / "auth.json").stat().st_mode), 0o600)
         self.assertEqual(json.loads(self.restarts[0])["OPENAI_API_KEY"], KEY, "logged in before the restart")
@@ -363,16 +364,37 @@ class Edges(CodexKeyBase):
         self.assertIn("nowhere on this computer to save", words)
         self.assertEqual((self.live(), self.restarts), (suite.A, []))
 
-    def test_codex_not_confirming_the_key_after_the_restart_is_an_error(self):
-        for answer, words in (({}, "Codex did not confirm the saved login"),
-                              ({"kind": "chatgpt"}, "But its saved login is not API key · WXYZ · Work")):
+    def test_a_sign_in_file_not_holding_the_key_after_the_restart_is_an_error(self):
+        for written, words in ((suite.A, "But its saved login is not API key · WXYZ · Work"),
+                               ("{not json", "I can't read its saved login back")):
             with self.subTest(words[:10]):
                 self.signed_in(suite.A)
-                self.live_answer = answer
+                self.restart_writes = written
                 state, said = acc.do_switch(self.ws, keys.PREFIX + self.kid, restart=self.restart,
                                             ready=self.ready, live=self.live_account)
                 self.assertEqual(state, "error")
                 self.assertIn(words, said)
+
+    def test_a_lookup_copies_no_sign_in_file_that_names_an_api_key(self):
+        auth = self.home / "auth.json"
+        for content, ok in ((None, True), (json.dumps({"OPENAI_API_KEY": None, "tokens": {}}), True),
+                            (json.dumps({"OPENAI_API_KEY": KEY}), False), ('{"OPENAI_API_KEY": "sk-', False),
+                            ("tok-a", True), ("dir", False)):
+            with self.subTest(content=str(content)[:12]):
+                if auth.is_dir():
+                    auth.rmdir()
+                auth.unlink(missing_ok=True)
+                if content == "dir":
+                    auth.mkdir()
+                elif content is not None:
+                    auth.write_text(content)
+                self.assertEqual(codex_account.copyable(self.home), ok)
+        auth.rmdir()
+        auth.write_text(json.dumps({"OPENAI_API_KEY": KEY}))
+        with mock.patch.object(codex_account, "_copy_into") as copy:
+            self.assertIsNone(codex_account.from_app_server(self.home))
+        copy.assert_not_called()
+        self.signed_in(suite.A)
 
     def test_active_and_login_refuse_what_they_cannot_read_or_run(self):
         (self.home / "auth.json").unlink()
@@ -391,6 +413,76 @@ class Edges(CodexKeyBase):
                 codex_keys.login(self.home, self.kid)
         with self.assertRaisesRegex(keys.Refused, "could not run"):
             codex_keys.login(self.home, self.kid, run=mock.Mock(side_effect=OSError("x")))
+
+
+
+class NoCopy(CodexKeyBase):
+    """The real readers, not stand-ins: the card's account lookup and the switch's check. An app-server lookup
+    copies `auth.json` into a scratch home, so a key there would be a second plaintext copy."""
+
+    def real(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = acc.main(["--workspace", str(self.ws)] + argv, core=suite.CORE, popen=self.launch,
+                          run=self.claude_run, execute=lambda *a, **k: self.fake.execute(*a, **k),
+                          codex_read=codex_account.read, restart=self.restart, sleep=lambda s: None,
+                          ready=self.ready, live=acc.live_account)
+        self.outputs.append(out.getvalue())
+        return rc, json.loads(out.getvalue())
+
+    def test_no_file_but_the_cores_auth_json_ever_holds_the_key(self):
+        root = self.keychain.parent
+        scratch = root / "scratch-tmp"
+        scratch.mkdir()
+        copies, real_rmtree = [], shutil.rmtree
+
+        def rmtree(path, *a, **k):   # a scratch home is looked at before it is removed
+            copies.extend(f for f in Path(path).rglob("*") if f.is_file() and "SECRETbody" in f.read_text(errors="replace"))
+            return real_rmtree(path, *a, **k)
+        for target, name, value in ((tempfile, "tempdir", str(scratch)), (shutil, "rmtree", rmtree)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.add_key(KEY + " Work")
+        self.real(["post", "--room", suite.DM])
+        event = self.menu_event()
+        self.tap("Use API key · WXYZ · Work", event=event, source_message_id="$u1")
+        argv = self.launch.calls[-1][0]
+        rc, out = self.real(["switch", "--room", suite.DM, "--key", argv[argv.index("--key") + 1],
+                             "--attempt", argv[argv.index("--attempt") + 1]])
+        self.assertEqual((rc, out["outcome"]), (0, "done"), out)
+        rc, out = self.real(["post", "--room", suite.DM])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("I'm using API key · WXYZ · Work.", self.fake.cards()[-1]["text"])
+        self.real(["status"])
+        held = [f for f in root.rglob("*") if f.is_file() and "SECRETbody" in f.read_text(errors="replace")]
+        self.assertEqual((copies, sorted(held)), ([], sorted([self.home / "auth.json", self.keychain])),
+                         "the key is only in the core's auth.json and the (fake) Keychain")
+
+
+class FailedRestore(CodexKeyBase):
+    def test_a_login_that_wrote_then_failed_with_no_restore_is_unconfirmed_everywhere(self):
+        self.add_key(KEY + " Work")
+        self.use("API key · WXYZ · Work", "$u1")
+
+        def login(home, kid):   # changed the sign-in file, then failed
+            (home / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": KEY}))
+            raise keys.Refused("Codex's login refused it (exit 1)")
+        with mock.patch.object(codex_keys, "login", login), \
+                mock.patch.object(acc, "_restore", side_effect=OSError("ro")):
+            rc, out = self.switch()
+        self.assertEqual((rc, out["outcome"], out["verified"], out["restart"]), (1, "unconfirmed", None, "not-requested"))
+        self.assertIn("I can't confirm your previous sign-in is back", out["say"])
+        self.assertNotIn("still signed in", out["say"])
+        self.assertEqual(self.restarts, [], "no restart on a sign-in file in an unknown state")
+        card = self.fake.cards()[-1]
+        self.assertEqual((card["id"], card["state"], card["header"]["status"]["label"], card["text"]),
+                         (acc.NOTE_ID, "info", "Not confirmed", out["say"]))
+        lines = [json.loads(x) for x in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()]
+        ends = [x for x in lines if x["action_id"].startswith("switch_account_outcome:")]
+        self.assertEqual([(x["action_id"], x["outcome"]) for x in ends],
+                         [(f"switch_account_outcome:{self.key}", "unknown")])
+        self.signed_in(suite.A)
 
 
 if __name__ == "__main__":
