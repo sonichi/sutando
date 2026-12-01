@@ -85,8 +85,8 @@
 #                               (`sqlite3 live.db ".backup notes/snap.db"`), not a live file.
 #   SUTANDO_SYNC_PUSH_FAIL_ALERT — tell the owner after this many failed pushes in a row
 #                               (default 3)
-# Exit codes of the default sync: 0 done; 4 pushed, but the pull was incomplete (a peer's
-#   changes could not be merged, or a held-back edit is not back yet); anything else failed.
+# Exit codes of the default sync and --push-only: 0 done; 4 pushed, but the pull was incomplete
+#   (a peer's changes could not be merged, or a held-back edit is not back yet); else failed.
 # --recover-oversize: when unpushed commits hold a file over the cap, the sync stops
 #   pushing and alerts once; this rebuilds them without that file (it stays on disk).
 
@@ -1616,12 +1616,15 @@ _reconcile_held_back() {
 # version stays in the held folder and the owner is told where.
 HELD_INCOMPLETE=0
 _restore_held_back() {
-    local _sha _p _now _retry _t
+    local _sha _p _now _retry _t _wfail=0 _pending=0
+    local -a _done
+    _done=()
     [ -n "$HELD_DIR" ] && [ -f "$HELD_DIR.list" ] || return 0
-    _retry="$HELD_DIR.list.retry"; : > "$_retry" || return 0
+    _retry="$HELD_DIR.list.retry"
+    : > "$_retry" 2>/dev/null || _wfail=1
     while IFS="$(printf '\t')" read -r _sha _p; do
         # Never reset (a stop before its checkout): the edit is still on disk.
-        if [ -f "$_p" ] && cmp -s -- "$_p" "$HELD_DIR/$_p"; then rm -f "$HELD_DIR/$_p"; continue; fi
+        if [ -f "$_p" ] && cmp -s -- "$_p" "$HELD_DIR/$_p"; then _done+=("$HELD_DIR/$_p"); continue; fi
         _now="$(git rev-parse -q --verify "HEAD:$_p" || true)"
         if [ "$_now" = "$_sha" ] && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null; then
             # Copy beside the copy, check it, then rename over the file while it is still
@@ -1631,20 +1634,40 @@ _restore_held_back() {
             _t="$(mktemp "$HELD_DIR/.restore.XXXXXX" 2>/dev/null)" || _t=""
             if [ -n "$_t" ] && cp -p -- "$HELD_DIR/$_p" "$_t" && cmp -s -- "$_t" "$HELD_DIR/$_p" \
                 && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null && mv -f -- "$_t" "$_p"; then
-                rm -f "$HELD_DIR/$_p"; continue
+                _done+=("$HELD_DIR/$_p"); continue
             fi
             [ -z "$_t" ] || rm -f -- "$_t"
             log "_restore_held_back: could not put '$_p' back yet; kept for the next run"
             color_warn "sync-workspace: could not put your held-back edit to '$_p' back yet (it is safe in $HELD_DIR); the next sync retries"
-            printf '%s\t%s\n' "$_sha" "$_p" >> "$_retry"
-            HELD_INCOMPLETE=1
+            _pending=1
+            printf '%s\t%s\n' "$_sha" "$_p" >> "$_retry" 2>/dev/null || _wfail=1
             continue
         fi
         log "_restore_held_back: '$_p' changed while held back; the local edit stays at $HELD_DIR/$_p"
         _alert_owner "'$_p' changed while your local edit was held back (a peer changed it, or it was edited after an interrupted sync); your version is at $HELD_DIR/$_p." || true
     done < "$HELD_DIR.list"
-    if [ -s "$_retry" ]; then mv -f "$_retry" "$HELD_DIR.list"; else rm -f "$_retry" "$HELD_DIR.list"; fi
-    rm -f "$HELD_DIR.list.tmp"
+    # Copies go only once the manifest no longer lists them; a failed write keeps the
+    # original manifest and every copy, so the next run redoes this exactly.
+    if [ "$_wfail" = 0 ]; then
+        if [ "$_pending" = 1 ]; then mv -f "$_retry" "$HELD_DIR.list" || _wfail=1
+        else rm -f "$HELD_DIR.list" || _wfail=1; fi
+    fi
+    if [ "$_wfail" = 1 ]; then
+        rm -f "$_retry" 2>/dev/null || true
+        _pending=1
+        log "_restore_held_back: could not update $HELD_DIR.list; kept it as it was"
+    elif [ "${#_done[@]}" -gt 0 ]; then
+        rm -f -- "${_done[@]}"
+    fi
+    if [ "$_pending" = 1 ]; then
+        HELD_INCOMPLETE=1
+        if [ ! -e "$HELD_DIR.alerted" ]; then
+            _alert_owner "A held-back local edit is not back on disk yet; it is safe in $HELD_DIR and the next sync retries. See $LOG." \
+                && : > "$HELD_DIR.alerted" 2>/dev/null || true
+        fi
+        return 0
+    fi
+    rm -f "$HELD_DIR.list.tmp" "$HELD_DIR.alerted"
     find "$HELD_DIR" -type d -empty -delete 2>/dev/null || true
 }
 
@@ -2143,7 +2166,11 @@ _recover_oversize_impl() {
 
 cmd_push_only() {
     acquire_lock
-    _push_only_impl
+    local _rc=0
+    _push_only_impl || _rc=$?
+    # 4, as for the default sync: pushed, but a held-back edit is not back on disk yet.
+    [ "$_rc" -ne 0 ] || [ "$HELD_INCOMPLETE" != 1 ] || _rc=4
+    return "$_rc"
 }
 
 _push_only_impl() {
@@ -2316,6 +2343,7 @@ cmd_default_bidirectional() {
     local _rc=0
     _push_only_impl || _rc=$?
     [ "$_rc" -ne 0 ] || [ "$_prc" -eq 0 ] || _rc=4
+    [ "$_rc" -ne 0 ] || [ "$HELD_INCOMPLETE" != 1 ] || _rc=4
     # Report rather than auto-merge: a union merge loses no line but resurrects
     # an in-place retraction beneath its own correction, where it reads as current.
     _report_unmerged_conflicts || true   # fail-open: never change sync's outcome

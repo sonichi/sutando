@@ -313,6 +313,79 @@ git -C "$T_B" rm -q notes/a.md notes/b.md; git -C "$T_B" commit -qam "peer edits
 env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
 assert_eq "all three edits are back on disk" "$t86_want" "$(cd "$T_A/notes" && git hash-object a.bin a.bin.restore a.bin.tmp | tr '\n' ' ')"
 
+echo
+echo "==== Test 87: a copy back and its retry list both failing keep the manifest for the next run (#5107) ===="
+_held_cred_tripwire t87
+# cp out of the held folder fails, and the retry list then points nowhere, so each write to it fails.
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*)
+  rest="${src#*/sutando-held-back/}"; h="${src%%/sutando-held-back/*}/sutando-held-back/${rest%%/*}"
+  rm -f "$h.list.retry"; ln -s /nonexistent-dir/retry "$h.list.retry"; exit 1 ;;
+esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+t87_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" >/dev/null 2>&1 || t87_rc=$?
+assert_eq "the default sync exits 4" "4" "$t87_rc"
+assert_eq "the manifest survives" "1" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "the held copy survives" "v2-local" "$(_held_copy)"
+assert_eq "the owner is alerted, naming the held folder" "1" "$(grep -l 'not back on disk yet; it is safe in .*sutando-held-back/' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+t87_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t87_rc=$?
+assert_eq "the next healthy run puts the edit back" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "and exits 0" "0" "$t87_rc"
+assert_eq "and clears the manifest" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+
+echo
+echo "==== Test 88: --push-only with a held-back edit still not back exits 4 and alerts once (#5107) ===="
+_held_cred_tripwire t88
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*) exit 1 ;; esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+t88_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t88_rc=$?
+assert_eq "--push-only exits 4 while the edit is pending" "4" "$t88_rc"
+assert_eq "the edit is still pending" "v1" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "one alert across both runs" "1" "$(grep -l 'not back on disk yet' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+t88_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t88_rc=$?
+assert_eq "once the copy back works, --push-only exits 0" "0" "$t88_rc"
+assert_eq "and the edit is back" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+
+echo
+echo "==== Test 89: a failed manifest write keeps the copy of an edit that did go back (#5107) ===="
+_two_hosts t89 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+for _f in credentials.json token.json; do echo v1 > "$T_A/notes/$_f"; git -C "$T_A" add -f "notes/$_f"; done
+git -C "$T_A" commit -qm "pre-guard credentials"; _sync_a
+SYNC_MODE=(--default); _sync_b
+for _f in credentials.json token.json; do echo v2-local > "$T_A/notes/$_f"; done; _sync_a
+for _f in credentials.json token.json; do echo v3-peer > "$T_B/notes/$_f"; done
+git -C "$T_B" rm -q notes/a.md notes/b.md; git -C "$T_B" commit -qam "peer edits both, deletes notes"; SYNC_MODE=(--push-only); _sync_b
+mkdir -p "$T_ROOT/bin"
+# Only credentials.json fails to go back, and the retry list then points nowhere.
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*/credentials.json)
+  rest="${src#*/sutando-held-back/}"; h="${src%%/sutando-held-back/*}/sutando-held-back/${rest%%/*}"
+  rm -f "$h.list.retry"; ln -s /nonexistent-dir/retry "$h.list.retry"; exit 1 ;;
+esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+assert_eq "the edit whose copy back worked is on disk" "v2-local" "$(cat "$T_A/notes/token.json")"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "the next healthy run puts the other edit back" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "the first edit is still there" "v2-local" "$(cat "$T_A/notes/token.json")"
+assert_eq "no false 'changed while held back' alert" "0" "$(grep -l 'changed while your local edit was held back' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "and the manifest is cleared" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+
 # ============================================================================
 echo
 echo "===================="
