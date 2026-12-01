@@ -195,7 +195,7 @@ def use(ws: Path, cdir: Path, kid: str) -> tuple:
 def _settled(cdir: Path, kid: str, label: str, why: str) -> tuple:
     """(ok, words) after a settings write that failed, possibly after its rename, from a strict readback:
     switched, verified unchanged, or not known when the file cannot be read back."""
-    now = _active(cdir)
+    now = active(cdir)
     if now == kid:
         return True, f"Switched to {label}. {ADOPT} {NO_LIMIT}"
     if now is None:
@@ -204,7 +204,7 @@ def _settled(cdir: Path, kid: str, label: str, why: str) -> tuple:
     return False, f"Couldn't switch to {label}: the core's settings could not be written ({why}). {NOTHING}"
 
 
-def _active(cdir: Optional[Path]) -> Optional[str]:
+def active(cdir: Optional[Path]) -> Optional[str]:
     """The id of our key the folder's settings name ("" for none), read strictly; None when that is unknown."""
     if cdir is None:
         return None
@@ -231,10 +231,10 @@ def forget(ws: Path, cdir: Optional[Path], kid: str) -> tuple:
             entry = keys.get(kid)
             if entry is None:
                 return False, "That key is no longer saved here."
-            active = _active(cdir)
-            if active is None:
+            now = active(cdir)
+            if now is None:
                 return False, UNKNOWN_USE
-            if active == kid:
+            if now == kid:
                 return False, f"{label_of(entry)} is in use, so I kept it."
             signins._delete(SERVICE, kid)
             keys.pop(kid)

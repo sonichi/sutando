@@ -347,7 +347,7 @@ class KeyUseEdges(KeyBase):
     def test_use_on_the_key_in_use_changes_nothing(self):
         self.use("API key · WXYZ · Work", "$u1")
         self.assertEqual(keys.use(self.ws, self.cdir, self.kid)[0], None)
-        with mock.patch.object(keys, "in_use", return_value=""), mock.patch.object(
+        with mock.patch.object(keys, "active", return_value=""), mock.patch.object(
                 keys, "use", return_value=(None, "Already using API key · WXYZ · Work — nothing to change.")):
             rc, out = self.use("API key · WXYZ · Work", "$u2")
         self.assertEqual((rc, out["status"]), (0, "say"))
@@ -383,10 +383,20 @@ class KeyUseEdges(KeyBase):
         self.assertIs(ok, False)
         self.assertTrue(words.startswith(keys.UNCONFIRMED), words)
         self.assertNotIn(keys.NOTHING, words, "an unknown result is never told as nothing changed")
+        with mock.patch.object(acc, "core_setup_token", return_value=True):
+            self.post()
+            card, unknown_event = self.fake.cards()[-1], self.menu_event()
+            rc, out = self.run_(["status"])
+        self.assertIn(acc.UNKNOWN_CREDENTIAL, card["text"])
+        self.assertNotIn("setup token", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], "Unknown")
+        menu = suite.account_menu(card)
+        self.assertFalse([i for i in menu if i["label"].endswith(acc.CURRENT_TAG)], "no account is named as in use")
+        self.assertEqual((out["credential"], out["key"], out["words"]), ("unknown", "", acc.UNKNOWN_CREDENTIAL))
+        self.assertFalse([e for e in out["saved"] if e["current"]])
         (self.cdir / "settings.json").write_text(json.dumps(SETTINGS))
-        self.post()
         with mock.patch("result_publish.publish_text", wrote_then_broke):
-            rc, out = self.tap("Use API key · WXYZ · Work", event=self.menu_event(), source_message_id="$u-unknown")
+            rc, out = self.tap("Use API key · WXYZ · Work", event=unknown_event, source_message_id="$u-unknown")
         self.assertEqual(rc, 1)
         self.assertTrue(out["say"].startswith(keys.UNCONFIRMED), out)
         card = self.fake.cards()[-1]

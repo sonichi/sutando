@@ -136,6 +136,8 @@ ADD_ITEM, ADD_WORDS = "Add account…", "Add another account"
 # A self-run Claude core's API keys (claude_api_keys.py): saved entries are keyed PREFIX + id.
 KEY_ADD, KEY_ITEM, KEY_WORDS = "apikey-add", "Add API key…", "Add an API key"
 KEY_SHOWN = "an API key"
+UNKNOWN_CREDENTIAL = ("I can't tell which credential the core is using: its Claude settings can't be read. Ask me for "
+                      "this card again once they can.")
 KEY_VERB_RE = re.compile(r"apikey-(save|cancel)\.([0-9a-f]{16})")
 ENTRY_RE = re.compile(r"(?:%s)?[0-9a-f]{16}" % re.escape(api_keys.PREFIX))
 CURRENT_TAG = " (current)"
@@ -585,8 +587,11 @@ def _seat_home() -> Optional[Path]:
     return path if (path / "auth.json").is_file() else None
 
 
-def key_mode(cur: dict, every: list, kid: str) -> dict:
-    """`cur` on the API key the folder's helper names: its saved label, the generic one when the list lacks it."""
+def key_mode(cur: dict, every: list, kid: Optional[str]) -> dict:
+    """`cur` on the API key the folder's helper names: its saved label, the generic one when the list lacks it.
+    `kid` None (settings unreadable): the credential is unknown, and no account is named as in use."""
+    if kid is None:
+        return dict(cur, key="", shown="", credential="unknown")
     on = next((e for e in every if e["key"] == api_keys.PREFIX + kid), None)
     return dict(cur, key=api_keys.PREFIX + kid, signed_in=True, shown=on["label"] if on else KEY_SHOWN,
                 credential="api_key")
@@ -596,6 +601,8 @@ def in_use_words(cur: dict) -> str:
     """The sentence naming the core's account; empty when it cannot be read, so the card's own
     account controls (which the desktop fills) are never contradicted."""
     cli = "Codex" if cur["runtime"] == "codex" else "Claude Code"
+    if cur.get("credential") == "unknown":
+        return UNKNOWN_CREDENTIAL
     if cur["signed_in"] is None:
         return ""
     if not cur["signed_in"]:
@@ -849,14 +856,14 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         claude_add.sweep(ws, cdir, _log(ws))
         api_keys.sweep(ws)
         got = signins.save_current(ws, cdir)
-        kid = api_keys.in_use(cdir)
-        every = [dict(s, current=s["current"] and not kid) for s in signins.saved(ws, cdir, got["current"])]
-        every += api_keys.saved(ws, kid)
+        kid = api_keys.active(cdir)
+        every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir, got["current"])]
+        every += api_keys.saved(ws, kid or "")
         note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS,
                                     api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
                    replace=got["replace"], seen=got["seen"])
-        if kid:
+        if kid != "":
             cur = dict(key_mode(cur, every, kid), replace="", seen="")
     else:
         every = saved(store, cur["key"])
@@ -1854,9 +1861,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     store = store_dir() if rt == "codex" else None
     cdir = claude_core_dir() if rt == "claude" else None
     if cdir is not None and not core_consumer(cdir):
-        kid = api_keys.in_use(cdir)
-        every = [dict(s, current=s["current"] and not kid) for s in signins.saved(ws, cdir)] + api_keys.saved(ws, kid)
-        cur = key_mode(cur, every, kid) if kid else cur
+        kid = api_keys.active(cdir)
+        every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir)]
+        every += api_keys.saved(ws, kid or "")
+        cur = key_mode(cur, every, kid) if kid != "" else cur
     else:
         every = saved(store, cur["key"])
     return _emit({**cur, "words": in_use_words(cur),
