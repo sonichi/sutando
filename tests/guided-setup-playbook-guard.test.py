@@ -94,10 +94,18 @@ check("room_declined does not require closed to be false",
 check("any other read result means no writes", rule.rstrip().endswith("Otherwise do nothing."))
 check("the Welcome card needs the trusted header's run id",
       "`lead.run_id` equals the trusted run id from the `onboarding` header" in text)
-check("without the header a Welcome card reads the run and needs it current",
+check("without the header a Welcome card needs a current run whose Welcome is this message",
       "take `lead.run_id` from the profile and call `account.onboarding.guided.read` with it. "
-      "Go on only if `current` is `true` and `state` is `pending` or `in_progress`, "
-      "so an older card never resumes a replaced run." in text)
+      "Go on only if `current` is `true` and `welcome_event_id` equals this task's own message id "
+      "(the `source_message_id` header" in text)
+check("without the header a null welcome_event_id is not enough",
+      "A null `welcome_event_id` is not enough" in text
+      and "null means this card is not the run's." in text)
+headerless = re.search(r"If your runtime can't pass that header yet(.*?)Otherwise this is an ordinary message", text)
+check("the headerless path has no state-only fallback",
+      bool(headerless) and "`welcome_event_id`" in headerless.group(1)
+      and "act only when `lead.state` is `pending`" not in headerless.group(1)
+      and "`state` is `pending` or `in_progress`" not in headerless.group(1))
 
 # 2. Each such task still reaches the playbook, so the rule above is what stops it.
 check("onboarding.step resolves to guided-setup",

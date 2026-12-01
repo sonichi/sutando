@@ -48,9 +48,13 @@ Go on only if all of these hold:
 - `lead.state` is `pending` or `in_progress`
 
 If your runtime can't pass that header yet (the Spacer pod), take `lead.run_id`
-from the profile and call `account.onboarding.guided.read` with it. Go on only
-if `current` is `true` and `state` is `pending` or `in_progress`, so an older
-card never resumes a replaced run.
+from the profile and call `account.onboarding.guided.read` with it. Go on only if
+`current` is `true` and `welcome_event_id` equals this task's own message id (the
+`source_message_id` header, shown on the Spacer pod as `Message: $…` in the turn's
+`[...]` stamp). A null `welcome_event_id` is not enough: the platform records the id
+before the task is queued, so null means this card is not the run's.
+
+So an older card never resumes a replaced run.
 
 Otherwise this is an ordinary message. Answer it as usual and run no step.
 
