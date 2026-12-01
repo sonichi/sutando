@@ -11,218 +11,10 @@
 #
 # Run: bash tests/sync-workspace.test.sh
 
-set -euo pipefail
-
-# HERMETICITY: 9 fixtures below drive the host segment with the TEST-ONLY shim
-# $SUTANDO_HOST_OVERRIDE, but `_host()` resolves
-# ${SUTANDO_HOST_LABEL:-${SUTANDO_HOST_OVERRIDE:-}} — the LABEL wins. On any host
-# that exports SUTANDO_HOST_LABEL (Sutando cores do), every one of those fixtures
-# is silently defeated: branches are created under the REAL host segment while the
-# assertions look for the simulated one, so Test 28 "deletes" a ref that never
-# existed and then reads the surviving real branch as "remote up to date".
-#
-# Observed on a core host: 87/89 with the variable set, 89/89 with it cleared.
-# The tests were not wrong about the product — they were reading someone else's
-# environment. Clear it once here so the shim can actually take effect.
-unset SUTANDO_HOST_LABEL
-
-# ── REAL-REPO DENY-BY-DEFAULT + TRIPWIRE (incident 2026-07-30, Mini second-host) ──
-# This suite drives the REAL sync scripts 17 times. Neutralising ONE case (Test 18)
-# was not enough — another path also resolved the operator's real memory repo.
-#
-# Capture the real target FIRST, from the INHERITED env, resolved the way the scripts
-# resolve it. That capture is what the tripwire checks.
-#
-# Two things the first fix got wrong, both surfaced only by running on a second host:
-#   * GIT_ALLOW_PROTOCOL=none does NOT stop a FILE-PATH remote, and a core can carry
-#     SUTANDO_MEMORY_REPO=/Users/.../.sutando/memory-sync — a path, not a URL.
-#   * The leak is TWO-HOP: test -> real LOCAL CLONE -> origin on the next legit sync.
-#     "origin unchanged" therefore proves nothing. The first hop is the harm, so the
-#     tripwire watches the LOCAL CLONE.
-#   * HEAD ALONE IS NOT THE HARM. A reached clone can be left dirty without HEAD
-#     moving at all — an untracked probe file, a staged-but-uncommitted write, or a
-#     commit that failed after `git add`. Each leaves `rev-parse HEAD` identical and
-#     the guard green, and an untracked file in the operator's clone is carried by
-#     the next legitimate sync: exactly the two-hop leak this suite exists to stop.
-#     So snapshot the index/worktree too. Compare BEFORE vs AFTER rather than
-#     asserting clean — the operator's clone may legitimately be dirty already.
-_REAL_SYNC_DIR="${SUTANDO_MEMORY_SYNC_DIR:-$HOME/.sutando/memory-sync}"
-# The guard lives in tests/lib/real-clone-guard.sh so it is itself testable —
-# see tests/real-clone-guard.test.sh. Keeping it inline is why its HEAD-only
-# blind spot survived review: the only way to exercise it was to dirty the
-# operator's own clone by hand.
-# shellcheck source=lib/real-clone-guard.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/real-clone-guard.sh"
-# rcg_snapshot comes below, under the private git config: the guard digests
-# `ls-files --exclude-standard`, so an inherited core.excludesFile alone trips it.
-
-# Deny by default. Per-test fixtures still set these explicitly per invocation.
-_DENIED_SYNC_DIR="$(mktemp -d -t sync-ws-denied.XXXXXX)"
-export SUTANDO_MEMORY_REPO=
-export SUTANDO_MEMORY_SYNC_DIR="$_DENIED_SYNC_DIR"
-
-_assert_real_clone_untouched() {
-  # Runs on EXIT regardless of pass/fail. The suite can be 89/89 green and still
-  # have written to the operator's clone — that is precisely what happened.
-  rcg_assert || exit 1
-}
-
-# Same class, second inheritance: the suite makes real git commits in its
-# fixtures, so it also depends on the CALLER having a git identity. On a dev box
-# that is set globally and the dependency is invisible; on the ubuntu-latest
-# runner it is not, and every commit dies with
-#   Author identity unknown / *** Please tell me who you are.
-# Pin an identity here so the suite carries its own, rather than borrowing one.
-export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-sync-workspace-test}"
-export GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-sync-workspace-test@invalid}"
-export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-sync-workspace-test}"
-export GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-sync-workspace-test@invalid}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-TEST_ROOT="$(mktemp -d -t sync-workspace-test.XXXXXX)"
-# Every git in this run reads ONE config, written here: the operator's global
-# config (gpgsign, hooksPath, defaultBranch, rerere) never reaches a fixture.
-export GIT_CONFIG_NOSYSTEM=1
-export GIT_CONFIG_GLOBAL="$TEST_ROOT/gitconfig"
-printf '[user]\n\tname = %s\n\temail = %s\n' "$GIT_AUTHOR_NAME" "$GIT_AUTHOR_EMAIL" > "$GIT_CONFIG_GLOBAL"
-# Under the same config the EXIT trap's rcg_assert reads (see above).
-rcg_snapshot "$_REAL_SYNC_DIR"
-# bash traps REPLACE rather than stack, so the tripwire must run from the SAME EXIT
-# trap as the cleanup or a later trap silently discards it.
-trap '_assert_real_clone_untouched; rm -rf "$TEST_ROOT" "$_DENIED_SYNC_DIR"' EXIT
-# The script's log defaults to ONE file under $TMPDIR, shared by every suite in a lane.
-export SYNC_WORKSPACE_LOG="$TEST_ROOT/sync-workspace.log"
-# The fixtures below that start from a bare environment (`env -i`) must carry the
-# identity and the config too, or on a runner with no global git config their
-# commits die with 128 ("Author identity unknown"); and the lock, or they take the
-# script's host-global default and a sibling suite's run makes theirs skip (exit 0).
-BARE_ENV=(env -i HOME="$HOME" PATH="$PATH"
-  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$GIT_CONFIG_GLOBAL"
-  SYNC_WORKSPACE_LOG="$SYNC_WORKSPACE_LOG"
-  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d"
-  GIT_AUTHOR_NAME="$GIT_AUTHOR_NAME" GIT_AUTHOR_EMAIL="$GIT_AUTHOR_EMAIL"
-  GIT_COMMITTER_NAME="$GIT_COMMITTER_NAME" GIT_COMMITTER_EMAIL="$GIT_COMMITTER_EMAIL")
-
-fail=0
-pass=0
-assert_eq() {
-  local desc="$1" expected="$2" actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    echo "  OK: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc — expected '$expected', got '$actual'"; fail=$((fail+1))
-  fi
-}
-assert_file_exists() {
-  local desc="$1" path="$2"
-  if [ -f "$path" ]; then
-    echo "  OK: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc — '$path' missing"; fail=$((fail+1))
-  fi
-}
-assert_dir_exists() {
-  local desc="$1" path="$2"
-  if [ -d "$path" ]; then
-    echo "  OK: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc — '$path' missing"; fail=$((fail+1))
-  fi
-}
-assert_contains() {
-  local desc="$1" needle="$2" haystack="$3"
-  if grep -qF "$needle" <<<"$haystack" 2>/dev/null || [ -f "$haystack" -a -n "$(grep -F "$needle" "$haystack" 2>/dev/null)" ]; then
-    echo "  OK: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc — '$needle' not in haystack"; fail=$((fail+1))
-  fi
-}
-assert_not_in_vault() {
-  local desc="$1" branch="$2" path="$3"
-  if git --git-dir="$FIXTURE_VAULT" show "${branch}:${path}" >/dev/null 2>&1; then
-    echo "  FAIL: $desc — '$path' SHOULD NOT be in vault $branch but IS"; fail=$((fail+1))
-  else
-    echo "  OK: $desc"; pass=$((pass+1))
-  fi
-}
-assert_in_vault() {
-  local desc="$1" branch="$2" path="$3"
-  if git --git-dir="$FIXTURE_VAULT" show "${branch}:${path}" >/dev/null 2>&1; then
-    echo "  OK: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc — '$path' NOT in vault $branch"; fail=$((fail+1))
-  fi
-}
-
-# ---- Fixture setup ----
-FIXTURE_REPO="$TEST_ROOT/sutando"
-mkdir -p "$FIXTURE_REPO/scripts" "$FIXTURE_REPO/src" "$FIXTURE_REPO/skills"
-touch "$FIXTURE_REPO/CLAUDE.md"
-git init -q "$FIXTURE_REPO"
-cp "$REPO/scripts/sync-workspace.sh" "$FIXTURE_REPO/scripts/"
-cp "$REPO/scripts/sutando-config.sh" "$FIXTURE_REPO/scripts/"
-# sutando-config.sh sources this helper (#2599)
-cp "$REPO/scripts/python-binary.sh" "$FIXTURE_REPO/scripts/"
-cp "$REPO/src/sutando_config.py" "$FIXTURE_REPO/src/"
-cat > "$FIXTURE_REPO/sutando.config.json" <<'JSON'
-{
-  "workspace": {"path": "${REPO_DIR}/workspace"},
-  "vault": {
-    "enabled": false,
-    "sync": {
-      "include": [
-        "notes/",
-        "pending-questions.md",
-        "build_log.md",
-        ".claude-sutando/projects/*/memory/"
-      ],
-      "exclude": []
-    }
-  }
-}
-JSON
-
-FIXTURE_WS_RAW="$TEST_ROOT/workspace"
-mkdir -p "$FIXTURE_WS_RAW"
-if command -v realpath >/dev/null 2>&1; then
-  FIXTURE_WS="$(realpath "$FIXTURE_WS_RAW")"
-else
-  FIXTURE_WS="$FIXTURE_WS_RAW"
-fi
-
-FIXTURE_VAULT="$TEST_ROOT/vault.git"
-git init -q --bare "$FIXTURE_VAULT"
-
-COMMON_ENV=(
-  SUTANDO_REPO_DIR="$FIXTURE_REPO"
-  SUTANDO_WORKSPACE="$FIXTURE_WS"
-  SUTANDO_TEST_MODE=1
-  SUTANDO_WS_ID_OVERRIDE=t01ws1
-  SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d"
-)
-
-SYNC="$FIXTURE_REPO/scripts/sync-workspace.sh"
-# Must match sync-workspace.sh's own _host() precedence (scutil LocalHostName
-# before raw `hostname`, #1745) — not the naive `hostname | sed` recipe, which
-# can diverge from it on this exact machine and make this assertion fail
-# against a script that's actually behaving correctly. Resolved via the real
-# repo (not $FIXTURE_REPO, which doesn't carry src/util_paths.py) since this
-# is a fact about the machine, not the fixture.
-HOST=$(bash "$REPO/scripts/sutando-config.sh" host-label)
-# Post-wsId branch shape (`host/<hostname>/<wsId>`). WS_ID matches the override
-# set in COMMON_ENV above, so test assertions know the exact ref.
-WS_ID=t01ws1
-HOST_BRANCH="refs/heads/host/${HOST}/${WS_ID}"
-
-# local_slug = REPO_DIR with / replaced by - (mirror script + Claude Code)
-LOCAL_SLUG=$(printf '%s' "$FIXTURE_REPO" | sed 's|/|-|g')
-LOCAL_MEM_DIR="$FIXTURE_WS/.claude-sutando/projects/${LOCAL_SLUG}/memory"
-
-# PR-2: SUTANDO_VAULT env var removed; tests pass vault via --vault-url flag.
-run_sync() {
-  env "${COMMON_ENV[@]}" bash "$SYNC" --vault-url "$FIXTURE_VAULT" "$@"
-}
+# shellcheck source=lib/sync-workspace-harness.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-workspace-harness.sh"
+# shellcheck source=lib/sync-workspace-hosts.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-workspace-hosts.sh"
 
 # ============================================================================
 echo "==== Test 1: --status before init ===="
@@ -327,6 +119,7 @@ fi
 # Regression: launchd/cron does not inherit CLAUDE_CONFIG_DIR. The snapshot
 # must still read the workspace-scoped Claude config used by startup, not a
 # stale legacy ~/.claude tree.
+
 echo
 echo "==== Test 2b: per-host config snapshot resolves canonical Claude config without env ===="
 SNAPSHOT_HOME="$TEST_ROOT/snapshot-home"
@@ -1644,76 +1437,6 @@ assert_eq "SUTANDO_SYNC_ALLOW_SQLITE=1 syncs a new SQLite file" "db" \
 
 # ============================================================================
 echo
-echo "==== Test 39: a rollback that cannot save local edits does not reset or push (#5107) ===="
-# Host A with a tracked file grown past the cap (an uncommitted edit) and a local deletion,
-# about to pull a peer's refused mass deletion. $1 = id. Sets R_* and r_*.
-_rollback_fixture() {
-  R_ROOT="$TEST_ROOT/$1"; mkdir -p "$R_ROOT/bin"
-  R_VAULT="$R_ROOT/vault.git"; git init -q --bare "$R_VAULT"
-  R_A="$R_ROOT/wsA"; mkdir -p "$R_A/notes"; echo a > "$R_A/notes/a.md"
-  R_B="$R_ROOT/wsB"; mkdir -p "$R_B/notes"
-  for _i in 1 2 3; do echo "$_i" > "$R_B/notes/n$_i.md"; done
-  r_a=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$R_A" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE="${1}a" SUTANDO_HOST_OVERRIDE="${1}hostA"
-    SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" SUTANDO_SYNC_MAX_FILE_MB=1)
-  r_b=(SUTANDO_REPO_DIR="$FIXTURE_REPO" SUTANDO_WORKSPACE="$R_B" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE="${1}b" SUTANDO_HOST_OVERRIDE="${1}hostB"
-    SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
-  R_BR="host/${1}hostA/${1}a"
-  env "${r_a[@]}" bash "$SYNC" --vault-url "$R_VAULT" --init >/dev/null 2>&1
-  env "${r_b[@]}" bash "$SYNC" --vault-url "$R_VAULT" --init >/dev/null 2>&1
-  echo small > "$R_A/notes/grow.bin"; echo gone > "$R_A/notes/del.md"
-  env "${r_a[@]}" bash "$SYNC" --vault-url "$R_VAULT" --push-only >/dev/null 2>&1 || true
-  env "${r_a[@]}" bash "$SYNC" --vault-url "$R_VAULT" --pull-only >/dev/null 2>&1 || true
-  rm -f "$R_B"/notes/n*.md
-  env "${r_b[@]}" bash "$SYNC" --vault-url "$R_VAULT" --push-only >/dev/null 2>&1 || true
-  head -c 2097152 /dev/urandom > "$R_A/notes/grow.bin"; rm -f "$R_A/notes/del.md"
-  r_grow=$(git hash-object "$R_A/notes/grow.bin")
-  r_tip=$(git --git-dir="$R_VAULT" rev-parse "$R_BR")
-}
-_vault_has_n1() { git --git-dir="$R_VAULT" cat-file -e "$R_BR:notes/n1.md" 2>/dev/null && echo present || echo gone; }
-_rollback_fixture t39
-T39_ROOT="$R_ROOT"; T39_VAULT="$R_VAULT"; T39_A="$R_A"; T39_BR="$R_BR"; t39_a=("${r_a[@]}"); t39_grow="$r_grow"; t39_tip="$r_tip"
-printf '#!/bin/sh\nexit 1\n' > "$T39_ROOT/bin/cp"; chmod +x "$T39_ROOT/bin/cp"
-t39_rc=0
-t39_out=$(env "${t39_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T39_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T39_VAULT" 2>&1) || t39_rc=$?
-case "$t39_rc:$t39_out" in 0:*) echo "  FAIL: run reported success: $t39_out"; fail=$((fail+1)) ;;
-  *"did not finish"*) echo "  OK: run stops and says the rollback did not finish"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: no rollback-failure message: $t39_out"; fail=$((fail+1)) ;; esac
-assert_eq "the unsaved local edit is not reset away" "$t39_grow" "$(git hash-object "$T39_A/notes/grow.bin")"
-assert_eq "nothing is pushed after an unfinished rollback" "$t39_tip" "$(git --git-dir="$T39_VAULT" rev-parse "$T39_BR")"
-# The next ordinary run (copy works again) must finish the rollback, not publish the refused merge.
-env "${t39_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T39_VAULT" >/dev/null 2>&1 || true
-assert_eq "the next run does not publish the refused peer deletion" "present" \
-  "$(git --git-dir="$T39_VAULT" cat-file -e "$T39_BR:notes/n1.md" 2>/dev/null && echo present || echo gone)"
-assert_eq "the local edit survives the finished rollback" "$t39_grow" "$(git hash-object "$T39_A/notes/grow.bin")"
-
-assert_eq "a local deletion survives the finished rollback" "absent" "$([ -e "$T39_A/notes/del.md" ] && echo present || echo absent)"
-
-echo
-echo "==== Test 49: --init and a dry run respect a rollback an earlier run left unfinished (#5107) ===="
-_rollback_fixture t49
-printf '#!/bin/sh\nexit 1\n' > "$R_ROOT/bin/cp"; chmod +x "$R_ROOT/bin/cp"
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$R_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
-t49_head=$(git -C "$R_A" rev-parse HEAD)
-t49_dry=$(env "${r_a[@]}" bash "$SYNC" --vault-url "$R_VAULT" --push-only --dry-run 2>&1) || true
-assert_eq "a dry run leaves HEAD alone" "$t49_head" "$(git -C "$R_A" rev-parse HEAD)"
-assert_file_exists "a dry run keeps the pending rollback" "$R_A/.git/sutando-rollback/target"
-case "$t49_dry" in *"would first finish an earlier pull's rollback"*) echo "  OK: the dry run reports the pending rollback"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: dry run does not report it: $t49_dry"; fail=$((fail+1)) ;; esac
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$R_VAULT" --init >/dev/null 2>&1 || true
-assert_eq "--init does not publish the refused peer deletion" "present" "$(_vault_has_n1)"
-assert_eq "the local edit survives the rollback --init finished" "$r_grow" "$(git hash-object "$R_A/notes/grow.bin")"
-
-echo
-echo "==== Test 50: a rollback whose copy-back failed restores the original edits on the next run (#5107) ===="
-_rollback_fixture t50
-printf '#!/bin/sh\ncase "$*" in *-pR*) exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$R_ROOT/bin/cp"; chmod +x "$R_ROOT/bin/cp"
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$R_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
-assert_eq "the edit from before the reset is restored" "$r_grow" "$(git hash-object "$R_A/notes/grow.bin" 2>/dev/null || echo missing)"
-assert_eq "the refused peer deletion is not published" "present" "$(_vault_has_n1)"
-
-# ============================================================================
-echo
 echo "==== Test 40: a pre-staged SQLite file whose disk copy differs is still unstaged (#5107) ===="
 T40_ROOT="$TEST_ROOT/t40"; mkdir -p "$T40_ROOT"
 T40_VAULT="$T40_ROOT/vault.git"; git init -q --bare "$T40_VAULT"
@@ -1740,23 +1463,6 @@ assert_eq "no commit ever held the refused entry" "" \
 assert_eq "its disk copy is untouched" "$t40_disk" "$(git hash-object "$T40_WS/notes/big.bin")"
 
 # ============================================================================
-# Two hosts on one vault; $1 = test id. Sets T_VAULT, T_A, T_B, t_a, t_b, T_BR_A.
-_two_hosts() {
-  local id="$1" repo="${2:-$FIXTURE_REPO}"
-  T_ROOT="$TEST_ROOT/$id"; mkdir -p "$T_ROOT"
-  T_VAULT="$T_ROOT/vault.git"; git init -q --bare "$T_VAULT"
-  T_A="$T_ROOT/wsA"; mkdir -p "$T_A/notes"; echo a > "$T_A/notes/a.md"
-  T_B="$T_ROOT/wsB"; mkdir -p "$T_B/notes"; echo b > "$T_B/notes/b.md"
-  t_a=(SUTANDO_REPO_DIR="$repo" SUTANDO_WORKSPACE="$T_A" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE="${id}a" SUTANDO_HOST_OVERRIDE="${id}hostA"
-    SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
-  t_b=(SUTANDO_REPO_DIR="$repo" SUTANDO_WORKSPACE="$T_B" SUTANDO_TEST_MODE=1 SUTANDO_WS_ID_OVERRIDE="${id}b" SUTANDO_HOST_OVERRIDE="${id}hostB"
-    SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d")
-  T_BR_A="host/${id}hostA/${id}a"
-  env "${t_a[@]}" bash "$SYNC" --vault-url "$T_VAULT" --init >/dev/null 2>&1
-  env "${t_b[@]}" bash "$SYNC" --vault-url "$T_VAULT" --init >/dev/null 2>&1
-}
-_sync_a() { env "${t_a[@]}" "$@" bash "$SYNC" --vault-url "$T_VAULT" "${SYNC_MODE[@]}" >/dev/null 2>&1 || true; }
-_sync_b() { env "${t_b[@]}" "$@" bash "$SYNC" --vault-url "$T_VAULT" "${SYNC_MODE[@]}" >/dev/null 2>&1 || true; }
 
 echo
 echo "==== Test 45: a tracked file that grows past the cap alerts the owner once (#5107) ===="
@@ -1768,14 +1474,7 @@ assert_eq "one owner alert across two ticks" "1" "$(ls "$T_A/results" 2>/dev/nul
 
 echo
 echo "==== Test 46: size alerts in one tick each arrive, and a failed queue write is retried (#5107) ===="
-T46_REPO="$TEST_ROOT/t46-repo"; cp -R "$T31_REPO" "$T46_REPO"
-cat > "$T46_REPO/src/result_publish.py" <<'PY'
-import os, sys
-if os.environ.get("T46_PUBLISH_FAIL"):
-    sys.exit(1)
-open(sys.argv[1], "w").write(sys.stdin.read())
-PY
-_two_hosts t46 "$T46_REPO"
+_two_hosts t46 "$PUB_REPO"
 echo s > "$T_A/notes/g1.bin"; echo s > "$T_A/notes/g2.bin"; echo s > "$T_A/notes/g3.bin"
 SYNC_MODE=(--push-only); _sync_a
 head -c 2097152 /dev/urandom > "$T_A/notes/g1.bin"; head -c 2097152 /dev/urandom > "$T_A/notes/g2.bin"
@@ -1786,96 +1485,9 @@ _sync_a SUTANDO_SYNC_MAX_FILE_MB=1 T46_PUBLISH_FAIL=1
 _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
 assert_eq "an alert whose queue write failed is sent on the next tick" "3" "$(ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true)"
 
-# Over-cap commit made before the guard; $1 = path under the workspace.
-_precommit_big_a() {
-  head -c 2097152 /dev/urandom > "$T_A/$1"; echo edit > "$T_A/notes/e.md"
-  git -C "$T_A" add -f "$1" notes/e.md; git -C "$T_A" commit -qm "pre-guard sync"
-}
-_alerts_a() { ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true; }
-echo
-echo "==== Test 47: a stuck vault alerts once, pushes nothing, and the alerted command recovers it (#5107) ===="
-_two_hosts t47 "$T46_REPO"
-SYNC_MODE=(--push-only); _sync_a
-echo v1 > "$T_B/notes/p.md"; _sync_b
-SYNC_MODE=(--pull-only); _sync_a
-_precommit_big_a notes/huge.bin
-t47_big=$(git -C "$T_A" rev-parse HEAD:notes/huge.bin)
-t47_head=$(git -C "$T_A" rev-parse HEAD); t47_index=$(git -C "$T_A" write-tree)
-t47_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
-SYNC_MODE=(--push-only)
-_sync_a SUTANDO_SYNC_MAX_FILE_MB=1 T46_PUBLISH_FAIL=1
-assert_eq "an alert whose queue write failed is not marked sent" "0" "$(_alerts_a)"
-_sync_a SUTANDO_SYNC_MAX_FILE_MB=1; _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "a stuck vault alerts the owner once" "1" "$(_alerts_a)"
-assert_eq "a stuck vault pushes nothing" "$t47_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
-assert_eq "HEAD is unchanged" "$t47_head" "$(git -C "$T_A" rev-parse HEAD)"
-assert_eq "the index is unchanged" "$t47_index" "$(git -C "$T_A" write-tree)"
-case "$(tail -n 1 "$(ls "$T_A/results"/proactive-*.txt | tail -n 1)")" in
-  "bash "*"/scripts/sync-workspace.sh --recover-oversize") echo "  OK: the alert gives the recovery command"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: unexpected recovery command"; fail=$((fail+1)) ;; esac
-SYNC_MODE=(--recover-oversize --dry-run); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "a recovery dry run changes nothing" "$t47_head" "$(git -C "$T_A" rev-parse HEAD)"
-# Staged but not committed, and different on disk: recovery must refuse rather than drop it.
-echo staged > "$T_A/notes/s.md"; git -C "$T_A" add -f notes/s.md; echo disk > "$T_A/notes/s.md"
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "recovery refuses with staged changes: HEAD unchanged" "$t47_head" "$(git -C "$T_A" rev-parse HEAD)"
-assert_eq "recovery refuses with staged changes: the staged version is kept" "staged" "$(git -C "$T_A" show :notes/s.md)"
-git -C "$T_A" commit -qm "local commit"
-_sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "after recovery the small edit reaches the vault" "edit" \
-  "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
-assert_eq "after recovery the merged peer file is still there" "v1" \
-  "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/p.md" 2>/dev/null || echo missing)"
-assert_eq "the push is a fast-forward" "yes" \
-  "$(git --git-dir="$T_VAULT" merge-base --is-ancestor "$t47_tip" "$T_BR_A" && echo yes || echo no)"
-assert_eq "the over-cap blob never reaches the vault" "absent" \
-  "$(git --git-dir="$T_VAULT" cat-file -e "$t47_big" 2>/dev/null && echo present || echo absent)"
-assert_eq "the over-cap file stays on disk" "$t47_big" "$(git hash-object "$T_A/notes/huge.bin")"
-
-echo
-echo "==== Test 48: a stuck vault with no host branch yet alerts, and its command recovers it (#5107) ===="
-_two_hosts t48 "$T46_REPO"
-git --git-dir="$T_VAULT" update-ref -d "refs/heads/$T_BR_A"
-git -C "$T_A" for-each-ref --format='%(refname)' refs/remotes/ | xargs -n1 git -C "$T_A" update-ref -d 2>/dev/null || true
-_precommit_big_a notes/huge.bin
-t48_big=$(git -C "$T_A" rev-parse HEAD:notes/huge.bin); t48_head=$(git -C "$T_A" rev-parse HEAD)
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "a stuck first push alerts once" "1" "$(_alerts_a)"
-assert_eq "no host branch is created" "none" \
-  "$(git --git-dir="$T_VAULT" rev-parse -q --verify "refs/heads/$T_BR_A" >/dev/null && echo some || echo none)"
-assert_eq "HEAD is unchanged" "$t48_head" "$(git -C "$T_A" rev-parse HEAD)"
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "after recovery the small edit reaches the vault" "edit" \
-  "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
-assert_eq "the over-cap blob never reaches the vault" "absent" \
-  "$(git --git-dir="$T_VAULT" cat-file -e "$t48_big" 2>/dev/null && echo present || echo absent)"
-assert_eq "the over-cap file stays on disk" "$t48_big" "$(git hash-object "$T_A/notes/huge.bin")"
-
-
-echo
-echo "==== Test 51: recovery leaves a peer change merged while stuck to the next pull, so the peer's newer edit wins (#5107) ===="
-_two_hosts t51 "$T46_REPO"
-echo v1 > "$T_B/notes/my x.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-_precommit_big_a notes/huge.bin
-echo v2 > "$T_B/notes/my x.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-echo v3 > "$T_B/notes/my x.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--pull-only); _sync_b
-assert_eq "this host ends on the peer's newer edit" "v3" "$(cat "$T_A/notes/my x.md")"
-assert_eq "the vault holds the peer's newer edit" "v3" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/my x.md" 2>/dev/null || echo missing)"
-assert_eq "the peer keeps its own newer edit" "v3" "$(cat "$T_B/notes/my x.md")"
-assert_eq "this host's own edit is pushed" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
-
 echo
 echo "==== Test 52: a nested git repo does not stop the sync (#5107) ===="
-_two_hosts t52 "$T46_REPO"
+_two_hosts t52 "$PUB_REPO"
 mkdir -p "$T_A/notes/inner"; git -C "$T_A/notes/inner" init -q
 echo i > "$T_A/notes/inner/i.md"; git -C "$T_A/notes/inner" add i.md
 git -C "$T_A/notes/inner" -c user.name=t -c user.email=t@t commit -qm i
@@ -1886,7 +1498,7 @@ assert_eq "the edit beside the nested repo is pushed" "edit" "$(git --git-dir="$
 
 echo
 echo "==== Test 53: a stuck-vault scan that fails blocks the push and counts toward the alert (#5107) ===="
-_two_hosts t53 "$T46_REPO"
+_two_hosts t53 "$PUB_REPO"
 mkdir -p "$T_ROOT/bin"
 t53_git="$(type -P git)"
 printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --objects ] && exit 1; done\nexec "%s" "$@"\n' "$t53_git" > "$T_ROOT/bin/git"
@@ -1899,266 +1511,40 @@ assert_eq "the failed tick alerts at a limit of 1" "1" "$(_alerts_a)"
 
 echo
 echo "==== Test 54: a stage failure counts toward the push-fail alert (#5107) ===="
-_two_hosts t54 "$T46_REPO"
+_two_hosts t54 "$PUB_REPO"
 mkdir -p "$T_ROOT/bin"; printf '#!/bin/sh\nexit 1\n' > "$T_ROOT/bin/find"; chmod +x "$T_ROOT/bin/find"
 echo edit > "$T_A/notes/e.md"
 SYNC_MODE=(--push-only); _sync_a PATH="$T_ROOT/bin:$PATH" SUTANDO_SYNC_PUSH_FAIL_ALERT=1
 assert_eq "a stopped sync alerts at a limit of 1" "1" "$(_alerts_a)"
 
-echo
-echo "==== Test 55: the stuck alert fires again for a later stuck state after the vault caught up (#5107) ===="
-_two_hosts t55 "$T46_REPO"
-t55_tip=$(git -C "$T_A" rev-parse HEAD)
-_big_only_a() { head -c 2097152 /dev/urandom > "$T_A/$1"; git -C "$T_A" add -f "$1"; git -C "$T_A" commit -qm big; }
-_big_only_a notes/huge.bin
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-# The owner fixes it by hand; the next tick finds the vault up to date and pushes nothing.
-git -C "$T_A" reset -q "$t55_tip"
-_sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-_big_only_a notes/huge2.bin
-_sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "a second stuck state alerts again" "2" "$(_alerts_a)"
-
 
 echo
-echo "==== Test 56: retrying a rollback whose copy-back failed keeps edits made since (#5107) ===="
-_rollback_fixture t56
-printf '#!/bin/sh\ncase "$*" in *-pR*) exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$R_ROOT/bin/cp"; chmod +x "$R_ROOT/bin/cp"
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$R_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
-echo newer > "$R_A/notes/a.md"
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
-assert_eq "an edit made after the reset survives the retry" "newer" "$(cat "$R_A/notes/a.md")"
-assert_eq "the saved edit is restored too" "$r_grow" "$(git hash-object "$R_A/notes/grow.bin")"
-assert_eq "the refused peer deletion is not published" "present" "$(_vault_has_n1)"
-
-echo
-echo "==== Test 57: a retry stops rather than overwrite a saved file edited again since (#5107) ===="
-_rollback_fixture t57
-printf '#!/bin/sh\ncase "$*" in *-pR*) exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$R_ROOT/bin/cp"; chmod +x "$R_ROOT/bin/cp"
-env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$R_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || true
-echo newer > "$R_A/notes/grow.bin"
-t57_rc=0; env "${r_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$R_VAULT" >/dev/null 2>&1 || t57_rc=$?
-assert_eq "the retry stops" "nonzero" "$([ "$t57_rc" -ne 0 ] && echo nonzero || echo zero)"
-assert_eq "the newer edit is not overwritten" "newer" "$(cat "$R_A/notes/grow.bin")"
-assert_eq "the saved copy is kept" "$r_grow" "$(git hash-object "$R_A/.git/sutando-rollback/keep/notes/grow.bin" 2>/dev/null || echo missing)"
-assert_eq "nothing is pushed" "$r_tip" "$(git --git-dir="$R_VAULT" rev-parse "$R_BR")"
-
-echo
-echo "==== Test 58: a recovery that stopped part way finishes on the next run, and a normal sync waits for it (#5107) ===="
-_two_hosts t58 "$T46_REPO"
-echo v1 > "$T_B/notes/p.md"; SYNC_MODE=(--push-only); _sync_b
+echo "==== Test 69: a credential file never committed stays out through a normal sync, and the owner is told once (#5107) ===="
+_two_hosts t69 "$PUB_REPO"
 SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-_precommit_big_a notes/huge.bin
-t58_big=$(git -C "$T_A" rev-parse HEAD:notes/huge.bin)
-echo v2 > "$T_B/notes/p.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-t58_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
-mkdir -p "$T_ROOT/bin"
-printf '#!/bin/sh\ncase "$*" in *recover-oversize*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(type -P git)" > "$T_ROOT/bin/git"; chmod +x "$T_ROOT/bin/git"
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1 PATH="$T_ROOT/bin:$PATH"
-assert_file_exists "the stopped recovery is recorded" "$T_A/.git/sutando-recover/old"
-t58_head=$(git -C "$T_A" rev-parse HEAD)
-for _m in --push-only --pull-only; do
-  SYNC_MODE=("$_m"); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-  assert_eq "$_m commits nothing over a half-built recovery" "$t58_head" "$(git -C "$T_A" rev-parse HEAD)"
-done
-SYNC_MODE=(--default); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "a normal sync does not push a half-built recovery" "$t58_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--default); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "the peer change merged while stuck is not undone" "v2" \
-  "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/p.md" 2>/dev/null || echo missing)"
-assert_eq "the retry pushes this host's edit" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
-assert_eq "the over-cap blob never reaches the vault" "absent" \
-  "$(git --git-dir="$T_VAULT" cat-file -e "$t58_big" 2>/dev/null && echo present || echo absent)"
-assert_eq "the over-cap file stays on disk" "$t58_big" "$(git hash-object "$T_A/notes/huge.bin")"
-
+echo '{"k":1}' > "$T_A/notes/credentials.json"
+SYNC_MODE=(--default); _sync_a; _sync_a
+assert_eq "the vault never gets it" "missing" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/credentials.json" 2>/dev/null || echo missing)"
+assert_eq "no local commit holds it" "" "$(git -C "$T_A" log --all --format=%H -- notes/credentials.json)"
+assert_eq "it stays on disk" '{"k":1}' "$(cat "$T_A/notes/credentials.json")"
+assert_eq "one alert across two syncs" "1" "$(ls "$T_A/results" 2>/dev/null | grep -c '^proactive-' || true)"
 
 echo
-echo "==== Test 59: both hosts edit one file while stuck; recovery keeps the peer's newer edit (#5107) ===="
-_two_hosts t59 "$T46_REPO"
-printf 'L%s\n' 1 2 3 4 5 6 7 8 > "$T_B/notes/shared.md"; SYNC_MODE=(--push-only); _sync_b
+echo "==== Test 70: a credential-shaped file that becomes a symlink is not staged (#5107) ===="
+_two_hosts t70 "$PUB_REPO"
 SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-sed 's/^L1$/A1/' "$T_A/notes/shared.md" > "$T_A/s.tmp" && mv "$T_A/s.tmp" "$T_A/notes/shared.md"
-git -C "$T_A" add notes/shared.md; _precommit_big_a notes/huge.bin
-sed 's/^L8$/B2/' "$T_B/notes/shared.md" > "$T_B/s.tmp" && mv "$T_B/s.tmp" "$T_B/notes/shared.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-sed 's/^B2$/B3/' "$T_B/notes/shared.md" > "$T_B/s.tmp" && mv "$T_B/s.tmp" "$T_B/notes/shared.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-SYNC_MODE=(--pull-only); _sync_b
-t59_want="$(printf 'A1\nL2\nL3\nL4\nL5\nL6\nL7\nB3')"
-assert_eq "this host has its own line and the peer's newer line" "$t59_want" "$(cat "$T_A/notes/shared.md")"
-assert_eq "the vault has both" "$t59_want" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/shared.md" 2>/dev/null || echo missing)"
-assert_eq "the peer has both" "$t59_want" "$(cat "$T_B/notes/shared.md")"
-assert_eq "the over-cap file stays on disk" "present" "$([ -f "$T_A/notes/huge.bin" ] && echo present || echo absent)"
-
-echo
-echo "==== Test 60: a rollback after a run killed mid-merge does not keep conflict markers (#5107) ===="
-_two_hosts t60 "$T46_REPO"
-echo base > "$T_A/notes/c.md"; SYNC_MODE=(--push-only); _sync_a
-SYNC_MODE=(--pull-only); _sync_b
-echo peer > "$T_B/notes/c.md"; SYNC_MODE=(--push-only); _sync_b
-echo mine > "$T_A/notes/c.md"; git -C "$T_A" commit -qam mine
-echo local > "$T_A/notes/a.md"
-git -C "$T_A" fetch -q origin
-t60_pre=$(git -C "$T_A" rev-parse HEAD)
-mkdir -p "$T_A/.git/sutando-rollback"; echo "$t60_pre" > "$T_A/.git/sutando-rollback/target"
-git -C "$T_A" merge -q --no-edit "origin/host/t60hostB/t60b" >/dev/null 2>&1 || true
-SYNC_MODE=(--push-only); _sync_a
-assert_eq "the file is back to this host's version, not conflict markers" "mine" "$(cat "$T_A/notes/c.md")"
-assert_eq "the uncommitted local edit survives" "local" "$(cat "$T_A/notes/a.md")"
-assert_eq "the vault gets this host's version" "mine" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/c.md" 2>/dev/null || echo missing)"
-
-
-# A is stuck; B creates n.md and d.md; A merges them, edits n.md, deletes d.md; B edits n.md.
-_t61_scenario() {
-  _two_hosts "$1" "$T46_REPO"
-  SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-  _precommit_big_a notes/huge.bin; t61_big=$(git -C "$T_A" rev-parse HEAD:notes/huge.bin)
-  SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-  printf 'top0\nmid\nbot0\n' > "$T_B/notes/n.md"; echo d > "$T_B/notes/d.md"; _sync_b
-  SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-  printf 'topA\nmid\nbot0\n' > "$T_A/notes/n.md"; rm "$T_A/notes/d.md"
-  SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-  if [ "$2" = yes ]; then printf 'top0\nmid\nbotB3\n' > "$T_B/notes/n.md"; _sync_b; fi
-}
-# One sync each, in the order given ("A B" or "B A").
-_sync_order() { local h; for h in $1; do SYNC_MODE=(--default); if [ "$h" = A ]; then _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; else _sync_b; fi; done; }
-for _order in "A B" "B A"; do for _bedit in yes no; do
-t61_id="t61${_order// /}$_bedit"
-if [ "$_bedit" = yes ]; then t61_peer=botB3; else t61_peer=bot0; fi
-echo
-echo "==== Test 61 (sync order $_order, later peer edit: $_bedit): recovery stops on files a peer created while stuck, and the documented route reaches the right result (#5107) ===="
-_t61_scenario "$t61_id" "$_bedit"
-t61_head=$(git -C "$T_A" rev-parse HEAD); t61_alerts=$(_alerts_a); t61_tipA=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
-t61_rc=0; t61_out=$(env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize 2>&1) || t61_rc=$?
-assert_eq "(a) recovery stops" "nonzero" "$([ "$t61_rc" -ne 0 ] && echo nonzero || echo zero)"
-assert_eq "(a) and changes nothing" "$t61_head" "$(git -C "$T_A" rev-parse HEAD)"
-case "$t61_out" in *notes/n.md*notes/d.md*|*notes/d.md*notes/n.md*) echo "  OK: (a) it names both files"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: (a) files not named: $t61_out"; fail=$((fail+1)) ;; esac
-assert_eq "(a) the owner gets an alert" "$((t61_alerts + 1))" "$(_alerts_a)"
-_sync_order "$_order"
-assert_eq "(a) after a later sync, the peer keeps its version" "$(printf 'top0\nmid\n%s' "$t61_peer")" "$(cat "$T_B/notes/n.md")"
-assert_eq "(a) this host's vault branch is untouched" "$t61_tipA" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
-# (b) The documented route: --set-aside, one sync each, the owner redoes the set-aside
-# changes from the copies, then each host syncs twice.
-t61_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize --set-aside >/dev/null 2>&1 || t61_rc=$?
-assert_eq "(b) --set-aside recovers" "0" "$t61_rc"
-case "$(cat "$T_A/.git/sutando-set-aside/notes/n.md" 2>/dev/null)" in topA*) echo "  OK: (b) this host's version is set aside"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: (b) no set-aside copy"; fail=$((fail+1)) ;; esac
-_sync_order "$_order"
-sed 's/^top0$/topA/' "$T_A/notes/n.md" > "$T_A/n.tmp" && mv "$T_A/n.tmp" "$T_A/notes/n.md"; rm -f "$T_A/notes/d.md"
-_sync_order "$_order"; _sync_order "$_order"
-t61_want="$(printf 'topA\nmid\n%s' "$t61_peer")"
-assert_eq "(b) this host ends on the control result" "$t61_want" "$(cat "$T_A/notes/n.md")"
-assert_eq "(b) the vault holds the control result" "$t61_want" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/n.md" 2>/dev/null || echo missing)"
-assert_eq "(b) the peer ends on the control result" "$t61_want" "$(cat "$T_B/notes/n.md")"
-assert_eq "(b) the redone deletion holds here" "absent" "$([ -e "$T_A/notes/d.md" ] && echo present || echo absent)"
-assert_eq "(b) and in the vault" "absent" "$(git --git-dir="$T_VAULT" cat-file -e "$T_BR_A:notes/d.md" 2>/dev/null && echo present || echo absent)"
-assert_eq "(b) and on the peer" "absent" "$([ -e "$T_B/notes/d.md" ] && echo present || echo absent)"
-assert_eq "(b) this host's other edit reaches the vault" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
-assert_eq "(b) the over-cap blob never reaches the vault" "absent" \
-  "$(git --git-dir="$T_VAULT" cat-file -e "$t61_big" 2>/dev/null && echo present || echo absent)"
-done; done
-
-echo
-echo "==== Test 62: recovery keeps an uncommitted edit to a file it would otherwise update (#5107) ===="
-_two_hosts t62 "$T46_REPO"
-SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-echo v1 > "$T_B/notes/p.md"; _sync_b
-SYNC_MODE=(--pull-only); _sync_a
-_precommit_big_a notes/huge.bin
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-echo local > "$T_A/notes/p.md"
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "the uncommitted edit is kept" "local" "$(cat "$T_A/notes/p.md" 2>/dev/null || echo missing)"
-
-echo
-echo "==== Test 63: recovery refuses when the vault branch moved on elsewhere (#5107) ===="
-_two_hosts t63 "$T46_REPO"
-SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-_precommit_big_a notes/huge.bin
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-t63_clone="$T_ROOT/clone"; git clone -q "$T_VAULT" "$t63_clone" 2>/dev/null
-git -C "$t63_clone" checkout -q -b adv "origin/$T_BR_A"
-echo other > "$t63_clone/other.md"; git -C "$t63_clone" add other.md
-git -C "$t63_clone" -c user.name=t -c user.email=t@t commit -qm other
-git -C "$t63_clone" push -q origin "HEAD:refs/heads/$T_BR_A"
-t63_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A"); t63_head=$(git -C "$T_A" rev-parse HEAD)
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "the vault branch is left alone" "$t63_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
-assert_eq "HEAD is unchanged" "$t63_head" "$(git -C "$T_A" rev-parse HEAD)"
-
-echo
-echo "==== Test 64: recovery never deletes another host's file (#5107) ===="
-T64_REPO="$TEST_ROOT/t64-repo"; cp -R "$T46_REPO" "$T64_REPO"
-python3 - "$T64_REPO/sutando.config.json" <<'PY'
-import json, sys
-c = json.load(open(sys.argv[1])); c["vault"]["sync"]["include"].append("hosts/*/")
-json.dump(c, open(sys.argv[1], "w"))
-PY
-# The config is read beside the script, so run this repo's copy.
-T64_SYNC_SAVED="$SYNC"; SYNC="$T64_REPO/scripts/sync-workspace.sh"
-_two_hosts t64 "$T64_REPO"
-mkdir -p "$T_B/hosts/t64hostB"; echo f > "$T_B/hosts/t64hostB/f.md"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-_precommit_big_a notes/huge.bin
-git -C "$T_A" rm -q hosts/t64hostB/f.md; git -C "$T_A" commit -qm "delete a peer's file"
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-t64_head=$(git -C "$T_A" rev-parse HEAD)
-SYNC_MODE=(--recover-oversize); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-assert_eq "the vault keeps the other host's file" "f" "$(git --git-dir="$T_VAULT" show "$T_BR_A:hosts/t64hostB/f.md" 2>/dev/null || echo missing)"
-assert_eq "HEAD is unchanged" "$t64_head" "$(git -C "$T_A" rev-parse HEAD)"
-SYNC="$T64_SYNC_SAVED"
-
-echo
-echo "==== Test 65: recovery refuses to publish a credential file an unpushed commit holds (#5107) ===="
-_two_hosts t65 "$T46_REPO"
-SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-echo '{"k":1}' > "$T_A/notes/credentials.json"; git -C "$T_A" add -f notes/credentials.json
-_precommit_big_a notes/huge.bin
-t65_head=$(git -C "$T_A" rev-parse HEAD); t65_tip=$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")
-t65_rc=0; t65_out=$(env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize 2>&1) || t65_rc=$?
-assert_eq "recovery stops" "nonzero" "$([ "$t65_rc" -ne 0 ] && echo nonzero || echo zero)"
-case "$t65_out" in *notes/credentials.json*) echo "  OK: it names the file"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: file not named: $t65_out"; fail=$((fail+1)) ;; esac
-assert_eq "and changes nothing" "$t65_head" "$(git -C "$T_A" rev-parse HEAD)"
-assert_eq "the vault is untouched" "$t65_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
-# The route the alert gives: untrack, commit, recover again.
-git -C "$T_A" rm -q --cached -- notes/credentials.json && git -C "$T_A" commit -qm 'untrack credentials'
-t65_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize >/dev/null 2>&1 || t65_rc=$?
-assert_eq "after untracking, recovery succeeds" "0" "$t65_rc"
-assert_eq "the vault never gets the credential file" "missing" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/credentials.json" 2>/dev/null || echo missing)"
-assert_eq "this host's other edit reaches the vault" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
-assert_eq "the credential file stays on disk" '{"k":1}' "$(cat "$T_A/notes/credentials.json" 2>/dev/null || echo missing)"
-
-echo
-echo "==== Test 66: a replay conflict names the path, and --set-aside gets through (#5107) ===="
-_two_hosts t66 "$T46_REPO"
-printf 'v0\0' > "$T_B/notes/b.bin"; SYNC_MODE=(--push-only); _sync_b
-SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
-_precommit_big_a notes/huge.bin
-SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-printf 'v1\0' > "$T_B/notes/b.bin"; _sync_b
-SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-printf 'v2\0' > "$T_A/notes/b.bin"; SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
-t66_head=$(git -C "$T_A" rev-parse HEAD)
-t66_rc=0; t66_out=$(env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize 2>&1) || t66_rc=$?
-assert_eq "recovery stops" "nonzero" "$([ "$t66_rc" -ne 0 ] && echo nonzero || echo zero)"
-assert_eq "and changes nothing" "$t66_head" "$(git -C "$T_A" rev-parse HEAD)"
-case "$t66_out" in *"conflict"*notes/b.bin*) echo "  OK: it names the conflicting file"; pass=$((pass+1)) ;;
-  *) echo "  FAIL: conflicting file not named: $t66_out"; fail=$((fail+1)) ;; esac
-t66_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize --set-aside >/dev/null 2>&1 || t66_rc=$?
-assert_eq "--set-aside recovers" "0" "$t66_rc"
-_sync_order "A B"; _sync_order "A B"
-assert_eq "the peer keeps its version" "$(printf 'v1\0' | git hash-object --stdin)" "$(git hash-object "$T_B/notes/b.bin")"
-assert_eq "this host gets the peer's version" "$(printf 'v1\0' | git hash-object --stdin)" "$(git hash-object "$T_A/notes/b.bin")"
-assert_eq "this host's version is set aside" "$(printf 'v2\0' | git hash-object --stdin)" "$(git hash-object "$T_A/.git/sutando-set-aside/notes/b.bin" 2>/dev/null || echo missing)"
-assert_eq "this host's other edit reaches the vault" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
+echo v0 > "$T_A/notes/x-token.json"; git -C "$T_A" add -f notes/x-token.json; git -C "$T_A" commit -qm "pre-guard token"
+_sync_a
+echo secret > "$T_A/secret.txt"; rm "$T_A/notes/x-token.json"; ln -s ../secret.txt "$T_A/notes/x-token.json"
+_sync_a
+# The guard refuses the change by untracking the file (as for any credential-shaped edit).
+assert_eq "the vault never gets the symlink" "no-symlink" \
+  "$([ "$(git --git-dir="$T_VAULT" ls-tree "$T_BR_A" -- notes/x-token.json | awk '{print $1}')" = 120000 ] && echo symlink || echo no-symlink)"
+assert_eq "the symlink stays on disk" "symlink" "$([ -L "$T_A/notes/x-token.json" ] && echo symlink || echo other)"
 
 # ============================================================================
 echo
 echo "===================="
 echo "Total: $((pass+fail)) — pass: $pass, fail: $fail"
+SWH_DONE=1
 exit $fail

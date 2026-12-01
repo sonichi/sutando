@@ -837,6 +837,16 @@ _credential_shaped_path() {
     return 1
 }
 
+# Tell the owner once per path that a credential-shaped file is being kept out of the backup.
+_alert_secret_once() {
+    local _seen
+    _seen="$(git rev-parse --git-dir)/sutando-secret-alerted"
+    grep -Fxq -- "$1" "$_seen" 2>/dev/null && return 0
+    _alert_owner "Workspace backup is keeping '$1' out of the vault: it looks like a credential file. It stays on disk. To stop this alert for good, move it out of the workspace or add it to vault.sync.exclude." \
+        && printf '%s\n' "$1" >> "$_seen"
+    return 0
+}
+
 _refuse_staged_secrets() {
     local _secret_hits=0 _sf
     while IFS= read -r -d '' _sf; do
@@ -845,10 +855,11 @@ _refuse_staged_secrets() {
             # reset is the fallback for an added-but-never-committed path.
             git rm -q --cached -- "$_sf" 2>/dev/null || git reset -q HEAD -- "$_sf" 2>/dev/null || true
             color_warn "sync-workspace: SECRET-GUARD refused '$_sf' (credential-shaped path) — kept on disk, never synced"
+            _alert_secret_once "$_sf"
             _secret_hits=$((_secret_hits + 1))
         fi
-    done < <(git diff --cached --name-only --diff-filter=AM -z)
-    # --diff-filter=AM is LOAD-BEARING: a staged DELETION of a secret is the
+    done < <(git diff --cached --name-only --diff-filter=AMT -z)
+    # --diff-filter=AMT is LOAD-BEARING (T: a file turned into a symlink is a new write): a staged DELETION of a secret is the
     # carrier-set untrack doing its job — on first live run the unfiltered
     # loop matched those D entries and its reset fallback RESTORED the .env
     # files to the index, silently undoing the heal (caught 2026-06-11).
@@ -1521,6 +1532,7 @@ _commit_local_pre_pull() {
     local _stage_rc=0
     _stage_carrier --ignore-removal 2>/dev/null || _stage_rc=$?
     [ "$_stage_rc" -ne 2 ] || return 1
+    _refuse_staged_secrets
     if ! git diff --cached --quiet 2>/dev/null; then
         git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}" \
             && log "_pull_only_impl: committed local edits before the pull (a refused pull now resets to a commit that holds them)"
@@ -1760,14 +1772,15 @@ _pull_only_impl() {
 # tripwire, commit if anything changed, push to origin/host/<hostname>.
 
 _recover_dir() { echo "$WORKSPACE_DIR/.git/sutando-recover"; }
+_recover_die() { unset GIT_INDEX_FILE; rm -rf "$(_recover_dir).build"; die "$@"; }
 
 # Stops recovery, changing nothing; $1 lists the paths, $2 says why. Alerts the owner with
 # the documented way through (--set-aside).
 _recover_refuse() {
     local _names
     _names="$(paste -sd ',' "$1" | sed 's/,/, /g')"
-    _alert_owner "Workspace backup recovery stopped, nothing changed: $2 ($_names). To continue, run: bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --recover-oversize --set-aside. It copies this host's versions of those files to $(printf '%q' "$WORKSPACE_DIR/.git/sutando-set-aside"); the next sync brings back the other host's versions, and you redo your changes to them by hand." || true
-    die "recover-oversize: stopped, nothing changed: $2 ($_names); see the alert above"
+    _alert_owner "Workspace backup recovery stopped, nothing changed: $2 ($_names). To continue, run: bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --recover-oversize --set-aside. It copies this host's versions of those files to a new folder under $(printf '%q' "$WORKSPACE_DIR/.git/sutando-set-aside/"); the next sync brings back the other host's versions, and you redo your changes to them by hand." || true
+    _recover_die "recover-oversize: stopped, nothing changed: $2 ($_names); see the alert above"
 }
 
 # An unfinished rebuild leaves HEAD on the vault tip without this host's changes; a normal
@@ -1799,7 +1812,8 @@ _recover_oversize_impl() {
         return 0
     fi
     local _seg _out _tip _n _d _old _c _p _st _host _max _empty _parent _tree _new _resume _sz _ex=()
-    local _set_aside="${1:-}" _aside="$WORKSPACE_DIR/.git/sutando-set-aside"
+    # Each run keeps its own copies, so an earlier run's copy is never mistaken for this one's.
+    local _set_aside="${1:-}" _aside="$WORKSPACE_DIR/.git/sutando-set-aside/$(date +%Y%m%dT%H%M%S)-$$"
     _seg="$(_host_ws_segment)"
     _d="$(_recover_dir)"
     _max="$(_max_file_bytes)"
@@ -1810,6 +1824,7 @@ _recover_oversize_impl() {
             || die "recover-oversize: an earlier run recorded commit '$_old', which is gone; fix by hand, then remove $_d"
         color_warn "sync-workspace: finishing an earlier --recover-oversize run (from $_old)"
         [ -f "$_d/set-aside" ] && _set_aside=1
+        [ -s "$_d/aside-dir" ] && _aside="$(cat "$_d/aside-dir")"
     else
         git rev-parse -q --verify HEAD >/dev/null || { echo "sync-workspace: nothing to recover (no commit yet)"; return 0; }
         _old="$(git rev-parse HEAD)"
@@ -1833,11 +1848,11 @@ _recover_oversize_impl() {
     rm -rf "$_d.build" && mkdir -p "$_d.build" || die "recover-oversize: cannot write $_d.build; nothing changed"
     # Own commits: the first-parent line, minus peer commits a fast-forward pull brought in.
     git rev-list --reverse --first-parent --no-merges "$_old" ${_tip:+--not "$_tip"} > "$_d.build/commits" \
-        || die "recover-oversize: cannot list the unpushed commits; nothing changed"
+        || _recover_die "recover-oversize: cannot list the unpushed commits; nothing changed"
     _empty="$(git hash-object -t tree /dev/null)"
     export GIT_INDEX_FILE="$_d.build/index"
     if [ -n "$_tip" ]; then git read-tree "$_tip"; else git read-tree --empty; fi \
-        || die "recover-oversize: cannot read the vault tip; nothing changed"
+        || _recover_die "recover-oversize: cannot read the vault tip; nothing changed"
     : > "$_d.build/left-out"; : > "$_d.build/own"; : > "$_d.build/added"; : > "$_d.build/peer-files"
     while IFS= read -r _c; do
         [ -z "$(git for-each-ref --contains "$_c" --count=1 refs/remotes/origin/)" ] || continue
@@ -1864,7 +1879,7 @@ _recover_oversize_impl() {
             _ex+=(":(exclude,literal)$_p"); printf '%s\n' "$_p" >> "$_d.build/left-out"
         done < "$_d.build/peer-files"
         if [ -n "$_tip" ]; then git read-tree "$_tip"; else git read-tree --empty; fi \
-            || die "recover-oversize: cannot read the vault tip; nothing changed"
+            || _recover_die "recover-oversize: cannot read the vault tip; nothing changed"
         while IFS= read -r _c; do
             # Left out for good: blobs over the cap, and SQLite files the vault never had.
             while IFS= read -r -d '' _p; do
@@ -1875,7 +1890,7 @@ _recover_oversize_impl() {
             done < <(git diff-tree -r --root --no-renames --no-commit-id --name-only -z "$_c")
             _parent="$(git rev-parse -q --verify "$_c^" || echo "$_empty")"
             git diff --binary --full-index --no-renames "$_parent" "$_c" -- . ${_ex[@]+"${_ex[@]}"} > "$_d.build/patch" \
-                || die "recover-oversize: cannot read commit $_c; nothing changed"
+                || _recover_die "recover-oversize: cannot read commit $_c; nothing changed"
             [ -s "$_d.build/patch" ] || continue
             git apply --cached --3way "$_d.build/patch" >> "$LOG" 2>&1 && continue
             git ls-files -u | cut -f 2- | sort -u > "$_d.build/conflicts"
@@ -1891,51 +1906,74 @@ _recover_oversize_impl() {
             grep -Fxq -- "$_p" "$_d.build/peer-files" || printf '%s\n' "$_p" >> "$_d.build/peer-files"
         done < "$_d.build/conflicts"
     done
-    _tree="$(git write-tree)" || die "recover-oversize: the rebuilt tree has conflicts; nothing changed"
+    _tree="$(git write-tree)" || _recover_die "recover-oversize: the rebuilt tree has conflicts; nothing changed"
     unset GIT_INDEX_FILE
     if [ -n "$_tip" ] && [ "$_tree" = "$(git rev-parse "$_tip^{tree}")" ]; then
         _new="$_tip"
     else
         _new="$(git commit-tree "$_tree" ${_tip:+-p "$_tip"} -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR} (rebuilt without files over ${SUTANDO_SYNC_MAX_FILE_MB:-50} MB)")" \
-            || die "recover-oversize: cannot write the rebuilt commit; nothing changed"
+            || _recover_die "recover-oversize: cannot write the rebuilt commit; nothing changed"
     fi
     # Recovery publishes commits that never reached the vault, so check everything it adds or
     # changes against the vault tip, not only what is staged.
-    git diff --name-only --no-renames --diff-filter=AM -z "${_tip:-$_empty}" "$_new" \
+    git diff --name-only --no-renames --diff-filter=AMT -z "${_tip:-$_empty}" "$_new" \
         | while IFS= read -r -d '' _p; do if _credential_shaped_path "$_p"; then printf '%s\n' "$_p"; fi; done > "$_d.build/secrets" \
-        || die "recover-oversize: cannot check the rebuilt commit for credentials; nothing changed"
+        || _recover_die "recover-oversize: cannot check the rebuilt commit for credentials; nothing changed"
     if [ -s "$_d.build/secrets" ]; then
         _p="$(paste -sd ',' "$_d.build/secrets" | sed 's/,/, /g')"
-        _alert_owner "Workspace backup recovery stopped, nothing changed: this host's unpushed commits hold credential-shaped files ($_p), and recovery would publish them. Untrack them (they stay on disk) and commit, then run recovery again: git -C $(printf '%q' "$WORKSPACE_DIR") rm -q --cached -- <file> && git -C $(printf '%q' "$WORKSPACE_DIR") commit -qm 'untrack credentials'" || true
-        die "recover-oversize: stopped, nothing changed: the rebuilt commit would publish credential-shaped files ($_p); see the alert above"
+        _alert_owner "Workspace backup recovery stopped, nothing changed: this host's unpushed commits hold credential-shaped files ($_p), and recovery would publish them. Move each one out of the workspace or add it to vault.sync.exclude, so no later sync picks it up; then untrack it and commit (git -C $(printf '%q' "$WORKSPACE_DIR") rm -q --cached -- <file> && git -C $(printf '%q' "$WORKSPACE_DIR") commit -qm 'untrack credentials'), and run recovery again." || true
+        _recover_die "recover-oversize: stopped, nothing changed: the rebuilt commit would publish credential-shaped files ($_p); see the alert above"
     fi
     # Same rule as the push guard: this host never deletes another host's subtree.
     _host="$(_host)"
     if [ -n "$_tip" ] && [ "${SUTANDO_FORCE_SYNC:-0}" != "1" ]; then
         while IFS= read -r -d '' _p; do
-            case "$_p" in hosts/"$_host"/*) ;; hosts/*/*) die "recover-oversize: would delete another host's file '$_p'; nothing changed" ;; esac
+            case "$_p" in hosts/"$_host"/*) ;; hosts/*/*) _recover_die "recover-oversize: would delete another host's file '$_p'; nothing changed" ;; esac
         done < <(git diff --name-only --no-renames --diff-filter=D -z "$_tip" "$_new")
+    fi
+    if [ ! -f "$_d/old" ] && [ -s "$_d.build/peer-files" ]; then
+        # Set-aside files are replaced on disk, so an uncommitted edit to one must be committed first.
+        : > "$_d.build/dirty"
+        while IFS= read -r _p; do
+            if git cat-file -e "$_old:$_p" 2>/dev/null; then
+                git diff --quiet "$_old" -- ":(literal)$_p" 2>/dev/null || printf '%s\n' "$_p" >> "$_d.build/dirty"
+            elif [ -e "$_p" ] || [ -L "$_p" ]; then
+                printf '%s\n' "$_p" >> "$_d.build/dirty"
+            fi
+        done < "$_d.build/peer-files"
+        if [ -s "$_d.build/dirty" ]; then
+            _p="$(paste -sd ',' "$_d.build/dirty" | sed 's/,/, /g')"
+            _recover_die "recover-oversize: stopped, nothing changed: these files have uncommitted changes ($_p); run a normal sync once to commit them, then run this again"
+        fi
     fi
     # Nothing has changed up to here. From now on, a stop is finished by running this again.
     if [ ! -f "$_d/old" ]; then
-        { mkdir -p "$_d" && { [ "$_set_aside" != "1" ] || : > "$_d/set-aside"; } \
+        { mkdir -p "$_d" && { [ "$_set_aside" != "1" ] || { : > "$_d/set-aside" && echo "$_aside" > "$_d/aside-dir"; }; } \
             && echo "$_old" > "$_d/old.tmp" && mv "$_d/old.tmp" "$_d/old"; } \
-            || die "recover-oversize: cannot record $_old; nothing changed"
+            || _recover_die "recover-oversize: cannot record $_old; nothing changed"
     fi
     _resume="run --recover-oversize again to finish (the old commit is $_old)"
     # A file still as the old commit had it now matches the rebuilt one; a file edited since,
     # one left out, or a big file the old commit held stays as it is on disk.
     while IFS= read -r -d '' _p; do
-        # A set-aside file keeps this host's copy under .git, then waits for the peer's version.
+        # A set-aside file keeps this host's copy in this run's directory, then waits for the
+        # peer's version. The file on disk is replaced only once its exact bytes are saved.
         if grep -Fxq -- "$_p" "$_d.build/peer-files"; then
-            if [ -e "$_p" ] && ! [ -e "$_aside/$_p" ]; then
-                { mkdir -p "$(dirname "$_aside/$_p")" && cp -p "$_p" "$_aside/$_p"; } \
-                    || die "recover-oversize: could not set aside '$_p'; $_resume"
+            if [ -e "$_aside/$_p" ]; then
+                # Saved by this run before it stopped: done if disk already shows the result.
+                [ -e "$_p" ] || continue
+                if git cat-file -e "$_new:$_p" 2>/dev/null && git diff --quiet "$_new" -- ":(literal)$_p" 2>/dev/null; then continue; fi
+                cmp -s -- "$_p" "$_aside/$_p" \
+                    || _recover_die "recover-oversize: '$_p' changed since this run set it aside; nothing more changed. $_resume"
+            elif [ -e "$_p" ]; then
+                { mkdir -p "$(dirname "$_aside/$_p")" && cp -p "$_p" "$_aside/$_p.tmp" \
+                    && mv "$_aside/$_p.tmp" "$_aside/$_p" && cmp -s -- "$_p" "$_aside/$_p"; } \
+                    || _recover_die "recover-oversize: could not set aside '$_p'; $_resume"
             fi
             if git cat-file -e "$_new:$_p" 2>/dev/null; then
-                git checkout -q "$_new" -- ":(literal)$_p" || die "recover-oversize: could not update '$_p'; $_resume"
+                git checkout -q "$_new" -- ":(literal)$_p" || _recover_die "recover-oversize: could not update '$_p'; $_resume"
             else
-                rm -f -- "$_p" || die "recover-oversize: could not remove '$_p'; $_resume"
+                rm -f -- "$_p" || _recover_die "recover-oversize: could not remove '$_p'; $_resume"
             fi
             continue
         fi
@@ -1944,19 +1982,23 @@ _recover_oversize_impl() {
         _sz="$(git cat-file -s "$_old:$_p" 2>/dev/null || echo 0)"
         [ "$_sz" -gt "$_max" ] && continue
         if git cat-file -e "$_new:$_p" 2>/dev/null; then
-            git checkout -q "$_new" -- ":(literal)$_p" || die "recover-oversize: could not update '$_p'; $_resume"
+            git checkout -q "$_new" -- ":(literal)$_p" || _recover_die "recover-oversize: could not update '$_p'; $_resume"
         else
-            rm -f -- "$_p" || die "recover-oversize: could not remove '$_p'; $_resume"
+            rm -f -- "$_p" || _recover_die "recover-oversize: could not remove '$_p'; $_resume"
         fi
     done < <(git diff --name-only --no-renames -z "$_old" "$_new")
     { git update-ref -m "sync-workspace: recover-oversize" HEAD "$_new" && git read-tree "$_new"; } \
-        || die "recover-oversize: could not move the branch; $_resume"
+        || _recover_die "recover-oversize: could not move the branch; $_resume"
+    if [ -s "$_d.build/peer-files" ]; then
+        echo "sync-workspace: after the next sync, redo this host's changes to the set-aside files:"
+        while IFS= read -r _p; do
+            if [ -e "$_aside/$_p" ]; then echo "  edit again:   $_p (this host's version: $_aside/$_p)"
+            else echo "  delete again: $_p"; fi
+        done < "$_d.build/peer-files"
+    fi
     rm -rf "$_d" "$_d.build"
     log "_recover_oversize_impl: rebuilt $_old on ${_tip:-an empty branch} as $_new"
-    if [ -d "$_aside" ]; then
-        echo "sync-workspace: this host's versions of the set-aside files are in $_aside; redo those changes after the next sync"
-    fi
-    _push_host_branch "$_seg" "$_tip" || die "recover-oversize: rebuilt locally, but the push failed; see $LOG"
+    _push_host_branch "$_seg" "$_tip" || _recover_die "recover-oversize: rebuilt locally, but the push failed; see $LOG"
     echo "sync-workspace: recovered and pushed to host/${_seg}; the next sync merges peer changes again"
 }
 

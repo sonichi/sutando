@@ -131,7 +131,9 @@ It rebuilds the unpushed work as one new commit on top of what the vault already
 - The new commit is built before anything in the workspace changes. If a run stops part way, run it again to finish; until then a normal sync refuses to run.
 - It stops and changes nothing when something is staged but not committed, when one of this host's changes does not apply cleanly to the vault's version, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
 
-**When recovery stops on a credential file.** Recovery publishes commits that never reached the vault, so it checks every file it would add or change. If one is credential-shaped (`.env`, `credentials*.json`, `token.json` and similar), it stops, changes nothing, and names the file. Untrack it (it stays on disk), commit, and run recovery again:
+A normal sync also never commits a credential-shaped file, including in the commit it makes before each pull; it alerts once per file.
+
+**When recovery stops on a credential file.** Recovery publishes commits that never reached the vault, so it checks every file it would add or change. If one is credential-shaped (`.env`, `credentials*.json`, `token.json` and similar), it stops, changes nothing, and names the file. First move the file out of the workspace, or add it to `vault.sync.exclude`, so no later sync picks it up. Then untrack it, commit, and run recovery again:
 
 ```bash
 git -C <workspace> rm -q --cached -- <file> && git -C <workspace> commit -qm 'untrack credentials'
@@ -144,7 +146,7 @@ bash <repo>/scripts/sync-workspace.sh --recover-oversize --set-aside
 bash <repo>/scripts/sync-workspace.sh
 ```
 
-The first command recovers as usual, but it leaves the named files out. It copies this host's versions of them to `<workspace>/.git/sutando-set-aside/` and removes them from disk. The normal sync then brings back the other host's current versions, including its later edits. Then redo this host's changes to those files by hand, from the copies: edit them again, or delete them again.
+The first command recovers as usual, but it leaves the named files out. It copies this host's versions of them to a new folder for that run, `<workspace>/.git/sutando-set-aside/<date>T<time>-<pid>/` (a stopped run that is run again keeps using its own folder). Only after checking each copy does it put the vault's version of the file on disk, or remove the file when the vault has none. It stops, changing nothing, if one of those files has uncommitted changes: run a normal sync once to commit them, then run it again. The normal sync then brings back the other host's current versions, including its later edits. Then redo this host's changes to those files by hand, from the copies. The run ends by listing each file as "edit again" (with the path of its copy) or "delete again".
 
 The old commits stay in `git reflog`. The check can also flag a file that was pushed long ago, deleted, and then re-added in an unpushed commit; `--recover-oversize` handles that the same way.
 
