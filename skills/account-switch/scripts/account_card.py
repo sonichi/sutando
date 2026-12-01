@@ -101,6 +101,7 @@ import claude_add  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
+from ag2_sparrow.desktop_accounts import app_data_dirs  # noqa: E402 - the desktop's data folders, one owner
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -111,7 +112,6 @@ ADD = "add"
 RESTART = _REPO / "src" / "agent" / "graceful-restart.sh"
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 STORE_SUB = ("accounts", "codex")
-DESKTOP_ID = "space.ag2.desktop"   # the desktop app's data folder name
 ISSUED = ("state", "account-card-keys.json")
 ISSUED_KEPT = 20
 # The owner's taps that started a switch: a tap delivered again (a client resending on reconnect)
@@ -221,23 +221,23 @@ class Unreadable(Exception):
     """The live sign-in exists but cannot be read, so it must not be replaced."""
 
 
+def hosted_app() -> Optional[Path]:
+    """The desktop's data folder when it hosts this engine: $SUTANDO_APP_SUPPORT, which its launcher
+    exports. Not the inferred `<engine>/../runtime.json`: `codex-app-server-select` writes that file too."""
+    app = os.environ.get("SUTANDO_APP_SUPPORT", "").strip()
+    return Path(app) if app else None
+
+
 def store_dir() -> Optional[Path]:
     """The desktop's saved-account store for the core on Codex; None when no desktop keeps one for it."""
-    app = os.environ.get("SUTANDO_APP_SUPPORT", "").strip()
-    if not app:
-        try:
-            from sutando_config import desktop_runtime_selection_path
-            path = desktop_runtime_selection_path()
-        except Exception:  # noqa: BLE001 - no config: no desktop
-            path = None
-        # The path is inferred from an `engine` parent folder; only a runtime.json there proves a desktop hosts it.
-        app = str(path.parent) if path is not None and path.is_file() else ""
-    return Path(app).joinpath(*STORE_SUB) if app else external_store_dir()
+    app = hosted_app()
+    return app.joinpath(*STORE_SUB) if app else external_store_dir()
 
 
 def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None) -> Optional[Path]:
     """A self-run core's store, which the desktop keeps apart from the bundled core's: accounts/
-    codex-external/<first 16 hex of the SHA-256 of this checkout's real path> under its data folder."""
+    codex-external/<first 16 hex of the SHA-256 of this checkout's real path> under its data folder
+    (`data`, else the first of ag2_sparrow's desktop data folders that has it)."""
     try:
         from sutando_config import _find_repo_root
         root = root or _find_repo_root()
@@ -245,10 +245,12 @@ def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None)
         root = None
     if root is None:
         return None
-    data = data or Path.home() / "Library" / "Application Support" / DESKTOP_ID
     key = hashlib.sha256(os.path.realpath(str(root)).encode()).hexdigest()[:16]
-    store = data / STORE_SUB[0] / (STORE_SUB[1] + "-external") / key
-    return store if store.is_dir() else None
+    for folder in [data] if data else app_data_dirs("", "", ""):
+        store = Path(folder) / STORE_SUB[0] / (STORE_SUB[1] + "-external") / key
+        if store.is_dir():
+            return store
+    return None
 
 
 def _claims(jwt: str) -> dict:
@@ -514,8 +516,9 @@ def core_consumer(cdir: Optional[Path]) -> bool:
 
 def claude_index() -> Optional[Path]:
     """The desktop's saved-account index of the core on Claude Code, beside the Codex store."""
-    store = store_dir()
-    return store.parent.parent.joinpath(*CLAUDE_SUB) if store else None
+    app = hosted_app()
+    # A self-run core has no Claude index of its own in the desktop's data folder.
+    return app.joinpath(*CLAUDE_SUB) if app else None
 
 
 def claude_saved(email: str = "") -> list:

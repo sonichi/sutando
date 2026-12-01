@@ -1676,13 +1676,11 @@ class Edges(Base):
             self.assertEqual(_real_runtime(), "claude")
         with mock.patch.object(codex_account, "home", return_value=self.home):
             self.assertEqual(_real_codex_home(), self.home)
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}):
-            (self.app / "runtime.json").write_text("{}")
-            with mock.patch.object(sutando_config, "desktop_runtime_selection_path",
-                                   return_value=self.app / "runtime.json"):
-                self.assertEqual(acc.store_dir(), self.store)
-            with mock.patch.object(sutando_config, "desktop_runtime_selection_path", side_effect=RuntimeError("x")):
-                self.assertIsNone(acc.store_dir())
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)}):
+            self.assertEqual(acc.store_dir(), self.store)
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(acc, "external_store_dir", return_value=None):
+            self.assertIsNone(acc.store_dir())
 
     def test_saved_skips_what_it_cannot_read(self):
         self.keep(B)
@@ -2630,27 +2628,48 @@ class SelfRunCoreStore(unittest.TestCase):
     def test_store_dir_falls_back_to_it_only_with_no_desktop_hosting_the_engine(self):
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
                 mock.patch.object(acc, "external_store_dir", return_value=self.store):
-            import sutando_config
-            with mock.patch.object(sutando_config, "desktop_runtime_selection_path", return_value=None):
-                self.assertEqual(acc.store_dir(), self.store)
+            self.assertEqual(acc.store_dir(), self.store)
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.data)}):
             self.assertEqual(acc.store_dir(), self.data / "accounts" / "codex", "a hosted engine keeps the core's store")
 
-    def test_an_engine_parent_without_runtime_json_is_not_a_hosted_engine(self):
+    def _engine_checkout(self):
         checkout = self.tmp / "engine" / "sutando"
         checkout.mkdir(parents=True)
         key = hashlib.sha256(os.path.realpath(str(checkout)).encode()).hexdigest()[:16]
         own = self.data / "accounts" / "codex-external" / key
         own.mkdir(parents=True)
         (self.tmp / "accounts" / "codex").mkdir(parents=True)
+        return checkout, own
+
+    def test_an_engine_parent_folder_is_not_a_hosted_engine(self):
+        checkout, own = self._engine_checkout()
         real = acc.external_store_dir
         import sutando_config
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
                 mock.patch.object(sutando_config, "_find_repo_root", return_value=checkout), \
                 mock.patch.object(acc, "external_store_dir", side_effect=lambda: real(None, self.data)):
             self.assertEqual(acc.store_dir(), own, "no runtime.json: the checkout's own store")
-            (self.tmp / "runtime.json").write_text('{"coreRuntime": "codex"}')
-            self.assertEqual(acc.store_dir(), self.tmp.resolve() / "accounts" / "codex", "runtime.json: the bundled store")
+            # What `sutando-config.sh codex-app-server-select on` runs in a self-run checkout.
+            sutando_config.persist_codex_app_server(True, repo_root=checkout)
+            self.assertTrue((self.tmp / "runtime.json").is_file(), "the CLI wrote the inferred runtime.json")
+            self.assertEqual(acc.store_dir(), own, "a CLI-written runtime.json is not a desktop")
+            self.assertIsNone(acc.claude_index(), "a self-run core has no Claude index beside its store")
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.tmp)}):
+            self.assertEqual(acc.store_dir(), self.tmp / "accounts" / "codex", "the launcher's env: the bundled store")
+            self.assertEqual(acc.claude_index(), self.tmp / "accounts" / "claude" / "index.json")
+
+    @unittest.skipUnless(sys.platform == "darwin", "the macOS data folder names")
+    def test_the_older_app_data_folder_is_looked_in_too(self):
+        home = self.tmp / "home"
+        key = hashlib.sha256(os.path.realpath(str(self.checkout)).encode()).hexdigest()[:16]
+        base = home / "Library" / "Application Support"
+        old = base / "space.ag2.app" / "accounts" / "codex-external" / key
+        old.mkdir(parents=True)
+        with mock.patch.object(Path, "home", return_value=home):
+            self.assertEqual(acc.external_store_dir(self.checkout), old, "only the older folder has it")
+            new = base / "space.ag2.desktop" / "accounts" / "codex-external" / key
+            new.mkdir(parents=True)
+            self.assertEqual(acc.external_store_dir(self.checkout), new, "the current folder first")
 
     def test_no_checkout_means_no_store(self):
         import sutando_config
