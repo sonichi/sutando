@@ -47,7 +47,8 @@ availability_decision = _authority.availability_decision
 trusted_record = _authority.trusted_record
 account_rows = _authority.account_rows
 core_current_account = _authority.core_current_account
+core_on_api_key = _authority.core_on_api_key
 
 __all__ = ["PROXY_PORT", "PROXY_SCHEME", "PROXY_HOSTS", "points_at_credential_proxy",
            "resolve_available", "availability_decision", "trusted_record",
-           "account_rows", "core_current_account"]
+           "account_rows", "core_current_account", "core_on_api_key"]

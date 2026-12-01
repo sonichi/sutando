@@ -1,6 +1,6 @@
 ---
 name: account-switch
-description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code never travels as a chat message."
+description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box, or an Anthropic API key pasted into an encrypted box and used with no restart; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code or API key never travels as a chat message."
 user-invocable: true
 ---
 
@@ -27,9 +27,10 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
-Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code or
-token in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
-encrypted box (a self-run Claude core) or in Settings, in the app's own box.
+Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
+token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
+encrypted box (a self-run Claude core) or in Settings, in the app's own box. An API key pasted in chat is
+in the room's history: tell them to delete it in the Anthropic Console and add a new key with "Add API key…".
 
 ## The card
 
@@ -129,13 +130,34 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   intent, and that card says so once. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
   `.credentials.json` are never read or written by an add.
+- **Add API key… on a self-run Claude core** (`scripts/claude_api_keys.py`). A card ("Add API key", its own id)
+  shows a box sealed to a key pair made for that one box (`card_seal`), "Save key" and "Cancel"; the owner pastes
+  an Anthropic key (`sk-ant-…`), optionally followed by a space and a name. The gateway keeps only ciphertext
+  (`card_input`); a value missing, unsealed or sealed for another box is dropped unread, and the answer says an
+  unencrypted key may have travelled in the clear. The key becomes a generic-password item of service
+  `Sutando saved Anthropic API key`, account its id (16 hex of a hash of the key), written with `security -i`;
+  `<workspace>/state/claude-api-keys.json` (0600) keeps only its last four characters and the name. Its label is
+  "API key · <last 4>" (then " · <name>"). Saving never switches. The box closes after 600 s.
+- **Use on an API key.** Claude Code (checked on 2.1.333) signs requests with the key its `apiKeyHelper` setting
+  prints whenever one is set, and leaves the folder's claude.ai sign-in unused meanwhile; it watches the folder's
+  `settings.json` and clears its cached key on a change. So "Use" sets `<folder>/settings.json` `apiKeyHelper`
+  to `/usr/bin/security find-generic-password -s 'Sutando saved Anthropic API key' -a <id> -w` (the rest of the
+  file kept, read back). The core and every worker sharing the folder move on their next request; nothing
+  restarts and the folder's Keychain item and `.claude.json` are untouched. "Use" on a subscription account takes
+  the setting out again, after switching the folder's sign-in when it is another account (a failed switch leaves
+  the key in use). An `apiKeyHelper` this card did not set is never changed: both kinds of "Use" are refused
+  while it is there. "Forget" deletes a key not in use (it still works until revoked in the Console).
+- **Quota on an API key.** No 5-hour or 7-day window applies, so `quota_availability` treats the core as having
+  no record while its folder names an `apiKeyHelper`: the sidebar block, the dashboard and `read-quota.py` show
+  no numbers (not 0%), and no limit hold binds.
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action
   of `reply` items (agent_panel v1; no client needs v2 for it). Saved accounts are not repeated as buttons; "Add another
   account" is also a button, for a client that draws no row menus. On the quota card (`--retry`) the
   "Account" row says "Not signed in" only for a refused login, never from the probe at the limit:
   - "Account" (its value the account in use): the account in use, marked " (current)" and disabled; each
-    other saved account (`card:account:core:<key>`, words "Use <account>"); "Add account…"
-    (`card:account:core:add`). At most 8 items: the others by label as many as fit, and the card's text
+    other saved account or API key (`card:account:core:<key>` / `card:account:core:apikey-<id>`, words
+    "Use <account>"); "Add account…" (`card:account:core:add`); on a self-run Claude core "Add API key…"
+    (`card:account:core:apikey-add`). At most 8 items: the others by label as many as fit, and the card's text
     says how many more are saved. A signed-out card lists no account in use.
   - "Runs on" (its value the runtime in use): Claude Code / Codex, the one in use marked and disabled,
     with the core runtime card's own words and commands (`card:runtime:core:<claude|codex>`).
