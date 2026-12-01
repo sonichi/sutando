@@ -708,10 +708,9 @@ if ! command -v tmux > /dev/null 2>&1; then
     exit 127
   fi
   resolve_claude_setup_token_env
-  if [ -n "$SETUP_TOKEN_FILE" ]; then
-    CLAUDE_CODE_OAUTH_TOKEN="$(cat "$SETUP_TOKEN_FILE")" && export CLAUDE_CODE_OAUTH_TOKEN
-    rm -f "$SETUP_TOKEN_FILE"
-    echo $$ > "${SETUP_TOKEN_FILE%/*}/pid-$SESSION"
+  if [ -n "$SETUP_TOKEN_FILE" ] && ! claude_take_setup_token_client "$SETUP_TOKEN_FILE" "$SESSION"; then
+    echo "  ⚠ the launch's setup-token client secret could not be read — not starting Claude without it." >&2
+    exit 78
   fi
   stash_shutdown_sentinel
   clear_shutdown_sentinel

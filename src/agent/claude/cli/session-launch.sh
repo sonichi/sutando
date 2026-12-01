@@ -607,9 +607,7 @@ resolve_claude_setup_token_env() {
   SETUP_TOKEN_FILE="$("$PY" "$REPO/src/claude_setup_token.py" client --session "$SESSION" \
     --config-dir "${CLAUDE_CONFIG_DIR:-}" 2>/dev/null)" || SETUP_TOKEN_FILE=""
   [ -n "$SETUP_TOKEN_FILE" ] && [ -f "$SETUP_TOKEN_FILE" ] || { SETUP_TOKEN_FILE=""; return 0; }
-  # The pid written is claude's (exec keeps it); the proxy honours the secret only while it lives.
-  SETUP_TOKEN_PREFIX=(sh -c 'CLAUDE_CODE_OAUTH_TOKEN="$(cat "$1")"; rm -f "$1"; echo $$ > "${1%/*}/pid-$2"; export CLAUDE_CODE_OAUTH_TOKEN; shift 2; exec "$@"' \
-    sh "$SETUP_TOKEN_FILE" "$SESSION")
+  SETUP_TOKEN_PREFIX=("$REPO/src/agent/claude/cli/setup-token/claude" "$SETUP_TOKEN_FILE" "$SESSION")
   echo "  ✓ Claude signs in through the credential proxy (an account's setup token, else its sign-in)"
 }
 

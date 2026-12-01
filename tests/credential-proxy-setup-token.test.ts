@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	createProxyServer, scopedKeychainService, setupTokenStore, accountKeyOf, accountSnapshotOf, shouldBind,
-	clientRegistry, isRegisteredClient, CLIENT_PREFIX, SETUP_TOKEN_SERVICE_PREFIX,
+	clientRegistry, processStart, isRegisteredClient, CLIENT_PREFIX, SETUP_TOKEN_SERVICE_PREFIX,
 	type ProxyDeps, type SetupTokens,
 } from '../skills/quota-tracker/scripts/credential-proxy.ts';
 
@@ -101,7 +101,7 @@ async function startProxy(extra: Partial<ProxyDeps> = {}): Promise<number> {
 		readAccount: () => null,
 		accountSnapshot: () => (active ? { key: active, label: `acct_${active.slice(0, 6)}` } : null),
 		setupTokens: setupTokenStore(fakeLookup, () => now),
-		clientSecrets: () => registered,
+		clientSecrets: async () => registered,
 		now: () => now,
 		idleTimeoutMs: 5000,
 		...extra,
@@ -280,25 +280,44 @@ test('setupTokenStore: cached per TTL; an unreadable Keychain backs off and keep
 	assert.equal(await store.get(KEY_A), '', 'an absent item clears the token');
 });
 
-test('a secret expires with its launch: honoured only while the pid its launch wrote is alive', () => {
+test('a secret expires with its launch: honoured only while the recorded pid is the same process (start time)', async () => {
 	const dir = mkdtempSync(join(tmpdir(), 'clients-'));
 	try {
 		const path = join(dir, 'clients');
-		const live = new Set<number>([4242]);
-		const read = clientRegistry(path, (pid) => live.has(pid));
-		assert.deepEqual(read(), [], 'no registry: nothing');
+		const START = 'Mon Nov 30 14:00:00 2026';
+		const live = new Map<number, string>([[4242, START]]);
+		let t = 0;
+		let probes = 0;
+		const read = clientRegistry(path, async (pid) => { probes++; return live.get(pid) ?? null; }, () => t);
+		assert.deepEqual(await read(), [], 'no registry: nothing');
 		writeFileSync(path, `core-x ${SECRET}\nworker-y junk\nbad line ${SECRET}\n`);
-		assert.deepEqual(read(), [], 'registered but not yet started (no pid): refused');
-		writeFileSync(join(dir, 'pid-core-x'), '4242\n');
-		assert.deepEqual(read(), [SECRET], 'running launch: honoured');
+		assert.deepEqual(await read(), [], 'registered but not yet started (no pid): refused');
+		writeFileSync(join(dir, 'pid-core-x'), `4242 ${START}\n`);
+		assert.deepEqual(await read(), [SECRET], 'running launch: honoured');
+		const before = probes;
+		await read();
+		assert.equal(probes, before, 'the start time is cached briefly, not probed per request');
+		t += 10_000;
 		live.delete(4242);
-		assert.deepEqual(read(), [], 'launch ended: refused');
+		assert.deepEqual(await read(), [], 'launch ended: refused');
+		t += 10_000;
+		live.set(4242, 'Mon Nov 30 15:00:00 2026');
+		assert.deepEqual(await read(), [], 'pid reused by another process (other start time): refused');
+		writeFileSync(join(dir, 'pid-core-x'), '4242\n');
+		live.set(4242, START);
+		t += 10_000;
+		assert.deepEqual(await read(), [], 'a pid without its start time: refused');
 		writeFileSync(join(dir, 'pid-core-x'), 'not-a-pid');
-		live.add(4242);
-		assert.deepEqual(read(), [], 'garbage pid: refused');
+		assert.deepEqual(await read(), [], 'garbage pid: refused');
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test('processStart reads a live process and returns null for one that is gone', async () => {
+	const mine = await processStart(process.pid);
+	assert.ok(mine && /\d{4}$/.test(mine), `own start time: ${mine}`);
+	assert.equal(await processStart(2 ** 22 + 12345), null);
 });
 
 test('a caller outside the session cannot trigger substitution: no secret, wrong secret, ended launch', async () => {

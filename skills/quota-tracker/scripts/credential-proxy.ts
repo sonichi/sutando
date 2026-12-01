@@ -14,7 +14,7 @@
 
 import { createServer, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { writeFileSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -540,26 +540,46 @@ const CLIENT_SECRET = /^sutando-client-[0-9a-f]{64}$/;
 
 const SESSION_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
 
-/** A pid is a live process (EPERM: alive under another user). */
-export function pidAlive(pid: number): boolean {
-	try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+const START_CACHE_MS = 5_000;
+
+/** A process's start time as `ps -o lstart=` prints it (C locale, spaces collapsed, as the launch records it),
+ *  or null when it is not running. */
+export function processStart(pid: number): Promise<string | null> {
+	return new Promise((resolve) => {
+		execFile('ps', ['-o', 'lstart=', '-p', String(pid)], { timeout: 3_000, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } }, (err, out) => {
+			const t = String(out ?? '').replace(/\s+/g, ' ').trim();
+			resolve(err || !t ? null : t);
+		});
+	});
 }
 
-/** The secrets of launches still running: a registry line (`session secret`) counts only while the pid
- *  its launch wrote (`pid-<session>`) is alive, so a secret expires with its launch and on relaunch. */
+/** The secrets of launches still running: a registry line (`session secret`) counts only while the process
+ *  its launch recorded (`pid-<session>`: pid and start time) is that same process, so a reused pid does not. */
 export function clientRegistry(
-	path: string = statusPath('claude-setup-token/clients'), alive: (pid: number) => boolean = pidAlive,
-): () => string[] {
-	return () => {
-		let text = '';
+	path: string = statusPath('claude-setup-token/clients'),
+	startOf: (pid: number) => Promise<string | null> = processStart, now: () => number = Date.now,
+): () => Promise<string[]> {
+	const starts = new Map<number, { at: number; value: Promise<string | null> }>();
+	const cachedStart = (pid: number) => {
+		const hit = starts.get(pid);
+		if (hit && now() - hit.at < START_CACHE_MS) return hit.value;
+		const value = startOf(pid);
+		starts.set(pid, { at: now(), value });
+		return value;
+	};
+	return async () => {
+		let text: string;
 		try { text = readFileSync(path, 'utf8'); } catch { return []; }
 		const out: string[] = [];
 		for (const line of text.split('\n')) {
 			const [session, secret, extra] = line.trim().split(/\s+/);
 			if (extra !== undefined || !SESSION_NAME.test(session ?? '') || !CLIENT_SECRET.test(secret ?? '')) continue;
-			let pid = NaN;
-			try { pid = Number(readFileSync(join(dirname(path), `pid-${session}`), 'utf8').trim()); } catch { continue; }
-			if (Number.isInteger(pid) && pid > 1 && alive(pid)) out.push(secret);
+			let rec: string;
+			try { rec = readFileSync(join(dirname(path), `pid-${session}`), 'utf8').replace(/\s+/g, ' ').trim(); } catch { continue; }
+			const [pidText, ...when] = rec.split(' ');
+			const pid = Number(pidText);
+			if (!Number.isInteger(pid) || pid <= 1 || when.length === 0) continue;
+			if (await cachedStart(pid) === when.join(' ')) out.push(secret);
 		}
 		return out;
 	};
@@ -663,7 +683,7 @@ export interface ProxyDeps {
 	accountSnapshot: () => AccountSnapshot | null;
 	setupTokens: SetupTokens;
 	// The registered per-launch client secrets (none: no setup token is ever substituted).
-	clientSecrets: () => string[];
+	clientSecrets: () => Promise<string[]>;
 }
 
 export interface AccountSnapshot { key: string; label: string | null }
@@ -693,7 +713,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		scopedItem: null,
 		configDir: (process.env.CLAUDE_CONFIG_DIR ?? '').trim(),
 		accountSnapshot: () => accountSnapshotOf(readOauthAccount()),
-		clientSecrets: () => [],
+		clientSecrets: async () => [],
 		// The running proxy passes setupTokenStore(); an embedder or test reads no Keychain.
 		setupTokens: NO_SETUP_TOKENS,
 		...overrides,
@@ -836,7 +856,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 			// account's setup token, else its sign-in; an unknown or superseded one is refused here.
 			const auth = headers['authorization'];
 			const looksClient = typeof auth === 'string' && auth.startsWith(`Bearer ${CLIENT_PREFIX}`);
-			const onClient = looksClient && isRegisteredClient(auth, deps.clientSecrets());
+			const onClient = looksClient && isRegisteredClient(auth, await deps.clientSecrets());
 			if (looksClient && !onClient) {
 				res.writeHead(401, { 'content-type': 'application/json' });
 				res.end(clientUnknownBody());

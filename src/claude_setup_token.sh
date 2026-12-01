@@ -10,3 +10,20 @@ claude_drop_setup_token_client() {
   esac
   return 0
 }
+
+# Reads the one-time secret file $1 into this process's CLAUDE_CODE_OAUTH_TOKEN, deletes it and records
+# "<pid> <start time>" for session $2 (the caller execs claude, which keeps both). Returns 1, exporting nothing, when unreadable.
+claude_take_setup_token_client() {
+  _sut_secret="$(cat "$1" 2>/dev/null)" || _sut_secret=""
+  rm -f "$1"
+  case "$_sut_secret" in
+    "$SUTANDO_SETUP_TOKEN_CLIENT_PREFIX"?*) ;;
+    *) unset _sut_secret; return 1 ;;
+  esac
+  _sut_start="$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null)"
+  [ -n "$_sut_start" ] && echo "$$ $_sut_start" > "${1%/*}/pid-$2" || { unset _sut_secret _sut_start; return 1; }
+  CLAUDE_CODE_OAUTH_TOKEN="$_sut_secret"
+  export CLAUDE_CODE_OAUTH_TOKEN
+  unset _sut_secret _sut_start
+  return 0
+}

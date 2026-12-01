@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -45,6 +46,7 @@ SERVICE_PREFIX = "CLAUDE_CODE_OAUTH_TOKEN_"
 INDEX_NAME = "claude-setup-tokens.json"
 CLIENT_DIR = "claude-setup-token"
 REGISTRY = "clients"
+LOCK = "clients.lock"
 REGISTRY_KEEP = 32
 LAUNCH_FILE_MAX_AGE_S = 3600
 _KEY = re.compile(r"[0-9a-f]{16}")
@@ -128,14 +130,20 @@ def issue_client(dir_: Path, session: str, now: Callable = time.time) -> Path:
     deletes. The newest REGISTRY_KEEP sessions are kept; stale launch files are swept."""
     if not _SESSION.fullmatch(session or ""):
         raise ValueError("a session name is required")
-    dir_.mkdir(parents=True, exist_ok=True)
+    dir_.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(dir_, 0o700)
     secret = CLIENT_PREFIX + secrets.token_hex(32)
-    # The launch writes its pid here as it starts; until then, and once it exits, the proxy refuses it.
-    with contextlib.suppress(OSError):
-        (dir_ / f"pid-{session}").unlink()
-    kept = [(s, v) for s, v in read_registry(dir_) if s != session] + [(session, secret)]
-    _write_private(dir_ / REGISTRY, "".join(f"{s} {v}\n" for s, v in kept[-REGISTRY_KEEP:]))
+    # One writer at a time: concurrent launches must not drop each other's registry line.
+    fd = os.open(dir_ / LOCK, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # The launch writes its pid here as it starts; until then, and once it exits, the proxy refuses it.
+        with contextlib.suppress(OSError):
+            (dir_ / f"pid-{session}").unlink()
+        kept = [(s, v) for s, v in read_registry(dir_) if s != session] + [(session, secret)]
+        _write_private(dir_ / REGISTRY, "".join(f"{s} {v}\n" for s, v in kept[-REGISTRY_KEEP:]))
+    finally:
+        os.close(fd)
     for old in dir_.glob("launch-*"):
         with contextlib.suppress(OSError):
             if now() - old.stat().st_mtime > LAUNCH_FILE_MAX_AGE_S:
@@ -159,10 +167,12 @@ def route_allows_setup_token(env: Mapping[str, str], direct: Optional[bool], bef
 
 
 def eligible(config_dir: Optional[str], env: Mapping[str, str], index: dict,
-             core_dir: Optional[str], platform: str = sys.platform) -> bool:
+             core_dir: Optional[str], platform: Optional[str] = None) -> bool:
     """A launch on the core's own folder, routed through the local proxy, once any account has a token.
     Never a worker on its own folder, another route, or an install with nothing enrolled."""
-    if platform != "darwin" or not index or not route_allows_setup_token(env, None, before_routing=False):
+    if (platform or sys.platform) != "darwin" or not index:
+        return False
+    if not route_allows_setup_token(env, None, before_routing=False):
         return False
     return _same_dir(config_dir, core_dir)
 

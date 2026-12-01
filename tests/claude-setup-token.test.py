@@ -89,6 +89,18 @@ check(s1 != s2 and s1.startswith(cst.CLIENT_PREFIX) and len(s1) == len(cst.CLIEN
 check(reg == {"core-x": s2, "worker-y": fw.read_text()}, "4 a relaunch replaces that session's secret; others keep theirs", repr(reg))
 mode = lambda p: stat.S_IMODE(p.stat().st_mode)  # noqa: E731
 check(mode(cdir) == 0o700 and mode(cdir / cst.REGISTRY) == 0o600 and mode(f2) == 0o600, "4 directory 0700, files 0600")
+lines_now = [sess for sess, _ in cst.read_registry(cdir)]
+check(lines_now.count("core-x") == 1 and s1 not in (cdir / cst.REGISTRY).read_text(),
+      "4 one registry line per session: the old secret is gone after the new launch", repr(lines_now))
+conc = tmp / "concurrent-clients"
+procs = [subprocess.Popen([sys.executable, "-c",
+                           "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import claude_setup_token as c;"
+                           " [c.issue_client(Path(sys.argv[2]), sys.argv[3]) for _ in range(25)]",
+                           str(REPO / "src"), str(conc), f"sess-{i}"]) for i in range(4)]
+for pr in procs:
+    pr.wait(timeout=60)
+check(sorted(sess for sess, _ in cst.read_registry(conc)) == [f"sess-{i}" for i in range(4)],
+      "4 concurrent launches all keep their registry line (the write is locked)", repr(cst.read_registry(conc)))
 try:
     cst.issue_client(cdir, "")
     check(False, "4 no session, no secret")
@@ -168,39 +180,65 @@ def pane_command(argv: list) -> list:
     return argv[i:]
 
 
+WRAPPER = str(REPO / "src" / "agent" / "claude" / "cli" / "setup-token" / "claude")
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="http://localhost:7846")
 cmd = pane_command(argv) if argv else []
 secret_now = dict(cst.read_registry(launch_dir)).get("core-x", "")
-check(r.returncode == 0 and cmd[:2] == ["sh", "-c"] and cmd[6] == "claude" if len(cmd) > 6 else False,
-      "6 core folder via the proxy: claude starts through the secret-file prefix", repr(cmd) + r.stderr)
+check(r.returncode == 0 and cmd[:1] == [WRAPPER] and cmd[2:4] == ["core-x", "claude"],
+      "6 core folder via the proxy: claude starts through the setup-token wrapper", repr(cmd) + r.stderr)
 check(bool(secret_now) and all(secret_now not in a for a in argv), "6 the secret is on no argv (only its file's path)")
 check(not any(a == "-e" and b.startswith("CLAUDE_CODE_OAUTH_TOKEN") for a, b in zip(argv, argv[1:]))
       and "set-environment" not in argv,
       "6 tmux's session and global environments never get it (no -e, no set-environment)", repr(argv))
-if len(cmd) > 6:
-    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
-    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-    subprocess.run(cmd[:6] + ["claude"], env=env, timeout=30)
+run_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+run_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+if len(cmd) > 3:
+    subprocess.run(cmd[:3] + ["claude"], env=run_env, timeout=30)
     check(record.read_text() == secret_now, "6 the pane's claude gets exactly the registered secret")
-    check(not Path(cmd[4]).exists(), "6 the one-time file is deleted once read")
-    check((launch_dir / "pid-core-x").read_text().strip().isdigit(), "6 the launch records its pid, which the proxy checks")
+    check(not Path(cmd[1]).exists(), "6 the one-time file is deleted once read")
+    pid_line = (launch_dir / "pid-core-x").read_text().split()
+    check(len(pid_line) > 1 and pid_line[0].isdigit(), "6 the launch records its pid and start time", repr(pid_line))
+record.unlink(missing_ok=True)
+r2 = subprocess.run([WRAPPER, str(tmp / "no-such-file"), "core-x", "claude"], env=run_env, capture_output=True, text=True, timeout=30)
+check(r2.returncode == 78 and not record.exists() and "not starting Claude" in r2.stderr,
+      "6 a failed handoff read fails closed: claude is not started, nothing exported", r2.stderr)
+empty = tmp / "empty-secret"
+empty.write_text("")
+r2 = subprocess.run([WRAPPER, str(empty), "core-x", "claude"], env=run_env, capture_output=True, text=True, timeout=30)
+check(r2.returncode == 78 and not record.exists(), "6 an empty secret file fails closed too")
 first = secret_now
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="http://localhost:7846")
 check(dict(cst.read_registry(launch_dir)).get("core-x") not in ("", first), "6 a relaunch issues a new secret and retires the old")
 check(not (launch_dir / "pid-core-x").exists(), "6 a relaunch clears the old pid until the new launch starts")
 r, argv = launch(WORKER, ANTHROPIC_BASE_URL="http://localhost:7846")
-check(r.returncode == 0 and argv and "sh" not in pane_command(argv)[:1], "6 a worker on its own folder: no secret", repr(argv))
+check(r.returncode == 0 and argv and pane_command(argv)[:1] == ["claude"], "6 a worker on its own folder: no secret", repr(argv))
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="https://gateway.example.test")
-check(argv and pane_command(argv)[:1] != ["sh"], "6 an untrusted route: no secret")
+check(argv and pane_command(argv)[:1] == ["claude"], "6 an untrusted route: no secret")
 r, argv = launch(CORE)
-check(argv and pane_command(argv)[:1] != ["sh"], "6 no proxy route: no secret")
+check(argv and pane_command(argv)[:1] == ["claude"], "6 no proxy route: no secret")
 r, argv = launch(WORKER, ANTHROPIC_BASE_URL="http://localhost:7846", CLAUDE_CODE_OAUTH_TOKEN=fake_secret)
 check("SHELL_TOKEN=\n" in r.stdout and all(fake_secret not in a for a in argv),
       "6 a secret inherited from the core is dropped, not passed on", r.stdout)
 r, argv = launch(WORKER, FAKE_TMUX_GLOBAL=f"CLAUDE_CODE_OAUTH_TOKEN={fake_secret}")
 check("set-environment" in argv and "-u" in argv, "6 a tmux server holding a secret globally has it removed", repr(argv))
 r, argv = launch(CORE, ANTHROPIC_BASE_URL="http://localhost:7846", SUTANDO_TEST_MODE="1")
-check(argv and pane_command(argv)[:1] != ["sh"], "6 a test harness (SUTANDO_TEST_MODE=1) keeps its launch unchanged")
+check(argv and pane_command(argv)[:1] == ["claude"], "6 a test harness (SUTANDO_TEST_MODE=1) keeps its launch unchanged")
+
+# 6b. A runtime switch (Claude to Codex) still finds the wrapped Claude pane to replace it.
+spaced = tmp / "App Support" / "src" / "agent" / "claude" / "cli" / "setup-token"
+spaced.mkdir(parents=True)
+(spaced / "claude").write_text("#!/bin/sh\n")
+rows = (f'@0 0 "{spaced / "claude"}" "{tmp / "App Support"}/launch-1" sutando-core claude --name sutando-core\n'
+        f'@1 0 {WRAPPER.replace(" ", "")} /f core-x claude\n@2 0 "python3 gateway.py"')
+probe_tmux = tmp / "bin-rows"
+probe_tmux.mkdir()
+(probe_tmux / "tmux").write_text('#!/bin/sh\nprintf "%s\\n" "$TMUX_ROWS"\n')
+(probe_tmux / "tmux").chmod(0o755)
+found = subprocess.run(["bash", "-c", f'. {json.dumps(str(REPO / "src" / "agent" / "core-window.sh"))}; '
+                        'sutando_core_window_ids /sock sess all codex claude | tr "\\n" " "'],
+                       env=dict(os.environ, PATH=f"{probe_tmux}:{os.environ['PATH']}", TMUX_ROWS=rows),
+                       capture_output=True, text=True, timeout=30).stdout
+check(found.split() == ["@0", "@1"], "6b the wrapped pane (spaced or not) is a Claude core window", repr(found))
 
 # 7. startup.sh's env-token persist never writes a client secret.
 src = (REPO / "src" / "startup.sh").read_text()
