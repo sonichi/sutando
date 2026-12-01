@@ -466,7 +466,8 @@ class CodexCard(Base):
             self.assertNotIn("Use ", " ".join(b["label"] for b in card["buttons"]))
         self.RUNTIME = "claude"
         rc, _ = self.run_(["post", "--room", DM, "--retry", "--lead", "At the limit."])
-        self.assertEqual([b["label"] for b in self.fake.cards()[-1]["buttons"]], ["Retry", "Add another account"])
+        self.assertEqual([b["label"] for b in self.fake.cards()[-1]["buttons"]],
+                         ["Retry", "Add another account", "Add an API key"])
 
     def test_the_quota_notice_with_no_owner_dm_posts_nothing(self):
         self.signed_in(A)
@@ -528,7 +529,7 @@ class ClaudeCard(Base):
         card = self.fake.cards()[0]
         self.assertIn("I'm using susan@example.com", card["text"])
         self.assertNotIn("(max)", card["text"])  # the email alone, never the plan
-        self.assertEqual([b["reply"] for b in picks(card)], ["Add another account"])
+        self.assertEqual([b["reply"] for b in picks(card)], ["Add another account", "Add an API key"])
         self.assertFalse(self.store.exists())
 
     def test_a_replayed_answer_to_an_older_message_keeps_the_newer_cards_buttons(self):
@@ -683,7 +684,8 @@ class ClaudeCoreSwitch(Base):
                 self.assertFalse((self.cdir / acc.REQUEST).exists())
                 self.assertEqual(self.launch.calls, [])
                 self.run_(["post", "--room", DM, "--reply-to", f"$ask-{len(self.outputs)}"])
-                self.assertEqual([i["label"] for i in account_menu(self.fake.cards()[-1])], ["Add account…"])
+                self.assertEqual([i["label"] for i in account_menu(self.fake.cards()[-1])],
+                                 ["Add account…", "Add API key…"])
 
     def test_a_pick_leaves_the_request_for_the_desktop_and_starts_the_watcher(self):
         self.post()
@@ -1394,8 +1396,8 @@ class ChoiceRows(Base):
     def assert_shape(self, card: dict, who: str, on: str) -> None:
         self.assertEqual(card["v"], 1, "menus in rows are v1 for every client that draws cards")
         self.assertEqual(self.rows(card), [("Account", who, ["menu"]), ("Runs on", on, ["menu"])])
-        self.assertEqual([b["label"] for b in card["buttons"]], ["Add another account"],
-                         "saved accounts are menu items only")
+        adds = ["Add another account"] + (["Add an API key"] if on == "Claude Code" else [])
+        self.assertEqual([b["label"] for b in card["buttons"]], adds, "saved accounts are menu items only")
         self.assertEqual(card["account_controls"]["core"], True, "the desktop's marker stays")
 
     def test_codex_with_no_other_saved_account(self):
@@ -1452,7 +1454,7 @@ class ChoiceRows(Base):
         self.RUNTIME = "claude"
         card = self.card()
         self.assert_shape(card, "susan@example.com", "Claude Code")
-        self.assertEqual([i["label"] for i in account_menu(card)], ["Add account…"])
+        self.assertEqual([i["label"] for i in account_menu(card)], ["Add account…", "Add API key…"])
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in self.runtime_menu(card)],
                          [("Claude Code (current)", True), ("Codex", False)])
 
@@ -2123,7 +2125,8 @@ class SelfRunClaude(SelfRunBase):
         rows = card["groups"][0]["rows"]
         menu = account_menu(card)
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in menu],
-                         [("bob@work.io (current)", True), ("alice@example.com · Acme", False), ("Add account…", False)])
+                         [("bob@work.io (current)", True), ("alice@example.com · Acme", False), ("Add account…", False),
+                          ("Add API key…", False)])
         self.assertEqual(menu[1]["reply"], "Use alice@example.com · Acme")
         forget = rows[2]["actions"][0]["items"]
         self.assertEqual(rows[2]["title"], "Saved")
@@ -2426,7 +2429,7 @@ class SelfRunClaudeEdges(SelfRunBase):
         cur = {"runtime": "claude", "signed_in": True, "shown": "bob@work.io", "key": "f" * 16, "local": True}
         others = [{"key": f"{i:016x}", "label": f"u{i}@example.com", "current": False} for i in range(8)]
         body, card = acc.menu_card(cur, others)
-        self.assertIn("2 more saved accounts are not listed here.", card["text"])
+        self.assertIn("3 more saved accounts are not listed here.", card["text"], "two add items take two places")
 
 
 class SelfRunClaudeProof(SelfRunBase):
