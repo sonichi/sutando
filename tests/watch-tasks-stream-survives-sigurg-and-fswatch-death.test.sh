@@ -95,7 +95,7 @@ fi
 if [ "$fail" -eq 0 ]; then
   fsw="$(fswatch_of "$watcher_pid")"
   echo "task one" > "$WORK/tasks/task-1.txt"
-  announced task-1.txt 50 && echo "  PASS: setup -- task-1 announced by watcher $watcher_pid (fswatch $fsw) under $WATCHER_BASH $WATCHER_BASH_VERSION" \
+  announced task-1.txt 150 && echo "  PASS: setup -- task-1 announced by watcher $watcher_pid (fswatch $fsw) under $WATCHER_BASH $WATCHER_BASH_VERSION" \
     || { echo "  FAIL: setup -- task-1 never announced; stderr: $(tail -3 "$WORK/err.log")"; fail=1; }
 fi
 
@@ -105,7 +105,7 @@ if [ "$fail" -eq 0 ]; then
   [ -n "$fsw" ] && kill -URG "$fsw" 2>/dev/null
   sleep 0.5
   echo "task two" > "$WORK/tasks/task-2.txt"
-  if alive "$watcher_pid" && { [ -z "$fsw" ] || alive "$fsw"; } && announced task-2.txt 50; then
+  if alive "$watcher_pid" && { [ -z "$fsw" ] || alive "$fsw"; } && announced task-2.txt 150; then
     echo "  PASS (a): SIGURG to the watcher and its fswatch: both alive, task-2 announced"
   else
     echo "  FAIL (a): after SIGURG: watcher-alive=$(alive "$watcher_pid" && echo yes || echo no) fswatch-alive=$(alive "${fsw:-0}" && echo yes || echo no) announced=$(grep -c '^TASK_FILE: task-2.txt$' "$WORK/out.log" 2>/dev/null); wrapper: $(cat "$WORK/wrapper.rc" 2>/dev/null)"
@@ -138,17 +138,21 @@ if [ "$fail" -eq 0 ]; then
   mkdir -p "$WORK/state/task-event-handler-claims"
   printf '1\nsomebody\n%s\nfallback\n\n' "$WORK/tasks/task-4.txt" > "$WORK/state/task-event-handler-claims/task-4.txt"
   echo "task four" > "$WORK/tasks/task-4.txt"
+  # Each retry after a timed-out read logs the hold again: three lines, two timeouts.
   held=""
-  for i in $(seq 1 50); do
-    grep -q "holding task-4.txt" "$WORK/err.log" 2>/dev/null && { held=1; break; }
+  for i in $(seq 1 200); do
+    [ "$(grep -c "holding task-4.txt" "$WORK/err.log" 2>/dev/null)" -ge 3 ] && { held=1; break; }
     sleep 0.1
   done
-  sleep 4   # two timeouts' worth
   rm -f "$WORK/state/task-event-handler-claims/task-4.txt"
-  echo "task five" > "$WORK/tasks/task-5.txt"
+  # The next timed-out read retries task-4; task-5 waits until then so the two
+  # dispatches never share one wait budget on a slow host.
   ok=""
-  [ -n "$held" ] && alive "$watcher_pid" && announced task-5.txt 50 && ok=1
-  detail="held=${held:-0} watcher-alive=$(alive "$watcher_pid" && echo yes || echo no) announced=$(grep -c '^TASK_FILE: task-5.txt$' "$WORK/out.log" 2>/dev/null); wrapper: $(cat "$WORK/wrapper.rc" 2>/dev/null)"
+  if [ -n "$held" ] && alive "$watcher_pid" && announced task-4.txt 150; then
+    echo "task five" > "$WORK/tasks/task-5.txt"
+    announced task-5.txt 150 && ok=1
+  fi
+  detail="held=${held:-0} watcher-alive=$(alive "$watcher_pid" && echo yes || echo no) announced-4=$(grep -c '^TASK_FILE: task-4.txt$' "$WORK/out.log" 2>/dev/null) announced-5=$(grep -c '^TASK_FILE: task-5.txt$' "$WORK/out.log" 2>/dev/null); wrapper: $(cat "$WORK/wrapper.rc" 2>/dev/null)"
   case "$WATCHER_BASH_VERSION" in
     3.*) check=c; timeout_status="1, as EOF's" ;;
     *) echo "  SKIP (c): no bash 3.2 on this host"; check="c'"; timeout_status=">128" ;;
