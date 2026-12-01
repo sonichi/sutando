@@ -67,6 +67,8 @@ NOT_KEPT = "I couldn't save the key in this Mac's Keychain, so nothing was saved
 FOREIGN = ("The core's settings already name an API key helper I didn't set up, so I left them as they are. "
            "Remove apiKeyHelper from the core's Claude settings to switch here.")
 UNREADABLE = "I can't read the core's Claude settings file, so I changed nothing."
+# A write failed and the file could not be read back: whether the core switched is not known.
+UNCONFIRMED = "I can't tell whether the core switched"
 UNKNOWN_USE = ("I can't read the core's Claude settings file, so I can't tell whether that key is in use. "
                "I kept it.")
 ADOPT = "Sessions use it from their next request, the workers that share the core's folder too; nothing restarts."
@@ -191,9 +193,14 @@ def use(ws: Path, cdir: Path, kid: str) -> tuple:
 
 
 def _settled(cdir: Path, kid: str, label: str, why: str) -> tuple:
-    """(ok, words) after a settings write that failed, possibly after its rename: both from what the file names now."""
-    if in_use(cdir) == kid:
+    """(ok, words) after a settings write that failed, possibly after its rename, from a strict readback:
+    switched, verified unchanged, or not known when the file cannot be read back."""
+    now = _active(cdir)
+    if now == kid:
         return True, f"Switched to {label}. {ADOPT} {NO_LIMIT}"
+    if now is None:
+        return False, (f"{UNCONFIRMED} to {label}: the settings write failed ({why}) and the core's settings can't be "
+                       "read back. Ask me for the account card to check.")
     return False, f"Couldn't switch to {label}: the core's settings could not be written ({why}). {NOTHING}"
 
 

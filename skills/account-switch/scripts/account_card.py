@@ -135,6 +135,7 @@ MENU_ITEMS = ac.LIMITS["menu_items"]
 ADD_ITEM, ADD_WORDS = "Add account…", "Add another account"
 # A self-run Claude core's API keys (claude_api_keys.py): saved entries are keyed PREFIX + id.
 KEY_ADD, KEY_ITEM, KEY_WORDS = "apikey-add", "Add API key…", "Add an API key"
+KEY_SHOWN = "an API key"
 KEY_VERB_RE = re.compile(r"apikey-(save|cancel)\.([0-9a-f]{16})")
 ENTRY_RE = re.compile(r"(?:%s)?[0-9a-f]{16}" % re.escape(api_keys.PREFIX))
 CURRENT_TAG = " (current)"
@@ -584,6 +585,13 @@ def _seat_home() -> Optional[Path]:
     return path if (path / "auth.json").is_file() else None
 
 
+def key_mode(cur: dict, every: list, kid: str) -> dict:
+    """`cur` on the API key the folder's helper names: its saved label, the generic one when the list lacks it."""
+    on = next((e for e in every if e["key"] == api_keys.PREFIX + kid), None)
+    return dict(cur, key=api_keys.PREFIX + kid, signed_in=True, shown=on["label"] if on else KEY_SHOWN,
+                credential="api_key")
+
+
 def in_use_words(cur: dict) -> str:
     """The sentence naming the core's account; empty when it cannot be read, so the card's own
     account controls (which the desktop fills) are never contradicted."""
@@ -849,9 +857,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
                    replace=got["replace"], seen=got["seen"])
         if kid:
-            on = next((s for s in every if s["key"] == api_keys.PREFIX + kid), None)
-            cur = dict(cur, key=api_keys.PREFIX + kid, signed_in=True, shown=on["label"] if on else "an API key",
-                       replace="", seen="", credential="api_key")
+            cur = dict(key_mode(cur, every, kid), replace="", seen="")
     else:
         every = saved(store, cur["key"])
     others = [s for s in every if not s["current"]]
@@ -1145,8 +1151,10 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
             release_tap(ws, tap)
             audit(ws, headers, audit_key, "already_using", t)
             return _emit({"status": "say", "say": words})
-        outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \
-            ("Switched" if ok else "Not switched")
+        unknown = not ok and words.startswith(api_keys.UNCONFIRMED)
+        outcome, state, status = ("switched" if ok else "unknown" if unknown else "failed"), \
+            ("done" if ok else "info" if unknown else "error"), \
+            ("Switched" if ok else "Not confirmed" if unknown else "Not switched")
     elif api_keys.foreign(cdir):
         ok, words, outcome, state, status = False, api_keys.FOREIGN, "refused:foreign_helper", "error", "Not switched"
     elif not pool_adopts() and not (leaving and signins.current_key(cdir) == key):
@@ -1848,9 +1856,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     if cdir is not None and not core_consumer(cdir):
         kid = api_keys.in_use(cdir)
         every = [dict(s, current=s["current"] and not kid) for s in signins.saved(ws, cdir)] + api_keys.saved(ws, kid)
-        on = next((e for e in every if kid and e["key"] == api_keys.PREFIX + kid), None)
-        if on:
-            cur = dict(cur, key=on["key"], signed_in=True, shown=on["label"], credential="api_key")
+        cur = key_mode(cur, every, kid) if kid else cur
     else:
         every = saved(store, cur["key"])
     return _emit({**cur, "words": in_use_words(cur),

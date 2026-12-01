@@ -371,6 +371,39 @@ class KeyUseEdges(KeyBase):
         self.assertIs(ok, True, "the status agrees with the readback")
         self.assertTrue(words.startswith("Switched to API key · WXYZ · Work."))
 
+    def test_a_failed_write_with_an_unreadable_readback_is_told_as_unknown(self):
+        from result_publish import publish_text
+
+        def wrote_then_broke(path, text, mode=0o600):
+            publish_text(path, text, mode=mode)
+            Path(path).write_text("{ torn")
+            raise OSError("fsync")
+        with mock.patch("result_publish.publish_text", wrote_then_broke):
+            ok, words = keys.use(self.ws, self.cdir, self.kid)
+        self.assertIs(ok, False)
+        self.assertTrue(words.startswith(keys.UNCONFIRMED), words)
+        self.assertNotIn(keys.NOTHING, words, "an unknown result is never told as nothing changed")
+        (self.cdir / "settings.json").write_text(json.dumps(SETTINGS))
+        self.post()
+        with mock.patch("result_publish.publish_text", wrote_then_broke):
+            rc, out = self.tap("Use API key · WXYZ · Work", event=self.menu_event(), source_message_id="$u-unknown")
+        self.assertEqual(rc, 1)
+        self.assertTrue(out["say"].startswith(keys.UNCONFIRMED), out)
+        card = self.fake.cards()[-1]
+        self.assertEqual(card["state"], "info")
+        self.assertIn("Not confirmed", json.dumps(card, ensure_ascii=False))
+
+    def test_a_helper_whose_key_is_not_listed_is_still_named_as_an_api_key(self):
+        self.use("API key · WXYZ · Work", "$u1")
+        (self.ws / "state" / "claude-api-keys.json").unlink()
+        self.post()
+        card = self.fake.cards()[-1]
+        rc, out = self.run_(["status"])
+        self.assertIn(f"I'm using {acc.KEY_SHOWN}.", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], acc.KEY_SHOWN)
+        self.assertEqual((out["credential"], out["key"], out["shown"], out["words"]),
+                         ("api_key", keys.PREFIX + self.kid, acc.KEY_SHOWN, f"I'm using {acc.KEY_SHOWN}."))
+
     def test_a_keychain_that_cannot_answer_switches_nothing(self):
         with mock.patch.object(signins, "_security", return_value=mock.Mock(returncode=51, stdout="")):
             ok, words = keys.use(self.ws, self.cdir, self.kid)
