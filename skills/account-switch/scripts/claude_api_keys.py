@@ -26,8 +26,9 @@ import secrets
 import shutil
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 _REPO = Path(__file__).resolve().parents[3]
 sys.path[:0] = [p for p in (str(_REPO / "src"), str(_REPO / "packages" / "ag2-sparrow"),
@@ -79,15 +80,29 @@ class Refused(Exception):
     """Nothing was changed; the message is the owner's one line."""
 
 
+@dataclass(frozen=True)
+class Kind:
+    """One provider's keys: where they are kept, how a pasted value is read, and the owner's words for it.
+    The sealed box, the index and the Keychain code below serve every kind; codex_api_keys.py is the other."""
+    service: str
+    index: tuple
+    salt: bytes
+    parse: Callable
+    bad: str
+    unsealed: str
+    unknown_use: str
+
+
 # ── the index (non-secret) ────────────────────────────────────────────────────────────────────────
 
-def key_id(key: str) -> str:
-    return hashlib.sha256(b"sutando-anthropic-api-key|" + key.encode("utf-8")).hexdigest()[:16]
+def key_id(key: str, kind: Optional[Kind] = None) -> str:
+    salt = kind.salt if kind else b"sutando-anthropic-api-key|"
+    return hashlib.sha256(salt + key.encode("utf-8")).hexdigest()[:16]
 
 
-def _index(ws: Path) -> dict:
+def _index(ws: Path, kind: Optional[Kind] = None) -> dict:
     try:
-        data = json.loads(ws.joinpath(*INDEX).read_text(encoding="utf-8"))
+        data = json.loads(ws.joinpath(*(kind or ANTHROPIC).index).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     keys = data.get("keys") if isinstance(data, dict) else None
@@ -95,9 +110,9 @@ def _index(ws: Path) -> dict:
             and re.fullmatch(r"[A-Za-z0-9_-]{4}", str(v.get("last4") or ""))} if isinstance(keys, dict) else {}
 
 
-def _write_index(ws: Path, keys: dict) -> None:
+def _write_index(ws: Path, keys: dict, kind: Optional[Kind] = None) -> None:
     from local_record import write_whole
-    write_whole(ws.joinpath(*INDEX), {"v": 1, "keys": keys})
+    write_whole(ws.joinpath(*(kind or ANTHROPIC).index), {"v": 1, "keys": keys})
 
 
 def label_of(entry: dict) -> str:
@@ -106,10 +121,15 @@ def label_of(entry: dict) -> str:
     return " · ".join(p for p in ("API key", entry["last4"], name) if p)
 
 
-def saved(ws: Path, in_use: str = "") -> list:
+def saved(ws: Path, in_use: str = "", kind: Optional[Kind] = None) -> list:
     """[{key, label, current}] of the saved keys (key: PREFIX + id), by label; no Keychain read."""
-    return sorted(({"key": PREFIX + k, "label": label_of(v), "current": k == in_use} for k, v in _index(ws).items()),
-                  key=lambda s: s["label"])
+    return sorted(({"key": PREFIX + k, "label": label_of(v), "current": k == in_use}
+                   for k, v in _index(ws, kind).items()), key=lambda s: s["label"])
+
+
+def entry(ws: Path, kid: str, kind: Optional[Kind] = None) -> Optional[dict]:
+    """The saved key `kid`'s index entry, None when it is not saved."""
+    return _index(ws, kind).get(kid)
 
 
 # ── which key the core's folder is on ─────────────────────────────────────────────────────────────
@@ -155,9 +175,9 @@ def _put_helper(cdir: Path, helper: Optional[str]) -> None:
         raise OSError("settings did not read back")
 
 
-def _held(kid: str) -> bool:
+def _held(kid: str, kind: Optional[Kind] = None) -> bool:
     """Whether the key's Keychain item is there; its attributes only, never its secret."""
-    r = signins._security(["find-generic-password", "-s", SERVICE, "-a", kid])
+    r = signins._security(["find-generic-password", "-s", (kind or ANTHROPIC).service, "-a", kid])
     if r.returncode == signins.NOT_FOUND:
         return False
     if r.returncode != 0:
@@ -223,23 +243,26 @@ def leave(cdir: Path) -> None:
         _put_helper(cdir, None)
 
 
-def forget(ws: Path, cdir: Optional[Path], kid: str) -> tuple:
-    """(ok, words): the key's Keychain item and index entry removed; never the key in use."""
+def forget(ws: Path, cdir: Optional[Path], kid: str, kind: Optional[Kind] = None,
+           now_on: Optional[Callable] = None) -> tuple:
+    """(ok, words): the key's Keychain item and index entry removed; never the key in use. `now_on()` is the
+    id of the key in use ("" none, None unknown); by default the one the Claude folder `cdir` names."""
+    kind = kind or ANTHROPIC
     try:
         with signins._locked(ws):
-            keys = _index(ws)
+            keys = _index(ws, kind)
             entry = keys.get(kid)
             if entry is None:
                 return False, "That key is no longer saved here."
-            now = active(cdir)
+            now = now_on() if now_on is not None else active(cdir)
             if now is None:
-                return False, UNKNOWN_USE
+                return False, kind.unknown_use
             if now == kid:
                 return False, f"{label_of(entry)} is in use, so I kept it."
-            signins._delete(SERVICE, kid)
+            signins._delete(kind.service, kid)
             keys.pop(kid)
             try:
-                _write_index(ws, keys)
+                _write_index(ws, keys, kind)
             except OSError as e:
                 return False, (f"I removed {label_of(entry)} from the Keychain, but couldn't update my list "
                                f"({type(e).__name__}), so the card may still show it. Tap Forget again to tidy it.")
@@ -299,22 +322,27 @@ def end(ws: Path, nonce: str) -> bool:
     return there
 
 
-def parse(value: str) -> Optional[tuple]:
+def parse(value: str, value_words: str = VALUE_WORDS, key_re=KEY_RE) -> Optional[tuple]:
     """(key, name) of the box's opened value, None when it is not a key (optionally then a name)."""
-    if not re.fullmatch(VALUE_WORDS, value or ""):
+    if not re.fullmatch(value_words, value or ""):
         return None
     key, _, name = value.partition(" ")
     name = " ".join(name.split())
-    if not KEY_RE.fullmatch(key) or (name and (not NAME_RE.fullmatch(name) or "sk-" in name.lower())):
+    if not key_re.fullmatch(key) or (name and (not NAME_RE.fullmatch(name) or "sk-" in name.lower())):
         return None
     return key, name
 
 
-def give(ws: Path, nonce: str, click: dict, card_id: str) -> dict:
+ANTHROPIC = Kind(service=SERVICE, index=INDEX, salt=b"sutando-anthropic-api-key|", parse=parse, bad=BAD,
+                 unsealed=UNSEALED, unknown_use=UNKNOWN_USE)
+
+
+def give(ws: Path, nonce: str, click: dict, card_id: str, kind: Optional[Kind] = None) -> dict:
     """{outcome, words[, key, label]} for "Save key" on box `nonce`. The typed value is taken once from the
     gateway's store for this very click and opened with this box's key; a value that is missing or not
     sealed is dropped unread. The box closes either way."""
     from ag2_sparrow import card_input, card_seal
+    kind = kind or ANTHROPIC
     ref = click.get("input_ref")
     value = str(card_input.take(ws / "state", ref, click).get(KEY_INPUT) or "") if ref else ""
     d = _adds(ws) / nonce
@@ -323,36 +351,37 @@ def give(ws: Path, nonce: str, click: dict, card_id: str) -> dict:
         return {"outcome": "stale", "words": STALE}
     try:
         if not value.strip():
-            return {"outcome": "unsealed" if ref else "no_value", "words": UNSEALED if ref else NO_VALUE}
+            return {"outcome": "unsealed" if ref else "no_value", "words": kind.unsealed if ref else NO_VALUE}
         opened = card_seal.open_value(d / "seal", value.strip(), card_seal.binding(card_id, click.get("action", "")))
         if opened is None:
-            return {"outcome": "unsealed", "words": UNSEALED}
-        got = parse(opened.strip())
+            return {"outcome": "unsealed", "words": kind.unsealed}
+        got = kind.parse(opened.strip())
         if got is None:
-            return {"outcome": "bad", "words": BAD}
-        return dict(_save(ws, *got), outcome="added")
+            return {"outcome": "bad", "words": kind.bad}
+        return dict(_save(ws, *got, kind=kind), outcome="added")
     except Refused as e:
         return {"outcome": "failed", "words": str(e)}
     finally:
         end(ws, nonce)
 
 
-def _save(ws: Path, key: str, name: str) -> dict:
+def _save(ws: Path, key: str, name: str, kind: Optional[Kind] = None) -> dict:
     """The key in the Keychain (read back), then its entry; a key saved before keeps its item, takes the name."""
-    kid = key_id(key)
+    kind = kind or ANTHROPIC
+    kid = key_id(key, kind)
     entry = {"last4": key[-4:], "at": int(time.time()), **({"name": name} if name else {})}
     try:
         with signins._locked(ws):
-            keys = _index(ws)
+            keys = _index(ws, kind)
             again = kid in keys
-            if signins._read(SERVICE, kid) != key:
-                signins._write(SERVICE, kid, key)
+            if signins._read(kind.service, kid) != key:
+                signins._write(kind.service, kid, key)
             keys[kid] = dict(keys.get(kid) or {}, **entry)
             try:
-                _write_index(ws, keys)
+                _write_index(ws, keys, kind)
             except OSError:
                 if not again:
-                    signins._delete(SERVICE, kid)
+                    signins._delete(kind.service, kid)
                 raise
     except (signins.KeychainError, OSError):
         raise Refused(NOT_KEPT) from None
