@@ -1970,7 +1970,7 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
     asked = f"I asked the core to restart with {label}'s sign-in, and {seen}."
     unconfirmed = "The running core's own account isn't confirmed."
     if kid:
-        # Read in place: a lookup through Codex would copy the key to a scratch home (codex_account.copyable).
+        # Read in place: a lookup through Codex would copy the key to a scratch home (codex_account.snapshot).
         now = codex_keys.active(home)
         if now == kid and (codex_account.from_auth_file(home) or {}).get("kind") == "apiKey":
             return ("done" if beat else "info"), (f"{asked} Saved login verified: the core's Codex sign-in file "

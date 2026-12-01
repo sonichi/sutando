@@ -379,7 +379,7 @@ class Edges(CodexKeyBase):
         auth = self.home / "auth.json"
         for content, ok in ((None, True), (json.dumps({"OPENAI_API_KEY": None, "tokens": {}}), True),
                             (json.dumps({"OPENAI_API_KEY": KEY}), False), ('{"OPENAI_API_KEY": "sk-', False),
-                            ("tok-a", True), ("dir", False)):
+                            ("tok-a", False), ("dir", False)):
             with self.subTest(content=str(content)[:12]):
                 if auth.is_dir():
                     auth.rmdir()
@@ -458,6 +458,27 @@ class NoCopy(CodexKeyBase):
         held = [f for f in root.rglob("*") if f.is_file() and "SECRETbody" in f.read_text(errors="replace")]
         self.assertEqual((copies, sorted(held)), ([], sorted([self.home / "auth.json", self.keychain])),
                          "the key is only in the core's auth.json and the (fake) Keychain")
+
+    def test_a_sign_in_that_changes_during_a_lookup_never_puts_the_key_in_the_scratch_home(self):
+        copied, real_rmtree, real_snapshot = [], shutil.rmtree, codex_account.snapshot
+
+        def rmtree(path, *a, **k):
+            target = Path(path) / "auth.json"
+            copied.append(target.read_bytes() if target.exists() else None)
+            return real_rmtree(path, *a, **k)
+
+        def snapshot(home):   # the owner's switch lands between the check and the copy
+            files = real_snapshot(home)
+            (Path(home) / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": KEY}))
+            return files
+        with mock.patch.object(shutil, "rmtree", rmtree), mock.patch.object(codex_account, "snapshot", snapshot):
+            codex_account.from_app_server(self.home)
+        self.assertEqual(copied, [suite.A.encode()], "the copy is the bytes that were checked")
+        for raw in (b"tok-a", b"\xff", b"[1]", b'{"OPENAI_API_KEY": "sk-x"}'):
+            with self.subTest(raw=raw):
+                (self.home / "auth.json").write_bytes(raw)
+                self.assertIsNone(codex_account.snapshot(self.home), "unclassifiable or a key: not copied")
+        self.signed_in(suite.A)
 
 
 class FailedRestore(CodexKeyBase):

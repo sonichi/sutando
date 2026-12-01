@@ -157,7 +157,7 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   four and name only). "Use" on it is a Codex switch (below): the key is read from the Keychain and given to
   `codex login --with-api-key` on its stdin under the core's `CODEX_HOME`, so Codex's own `auth.json` is the only
   file that holds it; then the core restarts. After the restart the login is checked in place (that file holds
-  the key's id), never through a Codex lookup, which would copy `auth.json` to a scratch home (`codex_account.copyable`). A "Saved" row forgets a key the core's `auth.json` does not hold,
+  the key's id), never through a Codex lookup, which would copy `auth.json` to a scratch home (`codex_account.snapshot`: the bytes checked are the bytes copied). A "Saved" row forgets a key the core's `auth.json` does not hold,
   and keeps it when that file can't be read. An API-key `auth.json` whose key is one of these counts as saved, so
   the core can switch from it to a ChatGPT account; any other API key is still never replaced.
 - **Quota on an API key.** No 5-hour or 7-day window applies, so `quota_availability` treats the core as having

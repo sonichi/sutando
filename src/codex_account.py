@@ -116,13 +116,12 @@ def launch_path(repo: Optional[Path] = None) -> str:
 READ_FILES = ("auth.json", "config.toml")
 
 
-def _copy_into(scratch: str, codex_home: Path) -> None:
-    for name in READ_FILES:
-        src = Path(codex_home) / name
-        if src.is_file():
-            fd = os.open(str(Path(scratch) / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(src.read_bytes())
+def _copy_into(scratch: str, files: dict) -> None:
+    """The `snapshot` bytes into the scratch home; the live home is not read again."""
+    for name, data in files.items():
+        fd = os.open(str(Path(scratch) / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
 
 
 def account_of(envelope) -> Optional[dict]:
@@ -140,29 +139,45 @@ def account_of(envelope) -> Optional[dict]:
     return None
 
 
-def copyable(codex_home: Path) -> bool:
-    """Whether the home's `auth.json` may be copied for a lookup: not when it names an API key, or can't be read.
-    An API key stays in the one file Codex keeps it in; its login is read in place (`from_auth_file`)."""
+def _no_api_key(raw: bytes) -> bool:
+    """Whether `auth.json` bytes are a whole JSON object naming no API key; anything else may hold one."""
     try:
-        text = (Path(codex_home) / "auth.json").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError):
-        return False
-    try:
-        auth = json.loads(text)
+        auth = json.loads(raw.decode("utf-8"))
     except ValueError:
-        return "OPENAI_API_KEY" not in text   # unparsed: a key may still be in it
-    return not (isinstance(auth, dict) and auth.get("OPENAI_API_KEY"))
+        return False
+    return isinstance(auth, dict) and not auth.get("OPENAI_API_KEY")
+
+
+def snapshot(codex_home: Path) -> Optional[dict]:
+    """{name: bytes} of READ_FILES, each read once, for a lookup to copy; None when `auth.json` can't be read or
+    is not `_no_api_key`. An API key stays in the one file Codex keeps it in; its login is read in place."""
+    files = {}
+    for name in READ_FILES:
+        try:
+            files[name] = (Path(codex_home) / name).read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if name == "auth.json":
+                return None
+    if "auth.json" in files and not _no_api_key(files["auth.json"]):
+        return None
+    return files
+
+
+def copyable(codex_home: Path) -> bool:
+    return snapshot(codex_home) is not None
 
 
 def from_app_server(codex_home: Path, codex: str = "codex", timeout: float = 20.0) -> Optional[dict]:
     """The account by Codex's own `account/read`, None when Codex names none (signed out, or a sign-in a
     copy of the home cannot reach) or cannot answer. It runs on a private copy of READ_FILES that lives,
     preparation included, only inside this call, so nothing is written into the running core's home.
-    None, with nothing copied, for a home whose `auth.json` is not `copyable`."""
+    Only the `snapshot` bytes are copied, so the file checked is the file copied; None, with nothing
+    copied, when there is no snapshot."""
     from codex_rpc import Rpc
-    if not copyable(codex_home):
+    files = snapshot(codex_home)
+    if files is None:
         return None
     path = launch_path()
     if os.sep not in codex:
@@ -171,7 +186,7 @@ def from_app_server(codex_home: Path, codex: str = "codex", timeout: float = 20.
     rpc = None
     try:
         scratch = tempfile.mkdtemp(prefix="codex-account-")
-        _copy_into(scratch, Path(codex_home))
+        _copy_into(scratch, files)
         rpc = Rpc([codex, "app-server", "--listen", "stdio://"], env=dict(os.environ, CODEX_HOME=scratch, PATH=path),
                   cwd=scratch, stderr=subprocess.DEVNULL)
         init = rpc.call("initialize", {"clientInfo": CLIENT, "capabilities": {}}, timeout=timeout)
