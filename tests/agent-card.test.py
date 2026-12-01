@@ -631,6 +631,28 @@ class Issued(unittest.TestCase):
         self.assertEqual(self.stale(now=1005.0).command, want.command, "the stale tap names what it asked")
         self.assertEqual(self.ask(reply_to_event="$other", now=1005.0).command.target, "w2")
 
+    def test_either_acknowledgement_order_keeps_the_same_replacement_record(self):
+        ledgers = {}
+        for order in (("$old", "$new"), ("$new", "$old")):
+            issued_cards.ledger_path(self.ws).unlink()
+            issued_at = {"$old": 1001.0, "$new": 1002.0}
+            for event in order:  # the platform acknowledged the two sends in this order
+                issued_cards.record(self.ws, event, self.card, room=DM, lane="s_dspace", handler=self.HANDLER,
+                                    now=1003.0, issued_at=issued_at[event])
+            ledger = json.loads(issued_cards.ledger_path(self.ws).read_text())
+            ledgers[order] = ledger
+            self.assertEqual(issued_cards.successor(self.ws, "$old", now=1004.0)[0], "$new", order)
+            self.assertEqual(self.ask(reply_to_event="$old", now=1004.0).verdict, ac.COMMAND, order)
+        self.assertEqual(ledgers[("$new", "$old")], ledgers[("$old", "$new")])
+        self.assertEqual(sorted(ledgers[("$old", "$new")]["retired"]["$old"]),
+                         ["by", "card_id", "expires_at", "handler", "lane", "offers", "picker", "room", "why"])
+
+    def test_a_card_replaced_by_one_on_another_connection_never_acts_through_it(self):
+        # The replacing card's connection has another owner, whose check the old card's tap never passed.
+        issued_cards.record(self.ws, "$elsewhere", self.card, room=DM, lane="other", handler=self.HANDLER, now=1001.0)
+        self.assertEqual(issued_cards.successor(self.ws, "$mine", now=1002.0)[0], "$elsewhere")
+        self.stale(now=1002.0)
+
     def test_a_replayed_event_replaces_nothing_and_a_settled_one_stays_settled(self):
         cards = lambda: sorted(json.loads(issued_cards.ledger_path(self.ws).read_text())["cards"])
         issued_cards.record(self.ws, "$a", self.card, room=DM, now=1000.0)

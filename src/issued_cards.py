@@ -140,8 +140,13 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
         if event_id not in live_cards:
             same = {k: v for k, v in live_cards.items()
                     if v.get("card_id") == card_id and str(v.get("room") or "") == room}
-            if any(float(v.get("issued_at") or 0) > order for v in same.values()):
-                retired[event_id] = {"why": "replaced", "expires_at": _retire_until(None, now)}
+            newer = [k for k, v in same.items() if float(v.get("issued_at") or 0) > order]
+            if newer:
+                # Recorded after the card that replaced it: kept as it would be had it been recorded first.
+                by = max(newer, key=lambda k: float(same[k].get("issued_at") or 0))
+                mine = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room, "lane": lane,
+                        "handler": handler, "expires_at": now + ttl_s}
+                retired[event_id] = _retire(mine, "replaced", now, by=by)
                 _save(path, cards, retired)
                 return False
             for k, v in same.items():
