@@ -296,6 +296,23 @@ assert_eq "once the rollback finishes, the edit is back" "v2-local" "$(cat "$T_A
 assert_eq "the refused peer deletion is not published" "present" \
   "$(git --git-dir="$T_VAULT" cat-file -e "$T_BR_A:notes/a.md" 2>/dev/null && echo present || echo gone)"
 
+
+echo
+echo "==== Test 86: held files named like each other's temp names all survive (#5107) ===="
+_two_hosts t86 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+for _f in a.bin a.bin.restore a.bin.tmp; do echo s > "$T_A/notes/$_f"; done
+_sync_a; SYNC_MODE=(--default); _sync_b
+# Grown past the cap on A, so the size guard holds each edit back.
+for _f in a.bin a.bin.restore a.bin.tmp; do head -c 2097152 /dev/urandom > "$T_A/notes/$_f"; done
+t86_want="$(cd "$T_A/notes" && git hash-object a.bin a.bin.restore a.bin.tmp | tr '\n' ' ')"
+_sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+# The peer edits all three and deletes two notes, so the pull is rolled back and each edit put back.
+for _f in a.bin a.bin.restore a.bin.tmp; do echo p > "$T_B/notes/$_f"; done
+git -C "$T_B" rm -q notes/a.md notes/b.md; git -C "$T_B" commit -qam "peer edits"; SYNC_MODE=(--push-only); _sync_b
+env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+assert_eq "all three edits are back on disk" "$t86_want" "$(cd "$T_A/notes" && git hash-object a.bin a.bin.restore a.bin.tmp | tr '\n' ' ')"
+
 # ============================================================================
 echo
 echo "===================="

@@ -1571,7 +1571,7 @@ _rollback_dir() { echo "$WORKSPACE_DIR/.git/sutando-rollback"; }
 # wait in a per-run folder during the merges; $HELD_DIR.list has "<HEAD blob>\t<path>" each.
 HELD_DIR=""
 _hold_back_edits() {
-    local _p _sha _list _peer _touched
+    local _p _sha _list _peer _touched _t
     HELD_DIR="$(git rev-parse --absolute-git-dir)/sutando-held-back/$(date +%Y%m%dT%H%M%S)-$$"
     _list="$HELD_DIR.scan"; _touched="$HELD_DIR.touched"
     mkdir -p "$(dirname "$HELD_DIR")" && : > "$HELD_DIR.list.tmp" && : > "$_touched" || return 1
@@ -1585,8 +1585,9 @@ _hold_back_edits() {
         [ -f "$_p" ] && [ ! -L "$_p" ] || continue
         grep -Fxq -- "$_p" "$_touched" || continue
         _sha="$(git rev-parse -q --verify "HEAD:$_p")" || continue
-        { mkdir -p "$(dirname "$HELD_DIR/$_p")" && cp -p -- "$_p" "$HELD_DIR/$_p.tmp" \
-            && mv "$HELD_DIR/$_p.tmp" "$HELD_DIR/$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; } || return 1
+        # A created temp, never a derived name: a held file may be literally named <other>.tmp.
+        mkdir -p "$(dirname "$HELD_DIR/$_p")" && _t="$(mktemp "$HELD_DIR/.hold.XXXXXX")" || return 1
+        { cp -p -- "$_p" "$_t" && mv -f -- "$_t" "$HELD_DIR/$_p" && cmp -s -- "$_p" "$HELD_DIR/$_p"; } || { rm -f -- "$_t"; return 1; }
         printf '%s\t%s\n' "$_sha" "$_p" >> "$HELD_DIR.list.tmp" || return 1
     done < "$_list"
     rm -f "$_list" "$_touched"
@@ -1615,7 +1616,7 @@ _reconcile_held_back() {
 # version stays in the held folder and the owner is told where.
 HELD_INCOMPLETE=0
 _restore_held_back() {
-    local _sha _p _now _retry
+    local _sha _p _now _retry _t
     [ -n "$HELD_DIR" ] && [ -f "$HELD_DIR.list" ] || return 0
     _retry="$HELD_DIR.list.retry"; : > "$_retry" || return 0
     while IFS="$(printf '\t')" read -r _sha _p; do
@@ -1625,11 +1626,14 @@ _restore_held_back() {
         if [ "$_now" = "$_sha" ] && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null; then
             # Copy beside the copy, check it, then rename over the file while it is still
             # HEAD's version: a failed copy never leaves a truncated working file.
-            if cp -p -- "$HELD_DIR/$_p" "$HELD_DIR/$_p.restore" && cmp -s -- "$HELD_DIR/$_p.restore" "$HELD_DIR/$_p" \
-                && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null && mv -f -- "$HELD_DIR/$_p.restore" "$_p"; then
+            # The temp sits in the held folder (same filesystem), never in the worktree, where a
+            # leftover would be committed; it is created, never derived from a path name.
+            _t="$(mktemp "$HELD_DIR/.restore.XXXXXX" 2>/dev/null)" || _t=""
+            if [ -n "$_t" ] && cp -p -- "$HELD_DIR/$_p" "$_t" && cmp -s -- "$_t" "$HELD_DIR/$_p" \
+                && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null && mv -f -- "$_t" "$_p"; then
                 rm -f "$HELD_DIR/$_p"; continue
             fi
-            rm -f "$HELD_DIR/$_p.restore"
+            [ -z "$_t" ] || rm -f -- "$_t"
             log "_restore_held_back: could not put '$_p' back yet; kept for the next run"
             color_warn "sync-workspace: could not put your held-back edit to '$_p' back yet (it is safe in $HELD_DIR); the next sync retries"
             printf '%s\t%s\n' "$_sha" "$_p" >> "$_retry"
