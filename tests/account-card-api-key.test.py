@@ -52,6 +52,14 @@ BODY, BODY2 = KEY[:-4], KEY2[:-4]
 SETTINGS = {"model": "claude-opus-5-5", "statusLine": {"type": "command", "command": "x"}}
 
 
+try:
+    import cryptography  # noqa: F401
+    HAS_SEAL = True
+except ImportError:
+    HAS_SEAL = False
+
+
+@unittest.skipUnless(HAS_SEAL, "no `cryptography`: no sealed box can be made, and begin() refuses with NO_SEAL")
 class KeyBase(suite.SelfRunBase):
     """A self-run Claude core on B (A saved too), its settings.json holding settings of its own."""
 
@@ -359,7 +367,8 @@ class KeyUseEdges(KeyBase):
         self.assertIn("the core's settings could not be written (OSError). " + keys.NOTHING, words)
         with mock.patch("result_publish.publish_text", wrote_then_failed):
             ok, words = keys.use(self.ws, self.cdir, self.kid)
-        self.assertEqual((ok, keys.in_use(self.cdir)), (False, self.kid))
+        self.assertEqual(keys.in_use(self.cdir), self.kid, "the file names the key on readback")
+        self.assertIs(ok, True, "the status agrees with the readback")
         self.assertTrue(words.startswith("Switched to API key · WXYZ · Work."))
 
     def test_a_keychain_that_cannot_answer_switches_nothing(self):
@@ -375,6 +384,40 @@ class KeyUseEdges(KeyBase):
         self.assertEqual(rc, 1)
         self.assertIn("so sessions still use the API key", out["say"])
         self.assertEqual(keys.in_use(self.cdir), self.kid)
+
+    def test_forget_with_the_active_key_unknown_deletes_nothing(self):
+        self.use("API key · WXYZ · Work", "$u1")
+        helper = keys.HELPER % self.kid
+        for name, text in (("unparsable", '{"apiKeyHelper": "%s",}' % helper), ("not an object", "[]")):
+            with self.subTest(name):
+                (self.cdir / "settings.json").write_text(text)
+                self.security_log.write_text("")
+                self.assertEqual(keys.forget(self.ws, self.cdir, self.kid), (False, keys.UNKNOWN_USE))
+                calls = [json.loads(x)[0] for x in self.security_log.read_text().splitlines()]
+                self.assertNotIn("delete-generic-password", calls)
+                self.assertEqual([i["a"] for i in self.key_items()], [self.kid])
+        (self.cdir / "settings.json").chmod(0o000)
+        try:
+            self.assertEqual(keys.forget(self.ws, self.cdir, self.kid), (False, keys.UNKNOWN_USE))
+        finally:
+            (self.cdir / "settings.json").chmod(0o600)
+        self.assertEqual(keys.forget(self.ws, None, self.kid), (False, keys.UNKNOWN_USE))
+        self.assertEqual([i["a"] for i in self.key_items()], [self.kid])
+
+    def test_an_api_key_on_an_account_with_a_setup_token_is_named_as_the_key(self):
+        with mock.patch.object(acc, "core_setup_token", return_value=True):
+            self.post()
+            self.assertIn("on its setup token rather than its sign-in", self.fake.cards()[-1]["text"])
+            self.use("API key · WXYZ · Work", "$u1")
+            self.post()
+            text = self.fake.cards()[-1]["text"]
+            rc, out = self.run_(["status"])
+        self.assertIn("I'm using API key · WXYZ · Work.", text)
+        self.assertNotIn("setup token", text)
+        self.assertEqual((out["credential"], out["key"], out["words"]),
+                         ("api_key", keys.PREFIX + self.kid, "I'm using API key · WXYZ · Work."))
+        self.assertEqual(acc.in_use_words({"runtime": "claude", "signed_in": True, "shown": "API key · WXYZ",
+                                           "credential": "api_key"}), "I'm using API key · WXYZ.")
 
     def test_forget_that_cannot_finish_says_so(self):
         with mock.patch.object(keys, "_write_index", side_effect=OSError("disk")):

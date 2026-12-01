@@ -482,7 +482,7 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
     st = claude_status(run)
     shown = masked(st["email"]) or "an Anthropic account"  # the email only: the owner reads no plan name
     out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "key": ""}
-    return dict(out, setup_token=True) if st["signed_in"] and core_setup_token() else out
+    return dict(out, credential="setup_token" if st["signed_in"] and core_setup_token() else "sign_in")
 
 
 def core_setup_token() -> bool:
@@ -592,7 +592,7 @@ def in_use_words(cur: dict) -> str:
         return ""
     if not cur["signed_in"]:
         return f"The core ({cli}) is not signed in."
-    if cur.get("setup_token"):
+    if cur.get("credential") == "setup_token":
         return f"I'm using {ac.md_escape(cur['shown'])}, on its setup token rather than its sign-in."
     return f"I'm using {ac.md_escape(cur['shown'])}."
 
@@ -851,7 +851,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         if kid:
             on = next((s for s in every if s["key"] == api_keys.PREFIX + kid), None)
             cur = dict(cur, key=api_keys.PREFIX + kid, signed_in=True, shown=on["label"] if on else "an API key",
-                       replace="", seen="")
+                       replace="", seen="", credential="api_key")
     else:
         every = saved(store, cur["key"])
     others = [s for s in every if not s["current"]]
@@ -1848,6 +1848,9 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     if cdir is not None and not core_consumer(cdir):
         kid = api_keys.in_use(cdir)
         every = [dict(s, current=s["current"] and not kid) for s in signins.saved(ws, cdir)] + api_keys.saved(ws, kid)
+        on = next((e for e in every if kid and e["key"] == api_keys.PREFIX + kid), None)
+        if on:
+            cur = dict(cur, key=on["key"], signed_in=True, shown=on["label"], credential="api_key")
     else:
         every = saved(store, cur["key"])
     return _emit({**cur, "words": in_use_words(cur),

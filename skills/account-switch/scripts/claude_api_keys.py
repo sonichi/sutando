@@ -67,6 +67,8 @@ NOT_KEPT = "I couldn't save the key in this Mac's Keychain, so nothing was saved
 FOREIGN = ("The core's settings already name an API key helper I didn't set up, so I left them as they are. "
            "Remove apiKeyHelper from the core's Claude settings to switch here.")
 UNREADABLE = "I can't read the core's Claude settings file, so I changed nothing."
+UNKNOWN_USE = ("I can't read the core's Claude settings file, so I can't tell whether that key is in use. "
+               "I kept it.")
 ADOPT = "Sessions use it from their next request, the workers that share the core's folder too; nothing restarts."
 NO_LIMIT = "An API key has no 5-hour or 7-day limit; its use is billed to that key's account."
 
@@ -182,17 +184,29 @@ def use(ws: Path, cdir: Path, kid: str) -> tuple:
             try:
                 _put_helper(cdir, HELPER % kid)
             except (OSError, ValueError) as e:
-                return False, _settled_words(cdir, kid, label, type(e).__name__)
+                return _settled(cdir, kid, label, type(e).__name__)
     except (signins.KeychainError, OSError) as e:
         return False, f"Couldn't switch: {type(e).__name__}. {NOTHING}"
     return True, f"Switched to {label}. {ADOPT} {NO_LIMIT}"
 
 
-def _settled_words(cdir: Path, kid: str, label: str, why: str) -> str:
-    """After a settings write that failed, possibly after its rename: what the file names now."""
+def _settled(cdir: Path, kid: str, label: str, why: str) -> tuple:
+    """(ok, words) after a settings write that failed, possibly after its rename: both from what the file names now."""
     if in_use(cdir) == kid:
-        return f"Switched to {label}. {ADOPT} {NO_LIMIT}"
-    return f"Couldn't switch to {label}: the core's settings could not be written ({why}). {NOTHING}"
+        return True, f"Switched to {label}. {ADOPT} {NO_LIMIT}"
+    return False, f"Couldn't switch to {label}: the core's settings could not be written ({why}). {NOTHING}"
+
+
+def _active(cdir: Optional[Path]) -> Optional[str]:
+    """The id of our key the folder's settings name ("" for none), read strictly; None when that is unknown."""
+    if cdir is None:
+        return None
+    try:
+        helper = _read_settings(cdir).get("apiKeyHelper")
+    except (OSError, ValueError):
+        return None
+    m = HELPER_RE.fullmatch(helper) if isinstance(helper, str) else None
+    return m.group(1) if m else ""
 
 
 def leave(cdir: Path) -> None:
@@ -210,7 +224,10 @@ def forget(ws: Path, cdir: Optional[Path], kid: str) -> tuple:
             entry = keys.get(kid)
             if entry is None:
                 return False, "That key is no longer saved here."
-            if in_use(cdir) == kid:
+            active = _active(cdir)
+            if active is None:
+                return False, UNKNOWN_USE
+            if active == kid:
                 return False, f"{label_of(entry)} is in use, so I kept it."
             signins._delete(SERVICE, kid)
             keys.pop(kid)
