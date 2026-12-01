@@ -744,18 +744,32 @@ def capture_styled(socket, session):
 _HOLD_FILE = None
 
 
+def _held():
+    return bool(_HOLD_FILE) and os.path.exists(_HOLD_FILE)
+
+
 def send_keys(socket, session, key):
     """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
-    when tmux accepted every step."""
-    if _HOLD_FILE and os.path.exists(_HOLD_FILE):
+    when tmux accepted every step. Under --hold-file every step is its own decision: a hold
+    that arrives, or a pane replaced, between steps ends the send with no further key."""
+    if _held():
         print(f"hold file present: not sending {key!r}", file=_sys.stderr, flush=True)
         return False
     import tmux_pane_keys
     target = cli_wedge.core_target(socket, session)
     if not target:
         return False
+    pane = cli_wedge.pane_identity(socket, target) if _HOLD_FILE else None
+    if _HOLD_FILE and pane is None:
+        return False
     steps = key if isinstance(key, tuple) else (key,)
     for i, step in enumerate(steps):
+        if _HOLD_FILE and i:
+            why = ("hold file present" if _held() else
+                   "pane changed" if cli_wedge.pane_identity(socket, target) != pane else None)
+            if why:
+                print(f"{why}: stopped after step {i} of {len(steps)}", file=_sys.stderr, flush=True)
+                return False
         literal = isinstance(key, tuple) and step != "Enter"
         keys = (["-l"] if literal else []) + [step]
         try:

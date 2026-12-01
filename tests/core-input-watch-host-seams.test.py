@@ -107,6 +107,7 @@ class HostSeams(unittest.TestCase):
             sent.append(argv)
             return type("R", (), {"returncode": 0})()
         with patch.object(M.cli_wedge, "core_target", lambda s, sess: "%1"), \
+                patch.object(M.cli_wedge, "pane_identity", lambda s, t: "41:1"), \
                 patch.object(M.subprocess, "run", run):
             open(hold, "w").close()
             self.assertFalse(M.send_keys("/tmp/x.sock", "sutando-core", "Enter"))
@@ -114,6 +115,52 @@ class HostSeams(unittest.TestCase):
             os.remove(hold)
             self.assertTrue(M.send_keys("/tmp/x.sock", "sutando-core", "Enter"))
             self.assertEqual(len(sent), 1)
+
+    TWO_LINES = ("/model opus", "Enter", "continue", "Enter")
+
+    def _send(self, on_step, hold_file=True, identity=None):
+        """Send TWO_LINES; `on_step(n, hold)` runs after tmux accepted the n-th step."""
+        hold = os.path.join(self.tmp.name, "hold")
+        if hold_file:
+            self.tick("--hold-file", hold)
+        sent, pane = [], ["41:1"]
+
+        def run(argv, **kw):
+            sent.append(argv[argv.index("--") + 1:])
+            on_step(len(sent), hold, pane)
+            return type("R", (), {"returncode": 0})()
+        with patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
+                patch.object(M.cli_wedge, "pane_identity", identity or (lambda s, t: pane[0])), \
+                patch.object(M.subprocess, "run", run), \
+                patch.object(M.time, "sleep", lambda s: None):
+            return M.send_keys("/tmp/x.sock", "sutando-core", self.TWO_LINES), sent
+
+    def test_a_hold_that_arrives_after_the_first_enter_stops_the_second_line(self):
+        ok, sent = self._send(lambda n, hold, pane: n == 2 and open(hold, "w").close())
+        self.assertFalse(ok)
+        self.assertEqual(sent, [["-l", "/model opus"], ["Enter"]])
+
+    def test_a_pane_replaced_mid_send_stops_the_second_line(self):
+        ok, sent = self._send(lambda n, hold, pane: n == 2 and pane.__setitem__(0, "97:1"))
+        self.assertFalse(ok)
+        self.assertEqual(sent, [["-l", "/model opus"], ["Enter"]])
+
+    def test_a_pane_that_cannot_be_read_gets_no_key_on_a_hold_host(self):
+        ok, sent = self._send(lambda n, hold, pane: None)
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 4)
+        with patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
+                patch.object(M.cli_wedge, "pane_identity", lambda s, t: None), \
+                patch.object(M.subprocess, "run", lambda *a, **k: sent.append("unread pane")):
+            self.assertFalse(M.send_keys("/tmp/x.sock", "sutando-core", "Enter"))
+        self.assertEqual(len(sent), 4)
+
+    def test_without_a_hold_file_the_send_asks_tmux_nothing_extra(self):
+        def boom(s, t):
+            raise AssertionError("pane identity read on a host with no hold file")
+        ok, sent = self._send(lambda n, hold, pane: None, hold_file=False, identity=boom)
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 4)
 
 
 if __name__ == "__main__":
