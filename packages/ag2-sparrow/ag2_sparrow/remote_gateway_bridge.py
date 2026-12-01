@@ -2898,6 +2898,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # AgentTrigger context, above "task" so the strict parser reads it: the event
                 # behind this task, its idempotency id and the playbook it names.
                 "event_type", "agent_trigger_id", "playbook",
+                # The guided-setup run behind an onboarding trigger, one JSON line (_CONTEXT_HEADER_KEYS).
+                "onboarding",
                 # The UI-control handle, present only when the owner's message was stamped.
                 # Above "task" so the strict parser reads it and a body cannot claim it.
                 "ui_origin",
@@ -2945,6 +2947,7 @@ _PLATFORM_CARD_KEYS = ("card_url", "card_sha256", "sig", "key_id", "alg")
 _CONTEXT_HEADER_KEYS = {
     "hook": ("hook_id", "fire_id", "caused_by"),
     "summon": ("task_id", "caused_by", "room_id", "database", "row_id"),
+    "onboarding": ("run_id",),
 }
 # Over this the header is dropped whole: a truncated JSON line would not parse.
 _CONTEXT_HEADER_MAX_BYTES = 16 * 1024

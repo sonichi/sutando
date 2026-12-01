@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gateway write-side `hook:` / `summon:` headers — a Commons context reaches the task file.
+"""Gateway write-side `hook:` / `summon:` / `onboarding:` headers — a Commons context reaches the task file.
 
 The broker's hook task carries a structured `hook` object (hook_id, fire_id, caused_by,
 database, rows with each row's transition, trigger, decided_by, digest). The bridge
@@ -200,6 +200,31 @@ check("the values survive the round-trip",
 check("a summon: line inside the body is not promoted",
       "summon" not in ltp.parse_task_headers_trusted(
           _write_ctx(task="hi\nsummon: " + json.dumps(SUMMON))).headers)
+
+# 12. Onboarding: a guided-setup trigger's run context, the same writer, keyed by run_id.
+ONB = {"run_id": "gs-3f9a1c0e2b7d", "step": "room_created"}
+
+
+def _onb_lines(text):
+    return [l for l in text.splitlines() if l.startswith("onboarding: ")]
+
+
+text = _write_ctx(onboarding=ONB, event_type="onboarding.step", playbook="guided-setup")
+lines = _onb_lines(text)
+check("an onboarding context emits exactly one header line", len(lines) == 1, text)
+check("the onboarding line round-trips the whole object",
+      bool(lines) and json.loads(lines[0][len("onboarding: "):]) == ONB)
+check("the onboarding header sits above task:",
+      bool(lines) and text.index(lines[0]) < text.index("\ntask: "))
+th = ltp.parse_task_headers_trusted(text)
+check("parser promotes onboarding to a header",
+      json.loads(th.headers.get("onboarding", "{}")).get("run_id") == ONB["run_id"])
+check("a run_id alone is enough", len(_onb_lines(_write_ctx(onboarding={"run_id": "gs-1"}))) == 1)
+for bad in ("gs-1", {}, {"step": "room_created"}, {"run_id": ""}, {"run_id": 7}):
+    check(f"onboarding {json.dumps(bad)} omitted", "onboarding:" not in _write_ctx(onboarding=bad))
+check("an onboarding: line inside the body is not promoted",
+      "onboarding" not in ltp.parse_task_headers_trusted(
+          _write_ctx(task="hi\nonboarding: " + json.dumps(ONB))).headers)
 
 print()
 if failures:

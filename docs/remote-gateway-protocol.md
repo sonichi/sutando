@@ -132,7 +132,8 @@ trusted pre-body headers. The core runs `skills/<playbook>/SKILL.md` only for an
 allowed playbook (a skill whose `manifest.json` sets `"playbook": true`; a
 registry id needs the same opt-in), else the registry default for the event under
 that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
-`commons.app_request` → `app-request`; `email.received` → `email`; `room.mention` → `reply`, today's answer),
+`commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
+`onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
 else handles the task
 as a message that follows its body. An event type with no registry entry has no
 default, so it resolves to none; a playbook string is never trusted to pick a
@@ -142,6 +143,9 @@ the inviter in `user_id` (its `access_tier` is the inviter's) and has no
 `source_message_id`, so its result posts top level. A broker that sends no
 `event_type` keeps today's task: the self-describing body still reads as a
 system event.
+An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
+`onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
+body only when `run_id` is a non-empty string, else dropped whole.
 
 **`replaces_event_id` (an edited message).** When a sender edits a message whose
 task this agent already took, the broker serves the edit as a second task: its
