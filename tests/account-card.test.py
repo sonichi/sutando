@@ -340,10 +340,10 @@ class CodexCard(Base):
         self.assertIn("alice@example.com", card["text"])
         self.assertNotIn("(plus)", json.dumps(card))  # the full email, never a plan
         labels = [b["reply"] for b in picks(card)]
-        self.assertEqual(labels, ["Use bob@work.io", "Use carol@example.org", "Add another account"])
+        self.assertEqual(labels, ["Use bob@work.io", "Use carol@example.org", "Add another account", "Add an API key"])
         self.assertEqual([b["command"] for b in picks(card)],
                          [f"card:account:core:{key_of('acct-b')}", f"card:account:core:{key_of('acct-c')}",
-                          "card:account:core:add"])
+                          "card:account:core:add", "card:account:core:apikey-add"])
         self.assertEqual(self.fake.calls[0][3], DM)
 
     def test_the_in_use_line_names_the_workspace_codex_reports(self):
@@ -363,7 +363,7 @@ class CodexCard(Base):
         self.assertEqual(json.loads(path.read_text()), {"label": "alice@example.com", "auth": A})
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o700)
-        self.assertEqual([b["reply"] for b in picks(self.fake.cards()[0])], ["Add another account"])
+        self.assertEqual([b["reply"] for b in picks(self.fake.cards()[0])], ["Add another account", "Add an API key"])
         self.assertIn("No other account is saved", self.fake.cards()[0]["text"])
 
     def test_an_api_key_sign_in_is_named_and_not_saved(self):
@@ -402,7 +402,7 @@ class CodexCard(Base):
         self.assertIsNone(ac.problem(self.fake.cards()[-1]))
         self.assertNotIn("Retry", [b["label"] for b in self.fake.cards()[-1].get("buttons", [])])
         self.assertTrue(self.fake.calls[0][1]["body"].startswith(lead))
-        self.assertEqual(picks(card)[-1]["reply"], "Add another account")
+        self.assertEqual(picks(card)[-1]["reply"], "Add an API key")
 
     def test_the_quota_card_says_the_limit_alone_never_that_the_core_is_not_signed_in(self):
         # 2026-11-25: at the limit the card read "... The core (Claude Code) is not signed in." over the account it
@@ -498,7 +498,7 @@ class CodexCard(Base):
         card = self.fake.cards()[0]
         self.assertTrue(card["text"].startswith(acc.SIGNED_OUT + " Pick an account"), card["text"])
         self.assertNotIn("signed in as", card["text"])
-        self.assertEqual([b["reply"] for b in picks(card)], ["Use bob@work.io", "Add another account"])
+        self.assertEqual([b["reply"] for b in picks(card)], ["Use bob@work.io", "Add another account", "Add an API key"])
         self.assertEqual(self.fake.calls[0][3], DM)
 
     def test_a_lead_replaces_the_signed_out_line_and_owner_dm_is_the_default_dm(self):
@@ -1396,7 +1396,7 @@ class ChoiceRows(Base):
     def assert_shape(self, card: dict, who: str, on: str) -> None:
         self.assertEqual(card["v"], 1, "menus in rows are v1 for every client that draws cards")
         self.assertEqual(self.rows(card), [("Account", who, ["menu"]), ("Runs on", on, ["menu"])])
-        adds = ["Add another account"] + (["Add an API key"] if on == "Claude Code" else [])
+        adds = ["Add another account", "Add an API key"]
         self.assertEqual([b["label"] for b in card["buttons"]], adds, "saved accounts are menu items only")
         self.assertEqual(card["account_controls"]["core"], True, "the desktop's marker stays")
 
@@ -1406,7 +1406,7 @@ class ChoiceRows(Base):
         self.assert_shape(card, "alice@example.com", "Codex")
         menu = account_menu(card)
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in menu],
-                         [("alice@example.com (current)", True), ("Add account…", False)])
+                         [("alice@example.com (current)", True), ("Add account…", False), ("Add API key…", False)])
         # Review on #6929: the account in use is information on Codex too, as on Claude: no switch command.
         self.assertNotIn("command", menu[0])
 
@@ -1414,17 +1414,17 @@ class ChoiceRows(Base):
         self.signed_in(A)
         self.keep(B)
         self.assertEqual([i["label"] for i in account_menu(self.card())],
-                         ["alice@example.com (current)", "bob@work.io", "Add account…"])
+                         ["alice@example.com (current)", "bob@work.io", "Add account…", "Add API key…"])
         self.keep(C)
         PEOPLE["acct-d"] = "dave@example.com"
         self.keep(auth("dave@example.com", "plus", "acct-d", SECRET_C))
         card = self.card()
         self.assertEqual([i["label"] for i in account_menu(card)],
                          ["alice@example.com (current)", "bob@work.io", "carol@example.org", "dave@example.com",
-                          "Add account…"])
+                          "Add account…", "Add API key…"])
         self.assertEqual([i["reply"] for i in account_menu(card)],
                          ["In use: alice@example.com", "Use bob@work.io", "Use carol@example.org",
-                          "Use dave@example.com", "Add another account"])
+                          "Use dave@example.com", "Add another account", "Add an API key"])
         self.assertNotIn("not listed", card["text"])
 
     def test_the_menu_holds_eight_items_and_says_how_many_are_left_out(self):
@@ -1434,21 +1434,22 @@ class ChoiceRows(Base):
         menu = account_menu(card)
         self.assertEqual(len(menu), ac.LIMITS["menu_items"])
         self.assertEqual([i["label"] for i in menu],
-                         ["alice@example.com (current)", *emails[:6], "Add account…"], "by label, the first that fit")
-        self.assertIn("3 more saved accounts are not listed here", card["text"])
-        # The card offers exactly what it lists: the account in use and the six shown.
+                         ["alice@example.com (current)", *emails[:5], "Add account…", "Add API key…"],
+                         "by label, the first that fit")
+        self.assertIn("4 more saved accounts are not listed here", card["text"])
+        # The card offers exactly what it lists: the account in use and the five shown.
         offered = acc.offered_keys(self.ws, "$card1")
-        self.assertEqual(offered, [key_of("acct-a")] + [key_of(f"acct-u{i:02d}") for i in range(6)])
+        self.assertEqual(offered, [key_of("acct-a")] + [key_of(f"acct-u{i:02d}") for i in range(5)])
         # A signed-out core has no account in use to list: one more place for the others.
         cur = {"runtime": "codex", "signed_in": False, "shown": "", "key": key_of("acct-a")}
         others = [{"key": key_of(f"acct-u{i:02d}"), "label": e} for i, e in enumerate(emails)]
         in_use, shown, left = acc.listed(cur, others, signed_out=True)
-        self.assertEqual((in_use, len(shown), left), (False, 7, 2))
+        self.assertEqual((in_use, len(shown), left), (False, 6, 3))
         out = acc.menu_card(cur, others[:1], signed_out=True)[1]
-        self.assertEqual([i["label"] for i in account_menu(out)], ["user00@example.com", "Add account…"])
+        self.assertEqual([i["label"] for i in account_menu(out)], ["user00@example.com", "Add account…", "Add API key…"])
         self.assertEqual(out["groups"][0]["rows"][0]["subtitle"], "Not signed in")
         self.assertIn("1 more saved account is not listed", acc.menu_card(
-            {"runtime": "codex", "signed_in": True, "shown": "a@b.co", "key": "0" * 16}, others[:7])[1]["text"])
+            {"runtime": "codex", "signed_in": True, "shown": "a@b.co", "key": "0" * 16}, others[:6])[1]["text"])
 
     def test_claude_lists_the_account_in_use_and_add_only(self):
         self.RUNTIME = "claude"
@@ -1476,7 +1477,7 @@ class ChoiceRows(Base):
                 continue
             cmd = ac.parse_reply(item["command"])
             self.assertEqual((cmd.kind, cmd.target, cmd.confirmed), (acc.KIND, acc.TARGET, False), item)
-            self.assertTrue(cmd.verb == acc.ADD or acc.KEY_RE.fullmatch(cmd.verb), item)
+            self.assertTrue(cmd.verb in (acc.ADD, acc.KEY_ADD) or acc.KEY_RE.fullmatch(cmd.verb), item)
             self.assertEqual(item["command"], ac.reply(acc.KIND, acc.TARGET, cmd.verb))
         for item in self.runtime_menu(card):
             cmd = ac.parse_reply(item["command"])

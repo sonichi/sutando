@@ -471,7 +471,7 @@ Triggers, from the **owner in their DM only**: "switch account", "use my other a
 with another account", "add an account", or a tap on the core account card. Post the card; never
 start a sign-in yourself and never take a sign-in code or token in chat (if the owner pastes one,
 do not use it: tell them to paste it into the card's encrypted box, or in Settings, in the app's own box;
-an API key pasted in chat is exposed: tell them to delete it in the Anthropic Console and add a new one through the card).
+an API key pasted in chat is exposed: tell them to delete it in the Anthropic Console or OpenAI dashboard and add a new one through the card).
 
 ```bash
 python3 skills/account-switch/scripts/account_card.py post --room <owner DM>   # the card
@@ -484,7 +484,8 @@ account…", which points to Settings → Connections → the Sutando core's row
 self-run Claude core "Add account…" signs a new claude.ai account in from the card itself, its code only
 in an encrypted box, and saves it without switching; there "Add API key…" saves an Anthropic API key pasted
 into an encrypted box, shown only as "API key · <last 4>", and "Use" on it moves the core and its shared-folder
-workers onto it with no restart) and
+workers onto it with no restart; on a Codex core "Add API key…" saves an OpenAI API key through the same box,
+and "Use" on it logs Codex in with it and restarts the core) and
 "Runs on" (Claude Code / Codex, as the runtime card). A tap reaches `account_card.py reply` through
 `src/agent_card.py click`; picking a saved account restarts the core on it and the card confirms the
 outcome in the DM; a "Runs on" pick is the runtime card's own switch. Details: `skills/account-switch/SKILL.md`.
