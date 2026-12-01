@@ -81,6 +81,7 @@ import self_opened_gate  # noqa: E402
 import tmux_probe  # noqa: E402
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -225,6 +226,26 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
     return RESUME_AFTER_SIGN_IN
 
 
+# Set by --hold-file: while that file exists no key reaches the pane (core_input_hold.py).
+_HOLD_FILE = None
+
+
+@contextlib.contextmanager
+def _hold_open(what):
+    """The one gate every path that types into the pane passes: True when it may type now.
+    Under --hold-file the launcher's lock is held for the block and the hold re-read in it."""
+    if not _HOLD_FILE:
+        yield True
+        return
+    import core_input_hold
+    with core_input_hold.locked(_HOLD_FILE, wait=False) as mine:
+        ok = bool(mine) and not core_input_hold.held(_HOLD_FILE)
+        if not ok:
+            print(f"{'hold file present' if mine else 'hold lock not had'}: not sending {what}",
+                  file=_sys.stderr, flush=True)
+        yield ok
+
+
 # Typed once into the core's own pane after a sign-in change, while it is stopped at its usage limit.
 CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
 
@@ -247,14 +268,17 @@ def send_account_continue(socket, session) -> str:
     """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
     its send lock it re-reads the pane and types only into an empty composer that still waits on
     the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
-    try:
-        out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
-                          refuse_if_pending=True, require_stopped=True)
-    except subprocess.TimeoutExpired:
-        return "unknown"
-    except OSError:
-        return "refused"
-    return send_verdict(out.code)
+    with _hold_open("the account continue") as may:
+        if not may:
+            return "refused"
+        try:
+            out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
+                              refuse_if_pending=True, require_stopped=True)
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        except OSError:
+            return "refused"
+        return send_verdict(out.code)
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -740,10 +764,6 @@ def capture_styled(socket, session):
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
 
-# Set by --hold-file: while that file exists no key reaches the pane (core_input_hold.py).
-_HOLD_FILE = None
-
-
 def _hold_pane(socket, target):
     """(pane_id, pane_pid) of the target's active pane, or None. The id names one pane for
     good; the pid is what `respawn-pane` changes while the id stays."""
@@ -769,13 +789,8 @@ def _send_step(socket, target, keys, expected_pid=None):
 def _send_step_held(socket, pane, keys):
     """One key under the hold lock: the hold is re-read inside it, and tmux itself compares
     the pane's pid as it sends, so a held or replaced pane gets nothing."""
-    import core_input_hold
-    with core_input_hold.locked(_HOLD_FILE, wait=False) as mine:
-        if not mine or core_input_hold.held(_HOLD_FILE):
-            print(f"{'hold file present' if mine else 'hold lock taken'}: not sending {keys[-1]!r}",
-                  file=_sys.stderr, flush=True)
-            return False
-        return _send_step(socket, pane[0], keys, expected_pid=pane[1])
+    with _hold_open(repr(keys[-1])) as may:
+        return bool(may) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
 
 
 def send_keys(socket, session, key):
@@ -1055,7 +1070,10 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd)
         owed = []
-        recovery_actions.run_pending(manager, target, follow_ups=owed)
+        # A tap can run a script that types (a model switch); a held tap stays pending.
+        with (_hold_open("recovery taps") if pending else contextlib.nullcontext(True)) as may:
+            if may:
+                recovery_actions.run_pending(manager, target, follow_ups=owed)
         if not seat:
             recovery_actions.hold_card_step(manager, workspace, session, runtime,
                                             queued=core_gate_notice.queued_count(workspace) or 0)

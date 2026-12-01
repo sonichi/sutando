@@ -175,15 +175,111 @@ class HostSeams(unittest.TestCase):
         ok, sent, _ = self._send("Enter", on_probe=lambda hold: 1 / 0)
         self.assertEqual((ok, sent), (False, []))
 
+    @staticmethod
+    def _launcher_lock(hold):
+        """The lock as another process holds it: flock is per open file, so a second descriptor."""
+        import fcntl
+        fd = os.open(hold + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
     def test_a_lock_the_launcher_holds_blocks_the_send(self):
-        import core_input_hold
         hold = os.path.join(self.tmp.name, "hold")
-        with core_input_hold.locked(hold) as mine:
-            self.assertTrue(mine)
+        fd = self._launcher_lock(hold)
+        try:
             ok, sent, _ = self._send("Enter")
+        finally:
+            os.close(fd)
         self.assertEqual((ok, sent), (False, []))
         ok, sent, _ = self._send("Enter")
         self.assertEqual((ok, len(sent)), (True, 1), "released: the next send goes through")
+
+    def _continue(self):
+        delivered = []
+
+        def deliver(text, session, runtime, **kw):
+            delivered.append(text)
+            return type("Out", (), {"code": 0})()
+        with patch.object(M, "_pg_deliver", deliver):
+            return M.send_account_continue("/tmp/x.sock", "sutando-core"), delivered
+
+    def test_the_account_continue_is_not_typed_under_a_hold(self):
+        hold = os.path.join(self.tmp.name, "hold")
+        self.tick("--hold-file", hold)
+        self.assertEqual(self._continue(), ("sent", ["continue"]))
+        self._touch(hold)
+        self.assertEqual(self._continue(), ("refused", []), "refused gives the claim back for a later pass")
+        os.remove(hold)
+        fd = self._launcher_lock(hold)
+        try:
+            self.assertEqual(self._continue(), ("refused", []))
+        finally:
+            os.close(fd)
+
+    def test_a_tap_that_can_type_waits_for_the_hold_to_lift(self):
+        import recovery_actions
+        hold = os.path.join(self.tmp.name, "hold")
+        self.tick("--hold-file", hold)
+        ran = []
+        with patch.object(recovery_actions, "has_pending", lambda ws: True), \
+                patch.object(recovery_actions, "run_pending", lambda *a, **k: ran.append(1)), \
+                patch.object(recovery_actions, "hold_card_step", lambda *a, **k: None):
+            step = lambda: M.recovery_step(object(), pathlib.Path(self.tmp.name), "/tmp/x.sock",  # noqa: E731
+                                           "sutando-core", "claude", "")
+            self._touch(hold)
+            step()
+            self.assertEqual(ran, [], "the tap stays pending")
+            os.remove(hold)
+            step()
+            self.assertEqual(ran, [1])
+
+    def test_a_missing_lock_folder_is_created(self):
+        hold = os.path.join(self.tmp.name, "not", "yet", "hold")
+        M._HOLD_FILE = hold
+        ok, sent, _ = self._send("Enter", hold_file=False)
+        self.assertEqual((ok, len(sent)), (True, 1))
+        self.assertTrue(os.path.exists(hold + ".lock"))
+
+    def _unlockable(self):
+        """A hold path whose folder can never exist: its parent is a regular file."""
+        blocker = os.path.join(self.tmp.name, "a-file")
+        self._touch(blocker)
+        return os.path.join(blocker, "hold")
+
+    def test_a_lock_that_cannot_be_opened_fails_the_send_without_raising(self):
+        M._HOLD_FILE = self._unlockable()
+        ok, sent, _ = self._send("Enter", hold_file=False)
+        self.assertEqual((ok, sent), (False, []))
+        self.assertEqual(self._continue(), ("refused", []))
+
+    def test_a_monitor_tick_survives_a_lock_that_cannot_be_opened(self):
+        sends = []
+        real = M.send_keys
+
+        def spy(*a):
+            sends.append(real(*a))
+            return sends[-1]
+
+        def run(argv, **kw):
+            if "display-message" in argv:
+                return type("R", (), {"returncode": 0, "stdout": "%12 4101\n"})()
+            self.assertNotIn("send-keys", " ".join(map(str, argv)))
+            self.assertFalse(any("tmux-pane-keys" in str(x) for x in argv), "a key was sent")
+            return type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+        with patch.object(M, "resume_step", lambda *a, **k: "Enter"), \
+                patch.object(M, "send_keys", spy), \
+                patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
+                patch.object(M.subprocess, "run", run):
+            sig, _ = self.tick("--hold-file", self._unlockable())
+        self.assertEqual(sends, [False], "the tick reached the sender, which failed closed")
+        self.assertEqual(sig["state"], "blocked-human", "and the tick still wrote its state")
+
+    def test_set_says_when_the_hold_is_not_exact(self):
+        import core_input_hold
+        self.assertEqual(core_input_hold.main(["x", "set", self._unlockable()]), 1)
+        hold = os.path.join(self.tmp.name, "fresh", "hold")
+        self.assertEqual(core_input_hold.main(["x", "set", hold]), 0)
+        self.assertTrue(os.path.exists(hold))
 
     def test_the_launchers_set_waits_out_a_key_being_sent(self):
         """`core_input_hold.py set` cannot return, nor the hold exist, while a key is inside
