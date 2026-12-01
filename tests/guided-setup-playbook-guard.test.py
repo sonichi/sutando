@@ -82,15 +82,22 @@ check("missing or unexpected context means no update, no create, no post",
       "don't create anything and don't post." in rule)
 check("the run is read before any side effect",
       "Before any side effect, call `account.onboarding.guided.read` with the trusted run id." in rule)
-check("room_created acts only on a created room that is this room, in a run still in progress",
-      "`room_created`: `room_state` is `created`, `room_id` equals the room the task arrived in, "
-      "and `state` is `in_progress`." in rule)
-check("room_declined acts only on a declined room", "`room_declined`: `room_state` is `declined`." in rule)
+check("room_created acts only on the owner's newest, open run whose created room is this room",
+      "`room_created`: `current` is `true`, `closed` is `false`, `room_state` is `created`, "
+      "and `room_id` equals the room the task arrived in." in rule)
+check("room_declined acts only on the owner's newest run with a declined room",
+      "`room_declined`: `current` is `true` and `room_state` is `declined`." in rule)
+decline = re.search(r"`room_declined`: (.*?)Otherwise do nothing\.", rule)
+check("room_declined does not require closed to be false",
+      bool(decline) and "don't ask for `closed` to be `false` here" in decline.group(1)
+      and "`closed` is `false`," not in decline.group(1))
 check("any other read result means no writes", rule.rstrip().endswith("Otherwise do nothing."))
 check("the Welcome card needs the trusted header's run id",
       "`lead.run_id` equals the trusted run id from the `onboarding` header" in text)
-check("without the header a Welcome card acts only from pending",
-      "act only when `lead.state` is `pending`, so a stale card never resumes a run." in text)
+check("without the header a Welcome card reads the run and needs it current",
+      "take `lead.run_id` from the profile and call `account.onboarding.guided.read` with it. "
+      "Go on only if `current` is `true` and `state` is `pending` or `in_progress`, "
+      "so an older card never resumes a replaced run." in text)
 
 # 2. Each such task still reaches the playbook, so the rule above is what stops it.
 check("onboarding.step resolves to guided-setup",

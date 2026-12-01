@@ -20,7 +20,7 @@ The same steps run for Spacer and for Sutando. Contract:
 All are account Actions:
 
 - `account.profile.onboarding.read` (read the answers and `lead`)
-- `account.onboarding.guided.read` (check your run: state, step, room; no answers)
+- `account.onboarding.guided.read` (check your run: state, step, room, `closed`, `current`; no answers)
 - `account.onboarding.guided.update` (move the run; save answers)
 - `account.onboarding.guided.card` (post the Agents or Room card)
 - `account.connectors.request` (post the Connect card for apps)
@@ -47,9 +47,10 @@ Go on only if all of these hold:
 - `lead.run_id` equals the trusted run id from the `onboarding` header
 - `lead.state` is `pending` or `in_progress`
 
-If your runtime can't pass that header yet (the Spacer pod until its
-ag2-sparrow passes `onboarding`), act only when `lead.state` is `pending`, so a
-stale card never resumes a run.
+If your runtime can't pass that header yet (the Spacer pod), take `lead.run_id`
+from the profile and call `account.onboarding.guided.read` with it. Go on only
+if `current` is `true` and `state` is `pending` or `in_progress`, so an older
+card never resumes a replaced run.
 
 Otherwise this is an ordinary message. Answer it as usual and run no step.
 
@@ -62,9 +63,10 @@ Act only in the room the task arrived in.
 Before any side effect, call `account.onboarding.guided.read` with the trusted
 run id. Go on only if:
 
-- `room_created`: `room_state` is `created`, `room_id` equals the room the task
-  arrived in, and `state` is `in_progress`.
-- `room_declined`: `room_state` is `declined`.
+- `room_created`: `current` is `true`, `closed` is `false`, `room_state` is
+  `created`, and `room_id` equals the room the task arrived in.
+- `room_declined`: `current` is `true` and `room_state` is `declined`. (A decline
+  closes its own run, so don't ask for `closed` to be `false` here.)
 
 Otherwise do nothing.
 
