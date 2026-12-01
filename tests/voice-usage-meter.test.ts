@@ -206,6 +206,11 @@ test('ten 600 ms ACTIVE windows bill 6 s in total, not 10', () => {
 	assert.equal(meterWindows('sess-medium', Array(10).fill(600)), 6);
 });
 
+test('ten 320 ms ACTIVE windows bill 3 s: the total rounds to nearest, not up', () => {
+	// A whole or .5 total bills the same under ceil; 3.2 s does not.
+	assert.equal(meterWindows('sess-fraction', Array(10).fill(320)), 3);
+});
+
 test('any run of windows bills within half a second of the time metered', () => {
 	let seed = 7;
 	const next = () => (seed = (seed * 48_271) % 2_147_483_647);
