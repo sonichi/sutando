@@ -1832,6 +1832,16 @@ _recover_oversize_impl() {
         git diff --binary --full-index --no-renames "$_parent" "$_c" -- . ${_ex[@]+"${_ex[@]}"} > "$_d.build/patch" \
             || die "recover-oversize: cannot read commit $_c; nothing changed"
         [ -s "$_d.build/patch" ] || continue
+        # A file a merged peer commit created is not in the vault tip; seed the version this
+        # commit started from so its edit or deletion has something to apply to.
+        while IFS= read -r -d '' _p; do
+            grep -Fxq -- "$_p" "$_d.build/left-out" && continue
+            git ls-files --error-unmatch -- ":(literal)$_p" >/dev/null 2>&1 && continue
+            _sz="$(git ls-tree "$_parent" -- "$_p" | awk -F '\t' 'NR==1{print $1}')"
+            [ -n "$_sz" ] || continue
+            git update-index --add --cacheinfo "$(echo "$_sz" | awk '{print $1","$3}'),$_p" \
+                || die "recover-oversize: cannot seed '$_p'; nothing changed"
+        done < <(git diff-tree -r --no-renames --no-commit-id --name-only --diff-filter=MD -z "$_c")
         git apply --cached --3way "$_d.build/patch" >> "$LOG" 2>&1 \
             || die "recover-oversize: this host's commit $_c does not apply cleanly to the vault's version; nothing changed. Resolve it by hand (see $LOG)"
     done < "$_d.build/commits"

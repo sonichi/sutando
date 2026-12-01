@@ -2010,6 +2010,25 @@ assert_eq "the file is back to this host's version, not conflict markers" "mine"
 assert_eq "the uncommitted local edit survives" "local" "$(cat "$T_A/notes/a.md")"
 assert_eq "the vault gets this host's version" "mine" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/c.md" 2>/dev/null || echo missing)"
 
+
+for _v in edit delete; do
+echo
+echo "==== Test 61 ($_v): recovery replays an $_v of a file a peer created while stuck (#5107) ===="
+_two_hosts "t61$_v" "$T46_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+_precommit_big_a notes/huge.bin
+SYNC_MODE=(--push-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+echo n1 > "$T_B/notes/new.md"; SYNC_MODE=(--push-only); _sync_b
+SYNC_MODE=(--pull-only); _sync_a SUTANDO_SYNC_MAX_FILE_MB=1
+if [ "$_v" = edit ]; then echo n1-A > "$T_A/notes/new.md"; git -C "$T_A" commit -qam "edit peer file"
+else git -C "$T_A" rm -q notes/new.md; git -C "$T_A" commit -qm "delete peer file"; fi
+t61_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_FILE_MB=1 bash "$SYNC" --vault-url "$T_VAULT" --recover-oversize >/dev/null 2>&1 || t61_rc=$?
+assert_eq "recovery succeeds" "0" "$t61_rc"
+assert_eq "this host's other edit reaches the vault" "edit" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/e.md" 2>/dev/null || echo missing)"
+if [ "$_v" = edit ]; then t61_want=n1-A; else t61_want=missing; fi
+assert_eq "the vault has this host's $_v of the peer file" "$t61_want" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/new.md" 2>/dev/null || echo missing)"
+done
+
 # ============================================================================
 echo
 echo "===================="
