@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "hitl_id": "hr_01J9Z8K2",
+  "incident": "inc_1026786a",
+  "action_id": "restart_core",
+  "outcome": "done",
+  "reason": null,
+  "at": 1763730420,
+  "recovery": {"state": "starting"},
+  "tap_revision": 3,
+  "pending": {"detached": "restart:hr_01J9Z8K2:4", "what": "the core", "waiting": []}
+}

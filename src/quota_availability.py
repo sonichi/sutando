@@ -57,24 +57,38 @@ STATUSLINE_SOURCE = "statusline"
 _CURRENT = object()
 
 
-def from_statusline(record: Any, account: Any = _CURRENT) -> bool:
+def core_current_account(workspace: Any = None) -> Optional[str]:
+    """The digest of the account the core runs on: the account it was launched with (recorded in
+    `workspace`), else the one its config dir is signed in to now. Digests only."""
+    if workspace is not None:
+        try:
+            from core_limit_hold import running_account
+            launched = running_account(Path(workspace))
+        except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
+            launched = None
+        if launched:  # the core keeps its launch account until it restarts
+            return launched
+    from claude_account import core_account
+    return core_account()
+
+
+def from_statusline(record: Any, account: Any = _CURRENT, workspace: Any = None) -> bool:
     """Whether the record was written by Claude Code's own status line (src/quota_record.py) for
-    the account the core is signed in to now (`account`; default: read from its config dir).
+    the account the core runs on (`account`; default: `core_current_account(workspace)`).
     Only then does it speak for the core whatever the seat's routing; otherwise it is advisory."""
     if not isinstance(record, dict) or record.get("source") != STATUSLINE_SOURCE:
         return False
     if account is _CURRENT:
-        from claude_account import core_account
-        account = core_account()
+        account = core_current_account(workspace)
     return isinstance(account, str) and bool(account) and record.get("account") == account
 
 
-def trusted_record(record: Any, account: Any = _CURRENT) -> Optional[dict]:
+def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) -> Optional[dict]:
     """The record a decision may use: a proxy record as before; a status line record only
     when it is the core's current login's (`from_statusline`); else None."""
     if not isinstance(record, dict):
         return None
-    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account):
+    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account, workspace):
         return None
     return record
 
@@ -136,13 +150,48 @@ def account_label(digest: Any) -> Optional[str]:
     return f"acct_{digest[:6]}" if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
 
 
-def record_for_account(payload: Any, digest: Any) -> Optional[dict]:
+_LABEL = re.compile(r"^acct_[0-9a-f]{6}$")
+UNNAMED = "unnamed"
+
+
+def account_tag(record: Any, key: Any = None) -> Optional[str]:
+    """The opaque `acct_` label of a record's account (`key` is its `accounts` key), else None."""
+    own = record.get("account") if isinstance(record, dict) else None
+    return next((t for t in (account_label(key), own if isinstance(own, str) and _LABEL.fullmatch(own) else None,
+                             account_label(own)) if t), None)
+
+
+def account_display(record: Any, key: Any = None) -> str:
+    """How a record's account reads to a person: its stored identity label beside the `acct_`
+    label. `unnamed` for a record with no identity; `key` is its `accounts` key when it has one."""
+    from claude_account import stored_identity
+    named = stored_identity(record)
+    tag = account_tag(record, key)
+    name = named["label"] if named else UNNAMED
+    return f"{name} ({tag})" if tag else name
+
+
+def account_rows(payload: Any, current: Any = None) -> list:
+    """Every account the record holds, the top-level one first, as (display, entry, is current).
+    Current is the row of the `current` login's digest only; a former login's row is never it."""
+    if not isinstance(payload, dict):
+        return []
+    top = payload.get("account")
+    held = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    mine = (current, account_label(current)) if isinstance(current, str) and current else ()
+    rows = [(account_display(payload, top if top in held else None), payload, top in mine)] if top or not held else []
+    rows += [(account_display(entry, key), entry, key in mine)
+             for key, entry in sorted(held.items()) if key != top and isinstance(entry, dict)]
+    return rows
+
+
+def record_for_account(payload: Any, digest: Any, workspace: Any = None) -> Optional[dict]:
     """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
     with that account. With the account unknown, only an unlabeled record, as before labels existed."""
     if not isinstance(payload, dict):
         return None
     if payload.get("source") == STATUSLINE_SOURCE:  # bound to the core's login by its own rule
-        return trusted_record(payload)
+        return trusted_record(payload, workspace=workspace)
     label = account_label(digest)
     return payload if payload.get("account") == label or (label is None and not payload.get("account")) else None
 
@@ -213,11 +262,13 @@ def availability_decision(
     *,
     base_url: "str | None",
     stale: bool,
+    account: Any = _CURRENT,
 ) -> dict[str, Any]:
-    """Return the one authoritative routed/fresh/accepted quota decision."""
+    """Return the one authoritative routed/fresh/accepted quota decision. `account` is the core's
+    account a status line record must be (default: its config dir's)."""
     payload = quota if isinstance(quota, dict) else {}
     statusline = payload.get("source") == STATUSLINE_SOURCE
-    verified = statusline and from_statusline(payload)
+    verified = statusline and from_statusline(payload, account)
     headers = payload.get("headers")
     headers = headers if isinstance(headers, dict) else {}
     status = headers.get("anthropic-ratelimit-unified-status", "unknown")

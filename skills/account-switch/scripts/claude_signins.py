@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""A self-run Claude core's saved sign-ins, kept in this computer's Keychain, and the switch between them.
+
+Claude Code keeps a config dir's sign-in in the Keychain item `Claude Code-credentials-<8 hex of
+sha256(dir)>` (src/claude_account.keychain_service). While `<dir>/.credentials.json` is absent, every
+running session re-reads that item within about 30 s and adopts a changed sign-in, so a switch here
+needs no restart. Each saved sign-in (the item's `claudeAiOauth` object only) is a generic-password
+item of its own, service SAVED_SERVICE, account its key: account_digest of the non-secret
+`oauthAccount` identity (src/claude_account.py), 16 hex that name no account. The index
+`<workspace>/state/claude-signins.json` (0600) holds per key the label ("email · organisation") and that
+identity, never a token, and a 16-hex fingerprint of each refresh token it has saved.
+
+Whose token is in the folder is told by its fingerprint, never by `.claude.json` or by time: a token
+whose fingerprint is saved under K is K's (the folder is on K, and `.claude.json` is put back to K). An unknown
+token is saved only as a new entry, for an account `.claude.json` names and nothing is saved for yet; it
+never overwrites a saved copy: a late refresh write-back of the previous account, a refresh that rotated
+the token and a sign-in made elsewhere look the same, and no non-secret fact tells them apart. The owner
+may replace a saved copy with it by an explicit tap ("Replace", bound to the fingerprint the card showed),
+and may always switch away from it; the card says it was not kept.
+
+An account added from the card (claude_add.py) is signed in in a folder of its own; `adopt` saves that
+folder's sign-in as its account's saved one (replacing a saved copy: it is known to be the owner's new
+sign-in) and `drop_staging` deletes that folder's item and the folder. Neither reads the core's folder.
+
+Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
+`security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
+`security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
+written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
+"""
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+_REPO = Path(__file__).resolve().parents[3]
+sys.path[:0] = [] if str(_REPO / "src") in sys.path else [str(_REPO / "src")]
+
+from claude_account import account_digest, account_identity, keychain_service, oauth_account  # noqa: E402
+
+SAVED_SERVICE = "Sutando saved Claude sign-in"
+INDEX = ("state", "claude-signins.json")
+LOCK = ("state", "claude-signins.lock")
+CREDENTIALS_FILE = ".credentials.json"
+KEY_RE = re.compile(r"[0-9a-f]{16}")
+NOT_FOUND = 44  # security's exit code for errSecItemNotFound
+TIMEOUT_S = 20
+# `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
+LINE_MAX = 4000
+_SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
+ADOPT = "Sessions move on their next request, within about a minute."
+FP_KEPT = 8
+CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, which stops its sessions from picking "
+                     "up a switch, so I can't switch it here. Switch the account in Settings instead.")
+
+
+class KeychainError(Exception):
+    """`security` could not answer, or refused; the words name no secret."""
+
+
+class Unwritable(KeychainError):
+    """Refused before `security` was asked: nothing was written."""
+
+
+# ── the Keychain, through the `security` command ──────────────────────────────────────────────────
+
+def _security(args: list, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["security", *args], input=stdin, capture_output=True, text=True, timeout=TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise KeychainError(type(e).__name__) from None
+
+
+def _read(service: str, account: str = "") -> Optional[str]:
+    """The item's secret, None when there is no such item; KeychainError when it cannot be read."""
+    r = _security(["find-generic-password", "-s", service, *(["-a", account] if account else []), "-w"])
+    if r.returncode == NOT_FOUND:
+        return None
+    if r.returncode != 0:
+        raise KeychainError(f"security exited {r.returncode}")
+    return (r.stdout or "").rstrip("\n")
+
+
+def _account_attr(service: str) -> str:
+    """The item's account attribute (no secret read), so an update hits that item; the user's name when absent."""
+    r = _security(["find-generic-password", "-s", service])
+    m = re.search(r'"acct"<blob>="([^"]*)"', r.stdout or "") if r.returncode == 0 else None
+    return m.group(1) if m else getpass.getuser()
+
+
+def _write(service: str, account: str, secret: str) -> None:
+    """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`."""
+    if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
+        raise Unwritable("an item name it cannot quote")
+    line = f'add-generic-password -U -a "{account}" -s "{service}" -X {secret.encode("utf-8").hex()}\n'
+    if len(line.encode("utf-8")) > LINE_MAX:
+        raise Unwritable("too large to write safely")
+    _security(["-i"], stdin=line)
+    if _read(service, account) != secret:
+        raise KeychainError("it did not read back")
+
+
+def _delete(service: str, account: str) -> None:
+    r = _security(["delete-generic-password", "-s", service, "-a", account])
+    if r.returncode not in (0, NOT_FOUND):
+        raise KeychainError(f"security exited {r.returncode}")
+
+
+# ── the index (non-secret) ────────────────────────────────────────────────────────────────────────
+
+def _index(ws: Path) -> dict:
+    try:
+        data = json.loads(ws.joinpath(*INDEX).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    return {k: v for k, v in accounts.items()
+            if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
+            and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
+
+
+def _write_index(ws: Path, accounts: dict) -> None:
+    from local_record import write_whole
+    write_whole(ws.joinpath(*INDEX), {"v": 1, "accounts": accounts})
+
+
+def _fp(oauth: dict) -> str:
+    """A non-reversible 16-hex fingerprint of a sign-in's refresh token, to recognise it again; never the token."""
+    return hashlib.sha256(b"sutando-claude-signin|" + oauth["refreshToken"].encode("utf-8")).hexdigest()[:16]
+
+
+def _locked(ws: Path):
+    from file_lock import locked_file
+    path = ws.joinpath(*LOCK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return locked_file(path, create_mode=0o600)
+
+
+def label_of(acct: dict) -> str:
+    """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)."""
+    ident = account_identity(acct) or {}
+    parts = [ident.get("email", ""), ident.get("organization", "")]
+    return " · ".join(p for p in parts if p) or "Claude account"
+
+
+def _identity(acct: Optional[dict]) -> Optional[dict]:
+    """The non-secret `oauthAccount` fields kept to put the identity back: scalars only."""
+    if not isinstance(acct, dict):
+        return None
+    return {k: v for k, v in acct.items() if isinstance(k, str) and (v is None or isinstance(v, (str, int, float, bool)))}
+
+
+def current_key(cdir: Optional[Path]) -> str:
+    return account_digest(oauth_account(str(cdir))) or "" if cdir else ""
+
+
+def saved(ws: Path, cdir: Optional[Path], current: Optional[str] = None) -> list:
+    """[{key, label, current}] of the saved sign-ins, by label; no Keychain read. `current` is the key
+    the folder is on (save_current's), else the one `.claude.json` names."""
+    mine = current_key(cdir) if current is None else current
+    return sorted(({"key": k, "label": v["label"], "current": k == mine} for k, v in _index(ws).items()),
+                  key=lambda s: s["label"])
+
+
+def blocked(cdir: Path) -> bool:
+    """A plain-text sign-in file in the folder: sessions read it, not the Keychain, so a switch would not move them."""
+    return os.path.lexists(cdir / CREDENTIALS_FILE)
+
+
+# ── save, switch, forget ──────────────────────────────────────────────────────────────────────────
+
+def _usable(oauth: object) -> Optional[dict]:
+    ok = isinstance(oauth, dict) and all(isinstance(oauth.get(k), str) and oauth.get(k)
+                                         for k in ("accessToken", "refreshToken"))
+    return oauth if ok else None
+
+
+def _parsed(text: Optional[str]) -> object:
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return None
+
+
+def _oauth_of(blob: Optional[str]) -> Optional[dict]:
+    data = _parsed(blob)
+    return _usable(data.get("claudeAiOauth")) if isinstance(data, dict) else None
+
+
+def _live_blob(cdir: Path) -> Optional[str]:
+    """The folder's Claude Code Keychain item as it is; the one place it is read."""
+    return _read(keychain_service(str(cdir)))
+
+
+def _owner(accounts: dict, fp: str) -> Optional[str]:
+    return next((k for k, v in accounts.items() if fp in (v.get("fps") or [])), None)
+
+
+def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict) -> None:
+    """Save `oauth` as `key`'s sign-in (the caller has proven it is), its fingerprint recorded."""
+    secret = json.dumps(oauth, separators=(",", ":"), sort_keys=True)
+    if _read(SAVED_SERVICE, key) != secret:
+        _write(SAVED_SERVICE, key, secret)
+    fp = _fp(oauth)
+    fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
+    accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time())}
+    _write_index(ws, accounts)
+
+
+def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
+    """{current, kept, label}: the key the folder's token is (its saved owner, else the account
+    `.claude.json` names), whether that token is saved now, and that account's label. A known token
+    refreshes its owner's copy; an unknown one is saved only as a new entry, never over a saved copy."""
+    acct = _identity(oauth_account(str(cdir)))
+    named = account_digest(acct) or ""
+    oauth = _oauth_of(blob)
+    accounts = _index(ws)
+    if oauth is None:
+        return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": ""}
+    fp = _fp(oauth)
+    owner = _owner(accounts, fp)
+    if owner is not None:
+        _keep(ws, accounts, owner, accounts[owner]["account"], oauth)
+        if owner != named:
+            try:
+                _put_identity(cdir, accounts[owner]["account"])  # the token is proven; the settings follow it
+            except (OSError, ValueError):
+                pass
+        return {"current": owner, "kept": True, "label": accounts[owner]["label"], "fp": fp}
+    if named and named not in accounts:
+        _keep(ws, accounts, named, acct, oauth)
+        return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
+    return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
+
+
+def unsaved_note(label: str) -> str:
+    return (f"The sign-in in use isn't saved: it is new to me, so I can't tell it is {label}'s and kept "
+            f"{label}'s saved copy as it was. Switching away leaves it unsaved. If you signed in to {label} "
+            "again yourself, or it was refreshed, tap \"Replace saved sign-in\" to keep it.")
+
+
+def save_current(ws: Path, cdir: Optional[Path]) -> dict:
+    """{current, note, replace, seen}: the key the folder is on, a sentence for the card when its sign-in
+    was not saved, the key whose saved copy the owner may replace with it ("" when none), and the
+    fingerprint of the sign-in shown, which a Replace must still find in place."""
+    out = {"current": current_key(cdir), "note": "", "replace": "", "seen": ""}
+    try:
+        with _locked(ws):
+            listed = reconcile(ws)
+        if listed:
+            out["note"] = FINISHED.format(labels=", ".join(listed))
+    except (KeychainError, OSError):
+        pass        # tried again on the next card
+    if cdir is None or blocked(cdir):
+        return out
+    try:
+        with _locked(ws):
+            got = _settle(ws, cdir, _live_blob(cdir))
+    except (KeychainError, OSError):
+        return out
+    out["current"] = got["current"]
+    if not got["kept"] and got["current"] in _index(ws):
+        out.update(note=" ".join(w for w in (out["note"], unsaved_note(got["label"])) if w), replace=got["current"],
+                   seen=got["fp"])
+    return out
+
+
+def replace(ws: Path, cdir: Optional[Path], key: str, seen: str) -> tuple:
+    """(ok, words): the owner's choice to keep the folder's unknown token as `key`'s saved sign-in, only
+    while it is the very sign-in the card showed (`seen`, its fingerprint), `.claude.json` names `key`
+    and the token is no other saved account's."""
+    try:
+        with _locked(ws):
+            accounts = _index(ws)
+            acct = _identity(oauth_account(str(cdir))) if cdir is not None else None
+            if key not in accounts or account_digest(acct) != key or blocked(cdir):
+                return False, "The sign-in in use is no longer that account's, so I changed nothing."
+            oauth = _oauth_of(_live_blob(cdir))
+            owner = _owner(accounts, _fp(oauth)) if oauth else None
+            if oauth is None or owner not in (None, key):
+                return False, "The sign-in in use is not one I can save as that account's, so I changed nothing."
+            if not seen or _fp(oauth) != seen:
+                return False, ("The sign-in in use changed since that card, so I changed nothing. Ask me for the "
+                               "account card again.")
+            _keep(ws, accounts, key, acct, oauth)
+    except (KeychainError, OSError) as e:
+        return False, f"Couldn't save it ({type(e).__name__}). The saved copy is as it was."
+    return True, f"Saved the sign-in in use as {accounts[key]['label']}'s."
+
+
+def _put_identity(cdir: Path, acct: dict) -> None:
+    """`oauthAccount` in the folder's `.claude.json`, the rest of it kept, replaced whole in one rename."""
+    from local_record import write_text_whole
+    path = Path(os.path.realpath(cdir / ".claude.json"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    data["oauthAccount"] = acct
+    write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def switch(ws: Path, cdir: Path, key: str) -> tuple:
+    """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
+    it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
+    identity into `.claude.json`."""
+    try:
+        with _locked(ws):
+            return _switch(ws, cdir, key)
+    except OSError as e:
+        return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
+
+
+def _switch(ws: Path, cdir: Path, key: str) -> tuple:
+    entry = _index(ws).get(key)
+    if entry is None:
+        return False, "That account is no longer saved here. Nothing changed."
+    label = entry["label"]
+    if blocked(cdir):
+        return False, CREDENTIALS_BLOCK
+    service = keychain_service(str(cdir))
+    try:
+        want = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except KeychainError:
+        want = None
+    if want is None:
+        return False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed."
+    try:
+        before = _live_blob(cdir)
+        if before is None:
+            return False, (f"Couldn't switch to {label}: this core's folder has no Claude Code sign-in in the "
+                           "Keychain for me to replace, so its sessions may not read one there. Nothing changed.")
+        base = _parsed(before)
+        if not isinstance(base, dict):
+            return False, (f"Couldn't switch to {label}: the folder's current sign-in record is not one I can "
+                           "read, so I left it in place. Nothing changed.")
+        was = _settle(ws, cdir, before)
+        account = _account_attr(service)
+    except KeychainError as e:
+        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
+    if was["kept"] and was["current"] == key and current_key(cdir) == key:
+        return None, f"Already using {label} — nothing to change."
+    left = "" if was["kept"] else (f" The sign-in you left wasn't saved, so going back to {was['label'] or 'it'} "
+                                   "may need a new sign-in.")
+    after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
+    try:
+        _write(service, account, after)
+    except Unwritable as e:
+        return False, f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed."
+    except KeychainError as e:
+        return False, _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).")
+    was_acct = _identity(oauth_account(str(cdir)))
+    try:
+        _put_identity(cdir, entry["account"])
+    except (OSError, ValueError) as e:
+        return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
+                          f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+    try:
+        _write_index(ws, {**_index(ws), key: dict(entry, at=int(time.time()))})
+    except OSError:
+        pass  # only the saved time is missed; the switch is made
+    return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+def _holds(service: str, oauth: Optional[dict]) -> bool:
+    """Whether the folder's item reads back as `oauth`'s sign-in, by fingerprint; never printed."""
+    try:
+        live = _oauth_of(_read(service))
+    except KeychainError:
+        return False
+    return live is not None and oauth is not None and _fp(live) == _fp(oauth)
+
+
+def _reconcile(cdir: Path, service: str, account: str, before: str, token: dict, want: dict, was: Optional[dict],
+               label: str, left: str, words: str) -> tuple:
+    """After a settings write that failed, possibly after its rename: the outcome both stores show, read back."""
+    now = _identity(oauth_account(str(cdir)))
+    if now == want:
+        if _holds(service, token):
+            return True, f"Switched to {label}. {ADOPT}{left}"
+        return False, (f"{words} The folder's settings name {label}, but I couldn't confirm its sign-in in the "
+                       "Keychain; ask me for the account card to check.")
+    words = _undo(service, account, before, words)
+    if words.endswith(" Nothing changed.") and not _holds(service, _oauth_of(before)):
+        words = words.replace(" Nothing changed.", "") + (" I couldn't confirm the previous sign-in is back in the "
+                                                          "Keychain; ask me for the account card to check.")
+    if now != was and was is not None:
+        try:
+            _put_identity(cdir, was)
+        except (OSError, ValueError):
+            pass
+        if _identity(oauth_account(str(cdir))) != was:
+            return False, (words.replace(" Nothing changed.", "") + " The folder's settings may name another account "
+                           "now; ask me for the account card to check.")
+    return False, words
+
+
+def _undo(service: str, account: str, before: str, words: str) -> str:
+    try:
+        _write(service, account, before)
+    except KeychainError:
+        return words + " The previous sign-in could not be put back; ask me for the account card to check."
+    return words + " Nothing changed."
+
+
+def busy(ws: Path) -> bool:
+    """Whether a save, switch or forget holds the saved sign-ins' lock right now."""
+    from file_lock import try_lock_fd, unlock_fd
+    path = ws.joinpath(*LOCK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if try_lock_fd(fd):
+            unlock_fd(fd)
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+# ── an account added in a folder of its own ───────────────────────────────────────────────────────
+
+class NotAdded(Exception):
+    """The new sign-in could not be saved; the words name no secret."""
+
+
+class PartialSave(NotAdded):
+    """The new sign-in's item may be in the Keychain while the list does not name it; words for the owner."""
+
+
+PENDING = ("state", "claude-signins.pending.json")
+NOT_KEPT = ("I couldn't save the new sign-in in this Mac's Keychain, so the saved sign-ins are as they were. "
+            "Nothing changed in the core. Tap Add account… to try again.")
+NOT_LISTED = ("I couldn't update my list of saved accounts, so I put the saved sign-ins back as they were. "
+              "Nothing changed in the core. Tap Add account… to try again.")
+LISTED_LATER = ("The new sign-in for {label} is saved in this Mac's Keychain, but my list of saved accounts couldn't "
+                "be updated; I'll add it the next time you ask for the account card. Nothing changed in the core.")
+UNCONFIRMED = ("I couldn't confirm the new sign-in for {label} was saved in this Mac's Keychain, nor put the saved "
+               "sign-ins back as they were. Nothing changed in the core. The next account card lists it only if it "
+               "is there; ask me for the card to check.")
+FINISHED = "An add of {labels} was cut off before my list was updated; it's saved and listed now, not in use."
+
+
+def staging_service(staging: Path, cdir: Optional[Path]) -> str:
+    """The staging folder's Keychain service, only when it is not the core folder's (nor the same folder)."""
+    service = keychain_service(str(staging))
+    if not service or (cdir is not None and (service == keychain_service(str(cdir))
+                                             or os.path.realpath(staging) == os.path.realpath(cdir))):
+        raise NotAdded("the new sign-in's folder is the core's own")
+    return service
+
+
+def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
+    """{key, label, replaced}: the sign-in Claude Code made in `staging` saved as that account's saved
+    sign-in, replacing a saved copy for the same account (its provenance is known: the owner just made
+    it). Reads only the staging folder's own item and `.claude.json`; the core's are never touched.
+
+    An intent (key, identity, the new token's fingerprint; no secret) is written before the Keychain is,
+    and cleared once both stores agree, so an add cut off between its two writes is finished by `reconcile`."""
+    service = staging_service(staging, cdir)
+    acct = _identity(oauth_account(str(staging)))
+    key = account_digest(acct)
+    if not key:
+        raise NotAdded("the new sign-in names no account")
+    oauth = _oauth_of(_read(service))
+    if oauth is None:
+        raise NotAdded("the new sign-in is not in the Keychain")
+    with _locked(ws):
+        accounts = _index(ws)
+        if _owner(accounts, _fp(oauth)) not in (None, key):
+            raise NotAdded("that sign-in is saved for another account")
+        replaced = key in accounts
+        previous = _read(SAVED_SERVICE, key)
+        try:
+            _intend(ws, key, {"account": acct, "fp": _fp(oauth)})
+        except OSError:
+            raise NotAdded("my list of saved accounts can't be written") from None
+        try:
+            _keep(ws, accounts, key, acct, oauth)
+        except (OSError, KeychainError) as e:
+            if not _put_back(key, previous):
+                said = LISTED_LATER if _holds_saved(key, _fp(oauth)) else UNCONFIRMED
+                raise PartialSave(said.format(label=label_of(acct))) from None
+            _forget_intent(ws, key)
+            raise PartialSave(NOT_KEPT if isinstance(e, KeychainError) else NOT_LISTED) from None
+        _forget_intent(ws, key)
+    return {"key": key, "label": label_of(acct), "replaced": replaced}
+
+
+def _holds_saved(key: str, fp: str) -> bool:
+    """Whether a fresh read finds `key`'s saved item to be the sign-in with fingerprint `fp`."""
+    try:
+        oauth = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except KeychainError:
+        return False
+    return oauth is not None and _fp(oauth) == fp
+
+
+def _put_back(key: str, previous: Optional[str]) -> bool:
+    """The saved item for `key` as it was before an add (gone if there was none); whether it reads back so."""
+    try:
+        if previous is None:
+            _delete(SAVED_SERVICE, key)
+        elif _read(SAVED_SERVICE, key) != previous:
+            _write(SAVED_SERVICE, key, previous)
+        return _read(SAVED_SERVICE, key) == previous
+    except KeychainError:
+        return False
+
+
+def _intents(ws: Path) -> dict:
+    try:
+        data = json.loads(ws.joinpath(*PENDING).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _intend(ws: Path, key: str, intent: Optional[dict]) -> None:
+    from local_record import write_whole
+    intents = _intents(ws)
+    if intent is None:
+        intents.pop(key, None)
+    else:
+        intents[key] = intent
+    if intents:
+        write_whole(ws.joinpath(*PENDING), intents)
+    else:
+        ws.joinpath(*PENDING).unlink(missing_ok=True)
+
+
+def _forget_intent(ws: Path, key: str) -> None:
+    """Done with an add's intent; one that cannot be cleared is settled by the next `reconcile` all the same."""
+    try:
+        _intend(ws, key, None)
+    except OSError:
+        pass
+
+
+def reconcile(ws: Path) -> list:
+    """Finish each add an interruption left between its Keychain write and its index write; call under the
+    lock. An intent whose fingerprint the saved item now has is listed (the owner made that sign-in); any
+    other (the write never happened, or was put back) is dropped. The labels listed, for the card to say."""
+    intents = _intents(ws)
+    if not intents:
+        return []
+    accounts, listed = _index(ws), []
+    for key, intent in intents.items():
+        acct = intent.get("account") if isinstance(intent, dict) else None
+        if not (isinstance(acct, dict) and account_digest(acct) == key and isinstance(intent.get("fp"), str)):
+            continue
+        oauth = _usable(_parsed(_read(SAVED_SERVICE, key)))
+        if oauth is None or _fp(oauth) != intent["fp"]:
+            continue
+        if intent["fp"] not in (accounts.get(key) or {}).get("fps", []):
+            listed.append(label_of(acct))
+        fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != intent["fp"]][-(FP_KEPT - 1):]
+        accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps + [intent["fp"]], "at": int(time.time())}
+    _write_index(ws, accounts)
+    ws.joinpath(*PENDING).unlink(missing_ok=True)
+    return listed
+
+
+def drop_staging(staging: Path, cdir: Optional[Path] = None) -> None:
+    """Delete the staging folder's Keychain item(s) and the folder itself; never the core's."""
+    import shutil
+    service = staging_service(staging, cdir)
+    for _ in range(8):
+        r = _security(["delete-generic-password", "-s", service])
+        if r.returncode == NOT_FOUND:
+            break
+        if r.returncode != 0:
+            raise KeychainError(f"security exited {r.returncode}")
+    shutil.rmtree(staging, ignore_errors=True)
+
+
+def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
+    """(ok, words): the saved sign-in's item and index entry removed; never the account in use."""
+    try:
+        with _locked(ws):
+            accounts = _index(ws)
+            entry = accounts.get(key)
+            if entry is None:
+                return False, "That account is no longer saved here."
+            if key == current_key(cdir):
+                return False, f"{entry['label']} is the account in use, so I kept it."
+            _delete(SAVED_SERVICE, key)
+            accounts.pop(key)
+            try:
+                _write_index(ws, accounts)
+            except OSError as e:
+                return False, (f"I removed {entry['label']}'s saved sign-in, but couldn't update my list "
+                               f"({type(e).__name__}), so the card may still show it. Tap Forget again to tidy it.")
+    except (KeychainError, OSError) as e:
+        return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
+    return True, f"Forgot {entry['label']}. It is no longer saved on this computer."

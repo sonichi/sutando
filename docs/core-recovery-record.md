@@ -123,7 +123,8 @@ also names every row, marking the one in use and the one that hit its limit. The
 `switch_model:<key>` only for a row of that same list and sends the model that row runs through
 `scripts/switch-model.sh`, so the button, the switch and the receipt name one model. No list read
 yet means no model button; the card says to tap Refresh options. Refresh options (owner-initiated)
-closes the card; the next tick reads the pane again and posts a new card, and on a core idle at a
+closes the card; the next tick reads the pane again and posts a new card (a usage-limit card is
+rewritten in place instead, see "One message per limit episode" below), and on a core idle at a
 limit refusal it types `/model` once, reads the picker on the next tick and dismisses it with
 Escape (nothing chosen, no card for that picker). The monitor never types into the pane to read
 options unless the owner asked. A menu choice is delivered by the keystroke driver into that same
@@ -165,6 +166,78 @@ posts no other, and no action asks again until the state changes. While the moni
 cards, a paused seat or live core gets no text notice too: the card is the incident's one
 surface. A relaunch-hold card whose retry time moves is edited in place.
 
+**A sign-in to another account while the core waits on its limit.** Claude Code picks up a sign-in
+another session made in the same folder on its next request, unless the folder holds a stored
+sign-in file (`.credentials.json`, only checked for, never opened). A core parked at its limit sends
+no request of its own (the change stops its automatic continue), so its monitor types one `continue`
+into its pane through the one guarded sender (`scripts/tmux-send-line.sh --refuse-if-pending
+--require-stopped`, which re-reads the pane under its send lock and types the line and Enter only into
+an empty composer that still waits on the limit or shows the stopped line): only when the pane
+waits on the limit alone at an empty composer (`pane_gate.limit_holds`) or shows the CLI's "Automatic
+continue stopped · your login changed or ended" line at one (`pane_gate.stopped_by_sign_in`), the
+folder's sign-in has switched, and no continue was sent for that switch yet
+(`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
+send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. After typing the line the sender reads the pane once more and presses
+Enter only onto exactly that line on a pane that still waits on the limit or shows the stopped line
+(else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. When typing the
+line itself fails (exit 1 or 125), the sender re-reads the composer (bounded) and backspaces what is
+there only if the composer was empty before, now holds nothing but a prefix of the line, and is still
+in focus (the same pane, out of copy mode, nothing new below the prompt, the cursor on the prompt
+row, re-checked by tmux as the keys go); otherwise the draft is left, and a mode is never left for it. The exit is unchanged. The claim and its settling
+run under one lock, so overlapping monitors claim a switch once and tell the owner once, and a claim
+is made only for the folder's latest recorded switch, checked under the switch record's lock. Only an exit the
+sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
+other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
+tells the owner once in the DM that it couldn't confirm the core received `continue` and to send
+the core a message if it still shows its limit. Only a confirmed send is reported as answered.
+The limit menu takes no typed line, so a core on it is left to its usage-limit card. The core is never restarted for it. With a
+stored sign-in file nothing is typed: the core's own switch path applies. A passive monitor
+(`--no-auto-answer`) and a worker seat's monitor never type it (the worker pool sends a seat its own).
+
+**One message per limit episode.** A usage-limit card (the monitor's card for a session at a
+limit screen, core or worker seat) is one message for as long as the limit stands on the pane. A
+tap that does not end the episode never closes it: Refresh options, a refused or failed action, a
+tap that went stale or was interrupted, a block still there a minute after a done action, and a
+menu choice whose menu changed all put the same card back to `pending` as a new revision
+(`recovery_actions.ask_again`), with the tap's outcome as its last line. The next tick rewrites
+its text and buttons from the screen (`recovery_actions.reread_card`), so the owner's message is
+edited and no second message is posted. A tap on an earlier revision is stale, as before.
+
+A kept card takes the same button more than once, so the executor acts on the tap, not only on
+the card. The reply handler records the revision the accepted tap answered
+(`HumanRequirement.accepted_revision`) and the hand-off carries it as `expected_revision`. A
+hand-off runs only when its revision is the one the card accepted. A hand-off of any other tap
+(one made before the card last asked again, or one that is not the tap the card is running) is
+never run and never changes the card or its receipt; it adds one `stale` audit line.
+
+A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
+card revision the tap answered, written in the receipt's one atomic file (left out when the
+hand-off named no revision). The receipt an earlier tap left therefore never makes a newer tap look
+answered, and a monitor that stopped right after saving a receipt finds, on restart, a receipt
+that says whose it is: the action is not run again, the receipt is not replaced by a failure, and
+the card takes the receipt's outcome ("This was done before I was interrupted." when a done
+receipt has no sentence). A receipt with no `tap_revision` is read as before, as its card's
+receipt, unless the card asked again after it was written. A card that records no accepted
+revision (a reply handler still on older code) is held to the same rule by the revision it last
+asked again at: a hand-off made before that is never run.
+
+An action that finishes in a detached child (Restart core, Switch runtime, Retry now on a live
+core, a worker's restart, and a worker's Escape while its restart is still owed) is only started
+when its receipt is saved. That receipt is `done` with the optional object `pending`: what the
+executor still has to check (the detached action's key, the hold to put back, the fallback owed).
+The card shows no result while `pending` stands: one rule (`recovery_actions._pending`) decides it
+for the receipt on disk and for the card, so the two never disagree. Once the child's result is seen, the receipt is
+rewritten without `pending`: unchanged when it succeeded, `failed` with its sentence when it did
+not, and the same card says which. A monitor that stopped after saving a pending receipt takes
+the check back up from the receipt on restart ("This was started before I was interrupted;
+checking that it is working again."), never runs the action again and never shows it as done
+before the child answers.
+
+When the limit leaves the pane the card
+closes as any other does, with its one "Cleared" notice. Cards that are not usage-limit cards
+(an unread prompt, the relaunch-hold card) still close after a tap that did not take and are
+replaced by a fresh card.
+
 Retry now on a live core or worker seat lifts its hold only for the restart and puts it back
 (`core_limit_hold.reinstate`) when the restart fails, so the card says it is still paused. The
 owner's bare "retry now" records the restart's dispatch before the detached child starts; the
@@ -191,7 +264,11 @@ of the record the broker accepted, so a live run can see the record leave the Ma
 ## Contract fixtures
 
 `contracts/core_recovery.v1/{heartbeat,heartbeat.codex,action,receipt}.json` are literal bodies, copied
-byte-identical into the backend and the clients. The engine copy is the source of truth; the tests
+byte-identical into the backend and the clients. `receipt.json` is the receipt as first
+contracted and stays byte-identical; a reader must still accept it. `receipt.tap.json` is the
+shape written today (the same body plus `tap_revision`), and `receipt.pending.json` is a started
+detached action (plus `pending`). Both fields are optional, and a reader that does not know them
+must ignore them. The engine copy is the source of truth; the tests
 assert the writer produces both heartbeat fixtures' `health.recovery` block, the HITL wire parses
 `action.json`, and `receipt.json` uses the shared vocabulary.
 

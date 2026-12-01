@@ -15,9 +15,9 @@
 import { createServer, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { statusPath } from '../../../src/workspace_default.js';
 
 const PORT = 7846;
@@ -889,9 +889,18 @@ function readQuotaFile(): Record<string, unknown> {
 	}
 }
 
-function writeQuotaFile(state: Record<string, unknown>): void {
-	mkdirSync(dirname(QUOTA_FILE), { recursive: true });
-	writeFileSync(QUOTA_FILE, JSON.stringify(state, null, 2));
+/** Replace the record atomically with an owner-only file: it names a sign-in address. A wider
+ *  file already on disk is tightened by the replace; where modes do not apply, `mode` is ignored. */
+export function writeQuotaFile(state: Record<string, unknown>, path: string = QUOTA_FILE): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	try {
+		writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600, flag: 'wx' });
+		renameSync(tmp, path);
+	} catch (err) {
+		try { unlinkSync(tmp); } catch { /* never created */ }
+		throw err;
+	}
 }
 
 /** The record after one rejection is appended. A 429 after the headers ends an
@@ -936,12 +945,13 @@ export function boundAccount(
 	return scoped && service === scoped && before && before === after ? before : null;
 }
 
-/** The `acct_` label of the account the CLI in `configDir` is signed in to, else null.
- *  Same digest as core_limit_hold.account_digest; only non-secret identity fields are read. */
-export function accountLabel(
-	configDir = process.env.CLAUDE_CONFIG_DIR,
-	read: (path: string) => string = (path) => readFileSync(path, 'utf8'),
-): string | null {
+type ReadText = (path: string) => string;
+const readText: ReadText = (path) => readFileSync(path, 'utf8');
+
+/** The `oauthAccount` object of the CLI's `.claude.json` in `configDir`, else null; no token is in it. */
+export function readOauthAccount(
+	configDir = process.env.CLAUDE_CONFIG_DIR, read: ReadText = readText,
+): Record<string, unknown> | null {
 	if (!configDir) return null;
 	let acct: unknown;
 	try {
@@ -949,29 +959,88 @@ export function accountLabel(
 	} catch {
 		return null;
 	}
-	if (!acct || typeof acct !== 'object' || Array.isArray(acct)) return null;
-	const a = acct as Record<string, unknown>;
+	return acct && typeof acct === 'object' && !Array.isArray(acct) ? acct as Record<string, unknown> : null;
+}
+
+/** The `acct_` label of an `oauthAccount` object, else null.
+ *  Same digest as claude_account.account_digest; only non-secret identity fields are read. */
+export function labelOf(a: Record<string, unknown> | null): string | null {
+	if (!a) return null;
 	const ident = ['accountUuid', 'organizationUuid', 'emailAddress'].map((k) => (a[k] ? String(a[k]) : ''));
 	if (!ident.some(Boolean)) return null;
 	return `acct_${createHash('sha256').update(ident.join('\0')).digest('hex').slice(0, 6)}`;
 }
 
+/** The `acct_` label of the account the CLI in `configDir` is signed in to, else null. */
+export function accountLabel(configDir = process.env.CLAUDE_CONFIG_DIR, read: ReadText = readText): string | null {
+	return labelOf(readOauthAccount(configDir, read));
+}
+
+export type AccountIdentity = Record<string, string>;
+const IDENTITY_FIELDS: Array<[string, string]> = [['email', 'emailAddress'], ['organization', 'organizationName'],
+	['organization_type', 'organizationType'], ['organization_role', 'organizationRole']];
+const IDENTITY_KEYS = [...IDENTITY_FIELDS.map(([k]) => k), 'label'];
+const IDENTITY_TEXT_MAX = 120;
+
+function identityText(value: unknown): string {
+	if (typeof value !== 'string') return '';
+	const flat = value.replace(/[\x00-\x20\x7f]+/g, ' ').replace(/^ +| +$/g, '');
+	return Array.from(flat).slice(0, IDENTITY_TEXT_MAX).join('').replace(/^ +| +$/g, '');
+}
+
+/** Same rule as claude_account.account_identity; both run tests/fixtures/account-identity.parity.json. */
+export function identityOf(a: Record<string, unknown> | null): AccountIdentity | null {
+	if (!a || !labelOf(a)) return null;
+	const out: AccountIdentity = {};
+	for (const [key, src] of IDENTITY_FIELDS) {
+		const text = identityText(a[src]);
+		if (text) out[key] = text;
+	}
+	const orgId = identityText(a.organizationUuid);
+	const which = out.organization || (orgId ? `org ${Array.from(orgId).slice(0, 8).join('')}` : '');
+	const label = [out.email ?? '', which].filter(Boolean).join(' \u00b7 ');
+	if (!label) return null;
+	out.label = label;
+	return out;
+}
+
+/** The identity a record carries, reduced to its known text fields; null without a label. */
+export function storedIdentity(record: unknown): AccountIdentity | null {
+	const raw = (record as { identity?: unknown } | null)?.identity;
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const out: AccountIdentity = {};
+	for (const key of IDENTITY_KEYS) {
+		const text = identityText((raw as Record<string, unknown>)[key]);
+		if (text) out[key] = text;
+	}
+	return out.label ? out : null;
+}
+
+/** The identity to stamp beside `account`: the config dir's login, only while it is still that account. */
+export function identityFor(account: string | null, acct: Record<string, unknown> | null): AccountIdentity | null {
+	return account && labelOf(acct) === account ? identityOf(acct) : null;
+}
+
 /** The record one header-bearing response writes; it replaces the file. `account` is the
- *  label of the credential that request was sent with; a write without one names no account. */
+ *  label of the credential that request was sent with; a write without one names no account.
+ *  `identity` names that account for a person; without one the same account's earlier name stays. */
 export function quotaStateFromHeaders(
 	prev: Record<string, unknown>, headers: Record<string, string>, model: string, nowIso: string,
-	account: string | null = null,
+	account: string | null = null, identity: AccountIdentity | null = null,
 ): Record<string, unknown> {
 	// The header write replaces the file, so carry the rejection ledger across it.
 	const prevLedger = prev.recent_rejections;
 	// Another account's model hint is not carried: a model-less request names no model then.
 	const prevAccount = (typeof prev.account === 'string' && prev.account) || null;
 	const lastRequest = withLastRequest(prevAccount === (account || null) ? prev : {}, model, nowIso);
+	const named = account
+		? storedIdentity({ identity }) ?? (prevAccount === account ? storedIdentity(prev) : null) : null;
 	const state: Record<string, unknown> = {
 		available: true,
 		last_checked: nowIso,
 		headers,
 		...(account ? { account } : {}),
+		...(named ? { identity: named } : {}),
 		recent_rejections: Array.isArray(prevLedger) ? prevLedger.filter(isRejectionRecord) : [],
 		...(lastRequest ? { last_request: lastRequest } : {}),
 		// The header write replaces the file — carry credential health across it
@@ -1006,7 +1075,8 @@ export function quotaStateFromHeaders(
 
 function updateQuotaState(headers: Record<string, string>, model = '', account: string | null = null): void {
 	try {
-		writeQuotaFile(quotaStateFromHeaders(readQuotaFile(), headers, model, new Date().toISOString(), account));
+		writeQuotaFile(quotaStateFromHeaders(readQuotaFile(), headers, model, new Date().toISOString(), account,
+			identityFor(account, readOauthAccount())));
 	} catch { /* best effort */ }
 }
 

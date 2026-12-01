@@ -131,7 +131,8 @@ from delivery.pane_gate import (  # noqa: E402
     COMPOSER_PLACEHOLDER, FABLE_TEXT, SGR_STRIP as _ANSI_SGR, TURN_DONE, TURN_SHORT,
     classify_pane as _pg_classify_pane, composer_text as _pg_composer_text, gate_evidence,
     slash_menu_gate_rows,
-    is_usage_limit, limit_baseline, limit_step, live_tail,
+    is_usage_limit, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
+    deliver as _pg_deliver, send_verdict,
     prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners, turn_running,
 )
 
@@ -222,6 +223,38 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
     if not _composer_is_empty(pane) or not idle_since_sign_in(pane, runtime):
         return None
     return RESUME_AFTER_SIGN_IN
+
+
+# Typed once into the core's own pane after a sign-in change, while it is stopped at its usage limit.
+CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
+
+
+def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=None):
+    """(key, switch) to type into the core's own pane, else (None, None): it waits on its usage limit
+    at an empty composer (or shows the CLI's stopped-continue line) after its folder's sign-in switched
+    to an account its session picks up by itself, once per switch
+    (core_limit_hold.claim_account_continue). The core is never restarted for it."""
+    if not enabled or seat or runtime not in (None, "claude") or not styled:
+        return None, None
+    stopped = stopped_by_sign_in(styled, CLAUDE)
+    if not (stopped or limit_holds(styled, CLAUDE)):
+        return None, None
+    key = core_limit_hold.claim_account_continue(workspace, now, stopped_line=stopped)
+    return (CONTINUE_AFTER_ACCOUNT_CHANGE, key) if key else (None, None)
+
+
+def send_account_continue(socket, session) -> str:
+    """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
+    its send lock it re-reads the pane and types only into an empty composer that still waits on
+    the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
+    try:
+        out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
+                          refuse_if_pending=True, require_stopped=True)
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    except OSError:
+        return "refused"
+    return send_verdict(out.code)
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -894,7 +927,12 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
             req = _name_seat(req, session, seat)
-        return manager.create(req)
+        got = manager.create(req)
+        if got.id == req.id:
+            return got
+        # A limit card kept open after a tap is rewritten from this screen, as the same message.
+        import recovery_actions as _ra
+        return _ra.reread_card(manager, got, req)
     except Exception as exc:  # noqa: BLE001 — never let the card take down the monitor
         print(f"hitl escalation failed: {exc}", file=_sys.stderr)
         return None
@@ -1071,9 +1109,15 @@ def settle_driven(manager, session, prompt, state):
         return []
 
 
+def _ask_again(manager, req_id, note):
+    import recovery_actions
+    return recovery_actions.ask_again(manager, req_id, note)
+
+
 def drive_escalations(manager, session, prompt, state, send):
     """Realise a click as keys against the dialog on screen NOW, once; a dialog that
-    changed since the click expires the card. Returns [(req_id, keys or None)]."""
+    changed since the click expires the card (a usage-limit card asks again instead).
+    Returns [(req_id, keys or None)]."""
     if manager is None:
         return []
     acted = []
@@ -1083,6 +1127,9 @@ def drive_escalations(manager, session, prompt, state, send):
         from hitl.schema import STATUS_IN_PROGRESS
 
         def _expire(req_id, note):
+            # A limit card is one message per episode: it asks again with the note, never a new card.
+            if _ask_again(manager, req_id, note):
+                return
             with manager.store.locked():
                 cur = manager.get(req_id)
                 if cur is not None:
@@ -1216,14 +1263,17 @@ def card_replaces_notice(quota, kind, prompt, now=None):
 
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
-                     seat=None, label=None, retry_cmd=None, card_surface=False, quota=None):
+                     seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
+                     account_cmd=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
     prompt) after and before the debounce. The core's seat is `seat` None; a worker seat (its tmux
     session) acts only with the `retry_cmd` argv its pool injected. The core's `quota` notice, when
     given, sends the account card for a usage limit in place of the paused notice; a card that cannot
-    be posted leaves the notice to tell it. Returns the reply ids acted on."""
+    be posted leaves the notice to tell it. A held worker seat whose folder is signed in to another
+    account than the one it runs on is restarted with the `account_cmd` argv its pool injected
+    (core_limit_hold.restart_seat_on_account_change). Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1245,6 +1295,10 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                     quota.yield_to_notice()
             if core_limit_hold.hold_while_wedged(workspace, prompt, now, seat=seat, seat_label=label,
                                                  card_surface=card_surface, account_card=carded) is None:
+                return []
+            if seat and account_cmd and core_limit_hold.restart_seat_on_account_change(
+                    workspace, seat, account_cmd, now):
+                print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
                 return []
             return core_limit_hold.handle_owner_actions(workspace, now, relaunch=relaunch, seat=seat)
         seen_state, seen_kind, seen_prompt = seen
@@ -1303,6 +1357,9 @@ def main():
     ap.add_argument("--retry-cmd", default="",
                     help="a worker seat's restart, as one shell-quoted argv its pool injects; with it "
                          "the owner's \"retry now\" reply to the seat's limit pause restarts that seat")
+    ap.add_argument("--account-change-cmd", default="",
+                    help="a worker seat's restart for a sign-in to another account, as one shell-quoted "
+                         "argv its pool injects; without it a seat is never restarted for that")
     ap.add_argument("--quota-card-script", default=str(_REPO / "skills" / "account-switch" / "scripts" / "account_card.py"),
                     help="the core's account card script (default: this checkout's), so a usage-limit "
                          "screen sends the owner that card whichever launcher started this monitor (one "
@@ -1418,7 +1475,8 @@ def main():
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
                              pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
-                             card_surface=a.chat_escalation, quota=quota)
+                             card_surface=a.chat_escalation, quota=quota,
+                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None)
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
@@ -1444,11 +1502,20 @@ def main():
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
+        if a.auto_answer and runtime in (None, "claude"):
+            core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.
         rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer)
         if rkey and send_keys(a.socket, a.session, rkey):
             resumed_at = time.time()
             last_answered = {"kind": "signed-in", "key": rkey, "at": resumed_at}
+        ckey, cto = (None, None) if attempted or rkey else account_continue_step(
+            workspace, styled_pane, runtime, a.seat, a.auto_answer)
+        if ckey:
+            verdict = send_account_continue(a.socket, a.session)
+            core_limit_hold.settle_account_continue(workspace, cto, verdict)
+            if verdict == "sent":
+                last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)

@@ -2162,7 +2162,26 @@ class BoundaryGuardTest(SpyMixin, unittest.TestCase):
         self.assertEqual(self.by_module(seen, os.path.join("codex", "codex_connector.py")) - LOCK_FILES,
                          {"state", "results", "tasks", "results/<task>.txt",
                           "results/.<task>.txt.<tmp>", "state/done", "state/.done.<tmp>", "state/threads",
-                          "state/threads/<key>", "state/threads/.<key>.<tmp>", "state/metrics.jsonl",
+                          "state/thread", "state/.thread.<tmp>", "state/metrics.jsonl",
+                          "state/app-server-stub.stderr", "state/live-view.log",
+                          # The per-turn room-tools grant (mcp_stdio.GRANT_NAME), retired at start and each turn's end.
+                          "state/ag2-mcp-grant.json"})
+
+    def test_the_codex_owner_dm_writes_its_owner_only_thread(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d) / "work"
+            self.write_task(work, "task-a")
+            dm = work / "tasks" / "task-a.txt"
+            dm.write_text(dm.read_text().replace("priority:", "channel_kind: dm\npriority:"))
+            argv = ["--server", "stub", "--work", str(work), "--once", "1", "--poll", "0.01", "--resume-thread", "o1"]
+            with self.write_spy(work) as seen, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cc.main(argv), 0)
+        self.assertEqual(self.by_module(seen, os.path.join("codex", "codex_connector.py")) - LOCK_FILES,
+                         {"state", "results", "tasks", "results/<task>.txt",
+                          "results/.<task>.txt.<tmp>", "state/done", "state/.done.<tmp>", "state/threads",
+                          "state/owner-thread", "state/.owner-thread.<tmp>", "state/resume-thread-taken",
+                          "state/.resume-thread-taken.<tmp>", "state/metrics.jsonl", "state/quota-room.json",
+                          "state/quota-room.json.tmp", "state/ag2-mcp-grant.json",
                           "state/app-server-stub.stderr", "state/live-view.log"})
 
     def strings(self, tree):
@@ -3272,7 +3291,7 @@ class LocalClaimTest(Base):
         for name in ("isolated-turns.json", "model-switch.json", "model-switch.lock", "model.json", "account.json",
                      "model-apply.log", "model-apply.lock"):
             (state / name).write_text("{}")
-        for name in ("agent-cards", "card-marks"):
+        for name in ("agent-cards", "card-marks", "room-tools"):     # room-tools: hold.ROOM_TOOLS_DIR
             (state / name).mkdir()
             (state / name / "anything.json").write_text("{}")
         (state / "model.json.tmp").write_text("{}")             # a record's own temp, mid-replace
@@ -3293,6 +3312,10 @@ class LocalClaimTest(Base):
         (state / "card-marks").write_text("")
         self.assertIn("not a plain directory", self.lc.prepare_work_dir(str(self.work)))
         (state / "card-marks").unlink()
+        shutil.rmtree(state / "room-tools")
+        (state / "room-tools").write_text("")
+        self.assertIn("not a plain directory", self.lc.prepare_work_dir(str(self.work)))
+        (state / "room-tools").unlink()
         (state / "somebody-elses.json").write_text("{}")
         self.assertIn("not this adapter's state", self.lc.prepare_work_dir(str(self.work)))
 

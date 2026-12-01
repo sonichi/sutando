@@ -21,8 +21,9 @@ classifiers = [
   "Operating System :: MacOS",
   "Intended Audience :: Developers",
 ]
-# Zero third-party runtime deps — the client is stdlib-only (urllib/json/...).
-dependencies = []
+# One third-party runtime dep: `cryptography`, for a card's sealed input (card_seal: ECDH P-256, HKDF,
+# AES-GCM), which the stdlib has no primitives for. Everything else is stdlib-only (urllib/json/...).
+dependencies = ["cryptography>=42"]
 
 [project.urls]
 Homepage = "https://ag2.space"

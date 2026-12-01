@@ -221,6 +221,23 @@ class Check(unittest.TestCase):
                     {**good, "value": "x" * 201}, {**good, "pattern": "a" * 301}):
             self.assertIsNotNone(ac.problem({**self.card, "input": bad}), bad)
 
+    def test_a_sealed_input_names_its_algorithm_and_a_p256_key_in_both_copies(self):
+        # Option B (owner 11-28): src/agent_card.py and the sparrow copy check the seal alike.
+        sys.path.insert(0, str(ROOT / "packages" / "ag2-sparrow"))
+        from ag2_sparrow import agent_card as sparrow
+        key = "B" + "A" * 86
+        good = {"name": "code", "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key}}
+        for mod in (ac, sparrow):
+            self.assertEqual(mod.SEAL_ALG, "p256-hkdf-aesgcm-v1")
+            self.assertIsNone(mod.problem({**self.card, "input": good}), mod)
+            for bad in ({**good, "seal": "x"}, {**good, "seal": {"alg": "ecdh-p256-a256gcm", "key": key}},
+                        {**good, "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": "A" * 87}},
+                        {**good, "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key[:-1]}},
+                        {**good, "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": key, "x": 1}}):
+                self.assertIn("input.seal must be", mod.problem({**self.card, "input": bad}), (mod, bad))
+            self.assertEqual(mod.problem({**self.card, "input": {**good, "value": "filled"}}),
+                             "input.value must be empty on a sealed input")
+
     def test_the_client_limits(self):
         c = self.card
         reply = {"label": "x", "kind": "reply", "reply": "r"}
@@ -728,6 +745,30 @@ class Issued(unittest.TestCase):
                          (DM, "s_dspace", "h", self.COMMAND))
         self.assertEqual(run("{}", "--event-id", "$x"), (1, {"recorded": False}))
         self.assertEqual(run("nope", "--event-id", "$x")[0], 2)
+
+
+class ChoiceRow(unittest.TestCase):
+    def test_a_choice_row_is_its_value_and_one_change_menu_the_one_in_use_marked(self):
+        items = [ac.current_item("Codex", "Switch to Codex", ac.reply("runtime", "core", "codex")),
+                 ac.button("Claude Code", "reply", reply="Switch to Claude Code")]
+        row = ac.choice_row("Runs on", "Codex", items)
+        self.assertEqual(row, {"title": "Runs on", "subtitle": "Codex", "actions": [
+            {"label": "Change", "kind": "menu", "items": [
+                {"label": "Codex (current)", "kind": "reply", "reply": "Switch to Codex",
+                 "command": "card:runtime:core:codex", "disabled": True},
+                {"label": "Claude Code", "kind": "reply", "reply": "Switch to Claude Code"}]}]})
+        _, card = a_card(groups=[{"rows": [row]}])
+        self.assertIsNone(ac.problem(card))
+
+    def test_an_unknown_value_is_left_out_and_a_long_one_keeps_its_mark(self):
+        long = ac.current_item("x" * 200, "Use it")
+        self.assertEqual(len(long["label"]), ac.LIMITS["label"])
+        self.assertTrue(long["label"].endswith(" (current)"))
+        self.assertNotIn("command", long)
+        row = ac.choice_row("Account", "", [long])
+        self.assertNotIn("subtitle", row)
+        _, card = a_card(groups=[{"rows": [row]}])
+        self.assertIsNone(ac.problem(card))
 
 
 class Dispatch(Issued):

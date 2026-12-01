@@ -470,18 +470,21 @@ the core's answer is theirs too.
 Triggers, from the **owner in their DM only**: "switch account", "use my other account", "sign in
 with another account", "add an account", or a tap on the core account card. Post the card; never
 start a sign-in yourself and never take a sign-in code or token in chat (if the owner pastes one,
-do not use it: tell them to paste it in Settings, in the app's own box).
+do not use it: tell them to paste it into the card's encrypted box, or in Settings, in the app's own box).
 
 ```bash
 python3 skills/account-switch/scripts/account_card.py post --room <owner DM>   # the card
 python3 skills/account-switch/scripts/account_card.py status                   # the same facts as JSON
 ```
 
-The card names the account in use (masked) and, on a Codex core, a "Use" button for each account
-saved on this Mac (the desktop's store), plus "Add another account", which points to Settings →
-Connections → the Sutando core's row → "Switch account". A tap on it reaches
-`account_card.py reply` through `src/agent_card.py click`; a "Use" tap restarts the core on the
-saved account and the card confirms the outcome in the DM. Details: `skills/account-switch/SKILL.md`.
+The card names the account in use and carries two row menus any client draws (a phone too):
+"Account" (on a Codex core each account saved on this Mac, from the desktop's store, then "Add
+account…", which points to Settings → Connections → the Sutando core's row → "Switch account"; on a
+self-run Claude core "Add account…" signs a new claude.ai account in from the card itself, its code only
+in an encrypted box, and saves it without switching) and
+"Runs on" (Claude Code / Codex, as the runtime card). A tap reaches `account_card.py reply` through
+`src/agent_card.py click`; picking a saved account restarts the core on it and the card confirms the
+outcome in the DM; a "Runs on" pick is the runtime card's own switch. Details: `skills/account-switch/SKILL.md`.
 
 ## Switch the core's runtime (Codex / Claude Code)
 
@@ -508,7 +511,9 @@ or refused core turn. Read `<workspace>/state/quota-state.json` (written by the 
 `resets_at_5h` / `resets_at_7d` (ISO times), `last_checked` (ISO). A `last_checked` older than
 6 hours, or no file, means the quota is **unknown**: say so, do not quote stale numbers.
 `python3 skills/quota-tracker/scripts/read-quota.py` prints the same with remaining percentages and
-`--gate` exits non-zero when the core is not routed through the proxy or the state is stale. A
+`--gate` exits non-zero when the core is not routed through the proxy or the state is stale.
+`--accounts` lists every recorded login by email and organisation, `*` on the one the core is on
+now, so two organisations under one sign-in address are told apart; that output is for the owner. A
 core paused on "usage limit reached" resumes on its own at `resets_at_5h`; switching to a smaller
 model (above) is the way to keep going before then. A core that died on a limit is not relaunched
 until the reset (or a backoff of 5 to 60 minutes when none is given), and the owner gets one DM

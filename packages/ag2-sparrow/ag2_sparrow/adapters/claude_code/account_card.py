@@ -5,12 +5,18 @@ The shared account card (`account_switch`, routed by `card_desk`), with one diff
 never travels as a chat message. The card carries `account_controls`: in the desktop app, on the computer
 that runs the agent, the owner switches account right in the card (the app runs the agent's own sign-in,
 `ag2-sparrow-claude-local account --start`, and takes the code in the card's own box, never sent to the
-chat). "Switch account", for a client without those controls, starts nothing here and says where to open
-the card, in place of the card tapped, which keeps the controls for when it is opened there. English only.
+chat). "Switch account", for a client without those controls, shows the saved accounts in the card's
+Account menu, in place of the card tapped. English only.
 
-The card also offers a "Use <address>" button for each account the desktop app already saved for this
-agent on this computer (its non-secret `index.json`, key -> label; only labels are read), so the owner can
-switch from a phone. A tap on one asks the app to switch (`account_remote`, one switch at a time) and
+The card also has one "Account" row, in the one shape cards give a setting (`agent_card.choice_row`): the
+account in use as its value, and a "Change" menu of the account in use (marked "(current)", not
+tappable), each other account the desktop app already saved for this agent on this computer (its
+non-secret `index.json`, key -> label; only labels are read), and "Add account…", so the owner can
+switch from a phone. "Add account…" starts Claude Code's sign-in here and shows its page and a code box
+that carries a public key made for this sign-in (`card_seal`, owner 11-28): the client seals the code to it,
+so the code travels and rests only as ciphertext that this card alone opens, once. It reaches this card
+through the bridge's one-time store (`card_input`), never the task file, the chat or the model, and only the
+sign-in that card was made for takes it. A value that is not sealed is dropped: sign in on the computer. A tap on a saved account (its reply "Use <address>") asks the app to switch (`account_remote`, one switch at a time) and
 shows "Switching to <address>…" in place of the card; how it ended is told in that same card. The
 session's restart on the new account is signin_watch's, not this card's.
 
@@ -24,11 +30,13 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
 
-from ... import account_switch, card_desk, connect_bridge as cb, connector_cards, claude_local_records as records
+from ... import (account_switch, card_desk, card_input, card_seal, connect_bridge as cb, connect_common as cm, connector_cards,
+                 claude_local_records as records)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
 from . import account as accounts, account_remote as remote
@@ -37,13 +45,45 @@ NAME = "Claude Code"
 RUNTIME = "claude"
 STATUS_WAIT_S = 10.0     # asked inside the claim: an answer the card cannot wait for reads as unknown
 ASKS = ("/account", "/login")
-WHERE = account_switch.elsewhere(NAME) + " The sign-in code goes into the card there, never into this chat."
+# A "Switch account" tap with none to offer: no other account is saved for this agent yet.
+NONE_HERE = ("No other account is saved for this agent yet. Tap Add account… in the Account menu below to sign "
+             "in to one.")
+# A "Switch account" tap with saved accounts to offer: they are in the card's "Account" menu.
+PICK = "Pick an account in the Account menu below to switch to it, or Add account… to sign in to another one."
+# "Add account…": Claude Code's sign-in started here (owner 11-27, from the phone); its code is typed into the card
+# only, kept out of the task file by the bridge (card_input) and taken once by this card, never the model.
+ADD_LABEL = "Add account…"
+# The account in use's words in the menu: none of the "Use <address>" picks can share them, even cut short.
+IN_USE_WORDS = "In use: "
+# The code card's verb: CODE + "." + the waiting sign-in's own nonce, so a code reaches only that sign-in.
+CODE = "code"
+CODE_VERB_RE = re.compile(r"code\.([0-9a-f]{16})")
+CODE_INPUT = "code"
+# Claude Code's sign-in page shows "<code>#<state>"; the box takes only that, whole.
+# 700 on each side of the '#': 1401 at most, which sealed is under what a click's input may carry (accounts.CODE_RE).
+CODE_WORDS = re.compile(r"[A-Za-z0-9_\-.~+/=]{8,700}#[A-Za-z0-9_\-.~+/=]{8,700}")
+SIGN_IN_TEXT = ("Open the sign-in page and sign in with the account you want. Then paste the code it shows into the "
+                "box below and tap Submit code. The box is encrypted: only this agent can read the code, and it "
+                "never appears in the chat. The code works once. Please don't send it as a message.")
+STALE_CODE = "That sign-in is no longer the one waiting; start again with Add account…."
+# Option B (owner 11-28): a code that did not come sealed for this sign-in is never used, and never kept.
+UNSEALED = ("That code did not come sealed for this sign-in, so I dropped it and ended the sign-in. Update the app "
+            "and start again with Add account…, or sign in on the computer that runs this agent.")
+NO_CODE = ("Paste the code from the sign-in page into the box first. If the card shows no box, this app can't send "
+           "the code sealed: sign in on the computer that runs this agent instead.")
+NO_SEALED_VALUE = ("This app did not send the code encrypted, so I took nothing and ended the sign-in. Update the app "
+                   "and start again with Add account…, or sign in on the computer that runs this agent. Please "
+                   "don't send the code as a message.")
+# What a client that cannot draw the card shows: never an invitation to send the code as text.
+SIGN_IN_FALLBACK = "Sign in on the computer that runs this agent: this app can't send a sign-in code sealed."
+NO_SEAL = ("this install cannot encrypt a sign-in code (its `cryptography` package is missing: update the app), and "
+           "a code is never taken unencrypted; sign in on the computer instead")
 _run = subprocess.run       # Claude Code's own `auth status`, the one command this card runs
 
 # The desktop app's saved accounts for this agent, and the request/answer files it watches in the config dir.
 STORE = ("accounts", "claude-local")
 INDEX, INDEX_MAX = "index.json", 64 << 10
-USE_BUTTONS = 5          # with "Switch account", the six buttons a card may carry
+USE_BUTTONS = 6          # with the one in use and "Add account…", the menu's eight items
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 NOT_SAVED = "That account is no longer saved on this computer. Send /account for a new card."
 OTHERS_UNKNOWN = ("I could not check whether another agent shares this agent's Claude config dir, so nothing "
@@ -173,13 +213,26 @@ def same_dir(mine, other) -> bool:
     return (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino)
 
 
+def own_job(cfg: dict):
+    """The job `cfg` is the config of: the one serving its agent (the agent's own under agents/<key>/, or an
+    earlier install's single job), so its config is never read as another agent's. ValueError when that
+    cannot be told (two jobs serve the agent, or the job records another)."""
+    from .shape import LOCAL
+    agent = cfg.get("AGENT_ID") or ""
+    if not agent:
+        return LOCAL
+    job, problem = cm.agent_job(LOCAL, agent)
+    if job is None:
+        raise ValueError(problem)
+    return job
+
+
 def config_dir_for_switch(cfg: dict) -> str:
     """The agent's own config dir; accounts.Refused when it has none, or it is not this agent's alone, or the
     credential proxy decides the account (the rules of a sign-in, `account.own_dir`)."""
     try:
         from .cli import other_agents_dirs
-        from .shape import LOCAL
-        dirs = other_agents_dirs(LOCAL, strict=True)
+        dirs = other_agents_dirs(own_job(cfg), strict=True)
     except Exception as e:  # noqa: BLE001 - fail closed: a dir shared with another agent cannot be ruled out
         raise accounts.Refused(OTHERS_UNKNOWN) from e
     mine = accounts.own_dir(cfg, dirs)
@@ -191,8 +244,8 @@ def config_dir_for_switch(cfg: dict) -> str:
 
 
 class AccountCard(account_switch.AccountSwitch):
-    """The account card, its "Switch account" pointing to the app instead of starting a sign-in here, and a
-    "Use <address>" button for each other account the app saved for this agent."""
+    """The account card, its "Switch account" pointing to the app instead of starting a sign-in here, and an
+    "Account" menu of the accounts the app saved for this agent plus "Add account…"."""
 
     def __init__(self, root, cfg: dict, publish, log, ask: str = "/account", run=None, popen=None):
         self.root, self.cfg, self.popen = root, cfg, popen
@@ -203,25 +256,35 @@ class AccountCard(account_switch.AccountSwitch):
 
     def status(self) -> tuple:
         """The shared card's reading, keeping what it read of the account in use for `offers`."""
+        self.sweep_sign_in()
         SEEN.pop(str(self.cfg.get("CLAUDE_CONFIG_DIR") or ""), None)
         try:
             return super().status()
         finally:
             self.seen = SEEN.pop(str(self.cfg.get("CLAUDE_CONFIG_DIR") or ""), {})
 
+    def refusal(self) -> str:
+        """Why a switch here would be refused ('' when it would not)."""
+        if self.seen.get("proxy"):
+            return accounts.PROXIED
+        try:
+            config_dir_for_switch(self.cfg)
+        except accounts.Refused as e:
+            return str(e)
+        return ""
+
     def offers(self) -> dict:
         """{key: address} the card offers: the saved accounts but the one in use, none when a switch here
         would be refused, sorted by address, at most USE_BUTTONS."""
-        if self.seen.get("proxy"):
-            return {}
-        try:
-            config_dir_for_switch(self.cfg)
-        except accounts.Refused:
+        if self.refusal():
             return {}
         found = others(dict(self.cfg, email=self.seen.get("email") or ""))
         return dict(sorted(found.items(), key=lambda kv: kv[1].lower())[:USE_BUTTONS])
 
-    def card(self, state: str, text: str, url: str = "", ask: bool = False, signed_out: bool = False):
+    def card(self, state: str, text: str, url: str = "", ask: bool = False, signed_out: bool = False,
+             offered=None):
+        """The shared card plus the "Account" menu of `offered` (default: `offers()` read now), so a caller that
+        worded the card from one reading of the offers shows the very same items. No menu where a switch is refused."""
         body, card = super().card(state, text, url, ask, signed_out)
         if not ask:
             return body, card
@@ -229,24 +292,165 @@ class AccountCard(account_switch.AccountSwitch):
             remote.settle_late(self.root, self.log)     # a switch told late is told before the new card
         except OSError as e:
             self.log("late switches not settled:", "%s: %s" % (type(e).__name__, str(e)[:200]))
+        offered = self.offers() if offered is None else offered
+        if not offered and self.refusal():
+            return body, card
         agent_card, _ = connector_cards._core()
-        uses = []
-        for key, email in self.offers().items():
-            words = ("Use " + email)[:agent_card.LIMITS["label"]]
-            uses.append(agent_card.button(words, "reply", style="secondary", reply=words,
-                                          command=agent_card.reply(self.KIND, "agent", key)))
-        if uses:
-            card = dict(card, buttons=uses + list(card.get("buttons") or []))
-        return body, card
+        cap = agent_card.LIMITS["label"]
+        using = "" if self.seen.get("proxy") else str(self.seen.get("email") or "")
+        # A pick's reply stays "Use <address>" with the same command as the old buttons, so a tap acts as before.
+        items = [agent_card.current_item(using, (IN_USE_WORDS + using)[:cap])] if using else []
+        items += [agent_card.button(email[:cap], "reply", reply=("Use " + email)[:cap],
+                                    command=agent_card.reply(self.KIND, "agent", key)) for key, email in offered.items()]
+        items.append(agent_card.button(ADD_LABEL, "reply", reply=ADD_LABEL,
+                                       command=agent_card.reply(self.KIND, "agent", "add")))
+        out = dict(card, groups=list(card.get("groups") or []) + [{"rows": [agent_card.choice_row("Account", using, items)]}])
+        found = agent_card.problem(out)
+        if found:
+            self.log("account menu left out:", found)
+            return body, card
+        return body, out
+
+    def none_here(self) -> str:
+        """Why nothing is offered: a switch here refused (its reason), or no other account to switch to."""
+        why = self.refusal()
+        return "No account can be switched here: %s." % why if why else NONE_HERE
+
+    def sign_in_dir(self) -> Path:
+        return Path(records.state_dir(self.root)) / "account-sign-in"
+
+    def sweep_sign_in(self) -> None:
+        """What a sign-in that ended without its code left behind (its key above all) is deleted."""
+        try:
+            if accounts.sweep(self.sign_in_dir(), card_seal.TTL_S):
+                self.log("an ended sign-in's files were removed")
+        except OSError as e:
+            self.log("ended sign-in not removed:", type(e).__name__)
+
+    def sign_in(self, sent, result_file) -> str:
+        """"Add account…": start Claude Code's sign-in here and show its page and the code box in place of the
+        card tapped. The code card's command names this sign-in's own nonce (kept beside it, gone with it)."""
+        room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
+        try:
+            self.status()       # what decides a proxy, read now: a stale card's tap is checked against today
+            why = self.refusal()
+            if why:
+                raise accounts.Refused(why)
+            env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.cfg.get("CLAUDE_CONFIG_DIR") or ""))
+            made = {}
+
+            def ready(link, d):
+                """Under the sign-in's own lock: this sign-in's nonce and key, or it is ended there."""
+                if not account_switch.page_ok(link):
+                    raise accounts.Refused("the sign-in page I was given is not one I can show")
+                made["nonce"] = secrets.token_hex(8)
+                fd = os.open(str(d / "card"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(made["nonce"])
+                try:
+                    made["seal"] = card_seal.new_key(d / accounts.SEAL_FILE)
+                except (ImportError, OSError, ValueError) as e:
+                    self.log("sign-in key not made:", type(e).__name__)
+                    raise accounts.Refused(NO_SEAL)
+
+            link = accounts.start(dict(self.cfg, CLAUDE=self.cfg.get("CLAUDE") or "claude"), env, self.sign_in_dir(),
+                                  ready=ready, **({"popen": self.popen} if self.popen else {}))
+            nonce, seal = made["nonce"], made["seal"]
+        except (accounts.Refused, OSError) as e:
+            self.say(room, self.card("error", "I could not start a sign-in: %s" % e), result_file, tapped)
+            return "account-signin-refused"
+        agent_card, _ = connector_cards._core()
+        built = agent_card.build(account_switch.NOTE, "pending", title="Account", body=SIGN_IN_FALLBACK,
+                                 text=SIGN_IN_TEXT,
+                                 input_={"name": CODE_INPUT, "label": "Sign-in code",
+                                         "hint": "The code the sign-in page shows",
+                                         "pattern": "^(?:%s)$" % CODE_WORDS.pattern, "seal": seal},
+                                 buttons=[agent_card.button("Open sign-in page", "url", url=link),
+                                          agent_card.button("Submit code", "reply", reply="Submit code", uses_input=True,
+                                                            command=agent_card.reply(self.KIND, "agent",
+                                                                                     "%s.%s" % (CODE, nonce)))])
+        self.say(room, built, result_file, tapped)
+        return "account-signin-started"
+
+    def waiting_nonce(self) -> str:
+        """The nonce of the sign-in waiting here, '' when none is."""
+        try:
+            return (self.sign_in_dir() / "card").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def code_tapped(self, verb, sent, result_file) -> str:
+        """"Submit code": the value typed into the card, taken once from the bridge's store for this very click,
+        opened with this sign-in's key (bound to the card and the action tapped) and handed only to the sign-in
+        that card was made for. A value that does not open ends the sign-in; it never reaches `give_code`."""
+        agent_card, _ = connector_cards._core()
+        click = agent_card.card_click(sent) or {}
+        code = str(card_input.take(cb.bridge_state(self.cfg), click.get("input_ref"), click).get(CODE_INPUT) or "")
+        bound = CODE_VERB_RE.fullmatch(str(verb))
+        if not code.strip() and not click.get("input_ref") and bound:
+            # No sealed value at all (an app that cannot seal, or a plain value the bridge dropped): the card's
+            # "encrypted box" is not true there, so this sign-in ends and says where to sign in instead.
+            room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
+            mine = []
+            accounts.give_checked(self.sign_in_dir(), lambda: mine.append(1) or accounts.END
+                                  if bound.group(1) == self.waiting_nonce() else None)
+            if mine:
+                self.say(room, self.card("error", NO_SEALED_VALUE), result_file, tapped)
+                return "account-signin-no-sealed-value"
+        if not code.strip():
+            self.publish(result_file, self.quoted(NO_CODE) + "\n")
+            return "account-signin-no-code"
+        why = {}
+
+        def check():
+            """Under the sign-in's lock: this card is the one waiting, and its key opens the value."""
+            if not bound or bound.group(1) != self.waiting_nonce():
+                why["said"] = "stale"
+                return None
+            opened = card_seal.open_value(self.sign_in_dir() / accounts.SEAL_FILE, code.strip(),
+                                          card_seal.binding(click.get("card_id", ""), click.get("action", "")))
+            if opened is None or not CODE_WORDS.fullmatch(opened.strip()):
+                # Ended here, under the lock: a sign-in started after this one is never the one ended.
+                why["said"] = "unsealed" if opened is None else "bad"
+                return accounts.END
+            return opened
+
+        room, tapped = sent.get("channel_id"), card_desk.tapped_event(sent)
+        ok, failed = accounts.give_checked(self.sign_in_dir(), check)
+        if why.get("said") == "stale":
+            # A card of an earlier sign-in: the value is dropped, and the sign-in waiting now is left alone.
+            self.say(room, self.card("error", STALE_CODE), result_file, tapped)
+            return "account-signin-stale"
+        if why:
+            words = UNSEALED if why["said"] == "unsealed" else ("That is not the code the sign-in page shows; start "
+                                                                 "again with Add account….")
+            self.say(room, self.card("error", words), result_file, tapped)
+            return "account-signin-unsealed" if why["said"] == "unsealed" else "account-signin-bad-code"
+        if not ok:
+            self.say(room, self.card("error", "The sign-in did not finish: %s" % failed), result_file, tapped)
+            return "account-signin-failed"
+        text, refused = self.status()
+        self.say(room, self.card("done", "Signed in. %s New conversations use this account." % text,
+                                 signed_out=refused), result_file, tapped)
+        return "account-signed-in"
 
     def tapped(self, verb, sent, result_file) -> str:
-        """"Switch account": where to switch it, shown in place of the card tapped and still carrying the
-        controls, so opened on the agent's computer it is the account card again. Nothing is started here.
-        A saved account's key: ask the app to switch to it (`use`)."""
+        """"Switch account": the saved accounts to switch to, in the card's Account menu, shown in place of the
+        card tapped. "Add account…": a sign-in started here, its code typed into the card (`sign_in`). A saved
+        account's key: ask the app to switch to it (`use`)."""
+        if verb == "add":
+            return self.sign_in(sent, result_file)
         if verb == "switch":
-            self.say(sent.get("channel_id"), account_switch.with_controls(self.card("info", WHERE), RUNTIME),
+            # From the phone (owner 11-27): never "open this on the computer". Accounts switchable here are offered
+            # in place; a new one is "Add account…" in the same menu.
+            text, refused = self.status()
+            offered = self.offers()             # after status(): the account in use decides what is offered
+            self.say(sent.get("channel_id"), self.card("pending", "%s %s" % (text, PICK if offered else self.none_here()),
+                                                       ask=True, signed_out=refused, offered=offered),
                      result_file, card_desk.tapped_event(sent))
-            return "account-where"
+            return "account-picks" if offered else "account-none-here"
+        if str(verb or "").startswith(CODE):
+            return self.code_tapped(verb, sent, result_file)
         if KEY_RE.fullmatch(str(verb or "")):
             return self.use(verb, sent, result_file)
         self.publish(result_file, self.quoted(account_switch.EXPIRED_NO_CARD) + "\n")
@@ -259,7 +463,7 @@ class AccountCard(account_switch.AccountSwitch):
         return bool(entry) and agent_card.reply(self.KIND, "agent", key) in entry["offers"].values()
 
     def use(self, key, sent, result_file) -> str:
-        """The owner tapped "Use <address>" on a card that offered it: write the app's switch request, show
+        """The owner picked "Use <address>" in the menu of a card that offered it: write the app's switch request, show
         "Switching to <address>…" in place of the card, and leave the answer to its watcher (`account_remote`)."""
         room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
         if not self.offered(tapped, key):
