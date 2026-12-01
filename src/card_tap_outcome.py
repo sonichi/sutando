@@ -9,8 +9,8 @@ the claim's own run (its nonce in CLAIM_ENV) is let through by the handler.
 
 A claim whose owner can still finish (its process alive, or still inside the handler's time limit) is
 live: another watcher holds the task rather than answer it. The task's one result has one writer: whoever
-first creates its reply record (`<task>.reply.json`, the line to say) publishes it; a writer that died
-before publishing is taken over once, with the same line.
+first records its reply (`<task>.reply.json`: the line to say) holds a publishing lease; the reply is
+committed once published. A lease whose holder died or whose time ran out is taken over, with the same line.
 
 One JSON file per task under <workspace>/state/card-taps/, written whole. A file that exists but cannot
 be read counts as a claim with no outcome. Standard library plus local_record.
@@ -30,6 +30,7 @@ CLAIM_ENV = "SUTANDO_CARD_TAP_CLAIM"
 KEEP_S = 14 * 86400
 STARTED, DONE = "started", "done"
 MARGIN_S = 30.0
+LEASE_S = 60.0
 UNCONFIRMED = ("I started acting on that tap but couldn't confirm how it ended, so I won't run it again. "
                "Ask me for the account card to see where things stand now.")
 _TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~-]{0,199}")
@@ -105,41 +106,53 @@ def _alive(rec: dict) -> bool:
         return False
 
 
-def settle_reply(workspace, task: str, line: str) -> tuple:
-    """(what to do, the line): the task's one result. "publish": this call owns it and must publish the
-    line, then call published(); "done": it is published already; "held": another writer owns it and may
-    still publish, or it could not be recorded."""
-    from local_record import create_text_whole, write_whole
+def settle_reply(workspace, task: str, line: str, now: Optional[float] = None) -> tuple:
+    """(what to do, the line): the task's one result. "publish": this call holds the publishing lease and
+    must publish the line, then call published(); "done": it is published already; "held": a live lease
+    holder may still publish, or nothing could be recorded. The first answer recorded is the line; a
+    lease whose holder died or ran out is taken over with that same line."""
+    from file_lock import locked_file
+    from local_record import write_whole
+    now = time.time() if now is None else now
     try:
         path = _path(workspace, task).with_suffix(".reply.json")
-        create_text_whole(path, json.dumps({"line": line, **_me()}))
-        return "publish", line
-    except FileExistsError:
-        pass
-    except (OSError, ValueError):
+        with locked_file(path.with_suffix(".lock"), create_mode=0o600):
+            rec = _load(path) if path.exists() else {"line": line}
+            if not isinstance(rec, dict) or not isinstance(rec.get("line"), str):
+                return "held", ""
+            if rec.get("published"):
+                return "done", rec["line"]
+            if rec.get("pid") and _alive(rec) and now < float(rec.get("lease_until") or 0):
+                return "held", rec["line"]
+            write_whole(path, {"line": rec["line"], "lease_until": now + LEASE_S, **_me()})
+    except (OSError, ValueError, TypeError):
         return "held", ""
-    rec = _load(path)
-    if not isinstance(rec, dict) or not isinstance(rec.get("line"), str):
-        return "held", ""
-    if rec.get("published"):
-        return "done", rec["line"]
-    if _alive(rec):
-        return "held", rec["line"]
-    try:       # the writer died before publishing: one takeover, the same line
-        create_text_whole(path.with_suffix(".takeover"), "")
-        write_whole(path, {"line": rec["line"], **_me()})
-    except (OSError, ValueError):
-        return "held", rec["line"]
     return "publish", rec["line"]
 
 
 def published(workspace, task: str) -> None:
-    """The reply's writer published it: nobody publishes it again."""
+    """The reply's writer published it: committed, nobody publishes it again."""
+    from file_lock import locked_file
     from local_record import write_whole
     try:
         path = _path(workspace, task).with_suffix(".reply.json")
-        rec = _load(path)
-        write_whole(path, dict(rec if isinstance(rec, dict) else {}, published=True))
+        with locked_file(path.with_suffix(".lock"), create_mode=0o600):
+            rec = _load(path)
+            write_whole(path, dict(rec if isinstance(rec, dict) else {}, published=True))
+    except (OSError, ValueError):
+        pass
+
+
+def unlease(workspace, task: str) -> None:
+    """This call could not publish the reply: its lease ends now, so the next call may."""
+    from file_lock import locked_file
+    from local_record import write_whole
+    try:
+        path = _path(workspace, task).with_suffix(".reply.json")
+        with locked_file(path.with_suffix(".lock"), create_mode=0o600):
+            rec = _load(path)
+            if isinstance(rec, dict) and not rec.get("published"):
+                write_whole(path, dict(rec, lease_until=0))
     except (OSError, ValueError):
         pass
 
@@ -185,7 +198,7 @@ def owned_elsewhere(workspace, task: str) -> Optional[str]:
 
 def _prune(folder: Path, now: float) -> None:
     try:
-        for p in list(folder.glob("*.json")) + list(folder.glob("*.takeover")):
+        for p in list(folder.glob("*.json")) + list(folder.glob("*.lock")):
             if now - p.stat().st_mtime > KEEP_S:
                 p.unlink(missing_ok=True)
     except OSError:

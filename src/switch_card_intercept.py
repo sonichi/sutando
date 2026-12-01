@@ -355,7 +355,10 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         what, line = outcome.settle_reply(workspace, task, line)
         if what == "done":
             return ANSWERED
-        if what != "publish" or not say_in_room(results_dir, name, line):
+        if what != "publish":
+            return HELD
+        if not say_in_room(results_dir, name, line):
+            outcome.unlease(workspace, task)
             return HELD
         outcome.published(workspace, task)
         return ANSWERED

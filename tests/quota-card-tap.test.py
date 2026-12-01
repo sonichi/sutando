@@ -313,6 +313,19 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         self.assertEqual(self.answer(self.path).strip(), "Switched to A.")
         self.assertEqual(getattr(self, "handler_runs", 0), 0)
 
+    def test_a_takeover_that_fails_is_retried_once_storage_recovers_and_delivers_once(self):
+        with mock.patch.object(sci, "say_in_room", return_value=False):
+            self.assertEqual(self.watcher(), sci.HELD)                  # the original write fails
+            with self.abandoned():
+                self.assertEqual(self.watcher(), sci.HELD)              # and the takeover's write fails too
+        with self.abandoned(), self.published() as writes:
+            self.assertEqual(self.watcher(), sci.ANSWERED)              # storage is back
+            self.assertEqual(self.watcher(), sci.ANSWERED)              # and a later pass rewrites nothing
+        self.assertEqual(len(writes), 1)
+        self.assertIn("alice@example.com", writes[0])
+        self.assertEqual(self.handler_runs, 1)
+        self.assertEqual(len(self.switches()), 1)
+
     def switches(self):
         return [line for line in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()
                 if '"switched"' in line]
@@ -356,9 +369,7 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
     def test_a_failed_reply_write_holds_the_task_and_its_retry_tells_the_recorded_outcome(self):
         with mock.patch.object(sci, "say_in_room", return_value=False):
             self.assertEqual(self.watcher(), sci.HELD)
-        self.assertEqual(self.watcher(), sci.HELD)                  # its writer may still publish
-        with self.abandoned():
-            self.assertEqual(self.watcher(), sci.ANSWERED)          # taken over once, the same line
+        self.assertEqual(self.watcher(), sci.ANSWERED)              # its lease ended with the failure: the same line
         self.assertIn("alice@example.com", self.answer(self.path))
         self.assertEqual(self.handler_runs, 1)
 
@@ -419,20 +430,27 @@ class OutcomeRecord(unittest.TestCase):
         card_tap_outcome.finish(self.ws, "task-l", nonce, "ok")
         self.assertFalse(card_tap_outcome.live(card_tap_outcome.read(self.ws, "task-l")))
 
-    def test_the_reply_has_one_writer_and_a_dead_writers_reply_is_taken_over_once(self):
-        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "A"), ("publish", "A"))
-        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("held", "A"))
+    def test_the_reply_has_one_lease_holder_and_a_dead_or_expired_lease_is_taken_over(self):
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "A", now=100.0), ("publish", "A"))
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B", now=101.0), ("held", "A"))
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B", now=100.0 + card_tap_outcome.LEASE_S + 1),
+                         ("publish", "A"))                                  # expired: the same line
         with mock.patch.object(card_tap_outcome, "_alive", return_value=False):
             self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("publish", "A"))
-            self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("held", "A"))
+            self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("publish", "A"))
+        card_tap_outcome.unlease(self.ws, "task-r")
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("publish", "A"))
         card_tap_outcome.published(self.ws, "task-r")
+        card_tap_outcome.unlease(self.ws, "task-r")
         self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-r", "B"), ("done", "A"))
         folder = self.ws.joinpath(*card_tap_outcome.DIR)
         (folder / "task-s.reply.json").write_text("{")
         self.assertEqual(card_tap_outcome.settle_reply(self.ws, "task-s", "B"), ("held", ""))
         self.assertEqual(card_tap_outcome.settle_reply(self.ws, "../x", "B"), ("held", ""))
+        card_tap_outcome.settle_reply(self.ws, "task-u", "C")
         with mock.patch("local_record.write_whole", side_effect=OSError):
             card_tap_outcome.published(self.ws, "task-s")
+            card_tap_outcome.unlease(self.ws, "task-u")
 
     def test_a_record_that_is_not_an_object_is_a_claim_and_old_ones_are_pruned(self):
         folder = self.ws.joinpath(*card_tap_outcome.DIR)

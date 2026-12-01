@@ -209,7 +209,8 @@ limit hold, and a tap is never answered with a new card, which would replace the
 claims such a tap before it runs the handler (`src/card_tap_outcome.py`): whoever reaches the task later, the
 watcher's retry or the core, answers from that record and never runs the tap again; an outcome that was never
 read (a timeout, lost output) is told as unconfirmed. A claim whose run can still finish holds the task for
-any other watcher, and the task's one result has one writer.
+any other watcher, and the task's one result has one writer at a time (a publishing lease, reclaimed
+once its holder died or ran out, with the same recorded answer).
 
 A "Use" tap answers at once ("Switching the core to X. It restarts once this turn has finished…") and
 starts `account_card.py switch` detached, in its own session, because the core restarts. `switch`:
