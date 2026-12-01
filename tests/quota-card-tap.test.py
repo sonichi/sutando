@@ -326,6 +326,45 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         self.assertEqual(self.handler_runs, 1)
         self.assertEqual(len(self.switches()), 1)
 
+    def test_a_result_written_whose_receipt_failed_is_never_published_again_once_consumed(self):
+        with mock.patch.object(card_tap_outcome, "published"):      # the result is written, its receipt is not
+            self.assertEqual(self.watcher(), sci.ANSWERED)
+        first = self.answer(self.path)
+        self.assertIn("alice@example.com", first)
+        archive = self.ws / "results" / "archive"
+        archive.mkdir(exist_ok=True)
+        (self.ws / "results" / self.path.name).rename(archive / self.path.name)   # the bridge delivered it
+        with self.abandoned(), self.published() as writes:
+            self.assertEqual(self.watcher(), sci.ANSWERED)
+            self.assertEqual(self.watcher(), sci.ANSWERED)
+        self.assertEqual((writes, self.answer(self.path)), ([], ""))
+        self.assertEqual(self.handler_runs, 1)
+        self.assertEqual(card_tap_outcome.settle_reply(self.ws, self.path.stem, "x")[0], "done")
+
+    def test_a_result_the_outbox_delivered_counts_as_published(self):
+        with mock.patch.object(card_tap_outcome, "published"):
+            self.watcher()
+        (self.ws / "results" / self.path.name).unlink()                          # consumed, no archive copy
+        import outbox
+        root = self.ws / "results" / ".outbox"
+        outbox._write_item(root, self.path.stem, {"item_id": self.path.stem, "status": "DELIVERED"})
+        with self.abandoned(), self.published() as writes:
+            self.assertEqual(self.watcher(), sci.ANSWERED)
+        self.assertEqual(writes, [])
+        self.assertTrue(sci.result_out(self.ws, self.ws / "results", self.path.stem))
+        self.assertFalse(sci.result_out(self.ws, self.ws / "nowhere", "task-none"))
+
+    def test_an_unreadable_delivery_state_holds_rather_than_publish_again(self):
+        with mock.patch.object(card_tap_outcome, "published"):
+            self.watcher()
+        (self.ws / "results" / self.path.name).unlink()
+        with self.abandoned(), self.published() as writes, \
+                mock.patch("task_disposition.task_disposition", side_effect=RuntimeError):
+            self.assertEqual(self.watcher(), sci.HELD)
+        self.assertEqual(writes, [])
+        with mock.patch.object(card_tap_outcome, "settle_reply", return_value=("held", "")):
+            self.assertEqual(self.watcher(), sci.HELD)                      # a live lease holder: not ours to write
+
     def switches(self):
         return [line for line in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()
                 if '"switched"' in line]

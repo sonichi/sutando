@@ -357,6 +357,13 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
             return ANSWERED
         if what != "publish":
             return HELD
+        out = result_out(workspace, results_dir, task)
+        if out is None:
+            outcome.unlease(workspace, task)
+            return HELD
+        if out:
+            outcome.published(workspace, task)      # written before its receipt was: never again
+            return ANSWERED
         if not say_in_room(results_dir, name, line):
             outcome.unlease(workspace, task)
             return HELD
@@ -407,6 +414,22 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         return HELD
     log(f"{name}: a tap on the {verdict.command.kind} card acted on while the core waits")
     return reply(line)
+
+
+def result_out(workspace: Path, results_dir: Path, task: str) -> Optional[bool]:
+    """Whether the task's result was published already: a ready result, live or archived (as
+    task_disposition reads it), or an outbox that delivered it; None when that cannot be read."""
+    try:
+        import outbox
+        import task_disposition
+        if task_disposition.task_disposition(workspace, task) == task_disposition.ANSWERED:
+            return True
+        roots = [p for p in Path(results_dir).iterdir() if p.is_dir() and p.name.startswith(".outbox")]
+        return any(outbox.item_status(root, task) == "DELIVERED" for root in roots)
+    except FileNotFoundError:
+        return False
+    except Exception:  # noqa: BLE001 - cannot tell: held, never published a second time
+        return None
 
 
 def _answer_of(stdout) -> str:
