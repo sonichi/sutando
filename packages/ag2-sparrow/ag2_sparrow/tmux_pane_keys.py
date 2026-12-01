@@ -3,7 +3,6 @@ pending ticket record, revocation, uncertainty fence and explicit recovery.
 Stdlib only; vendored byte-identical into ag2-sparrow beside its shell script."""
 from pathlib import Path
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -157,14 +156,17 @@ def finish_guard(socket, completed=False, sweep=False):
     return 0
 
 
-def _lock_fd(fd):
+def _file_lock_fd():
     try:
         from .file_lock import lock_fd    # the vendored package layout
     except ImportError:
         from file_lock import lock_fd     # the repo's src/ on sys.path
+    return lock_fd
 
+
+def _lock_fd(fd):
     try:
-        lock_fd(fd, blocking=False)
+        _file_lock_fd()(fd, blocking=False)
     except BlockingIOError:
         return BUSY
     return 0
@@ -246,7 +248,7 @@ def hold_lock(hold, wait=False):
         return
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            _file_lock_fd()(fd, blocking=wait)
         except OSError:
             yield False
             return

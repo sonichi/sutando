@@ -122,6 +122,29 @@ class SenderHold(unittest.TestCase):
             self.assertEqual(tmux_pane_keys.run_guarded(self.sock, ["-t", "x", "--", "Enter"]),
                              tmux_pane_keys.WITHHELD)
 
+    def test_both_copies_load_and_send_where_fcntl_does_not_exist(self):
+        """health-check.py imports the sender at load on every platform; the lock comes from
+        file_lock, which has its own Windows path. `fcntl = None` makes the import raise."""
+        code = (
+            "import sys, importlib\n"
+            "sys.modules['fcntl'] = None\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "mod = importlib.import_module(sys.argv[2])\n"
+            "assert 'fcntl' not in vars(mod), 'the sender names fcntl itself'\n"
+            "with mod.hold_gate() as may:\n"
+            "    assert may is True\n"
+            "print(mod.SCRIPT)\n")
+        for path, name in ((REPO / "src", "tmux_pane_keys"),
+                           (REPO / "packages" / "ag2-sparrow", "ag2_sparrow.tmux_pane_keys")):
+            with self.subTest(copy=name):
+                r = subprocess.run([sys.executable, "-c", code, str(path), name], env=self.env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(r.stdout.strip().endswith("tmux-pane-keys.sh"))
+        self.assertNotIn("import fcntl", (REPO / "src" / "tmux_pane_keys.py").read_text())
+        r = self.send("-l", "hello", hold=False)
+        self.assertEqual((r.returncode, len(self.sent())), (0, 1), r.stderr)
+
     def test_a_sender_with_no_hold_named_is_unchanged(self):
         core_input_hold.set_hold(self.hold)
         r = self.send("Enter", hold=False)
