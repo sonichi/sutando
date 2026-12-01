@@ -353,7 +353,7 @@ fi
 echo
 echo "==== Test 3: idempotent re-init ===="
 out_reinit=$(run_sync --init 2>&1)
-if echo "$out_reinit" | grep -q "already a git repo"; then
+if grep -q <<<"$out_reinit" "already a git repo"; then
   echo "  OK: re-init detects existing repo"; pass=$((pass+1))
 else
   echo "  INFO: re-init output: $out_reinit"
@@ -1292,7 +1292,7 @@ fi
 cd "$REPO"
 
 # Confirm the new --allow-unrelated-histories log line fired (visible in stderr)
-if echo "$PULL_OUT" | grep -q "unrelated history"; then
+if grep -q <<<"$PULL_OUT" "unrelated history"; then
   echo "  OK: --pull-only logged 'unrelated history' detection"; pass=$((pass+1))
 else
   echo "  FAIL: --pull-only did not log unrelated-history detection; output: $PULL_OUT"; fail=$((fail+1))
@@ -1410,7 +1410,7 @@ T27_OUT=$("${BARE_ENV[@]}" \
     SUTANDO_WS_ID_OVERRIDE=t27mig \
     bash "$T27_REPO/scripts/sync-workspace.sh" --vault-url "$T27_VAULT" 2>&1)
 
-if echo "$T27_OUT" | grep -q "migrating local flat branch host/mighost"; then
+if grep -q <<<"$T27_OUT" "migrating local flat branch host/mighost"; then
   echo "  OK: migration message surfaced"; pass=$((pass+1))
 else
   echo "  FAIL: no migration message. Output: $T27_OUT"; fail=$((fail+1))

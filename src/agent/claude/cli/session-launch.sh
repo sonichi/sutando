@@ -162,96 +162,11 @@ resolve_claude_config_dir_and_seed() {
     if [ -n "$PY" ] && "$PY" -c 'import sys' > /dev/null 2>&1; then
       # No override: claude starts in this checkout, which a git repo makes Claude Code ask
       # about (2026-10-22: a PR checkout's core restarted into that prompt and sat there).
-      _ccd="$_ccd" _cwd="${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}" _home="$(cd "$HOME" 2>/dev/null && pwd -P)" _accept_bypass="${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" "$PY" - <<'PY' || echo "  ⚠ onboarding-seed skipped (non-fatal)"
-import json, os
-ccd = os.environ["_ccd"]
-target = os.path.join(ccd, ".claude.json")
-try:
-    cfg = json.load(open(target)) if os.path.exists(target) else {}
-    if not isinstance(cfg, dict):
-        cfg = {}
-except Exception:
-    cfg = {}
-glob = {}
-try:
-    with open(os.path.join(os.path.expanduser("~"), ".claude.json")) as f:
-        g = json.load(f)
-        if isinstance(g, dict):
-            glob = g
-except Exception:
-    pass
-changed = False
-chrome_seeded = False
-if cfg.get("hasCompletedOnboarding") is not True:
-    cfg["hasCompletedOnboarding"] = True
-    changed = True
-# Claude-in-Chrome onboarding seed: a session launched with --chrome shows a
-# "Claude in Chrome" acknowledgement prompt on first run in a fresh scoped
-# config, which --dangerously-skip-permissions does not bypass. Pre-accept it
-# the same way as hasCompletedOnboarding.
-if cfg.get("hasCompletedClaudeInChromeOnboarding") is not True:
-    cfg["hasCompletedClaudeInChromeOnboarding"] = True
-    changed = True
-    chrome_seeded = True
-if cfg.get("theme") is None and glob.get("theme") is not None:
-    cfg["theme"] = glob["theme"]
-    changed = True
-# Claude Code's "Flicker-free output" upsell shows until this counter reaches 3
-# (what "Not now" writes); a headless core cannot take the trial (P1-24).
-upsell_seeded = False
-if (cfg.get("fullscreenUpsellSeenCount") or 0) < 3:
-    cfg["fullscreenUpsellSeenCount"] = 3
-    changed = True
-    upsell_seeded = True
-# A detached session cannot answer a trust prompt: trust only its start dir and the
-# --add-dir home folder, by physical path (what getcwd() reports).
-trusted_dirs = []
-for d in dict.fromkeys(x for x in (os.environ.get("_cwd"), os.environ.get("_home")) if x):
-    projects = cfg.get("projects")
-    if not isinstance(projects, dict):
-        projects = cfg["projects"] = {}
-    entry = projects.get(d)
-    if not isinstance(entry, dict):
-        entry = projects[d] = {}
-    if entry.get("hasTrustDialogAccepted") is not True:
-        entry["hasTrustDialogAccepted"] = True
-        changed = True
-        trusted_dirs.append(d)
-# Dangerous-mode seed (env-gated, detached-only). A session launched with
-# --dangerously-skip-permissions shows a "Bypass Permissions mode / Yes, I
-# accept" prompt on first run in a fresh scoped config, which that flag does
-# NOT bypass — a detached no-TTY session hangs on it forever. Pre-accept by
-# seeding skipDangerousModePermissionPrompt in <ccd>/settings.json, gated on
-# the dedicated SUTANDO_ACCEPT_BYPASS_PERMISSIONS opt-in so only a caller that
-# explicitly asked for headless auto-accept gets it.
-if os.environ.get("_accept_bypass"):
-    settings_path = os.path.join(ccd, "settings.json")
-    try:
-        st = json.load(open(settings_path)) if os.path.exists(settings_path) else {}
-        if not isinstance(st, dict):
-            st = {}
-    except Exception:
-        st = {}
-    if st.get("skipDangerousModePermissionPrompt") is not True:
-        st["skipDangerousModePermissionPrompt"] = True
-        s_tmp = settings_path + ".tmp"
-        with open(s_tmp, "w") as f:
-            json.dump(st, f, indent=2)
-        os.replace(s_tmp, settings_path)
-        print("  ✓ dangerous-mode-seed: skipDangerousModePermissionPrompt set in settings.json")
-if changed:
-    tmp = target + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, target)
-    print("  ✓ onboarding-seed: hasCompletedOnboarding set in .claude.json")
-    if chrome_seeded:
-        print("  ✓ chrome-seed: hasCompletedClaudeInChromeOnboarding set in .claude.json")
-    for d in trusted_dirs:
-        print("  ✓ trust-seed: hasTrustDialogAccepted set for %s" % d)
-    if upsell_seeded:
-        print("  ✓ upsell-seed: fullscreenUpsellSeenCount set in .claude.json")
-PY
+      _seed=("$PY" "$(dirname "${BASH_SOURCE[0]}")/seed_claude_config.py" --config-dir "$_ccd"
+             --trust-dir "${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}"
+             --trust-dir "$(cd "$HOME" 2>/dev/null && pwd -P)")
+      [ -z "${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" ] || _seed+=(--accept-bypass)
+      "${_seed[@]}" || echo "  ⚠ onboarding-seed skipped (non-fatal)"
     fi
   else
     _ccd_rc=$?
