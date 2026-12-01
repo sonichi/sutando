@@ -81,6 +81,7 @@ import self_opened_gate  # noqa: E402
 import tmux_probe  # noqa: E402
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -225,6 +226,37 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
     return RESUME_AFTER_SIGN_IN
 
 
+# Set by --hold-file: while that file exists no key reaches the pane (core_input_hold.py).
+_HOLD_FILE = None
+
+
+def _held(what):
+    """An early no under --hold-file. The sender itself (tmux_pane_keys.hold_gate, which every
+    child script reaches too) is what locks and re-reads the hold as each key goes."""
+    import core_input_hold
+    if not core_input_hold.held(_HOLD_FILE):
+        return False
+    print(f"hold file present: not sending {what}", file=_sys.stderr, flush=True)
+    return True
+
+
+@contextlib.contextmanager
+def _hold_open(what):
+    """The gate on a recovery tap's claim: True when it may be claimed now. Under --hold-file
+    the launcher's lock is held for the block and the hold re-read in it; one claim, never a
+    handler or a wait on a child."""
+    if not _HOLD_FILE:
+        yield True
+        return
+    import core_input_hold
+    with core_input_hold.locked(_HOLD_FILE, wait=False) as mine:
+        ok = bool(mine) and not core_input_hold.held(_HOLD_FILE)
+        if not ok:
+            print(f"{'hold file present' if mine else 'hold lock not had'}: not sending {what}",
+                  file=_sys.stderr, flush=True)
+        yield ok
+
+
 # Typed once into the core's own pane after a sign-in change, while it is stopped at its usage limit.
 CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
 
@@ -247,6 +279,8 @@ def send_account_continue(socket, session) -> str:
     """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
     its send lock it re-reads the pane and types only into an empty composer that still waits on
     the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
+    if _held("the account continue"):
+        return "refused"
     try:
         out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
                           refuse_if_pending=True, require_stopped=True)
@@ -740,23 +774,48 @@ def capture_styled(socket, session):
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
 
+def _hold_pane(socket, target):
+    """(pane_id, pane_pid) of the target's active pane, or None. The id names one pane for
+    good; the pid is what `respawn-pane` changes while the id stays."""
+    try:
+        r = subprocess.run(["tmux", "-S", socket, "display-message", "-p", "-t", target,
+                            "#{pane_id} #{pane_pid}"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    m = re.fullmatch(r"(%\d+) (\d+)", (r.stdout or "").strip()) if r.returncode == 0 else None
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def _send_step(socket, target, keys, expected_pid=None):
+    import tmux_pane_keys
+    try:
+        r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys, expected_pid=expected_pid),
+                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except Exception:
+        return False
+    return r.returncode == 0
+
+
+def _send_step_held(socket, pane, keys):
+    """One key to the pane read at the start: the sender locks and re-reads the hold, and tmux
+    compares the pane's pid as it sends, so a held or replaced pane gets nothing."""
+    return not _held(repr(keys[-1])) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
+
+
 def send_keys(socket, session, key):
     """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
-    when tmux accepted every step."""
-    import tmux_pane_keys
+    when tmux accepted every step; under --hold-file, False whenever a hold was seen."""
     target = cli_wedge.core_target(socket, session)
     if not target:
+        return False
+    pane = _hold_pane(socket, target) if _HOLD_FILE else None
+    if _HOLD_FILE and pane is None:
         return False
     steps = key if isinstance(key, tuple) else (key,)
     for i, step in enumerate(steps):
         literal = isinstance(key, tuple) and step != "Enter"
         keys = (["-l"] if literal else []) + [step]
-        try:
-            r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys),
-                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-        except Exception:
-            return False
-        if r.returncode != 0:
+        if not (_send_step_held(socket, pane, keys) if _HOLD_FILE else _send_step(socket, target, keys)):
             return False
         if step == "Enter" and i < len(steps) - 1:
             time.sleep(1.0)  # let the command settle before the next line is typed
@@ -891,6 +950,11 @@ def _name_seat(req, session, seat):
     return req
 
 
+def host_reports(state, kind, states=(), kinds=()):
+    """True when the host said (--no-card-state / --no-card-kind) it reports this block itself."""
+    return state in states or (kind is not None and kind in kinds)
+
+
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
              workspace=None):
     """Raise ONE requirement per episode. The Manager dedups on
@@ -1015,7 +1079,9 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd)
         owed = []
-        recovery_actions.run_pending(manager, target, follow_ups=owed)
+        # A tap can run a script that types (a model switch): the hold is read as it is claimed.
+        recovery_actions.run_pending(manager, target, follow_ups=owed,
+                                     admit=lambda: _hold_open("a recovery tap"))
         if not seat:
             recovery_actions.hold_card_step(manager, workspace, session, runtime,
                                             queued=core_gate_notice.queued_count(workspace) or 0)
@@ -1364,7 +1430,19 @@ def main():
                     help="the core's account card script (default: this checkout's), so a usage-limit "
                          "screen sends the owner that card whichever launcher started this monitor (one "
                          "started while the core ran on Codex outlives a switch to Claude Code); '' for none")
+    ap.add_argument("--no-card-state", action="append", default=[], metavar="STATE",
+                    help="raise no card for this state: the host reports it itself (repeatable)")
+    ap.add_argument("--no-card-kind", action="append", default=[], metavar="KIND",
+                    help="raise no card for this gate kind: the host reports it itself (repeatable)")
+    ap.add_argument("--hold-file", default="",
+                    help="send no keys to the pane while this file exists; a host re-launching the core sets "
+                         "it with `core_input_hold.py set`, which waits out a key being sent")
     a = ap.parse_args()
+    global _HOLD_FILE
+    _HOLD_FILE = a.hold_file or None
+    if _HOLD_FILE:
+        import tmux_pane_keys
+        os.environ[tmux_pane_keys.HOLD_ENV] = _HOLD_FILE  # every sender this monitor starts
     if a.helper_receipt_dir:
         from external_core_helpers import publish
         from workspace_default import resolve_workspace
@@ -1559,8 +1637,9 @@ def main():
                                   lambda k: send_keys(a.socket, a.session, k))
                 # Only the core's own seat owns tasks/; a worker's queue lives elsewhere.
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
-                req = escalate(hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                               queued=queued, runtime=runtime, workspace=workspace)
+                req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
+                    hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
+                    queued=queued, runtime=runtime, workspace=workspace)
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
