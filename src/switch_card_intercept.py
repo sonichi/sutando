@@ -356,7 +356,7 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
 
     rec = outcome.read(workspace, task)
     if rec:
-        log(f"{name}: a tap already run here; answered from its record ({rec.get('state')})")
+        log(f"{name}: a tap already run here; answered from its record")
         return reply(outcome.answer(rec))
     if not core_waits(workspace):
         return ""
