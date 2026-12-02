@@ -4,7 +4,7 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "Set up, change and troubleshoot S.space event automations that post a card in a room, and optionally wake agents, when something happens in a connected app, through the account.automations Actions.",
+  "description": "Set up, change and troubleshoot event automations that post a card in a room, and optionally wake agents, when something happens in a connected app, through the account.automations Actions.",
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   }
