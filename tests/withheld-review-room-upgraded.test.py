@@ -247,6 +247,30 @@ with tempfile.TemporaryDirectory() as td:
         check(got[-1][0] == "[no-send]" and record_of("task-transient").get("dm_room_id") == flaky,
               "and the review settles there")
 
+        # --- the gateway hands back the refused room as the "new" one: never sent to, never dropped,
+        # the result stays for the next pass
+        sent.clear()
+        creates.clear()
+        refusing.clear()
+        refusing.add(OLD)
+        refusal[0], created[0] = upgraded, OLD
+        m._GATEWAY_OWNER_DM_HINT = ""
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+        logged = []
+        with mock.patch.object(m, "_log", logged.append):
+            write_task(tasks, "task-same-room")
+            got = scan_for_a_minute("task-same-room")
+        check(sent == [OLD] and creates and all(r == OLD for r in creates),
+              f"a create returning the refused room is not sent to ({sent})")
+        check(all(b is None for b, _ in got) and any("failed in its new room" in (r or "") for _, r in got)
+              and not any("DROPPED" in line for line in logged),
+              "and the result stays for the next pass, never reported dropped")
+
+        # --- no cache to forget (missing or unreadable): nothing is written
+        m._WITHHELD_DM_CACHE.unlink()
+        m._forget_review_room()
+        check(not m._WITHHELD_DM_CACHE.exists(), "forgetting with no cache writes no cache")
+
         # --- the remembered refusals stay bounded
         many = [f"!r{n}:ag2.space" for n in range(12)]
         m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": "!last:ag2.space",
