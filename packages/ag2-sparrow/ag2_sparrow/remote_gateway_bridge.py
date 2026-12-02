@@ -1899,6 +1899,8 @@ def _guarded_result_body(tid: str, body: str):
             unverified = f"the owner could not be looked up ({diagnostics.describe(exc)})"
         else:
             unverified = "" if owner else "the gateway returned no owner"
+        if _unbindable(tid, body):  # an earlier pass could neither verify the owner nor record a hold
+            owner, unverified = "", unverified or "an earlier pass could not verify the owner"
     verdict = materialize(
         verdict, body, _STATE, tid, context=context, agent_id=agent_id,
         now=time.time(), owner=owner)
@@ -1912,6 +1914,8 @@ def _guarded_result_body(tid: str, body: str):
     if is_leak:
         artifact = review_artifact(_STATE, tid, body)
         if not artifact.is_file():
+            if unverified:
+                return None, _mark_unbindable(tid, body, unverified)
             return None, verdict.reason
         if unverified:
             if (_read_review_json(artifact) or {}).get("review_owner"):
@@ -1943,6 +1947,49 @@ def _guarded_result_body(tid: str, body: str):
         except Exception as exc:  # noqa: BLE001 — retain result file for retry
             return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
     return _settle_withheld(cached, verdict)
+
+
+_UNBINDABLE: "set[str]" = set()
+
+
+def _unbindable_paths(tid: str, body: str) -> "list[Path]":
+    key = hashlib.sha256(f"{tid}\0{source_digest(body)}".encode()).hexdigest()[:32]
+    return [_STATE / "withheld-unbindable" / f"{key}.json", RESULTS_DIR / ".withheld-unbindable" / f"{key}.json"]
+
+
+def _unbindable(tid: str, body: str) -> bool:
+    """Whether this result was marked never to be bound to an owner; a mark that cannot be checked
+    counts as present."""
+    paths = _unbindable_paths(tid, body)
+    if paths[0].stem in _UNBINDABLE:
+        return True
+    for path in paths:
+        try:
+            os.stat(path)
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _mark_unbindable(tid: str, body: str, why: str) -> str:
+    """Neither the owner nor a hold could be recorded: mark the result so that no later pass binds it
+    to whoever owns the agent then. Memory, then the state dir, then the results dir."""
+    paths = _unbindable_paths(tid, body)
+    _UNBINDABLE.add(paths[0].stem)
+    for path in paths:
+        try:
+            _atomic_private_json(path, {"task_id": tid, "at": time.time(), "why": why})
+            _log(f"withheld result {tid}: UNBINDABLE: {why}, and its hold could not be recorded; "
+                 f"marked so it is never bound to an owner, and left unsettled")
+            return f"unbindable: {why}; its hold could not be recorded; nothing sent, retried as a hold only"
+        except Exception:  # noqa: BLE001 - try the next location
+            continue
+    _log(f"withheld result {tid}: UNBINDABLE, NOT RECORDED ON DISK: {why}, and neither its hold nor its "
+         "mark could be written; held in memory only, nothing sent, left unsettled")
+    return f"unbindable: {why}; nothing could be recorded; nothing sent"
 
 
 def _settle_withheld(cached: tuple, verdict) -> tuple:
