@@ -39,6 +39,13 @@ def upgraded():
     return urllib.error.HTTPError("https://gw/v1/room", 400, "Bad Request", {}, io.BytesIO(UPGRADED))
 
 
+def not_in_room():
+    body = b'{"errcode": "M_FORBIDDEN", "error": "sender is not in this room"}'
+    err = urllib.error.HTTPError("https://gw/v1/room", 403, "Forbidden", {}, io.BytesIO(body))
+    err.sparrow_body = io.BytesIO(body)
+    return err
+
+
 def write_task(tasks, tid):
     (tasks / f"{tid}.txt").write_text(
         f"id: {tid}\nsource: ag2space\nchannel_id: !shared:ag2.space\n"
@@ -64,15 +71,17 @@ with tempfile.TemporaryDirectory() as td:
     m._WITHHELD_TASK_OUTPUT.clear()
     m._STATE.mkdir(parents=True)
 
-    sent, refusing, created = [], {OLD}, [FRESH]
+    sent, refusing, created, refusal = [], {OLD}, [FRESH], [upgraded]
 
     def fake_req(method, path, payload=None, timeout=35):
         if path == "/v1/room" and payload.get("op") == "create":
             return {"ok": True, "room_id": created[0]}
+        if path == "/v1/room" and payload.get("op") == "members":  # every room reads as owner-only
+            return {"members": [{"user_id": AGENT}, {"user_id": OWNER}]}
         if path == "/v1/room" and payload.get("op") == "message":
             sent.append(payload["room_id"])
             if payload["room_id"] in refusing:
-                raise upgraded()
+                raise refusal[0]()
             return {"ok": True, "event_id": f"$e{len(sent)}"}
         raise AssertionError((method, path, payload))
 
@@ -148,6 +157,32 @@ with tempfile.TemporaryDirectory() as td:
         check(len(lines) == 4, f"the retry line is rate-limited: 4 lines for 8 passes ({len(lines)})")
         check(bool(lines) and all("private owner review failed" in ln for ln in lines),
               f"and names the reason ({lines[:1]})")
+
+        # --- the refusing room is also the gateway's owner-DM hint, and still reads as private:
+        # the re-route skips it and opens a new room, for an upgrade and for a 403 refusal alike
+        m._req = fake_req
+        cap = m.ROOM_REFUSAL_ATTEMPTS
+        for n, (kind, expect_old) in enumerate(((upgraded, 1), (not_in_room, cap))):
+            fresh = f"!hinted{n}:ag2.space"
+            sent.clear()
+            refusing.clear()
+            refusing.add(OLD)
+            refusal[0], created[0] = kind, fresh
+            m._GATEWAY_OWNER_DM_HINT = OLD
+            m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+            logged = []
+            with mock.patch.object(m, "_log", logged.append):
+                write_task(tasks, f"task-hint-{n}")
+                got = scan_for_a_minute(f"task-hint-{n}")
+            label = kind.__name__
+            check(sent == [OLD] * expect_old + [fresh, fresh],
+                  f"{label}: the hinted room is not retried by the re-route; a new room is ({sent})")
+            check(got[-1][0] == "[no-send]" and "dropped" not in (got[-1][1] or "")
+                  and not any("DROPPED" in line for line in logged),
+                  f"{label}: the result settles, not reported dropped")
+            check(record_of(f"task-hint-{n}").get("dm_room_id") == fresh,
+                  f"{label}: the owner's review is open in the new room")
+        m._GATEWAY_OWNER_DM_HINT = ""
     finally:
         for n, v in saved.items():
             setattr(m, n, v)
