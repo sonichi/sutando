@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""A withheld review is bound to the owner it was first routed to. The first send records that
+owner on the review record; every later send, the reroute included, goes only to that owner and
+is held, sent nowhere, when the agent's owner has changed (the agent was relinked) (#7030).
+
+Run: python3 tests/withheld-review-owner-bound.test.py
+"""
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import urllib.error
+from unittest import mock
+
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+
+from ag2_sparrow import remote_gateway_bridge as m  # noqa: E402
+
+fail = 0
+AGENT, OWNER, NEW_OWNER = "@agent:ag2.space", "@owner:ag2.space", "@new-owner:ag2.space"
+OLD = "!old:ag2.space"
+UPGRADED = json.dumps({"error": "room upgraded; Send there instead", "reason": "room_upgraded",
+                       "replacement_room": "!next:ag2.space"}).encode()
+BODY = "[channel: !elsewhere:ag2.space]\nrouted output\n"
+
+
+def check(cond, label):
+    global fail
+    print(("PASS: " if cond else "FAIL: ") + label)
+    if not cond:
+        fail = 1
+
+
+def upgraded():
+    return urllib.error.HTTPError("https://gw/v1/room", 400, "Bad Request", {}, io.BytesIO(UPGRADED))
+
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    names = ("TASKS_DIR", "_STATE", "_WITHHELD_DM_CACHE", "_WITHHELD_CONTROL_DIR", "_LOG_DIR",
+             "_LOG_FILE", "_LOCK_WS", "_GATEWAY_OWNER_DM_HINT", "_reenroll_identity",
+             "_gateway_owner", "_req")
+    saved = {n: getattr(m, n) for n in names if hasattr(m, n)}
+    tasks = root / "tasks"
+    tasks.mkdir()
+    m.TASKS_DIR, m._STATE = tasks, root / "state"
+    m._WITHHELD_DM_CACHE = m._STATE / "withheld-review-dm.json"
+    m._WITHHELD_CONTROL_DIR = m._STATE / "withheld-review-control-results"
+    m._LOG_DIR, m._LOG_FILE, m._LOCK_WS = root / "logs", root / "logs" / "gateway-bridge.log", root
+    m._GATEWAY_OWNER_DM_HINT = ""
+    m._reenroll_identity = lambda: AGENT
+    owner = [OWNER]
+    m._gateway_owner = lambda: owner[0]
+    m._WITHHELD_TASK_OUTPUT.clear()
+    m._STATE.mkdir(parents=True)
+
+    sent, creates, refusing, hook, failing = [], [], set(), {}, set()
+
+    def fake_req(method, path, payload=None, timeout=35, **_kw):
+        payload = payload or {}
+        if payload.get("op") == "create":
+            room = f"!room-for-{owner[0][1:].split(':')[0]}-{len(creates)}:ag2.space"
+            creates.append((room, payload.get("invite")))
+            return {"ok": True, "room_id": room}
+        if payload.get("op") == "members":
+            return {"members": [{"user_id": AGENT}, {"user_id": owner[0]}]}
+        room = payload.get("room_id")
+        sent.append((room, payload.get("mentions")))
+        if room in hook:
+            hook.pop(room)()
+        if room in failing:
+            failing.discard(room)
+            raise urllib.error.HTTPError("https://gw/v1/room", 500, "Server Error", {}, io.BytesIO(b"{}"))
+        if room in refusing:
+            raise upgraded()
+        return {"ok": True, "event_id": f"$e{len(sent)}"}
+
+    def write_task(tid):
+        (tasks / f"{tid}.txt").write_text(
+            f"id: {tid}\nsource: ag2space\nchannel_id: !shared:ag2.space\n"
+            "task: hello\naccess_tier: team\n", encoding="utf-8")
+
+    def scan_for_a_minute(tid):
+        clock, got = [1000.0], []
+        with mock.patch.object(m.time, "monotonic", lambda: clock[0]):
+            for _ in range(60):
+                got.append(m._guarded_result_body(tid, BODY))
+                clock[0] += 1.0
+        return got
+
+    def record_of(tid):
+        return json.loads(m.team_result_guard.withheld_review_artifact(m._STATE, tid, BODY).read_text())
+
+    def start(tid):
+        sent.clear()
+        creates.clear()
+        refusing.clear()
+        refusing.add(OLD)
+        owner[0] = OWNER
+        m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+        write_task(tid)
+
+    m._req = fake_req
+    logged = []
+    try:
+        with mock.patch.object(m, "_log", logged.append):
+            # --- the same owner: the reroute delivers to a new room for that owner
+            start("task-same")
+            got = scan_for_a_minute("task-same")
+            record = record_of("task-same")
+            check(record.get("review_owner") == OWNER, f"the first send records the owner ({record.get('review_owner')})")
+            check([r for r, _ in sent][1:] and all(r == creates[0][0] for r, _ in sent[1:])
+                  and creates[0][1] == [OWNER] and record.get("status") == "awaiting_owner",
+                  f"with the same owner the reroute delivers to a new room for it ({sent}, {creates})")
+
+            # --- the agent is relinked to another owner while the review room refuses: held, sent nowhere
+            start("task-relinked")
+            hook[OLD] = lambda: owner.__setitem__(0, NEW_OWNER)
+            logged.clear()
+            got = scan_for_a_minute("task-relinked")
+            check([r for r, _ in sent] == [OLD] and not creates,
+                  f"after a relink the reroute sends the review nowhere ({sent}, {creates})")
+            check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "")
+                  and any("HELD" in ln for ln in logged),
+                  f"the review is held, and the log says so ({got[-1][1]})")
+            check(record_of("task-relinked").get("status") == "pending_dm", "the record stays on disk")
+
+            # --- a first send that failed for another reason, then a relink: the retry sends nowhere
+            start("task-retry")
+            refusing.clear()
+            failing.add(OLD)
+            first = m._guarded_result_body("task-retry", BODY)
+            owner[0] = NEW_OWNER
+            sent.clear()
+            got = scan_for_a_minute("task-retry")
+            check(first[0] is None and record_of("task-retry").get("review_owner") == OWNER,
+                  "a failed first send still records the owner it was for")
+            check(not sent and not creates, f"after a relink the retry sends the review nowhere ({sent})")
+            check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or ""), "and the review is held")
+
+            # --- the owner cannot be recorded (the record changed meanwhile): nothing is sent, retried later
+            start("task-unrecorded")
+            with mock.patch.object(m.team_result_guard, "update_record", return_value=False):
+                got = m._guarded_result_body("task-unrecorded", BODY)
+            check(got[0] is None and not sent and "private owner review failed" in (got[1] or ""),
+                  f"an owner that cannot be recorded sends nothing and is retried ({got})")
+    finally:
+        for n, v in saved.items():
+            setattr(m, n, v)
+        m._WITHHELD_TASK_OUTPUT.clear()
+        m._REVIEW_ROOM_REFUSALS.clear()
+        m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+
+print("PASS: 0 failure(s)" if not fail else "FAIL: withheld review owner binding")
+sys.exit(fail)
