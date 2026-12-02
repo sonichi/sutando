@@ -347,10 +347,12 @@ class KeyUseEdges(KeyBase):
     def test_use_on_the_key_in_use_changes_nothing(self):
         self.use("API key · WXYZ · Work", "$u1")
         self.assertEqual(keys.use(self.ws, self.cdir, self.kid)[0], None)
+        # A card posted in the same second as the switch's own fresh card gets an operation id of its own.
         with mock.patch.object(keys, "active", return_value=""), mock.patch.object(
-                keys, "use", return_value=(None, "Already using API key · WXYZ · Work — nothing to change.")):
+                keys, "use", return_value=(None, "Already using API key · WXYZ · Work — nothing to change.")), \
+                mock.patch.object(acc.ac, "send_key", lambda room, answering, now: answering or "later"):
             rc, out = self.use("API key · WXYZ · Work", "$u2")
-        self.assertEqual((rc, out["status"]), (0, "say"))
+        self.assertEqual((rc, out), (0, {"status": "say", "say": "You're already on API key · WXYZ · Work."}))
 
     def test_a_settings_write_that_fails_says_what_the_file_names(self):
         from result_publish import publish_text

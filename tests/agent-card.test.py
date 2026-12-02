@@ -477,6 +477,15 @@ class Issued(unittest.TestCase):
         self.assertIn(ac.click_answer(got, "x")["say"], (ac.UNMATCHED_CLICK, ac.UNTAPPED_ACTION))
         return got.why
 
+    def stale(self, *a, **kw):
+        """The owner's tap on this agent's card that is no longer live: never acted on, never called forged."""
+        got = self.ask(*a, **kw)
+        self.assertEqual((got.verdict, got.say), (ac.STALE, ac.STALE_CLICK), (a, kw))
+        self.assertEqual(ac.click_answer(got, "x", ("worker-approval",)),
+                         {"status": ac.FORGED, "say": ac.STALE_CLICK, "why": got.why, "stale": True,
+                          "card": "worker-approval", "run": got.handler or None}, "never None: no handler acts on it")
+        return got
+
     def raw(self, header, said="Retire Pylon", **headers):
         h = {"access_tier": "owner", "user_id": OWNER, "channel_kind": "dm", "channel_id": DM,
              "reply_to_event": "$mine", "card_click": header, **headers}
@@ -593,13 +602,56 @@ class Issued(unittest.TestCase):
     def test_a_newer_card_with_the_same_id_replaces_the_older_record(self):
         done = a_card(state="done")[1]
         self.assertFalse(issued_cards.record(self.ws, "$done", done, room=DM, now=1002.0))
-        self.forged(now=1003.0)
+        self.stale(now=1003.0)
         self.assertTrue(issued_cards.record(self.ws, "$a", self.card, room=DM, lane="s_dspace", now=1004.0))
         self.assertTrue(issued_cards.record(self.ws, "$b", self.card, room=ROOM, lane="s_dspace", now=1004.0))
         self.assertEqual(sorted(json.loads(issued_cards.ledger_path(self.ws).read_text())["cards"]), ["$a", "$b"])
         self.assertTrue(issued_cards.settle(self.ws, "$a"))
         self.assertFalse(issued_cards.settle(self.ws, "$a"))
-        self.forged(reply_to_event="$a", now=1005.0)
+        self.stale(reply_to_event="$a", now=1005.0)
+
+    def test_a_tap_on_a_replaced_card_acts_through_the_card_that_replaced_it(self):
+        want = ac.Click(ac.COMMAND, ac.Reply("worker-approval", "w1", "resend", False), "", self.HANDLER, "s_dspace")
+        for n, event in enumerate(("$newer", "$newest"), start=1):  # the same card posted again, twice
+            self.assertTrue(issued_cards.record(self.ws, event, self.card, room=DM, lane="s_dspace",
+                                                handler=self.HANDLER, now=1000.0 + n))
+        self.assertIsNone(issued_cards.live(self.ws, "$mine", now=1003.0))
+        self.assertEqual(issued_cards.successor(self.ws, "$mine", now=1003.0)[0], "$newest")
+        self.assertEqual(self.ask(now=1003.0), want)
+        self.assertEqual(self.ask("Add Pylon to a room", now=1003.0).verdict, ac.WORDS)
+        # Forgery protection is that of a live card: the owner, in the card's room and DM, with words it offered.
+        for kw in ({"user_id": "@member:s.space"}, {"access_tier": "team"}, {"channel_kind": "room"},
+                   {"channel_id": ROOM}, {"owner": ""}, {"click": {"card_id": "another-card", "action": self.TEXT}}):
+            self.forged(now=1003.0, **kw)
+        self.assertIn("does not answer", self.forged("Retire Pylon", now=1003.0))
+        # A newer card that gives the text another command, or none at all: the tap is stale, never acted on.
+        other = a_card(state="expired", buttons=[ac.button(self.TEXT, "reply", reply=self.TEXT,
+                                                           command="card:worker-approval:w2:resend")])[1]
+        issued_cards.record(self.ws, "$other", other, room=DM, lane="s_dspace", handler=self.HANDLER, now=1004.0)
+        self.assertEqual(self.stale(now=1005.0).command, want.command, "the stale tap names what it asked")
+        self.assertEqual(self.ask(reply_to_event="$other", now=1005.0).command.target, "w2")
+
+    def test_either_acknowledgement_order_keeps_the_same_replacement_record(self):
+        ledgers = {}
+        for order in (("$old", "$new"), ("$new", "$old")):
+            issued_cards.ledger_path(self.ws).unlink()
+            issued_at = {"$old": 1001.0, "$new": 1002.0}
+            for event in order:  # the platform acknowledged the two sends in this order
+                issued_cards.record(self.ws, event, self.card, room=DM, lane="s_dspace", handler=self.HANDLER,
+                                    now=1003.0, issued_at=issued_at[event])
+            ledger = json.loads(issued_cards.ledger_path(self.ws).read_text())
+            ledgers[order] = ledger
+            self.assertEqual(issued_cards.successor(self.ws, "$old", now=1004.0)[0], "$new", order)
+            self.assertEqual(self.ask(reply_to_event="$old", now=1004.0).verdict, ac.COMMAND, order)
+        self.assertEqual(ledgers[("$new", "$old")], ledgers[("$old", "$new")])
+        self.assertEqual(sorted(ledgers[("$old", "$new")]["retired"]["$old"]),
+                         ["by", "card_id", "expires_at", "handler", "lane", "offers", "picker", "room", "why"])
+
+    def test_a_card_replaced_by_one_on_another_connection_never_acts_through_it(self):
+        # The replacing card's connection has another owner, whose check the old card's tap never passed.
+        issued_cards.record(self.ws, "$elsewhere", self.card, room=DM, lane="other", handler=self.HANDLER, now=1001.0)
+        self.assertEqual(issued_cards.successor(self.ws, "$mine", now=1002.0)[0], "$elsewhere")
+        self.stale(now=1002.0)
 
     def test_a_replayed_event_replaces_nothing_and_a_settled_one_stays_settled(self):
         cards = lambda: sorted(json.loads(issued_cards.ledger_path(self.ws).read_text())["cards"])
@@ -829,6 +881,16 @@ class Dispatch(Issued):
                             handler="rm -rf / ; skills/x/scripts/y.py", now=1000.0)
         rc, out = self.run_click(self.TEXT, reply_to_event="$odd", click={"card_id": "odd", "action": self.TEXT})
         self.assertEqual((rc, out), (0, {"status": "command", "card": "worker-approval", "run": None}))
+
+    def test_a_stale_tap_goes_to_its_card_s_handler_or_gets_the_out_of_date_line(self):
+        # The card's handler answers it (with a fresh card); it is told it is stale, and no handler acts on it.
+        self.assertTrue(issued_cards.settle(self.ws, "$mine", now=1000.5))
+        self.assertEqual(self.run_click(self.TEXT),
+                         (0, {"status": "command", "card": "worker-approval", "run": self.HANDLER, "stale": True}))
+        issued_cards.record(self.ws, "$bare", {**self.card, "id": "bare"}, room=DM, lane="s_dspace", now=1000.0)
+        issued_cards.settle(self.ws, "$bare", now=1000.5)
+        rc, out = self.run_click(self.TEXT, reply_to_event="$bare", click={"card_id": "bare", "action": self.TEXT})
+        self.assertEqual((rc, out["status"], out["say"]), (1, "forged_or_stale_click", ac.STALE_CLICK))
 
     def test_an_unreadable_task_and_the_default_workspace(self):
         out = io.StringIO()
