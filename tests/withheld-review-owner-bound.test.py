@@ -151,29 +151,47 @@ with tempfile.TemporaryDirectory() as td:
             check(not sent and not creates, f"after a relink the retry sends the review nowhere ({sent})")
             check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or ""), "and the review is held")
 
-            # --- (a) the owner lookup fails when the result is withheld: no record is created, the result
-            # is not settled, and a later pass with the owner available creates it bound to that owner
-            start("task-no-lookup")
-
+            # --- (a) a failed or empty owner lookup at withhold time: held visibly, no owner bound, nothing
+            # sent, and no later lookup releases it, whether it returns the same owner or another one
             def lookup_fails():
                 raise OSError("registry down")
 
-            m._gateway_owner = lookup_fails
-            got = [m._guarded_result_body("task-no-lookup", BODY) for _ in range(3)]
-            mine = record_paths("task-no-lookup")
-            check(all(b is None for b, _ in got) and not mine and not sent,
-                  f"a) a failed lookup creates no record and settles nothing ({got[-1]}, {mine})")
-            m._gateway_owner = lambda: ""  # a registry row with no owner: the same, nothing stored
-            empty = m._guarded_result_body("task-no-lookup", BODY)
-            check(empty[0] is None and "no owner" in (empty[1] or "") and not record_paths("task-no-lookup"),
-                  f"a) an empty owner stores nothing either ({empty})")
-            m._gateway_owner = lambda: owner[0]
+            for label, lookup in (("failed", lookup_fails), ("empty", lambda: "")):
+                for later in (OWNER, NEW_OWNER):
+                    tid = f"task-unverified-{label}-{later[1:].split(':')[0]}"
+                    start(tid)
+                    refusing.clear()
+                    logged.clear()
+                    m._gateway_owner = lookup
+                    first = m._guarded_result_body(tid, BODY)
+                    held = record_paths(tid)
+                    check(first[0] == "[no-send]" and "held" in (first[1] or "") and not sent and not creates
+                          and any("HELD" in ln for ln in logged),
+                          f"a) {label} lookup: held visibly, nothing sent ({first})")
+                    check(len(held) == 1 and "review_owner" not in record_of(tid)
+                          and record_of(tid).get("status") == "pending_dm",
+                          f"a) {label} lookup: the hold is on disk with no owner bound ({held})")
+                    owner[0] = later
+                    m._gateway_owner = lambda: owner[0]
+                    m._WITHHELD_TASK_OUTPUT.clear()  # a fresh process: nothing remembered in memory
+                    got = scan_for_a_minute(tid)
+                    check(not sent and not creates and got[-1][0] == "[no-send]" and "held" in (got[-1][1] or ""),
+                          f"a) {label} lookup, then {later}: a later lookup still sends nothing ({sent})")
+
+            # --- a record already bound to its owner is not held when a later lookup fails: retried
+            start("task-bound-then-outage")
+            failing.add(OLD)
             refusing.clear()
-            got = m._guarded_result_body("task-no-lookup", BODY)
-            record = record_of("task-no-lookup")
-            check(got[0] == "[no-send]" and record.get("review_owner") == OWNER
-                  and record.get("status") == "awaiting_owner",
-                  f"a) the next pass creates it bound to the owner and delivers ({record.get('review_owner')})")
+            m._guarded_result_body("task-bound-then-outage", BODY)  # bound, first send fails (HTTP 500)
+            m._gateway_owner = lookup_fails
+            sent.clear()
+            got = m._guarded_result_body("task-bound-then-outage", BODY)
+            check(got[0] is None and not sent and record_of("task-bound-then-outage").get("review_owner") == OWNER,
+                  f"a) an outage after the owner was bound leaves it for the next pass ({got})")
+            m._gateway_owner = lambda: owner[0]
+            got = m._guarded_result_body("task-bound-then-outage", BODY)
+            check(got[0] == "[no-send]" and record_of("task-bound-then-outage").get("status") == "awaiting_owner",
+                  "a) and it is delivered once the bound owner reads again")
 
             # --- (b) a pending record an older build left with no owner: held and reported, nothing sent,
             # whoever owns the agent now

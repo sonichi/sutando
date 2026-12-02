@@ -284,7 +284,8 @@ class TaskMediaRoute(unittest.TestCase):
         own.mkdir(parents=True, exist_ok=True)
         (own / "chart.png").write_bytes(b"payload")
         self._result(mod, "task-team-gone2", f"x [file: {own / 'chart.png'}]")
-        mod._post_ready_results({"task-team-gone2"})
+        with patch.object(mod, "_gateway_owner", return_value="@owner:example"):
+            mod._post_ready_results({"task-team-gone2"})
         self.assertEqual(self._media_posts(), [])
         self.assertEqual(self._result_posts(), [])
         # Left for retry, not delivered — the withheld marker is intact.
