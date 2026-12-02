@@ -5450,6 +5450,31 @@ class CloseUnanswered(Base):
         self.assertFalse((self.results / f"{self.OLD}.txt").exists())
         self.assertIsNotNone(task_hold.read(self.results, self.OLD))
 
+    def test_an_unreadable_task_dir_closes_nothing(self):
+        with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
+            self.assertEqual(self.close(), 0)
+
+    def test_a_close_that_raises_is_logged_and_the_run_goes_on(self):
+        with mock.patch.object(hatch_cli, "close_unanswered", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.close(), 0)
+        self.assertFalse((self.results / f"{self.OLD}.txt").exists())
+
+    def test_an_unknown_outbox_item_closes_nothing_and_reply_still_exits_2(self):
+        with mock.patch.object(hatch_cli, "_delivered_item", return_value=None):
+            self.assertEqual(self.close(), 0)
+            env = py_env(self.home)
+            env.update(AGENT_CONNECT_RESULT_DIR=str(self.results),
+                       AGENT_CONNECT_TASK_DIR=str(self.tasks),
+                       AGENT_CONNECT_STATE_DIR=str(self.home / "state"))
+            r = run_main(hatch_cli.main, ["reply", str(self.results / f"{self.OLD}.txt"),
+                                          "--body", "hi"], env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.results / f"{self.OLD}.txt").exists())
+
+    def test_a_result_file_outside_the_result_dir_is_not_closed(self):
+        self.assertFalse(hatch_cli.close_unanswered(self.cfg, self.home / f"{self.OLD}.txt",
+                                                    keepalive.CLOSE_LINE))
+
     def test_a_hold_that_cannot_be_read_closes_nothing(self):
         with mock.patch.object(task_hold, "read_checked", side_effect=OSError("unreadable")):
             self.assertEqual(self.close(), 0)
