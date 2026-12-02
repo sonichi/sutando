@@ -416,6 +416,43 @@ with tempfile.TemporaryDirectory() as td:
             check(not sent and not creates and "held" in (got[1] or ""),
                   f"g) and that generation is held, nothing sent ({sent}, {got})")
 
+            # --- (h) older records carry an owner-looking field but never recorded a verified owner: it
+            # reads as unknown, and the generation is held even when that field names the current owner
+            key = getattr(m, "RESERVE_INTAKE_OWNER", "reserve_intake_owner")
+            run, lease = "task-legacy-wide.run-1", "lease-l1"
+            m._reserve_dir().mkdir(parents=True, exist_ok=True)
+            m._reserve_path("task-legacy-wide").write_text(json.dumps(
+                {"id": "task-legacy-wide", "lease_id": lease, "task": "hello", "source": "ag2space",
+                 "channel_id": "!shared:ag2.space", "access_tier": "team", key: OWNER}))
+            stored = recorded_owner("task-legacy-wide", None, run, lease)
+            check(stored == "", f"h) a task-wide legacy record's owner-looking field reads as unknown ({stored!r})")
+            start(run)
+            refusing.clear()
+            (tasks / f"{run}.txt").unlink()
+            sent.clear()
+            creates.clear()
+            done, path = publish_saved(run, stored)  # the current owner IS the field's value
+            got = guard_queued(run, path)
+            check(not sent and not creates and "held" in (got[1] or ""),
+                  f"h) and that generation is held, nothing sent or bound ({sent}, {got})")
+            run, lease = "task-legacy-v2.run-1", "lease-l2"
+            ref = m._save_reserve("task-legacy-v2", run, lease, saved_task, intake_owner=OWNER)
+            env_path = m._reserve_dir() / f"{ref['id']}.json"
+            env = json.loads(env_path.read_text())
+            env["format"] = 2  # as the writer before owner-aware envelopes wrote it, owner-looking field kept
+            env_path.write_text(json.dumps(env, sort_keys=True))
+            stored = recorded_owner("task-legacy-v2", ref, run, lease)
+            check(stored == "", f"h) an envelope from before owner-aware saving reads as unknown ({stored!r})")
+            start(run)
+            refusing.clear()
+            (tasks / f"{run}.txt").unlink()
+            sent.clear()
+            creates.clear()
+            done, path = publish_saved(run, stored)
+            got = guard_queued(run, path)
+            check(not sent and not creates and "held" in (got[1] or ""),
+                  f"h) and that generation is held, nothing sent or bound ({sent}, {got})")
+
             if hasattr(m, "_reserve_intake_owner") or hasattr(m, "RESERVE_INTAKE_OWNER"):
                 ref = m._save_reserve("task-saved-wire", "task-saved-wire.run-1", "lease-1",
                                       {"id": "task-saved-wire", "task": "hello", "access_tier": "team"},
