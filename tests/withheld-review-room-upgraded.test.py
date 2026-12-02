@@ -256,12 +256,17 @@ with tempfile.TemporaryDirectory() as td:
         refusal[0], created[0] = upgraded, OLD
         m._GATEWAY_OWNER_DM_HINT = ""
         m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
-        logged = []
-        with mock.patch.object(m, "_log", logged.append):
+        logged, got = [], []
+        clock = [1000.0]
+        with mock.patch.object(m, "_log", logged.append), \
+                mock.patch.object(m.time, "monotonic", lambda: clock[0]):
             write_task(tasks, "task-same-room")
-            got = scan_for_a_minute("task-same-room")
+            for _ in range(120):  # two minutes of one scan a second
+                got.append(m._guarded_result_body("task-same-room", BODY))
+                clock[0] += 1.0
         check(sent == [OLD] and creates and all(r == OLD for r in creates),
               f"a create returning the refused room is not sent to ({sent})")
+        check(len(creates) <= 3, f"and new-room requests back off: at most 3 in 120 scans ({len(creates)})")
         check(all(b is None for b, _ in got) and any("failed in its new room" in (r or "") for _, r in got)
               and not any("DROPPED" in line for line in logged),
               "and the result stays for the next pass, never reported dropped")
@@ -287,6 +292,7 @@ with tempfile.TemporaryDirectory() as td:
         m._WITHHELD_TASK_OUTPUT.clear()
         m._WITHHELD_TASK_OUTPUT.update(saved_output)
         getattr(m, "_REVIEW_ROOM_REFUSALS", {}).clear()
+        getattr(m, "_REVIEW_ROOM_CREATE_BACKOFF", {}).clear()
         m._log_backoff_forget("task-bad")
 
 print("PASS: 0 failure(s)" if not fail else "FAIL: withheld review room upgraded")

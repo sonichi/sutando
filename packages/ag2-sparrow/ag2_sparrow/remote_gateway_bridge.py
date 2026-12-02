@@ -808,6 +808,9 @@ def _owner_dm_is_private(room: str, owner: str) -> "bool | None":
 
 
 _REFUSED_REVIEW_ROOMS_KEPT = 8
+# Per owner: (delay s, next allowed monotonic time) for asking the gateway for a new review room.
+_REVIEW_ROOM_CREATE_BACKOFF: "dict[str, tuple[float, float]]" = {}
+_REVIEW_ROOM_CREATE_MAX_S = 600.0
 
 
 def _refused_review_rooms(cached: dict) -> list:
@@ -838,6 +841,9 @@ def _owner_review_dm(owner: str) -> str:
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
     if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
         return room  # an unmarked cache predates the membership check and may name a shared room
+    delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
+    if time.monotonic() < due:
+        raise RuntimeError("a new private review room is not due yet")
     answer = _req("POST", "/v1/room", {
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
@@ -845,7 +851,10 @@ def _owner_review_dm(owner: str) -> str:
     }, timeout=_ROOM_POST_TIMEOUT_S)
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
     if not room or room in refused:
+        delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
+        _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
         raise RuntimeError("gateway did not return a new private review room")
+    _REVIEW_ROOM_CREATE_BACKOFF.pop(owner, None)
     _cache_review_room(owner, room, cached)
     return room
 
