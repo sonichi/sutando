@@ -36,6 +36,7 @@ from __future__ import annotations
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -388,7 +389,8 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
     try:
-        _write_index(ws, {**_index(ws), key: dict(entry, at=int(time.time()))})
+        accounts = _index(ws)
+        _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
@@ -431,13 +433,12 @@ def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
     access = data.get("access_token") if isinstance(data, dict) else None
     if not isinstance(access, str) or not access:
         raise Unchecked("an answer I couldn't read")
-    renewed = data.get("refresh_token")
-    out = dict(oauth, accessToken=access, refreshToken=renewed if isinstance(renewed, str) and renewed
-               else oauth["refreshToken"])
     secs = data.get("expires_in")
-    if isinstance(secs, (int, float)) and not isinstance(secs, bool):
-        out["expiresAt"] = now_ms + int(secs * 1000)
-    return out
+    if not (isinstance(secs, (int, float)) and not isinstance(secs, bool) and math.isfinite(secs) and secs > 0):
+        raise Unchecked("an answer with no expiry")
+    renewed = data.get("refresh_token")
+    return dict(oauth, accessToken=access, refreshToken=renewed if isinstance(renewed, str) and renewed
+                else oauth["refreshToken"], expiresAt=now_ms + int(secs * 1000))
 
 
 def _left_label(ws: Path, was: dict, key: str) -> str:
