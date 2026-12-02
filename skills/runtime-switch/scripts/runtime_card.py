@@ -1096,6 +1096,10 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                                       "rc": rc, "why": "inconclusive"}, 1)
             # The launcher's own exit 3 is a restart that ran and failed, told by its real reason.
             code, why = launcher_failure(args.runtime, rc, marks[-1])
+            if rc == 3 and not why and not (ran in NAMES and running_runtimes() == {ran}):
+                # No mark (it could not be written) and the old core is not seen running: never "still on it".
+                code, why = "unverified", (f"the restart stopped (exit 3) and I could not see the "
+                                           f"{name(ran) if ran in NAMES else 'previous'} core still running")
             restarted = restarted or bool(why)
             if rc in NOT_RESTARTED and not why:
                 reason = RESTART_REASONS[rc]

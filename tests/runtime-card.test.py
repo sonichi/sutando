@@ -1450,7 +1450,8 @@ class Switch(Base):
         self.assertFalse(out["fell_back_confirmed"])
 
     def test_a_restart_that_did_not_happen_says_still_on_the_old_runtime(self):
-        # 3 and 5 end here at once; 4 (put off) has its own tests below.
+        # 3 and 5 end here at once; 4 (put off) has its own tests below. Codex is seen still running.
+        self.panes = ("codex",)
         for code in (c for c in rtc.NOT_RESTARTED if c != rtc.DEFERRED):
             with self.subTest(rc=code):
                 self.restart_rc = code
@@ -1512,6 +1513,7 @@ class Switch(Base):
 
     def test_an_exit_3_with_no_hand_off_mark_is_still_a_prep_failure(self):
         # A READY sentinel alone (another run's, or this run's before its own failure) is no hand-off.
+        self.panes = ("codex",)
         ready = self.ws / "state" / "restart-ready.json"
         ready.parent.mkdir(parents=True, exist_ok=True)
         ready.write_text(json.dumps({"restart_id": "grp-1-2", "ts": int(T0) + 10}))
@@ -1521,6 +1523,35 @@ class Switch(Base):
         self.assertEqual(out["say"], "Couldn't switch to Claude Code: the core could not get ready to "
                                      "restart. The core is still on Codex.")
         self.assertEqual(self.restarts, ["claude"])
+
+    def test_an_exit_3_with_no_mark_and_the_old_core_not_seen_is_unverified_and_recovered(self):
+        # Review: graceful-restart.sh launches even when it cannot write the mark; the card must not then
+        # say the old core is still running without seeing it.
+        self.record("codex", T0 - 600)
+        self.panes = ("codex",)
+
+        def restart(rt, handoff=""):
+            self.restarts.append(rt)
+            self.clock.t += 30
+            if rt == "claude":
+                self.panes = ()                         # the launcher ran (no mark) and took the old core down
+                return 3
+            self.record("codex", self.clock.t - 5)
+            self.current = self.selected = "codex"
+            return 0
+        self.restart = restart
+        rc, out = self.carded()
+        self.assertEqual((rc, out["reason"], out["restart"], out["fell_back"]), (1, "unverified", "requested", "codex"))
+        self.assertEqual(self.restarts, ["claude", "codex"])
+        self.assertEqual(out["say"], "Couldn't switch to Claude Code: the restart stopped (exit 3) and I could not see "
+                                     "the Codex core still running. I started Codex again, and the core is running on it.")
+
+    def test_an_unverified_exit_3_with_no_known_previous_runtime_says_so(self):
+        self.restart_rc = 3
+        rc, out = self.switch()
+        self.assertEqual((rc, out["reason"], out["outcome"]), (1, "unverified", "error"))
+        self.assertTrue(out["say"].startswith("The restart stopped (exit 3) and I could not see the previous core"),
+                        out["say"])
 
     def test_a_4_or_5_from_the_launcher_after_the_hand_off_is_the_launchers_too(self):
         for code in (rtc.DEFERRED, 5):
@@ -1788,7 +1819,7 @@ class Switch(Base):
         self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
             {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": 1e12}))
         self.current = self.selected = "codex"
-        self.restart_rc = 3                                             # the restart never happened
+        self.restart_rc, self.panes = 3, ("codex",)                     # the restart never happened
         rc, out = self.switch_with(self.gateway_run)
         self.assertEqual((calls, out["restart"]), ([], "not-restarted"))
 
