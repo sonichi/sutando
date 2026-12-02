@@ -476,6 +476,17 @@ def device_env_path() -> Path:
     return path
 
 
+def device_env_problem() -> str:
+    """A named install refuses an AG2_DEVICE_ENV that is not its own token file, which would hand
+    its Sparrow another listener's token."""
+    env = os.environ.get("AG2_DEVICE_ENV")
+    own = _home() / ".config" / "ag2-sparrow" / f"relay.{instance()}.env"
+    if not instance() or not env or Path(env).expanduser().resolve() == own.resolve():
+        return ""
+    return (f"AG2_DEVICE_ENV={env} is not instance {instance()}'s token file ({own}); unset it, or "
+            "put that instance's relay token there")
+
+
 def _ok(r) -> bool:
     return r is not None and r.returncode == 0
 
@@ -917,6 +928,9 @@ def _install(args) -> int:
     if instance and not INSTANCE_RE.fullmatch(instance):
         print(f"error: GATEWAY_INSTANCE {instance!r} must match {INSTANCE_RE.pattern}",
               file=sys.stderr)
+        return 2
+    if device_env_problem():
+        print(f"error: {device_env_problem()}", file=sys.stderr)
         return 2
     task_dir, result_dir, state_dir = _install_dirs(args)
     clash = _shared_dirs(task_dir, result_dir, state_dir)

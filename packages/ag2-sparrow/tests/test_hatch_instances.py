@@ -7,6 +7,7 @@ unit, dirs, keepawake task and log, and every command acts on one install only. 
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -398,6 +399,272 @@ class Instances(ha.Base):
         self.assertTrue((self.home / "hooks/state/ag2-sparrow-hatch.dev.lock").exists())
         self.assertTrue((self.dev_root() / "state" / hatch_cli.HOOK_RUN_FILE).exists())
         self.assertFalse((self.state / hatch_cli.HOOK_RUN_FILE).exists())
+
+
+    def test_a_named_install_refuses_another_token_file(self):
+        relay = self.home / ".config" / "ag2-sparrow"
+        before = snapshot(self.home)
+        for env in (relay / "relay.env", relay / "relay.qa.env", self.home / "elsewhere.env"):
+            with self.subTest(env=env.name):
+                r = self.cli("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service",
+                             AG2_DEVICE_ENV=str(env))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"is not instance dev's token file ({relay / 'relay.dev.env'})", r.stderr)
+                self.assertEqual(snapshot(self.home), before, "nothing written")
+        self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service",
+                     AG2_DEVICE_ENV=str(relay / "relay.dev.env"))
+        self.install("install", "--mxid", AGENT, "--no-service", AG2_DEVICE_ENV=str(self.home / "elsewhere.env"))
+
+    def test_the_named_hook_is_upgraded_beside_its_registered_script(self):
+        self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        self.register("ag2-sparrow-hatch.dev")
+        r = self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        self.assertIn("unchanged: hook ag2-sparrow-hatch.dev (", r.stdout)
+        hatch_cli.set_instance("dev")
+        newer = hatch_cli.hook_script() + "# a newer release\n"
+        with mock.patch.object(hatch_cli, "hook_script", return_value=newer):
+            r = self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        sha = hatch_cli._sha256(newer)[:12]
+        target = self.home / "hooks" / "scripts" / f"ag2-sparrow-hatch.dev.{sha}.sh"
+        self.assertEqual(target.read_text(), newer)
+        self.assertIn("(update hook ag2-sparrow-hatch.dev to it through your hooks tool)", r.stdout)
+        primary = re.compile(r"ag2-sparrow-hatch(\.[0-9a-f]{12})?\.sh")
+        self.assertFalse([p for p in (self.home / "hooks" / "scripts").iterdir() if primary.fullmatch(p.name)],
+                         "nothing under the primary's names")
+
+    def test_an_unreadable_other_config_is_skipped_by_the_dir_check(self):
+        (self.home / ".config" / "ag2-sparrow-hatch.qa" / "config").mkdir(parents=True)
+        self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+
+    def test_keepalive_task_edges_of_a_named_install(self):
+        crons = self.home / "workspace" / "cron.d" / "minutely"
+        crons.mkdir(parents=True)
+        hand = crons / "sparrow-keepawake.dev__interval@15m.md"
+        hand.write_text("my own task\n")
+        old = crons / "sparrow-watchdog__interval@5m.md"
+        old.write_text(keepalive.TASK_MARKER + "\nold\n")
+        r = self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        self.assertIn(f"NOTE keepalive: {hand} was not written by install (a hand-made "
+                      "sparrow-keepawake.dev?)", r.stdout)
+        self.assertTrue(old.exists(), "a named install leaves the primary's old tasks alone")
+        r = self.install("install", "--mxid", AGENT, "--no-service")
+        self.assertIn(f"removed: {old} (replaced by sparrow-keepawake)", r.stdout)
+        hand.unlink()
+        r = self.cli("--instance", "dev", "uninstall", "--keepalive")
+        self.assertIn(f"nothing to remove: no sparrow-keepawake.dev task in {crons}", r.stdout)
+
+    def test_self_upgrade_spawns_its_worker_for_the_same_instance(self):
+        hatch_cli.set_instance("dev")
+        state = self.home / "dev-state"
+        spawned = []
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True), \
+                mock.patch.object(self_upgrade, "settle_attempt", return_value=None), \
+                mock.patch.object(self_upgrade, "recovery_blocked", return_value=None), \
+                mock.patch.object(self_upgrade, "_decide", return_value=("", "", {"a.whl": "0" * 64})), \
+                mock.patch.object(self_upgrade, "_spawn", side_effect=lambda argv, log: spawned.append(argv) or True):
+            got = self_upgrade.maybe_start({"STATE_DIR": str(state)}, {"package": {"target_version": "9.9.9"}},
+                                           installed="1.0.0")
+        self.assertEqual(got, "9.9.9:started")
+        self.assertEqual(spawned[0][-2:], ["--instance", "dev"])
+
+
+    def test_a_named_install_refuses_what_the_primary_refuses(self):
+        self.assertEqual(self.cli("--instance", "dev", "install", "--mxid", "dev-agent").returncode, 2)
+        r = self.cli("install", "--mxid", AGENT, "--no-service", "--gateway-instance", "a b")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("GATEWAY_INSTANCE 'a b' must match", r.stderr)
+        r = self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service", "--no-start")
+        self.assertIn("skipped: starting and checking Sparrow (--no-start)", r.stdout)
+        self.reply_stub.unlink()
+        r = self.cli("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could not post a reply", r.stderr)
+
+    def test_verify_of_a_named_install_reports_its_own_failures(self):
+        self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        self.register("ag2-sparrow-hatch.dev")
+        dev_state = self.dev_root() / "state"
+        (dev_state / hatch_cli.HOOK_RUN_FILE).write_text(f"{int(time.time())} {'0' * 64}\n")
+        with mock.patch.object(hatch_cli, "live_identity_mismatch", return_value=(4321, "@other:dev.ag2.space")):
+            r = self.cli("--instance", "dev", "verify")
+        self.assertIn("FAIL identity: the running Sparrow (pid 4321) serves @other:dev.ag2.space", r.stdout)
+        self.assertIn("FAIL hook run: the hook runs an older script", r.stdout)
+        script = self.home / "hooks/scripts/ag2-sparrow-hatch.dev.sh"
+        script.unlink()
+        r = self.cli("--instance", "dev", "verify")
+        self.assertIn(f"FAIL hook script: {script} missing", r.stdout)
+
+
+class NamedUnit(ha.Base):
+    """Every systemctl call a named install makes names its own unit, on each path."""
+    UNIT = "ag2-sparrow.dev.service"
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(hatch_cli.set_instance, "")
+        hatch_cli.set_instance("dev")
+        self.calls, self.failing, self.props = [], set(), []
+        home = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        home.start()
+        self.addCleanup(home.stop)
+
+        def systemctl(args, unit=None, **kw):
+            self.calls.append((tuple(args), unit))
+            rc = 1 if args[1:2] and args[1] in self.failing else 0
+            return subprocess.CompletedProcess(list(args), rc, "", "boom" if rc else "")
+
+        def props():
+            return self.props.pop(0) if self.props else None
+        for target, name, value in ((hatch_cli, "_systemctl", systemctl), (hatch_cli, "_unit_props", props),
+                                    (hatch_cli, "systemd_user_available", lambda: True),
+                                    (hatch_cli, "_systemd_run", lambda *a, **k: None)):
+            patcher = mock.patch.object(target, name, side_effect=value) if callable(value) and name != "_unit_props" \
+                else mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        sparrow = self.bin / hatch_cli.SPARROW_COMMAND
+        ha.executable(sparrow, "#!/bin/sh\nexit 0\n")
+        self.cfg = {"STATE_DIR": str(self.home / "dev-state"), "GATEWAY_INSTANCE": "dev"}
+
+    def unit_state(self, active="inactive", pid=0):
+        return {"ActiveState": active, "MainPID": pid, "ExecMainStartTimestampMonotonic": 1 if pid else 0}
+
+    def assert_units(self):
+        units = {unit for args, unit in self.calls if args[1:2] not in (("daemon-reload",),)}
+        self.assertEqual(units, {self.UNIT}, self.calls)
+
+    def run_quiet(self, fn, *args, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"PATH": f"{self.bin}:{os.environ['PATH']}", "USER": "hatch"}), \
+                ha.contextlib.redirect_stdout(out), ha.contextlib.redirect_stderr(err):
+            got = fn(*args, **kw)
+        return got, out.getvalue() + err.getvalue()
+
+    def install_service(self, force=True, **kw):
+        relay = self.home / ".config" / "ag2-sparrow"
+        relay.mkdir(parents=True, exist_ok=True)
+        (relay / "relay.dev.env").write_text("REMOTE_TASK_TOKEN=x\n")
+        (relay / "relay.dev.env").chmod(0o600)
+        return self.run_quiet(hatch_cli.install_service, self.tasks, self.results, self.home / "dev-state",
+                              "dev", force, mxid=DEV_AGENT, **kw)
+
+    def test_install_service_paths(self):
+        self.props = [None]
+        got, out = self.install_service()
+        self.assertFalse(got)
+        self.assertIn(f"systemctl --user show {self.UNIT} did not give a well-formed state, so nothing", out)
+        hatch_cli.service_path().unlink(missing_ok=True)
+        self.props = [self.unit_state("active", 7), None]
+        got, out = self.install_service()
+        self.assertTrue(got, out)
+        self.assertIn(f"this install stopped {self.UNIT} and did not start it again", out)
+        hatch_cli.service_path().unlink()
+        self.props = [self.unit_state(), None]
+        got, out = self.install_service()
+        self.assertIn(f"systemctl --user show {self.UNIT} did not give a well-formed state, so whether", out)
+        hatch_cli.service_path().unlink()
+        self.props, self.failing = [self.unit_state(), self.unit_state("failed")], {"enable"}
+        got, out = self.install_service()
+        self.assertIn((("--user", "reset-failed"), self.UNIT), self.calls)
+        self.assertIn(f"systemctl --user enable {self.UNIT} failed (boom)", out)
+        hatch_cli.service_path().unlink()
+        self.props, self.failing = [self.unit_state("active", 7), self.unit_state("active", 7)], {"stop"}
+        got, out = self.install_service()
+        self.assertIn(f"restarted: {self.UNIT} with the new unit", out)
+        hatch_cli.service_path().unlink()
+        self.props, self.failing = [self.unit_state(), self.unit_state()], set()
+        got, out = self.install_service(may_start=False)
+        self.assertIn(f"not started (--no-start); run systemctl --user start {self.UNIT}", out)
+        self.props = [self.unit_state()]
+        got, out = self.install_service(may_start=False)
+        self.assertIn(f"unchanged: {hatch_cli.service_path()}", out)
+        hatch_cli.service_path().write_text("[Unit]\nmine\n")
+        got, out = self.install_service(force=False)
+        self.assertIn("was not written by install, so it was kept", out)
+        self.assertEqual(hatch_cli.service_path().read_text(), "[Unit]\nmine\n")
+        hatch_cli.service_path().unlink()
+        self.props = [self.unit_state(), self.unit_state()]
+        with mock.patch.object(hatch_cli, "_lock_record", return_value={"pid": 4242}), \
+                mock.patch.object(hatch_cli, "live_lock_holder", return_value=4242):
+            got, out = self.install_service()
+        self.assertIn("Sparrow is already running outside systemd", out)
+        self.assert_units()
+
+    def test_service_status_and_uninstall(self):
+        unit = hatch_cli.service_path()
+        unit.parent.mkdir(parents=True)
+        unit.write_text(hatch_cli.SERVICE_MARKER + "\n")
+        (ok, detail), _ = self.run_quiet(hatch_cli.service_status)
+        self.assertTrue(ok)
+        self.assertIn(str(unit), detail)
+        self.failing = {"disable"}
+        rc, out = self.run_quiet(hatch_cli.uninstall_service)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"systemctl --user disable --now {self.UNIT} failed", out)
+        self.failing = set()
+        rc, out = self.run_quiet(hatch_cli.uninstall_service)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"stopped and disabled: {self.UNIT}", out)
+        self.assertFalse(unit.exists())
+        self.assert_units()
+
+    def test_restart_listener_paths(self):
+        lock = {"pid": 7}
+        with mock.patch.object(keepalive, "_unit_owner", return_value="other"):
+            ok, how = keepalive.restart_listener(self.cfg, bound=("running", 7, lock))
+        self.assertIn(f"{self.UNIT} is no longer this install's unit", how)
+        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
+                mock.patch.object(hatch_cli, "live_lock_holder", return_value=None):
+            self.props = [None]
+            self.assertIn(f"show {self.UNIT} did not give", keepalive.restart_listener(self.cfg)[1])
+            self.props = [self.unit_state("active", 8)]
+            how = keepalive.restart_listener(self.cfg, bound=("running", 7, lock))[1]
+            self.assertIn(f"{self.UNIT} no longer runs the old Sparrow (pid 7)", how)
+            self.props = [self.unit_state("active", 8)]
+            how = keepalive.restart_listener(self.cfg, bound=("stopped", 7))[1]
+            self.assertIn(f"{self.UNIT} came up while the old Sparrow (pid 7) stopped", how)
+            for fail, want in ((set(), (True, f"systemctl --user start {self.UNIT}")),
+                               ({"start"}, (False, f"systemctl --user start {self.UNIT} failed (boom)"))):
+                self.props, self.failing = [self.unit_state()], fail
+                self.assertEqual(keepalive.restart_listener(self.cfg, bound=("stopped", 7)), want)
+            for fail, want in ((set(), (True, f"systemctl --user restart {self.UNIT}")),
+                               ({"restart"}, (False, f"systemctl --user restart {self.UNIT} failed (boom)"))):
+                self.props, self.failing = [self.unit_state()], fail
+                self.assertEqual(keepalive.restart_listener(self.cfg), want)
+        self.assert_units()
+
+    def test_quiesce_and_ensure_name_the_instance_unit(self):
+        with mock.patch.object(keepalive, "resolve_sparrow", return_value=("ours", 9, True)), \
+                mock.patch.object(keepalive, "unproven_holder", return_value=None), \
+                mock.patch.object(keepalive, "_wait_gone", return_value=True):
+            self.props = [None]
+            self.assertIn(f"show {self.UNIT} did not give", keepalive.quiesce_sparrow(self.cfg)[1])
+            self.props = [self.unit_state("active", 7)]
+            with mock.patch.object(keepalive, "stop_proven", return_value=(False, None)):
+                how = keepalive.quiesce_sparrow(self.cfg)[1]
+            self.assertEqual(how, f"the Sparrow outside {self.UNIT} (pid 9) did not stop")
+            self.props = [None]
+            with mock.patch.object(keepalive, "is_sparrow_pid", return_value=True):
+                rc, out = self.run_quiet(ha.REAL_ENSURE_SPARROW, self.cfg, True)
+            self.assertIn(f"systemctl --user show {self.UNIT} did not give a well-formed state", out)
+            relay = self.home / ".config" / "ag2-sparrow"
+            relay.mkdir(parents=True, exist_ok=True)
+            (relay / "relay.dev.env").write_text("REMOTE_TASK_TOKEN=x\n")
+            self.props = [self.unit_state()]
+            with mock.patch.object(keepalive, "is_sparrow_pid", return_value=False), \
+                    mock.patch.object(keepalive, "_left_running"):
+                rc, out = self.run_quiet(ha.REAL_ENSURE_SPARROW, self.cfg, True)
+            self.assertEqual(rc, 1)
+            self.assertIn(f"{self.UNIT} was not started while pid 9 holds", out)
+            self.props = [self.unit_state()]
+            with mock.patch.object(keepalive, "is_sparrow_pid", return_value=True), \
+                    mock.patch.object(keepalive, "stop_holder", return_value=False):
+                rc, out = self.run_quiet(ha.REAL_ENSURE_SPARROW, self.cfg, True)
+            self.assertIn(f"replacing: the Sparrow outside {self.UNIT} (pid 9)", out)
+        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"):
+            self.props = [None]
+            self.assertIn(f"show {self.UNIT} did not give", keepalive.replace_old_drain(self.cfg, 7)[1])
+        self.assert_units()
 
 
 if __name__ == "__main__":

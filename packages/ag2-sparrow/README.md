@@ -881,7 +881,8 @@ from its environment; every other command acts on the primary install, whose nam
 the unsuffixed ones above and stay as they are. The commands install writes for a named
 install (hook prompt, keepawake task, health command) pass `--instance` themselves.
 A named install refuses (exit 2) a `SPARROW_HATCH_CONFIG` that is not its own config,
-and its hook script never reads that variable.
+and its hook script never reads that variable. Its `install` likewise refuses an
+`AG2_DEVICE_ENV` that is not its own token file (`relay.NAME.env`).
 
 ```sh
 ag2-sparrow-hatch install --mxid @prod-agent:s.space    # token in ~/.config/ag2-sparrow/relay.env
@@ -899,7 +900,7 @@ uninstalling it never touches the primary's:
 | `ag2-sparrow.service` | `ag2-sparrow.dev.service` |
 | task, result and state dirs as `ag2-sparrow` resolves them | `~/.ag2-sparrow/instances/dev/{task_dir,result_dir,state}` (the `AGENT_CONNECT_*` variables are not read for it; pass `--task-dir`, `--result-dir`, `--state-dir` to move them) |
 | keepawake task `sparrow-keepawake`, log `~/keepalive-probe.log` | `sparrow-keepawake.dev`, `~/keepalive-probe.dev.log` |
-| relay token in `~/.config/ag2-sparrow/relay.env` | `~/.config/ag2-sparrow/relay.dev.env` (`AG2_DEVICE_ENV` overrides either) |
+| relay token in `~/.config/ag2-sparrow/relay.env` | `~/.config/ag2-sparrow/relay.dev.env` (`AG2_DEVICE_ENV` overrides the primary's; a named install accepts only its own) |
 | `GATEWAY_INSTANCE` empty, or the primary's `--gateway-instance` | `GATEWAY_INSTANCE=dev` |
 
 Its hook script reads its own config and lock, and every command it hands the worker,
