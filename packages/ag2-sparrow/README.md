@@ -685,6 +685,21 @@ lock, is not a restart. Each run appends one line to `~/keepalive-probe.log`:
 `listener` is what the run found: `up`, `up-not-connected` (running, but its
 gateway connection is down, which a restart does not fix, so none is attempted)
 or `down`; `restarted=1` means it started Sparrow again.
+
+The run can also close a task nobody answered. This is opt-in and off by default: set
+`UNANSWERED_CLOSE_MIN=<minutes>` in the config (install keeps the value; `0` or no value turns it
+off), and turn it on only after testing it on an isolated Hatch agent. With it set, a task file of
+this `GATEWAY_INSTANCE` with no result and no hold marker, from anyone but the agent itself, that
+has waited that long is answered through `reply`'s own commit with one line tagging its sender:
+"I received this message but could not answer it. Please send it again if it still needs an
+answer." The hold is read again under the send lock that `hold` commits under, in the same step
+as the close's claim, so a task parked with `hold` after the run listed it is left alone, and a
+hold that cannot be read closes nothing. The line ends with `closed=<n>` when it closed any.
+Without it, a host that stops Sparrow between keepawake runs leaves the task for the broker to
+serve again each time Sparrow comes back, until its redelivery cap drops it and the asker hears
+nothing. A later `reply` for a closed task is refused like any second answer, so a task handed to
+the main session must be parked with `hold` to stay open.
+
 With no systemd unit for Sparrow (one install wrote or a hand-made one; a unit
 runs its own Sparrow, which the run never replaces), a running Sparrow whose
 `REMOTE_HEALTH_COMMAND` (from `/proc`) is missing or differs from this

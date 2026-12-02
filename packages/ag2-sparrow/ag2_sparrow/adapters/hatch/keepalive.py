@@ -3,8 +3,9 @@
 Every 15 minutes the agent's scheduler runs `keepalive keepawake` (the run is what keeps
 the agent awake); the agent registers that task itself, since Hatch's scheduler does not
 run task files on disk. It restarts Sparrow if Sparrow is not running, replaces one no unit
-runs whose REMOTE_HEALTH_COMMAND is missing or not this install's, and appends one line
-to the keepalive log: `<utc> keepawake listener=up|up-not-connected|down restarted=0|1[ reason=...]`. A scheduler
+runs whose REMOTE_HEALTH_COMMAND is missing or not this install's, answers each task left
+unanswered past an opted-in UNANSWERED_CLOSE_MIN, and appends one line to the keepalive log:
+`<utc> keepawake listener=up|up-not-connected|down restarted=0|1[ reason=...][ closed=N]`. A scheduler
 that stops running the task cannot report that itself, so Sparrow does: it runs
 `keepalive health` (REMOTE_HEALTH_COMMAND, which install puts in Sparrow's
 environment) and sends the row on its heartbeat. The row is healthy while the last
@@ -50,6 +51,11 @@ TASK_HELD = "task-held-for-owner"
 # line is queued, being sent, parked or withdrawn (undelivered), or gone with no receipt (unconfirmed).
 TASK_HELD_UNDELIVERED, HELD_LINE_DELIVER_S = "task-held-line-undelivered", 10 * 60
 TASK_HELD_UNCONFIRMED = "task-held-line-unconfirmed"
+# Opt-in: with UNANSWERED_CLOSE_MIN=<minutes> in the config, an open task nobody holds is answered
+# with CLOSE_LINE that long after it was queued; 0 (the default) never closes one.
+UNANSWERED_CLOSE_MIN = 0
+CLOSE_LINE = ("I received this message but could not answer it. Please send it again if it still "
+              "needs an answer.")
 UPGRADE_FAILED = "upgrade-failed"
 NO_HEALTH_COMMAND, UNKNOWN_ENV = "no-health-command", "unknown-env"
 # A running Sparrow from before the send lock: hold refuses for it and keepawake restarts it.
@@ -955,10 +961,51 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
         print(f"error: Sparrow is not restarted: {blocked}; run ag2-sparrow-hatch install to "
               "put a verified version back", file=sys.stderr)
     upgrade = _served_setup(cfg, settled, blocked) if free else "running"
+    closed = close_unanswered(cfg, now)
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
-        + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "")
+        + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "") \
+        + (f" closed={closed}" if closed else "")
     _log_line(log, line)
     return rc
+
+
+def close_after_s(cfg: dict) -> float:
+    """Seconds an open task waits before it is closed; 0 when closing is off."""
+    raw = cfg.get("UNANSWERED_CLOSE_MIN")
+    try:
+        minutes = bounded_number(int(raw), 0, 7 * 24 * 60) if raw not in (None, "") else None
+    except ValueError:
+        minutes = None
+    return (UNANSWERED_CLOSE_MIN if minutes is None else minutes) * 60
+
+
+def close_unanswered(cfg: dict, now: float) -> int:
+    """Answer each of this instance's open tasks that nobody holds and that has waited
+    close_after_s with CLOSE_LINE, so its asker hears it was not answered; the count closed."""
+    limit = close_after_s(cfg)
+    if not limit:
+        return 0
+    agent = (cfg.get("AGENT_MXID") or "").lower()
+    try:
+        items = task_fields.list_open_tasks(Path(cfg.get("TASK_DIR") or _dirs.task_dir()),
+                                            Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                                            instance=_instance(cfg))
+    except OSError as e:
+        print(f"NOTE unanswered tasks not read ({diagnostics.describe(e)})", file=sys.stderr)
+        return 0
+    closed = 0
+    for item in items:
+        ts = _mtime(Path(item["task_file"]))
+        if (item.get("held") or (item.get("sender") or "").lower() == agent
+                or ts is None or now - ts < limit):
+            continue
+        try:
+            if _cli.close_unanswered(cfg, Path(item["result_file"]), CLOSE_LINE):
+                closed += 1
+                print(f"closed {item['task_id']}: open {int((now - ts) // 60)} min with no answer")
+        except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
+            print(f"NOTE {item['task_id']} not closed: {diagnostics.describe(e)}", file=sys.stderr)
+    return closed
 
 
 def _log_line(log: Path, line: str) -> None:

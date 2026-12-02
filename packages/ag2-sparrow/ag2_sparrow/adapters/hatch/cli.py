@@ -307,14 +307,15 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
 def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Path,
                   python: str, state_dir: Path, gateway_instance: str = "",
                   reply_command: str = "", cron_dir: str = "", keepalive_log: str = "",
-                  auto_upgrade: str = "") -> str:
+                  auto_upgrade: str = "", unanswered_close_min: str = "") -> str:
     rows = (("AGENT_MXID", mxid), ("TASK_DIR", str(task_dir)), ("RESULT_DIR", str(result_dir)),
             ("ACTIVITY_FILE", str(activity_file)), ("SPARROW_PYTHON", python),
             ("STATE_DIR", str(state_dir)), ("GATEWAY_INSTANCE", gateway_instance),
             ("REPLY_COMMAND", reply_command), ("CRON_DIR", cron_dir),
             ("KEEPALIVE_LOG", keepalive_log))
-    # Written only when set, so an owner's AUTO_UPGRADE=0 survives a re-install.
+    # Written only when set, so an owner's AUTO_UPGRADE=0 or UNANSWERED_CLOSE_MIN survives a re-install.
     rows += (("AUTO_UPGRADE", auto_upgrade),) if auto_upgrade else ()
+    rows += (("UNANSWERED_CLOSE_MIN", unanswered_close_min),) if unanswered_close_min else ()
     return "".join(f"{k}={shlex.quote(v)}\n" for k, v in rows)
 
 
@@ -798,10 +799,11 @@ def _install(args) -> int:
     cron = str(Path(args.cron_dir).expanduser().resolve()) if args.cron_dir else ""
     keepalive_log = (str(Path(args.keepalive_log).expanduser().resolve())
                      if args.keepalive_log else "")
+    kept = _installed_config()
     config = render_config(args.mxid, task_dir.resolve(), result_dir.resolve(),
                            activity, sys.executable, state_dir.resolve(), instance,
                            reply_command, cron, keepalive_log,
-                           _installed_config().get("AUTO_UPGRADE", ""))
+                           kept.get("AUTO_UPGRADE", ""), kept.get("UNANSWERED_CLOSE_MIN", ""))
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
@@ -1529,10 +1531,14 @@ def _line_report(result_dir: Path, tid: str) -> str:
 
 def _commit_answer_locked(result_dir: Path, task_dir: Path, tid: str, root: Path, item: str,
                           result_file: Path, body: str,
-                          labels: "dict | None" = None) -> "tuple[bool, str]":
+                          labels: "dict | None" = None,
+                          unless_held: bool = False) -> "tuple[bool, str]":
     """reply's commit under the send lock: claim the task and queue the answer, which withdraws
     its hold line at the outbox's dispatch-time recheck. A failed publication releases the claim
-    and raises OSError, so a retry finds the task, and its line, as they were."""
+    and raises OSError, so a retry finds the task, and its line, as they were. `unless_held`
+    commits nothing for a held task; a hold that cannot be read raises OSError."""
+    if unless_held and task_hold.read_checked(result_dir, tid) is not None:
+        return False, "held"
     _prune_claims(result_dir, task_dir)
     if not _claim(result_dir, tid):
         return False, "none"
@@ -1595,6 +1601,41 @@ def _answer_labels(args, silent: bool) -> dict:
     return labels
 
 
+def _queue_answer(cfg: dict, found: tuple, result_file: Path, body: str, labels: dict,
+                  no_post: bool, unless_held: bool = False) -> "tuple | None":
+    """(committed, where, outbox root, item) once `body` is queued as the task's answer; None, after
+    printing why, when its outbox item cannot be told. Raises OSError when nothing was committed."""
+    result_dir, task_dir, tid, item, instance = found
+    item = _delivered_item(cfg, tid, instance, item)
+    if item is None:
+        return None
+    root = gateway_instance.outbox_root(result_dir, instance)
+    item = outbox.effective_item_id(root, item, no_post)
+    # One transaction with hold's commit and the drain's send: the answer is queued under the send
+    # lock, so the hold line is sent before it or withdrawn at its send, never after it.
+    with delivery_destination.send_lock(result_dir):
+        committed, where = _commit_answer_locked(result_dir, task_dir, tid, root, item,
+                                                 result_file, body, labels, unless_held)
+    return committed, where, root, item
+
+
+def close_unanswered(cfg: dict, result_file: Path, line: str) -> bool:
+    """Answer an open task with `line`, tagging its sender, through reply's own commit. False when
+    it is answered, held (read under the send lock hold commits under), or cannot be committed now."""
+    found = _wake_item(cfg, result_file)
+    if found is None:
+        return False
+    result_dir, task_dir, tid, _item, instance = found
+    sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
+    body = (f"{sender} " if valid_mxid(sender) else "") + line + "\n"
+    try:
+        queued = _queue_answer(cfg, found, result_file, body, {}, False, unless_held=True)
+    except (OSError, ValueError) as e:
+        print(f"{tid}: not closed ({diagnostics.describe(e)}); tried again next run", file=sys.stderr)
+        return False
+    return bool(queued and queued[0])
+
+
 def _answer(args, read_body, silent: bool) -> int:
     cfg = _installed_config()
     result_file = Path(args.result_file).expanduser()
@@ -1610,18 +1651,13 @@ def _answer(args, read_body, silent: bool) -> int:
         print(f"error: {why}", file=sys.stderr)
         return 2
     labels = _answer_labels(args, silent)
-    item = _delivered_item(cfg, tid, instance, item)
-    if item is None:
-        return 2
     done = "settled" if silent else "posted"
-    root = gateway_instance.outbox_root(result_dir, instance)
-    item = outbox.effective_item_id(root, item, silent or bool(getattr(args, "no_send", False)))
-    # One transaction with hold's commit and the drain's send: the answer is queued under the send
-    # lock, so the hold line is sent before it or withdrawn at its send, never after it.
     try:
-        with delivery_destination.send_lock(result_dir):
-            committed, where = _commit_answer_locked(result_dir, task_dir, tid, root, item,
-                                                     result_file, body, labels)
+        queued = _queue_answer(cfg, found, result_file, body, labels,
+                               silent or bool(getattr(args, "no_send", False)))
+        if queued is None:
+            return 2
+        committed, where, root, item = queued
     except OSError as e:  # SendLockUnavailable included: every step taken was undone
         print(f"error: the answer was not committed ({diagnostics.describe(e)}); nothing "
               f"written and its hold line left as it was, run {'no-reply' if silent else 'reply'} "

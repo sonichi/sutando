@@ -5385,6 +5385,84 @@ class Reply(Base):
         self.assertRegex(self.result_file.read_text(), r"^reply \d$")
 
 
+class CloseUnanswered(Base):
+    """With UNANSWERED_CLOSE_MIN opted in, keepawake answers a task nobody answered or held within
+    the bound, so the asker hears it was not answered instead of the broker dropping it."""
+    BOUND = 45
+    OLD, FRESH, HELD, OWN = ("task-1784700000001", "task-1784700000002",
+                             "task-1784700000003", "task-1784700000004")
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()
+        self.cfg = {"AGENT_MXID": AGENT, "TASK_DIR": str(self.tasks),
+                    "RESULT_DIR": str(self.results), "STATE_DIR": str(self.home / "state"),
+                    "UNANSWERED_CLOSE_MIN": str(self.BOUND)}
+        old = self.now - (self.BOUND + 1) * 60
+        self.add_task(self.OLD, "$old", mtime=old)
+        self.add_task(self.FRESH, "$fresh", mtime=self.now - 600)
+        self.add_task(self.HELD, "$held", mtime=old)
+        task_hold.place(self.results, self.HELD)
+        self.add_task(self.OWN, "$own", sender=AGENT, mtime=old)
+
+    def close(self, cfg=None):
+        with mock.patch.object(outbox, "_activity_completed", return_value=None):
+            return keepalive.close_unanswered(cfg or self.cfg, self.now)
+
+    def test_only_the_old_unheld_task_of_another_sender_is_answered(self):
+        self.assertEqual(self.close(), 1)
+        self.assertEqual((self.results / f"{self.OLD}.txt").read_text(),
+                         f"@bob:ag2.space {keepalive.CLOSE_LINE}\n")
+        for tid in (self.FRESH, self.HELD, self.OWN):
+            self.assertFalse((self.results / f"{tid}.txt").exists(), tid)
+
+    def test_an_answered_task_is_left_alone_and_a_worker_reply_after_the_close_is_refused(self):
+        self.assertEqual(self.close(), 1)
+        self.assertEqual(self.close(), 0)
+        result_file = self.results / f"{self.OLD}.txt"
+        env = py_env(self.home)
+        env.update(AGENT_CONNECT_RESULT_DIR=str(self.results), AGENT_CONNECT_TASK_DIR=str(self.tasks),
+                   AGENT_CONNECT_STATE_DIR=str(self.home / "state"))
+        r = run_main(hatch_cli.main, ["reply", str(result_file), "--body", "late"], env)
+        self.assertEqual(r.returncode, hatch_cli.REPLY_NOT_POSTED, r.stderr)
+        self.assertIn(keepalive.CLOSE_LINE, result_file.read_text())
+
+    def test_off_unless_the_config_opts_in(self):
+        unset = {k: v for k, v in self.cfg.items() if k != "UNANSWERED_CLOSE_MIN"}
+        self.assertEqual(keepalive.close_after_s(unset), 0)
+        self.assertEqual(self.close(unset), 0)
+        self.assertEqual(self.close(dict(self.cfg, UNANSWERED_CLOSE_MIN="0")), 0)
+        self.assertEqual(keepalive.close_after_s(dict(self.cfg, UNANSWERED_CLOSE_MIN="junk")), 0)
+        self.assertFalse(list(self.results.glob("task-*.txt")))
+        self.assertEqual(self.close(dict(self.cfg, UNANSWERED_CLOSE_MIN="5")), 2)
+
+    def test_a_hold_committed_after_the_snapshot_is_not_closed(self):
+        """The worker parks the task between the sweep's snapshot and the close's commit: the
+        close re-reads the hold under the send lock and leaves the task for the owner's go."""
+        real = hatch_cli._delivered_item
+
+        def hold_then_resolve(cfg, tid, instance, item):
+            task_hold.place(self.results, tid)
+            return real(cfg, tid, instance, item)
+
+        with mock.patch.object(hatch_cli, "_delivered_item", side_effect=hold_then_resolve):
+            self.assertEqual(self.close(), 0)
+        self.assertFalse((self.results / f"{self.OLD}.txt").exists())
+        self.assertIsNotNone(task_hold.read(self.results, self.OLD))
+
+    def test_a_hold_that_cannot_be_read_closes_nothing(self):
+        with mock.patch.object(task_hold, "read_checked", side_effect=OSError("unreadable")):
+            self.assertEqual(self.close(), 0)
+        self.assertFalse((self.results / f"{self.OLD}.txt").exists())
+
+    def test_install_keeps_the_owners_bound(self):
+        self.assertIn("UNANSWERED_CLOSE_MIN=10\n", hatch_cli.render_config(
+            AGENT, self.tasks, self.results, self.home / "a", "python3", self.home / "state",
+            unanswered_close_min="10"))
+        self.assertNotIn("UNANSWERED_CLOSE_MIN", hatch_cli.render_config(
+            AGENT, self.tasks, self.results, self.home / "a", "python3", self.home / "state"))
+
+
 class ReplyWithoutAnswering(Base):
     """reply binds to its result_file alone; an older prompt's --answering is ignored."""
     ROOM, DM = "task-1784700000001", "task-1784700000002"
