@@ -956,10 +956,11 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     # Held across the probe and the restart, so an upgrade cannot start in between.
     with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
         if free:
-            # A dead upgrade is settled first: a restart must never run its unverified target.
-            settled, blocked = _settle_upgrade(cfg, now)
-            # Nor one another install's unsettled attempt left in the shared environment.
-            fence = None if blocked else self_upgrade.env_hold(_state_dir(cfg))
+            # First another install's unsettled attempt: settling may restart or roll back.
+            fence = self_upgrade.env_hold(_state_dir(cfg))
+            # A dead upgrade is settled next: a restart must never run its unverified target.
+            settled, blocked = (None, self_upgrade.recovery_blocked(_state_dir(cfg))) if fence \
+                else _settle_upgrade(cfg, now)
         if free and not blocked and not fence:
             up, restarted, rc, reason = _keep_listener(cfg, now)
         else:

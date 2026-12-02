@@ -3041,9 +3041,49 @@ class Upgrade(Base):
         self.crash_at_install(self.cfg)
         self_upgrade.env_record_path().write_text("not json")
         before = self.inventory()
-        self.assertEqual(self.settle(time.time() + 1), "0.6.0:env-unknown")
+        self.assertEqual(self.settle(time.time() + 1), "env-held", "the unreadable record holds first")
+        with self_upgrade.upgrade_lock(self.state), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self_upgrade.settle_attempt(self.cfg, self.state, time.time() + 1),
+                             "0.6.0:env-unknown", "settled directly, it still restores nothing")
         self.assertEqual(self.inventory(), before, "nothing restored")
         self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["phase"], "installing")
+
+    def test_this_installs_settle_waits_while_a_siblings_attempt_is_unsettled(self):
+        cfg_a, _ = self.other_install()
+        self.crash_at_install(cfg_a)  # the sibling dies mid-install: unverified shared files
+        self.site.install("0.5.4")
+        log = self.home / "log"
+        for phase in ("quiesced", "installing"):  # settling would restart, or roll back
+            with self.subTest(phase=phase):
+                self_upgrade.save_state(self.state, {"attempted": {}})
+                self_upgrade._attempt(self.state, "0.6.0")
+                self_upgrade._phase(self.state, "0.6.0", phase, manager="detached")
+                journal = self_upgrade.state_path(self.state).read_text()
+                self.events.clear()
+                with mock.patch.object(keepalive, "listener_up", return_value=False), \
+                        mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
+                        mock.patch.object(self_upgrade, "restore") as restore, \
+                        mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
+                        mock.patch.object(self_upgrade, "_run", self.fake()), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc = keepalive.keepawake(self.cfg, log, now=time.time() + 3600)
+                    self.assertEqual(self_upgrade.maybe_start(self.cfg, None, "0.5.4", time.time() + 3600),
+                                     "env-held")
+                self.assertEqual(rc, 1)
+                restart.assert_not_called()
+                restore.assert_not_called()
+                self.assertEqual(self.events, [], "no stop, start or install")
+                self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal, "left unsettled")
+                self.assertIn("upgrade=env-held", log.read_text().splitlines()[-1])
+
+    def test_a_hold_that_appears_between_the_settle_and_the_start_still_holds(self):
+        # The decision runs outside the lock, so the start re-checks the hold under it.
+        with mock.patch.object(self_upgrade, "env_hold", side_effect=[None, "a sibling began"]):
+            got, spawn = self.start(self.setup())
+        self.assertEqual(got, "env-held")
+        spawn.assert_not_called()
+        self.assertIn("upgrade: env-held: a sibling began", self.err)
+        self.assertFalse(self_upgrade.state_path(self.state).exists(), "nothing recorded")
 
     def test_a_single_install_crash_is_restored_as_before(self):
         self.crash_at_install(self.cfg)

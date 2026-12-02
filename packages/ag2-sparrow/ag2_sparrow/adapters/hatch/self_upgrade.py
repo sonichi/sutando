@@ -1003,8 +1003,13 @@ def maybe_start(cfg: dict, setup: "dict | None", installed: str = __version__,
     decision for the keepawake line; None only when there is no served setup."""
     now = time.time() if now is None else now
     state_dir = _keepalive._state_dir(cfg)
-    # Before any decision: an interrupted upgrade must be settled even if its target is current.
+    # Before any decision: an interrupted upgrade must be settled even if its target is current,
+    # but not while another install's is unsettled: settling may restart or roll back.
     with upgrade_lock(state_dir) as held:
+        waiting = env_hold(state_dir) if held else None
+        if waiting:
+            print(f"upgrade: env-held: {waiting}", file=sys.stderr)
+            return "env-held"
         settled = settle_attempt(cfg, state_dir, now) if held else None
     if settled:
         return settled

@@ -917,8 +917,8 @@ changing its files (which install, its target and its snapshot) and the last ver
 there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
 attempt is unsettled, and a crashed attempt is never restored over a newer version another
 install verified after it began: it is settled as `superseded`, nothing restored.
-While another install's attempt is unsettled, keepawake restarts no listener (`reason=upgrade-held`)
-and `install` starts none. `uninstall --keepalive` removes the keepawake that settles an install's
+While another install's attempt is unsettled, keepawake settles nothing of its own (settling can
+restart or roll back) and restarts no listener (`reason=upgrade-held`), and `install` starts none. `uninstall --keepalive` removes the keepawake that settles an install's
 attempt, so it clears that install's in-flight entry from the record, restoring nothing, but only
 once the environment is verified: the attempt settled, or the installed files verify against
 their RECORD. Otherwise it keeps the hold and prints how to clear it: `pip install
