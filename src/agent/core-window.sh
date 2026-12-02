@@ -2,6 +2,18 @@
 # Core-window policy shared by the runtime launchers: a restart or heal replaces only the
 # core's own window, so sibling windows in the session (gateway lanes, monitor) keep running.
 
+# sutando_unwrap_routed_cmd <pane start command>: a Claude core started under src/claude_routing.sh's
+# `sh -c` wrapper (session-launch.sh CLAUDE_ROUTE_PREFIX) is the command after that script; any other
+# command line is printed as it is. Without this the core read as `sh`, and a restart left it running.
+sutando_unwrap_routed_cmd() {
+  local cmd="$1"
+  case "$cmd" in
+    "sh -c "*claude_unset_local_proxy*"/claude_routing.sh"*)
+      cmd="${cmd#*/claude_routing.sh}"; cmd="${cmd#\"}"; cmd="${cmd# }" ;;
+  esac
+  printf '%s\n' "$cmd"
+}
+
 # sutando_core_window_ids <socket> <session> <live|all> <cli>...: ids of windows whose pane
 # was started as one of the named CLIs (`live`: still running). Fails when panes are unreadable.
 sutando_core_window_ids() {
@@ -13,6 +25,7 @@ sutando_core_window_ids() {
     | while IFS= read -r row; do
         wid="${row%% *}"; row="${row#* }"; dead="${row%% *}"; cmd="${row#* }"
         [ "$mode" = all ] || [ "$dead" = 0 ] || continue
+        cmd="$(sutando_unwrap_routed_cmd "$cmd")"
         # tmux quotes a word that holds a space. A quoted word that is a file on this machine is the
         # executable (a CLI under "Application Support"); any other is a command line, read by its first word.
         case "$cmd" in
@@ -45,7 +58,12 @@ sutando_unidentified_live_windows() {
   printf '%s\n' "$rows" \
     | while IFS='|' read -r wid dead name cmd; do
         [ "$dead" = 0 ] || continue
-        cmd="${cmd#\"}"; cmd="${cmd%%\"*}"; cmd="${cmd%% *}"
+        cmd="$(sutando_unwrap_routed_cmd "$cmd")"
+        # As sutando_core_window_ids reads it: a quoted word that is a file here is the executable.
+        case "$cmd" in
+          \"*) cmd="${cmd#\"}"; cmd="${cmd%%\"*}"; [ -f "$cmd" ] || cmd="${cmd%% *}" ;;
+          *) cmd="${cmd%% *}" ;;
+        esac
         # A sibling's name is creator-assigned, so a core CLI under that name still counts.
         case "$name:${cmd##*/}" in gateway:claude|gateway:codex|gateway-*:claude|gateway-*:codex|monitor:claude|monitor:codex) ;;
           gateway:*|gateway-*:*|monitor:*) continue ;; esac
