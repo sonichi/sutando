@@ -70,10 +70,10 @@ TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 REFRESH_TIMEOUT_S = 15
 FRESH_FOR_MS = 5 * 60 * 1000
-EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add another account\" to sign "
+EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add account\" to sign "
            "{label} in again.")
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
-             "Try again in a moment, or tap \"Add another account\" to sign {label} in again.")
+             "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
 
 
 class KeychainError(Exception):

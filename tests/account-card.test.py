@@ -2862,7 +2862,7 @@ class SelfRunClaudeHealth(SelfRunBase):
             ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
         self.assertFalse(ok)
         self.assertEqual(words, "alice@example.com · Acme's saved sign-in has expired, so I kept the account in use. "
-                                "Tap \"Add another account\" to sign alice@example.com · Acme in again.")
+                                "Tap \"Add account\" to sign alice@example.com · Acme in again.")
         self.assertEqual([p["refresh_token"] for p in self.token_posts], [SECRET_A + "-r"])
         self.unchanged()
 
