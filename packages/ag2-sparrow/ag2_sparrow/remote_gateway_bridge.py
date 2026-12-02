@@ -923,6 +923,8 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
+    except ReviewOwnerChanged:
+        return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed")
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
         # room_refused_sender buffers the body that _review_room_upgraded then reads.
         if not (isinstance(exc, urllib.error.HTTPError)
@@ -1068,6 +1070,15 @@ def _retry_held_drop_notices() -> None:
         _release_drop_notice(ledger, binding)
 
 
+def _hold_review(artifact: Path, verdict, why: str):
+    """Settle a review whose owner changed: it is sent nowhere and its record stays on disk."""
+    _log(f"withheld review {artifact.stem}: HELD, not sent to the agent's new owner: {why}; "
+         f"the record stays at {artifact}")
+    return verdict._replace(reason=(
+        f"{verdict.reason}; owner review {artifact.stem} held: the agent's owner changed; "
+        f"the record stays at {artifact}"))
+
+
 def _review_messages(record: dict) -> list[str]:
     rid = str(record.get("review_id") or "")
     context = record.get("context") or {}
@@ -1120,6 +1131,10 @@ def _review_buttons(review_id: str) -> dict:
     }
 
 
+class ReviewOwnerChanged(RuntimeError):
+    """The agent's owner is no longer the one a withheld review was first routed to."""
+
+
 def _route_withheld_review(path: Path) -> bool:
     record = _read_review_json(path)
     if not record:
@@ -1130,6 +1145,14 @@ def _route_withheld_review(path: Path) -> bool:
     owner = _gateway_owner()
     if not owner:
         raise RuntimeError("gateway returned no registered owner")
+    recorded = str(record.get("review_owner") or "")
+    if recorded and owner != recorded:
+        raise ReviewOwnerChanged("the agent's owner changed since the review was first routed")
+    if not recorded:  # recorded before any send, so every later send is bound to this owner
+        record["review_owner"] = owner
+        if not team_result_guard.update_record(path, record, expect=version):
+            raise RuntimeError("the review record changed while its owner was recorded")
+        version = team_result_guard.record_version(record)
     room = _owner_review_dm(owner)
     answer = None
     messages = _review_messages(record)
@@ -2065,6 +2088,8 @@ def _guarded_result_body(tid: str, body: str):
             if not _route_withheld_review(artifact):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
+        except ReviewOwnerChanged:
+            verdict = _hold_review(artifact, verdict, "the agent's owner changed before the review was sent")
         except urllib.error.HTTPError as exc:
             upgraded = not room_refused_sender(exc) and _review_room_upgraded(exc)
             if not (upgraded or room_refused_sender(exc)):
