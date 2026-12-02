@@ -1066,6 +1066,21 @@ def main() -> int:
         check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
               "a worker whose model is unknown sends no runtime_profile and no capability")
     _w1rtc._sutando_worker_model_pick = _w1pick
+    check(_w1pick("w1") is None, "a worker with no model pick has none")
+    (_w1dir / "model").write_text("claude-sonnet-5\n")
+    check(_w1pick("w1") == "claude-sonnet-5", "the owner's model pick for a worker is read from the pool's record")
+    (_w1dir / "model").unlink()
+    _lane_worker = _conn.lane_worker
+    try:
+        _conn.lane_worker = lambda inst, ws=None: None
+        check(_w1rtc._sutando_runtime_profile_reader() is None, "a lane of an unknown pool worker reads no profile")
+        def _lane_boom(inst, ws=None):
+            raise OSError("connections unreadable")
+        _conn.lane_worker = _lane_boom
+        check(_w1rtc._sutando_runtime_profile_reader() is None,
+              "an unreadable connection record turns the worker's profile off, never the lane")
+    finally:
+        _conn.lane_worker = _lane_worker
     _w1rtc._sutando_worker_has_own_folder = _own_folder
     _cfg = Path(tmp, "claude-core")
     with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):
