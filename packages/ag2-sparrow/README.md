@@ -917,10 +917,14 @@ changing its files (which install, its target and its snapshot) and the last ver
 there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
 attempt is unsettled, and a crashed attempt is never restored over a newer version another
 install verified after it began: it is settled as `superseded`, nothing restored.
-`uninstall --keepalive` removes the keepawake that settles an install's attempt, so it also
-clears that install's in-flight entry from the record (nothing is restored; it says when the
-files may be unverified, which `pip install --force-reinstall ag2-sparrow` fixes). A record
-that cannot be read holds every install's upgrades: once the installed files verify, remove it.
+While another install's attempt is unsettled, keepawake restarts no listener (`reason=upgrade-held`)
+and `install` starts none. `uninstall --keepalive` removes the keepawake that settles an install's
+attempt, so it clears that install's in-flight entry from the record, restoring nothing, but only
+once the environment is verified: the attempt settled, or the installed files verify against
+their RECORD. Otherwise it keeps the hold and prints how to clear it: `pip install
+--force-reinstall --no-deps ag2-sparrow==<version>`, deleting any file it names as unrecorded,
+then `uninstall --keepalive` again. A record that cannot be read holds every install's upgrades
+and settles no dead attempt: once the installed files verify, remove it.
 The other install's Sparrow keeps its old code until it restarts.
 
 A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE`

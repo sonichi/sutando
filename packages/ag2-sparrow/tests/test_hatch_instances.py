@@ -509,7 +509,15 @@ class Instances(ha.Base):
         record.parent.mkdir(parents=True, exist_ok=True)
         record.write_text(json.dumps({"inflight": {"state_dir": str(dev_state), "target": "9.9.9",
                                                    "from": "1.0.0", "at": 1.0}}))
-        r = self.cli("--instance", "dev", "uninstall", "--keepalive")
+        with mock.patch.object(self_upgrade, "verify_installed", return_value=["changed x"]):
+            r = self.cli("--instance", "dev", "uninstall", "--keepalive")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: kept: this install's in-flight upgrade to 9.9.9 (unknown) still holds", r.stderr)
+        self.assertIn("--force-reinstall --no-deps ag2-sparrow", r.stderr)
+        self.assertIn("then ag2-sparrow-hatch --instance dev uninstall --keepalive: it clears the hold", r.stderr)
+        self.assertIn("inflight", json.loads(record.read_text()))
+        with mock.patch.object(self_upgrade, "verify_installed", return_value=[]):
+            r = self.cli("--instance", "dev", "uninstall", "--keepalive")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("cleared: this install's in-flight upgrade to 9.9.9 (unknown)", r.stdout)
         self.assertEqual(json.loads(record.read_text()), {})

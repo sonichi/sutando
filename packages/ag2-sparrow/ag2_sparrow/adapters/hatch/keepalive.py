@@ -56,7 +56,11 @@ NO_HEALTH_COMMAND, UNKNOWN_ENV = "no-health-command", "unknown-env"
 OLD_DRAIN = "drain-predates-send-lock"
 # How long a live drain may go without its lane record before it counts as an older drain.
 LANE_GRACE_S = 120
+# Another install's upgrade of this Python environment is unsettled: nothing is restarted.
+UPGRADE_HELD = "upgrade-held"
 REASON_HINTS = {
+    UPGRADE_HELD: "another install's ag2-sparrow upgrade of this Python environment is not settled, "
+                  "so its files are unverified and Sparrow is not restarted until it settles",
     HOOK_NOT_RUNNING: f"the hook has not run in the last {HOOK_STALE_S // 60} minutes; see "
                       "the hook run line above",
     TASK_NOT_PICKED_UP: f"an s.space task has been open over {TASK_PICKUP_S // 60} minutes: "
@@ -948,13 +952,15 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
 def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     from . import self_upgrade
     now = time.time() if now is None else now
-    settled, blocked = None, None
+    settled, blocked, fence = None, None, None
     # Held across the probe and the restart, so an upgrade cannot start in between.
     with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
         if free:
             # A dead upgrade is settled first: a restart must never run its unverified target.
             settled, blocked = _settle_upgrade(cfg, now)
-        if free and not blocked:
+            # Nor one another install's unsettled attempt left in the shared environment.
+            fence = None if blocked else self_upgrade.env_hold(_state_dir(cfg))
+        if free and not blocked and not fence:
             up, restarted, rc, reason = _keep_listener(cfg, now)
         else:
             up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
@@ -965,7 +971,11 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
         rc, reason = 1, UPGRADE_FAILED
         print(f"error: Sparrow is not restarted: {blocked}; run ag2-sparrow-hatch install to "
               "put a verified version back", file=sys.stderr)
-    upgrade = _served_setup(cfg, settled, blocked) if free else "running"
+    elif fence:
+        rc, reason = 1, UPGRADE_HELD
+        print(f"error: Sparrow is not restarted: {fence}", file=sys.stderr)
+    upgrade = _served_setup(cfg, settled, blocked) if free and not fence else (
+        "running" if not free else "env-held")
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
         + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "")
     _log_line(log, line)

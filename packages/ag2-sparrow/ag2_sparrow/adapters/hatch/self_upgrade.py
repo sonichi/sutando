@@ -59,6 +59,7 @@ import importlib.metadata
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -449,8 +450,10 @@ def env_hold(state_dir: Path) -> "str | None":
 
 def release_inflight(state_dir: Path) -> "tuple[int, str]":
     """For uninstall, which removes the keepawake that would settle it: clear this install's
-    in-flight entry from the environment's record, under the lock, restoring nothing, so other
-    installs are no longer held by it. (0, what was done or ''), or (1, why nothing was)."""
+    in-flight entry from the environment's record, under the lock and restoring nothing, once
+    the environment is verified: its attempt settled with nothing held, or the installed files
+    verify against their RECORD. Else the entry keeps holding the other installs.
+    (0, what was done or ''), or (1, why nothing was and how to clear it)."""
     own = str(Path(state_dir).resolve())
     try:
         if (load_env_record().get("inflight") or {}).get("state_dir") != own:
@@ -465,18 +468,30 @@ def release_inflight(state_dir: Path) -> "tuple[int, str]":
         inflight = record.get("inflight") or {}
         if inflight.get("state_dir") != own:
             return 0, ""
+        target = inflight.get("target")
         try:
-            tried = load_state(state_dir)["attempted"].get(inflight.get("target")) or {}
+            tried = load_state(state_dir)["attempted"].get(target) or {}
         except JournalError:
             tried = {}
+        phase = tried.get("phase") or tried.get("outcome") or "unknown"
+        settled = tried.get("outcome") not in (None, "started") and recovery_blocked(state_dir) is None
+        problems = [] if settled else verify_installed(_distribution())
+        if problems:
+            version = _metadata_version()
+            again = _cli.command_line(_cli.REPLY_COMMAND, "uninstall", "--keepalive")
+            reinstall = shlex.join([sys.executable, "-m", "pip", "install", "--force-reinstall",
+                                    "--no-deps", f"{PACKAGE}=={version}" if version else PACKAGE])
+            return 1, (f"kept: this install's in-flight upgrade to {target} ({phase}) still holds the "
+                       f"other installs on {env_record_path()}, because the installed files do not "
+                       f"verify ({'; '.join(problems[:3])}{' ...' if len(problems) > 3 else ''}). "
+                       f"Run {reinstall}, delete any file named unrecorded above (pip leaves those), "
+                       f"then {again}: it clears the hold once they verify")
         record.pop("inflight")
         _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
-    phase = tried.get("phase") or tried.get("outcome") or "unknown"
-    unverified = phase in MUTATING_PHASES or recovery_blocked(state_dir)
-    return 0, (f"cleared: this install's in-flight upgrade to {inflight.get('target')} ({phase}) from "
-               f"{env_record_path()}, so other installs are no longer held by it; nothing was restored"
-               + (". Its files may be unverified: reinstall ag2-sparrow with pip --force-reinstall"
-                  if unverified else "") + f"; its journal is kept in {state_path(state_dir)}")
+    why = "its attempt settled" if settled else "the installed files verify against their RECORD"
+    return 0, (f"cleared: this install's in-flight upgrade to {target} ({phase}) from {env_record_path()} "
+               f"({why}), so other installs are no longer held by it; nothing was restored; its "
+               f"journal is kept in {state_path(state_dir)}")
 
 
 def _superseded_by(state_dir: Path, tried: dict, previous: str) -> "dict | None":
@@ -915,7 +930,13 @@ def verify_installed(dist) -> "list[str]":
 
 def release_hold(state_dir: Path) -> "str | None":
     """For the owner's install: lift a restore-failed hold once the installed files verify
-    against their RECORD (verify_installed). None when Sparrow may start, else why not."""
+    against their RECORD (verify_installed). None when Sparrow may start, else why not: also
+    while another install's attempt on this Python environment is unsettled (env_hold)."""
+    held = _release_own_hold(state_dir)
+    return held or env_hold(state_dir)
+
+
+def _release_own_hold(state_dir: Path) -> "str | None":
     with upgrade_lock(state_dir) as free:
         if not free:
             return "an upgrade is running"
@@ -1065,6 +1086,12 @@ def settle_attempt(cfg: dict, state_dir: Path, now: float) -> "str | None":
                       file=sys.stderr if not ok else sys.stdout)
             _env_settled(state_dir, target)
             return f"{target}:crashed"
+        try:
+            load_env_record()
+        except JournalError as e:
+            # Whether another install verified a newer version is unknown: restore nothing yet.
+            print(f"upgrade: {target}: not settled: {e}", file=sys.stderr)
+            return f"{target}:env-unknown"
         newer = _superseded_by(state_dir, tried, previous)
         if newer:
             # Another install verified a newer version since: its snapshot of `previous` is stale.
