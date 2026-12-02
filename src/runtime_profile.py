@@ -32,9 +32,9 @@ option's `token` is the runtime list's opaque row key, the id a recovery card's
 `switch_model:<token>` click names, so a client's switch reaches the executor's own allowlist.
 The literal wire examples are `contracts/runtime_profile.v1/heartbeat.*.json`.
 
-A pool worker's own lane sends `read_worker()` for the worker's own agent: its model (the owner's
-pick for it, else its Claude folder's), no switches, and the plan and account of the folder it
-signs in from. One on the core's folder carries `shared_with_core: true`: its plan, account and
+A pool worker's own lane sends `read_worker()` for the worker's own agent: the model and folder its
+current run was launched on (its launch record), no switches, and the plan and account of that
+folder while it is still signed in to the account the worker's quota is read for. One on the core's folder carries `shared_with_core: true`: its plan, account and
 usage are the core's, so it reports nothing of its own beyond its model.
 
     runtime_profile.py show     the block as the next heartbeat would send it
@@ -364,12 +364,10 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
 
 
 def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
-                  folder_of: Optional[Callable[[str], Optional[str]]] = None,
-                  pick: Optional[Callable[[str], Optional[str]]] = None,
                   now: Optional[float] = None) -> Optional[dict]:
-    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or an
-    unknown model. The adapter injects the pool's answers: `own_folder` (has a Claude folder of its
-    own), `folder_of` (that folder's path) and `pick` (the owner's model pick for it)."""
+    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run
+    whose launch record names no model. The model and folder are the ones its run was launched on;
+    the plan and identity only while the folder is still signed in to the account its quota is read for."""
     import claude_account
     import core_limit_hold
     import core_session_model
@@ -379,13 +377,18 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
     workspace = Path(workspace)
     at = time.time() if now is None else now
     before = quota_status.worker_account(workspace, worker, own_folder)
-    run, _account, runtime, shared = before
-    if run is None or runtime != "claude":
+    run, account, runtime, shared = before
+    seat = (quota_status.worker_run(workspace, worker) or {}).get("seat")
+    if run is None or runtime != "claude" or not seat:
         return None
-    folder = core_limit_hold.launch_config_dir() if shared else (folder_of(worker) if folder_of else None)
+    _launched, folder, value = core_limit_hold.seat_launch_run(workspace, seat, run)
+    if not value:
+        return None
+    folder = folder or (core_limit_hold.launch_config_dir() if shared else None)
     acct = core_limit_hold.oauth_account(folder) if folder else None
     digest = core_limit_hold.account_digest(acct)
-    value = (pick(worker) if pick else None) or (core_limit_hold.launch_model(workspace, folder) if folder else None)
+    if not account or digest != account:
+        acct = digest = None  # re-signed since launch, or unknown: not the account its quota is
     # A bare alias is versioned by the core session's report of the same family, else the account's last request.
     seen = core_session_model.observed(workspace)
     record = qa.read_quota_record(workspace, at)

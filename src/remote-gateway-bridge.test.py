@@ -1017,8 +1017,6 @@ def main() -> int:
     def _w1prof(beat):
         return beat.get("runtime_profile") if "runtime_profile.v1" in beat.get("capabilities", []) else None
 
-    _w1pick = _w1rtc._sutando_worker_model_pick
-    _w1rtc._sutando_worker_model_pick = lambda w: "claude-sonnet-5"
     _w1run("i1")
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
         "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
@@ -1052,24 +1050,22 @@ def main() -> int:
         _hbw = _w1beat()
         check(_w1pct(_hbw) == 90.0 and "quota_status.v1" in _hbw.get("capabilities", []),
               "a worker on the core's Claude folder sends the core's quota, its own account unread")
+        check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
+              "a run whose launch record names no model sends no runtime_profile and no capability")
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir(),
+                                    run="i2", model="claude-sonnet-5")
+        _hbw = _w1beat()
         _w1p = _w1prof(_hbw) or {}
         check(_w1p.get("model", {}).get("id") == "claude-sonnet-5" and _w1p.get("shared_with_core") is True
               and _w1p.get("switch_options") == [] and _w1p.get("workers") == [],
-              "a shared-folder worker's lane sends its own model as runtime_profile, marked shared with the core")
+              "a shared-folder worker's lane sends its launched model as runtime_profile, marked shared with the core")
         _w1rtc._sutando_worker_has_own_folder = lambda w: True
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2", model="claude-haiku-5")
         _hbw = _w1beat()
         _w1p = _w1prof(_hbw) or {}
-        check(_w1p.get("model", {}).get("id") == "claude-sonnet-5" and "shared_with_core" not in _w1p,
-              "an own-folder worker's profile is its own, never marked shared")
-        _w1rtc._sutando_worker_model_pick = lambda w: "not a model; rm"
-        _hbw = _w1beat()
-        check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
-              "a worker whose model is unknown sends no runtime_profile and no capability")
-    _w1rtc._sutando_worker_model_pick = _w1pick
-    check(_w1pick("w1") is None, "a worker with no model pick has none")
-    (_w1dir / "model").write_text("claude-sonnet-5\n")
-    check(_w1pick("w1") == "claude-sonnet-5", "the owner's model pick for a worker is read from the pool's record")
-    (_w1dir / "model").unlink()
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and "shared_with_core" not in _w1p,
+              "an own-folder worker's profile is its own launched model, never marked shared")
     _lane_worker = _conn.lane_worker
     try:
         _conn.lane_worker = lambda inst, ws=None: None

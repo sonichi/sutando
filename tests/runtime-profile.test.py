@@ -671,8 +671,11 @@ class SelfRunCore(unittest.TestCase):
 
 
 class PoolWorker(unittest.TestCase):
-    """A pool worker's own lane: its own model, no switches, and the plan and account of the folder it
-    signs in from; on the core's folder those are the core's and the block says so."""
+    """A pool worker's own lane: the model and folder its run was launched on, no switches, and that
+    folder's plan and account while it is still the account its quota is read for; on the core's
+    folder those are the core's and the block says so."""
+
+    SEAT = "sutando-worker-w1"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -700,17 +703,20 @@ class PoolWorker(unittest.TestCase):
     def run_record(self, run_id, runtime=None):
         base = self.ws / "state" / "workers" / "w1"
         (base / "current.json").write_text(json.dumps({"incarnation_id": run_id}))
-        run = {"incarnation_id": run_id, "tmux": {"session_name": "sutando-worker-w1"}, "ended_at": None}
+        run = {"incarnation_id": run_id, "tmux": {"session_name": self.SEAT}, "ended_at": None}
         if runtime:
             run["runtime"] = runtime
         (base / "incarnations.json").write_text(json.dumps({"incarnations": [run]}))
 
-    def read(self, pick=None):
-        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own,
-                              folder_of=lambda w: str(self.own) if self.has_own else None,
-                              pick=lambda w: pick)
+    def launched(self, folder, model, run="i1"):
+        core_limit_hold.record_launch_account(self.ws, core_limit_hold.account_fingerprint(str(folder)),
+                                              seat=self.SEAT, config_dir=str(folder), run=run, model=model)
+
+    def read(self):
+        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own)
 
     def test_a_worker_on_the_cores_folder_carries_the_cores_account_marked_shared(self):
+        self.launched(self.cfg, "opus")
         core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
         got = self.read()
         self.assertEqual(got["model"], {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "runtime": "claude"})
@@ -727,34 +733,53 @@ class PoolWorker(unittest.TestCase):
             return
         jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
 
-    def test_the_owners_pick_for_the_worker_names_its_model(self):
-        got = self.read(pick="claude-sonnet-5")
-        self.assertEqual(got["model"]["id"], "claude-sonnet-5")
-        self.assertIs(got["shared_with_core"], True)
-
-    def test_a_worker_on_its_own_folder_reports_its_own_account_unmarked(self):
+    def test_a_worker_on_its_own_folder_reports_its_own_launched_account_unmarked(self):
         self.has_own = True
-        got = self.read(pick="claude-sonnet-5")
+        self.launched(self.own, "claude-sonnet-5")
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-sonnet-5")
         self.assertNotIn("shared_with_core", got)
         self.assertEqual((got["plan"]["name"], got["identity"]), ("Claude Pro", {"email": "worker@example.com"}))
         self.assertEqual(got["plan"]["account"],
                          core_recovery_state.account_label(core_limit_hold.account_fingerprint(str(self.own))))
 
-    def test_no_run_a_codex_worker_or_an_unknown_model_sends_nothing(self):
+    def test_a_re_sign_or_a_new_pick_after_launch_never_renames_the_running_session(self):
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        self.account(self.own, "other@example.com", "Claude Team", model="haiku")
+        (self.ws / "state" / "workers" / "w1" / "model").write_text("claude-haiku-5\n")
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-sonnet-5", "the launched model, not the new pick or settings")
+        self.assertIsNone(got["plan"], "the folder now names another account: no plan, never the new one")
+        self.assertNotIn("identity", got)
+        self.assertNotIn("other@example.com", json.dumps(got))
+
+    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
+        core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
+        self.assertIsNone(self.read(), "a launch record without the model")
+        self.launched(self.cfg, "opus")
         self.assertIsNone(self.read(), "a bare alias with nothing to version it is unknown")
+        self.launched(self.cfg, "claude-opus-5-5", run="i0")
+        self.assertIsNone(self.read(), "another run's record never speaks for this one")
         self.run_record("i2", runtime="codex")
-        self.assertIsNone(self.read(pick="claude-opus-5-5"))
+        self.launched(self.cfg, "claude-opus-5-5", run="i2")
+        self.assertIsNone(self.read())
         (self.ws / "state" / "workers" / "w1" / "current.json").unlink()
-        self.assertIsNone(self.read(pick="claude-opus-5-5"))
+        self.assertIsNone(self.read())
 
     def test_a_run_that_changes_mid_read_sends_nothing_and_a_failure_never_raises(self):
-        def pick(_w):
+        self.launched(self.cfg, "claude-opus-5-5")
+        real = core_limit_hold.seat_launch_run
+
+        def relaunched(*args):
+            out = real(*args)
             self.run_record("i9")
-            return "claude-opus-5-5"
-        got = rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False, folder_of=lambda w: None, pick=pick)
-        self.assertIsNone(got)
+            return out
+        with mock.patch.object(core_limit_hold, "seat_launch_run", relaunched):
+            self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
         boom = mock.Mock(side_effect=RuntimeError("x"))
-        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=boom, folder_of=boom, pick=boom))
+        with mock.patch.object(core_limit_hold, "seat_launch_run", boom):
+            self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
 
     def test_the_marker_is_exactly_true_or_absent(self):
         good = block("heartbeat.claude.json")
