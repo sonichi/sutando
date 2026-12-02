@@ -5882,7 +5882,8 @@ def _publish_owed_run(wire_tid: str, inflight: "set[str]") -> None:
         _log_backoff((run, "reserve-unread"), f"task {run}: its served task cannot be read now "
                      f"({diagnostics.describe(e)}) — not published yet, retried next beat")
         return
-    if not _write_task(task, run=run, rerun=rerun, woken=rec.get("wake_episode")):
+    if not _write_task(task, run=run, rerun=rerun, woken=rec.get("wake_episode"),
+                       intake_owner=_reserve_intake_owner(ref)):
         _log_backoff((run, "unpublished"), f"task {run}: its run is not published yet — retried next beat")
         return
     with _ATTEMPTS.transition(wire_tid) as t:
@@ -7095,7 +7096,8 @@ def _edit_ts(value) -> "int | None":
 
 
 def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
-                rerun: "str | None" = None, woken: "str | None" = None) -> "tuple[str, bool] | None":
+                rerun: "str | None" = None, woken: "str | None" = None,
+                intake_owner: "str | None" = None) -> "tuple[str, bool] | None":
     """Serialize a gateway task into tasks/task-<id>.txt (same schema as bridges).
     Returns (task id, durable) — `durable` says the queue write and its sidecar
     committed, which is what an ack may claim — or None when nothing was queued.
@@ -7132,6 +7134,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         task["room_question"], question_found = (_redacted_question(task["room_question"])
                                                  if TURN_CONTEXT else (None, ()))
         task[QUESTION_REDACTED] = list(question_found)
+    # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
+    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
+    # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
+    intake_owner = _intake_owner(sender_tier) if run is None else (intake_owner or "")
     if run is not None:
         tid = run                               # a run its generation's ack owed a publication
         task = {**task, "id": tid}
@@ -7142,7 +7148,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     elif _ATTEMPTS is not None:
         # Decided before any local shortcut: running a wake without its answer, or closing it as a
         # redelivery, would lose the answer.
-        served = _serve_attempt(broker_tid, tid, task, hold)
+        served = _serve_attempt(broker_tid, tid, task, hold, intake_owner)
         if served is None:
             return None
         tid, woken, held = served
@@ -7178,11 +7184,6 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         _log(f"{duplicate} ({tid})")
         return tid, durable
     TASKS_DIR.mkdir(parents=True, exist_ok=True)
-    # Promote only the exact broker boolean plus Team request; the legacy Guest
-    # wire tier keeps old nodes restricted and body text cannot opt itself in.
-    # One shared helper decides this — see _sender_tier_and_collaborator — so this
-    # write and every other tier read (vault, owner-activity) can never disagree.
-    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     edit_of = _edited_original(task)
     lines = []
     # Which instance took delivery (shared-room fan-out: each Sutando writes its own
@@ -7395,7 +7396,6 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         tmp.unlink(missing_ok=True)
         _log(f"media sidecar FAILED for {tid} — not queued, not acked")
         return None
-    intake_owner = _intake_owner(sender_tier)
     if hold:
         staged = _hold_staged(tid, tmp, task_text, task, sender_tier)
         if staged:
@@ -7410,7 +7410,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     return tid, True
 
 
-def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tuple[str, str | None, bool] | None":
+def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool,
+                   intake_owner: str = "") -> "tuple[str, str | None, bool] | None":
     """In the task's transition: the local run this serve publishes under, the wake episode it
     opens, and whether it is held unpublished (a new lease for a run that may already execute);
     None, with the serve left unacked, when it is not run here or cannot be recorded. A run is
@@ -7426,7 +7427,7 @@ def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tupl
                 rec = t.rec
                 if (isinstance(rec, dict) and episode and rec.get("wake_episode") == episode
                         and rec.get("run") and rec.get("lease_id") != lease):
-                    return _hold_reserve(t, first, task, lease)   # the same episode under a new lease
+                    return _hold_reserve(t, first, task, lease, intake_owner)   # the same episode under a new lease
                 if _earlier_run_settling(t, first, episode):
                     _log_backoff((first, "wake-settling"), f"wake for {first}: its earlier run is still "
                                  "settling here — left unacked until the broker serves it again")
@@ -7456,7 +7457,7 @@ def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tupl
                 return None
             rec = t.rec
             if isinstance(rec, dict) and rec.get("run") and rec.get("lease_id") != lease:
-                return _hold_reserve(t, first, task, lease)   # never rebound to the earlier run
+                return _hold_reserve(t, first, task, lease, intake_owner)   # never rebound to the earlier run
             tid = _serve_run(t, first)
             if tid is None:
                 _log_backoff((first, "unrecorded"), f"task {first}: its attempt could not be recorded "
@@ -7531,7 +7532,8 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     return out, sorted(found)
 
 
-def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict) -> "dict | None":
+def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
+                  intake_owner: str = "") -> "dict | None":
     """Save one held serve as an immutable envelope owned by (task, candidate run, lease); the
     reference the ledger keeps for it, or None when it could not be saved or a different one holds
     its name. The same lease is the same serve: a copy already there is kept."""
@@ -7551,7 +7553,8 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict) -> "
         body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
         digest = _digest(body)
         text = json.dumps({"format": _RESERVE_FORMAT, "owner": {"task": wire_tid, "candidate_run": run, "lease": lease},
-                           "sha256": digest, "cleaned": cleaned, "task": body}, sort_keys=True)
+                           "sha256": digest, "cleaned": cleaned, "task": body,
+                           "intake_owner": intake_owner}, sort_keys=True)
         if task_attempts.write_if_absent(path, text, mode=0o600) is None:
             return kept()
     except (OSError, ValueError, _ReserveLost) as e:
@@ -7559,6 +7562,19 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict) -> "
                      f"({diagnostics.describe(e)})")
         return None
     return {"id": rid, "run": run, "lease": lease, "sha256": digest}
+
+
+def _reserve_intake_owner(ref) -> str:
+    """The agent's owner verified when a saved serve was accepted; "" for a legacy or unreadable copy,
+    whose result is then held."""
+    if not (isinstance(ref, dict) and type(ref.get("id")) is str and _RESERVE_ID_RE.fullmatch(ref["id"])):
+        return ""
+    try:
+        env = json.loads((_reserve_dir() / f"{ref['id']}.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    owner = env.get("intake_owner") if isinstance(env, dict) else None
+    return owner if isinstance(owner, str) else ""
 
 
 def _digest(body: dict) -> str:
@@ -7615,23 +7631,24 @@ def _drop_reserve(wire_tid: str, ref) -> None:
                             f"task {wire_tid}: the removal of its saved serve")
 
 
-def _same_held_copy(t, pending: dict, lease: "str | None", task: dict) -> bool:
+def _same_held_copy(t, pending: dict, lease: "str | None", task: dict, intake_owner: str = "") -> bool:
     """Whether the held serve's saved copy is this serve's, made again when it is gone. A v1- copy an
     earlier bridge saved is kept while it reads as this serve's; a lost one is replaced redacted."""
     ref, run = pending["reserve"], pending["run"]
     if not (isinstance(ref, dict) and str(ref.get("id", "")).startswith("v1-")):
-        return _save_reserve(t.wire, run, lease, task) == ref
+        return _save_reserve(t.wire, run, lease, task, intake_owner=intake_owner) == ref
     try:
         _read_reserve(t.wire, ref, run, lease)
         return True
     except _ReserveLost:
-        new = _save_reserve(t.wire, run, lease, task)
+        new = _save_reserve(t.wire, run, lease, task, intake_owner=intake_owner)
         return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
     except OSError:
         return False
 
 
-def _hold_reserve(t, first: str, task: dict, lease: "str | None") -> "tuple[str, None, bool] | None":
+def _hold_reserve(t, first: str, task: dict, lease: "str | None",
+                  intake_owner: str = "") -> "tuple[str, None, bool] | None":
     """A new lease for a run that may already be executing: the run keeps its generation and nothing
     is published. The serve, with a run allocated for it, waits for its ack to name the generation:
     the same one rotates the lease onto the run, a newer one replaces the run."""
@@ -7639,7 +7656,7 @@ def _hold_reserve(t, first: str, task: dict, lease: "str | None") -> "tuple[str,
     pending = rec.get("pending_serve") if isinstance(rec.get("pending_serve"), dict) else {}
     if pending.get("lease") == lease and pending.get("run"):
         # The same held serve, delivered again: its saved copy is checked, or made again, first.
-        if "reserve" not in pending or _same_held_copy(t, pending, lease, task):
+        if "reserve" not in pending or _same_held_copy(t, pending, lease, task, intake_owner):
             return rec["run"], None, True
         _log_backoff((first, "unrecorded"), f"task {first}: its held serve's saved copy is not this serve "
                      "— left unacked for a re-serve")
@@ -7650,7 +7667,7 @@ def _hold_reserve(t, first: str, task: dict, lease: "str | None") -> "tuple[str,
         _log_backoff((first, "unrecorded"), f"task {first}: its re-serve could not be recorded "
                      "— left unacked for a re-serve")
         return None
-    ref = _save_reserve(t.wire, cand, lease, task)
+    ref = _save_reserve(t.wire, cand, lease, task, intake_owner=intake_owner)
     if ref is None or not t.hold_serve(lease, cand, task_attempts.serve_context(task)["source_event_id"],
                                        _wake_episode_of(task), reserve=ref):
         _log_backoff((first, "unrecorded"), f"task {first}: its re-serve could not be recorded "

@@ -6,6 +6,7 @@ A pending record with no owner (an older build's) is held, never bound to the cu
 
 Run: python3 tests/withheld-review-owner-bound.test.py
 """
+import inspect
 import io
 import json
 import pathlib
@@ -311,6 +312,46 @@ with tempfile.TemporaryDirectory() as td:
                   f"e) no owner verified when the task was accepted: held, nothing sent ({sent}, {got})")
 
             check(m._intake_owner("owner") == "", "e) an owner-tier task needs no intake owner lookup")
+
+            # --- (f) a generation saved for later publication: only the owner verified when it was
+            # accepted counts, never one looked up when it is published
+            def publish_saved(run, stored):
+                task = {"id": "task-saved", "task": "hello", "source": "ag2space",
+                        "channel_id": "!shared:ag2.space", "access_tier": "team"}
+                kw = {"intake_owner": stored} if "intake_owner" in inspect.signature(m._write_task).parameters else {}
+                done = m._write_task(task, run=run, **kw)
+                path = root / "results" / f"{run}.txt"
+                path.write_text(BODY, encoding="utf-8")
+                return done, path
+
+            for label, stored, at_publish, flows in (("accepted as A, relinked to B, then published", OWNER,
+                                                      NEW_OWNER, False),
+                                                     ("no owner saved with it (a legacy record)", None, OWNER, False),
+                                                     ("the same owner throughout", OWNER, OWNER, True)):
+                run = f"task-saved-run-{len(label)}"
+                start(run)
+                refusing.clear()
+                (tasks / f"{run}.txt").unlink()
+                owner[0] = at_publish
+                done, path = publish_saved(run, stored)
+                logged.clear()
+                got = guard_queued(run, path)
+                if flows:
+                    check(done and got[0] == "[no-send]" and record_of(run).get("status") == "awaiting_owner",
+                          f"f) {label}: delivered for review ({got})")
+                else:
+                    check(done and not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or ""),
+                          f"f) {label}: held, nothing sent ({sent}, {got})")
+            owner[0] = OWNER
+            if hasattr(m, "_reserve_intake_owner"):
+                ref = m._save_reserve("task-saved-wire", "task-saved-wire.run-1", "lease-1",
+                                      {"id": "task-saved-wire", "task": "hello", "access_tier": "team"},
+                                      intake_owner=OWNER)
+                check(m._reserve_intake_owner(ref) == OWNER and m._reserve_intake_owner(None) == ""
+                      and m._reserve_intake_owner({"id": "v2-" + "0" * 32}) == "",
+                      "f) the saved generation carries its intake owner; a legacy or missing one reads empty")
+            else:
+                check(False, "f) the saved generation carries its intake owner")
             held_task = m._write_task({"id": "task-accepted-held", "task": "hello", "source": "ag2space",
                                        "channel_id": "!shared:ag2.space", "access_tier": "team"}, hold=True)
             check(held_task and "task-accepted-held" in m._ACCEPTED_TASKS,
