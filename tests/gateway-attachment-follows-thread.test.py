@@ -319,6 +319,12 @@ def main() -> int:
     check([m.get("thread_root") for m in h.media] == [ROOT],
           f"p) the upload follows the stored thread, got {[m.get('thread_root') for m in h.media]}")
 
+    # q) a stored payload that names no usable thread sends the file to the top level
+    for stored in ("not json", "[]", None, '{"thread_root": 5}', '{"thread_root": ""}'):
+        check(h.mod._payload_thread_root(stored) is None, f"q) {stored!r} names no thread")
+    check(h.mod._payload_thread_root(json.dumps({"thread_root": ROOT})) == ROOT,
+          "q) a stored root is the thread")
+
     print(f"\n{'FAIL' if FAILS else 'PASS'}: {len(FAILS)} failure(s)")
     return 1 if FAILS else 0
 
