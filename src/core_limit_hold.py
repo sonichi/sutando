@@ -1158,6 +1158,22 @@ def _quotes_seat(reply: dict, hold: dict, agent: Optional[str]) -> bool:
     return seat in str(reply.get("body") or "")
 
 
+def _taps_own_card(text: str, workspace: Path, hold: dict) -> bool:
+    """Whether, under the core's own hold, the message is the owner's tap on a live card this agent posted,
+    in its room, on words that card offered (the quota card's Retry): that card has no notice line to quote."""
+    if hold.get("seat"):
+        return False
+    try:
+        import agent_card
+        headers, said = agent_card.reply_words(text)
+        if not agent_card.click_tagged(headers):
+            return False
+        verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace))
+    except Exception:  # noqa: BLE001 - an unreadable tap never acts
+        return False
+    return verdict.verdict == agent_card.WORDS
+
+
 def _owner_action(path: Path, workspace: Path, hold: Optional[dict] = None,
                   sole: bool = True) -> Optional[tuple]:
     """("switch", model) or ("retry", None) for an owner's bare reply, else None.
@@ -1183,7 +1199,8 @@ def _owner_action(path: Path, workspace: Path, hold: Optional[dict] = None,
         agent = parsed.headers.get("receiving_instance")
         if reply is None and not sole:
             return None
-        if reply is not None and not (_quotes_notice(reply, hold, agent) or _quotes_seat(reply, hold, agent)):
+        if reply is not None and not (_quotes_notice(reply, hold, agent) or _quotes_seat(reply, hold, agent)
+                                      or _taps_own_card(text, workspace, hold)):
             return None
     body = reply_action_text(words)
     m = _SWITCH.match(body)

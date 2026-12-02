@@ -1198,6 +1198,10 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         headers, said = ac.reply_words(Path(args.task_file).read_text(encoding="utf-8"))
     except OSError as e:
         return _emit({"status": "refused", "why": f"the task file is unreadable ({type(e).__name__})"}, 2)
+    import card_tap_outcome
+    told = card_tap_outcome.owned_elsewhere(ws, Path(args.task_file).stem)
+    if told is not None:    # the task watcher already ran this tap: its outcome, never a second run
+        return _emit({"status": "say", "say": told})
     try:
         core = core if core is not None else _core(ws)
     except Exception:  # noqa: BLE001 - a card records its own lane; only one without it needs the core's owner

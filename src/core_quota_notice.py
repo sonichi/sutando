@@ -345,7 +345,8 @@ class QuotaNotice:
 
 
 def owner_waiting(workspace) -> list:
-    """Ids of the owner's messages waiting in the core's queue (`access_tier: owner`)."""
+    """Ids of the owner's messages waiting in the core's queue (`access_tier: owner`). A tap on a card
+    is not one: it answers that card, and a new card would replace the one tapped before the tap acts."""
     out = []
     try:
         import task_queue
@@ -353,18 +354,27 @@ def owner_waiting(workspace) -> list:
     except Exception:  # noqa: BLE001 - no queue read: nobody to card
         return out
     for p in files:
-        if is_owner_task(p):
+        if is_owner_task(p) and not is_card_tap(p):
             out.append(p.name[:-4] if p.name.endswith(".txt") else p.name)
     return out
 
 
-def is_owner_task(path) -> bool:
-    """The task's own header says the owner sent it."""
+def _header(path, name: str) -> str:
     try:
         with open(path, encoding="utf-8") as f:
             for _, line in zip(range(80), f):
-                if line.startswith("access_tier:"):
-                    return line.split(":", 1)[1].strip() == "owner"
+                if line.startswith(name + ":"):
+                    return line.split(":", 1)[1].strip()
     except OSError:
         pass
-    return False
+    return ""
+
+
+def is_owner_task(path) -> bool:
+    """The task's own header says the owner sent it."""
+    return _header(path, "access_tier") == "owner"
+
+
+def is_card_tap(path) -> bool:
+    """The task is a tap on a card's button (it carries a `card_click` header)."""
+    return bool(_header(path, "card_click"))
