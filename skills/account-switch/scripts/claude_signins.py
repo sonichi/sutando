@@ -61,7 +61,7 @@ TIMEOUT_S = 20
 # `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
 LINE_MAX = 4000
 _SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
-ADOPT = "Sessions move on their next request, within about a minute."
+ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
 CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, which stops its sessions from picking "
                      "up a switch, so I can't switch it here. Switch the account in Settings instead.")
@@ -136,7 +136,8 @@ def _index(ws: Path) -> dict:
     except (OSError, ValueError):
         return {}
     accounts = data.get("accounts") if isinstance(data, dict) else None
-    return {k: v for k, v in accounts.items()
+    # The label is re-read from the identity kept, so an entry saved before a label change reads as new ones do.
+    return {k: dict(v, label=label_of(v["account"])) for k, v in accounts.items()
             if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
             and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
 
@@ -159,9 +160,11 @@ def _locked(ws: Path):
 
 
 def label_of(acct: dict) -> str:
-    """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)."""
+    """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)
+    or with the personal one Anthropic names after the email."""
     ident = account_identity(acct) or {}
-    parts = [ident.get("email", ""), ident.get("organization", "")]
+    email, org = ident.get("email", ""), ident.get("organization", "")
+    parts = [email, "" if org == f"{email}'s Organization" else org]
     return SEP.join(p for p in parts if p) or "Claude account"
 
 
