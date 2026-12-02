@@ -445,7 +445,9 @@ pool worker's own lane sends its worker's block for the worker's own agent (`rea
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
 signed in to the account the worker's quota is read for; on the core's folder those are the core's
-and the block carries `shared_with_core: true`. A run whose record names no model sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+core's model list and session; one on its own account sends the alias by its family alone
+(`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run whose record names no model sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
 workers report their own model, and a core whose model is unknown sends no block at all. A
 Codex core's model counts only when its picker was read during the launch `core-runtime.json`
 records. A model alias with no row in the runtime's list is given its version by the quota

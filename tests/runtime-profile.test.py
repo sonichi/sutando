@@ -754,6 +754,36 @@ class PoolWorker(unittest.TestCase):
         self.assertNotIn("identity", got)
         self.assertNotIn("other@example.com", json.dumps(got))
 
+    def test_only_a_worker_on_the_cores_sign_in_borrows_the_cores_version_of_an_alias(self):
+        """The core's account runs Sonnet 5 as "sonnet"; a worker's own account may resolve it otherwise."""
+        runtime_models.record(self.ws, "claude", runtime_models.parse_picker(PICKER, "claude"))
+        core_session_model.record_statusline(self.ws, status_line("claude-sonnet-5", "Sonnet 5"), env=CORE_ENV,
+                                             now=self.now - 30)
+        self.launched(self.cfg, "sonnet")
+        self.assertEqual(self.read()["model"]["id"], "claude-sonnet-5", "shared: the core's version")
+        self.has_own = True
+        self.launched(self.own, "sonnet")
+        got = self.read()
+        self.assertEqual(got["model"], {"id": "sonnet", "display_name": "Claude Sonnet", "runtime": "claude"},
+                         "own account: the alias by its family, never the core's version")
+        self.assertNotIn("shared_with_core", got)
+        self.launched(self.own, "opus[1m]")
+        self.assertEqual(self.read()["model"]["id"], "opus[1m]")
+        self.launched(self.own, "claude-haiku-5")
+        self.assertEqual(self.read()["model"]["id"], "claude-haiku-5", "a launched full id is its own")
+        for bad in ("default", "gpt-5.5", "sonnet; rm"):
+            self.launched(self.own, bad)
+            self.assertIsNone(self.read(), bad)
+
+    def test_an_own_folder_worker_whose_quota_account_is_unknown_sends_no_plan_or_identity(self):
+        self.has_own = True
+        core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.own), run="i1",
+                                              model="claude-sonnet-5")
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-sonnet-5")
+        self.assertIsNone(got["plan"])
+        self.assertNotIn("identity", got)
+
     def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertIsNone(self.read(), "a launch record without the model")

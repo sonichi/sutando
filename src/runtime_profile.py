@@ -34,7 +34,9 @@ The literal wire examples are `contracts/runtime_profile.v1/heartbeat.*.json`.
 
 A pool worker's own lane sends `read_worker()` for the worker's own agent: the model and folder its
 current run was launched on (its launch record), no switches, and the plan and account of that
-folder while it is still signed in to the account the worker's quota is read for. One on the core's folder carries `shared_with_core: true`: its plan, account and
+folder while it is still signed in to the account the worker's quota is read for. Only a worker
+on the core's sign-in versions a bare alias from the core's list and session; one on its own
+account sends the alias by its family alone. One on the core's folder carries `shared_with_core: true`: its plan, account and
 usage are the core's, so it reports nothing of its own beyond its model.
 
     runtime_profile.py show     the block as the next heartbeat would send it
@@ -238,6 +240,15 @@ def _claude_untagged(value: Optional[str], rows: List[dict], quota_model: Option
     return None
 
 
+def alias_model(value: Optional[str]) -> Optional[dict]:
+    """A bare family alias ("sonnet", "opus[1m]") named by its family only, with no version."""
+    raw = value.strip() if isinstance(value, str) else ""
+    fam = _TAG.sub("", raw).lower()
+    if fam not in _FAMILIES or not _model_id(raw):
+        return None
+    return {"id": raw, "display_name": f"Claude {fam.capitalize()}", "runtime": "claude"}
+
+
 def codex_model(rows: List[dict]) -> Optional[dict]:
     """The picker's current row, named by its validated model id ("gpt-5.5" reads "GPT-5.5")."""
     row = next((r for r in rows if r.get("current")), None)
@@ -389,12 +400,15 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
     digest = core_limit_hold.account_digest(acct)
     if not account or digest != account:
         acct = digest = None  # re-signed since launch, or unknown: not the account its quota is
-    # A bare alias is versioned by the core session's report of the same family, else the account's last request.
-    seen = core_session_model.observed(workspace)
-    record = qa.read_quota_record(workspace, at)
-    hint = seen if seen and core_session_model.family(seen) == core_session_model.family(value) \
-        else qa.record_model(_own_record(record.payload if record else None, digest))
-    block = derive(runtime="claude", model=claude_model(value, runtime_models.entries(workspace, "claude"), hint),
+    if shared:  # the core's sign-in: its model list and its session's report version a bare alias
+        seen = core_session_model.observed(workspace)
+        record = qa.read_quota_record(workspace, at)
+        hint = seen if seen and core_session_model.family(seen) == core_session_model.family(value) \
+            else qa.record_model(_own_record(record.payload if record else None, digest))
+        model = claude_model(value, runtime_models.entries(workspace, "claude"), hint)
+    else:  # its own account: a full id as launched, a bare alias by its family alone
+        model = claude_model(value, [], None) or alias_model(value)
+    block = derive(runtime="claude", model=model,
                    offered=[], plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest,
                    now=at, signed_in=claude_account.account_identity(acct), shared_with_core=shared)
     return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
