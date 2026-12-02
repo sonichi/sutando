@@ -844,6 +844,37 @@ never retried; a network failure or any 5xx defers the whole result, and the
 retry re-offers the same id, ordinal and bytes so the server can resume rather
 than store a second copy.
 
+**A file follows its reply into a thread (`thread_root`, optional).** The room-scoped
+upload adds `"thread_root": "<event id>"` when the text it belongs to is posted in a
+thread of that room:
+
+- a task result whose task carries `thread_root` (the ask was inside a thread) sends that
+  root; one whose leading lines carry the bare `[thread]` line sends the task's
+  `source_message_id`, the message the broker roots the new thread on;
+- a proactive message sends the root its text was posted under: its `[thread: $root]`, or
+  the task thread of a message about a task.
+
+Uploads go out before the result, so a file cannot reply to the reply: it names the root
+the reply will use. The gateway resolves that id as it resolves the reply's own root (an
+edit to the message it replaced, a message inside a thread to that thread's root), so a
+`[thread]` answer to an edited ask, or to an edit of a message inside a thread, still meets
+its files in one thread. Nothing is sent for an unthreaded reply, a `[channel:]` redirect, a
+task with no readable headers, or a Signal task (the server threads those uploads on the
+request itself), so those requests are what they were. A gateway that supports the field
+posts the file inside that thread and repeats `thread_root` in its answer; a root the agent
+cannot read in that room is refused (`400`) before any byte is uploaded, and the refusal is
+reported like any other failed upload (`[attachment not sent: <path> (HTTP 400)]` on a
+result, a log line for a proactive message). The client never retries it without the root,
+so the file is not posted at the top level instead. A gateway that predates the field
+ignores it: the file arrives at the top level as before, the answer carries no
+`thread_root`, and the client logs that and counts the upload as sent. The field name
+lives in one place on the client, `MEDIA_THREAD_FIELD`.
+
+Two answers are threaded by the broker on facts the task file does not carry, so their
+files still go to the top level: an ask that is an edit of a message inside a thread when
+the result carries no `[thread]` line, and a top-level Commons comment, which is answered
+in its own thread by default.
+
 ## Delivery + idempotency
 
 - Delivery is assumed **at-least-once**. The client persists its in-flight set

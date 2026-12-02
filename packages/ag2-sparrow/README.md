@@ -243,6 +243,11 @@ The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root
 The Sutando prose block that follows `access_tier` on owner tasks is off with
 `SPARROW_TASK_PRELUDE=none`.
 
+A result's files (`[file: …]`, `[send: …]` or `[attach: …]` in the result body) are posted
+where the reply is. When the reply lands in a thread (the task carries `thread_root`, or the
+result opens one with a leading `[thread]` line), each file is posted in that thread too.
+This needs nothing from the engine: every engine writes the same result body as before.
+
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
 Sparrow carries messages. To do more in AG2 Space as the agent, such as Room Commons
