@@ -100,6 +100,10 @@ NOT_RESTARTED = (3, 4, 5)
 RESTART_REASONS = {3: "the core could not get ready to restart",
                    4: "another restart was under way or the core was busy, so the restart was put off",
                    5: "the restart was only rehearsed"}
+REASON_CODES = {3: "prep-failed", 4: "deferred", 5: "dry-run"}
+# Prep's READY sentinel, removed as each graceful-restart.sh run begins: once it is written the script
+# execs start-cli.sh, so an exit 3 after it is the launcher's, not graceful-restart.sh's own.
+RESTART_READY = ("state", "restart-ready.json")
 POST_TRIES, POST_PAUSE_S = 4, 15
 CARD_TRIES = 20
 # A tap on a runtime that is not signed in: the card carries the account controls (the same marker the
@@ -912,7 +916,7 @@ def confirm(ws: Path, rt: str, since: float, *, sleep=time.sleep, clock=time.tim
         sleep(CONFIRM_POLL_S)
 
 
-def outcome(rt: str, was: str, got: dict, rc: int = 0) -> tuple:
+def outcome(rt: str, was: str, got: dict, rc: int = 0, why: str = "") -> tuple:
     """(state, words) of a switch from `was` to `rt` from the confirmation `got`."""
     if got["core"] and got["selected"]:
         return "done", f"Switched to {name(rt)}. The core restarted on it ✓ {CARRIES}"
@@ -923,7 +927,8 @@ def outcome(rt: str, was: str, got: dict, rc: int = 0) -> tuple:
         return "info", (f"Switched to {name(rt)}. The core restarted on it, but the desktop still selects "
                         f"{name(got['configured'])}, so it would go back on its next relaunch. Choose "
                         f"{name(rt)} in Settings → Connections → the Sutando (on this computer) row.")
-    lead = (f"The restart did not finish cleanly (exit {rc}), and" if rc else "I asked the core to restart, but")
+    lead = (f"{why[:1].upper()}{why[1:]}, and" if why else
+            f"The restart did not finish cleanly (exit {rc}), and" if rc else "I asked the core to restart, but")
     rec = got["record"]
     seen = (f"the last confirmed core runs {name(rec['runtime'])}" if rec else "no core has been confirmed since")
     return "error", (f"{lead} I could not confirm it is running on {name(rt)}: {seen}. "
@@ -932,9 +937,9 @@ def outcome(rt: str, was: str, got: dict, rc: int = 0) -> tuple:
 
 def settle_and_tell(ws: Path, room: str, rt: str, was: str, since: float, attempt: str, *, rc: int = 0,
                     card: str = "", core=None, execute=None, sleep=time.sleep, clock=time.time,
-                    gateway: str = "", got: Optional[dict] = None) -> dict:
+                    gateway: str = "", got: Optional[dict] = None, why: str = "") -> dict:
     got = got if got is not None else confirm(ws, rt, since, sleep=sleep, clock=clock)
-    state, words = outcome(rt, was, got, rc)
+    state, words = outcome(rt, was, got, rc, why)
     if gateway not in ("", "restored"):
         # Not a clean success any more: the tick goes, the warning follows.
         words = words.replace(" ✓ ", ". ", 1)
@@ -946,8 +951,27 @@ def settle_and_tell(ws: Path, room: str, rt: str, was: str, since: float, attemp
             "selection_confirmed": got["selected"]}
 
 
-def why_not(rt: str, got: dict, rc: int) -> str:
+def handed_off(ws: Path, since: float) -> bool:
+    """Whether this restart's prep said READY (at or after `since`), so the launcher ran."""
+    try:
+        return float(_read_json(ws.joinpath(*RESTART_READY)).get("ts")) >= int(since)
+    except (TypeError, ValueError):
+        return False
+
+
+def launcher_failure(ws: Path, rt: str, rc: int, since: float) -> tuple:
+    """(reason code, words) for an exit 3 that came from the launcher after the hand-off, else ("", "").
+    Only 3: a put-off (4) or rehearsal (5) can follow another run's or this run's own READY."""
+    if rc != 3 or not handed_off(ws, since):
+        return "", ""
+    return "launcher-refused", (f"the {name(rt)} launcher found a window in the core's session it could not "
+                                "identify and would not start a second core beside it (exit 3)")
+
+
+def why_not(rt: str, got: dict, rc: int, why: str = "") -> str:
     """Why a restart onto `rt` did not leave a confirmed core on it."""
+    if why:
+        return why
     if rc:
         return f"the restart did not finish cleanly (exit {rc})"
     rec = got["record"]
@@ -994,7 +1018,7 @@ def rollback_point(ws: Path) -> tuple:
 
 def fall_back(ws: Path, room: str, rt: str, was: str, attempt: str, got: dict, rc: int, before: Optional[str], *,
               card: str = "", restart=restart_core, run=subprocess.run, core=None, execute=None,
-              sleep=time.sleep, clock=time.time) -> dict:
+              sleep=time.sleep, clock=time.time, why: str = "") -> dict:
     """The switch to `rt` left no confirmed core: put back the record of `was`, start `was` again the same
     way, and say on the card what came of both. Said from here: a core that is down cannot answer."""
     if before is not None and _record_names(before) == was:
@@ -1004,7 +1028,7 @@ def fall_back(ws: Path, room: str, rt: str, was: str, attempt: str, got: dict, r
     back_rc = restart(was)
     gateway = restore_desktop_gateway(run) if back_rc not in NOT_RESTARTED else ""
     back = confirm(ws, was, since, sleep=sleep, clock=clock)
-    lead = f"Couldn't switch to {name(rt)}: {why_not(rt, got, rc)}."
+    lead = f"Couldn't switch to {name(rt)}: {why_not(rt, got, rc, why)}."
     if back_rc in NOT_RESTARTED and not back["core"] and running_runtimes() == {was}:
         words = f"{lead} The core is still on {name(was)}."   # stopped nothing, and its panes still run it
     elif back["core"]:
@@ -1070,7 +1094,10 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                                       tries=POST_TRIES, sleep=sleep)
                         return _emit({**out, "outcome": "error", "say": words, "restart": "not-restarted",
                                       "rc": rc, "why": "inconclusive"}, 1)
-            if rc in NOT_RESTARTED:
+            # The launcher's own exit 3 is a restart that ran and failed, told by its real reason.
+            code, why = launcher_failure(ws, args.runtime, rc, started)
+            restarted = restarted or bool(why)
+            if rc in NOT_RESTARTED and not why:
                 reason = RESTART_REASONS[rc]
                 words = (f"Couldn't switch to {name(args.runtime)}: {reason}. The core is still on {name(was)}.")
                 if waited and rc == DEFERRED:
@@ -1080,7 +1107,8 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                 out = _answer(ws, args.room, args.card, "error", "Not switched", words,
                               f"runtime-card:{args.attempt}:outcome", core=core, execute=execute, tries=POST_TRIES,
                               sleep=sleep)
-                return _emit({**out, "outcome": "error", "say": words, "restart": "not-restarted", "rc": rc}, 1)
+                return _emit({**out, "outcome": "error", "say": words, "restart": "not-restarted", "rc": rc,
+                              "reason": REASON_CODES[rc]}, 1)
             # This switch's own restart replaced the session: the desktop's gateway window went with it.
             gateway = restore_desktop_gateway(run) if restarted else ""
             got = confirm(ws, args.runtime, started, sleep=sleep, clock=clock)
@@ -1089,12 +1117,13 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             gone = rc != 0 or not account_card.fresh_beat(ws, started)
             if not got["core"] and restarted and gone and ran in NAMES and ran != args.runtime:
                 told = fall_back(ws, args.room, args.runtime, ran, args.attempt, got, rc, before, card=args.card,
-                                 restart=restart, run=run, core=core, execute=execute, sleep=sleep, clock=clock)
+                                 restart=restart, run=run, core=core, execute=execute, sleep=sleep, clock=clock,
+                                 why=why)
             else:
                 told = settle_and_tell(ws, args.room, args.runtime, was, started, args.attempt, rc=rc,
                                        card=args.card, core=core, execute=execute, sleep=sleep, clock=clock,
-                                       gateway=gateway, got=got)
-            told = dict(told, **({"gateway": gateway} if gateway else {}))
+                                       gateway=gateway, got=got, why=why)
+            told = dict(told, **({"gateway": gateway} if gateway else {}), **({"reason": code} if code else {}))
         finally:
             release(ws, rec)
             unlock_fd(fd)

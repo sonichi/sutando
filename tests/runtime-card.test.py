@@ -1460,6 +1460,69 @@ class Switch(Base):
                 self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
                     {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": 1e12}))
 
+    def prep_ready(self, ts):
+        """graceful-restart.sh's prep said READY at `ts`; it then execs the launcher."""
+        path = self.ws / "state" / "restart-ready.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"restart_id": "grp-1-2", "ts": int(ts), "synced": True}))
+
+    def launcher_refuses(self, back_ok=True):
+        """Live 2026-12-01: prep READY, then the target's launcher found the old core's window and exit 3."""
+        def restart(rt):
+            self.restarts.append(rt)
+            self.clock.t += 30
+            if rt == "claude":
+                self.prep_ready(self.clock.t - 20)
+                return 3
+            if back_ok:
+                self.record("codex", self.clock.t - 5)
+                self.current = self.selected = "codex"
+            return 0
+        self.restart = restart
+        return self.carded()
+
+    def test_a_launcher_refusal_after_prep_is_told_by_its_real_reason_and_rolled_back(self):
+        self.record("codex", T0 - 600)
+        self.panes = ("codex",)
+        rc, out = self.launcher_refuses()
+        self.assertEqual(out["say"], "Couldn't switch to Claude Code: the Claude Code launcher found a window in the "
+                                     "core's session it could not identify and would not start a second core beside "
+                                     "it (exit 3). I started Codex again, and the core is running on it.")
+        self.assertEqual((rc, out["outcome"], out["reason"], out["restart"]), (1, "error", "launcher-refused", "requested"))
+        self.assertEqual(self.restarts, ["claude", "codex"], "the helpers it tore down come back with the old core")
+        self.assertNotIn("could not get ready", out["say"])
+        self.assertEqual(self.fake.edits()[-1], ("$card1", "Runtime: " + out["say"]))
+
+    def test_a_launcher_refusal_with_nothing_to_roll_back_to_still_names_the_launcher(self):
+        rc, out = self.launcher_refuses(back_ok=False)
+        self.assertEqual(self.restarts, ["claude"])
+        self.assertEqual((rc, out["outcome"], out["reason"]), (1, "error", "launcher-refused"))
+        self.assertTrue(out["say"].startswith("The Claude Code launcher found a window in the core's session"),
+                        out["say"])
+        self.assertIn("I could not confirm it is running on Claude Code", out["say"])
+
+    def test_an_exit_3_with_no_ready_prep_of_this_restart_is_still_a_prep_failure(self):
+        for stale in (None, T0 - 600, "not a time"):
+            with self.subTest(ready=stale):
+                self.restarts.clear()
+                self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
+                    {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": self.clock.t}))
+                if stale is not None:
+                    self.prep_ready(stale) if stale != "not a time" else \
+                        self.ws.joinpath("state", "restart-ready.json").write_text(json.dumps({"ts": stale}))
+                self.restart_rc = 3
+                rc, out = self.switch()
+                self.assertEqual((rc, out["restart"], out["reason"]), (1, "not-restarted", "prep-failed"))
+                self.assertEqual(out["say"], "Couldn't switch to Claude Code: the core could not get ready to "
+                                             "restart. The core is still on Codex.")
+                self.assertEqual(self.restarts, ["claude"])
+
+    def test_only_exit_3_is_read_as_the_launchers_even_after_a_ready_prep(self):
+        self.prep_ready(T0 + 10)
+        self.restart_rc = 5
+        rc, out = self.switch()
+        self.assertEqual((rc, out["restart"], out["reason"]), (1, "not-restarted", "dry-run"))
+
     def carded(self):
         return self.run_(["switch", "--room", DM, "--runtime", "claude", "--attempt", self.attempt, "--card", "$card1"])
 
