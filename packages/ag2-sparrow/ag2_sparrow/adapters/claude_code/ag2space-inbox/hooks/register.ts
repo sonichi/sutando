@@ -97,13 +97,16 @@ const STOP_FAILURE_CODES = new Set([
 const failureCode = (value: unknown): string | undefined =>
   typeof value === 'string' && STOP_FAILURE_CODES.has(value) ? value : undefined
 
+// code: StopFailure's raw `error`; keep() and restore() filter it, so an unrecognized one is never persisted.
 type ApiFailure = { text: string; code?: string }
+// A recognized code is sent as itself, so the line reads the same before and after a reload.
+const failureWords = (f?: ApiFailure): string => (f ? failureCode(f.code) ?? f.text : '')
 
 // One lifecycle claim as the Mod sees it: the phase is the CLI's answer, never a shadow machine.
 type Offer = { file: string; rid: string; attempt: number; msg: string; hash: string; token: string; turnId: string; phase: string
                 confirming?: { turnId: string; hash: string; completed?: string; completedError?: string; failureCode?: string }; stagedText?: string
-                parkPending?: string; parkError?: string; unconfirmed?: boolean; adoptedAt?: number; submitted?: boolean
-                staging?: string; waitUntil?: number; endBy?: number }
+                parkPending?: string; parkError?: string; failureCode?: string; unconfirmed?: boolean; adoptedAt?: number
+                submitted?: boolean; staging?: string; waitUntil?: number; endBy?: number }
 
 // One session's inbox state: what was seen and answered, the offers in flight, the live watch, the
 // session-id witness and whether intake is open.
@@ -247,10 +250,12 @@ async function keep($: any, s: State): Promise<void> {
     const body = o.stagedText ?? o.staging
     const c = o.confirming
     const code = c?.completed === 'error' ? failureCode(c.failureCode) : undefined
+    const ended = o.phase === 'TURN_CONFIRMED' ? failureCode(o.failureCode) : undefined
     return { file: o.file, rid: o.rid, attempt: o.attempt, msg: o.msg, hash: o.hash, token: o.token, turnId: o.turnId, phase: o.phase,
       ...(body === undefined ? {} : { stagedText: body }), ...(o.submitted ? { submitted: true } : {}),
       ...(c ? { confirming: { turnId: c.turnId, hash: c.hash,
         ...(c.completed === undefined ? {} : { completed: c.completed }), ...(code ? { failureCode: code } : {}) } } : {}),
+      ...(ended ? { failureCode: ended } : {}),
       ...(o.unconfirmed ? { unconfirmed: true } : {}),
       ...(o.waitUntil === undefined ? {} : { waitUntil: o.waitUntil }),
       ...(o.endBy === undefined ? {} : { endBy: o.endBy }) }
@@ -317,7 +322,10 @@ async function restore($: any, s: State): Promise<void> {
                 // From the first reload that took it back: a later reload keeps this deadline.
                 endBy: typeof k.endBy === 'number' && Number.isFinite(k.endBy) ? k.endBy : at + ADOPT_MS }
       // An accepted answer needs no turn: published at the next tick.
+      const code = failureCode(k.failureCode)
       if (t.phase === 'RESULT_STAGED') offer.parkPending = 'ended across a plugin reload'
+      // Its turn ended on a recognized error and the park was not through: parked now, as it was before.
+      else if (code) { offer.parkPending = 'error'; offer.parkError = code; offer.failureCode = code }
     } else continue
     s.offers.set(rid, offer)
     s.seen.add(file)
@@ -382,10 +390,14 @@ async function confirmOffer($: any, s: State, offer: Offer): Promise<boolean> {
     // A StopFailure kept under the turn's id (raised before this landed, or during the await) is read
     // with no await before parkPending is set, so a later one finds parkPending instead.
     if (c.completed === 'error' && !c.completedError) {
-      c.completedError = s.apiErrors.get(c.turnId)?.text ?? ''
+      const f = s.apiErrors.get(c.turnId)
+      c.completedError = failureWords(f)
+      c.failureCode = f?.code
       s.apiErrors.delete(c.turnId)
     }
     if (c.completed === 'error' && !c.completedError) { offer.parkPending = 'error'; offer.parkError = ''; return r.hard }
+    offer.failureCode = c.completed === 'error' ? c.failureCode : undefined
+    if (offer.failureCode) await keep($, s)
     return (c.completed ? (await parkOffer($, s, offer, c.completed, c.completedError)).hard : false) || r.hard
   }
   await $.ui.log(`${PLUGIN}: ${offer.rid} turn not confirmed: ${r.data?.refused ?? ''}; held until the next start answers it`, {})
@@ -731,19 +743,24 @@ export const register: Register = (on) => {
     const text = [e.error_details, e.error].find((v) => typeof v === 'string' && v.trim())
     if (!e.agent_id && sameSession && turns.length === 1 && text) {
       const turnId = turns[0]
-      const failure = { text, code: failureCode(e.error) }
+      const failure = { text, code: typeof e.error === 'string' ? e.error : undefined }
       let waiting = false
       let kept = false
       for (const o of s.offers.values()) {
         const c = o.confirming
         if (c?.turnId === turnId && c.completed === 'error' && !c.completedError) {
-          c.completedError = text
+          c.completedError = failureWords(failure)
           c.failureCode = failure.code
           waiting = true
-          kept = kept || !!failure.code
+          kept = kept || !!failureCode(failure.code)
         }
         // A confirmed turn that already ended on an error waits one scan tick for its own words.
-        if (o.parkPending === 'error' && !o.parkError && o.turnId === turnId) { o.parkError = text; waiting = true }
+        if (o.parkPending === 'error' && !o.parkError && o.turnId === turnId) {
+          o.parkError = failureWords(failure)
+          o.failureCode = failure.code
+          waiting = true
+          kept = kept || !!failureCode(o.failureCode)
+        }
       }
       if (!waiting) s.apiErrors.set(turnId, failure)
       if (kept) await keep($, s)
@@ -754,7 +771,7 @@ export const register: Register = (on) => {
   on('turn.complete', async ($, e, next) => {
     const own = e.agentId ? undefined : s.apiErrors.get(String(e.turnId))
     s.apiErrors.delete(String(e.turnId))
-    const error = e.reason === 'error' ? own?.text ?? '' : ''
+    const error = e.reason === 'error' ? failureWords(own) : ''
     for (const offer of [...s.offers.values()]) {
       // Its confirmation still pending: parked once it lands, so the turn's end is never lost.
       if (offer.confirming?.turnId === e.turnId) {
@@ -767,6 +784,8 @@ export const register: Register = (on) => {
       if (offer.turnId === e.turnId && (offer.phase === 'TURN_CONFIRMED' || offer.phase === 'RESULT_STAGED')) {
         // No words yet: the scan parks it, so a StopFailure raised after the turn's end still names the cause.
         if (e.reason === 'error' && !error) { offer.parkPending = 'error'; offer.parkError = ''; continue }
+        offer.failureCode = e.reason === 'error' ? own?.code : undefined
+        if (offer.failureCode) await keep($, s)
         await parkOffer($, s, offer, String(e.reason), error)
       }
     }
