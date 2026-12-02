@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""A private review DM whose room was upgraded (HTTP 400 "room upgraded ... Send there instead")
+is not re-sent on every scan: the cached room is forgotten, the review is sent once to a new
+private room and the result settles; if that room refuses too, the review is reported dropped.
+The drain's retry line names the reason (#7030)."""
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import urllib.error
+from unittest import mock
+
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+
+from ag2_sparrow import remote_gateway_bridge as m  # noqa: E402
+
+fail = 0
+AGENT, OWNER = "@agent:ag2.space", "@owner:ag2.space"
+OLD, NEW, FRESH = "!old:ag2.space", "!new:ag2.space", "!fresh:ag2.space"
+UPGRADED = json.dumps({"error": "room upgraded; Send there instead", "reason": "room_upgraded",
+                       "replacement_room": NEW}).encode()
+BODY = "[channel: !elsewhere:ag2.space]\nrouted output\n"
+
+
+def check(cond, label):
+    global fail
+    print(("PASS: " if cond else "FAIL: ") + label)
+    if not cond:
+        fail = 1
+
+
+def upgraded():
+    return urllib.error.HTTPError("https://gw/v1/room", 400, "Bad Request", {}, io.BytesIO(UPGRADED))
+
+
+def write_task(tasks, tid):
+    (tasks / f"{tid}.txt").write_text(
+        f"id: {tid}\nsource: ag2space\nchannel_id: !shared:ag2.space\n"
+        "task: hello\naccess_tier: team\n", encoding="utf-8")
+
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    names = ("TASKS_DIR", "_STATE", "_WITHHELD_DM_CACHE", "_WITHHELD_CONTROL_DIR", "_LOG_DIR",
+             "_LOG_FILE", "_LOCK_WS", "_GATEWAY_OWNER_DM_HINT", "_reenroll_identity",
+             "_gateway_owner", "_req")
+    saved = {n: getattr(m, n) for n in names if hasattr(m, n)}
+    saved_output = dict(m._WITHHELD_TASK_OUTPUT)
+    tasks = root / "tasks"
+    tasks.mkdir()
+    m.TASKS_DIR, m._STATE = tasks, root / "state"
+    m._WITHHELD_DM_CACHE = m._STATE / "withheld-review-dm.json"
+    m._WITHHELD_CONTROL_DIR = m._STATE / "withheld-review-control-results"
+    m._LOG_DIR, m._LOG_FILE, m._LOCK_WS = root / "logs", root / "logs" / "gateway-bridge.log", root
+    m._GATEWAY_OWNER_DM_HINT = ""
+    m._reenroll_identity = lambda: AGENT
+    m._gateway_owner = lambda: OWNER
+    m._WITHHELD_TASK_OUTPUT.clear()
+    m._STATE.mkdir(parents=True)
+
+    sent, refusing, created = [], {OLD}, [FRESH]
+
+    def fake_req(method, path, payload=None, timeout=35):
+        if path == "/v1/room" and payload.get("op") == "create":
+            return {"ok": True, "room_id": created[0]}
+        if path == "/v1/room" and payload.get("op") == "message":
+            sent.append(payload["room_id"])
+            if payload["room_id"] in refusing:
+                raise upgraded()
+            return {"ok": True, "event_id": f"$e{len(sent)}"}
+        raise AssertionError((method, path, payload))
+
+    def scan_for_a_minute(tid):
+        clock, got = [1000.0], []
+        with mock.patch.object(m.time, "monotonic", lambda: clock[0]):
+            for _ in range(60):  # one scan a second, as the result drain does
+                got.append(m._guarded_result_body(tid, BODY))
+                clock[0] += 1.0
+        return got
+
+    def record_of(tid):
+        return json.loads(m.team_result_guard.withheld_review_artifact(m._STATE, tid, BODY).read_text())
+
+    m._req = fake_req
+    try:
+        # --- the cached review room was upgraded: forgotten, and the review goes to a new room once
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+        write_task(tasks, "task-upgraded")
+        got = scan_for_a_minute("task-upgraded")
+        check(sent.count(OLD) == 1, f"the upgraded room is sent to once, not every scan ({sent.count(OLD)})")
+        check(sent.count(NEW) == 0, "the replacement room the 400 names is not followed unchecked")
+        check(sent.count(FRESH) == 2, f"the review is sent once to a new private room ({sent.count(FRESH)})")
+        settled = [g for g in got if g[0] is not None]
+        check(len(settled) == 60 and all(g == settled[0] for g in settled),
+              "the result settles on the first scan and stays settled")
+        check((settled[0][0] if settled else None) == "[no-send]",
+              "the withheld result is still suppressed from the shared room")
+        record = record_of("task-upgraded")
+        check((record.get("status"), record.get("dm_room_id")) == ("awaiting_owner", FRESH),
+              f"the owner's review is open in the new room ({record.get('status')})")
+        cache = json.loads(m._WITHHELD_DM_CACHE.read_text())
+        check((cache.get("room_id"), cache.get("private")) == (FRESH, True),
+              "the new room is the cached private review room")
+
+        # --- the new room is upgraded too: settled, and the reason and the log say dropped
+        sent.clear()
+        refusing.update({FRESH, "!fresh2:ag2.space"})
+        created[0] = "!fresh2:ag2.space"
+        logged = []
+        with mock.patch.object(m, "_log", logged.append):
+            write_task(tasks, "task-dropped")
+            got = scan_for_a_minute("task-dropped")
+        check(sent == [FRESH, "!fresh2:ag2.space"], f"one send to each room, then settled ({sent})")
+        settled = [g for g in got if g[0] is not None]
+        check(len(settled) == 60 and "dropped" in (settled[0][1] or ""),
+              "the reason says the owner review was dropped")
+        check(any("DROPPED" in line and "upgraded" in line for line in logged),
+              "and the log line says dropped and why")
+        check(record_of("task-dropped").get("status") == "pending_dm", "the record is kept on disk")
+
+        # --- a 400 that is not an upgrade stays for retry, with the reason in the drain's log
+        sent.clear()
+        refusing.clear()
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+
+        def bad_request(method, path, payload=None, timeout=35):
+            if payload.get("op") == "message":
+                sent.append(payload["room_id"])
+                raise urllib.error.HTTPError("https://gw/v1/room", 400, "Bad Request", {},
+                                             io.BytesIO(b'{"error": "bad body"}'))
+            return fake_req(method, path, payload, timeout)
+
+        m._req = bad_request
+        write_task(tasks, "task-bad")
+        logged = []
+        with mock.patch.object(m, "_log", logged.append), \
+                mock.patch.object(m, "_owner_mention_disposition", lambda tid, raw: False):
+            for _ in range(8):
+                m._deliver_ready("task-bad", tasks / "unused.txt", BODY, 1, set())
+        check(sent == [OLD] * 8, f"another 400 is left for retry on the cached room ({len(sent)})")
+        lines = [ln for ln in logged if "result guard unavailable for task-bad" in ln]
+        check(len(lines) == 4, f"the retry line is rate-limited: 4 lines for 8 passes ({len(lines)})")
+        check(bool(lines) and all("private owner review failed" in ln for ln in lines),
+              f"and names the reason ({lines[:1]})")
+    finally:
+        for n, v in saved.items():
+            setattr(m, n, v)
+        m._WITHHELD_TASK_OUTPUT.clear()
+        m._WITHHELD_TASK_OUTPUT.update(saved_output)
+        getattr(m, "_REVIEW_ROOM_REFUSALS", {}).clear()
+        m._log_backoff_forget("task-bad")
+
+print("PASS: 0 failure(s)" if not fail else "FAIL: withheld review room upgraded")
+sys.exit(fail)

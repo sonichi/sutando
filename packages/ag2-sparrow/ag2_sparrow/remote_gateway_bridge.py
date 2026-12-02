@@ -835,23 +835,33 @@ def _forget_review_room() -> None:
         _atomic_private_json(_WITHHELD_DM_CACHE, {**cached, "private": False})
 
 
-def _reroute_refused_review(artifact: Path, verdict, refused: int):
-    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, send the same review once
-    to a new private room. -> the verdict to settle on, or None to leave the result for the next pass."""
+def _review_room_upgraded(exc: BaseException) -> bool:
+    """A 400 saying the review room was upgraded: no resend to that room can succeed."""
+    return (isinstance(exc, urllib.error.HTTPError) and exc.code == 400
+            and _room_upgraded_to(_http_error_body(exc)) is not None)
+
+
+def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False):
+    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, send the
+    same review once to a new private room. -> the verdict to settle on, or None to leave the result
+    for the next pass."""
+    why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
+           else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
         _forget_review_room()
         if _route_withheld_review(artifact):
-            _log(f"withheld review {artifact.stem}: the review room refused the agent {refused} times "
-                 "(HTTP 403, not in the room); sent to a new private review room")
+            _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
-        if not (isinstance(exc, urllib.error.HTTPError) and room_refused_sender(exc)):
+        # room_refused_sender buffers the body that _review_room_upgraded then reads.
+        if not (isinstance(exc, urllib.error.HTTPError)
+                and (room_refused_sender(exc) or _review_room_upgraded(exc))):
             _log(f"withheld review {artifact.stem}: the re-route to a new private review room failed: "
                  f"{diagnostics.describe(exc)}; retried on the next pass")
             return None
-    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room and a new "
-         f"one both refused the agent (HTTP 403, not in the room); the record stays at {artifact}")
+    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
+         f"and the next one refused the send too; the record stays at {artifact}")
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
@@ -1846,15 +1856,16 @@ def _guarded_result_body(tid: str, body: str):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
         except urllib.error.HTTPError as exc:
-            if not room_refused_sender(exc):
+            upgraded = not room_refused_sender(exc) and _review_room_upgraded(exc)
+            if not (upgraded or room_refused_sender(exc)):
                 return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
             refused += 1
-            if refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
+            if not upgraded and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
                 _REVIEW_ROOM_REFUSALS[artifact.stem] = (refused, time.monotonic() + 2.0 * 2 ** (refused - 1))
                 return None, (f"{verdict.reason}; private review room refused the agent "
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
-            verdict = _reroute_refused_review(artifact, verdict, refused)
+            verdict = _reroute_refused_review(artifact, verdict, refused, upgraded)
             if verdict is None:
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry
@@ -10738,7 +10749,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
     # to pre-apply; the ordinary guarded path returns the body unchanged.
     body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw)
     if body is None:
-        _log(f"result guard unavailable for {tid} — leaving for retry")
+        _log_backoff((tid, "guard-unavailable"),
+                     f"result guard unavailable for {tid} — leaving for retry: {_withheld}")
         return changed
     if _withheld:
         _log(f"withheld non-owner result for {tid}: {_withheld}")
@@ -11194,7 +11206,8 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
         # any marker is interpreted, so tier + suppression cannot be skipped.
         body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw)
         if body is None:
-            _log(f"orphan sweep: result guard unavailable for {tid} — leaving for retry")
+            _log_backoff((tid, "orphan-guard-unavailable"),
+                         f"orphan sweep: result guard unavailable for {tid} — leaving for retry: {_withheld}")
             continue
         if _withheld:
             _log(f"orphan sweep: withheld non-owner result for {tid}: {_withheld}")
