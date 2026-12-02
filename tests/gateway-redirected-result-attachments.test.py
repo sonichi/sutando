@@ -21,7 +21,8 @@ Unchanged:
   g) [dm-only], in any room           -> uploaded to the task's room, where the broker
                                          posts an ordinary task's text; `dm_only` is sent
   h) [dm-only] + [channel:]           -> the parser drops the redirect: as g)
-  i) no room recorded                 -> "origin room unknown", with or without a redirect
+  i) no room recorded                 -> "origin room unknown"; under a redirect the note
+                                         names the file only, as every note of one does
   j) a Signal task + [channel:]       -> uploaded on the task's own lease
   k) a non-owner result + [channel:]  -> withheld by the result guard: nothing uploaded,
                                          nothing sent to either room
@@ -244,7 +245,7 @@ class RedirectedResultAttachments(unittest.TestCase):
 
     def test_a_task_with_no_room_is_reported_as_before(self):
         # A voice ask the broker posts itself is served without a room: nothing can be uploaded.
-        for n, lead in enumerate(("", f"[channel: {OTHER}]\n", "[dm-only]\n")):
+        for n, lead in enumerate(("", "[dm-only]\n")):
             with self.subTest(lead=lead):
                 self.calls.clear()
                 fpath = self._file()
@@ -253,6 +254,40 @@ class RedirectedResultAttachments(unittest.TestCase):
                 self.assertEqual(self._uploads(), [])
                 self.assertIn(f"[attachment not sent: {fpath} (origin room unknown)]",
                               self._one_post()["body"])
+
+    def test_a_redirected_reply_with_no_recorded_room_names_no_local_path(self):
+        # No origin to compare the redirect with: the note still travels with the redirect.
+        fpath = self._file()
+        self._task("task-roomless-redirect", room="")
+        self._answer("task-roomless-redirect",
+                     f"[channel: {OTHER}]\nthe report [file: {fpath}]\n")
+        self.assertEqual(self._uploads(), [])
+        body = self._one_post()["body"]
+        self.assertEqual(
+            body,
+            f"[channel: {OTHER}]\nthe report\n"
+            f"[attachment not sent: {os.path.basename(fpath)} (origin room unknown)]")
+        self.assertNotIn(fpath, body, "the redirected text carries no local path")
+
+    def test_a_signal_file_that_is_refused_under_a_redirect_names_no_local_path(self):
+        fpath = self._file()
+        self._task("task-signal-refused", signal=dict(SIGNAL), thread_root="$root:server",
+                   source_room_id=ROOM)
+        with patch.object(self.mod, "_upload_task_attachment",
+                          return_value=("note", "refused by the server")):
+            self._answer("task-signal-refused",
+                         f"[channel: {OTHER}]\nthe findings [file: {fpath}]\n")
+        body = self._one_post()["body"]
+        self.assertIn(
+            f"[attachment not sent: {os.path.basename(fpath)} (refused by the server)]", body)
+        self.assertNotIn(fpath, body, "the redirected text carries no local path")
+
+    def test_a_refused_file_with_no_redirect_keeps_its_note_as_before(self):
+        fpath = self._file()
+        self._task("task-refused-here")
+        with patch.object(self.mod, "_upload_attachment", return_value=(False, "HTTP 413")):
+            self._answer("task-refused-here", f"the report [file: {fpath}]\n")
+        self.assertIn(f"[attachment not sent: {fpath} (HTTP 413)]", self._one_post()["body"])
 
     def test_a_signal_task_uploads_on_its_own_lease_whatever_the_body_names(self):
         fpath = self._file()
