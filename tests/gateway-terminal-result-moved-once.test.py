@@ -1054,7 +1054,7 @@ class TerminalResultMovedOnce(unittest.TestCase):
         lines = [f'id: {TID}', 'source: ag2space', f'channel_id: {ROOM}', 'user_id: @alice:ag2.space',
                  'access_tier: team'] + [f'{k}: {v}' for k, v in extra.items()] + ['task: Same question']
         (self.tasks / f'{TID}.txt').write_text('\n'.join(lines) + '\n')
-        gw._mark_accepted(TID)  # as the bridge does when it accepts a task
+        gw._mark_accepted(TID, '@owner:ag2.space')  # as the bridge does when it accepts a task
 
     def _team_delivered_then_late(self, late, **extra):
         self.bridge()

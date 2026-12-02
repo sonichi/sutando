@@ -285,6 +285,32 @@ with tempfile.TemporaryDirectory() as td:
             got = guard_queued("task-accepted", fresh)
             check(accepted and got[0] == "[no-send]" and record_of("task-accepted").get("status") == "awaiting_owner",
                   f"e) a task accepted by this bridge is delivered for review as before ({accepted}, {got})")
+            # accepted while owner A owned the agent, then relinked to B before the review: held
+            def accept(tid, lookup):
+                start(tid)
+                refusing.clear()
+                (tasks / f"{tid}.txt").unlink()
+                m._gateway_owner = lookup
+                done = m._write_task({"id": tid, "task": "hello", "source": "ag2space",
+                                      "channel_id": "!shared:ag2.space", "access_tier": "team"})
+                m._gateway_owner = lambda: owner[0]
+                path = root / "results" / f"{tid}.txt"
+                path.write_text(BODY, encoding="utf-8")
+                return done, path
+
+            done, path = accept("task-relinked-intake", lambda: owner[0])
+            owner[0] = NEW_OWNER
+            logged.clear()
+            got = guard_queued("task-relinked-intake", path)
+            check(done and not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or "")
+                  and any("HELD" in ln for ln in logged),
+                  f"e) accepted under one owner, reviewed under another: held, nothing sent ({sent}, {got})")
+            done, path = accept("task-intake-unknown", lookup_fails)
+            got = guard_queued("task-intake-unknown", path)
+            check(done and not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or ""),
+                  f"e) no owner verified when the task was accepted: held, nothing sent ({sent}, {got})")
+
+            check(m._intake_owner("owner") == "", "e) an owner-tier task needs no intake owner lookup")
             held_task = m._write_task({"id": "task-accepted-held", "task": "hello", "source": "ag2space",
                                        "channel_id": "!shared:ag2.space", "access_tier": "team"}, hold=True)
             check(held_task and "task-accepted-held" in m._ACCEPTED_TASKS,
