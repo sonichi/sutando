@@ -912,7 +912,12 @@ belong to the host's worker and scheduler, not to one listener. The package is s
 too: every install on one Python environment takes that environment's upgrade lock
 (`~/.ag2-sparrow/upgrade-locks/<hash of sys.prefix>.lock`) with its own, so only one of
 them upgrades, rolls back or restarts at a time; each keeps its own journal in its state
-dir. The other install's Sparrow keeps its old code until it restarts.
+dir. Beside that lock, the environment's record (`<same name>.json`) holds the attempt now
+changing its files (which install, its target and its snapshot) and the last version verified
+there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
+attempt is unsettled, and a crashed attempt is never restored over a newer version another
+install verified after it began: it is settled as `superseded`, nothing restored. The other
+install's Sparrow keeps its old code until it restarts.
 
 A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE`
 in its environment) keeps that name under the unsuffixed files: `--instance NAME`

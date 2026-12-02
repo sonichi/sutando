@@ -37,7 +37,13 @@ restore-failed, a mutating phase, or a journal that exists but cannot be read) n
 starts Sparrow or an upgrade, and a failed version is never imported; the owner's install
 lifts a restore-failed hold (release_hold) only once every installed file verifies
 against its RECORD (verify_installed). A changed hook definition (install's REQUIRED
-hook: line) is never applied: the hook wakes the agent once with it."""
+hook: line) is never applied: the hook wakes the agent once with it.
+
+Every install on one Python environment (--instance) shares its record (env_record_path,
+under the same lock): the attempt changing its files, with its snapshot, and the last version
+verified there. No upgrade starts while another install's attempt is unsettled (env-held), and
+a dead attempt is never restored over a newer version another install verified after it began:
+it is settled as superseded instead."""
 from __future__ import annotations
 
 import argparse
@@ -81,9 +87,9 @@ RECOVERY_OUTCOMES = ("crashed",) + SUMMARY_OUTCOMES
 MANAGERS = ("unit", "detached")
 # A direct rerun ending in one of these keeps an older failure summary; others replace it.
 # None of them is a summary outcome, so a summary's own attempt is told from a rerun clocklessly.
-KEEPS_FAILED = frozenset(("started", "unsupported-install", "not-above-installed", "no-download",
+KEEPS_FAILED = frozenset(("started", "superseded", "unsupported-install", "not-above-installed", "no-download",
                           "no-inventory", "no-snapshot", "no-pip-check", "stop-failed"))
-TERMINAL = frozenset(("crashed", "rolled-back", "restore-failed", "ok", "not-started",
+TERMINAL = frozenset(("crashed", "superseded", "rolled-back", "restore-failed", "ok", "not-started",
                       "unsupported-install", "not-above-installed", "no-download",
                       "no-inventory", "no-snapshot", "no-pip-check", "stop-failed"))
 # Only a success rewrites `installed`, and maybe_start never reruns a target it recorded.
@@ -163,7 +169,8 @@ _ATTEMPT_VARIANTS = {
     ("started", "quiesced"): YES, ("started", "installing"): YES, ("started", "installed"): YES,
     ("started", "restoring"): MAYBE,
     ("ok", "ok"): YES,
-    ("crashed", "crashed"): MAYBE, ("rolled-back", "rolled-back"): MAYBE,
+    ("crashed", "crashed"): MAYBE, ("superseded", "superseded"): MAYBE,
+    ("rolled-back", "rolled-back"): MAYBE,
     ("restore-failed", "restore-failed"): MAYBE, ("restore-failed", "acknowledged"): MAYBE,
     **{(o, o): NO for o in ("not-started", "unsupported-install", "not-above-installed",
                             "no-download", "no-inventory", "no-snapshot", "no-pip-check",
@@ -366,6 +373,92 @@ def env_lock_path() -> Path:
     """One lock per Python environment, which every install upgrading it shares (--instance)."""
     key = hashlib.sha256(os.path.realpath(sys.prefix).encode("utf-8")).hexdigest()[:16]
     return _cli._home() / ".ag2-sparrow" / "upgrade-locks" / f"{key}.lock"
+
+
+def env_record_path() -> Path:
+    """The Python environment's own upgrade record, beside its lock and written only under it:
+    the attempt now changing its files (`inflight`) and the last version verified in it."""
+    return env_lock_path().with_suffix(".json")
+
+
+def load_env_record() -> dict:
+    """The environment's record; empty when absent, JournalError when it cannot be read."""
+    path = env_record_path()
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as e:
+        raise JournalError(f"the environment's upgrade record {path} cannot be read "
+                           f"({type(e).__name__})") from None
+    if not isinstance(record, dict) or not all(isinstance(record.get(k, {}), dict)
+                                               for k in ("inflight", "verified")):
+        raise JournalError(f"the environment's upgrade record {path} cannot be read (not a record)")
+    return record
+
+
+def _env_inflight(state_dir: Path, target: str, previous: str) -> None:
+    """Record, before any file changes, which install's attempt changes the environment now."""
+    record = load_env_record()
+    record["inflight"] = {"state_dir": str(Path(state_dir).resolve()), "target": target,
+                          "from": previous, "at": time.time(),
+                          "snapshot": str(Path(state_dir).resolve() / ROLLBACK_DIR / previous)}
+    _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
+
+
+def _env_settled(state_dir: Path, target: str, verified: "str | None" = None) -> None:
+    """The install's attempt on `target` no longer changes the environment; `verified`, the
+    version it left verified there. An unreadable record is left for the owner, untouched."""
+    try:
+        record = load_env_record()
+    except JournalError:
+        return
+    own = str(Path(state_dir).resolve())
+    inflight = record.get("inflight") or {}
+    if inflight.get("state_dir") == own and inflight.get("target") == target:
+        record.pop("inflight")
+    if verified:
+        record["verified"] = {"version": verified, "at": time.time(), "state_dir": own}
+    if record or env_record_path().exists():
+        _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
+
+
+def env_hold(state_dir: Path) -> "str | None":
+    """Why no upgrade may start: another install's attempt on this environment is unsettled
+    (still started, or holding its own recovery), or the record cannot be read; else None."""
+    try:
+        inflight = load_env_record().get("inflight") or {}
+    except JournalError as e:
+        return str(e)
+    other = inflight.get("state_dir")
+    if not other or other == str(Path(state_dir).resolve()):
+        return None
+    target = inflight.get("target")
+    blocked = recovery_blocked(Path(other))
+    try:
+        tried = load_state(Path(other))["attempted"].get(target) or {}
+    except JournalError:
+        tried = {}
+    if blocked or tried.get("outcome") == "started":
+        return (f"the upgrade to {target} by the install in {other} is not settled "
+                f"({blocked or tried.get('phase') or 'started'}); it settles on that install's keepawake")
+    return None
+
+
+def _superseded_by(state_dir: Path, tried: dict, previous: str) -> "dict | None":
+    """Another install's verified version, newer than `previous` and verified after this attempt
+    began: restoring `previous` would undo it. None otherwise, or when that cannot be read."""
+    try:
+        verified = load_env_record().get("verified") or {}
+    except JournalError:
+        return None
+    newer, base = parse_version(verified.get("version")), parse_version(previous)
+    at = verified.get("at")
+    if (verified.get("state_dir") in (None, str(Path(state_dir).resolve())) or newer is None
+            or base is None or not newer > base or not isinstance(at, (int, float))
+            or not at > tried.get("at", 0)):
+        return None
+    return verified
 
 
 @contextlib.contextmanager
@@ -875,6 +968,10 @@ def maybe_start(cfg: dict, setup: "dict | None", installed: str = __version__,
         if not held:
             print("upgrade: running: an upgrade already holds the lock", file=sys.stderr)
             return "running"
+        waiting = env_hold(state_dir)
+        if waiting:
+            print(f"upgrade: env-held: {waiting}", file=sys.stderr)
+            return "env-held"
         state = load_state(state_dir)
         tried = state["attempted"].get(target)
         if isinstance(tried, dict):
@@ -932,7 +1029,18 @@ def settle_attempt(cfg: dict, state_dir: Path, now: float) -> "str | None":
                 ok, how = start_sparrow(cfg, tried.get("manager"))
                 print(("started: " if ok else "error: Sparrow did not start: ") + how,
                       file=sys.stderr if not ok else sys.stdout)
+            _env_settled(state_dir, target)
             return f"{target}:crashed"
+        newer = _superseded_by(state_dir, tried, previous)
+        if newer:
+            # Another install verified a newer version since: its snapshot of `previous` is stale.
+            tried.update(outcome="superseded", phase="superseded")
+            save_state(state_dir, state)
+            _env_settled(state_dir, target)
+            print(f"upgrade: {target}: superseded, not restored: {newer['version']} was verified in "
+                  f"this environment by the install in {newer['state_dir']} after this attempt "
+                  f"began, so the snapshot of {previous} is older", file=sys.stderr)
+            return f"{target}:superseded"
         if drift is None:
             tried.update(outcome="restore-failed", phase="restore-failed")
             state["failed"] = {"target": target, "from": previous, "installed": current,
@@ -968,6 +1076,8 @@ def _phase(state_dir: Path, target: str, phase: str, **fields) -> None:
         tried.pop("manager", None)  # a rerun of a quiesced record has not stopped Sparrow itself
     tried.update(phase=phase, **fields)
     save_state(state_dir, state)
+    if phase == "snapshot":
+        _env_inflight(state_dir, target, str(fields.get("from") or ""))
 
 
 def _finish(state_dir: Path, target: str, outcome: str, **extra) -> None:
@@ -978,6 +1088,8 @@ def _finish(state_dir: Path, target: str, outcome: str, **extra) -> None:
     tried.update(outcome=outcome, phase=outcome)
     state.update(extra)
     save_state(state_dir, state)
+    if outcome != "restore-failed":  # unverified files keep the environment held
+        _env_settled(state_dir, target, extra["failed"]["installed"] if outcome == "rolled-back" else None)
     if outcome == "restore-failed":
         _cli._write(notice_path(state_dir),
                     f"ag2-sparrow's upgrade to {target} failed and the rollback did not verify; "
@@ -1094,6 +1206,10 @@ def _upgrade_locked(cfg: dict, state_dir: Path, target: str, hashes: dict) -> st
         # Read-only: the journal entry that holds must survive the refusal unchanged.
         print(f"upgrade: skipped: {blocked}", file=sys.stderr)
         return "recovery-blocked"
+    waiting = env_hold(state_dir)
+    if waiting:
+        print(f"upgrade: env-held: {waiting}", file=sys.stderr)
+        return "env-held"
     _attempt(state_dir, target)
     dist = _distribution()
     why = unsupported_install(dist)
@@ -1178,6 +1294,7 @@ def _upgrade_locked(cfg: dict, state_dir: Path, target: str, hashes: dict) -> st
                     f"ag2-sparrow upgraded itself to {target}, and its hook definition changed; "
                     f"the change was not applied: {hook}\n", 0o600)
     save_state(state_dir, state)
+    _env_settled(state_dir, target, target)
     print(f"upgraded: {previous} -> {target}" + (f"; {hook} (not applied)" if hook else ""))
     return "ok"
 
