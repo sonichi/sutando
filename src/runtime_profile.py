@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
-"""The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name.
+"""The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name
+and the account it is signed in to.
 
 What the owner's clients show as "which model is my agent on, what can it switch to, on which
-plan". The gateway bridge sends it as the heartbeat's top-level `runtime_profile` with the
-`runtime_profile.v1` capability, through the reader the sutando adapter injects. It carries no
-usage or limit state: the heartbeat's `health.quota` (`quota_status.v1`, src/quota_status.py) is
-their one source. `derive()` is pure; `gather()` reads the records other modules already keep:
+plan and which account". The gateway bridge sends it as the heartbeat's top-level
+`runtime_profile` with the `runtime_profile.v1` capability, through the reader the sutando adapter
+injects. It carries no usage or limit state: the heartbeat's `health.quota` (`quota_status.v1`,
+src/quota_status.py) is their one source. `derive()` is pure; `gather()` reads the records other modules already keep:
 
     input                                  owner
     state/core-runtime.json                the core launchers (which runtime)
-    the seat's model (settings, switch)    core_limit_hold.launch_model
+    the model in use                       core_session_model.in_use (the session's own report,
+                                           else the launch's settings and switch record)
     state/runtime-models.<runtime>.json    runtime_models (the runtime's own model list)
     state/quota-state.json                 its last request's model only, for the core's own login
     state/core-limit-hold.json             core_limit_hold (the held model is not offered as a switch)
-    the CLI's signed-in account            core_limit_hold.oauth_account (digest and plan name)
+    the CLI's signed-in account            core_limit_hold.oauth_account (digest and plan name);
+                                           claude_account.account_identity (email, organisation)
 
-The quota record names the version of a model alias only when it is the signed-in account's: a
-proxy record by its `acct_` label, a status line record by `quota_availability.from_statusline`.
+A session's report is a full model id, so it needs no list to be named; with no list the block
+goes out with no switch options. The quota record is the last resort for the version of a bare
+alias, and only when it is the signed-in account's: a proxy record by its `acct_` label, a status
+line record by `quota_availability.from_statusline`. Every session on that sign-in writes it, so
+it can name a pool worker's version of the same family; the session's report never does.
 
 Unknown is null, never guessed: a Codex core reports no plan, an unknown core model sends no
-block at all (the schema requires one), and `workers` stays [] until a worker reports its own
-model. A switch option's `token` is the runtime list's opaque row key, the id a recovery card's
+block at all (the schema requires one), `identity` is left out when neither its email nor its
+organisation is known (a Codex core sends none: its sign-in file is a cache, not a confirmed
+login), and `workers` stays [] until a worker reports its own model. A switch
+option's `token` is the runtime list's opaque row key, the id a recovery card's
 `switch_model:<token>` click names, so a client's switch reaches the executor's own allowlist.
 The literal wire examples are `contracts/runtime_profile.v1/heartbeat.*.json`.
 
@@ -48,6 +56,9 @@ RUNTIMES = ("claude", "codex")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*(\[[A-Za-z0-9._-]+\])?$")
 _WORKER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ACCOUNT = re.compile(r"^acct_[A-Za-z0-9_-]{1,48}$")
+EMAIL_MAX = 254
+ORGANIZATION_MAX = 120
+_EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]+$")
 _FAMILIES = ("opus", "sonnet", "haiku", "fable")
 _CLAUDE_ID = re.compile(r"^claude-(opus|sonnet|haiku|fable)-(\d+(?:-\d+)*)$")
 _ROW_MODEL = re.compile(r"^(Opus|Sonnet|Haiku|Fable) (\d+(?:\.\d+)*)$")
@@ -113,10 +124,38 @@ def _plan(value: Any) -> Any:
     return dict(value) if _label(value["name"]) and account_ok else False
 
 
+def _email(value: Any) -> Optional[str]:
+    if isinstance(value, str) and len(value) <= EMAIL_MAX and value.isprintable() and _EMAIL.fullmatch(value):
+        return value
+    return None
+
+
+def _organization(value: Any) -> Optional[str]:
+    if isinstance(value, str) and 1 <= len(value) <= ORGANIZATION_MAX and value == value.strip() \
+            and value.isprintable():
+        return value
+    return None
+
+
+def identity(email: Any, organization: Any) -> Optional[dict]:
+    """The signed-in account's email and organisation, each dropped on its own when unusable;
+    None when neither is left, so the block then carries no `identity`."""
+    out = {k: v for k, v in (("email", _email(email)), ("organization", _organization(organization))) if v}
+    return out or None
+
+
+def _identity_ok(value: Any) -> bool:
+    return isinstance(value, dict) and bool(value) and set(value) <= {"email", "organization"} \
+        and identity(value.get("email"), value.get("organization")) == value
+
+
 def coerce(block: Any) -> Optional[dict]:
     """`block` when it is exactly a runtime_profile.v1 block (schema.json), else None."""
     keys = {"v", "reported_at", "model", "switch_options", "plan", "workers"}
-    if not isinstance(block, dict) or set(block) != keys or block["v"] != VERSION or isinstance(block["v"], bool):
+    if not isinstance(block, dict) or set(block) - {"identity"} != keys or block["v"] != VERSION \
+            or isinstance(block["v"], bool):
+        return None
+    if "identity" in block and not _identity_ok(block["identity"]):
         return None
     if _epoch(block["reported_at"]) != block["reported_at"] or _model(block["model"]) is None:
         return None
@@ -224,7 +263,8 @@ def switch_options(runtime: str, offered: List[dict]) -> List[dict]:
 
 
 def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict],
-           plan_name: Optional[str], account_digest: Optional[str], now: float) -> Optional[dict]:
+           plan_name: Optional[str], account_digest: Optional[str], now: float,
+           signed_in: Optional[dict] = None) -> Optional[dict]:
     """The block for one heartbeat, or None when the core's runtime or model is unknown."""
     if runtime not in RUNTIMES or _model(model) is None or model["runtime"] != runtime:
         return None
@@ -236,8 +276,11 @@ def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict]
         account = core_recovery_state.account_label(account_digest)
         if account:
             plan = {"account": account, **plan}
-    return coerce({"v": VERSION, "reported_at": int(now), "model": dict(model),
-                   "switch_options": switch_options(runtime, offered), "plan": plan, "workers": []})
+    out = {"v": VERSION, "reported_at": int(now), "model": dict(model),
+           "switch_options": switch_options(runtime, offered), "plan": plan, "workers": []}
+    who = identity(signed_in.get("email"), signed_in.get("organization")) \
+        if isinstance(signed_in, dict) else None
+    return coerce(dict(out, identity=who) if who else out)
 
 
 # ---- gathering ------------------------------------------------------------------------------
@@ -279,7 +322,9 @@ def _own_record(payload: Any, digest: Optional[str]) -> Optional[dict]:
 
 def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     """The block as the next heartbeat would send it. Read-only."""
+    import claude_account
     import core_limit_hold
+    import core_session_model
     import quota_availability as qa
     import recovery_actions
     import runtime_models
@@ -300,9 +345,11 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     keys = recovery_actions.switch_offer(workspace, runtime, avoid=hold.get("model") if hold else None,
                                          launch_model=value)
     hint = qa.record_model(_own_record(record.payload if record else None, digest))
-    return derive(runtime=runtime, model=claude_model(value, rows, hint),
+    running = core_session_model.in_use(workspace, value)["model"]
+    return derive(runtime=runtime, model=claude_model(running, rows, hint),
                   offered=[by_key[k] for k in keys if k in by_key],
-                  plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest, now=at)
+                  plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest, now=at,
+                  signed_in=claude_account.account_identity(acct))
 
 
 def read(workspace: Path, now: Optional[float] = None) -> Optional[dict]:

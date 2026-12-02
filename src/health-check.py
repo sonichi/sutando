@@ -1697,7 +1697,7 @@ def check_skill_last_runs(workspace_dir: Optional[Path] = None, roots=None) -> l
     ws = Path(workspace_dir) if workspace_dir else WORKSPACE_DIR
     state = (ws / "state").resolve()
     rows = []
-    for name, rel in skill_roots.declared_values(SKILL_LAST_RUN_FIELD,
+    for name, rel in skill_roots.declared_strings(SKILL_LAST_RUN_FIELD,
                                                  skill_roots.skill_roots(ws) if roots is None else roots):
         path = (state / rel).resolve()
         if not rel.endswith(".json") or not path.is_relative_to(state):
@@ -6099,7 +6099,7 @@ def check_core_request_rejections(window_sec: int = 900, sustained: int = 5,
         check["detail"] = "quota-state.json present but unreadable"
         return check
     from quota_availability import trusted_record  # src/ is on sys.path
-    if isinstance(data, dict) and trusted_record(data) is None:
+    if isinstance(data, dict) and trusted_record(data, workspace=WORKSPACE_DIR) is None:
         check["detail"] = "quota record is another login's status line record — not this core's"
         return check
     ledger = data.get("recent_rejections") if isinstance(data, dict) else None
@@ -6202,7 +6202,7 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
         check["detail"] = "quota-state.json is not a JSON object"
         return check
     from quota_availability import trusted_record  # src/ is on sys.path
-    if trusted_record(data) is None:
+    if trusted_record(data, workspace=WORKSPACE_DIR) is None:
         check["detail"] = "quota record is another login's status line record — not this core's"
         return check
     headers = data.get("headers")
@@ -6305,16 +6305,9 @@ def _window_summary(windows: dict) -> str:
 
 
 def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`.
-
-    Empty/whitespace -> None, so the caller falls back to the vanilla item —
-    the same contract the proxy implements.
-    """
-    dir_ = (config_dir or "").strip()
-    if not dir_:
-        return None
-    digest = hashlib.sha256(dir_.encode()).hexdigest()[:8]
-    return f"Claude Code-credentials-{digest}"
+    """Mirror of credential-proxy.ts `scopedKeychainService`; the rule is claude_account's."""
+    from claude_account import keychain_service
+    return keychain_service(config_dir)
 
 
 def _keychain_service_exists(service: str) -> bool:
@@ -13451,7 +13444,7 @@ def _quota_record_from_statusline() -> bool:
     except (OSError, ValueError):
         return False
     from quota_availability import from_statusline  # src/ is on sys.path
-    return from_statusline(data)
+    return from_statusline(data, workspace=WORKSPACE_DIR)
 
 
 def check_credential_proxy() -> dict:

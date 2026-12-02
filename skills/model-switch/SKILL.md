@@ -164,8 +164,10 @@ the card was built with are kept by its event id (`<workspace>/state/model-card-
 is resolved through its own card's ids (`sonnet[1m]`), so it never changes the context size the list
 names, and it acts only while the list still has that id. An entry whose id is not a model name (one
 starting with `-`, say) or whose title is too long for a button is left out. The card names the model in
-use, read only from `<workspace>/state/model-switch.json` and matched by exact id (an id the list
-lacks is named as recorded and no button is marked); with no record it says "the default model". A
+use: the one the core's session reports, else its configured one (`src/core_session_model.py`); the
+record in `<workspace>/state/model-switch.json` names it only while it agrees. It is matched to the
+list by exact id (an id the list lacks is named as it runs and no button is marked); when nothing
+says it reads "the default model". A
 card shows up to six models as buttons; a longer list (up to 60) is a row per family ("GPT-6 Sol"),
 its levels ("High", "Low") the row's taps, the family in use tagged "In use", so every model is one tap. With no readable list the menu is not posted (`{"status": "failed", "why": …}`: say
 the `why`). It goes only to the owner's checked DM. `status` prints the same reading as JSON.

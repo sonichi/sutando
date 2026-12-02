@@ -416,7 +416,7 @@ done
 echo
 echo "==== TEST: re-run commit (idempotency) ===="
 out="$(RUN_MIGRATE commit --source A,B,C 2>&1)"
-if echo "$out" | grep -q "prior migration sentinel — skip"; then
+if grep -q <<<"$out" "prior migration sentinel — skip"; then
     echo "  OK: re-run detects sentinel + skips all 3 sources"
 else
     echo "  FAIL: re-run did not detect sentinel; output:"
@@ -447,7 +447,7 @@ COMMIT2_BACKUP_ID="$(ls "$DEST/state/migration-backup-"*.tar.gz | sort -r | head
 echo
 echo "==== TEST: --delete-source requires --backup-id ===="
 out="$(RUN_MIGRATE commit --source A,B,C --delete-source 2>&1 || true)"
-if echo "$out" | grep -q "ERROR: --delete-source requires --backup-id"; then
+if grep -q <<<"$out" "ERROR: --delete-source requires --backup-id"; then
     echo "  OK: --delete-source without --backup-id refused with explanation"
 else
     echo "  FAIL: --delete-source without --backup-id should refuse, got: $out"
@@ -458,7 +458,7 @@ fi
 echo
 echo "==== TEST: --delete-source actually removes sources ===="
 out2="$(RUN_MIGRATE commit --source A,B,C --delete-source --backup-id "$COMMIT2_BACKUP_ID" 2>&1 || true)"
-if echo "$out2" | grep -q "deleted:"; then
+if grep -q <<<"$out2" "deleted:"; then
     # Pick a known-sidecared source file that sha-matches dest:
     # state/contextual-chips.json was newest-mtime'd; A's version landed at dest.
     # Verify A's source contextual-chips.json is now gone post-delete-source.

@@ -14,11 +14,13 @@
 
 import { createServer, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { execFileSync } from 'node:child_process';
-import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { writeFileSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { statusPath } from '../../../src/workspace_default.js';
+import { vaultLookup, type VaultLookupResult } from '../../../src/vault-secret.js';
 
 const PORT = 7846;
 const UPSTREAM = 'https://api.anthropic.com';
@@ -418,6 +420,28 @@ export function authUnavailableBody(verdict: 'expired' | 'rejected'): string {
 	});
 }
 
+export function clientUnknownBody(): string {
+	return JSON.stringify({
+		type: 'error',
+		error: {
+			type: 'authentication_error',
+			message: 'sutando credential-proxy: this session\'s client secret is not current (a newer launch of it ' +
+				'replaced it). Restart the session.',
+		},
+	});
+}
+
+export function setupTokenRefusedBody(): string {
+	return JSON.stringify({
+		type: 'error',
+		error: {
+			type: 'authentication_error',
+			message: 'sutando credential-proxy: the setup token stored for this account was refused. Make a new one ' +
+				'with `claude setup-token` and store it: python3 src/claude_setup_token.py enroll',
+		},
+	});
+}
+
 // Injectable seams (keychain, refresh, upstream, clock) so the proxy's failure
 // semantics are testable hermetically; defaults are the production bindings.
 export interface RejectionRecord {
@@ -509,6 +533,133 @@ export function limitState(record: unknown): LimitState {
 
 export type CredentialState = 'ok' | 'exhausted';
 
+// A core launch's per-launch client secret (src/claude_setup_token.py issues it); only a secret listed
+// in the owner-only registry is traded for the account's setup token, else the account's sign-in.
+export const CLIENT_PREFIX = 'sutando-client-';
+export const SETUP_TOKEN_SERVICE_PREFIX = 'CLAUDE_CODE_OAUTH_TOKEN_';
+const CLIENT_SECRET = /^sutando-client-[0-9a-f]{64}$/;
+
+const SESSION_NAME = /^[A-Za-z0-9_.:-]{1,128}$/;
+const GENERATION = /^[0-9a-f]{16}$/;
+
+// How long a process's start time is reused: a secret is honoured for at most this long after its claude exits.
+export const START_CACHE_MS = 5_000;
+
+/** A process's start time as `ps -o lstart=` prints it (C locale, spaces collapsed, as the launch records it),
+ *  or null when it is not running. */
+export function processStart(pid: number): Promise<string | null> {
+	return new Promise((resolve) => {
+		execFile('ps', ['-o', 'lstart=', '-p', String(pid)], { timeout: 3_000, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } }, (err, out) => {
+			const t = String(out ?? '').replace(/\s+/g, ' ').trim();
+			resolve(err || !t ? null : t);
+		});
+	});
+}
+
+/** The secrets of launches still running. A registry line (`session secret generation`) counts only when its
+ *  launch's own record (`pid-<session>.<generation>`: pid, generation, start time) exists, so a record of an
+ *  earlier launch of that session never counts, and its pid is still that same process (start time).
+ *  `now` is monotonic, so a wall-clock step cannot stretch the START_CACHE_MS window. */
+export function clientRegistry(
+	path: string = statusPath('claude-setup-token/clients'),
+	startOf: (pid: number) => Promise<string | null> = processStart, now: () => number = () => performance.now(),
+): () => Promise<string[]> {
+	const starts = new Map<number, { at: number; value: Promise<string | null> }>();
+	const cachedStart = (pid: number) => {
+		const hit = starts.get(pid);
+		if (hit && now() - hit.at < START_CACHE_MS) return hit.value;
+		const value = startOf(pid);
+		starts.set(pid, { at: now(), value });
+		return value;
+	};
+	return async () => {
+		let text: string;
+		try { text = readFileSync(path, 'utf8'); } catch { return []; }
+		const out: string[] = [];
+		for (const line of text.split('\n')) {
+			const [session, secret, generation, extra] = line.trim().split(/\s+/);
+			if (extra !== undefined || !SESSION_NAME.test(session ?? '') || !CLIENT_SECRET.test(secret ?? '')
+				|| !GENERATION.test(generation ?? '')) continue;
+			let rec: string;
+			try { rec = readFileSync(join(dirname(path), `pid-${session}.${generation}`), 'utf8').replace(/\s+/g, ' ').trim(); } catch { continue; }
+			const [pidText, recGeneration, ...when] = rec.split(' ');
+			const pid = Number(pidText);
+			if (recGeneration !== generation || !Number.isInteger(pid) || pid <= 1 || when.length === 0) continue;
+			if (await cachedStart(pid) === when.join(' ')) out.push(secret);
+		}
+		return out;
+	};
+}
+
+/** Pure: the bearer is exactly one of the registered secrets (constant-time per candidate). */
+export function isRegisteredClient(authorization: unknown, secrets: string[]): boolean {
+	if (typeof authorization !== 'string' || !authorization.startsWith(`Bearer ${CLIENT_PREFIX}`)) return false;
+	const got = Buffer.from(authorization.slice('Bearer '.length));
+	let match = false;
+	for (const s of secrets) {
+		const want = Buffer.from(s);
+		if (want.length === got.length && timingSafeEqual(want, got)) match = true;
+	}
+	return match;
+}
+const SETUP_TOKEN_TTL_MS = 60_000;
+const SETUP_TOKEN_ERROR_BACKOFF_MAX_MS = 10 * 60_000;
+
+export interface SetupTokens {
+	get: (key: string) => Promise<string>;
+	// Re-reads now (after the token was refused upstream) and answers the fresh value.
+	refresh: (key: string) => Promise<string>;
+}
+
+export const NO_SETUP_TOKENS: SetupTokens = { get: async () => '', refresh: async () => '' };
+
+/** Per-account setup tokens from the Keychain, read off the request path: a first read is awaited (async),
+ *  later ones refresh in the background every `ttlMs`; an unreadable Keychain backs off and keeps the last value. */
+export function setupTokenStore(
+	lookup: (service: string) => Promise<VaultLookupResult> = vaultLookup,
+	now: () => number = Date.now, ttlMs = SETUP_TOKEN_TTL_MS, errorBackoffMaxMs = SETUP_TOKEN_ERROR_BACKOFF_MAX_MS,
+): SetupTokens {
+	type Entry = { value: string; due: number; wait: number; loaded: boolean; inflight: Promise<string> | null };
+	const entries = new Map<string, Entry>();
+	const load = (key: string): Promise<string> => {
+		const e: Entry = entries.get(key) ?? { value: '', due: 0, wait: ttlMs, loaded: false, inflight: null };
+		entries.set(key, e);
+		if (!e.inflight) {
+			e.inflight = lookup(`${SETUP_TOKEN_SERVICE_PREFIX}${key}`).then((r) => {
+				if (r.state === 'error') e.wait = Math.min(Math.max(ttlMs, e.wait * 2), errorBackoffMaxMs);
+				else { e.value = r.value; e.wait = ttlMs; }
+				e.due = now() + e.wait;
+				e.loaded = true;
+				return e.value;
+			}).finally(() => { e.inflight = null; });
+		}
+		return e.inflight;
+	};
+	return {
+		get: async (key) => {
+			const e = entries.get(key);
+			// Until a key's first read lands, every caller waits on that one read.
+			if (!e || !e.loaded) return load(key);
+			if (now() >= e.due) void load(key);
+			return e.value;
+		},
+		refresh: (key) => load(key),
+	};
+}
+
+/** Same digest as claude_account.account_digest: the key the account switch saves sign-ins under. */
+export function accountKeyOf(a: Record<string, unknown> | null): string | null {
+	if (!a) return null;
+	const ident = ['accountUuid', 'organizationUuid', 'emailAddress'].map((k) => (a[k] ? String(a[k]) : ''));
+	if (!ident.some(Boolean)) return null;
+	return createHash('sha256').update(ident.join('\0')).digest('hex').slice(0, 16);
+}
+
+/** Bind at start when either credential is there; requests with neither are still refused. */
+export function shouldBind(hasLogin: boolean, hasSetupToken: boolean): boolean {
+	return hasLogin || hasSetupToken;
+}
+
 export interface ProxyDeps {
 	readCredCandidates: () => StoredClaudeOAuth[];
 	writeCred: (service: string, oauth: ClaudeOAuth) => boolean;
@@ -534,6 +685,19 @@ export interface ProxyDeps {
 	scopedItem: string | null;
 	// That config dir, for the selection log lines only.
 	configDir: string;
+	// The folder's account, key and quota label from one read; the setup tokens by key (none: NO_SETUP_TOKENS).
+	accountSnapshot: () => AccountSnapshot | null;
+	setupTokens: SetupTokens;
+	// The registered per-launch client secrets (none: no setup token is ever substituted).
+	clientSecrets: () => Promise<string[]>;
+}
+
+export interface AccountSnapshot { key: string; label: string | null }
+
+/** Key and label of one `oauthAccount` read, so a switch between two reads cannot mix two accounts. */
+export function accountSnapshotOf(a: Record<string, unknown> | null): AccountSnapshot | null {
+	const key = accountKeyOf(a);
+	return key ? { key, label: labelOf(a) } : null;
 }
 
 export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
@@ -554,6 +718,10 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 		giveUpAfter: REFRESH_GIVE_UP_AFTER,
 		scopedItem: null,
 		configDir: (process.env.CLAUDE_CONFIG_DIR ?? '').trim(),
+		accountSnapshot: () => accountSnapshotOf(readOauthAccount()),
+		clientSecrets: async () => [],
+		// The running proxy passes setupTokenStore(); an embedder or test reads no Keychain.
+		setupTokens: NO_SETUP_TOKENS,
 		...overrides,
 	};
 	// One source for the scoped item: the item the account is bound to is the item the proxy reads.
@@ -603,6 +771,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 
 	// The service in use is logged at start and on change, never per request.
 	let announced: string | null = null;
+	let announcedSetup: string | null = null;
 	function pick(): StoredClaudeOAuth | null {
 		const own = ownCandidates(deps.readCredCandidates(), deps.scopedItem);
 		const stored = selectCred(own, deps.now(), rejectedToken);
@@ -689,18 +858,37 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 			delete headers['keep-alive'];
 			delete headers['transfer-encoding'];
 
-			const hasClientAuth = !!headers['authorization'] || !!headers['x-api-key'];
+			// A client secret is never forwarded. A registered one (that session's current launch) gets the
+			// account's setup token, else its sign-in; an unknown or superseded one is refused here.
+			const auth = headers['authorization'];
+			const looksClient = typeof auth === 'string' && auth.startsWith(`Bearer ${CLIENT_PREFIX}`);
+			const onClient = looksClient && isRegisteredClient(auth, await deps.clientSecrets());
+			if (looksClient && !onClient) {
+				res.writeHead(401, { 'content-type': 'application/json' });
+				res.end(clientUnknownBody());
+				return;
+			}
+			const hasClientAuth = (!!auth && !looksClient) || !!headers['x-api-key'];
 
 			// Read token fresh from keychain each request, refreshing it first if it
 			// is at/near expiry (self-refresh covers headless nodes).
 			// Kept so a scoped token that cannot be recovered hands back to it, never to the shared item.
-			const clientAuthorization = headers['authorization'];
+			const clientAuthorization = looksClient ? undefined : auth;
 			const accountBefore = deps.readAccount();
-			const stored = await resolveCredential();
+			// One read gives the token's key and the quota label, so a switch cannot pair two accounts.
+			const snapshot = onClient ? deps.accountSnapshot() : null;
+			const setupKey = snapshot?.key ?? null;
+			let setupToken = setupKey ? await deps.setupTokens.get(setupKey) : '';
+			const stored = setupToken ? null : await resolveCredential();
 			// The token this proxy injected, if any — non-null means WE authored the
 			// request's auth and own the 401-recovery duty for it.
 			let injectedToken: string | null = null;
-			if (!stored) {
+			if (setupToken) {
+				headers['authorization'] = `Bearer ${setupToken}`;
+				deps.recordCredentialState('ok');
+				if (announcedSetup !== setupKey) console.log(`${ts()} [Proxy] account ${snapshot?.label ?? 'unlabelled'}: using its setup token`);
+				announcedSetup = setupKey;
+			} else if (!stored) {
 				if (!hasClientAuth && deps.scopedItem) {
 					res.writeHead(401, { 'content-type': 'application/json' });
 					res.end(authMissingBody(deps.scopedItem, deps.configDir));
@@ -736,7 +924,8 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 				}
 			}
 
-			let account = injectedToken && stored
+			if (looksClient && headers['authorization'] === auth) delete headers['authorization'];
+			let account = setupToken ? (snapshot?.label ?? null) : injectedToken && stored
 				? boundAccount(stored.service, deps.scopedService(), accountBefore, deps.readAccount()) : null;
 			const forward = (attempt: number): void => {
 				let timedOut = false;
@@ -763,6 +952,25 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 							deps.updateQuotaState(quotaHeaders, requestModel(body), account);
 						}
 
+						if (upRes.statusCode === 401 && setupToken && setupKey && attempt === 0) {
+							// A rotated token is re-read at once; the same token refused again is not retried.
+							upRes.resume();
+							upRes.on('end', async () => {
+								const fresh = await deps.setupTokens.refresh(setupKey);
+								if (fresh && fresh !== setupToken) {
+									console.log(`${ts()} [Proxy] setup token refused; retrying once with the re-read one`);
+									setupToken = fresh;
+									headers['authorization'] = `Bearer ${fresh}`;
+									forward(1);
+									return;
+								}
+								console.error(`${ts()} [Proxy] the account's setup token was refused upstream — store a new one`);
+								deps.recordCredentialState('exhausted', 'setup token refused upstream');
+								res.writeHead(401, { 'content-type': 'application/json' });
+								res.end(setupTokenRefusedBody());
+							});
+							return;
+						}
 						if (upRes.statusCode === 401 && injectedToken && attempt === 0) {
 							// 401 on proxy-authored auth is an auth-state transition, not a
 							// generic failure: reload → refresh → retry once → give up loud.
@@ -889,9 +1097,18 @@ function readQuotaFile(): Record<string, unknown> {
 	}
 }
 
-function writeQuotaFile(state: Record<string, unknown>): void {
-	mkdirSync(dirname(QUOTA_FILE), { recursive: true });
-	writeFileSync(QUOTA_FILE, JSON.stringify(state, null, 2));
+/** Replace the record atomically with an owner-only file: it names a sign-in address. A wider
+ *  file already on disk is tightened by the replace; where modes do not apply, `mode` is ignored. */
+export function writeQuotaFile(state: Record<string, unknown>, path: string = QUOTA_FILE): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	try {
+		writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600, flag: 'wx' });
+		renameSync(tmp, path);
+	} catch (err) {
+		try { unlinkSync(tmp); } catch { /* never created */ }
+		throw err;
+	}
 }
 
 /** The record after one rejection is appended. A 429 after the headers ends an
@@ -936,12 +1153,13 @@ export function boundAccount(
 	return scoped && service === scoped && before && before === after ? before : null;
 }
 
-/** The `acct_` label of the account the CLI in `configDir` is signed in to, else null.
- *  Same digest as core_limit_hold.account_digest; only non-secret identity fields are read. */
-export function accountLabel(
-	configDir = process.env.CLAUDE_CONFIG_DIR,
-	read: (path: string) => string = (path) => readFileSync(path, 'utf8'),
-): string | null {
+type ReadText = (path: string) => string;
+const readText: ReadText = (path) => readFileSync(path, 'utf8');
+
+/** The `oauthAccount` object of the CLI's `.claude.json` in `configDir`, else null; no token is in it. */
+export function readOauthAccount(
+	configDir = process.env.CLAUDE_CONFIG_DIR, read: ReadText = readText,
+): Record<string, unknown> | null {
 	if (!configDir) return null;
 	let acct: unknown;
 	try {
@@ -949,29 +1167,88 @@ export function accountLabel(
 	} catch {
 		return null;
 	}
-	if (!acct || typeof acct !== 'object' || Array.isArray(acct)) return null;
-	const a = acct as Record<string, unknown>;
+	return acct && typeof acct === 'object' && !Array.isArray(acct) ? acct as Record<string, unknown> : null;
+}
+
+/** The `acct_` label of an `oauthAccount` object, else null.
+ *  Same digest as claude_account.account_digest; only non-secret identity fields are read. */
+export function labelOf(a: Record<string, unknown> | null): string | null {
+	if (!a) return null;
 	const ident = ['accountUuid', 'organizationUuid', 'emailAddress'].map((k) => (a[k] ? String(a[k]) : ''));
 	if (!ident.some(Boolean)) return null;
 	return `acct_${createHash('sha256').update(ident.join('\0')).digest('hex').slice(0, 6)}`;
 }
 
+/** The `acct_` label of the account the CLI in `configDir` is signed in to, else null. */
+export function accountLabel(configDir = process.env.CLAUDE_CONFIG_DIR, read: ReadText = readText): string | null {
+	return labelOf(readOauthAccount(configDir, read));
+}
+
+export type AccountIdentity = Record<string, string>;
+const IDENTITY_FIELDS: Array<[string, string]> = [['email', 'emailAddress'], ['organization', 'organizationName'],
+	['organization_type', 'organizationType'], ['organization_role', 'organizationRole']];
+const IDENTITY_KEYS = [...IDENTITY_FIELDS.map(([k]) => k), 'label'];
+const IDENTITY_TEXT_MAX = 120;
+
+function identityText(value: unknown): string {
+	if (typeof value !== 'string') return '';
+	const flat = value.replace(/[\x00-\x20\x7f]+/g, ' ').replace(/^ +| +$/g, '');
+	return Array.from(flat).slice(0, IDENTITY_TEXT_MAX).join('').replace(/^ +| +$/g, '');
+}
+
+/** Same rule as claude_account.account_identity; both run tests/fixtures/account-identity.parity.json. */
+export function identityOf(a: Record<string, unknown> | null): AccountIdentity | null {
+	if (!a || !labelOf(a)) return null;
+	const out: AccountIdentity = {};
+	for (const [key, src] of IDENTITY_FIELDS) {
+		const text = identityText(a[src]);
+		if (text) out[key] = text;
+	}
+	const orgId = identityText(a.organizationUuid);
+	const which = out.organization || (orgId ? `org ${Array.from(orgId).slice(0, 8).join('')}` : '');
+	const label = [out.email ?? '', which].filter(Boolean).join(' \u00b7 ');
+	if (!label) return null;
+	out.label = label;
+	return out;
+}
+
+/** The identity a record carries, reduced to its known text fields; null without a label. */
+export function storedIdentity(record: unknown): AccountIdentity | null {
+	const raw = (record as { identity?: unknown } | null)?.identity;
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const out: AccountIdentity = {};
+	for (const key of IDENTITY_KEYS) {
+		const text = identityText((raw as Record<string, unknown>)[key]);
+		if (text) out[key] = text;
+	}
+	return out.label ? out : null;
+}
+
+/** The identity to stamp beside `account`: the config dir's login, only while it is still that account. */
+export function identityFor(account: string | null, acct: Record<string, unknown> | null): AccountIdentity | null {
+	return account && labelOf(acct) === account ? identityOf(acct) : null;
+}
+
 /** The record one header-bearing response writes; it replaces the file. `account` is the
- *  label of the credential that request was sent with; a write without one names no account. */
+ *  label of the credential that request was sent with; a write without one names no account.
+ *  `identity` names that account for a person; without one the same account's earlier name stays. */
 export function quotaStateFromHeaders(
 	prev: Record<string, unknown>, headers: Record<string, string>, model: string, nowIso: string,
-	account: string | null = null,
+	account: string | null = null, identity: AccountIdentity | null = null,
 ): Record<string, unknown> {
 	// The header write replaces the file, so carry the rejection ledger across it.
 	const prevLedger = prev.recent_rejections;
 	// Another account's model hint is not carried: a model-less request names no model then.
 	const prevAccount = (typeof prev.account === 'string' && prev.account) || null;
 	const lastRequest = withLastRequest(prevAccount === (account || null) ? prev : {}, model, nowIso);
+	const named = account
+		? storedIdentity({ identity }) ?? (prevAccount === account ? storedIdentity(prev) : null) : null;
 	const state: Record<string, unknown> = {
 		available: true,
 		last_checked: nowIso,
 		headers,
 		...(account ? { account } : {}),
+		...(named ? { identity: named } : {}),
 		recent_rejections: Array.isArray(prevLedger) ? prevLedger.filter(isRejectionRecord) : [],
 		...(lastRequest ? { last_request: lastRequest } : {}),
 		// The header write replaces the file — carry credential health across it
@@ -1006,7 +1283,8 @@ export function quotaStateFromHeaders(
 
 function updateQuotaState(headers: Record<string, string>, model = '', account: string | null = null): void {
 	try {
-		writeQuotaFile(quotaStateFromHeaders(readQuotaFile(), headers, model, new Date().toISOString(), account));
+		writeQuotaFile(quotaStateFromHeaders(readQuotaFile(), headers, model, new Date().toISOString(), account,
+			identityFor(account, readOauthAccount())));
 	} catch { /* best effort */ }
 }
 
@@ -1018,18 +1296,20 @@ function updateQuotaState(headers: Record<string, string>, model = '', account: 
 const _entryName = (process.argv[1] ?? '').split(/[\\/]/).pop() ?? '';
 const isMain = _entryName === 'credential-proxy.ts' || _entryName === 'credential-proxy.js';
 
-if (isMain) {
-	// Verify token exists at startup
-	const initToken = getOAuthToken();
-	if (!initToken) {
-		console.error('No OAuth token found in macOS keychain. Is Claude Code logged in?');
+if (isMain) void (async () => {
+	// Bind when the keychain holds a sign-in or the folder's account has a setup token.
+	const setupTokens = setupTokenStore();
+	const initKey = accountKeyOf(readOauthAccount());
+	const hasLogin = !!getOAuthToken();
+	if (!shouldBind(hasLogin, !!(initKey && await setupTokens.get(initKey)))) {
+		console.error('No OAuth token in macOS keychain and no setup token for this account. Is Claude Code logged in?');
 		process.exit(1);
 	}
-	console.log(`${ts()} [Proxy] OAuth token loaded from keychain (will re-read on each request)`);
+	console.log(`${ts()} [Proxy] ${hasLogin ? 'OAuth token loaded from keychain' : 'setup token found for this account'} (will re-read on each request)`);
 
-	createProxyServer().listen(PORT, '127.0.0.1', () => {
+	createProxyServer({ setupTokens, clientSecrets: clientRegistry() }).listen(PORT, '127.0.0.1', () => {
 		console.log(`${ts()} [Proxy] Credential proxy → http://localhost:${PORT}`);
 		console.log(`${ts()} [Proxy] Upstream: ${UPSTREAM}`);
 		console.log(`${ts()} [Proxy] Set ANTHROPIC_BASE_URL=http://localhost:${PORT} to route through proxy`);
 	});
-}
+})();

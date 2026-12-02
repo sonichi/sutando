@@ -80,8 +80,8 @@ def write_result(prompt):
 rec({"argv": sys.argv[1:], "pid": os.getpid(), "cwd": os.getcwd()})
 # Like Codex, the login is read once, at start; a later sign-in revokes it (D/revoked) and writes a new one.
 try:
-    TOKEN = open(os.path.join(os.environ["CODEX_HOME"], "auth.json")).read().strip()
-except (KeyError, OSError):
+    TOKEN = json.load(open(os.path.join(os.environ["CODEX_HOME"], "auth.json")))["tokens"]["access_token"]
+except (KeyError, OSError, ValueError, TypeError):
     TOKEN = ""
 
 
@@ -1132,7 +1132,7 @@ class AccountSwitch(SeatCase):
         if revoke:
             with open(self.fake_dir / "revoked", "a") as f:
                 f.write(revoke + "\n")
-        (self.codex_home / "auth.json").write_text(token)
+        (self.codex_home / "auth.json").write_text(json.dumps({"tokens": {"access_token": token}}))
 
     def starts(self):
         return len([r for r in self.sent() if "argv" in r])
@@ -2828,7 +2828,7 @@ class AdvisoryFailures(SeatCase):
             self.assertIn(line, out)
 
     def test_a_card_command_that_cannot_run_is_not_sent(self):
-        (self.codex_home / "auth.json").write_text("tok-a")
+        (self.codex_home / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-a"}}))
         s = self.make()
         s.card_argv = [str(self.fake_dir / "no-such-card")]
         s.signed_out("task-1.txt")

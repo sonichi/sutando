@@ -72,6 +72,8 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/agent_card.py
     packages/ag2-sparrow/ag2_sparrow/issued_cards.py
     packages/ag2-sparrow/ag2_sparrow/local_record.py
+    packages/ag2-sparrow/ag2_sparrow/detached_login.py
+    packages/ag2-sparrow/ag2_sparrow/claude_signin_handoff.py
     */node_modules/*
     */.venv/*
     */venv/*

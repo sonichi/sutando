@@ -32,6 +32,7 @@ CLI:
     python3 src/delivery/pane_gate.py deliver <session> <line> --runtime codex
         [--socket PATH] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit] [--dry-run]
     python3 src/delivery/pane_gate.py limit-holds --runtime claude < capture.txt   # exit 0 = limit alone
+    (--or-sign-in-stop: or the CLI's stopped-continue line at an empty composer)
 """
 
 from __future__ import annotations
@@ -702,6 +703,43 @@ def limit_holds(capture: Optional[str], adapter: RuntimeAdapter) -> bool:
     return abn is not None and abn.kind == "provider-limit"
 
 
+# Claude Code's line when a sign-in change cancels the automatic continue it set at a usage limit.
+SIGN_IN_STOPPED = re.compile(r"Automatic continue stopped\s*·\s*your login changed or ended", re.I)
+
+
+def stopped_by_sign_in(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The CLI says a sign-in change stopped its automatic continue, below the last turn row, and
+    the pane is at an empty composer with no turn running."""
+    if not capture or not capture.strip():
+        return False
+    lines = _tail_lines(capture)
+    tail = "\n".join(_SGR.sub("", ln) for ln in lines)
+    if frame_working(tail) or turn_running(capture, adapter, waits=False):
+        return False
+    line = prompt_line(capture, adapter)
+    if line is None or line.text:
+        return False
+    return bool(SIGN_IN_STOPPED.search("\n".join(_SGR.sub("", ln) for ln in live_tail(lines))))
+
+
+def staged_stop_holds(capture: Optional[str], adapter: RuntimeAdapter, staged: str,
+                      or_sign_in_stop: bool = True, width: int = 0) -> bool:
+    """After a sender typed `staged`: the composer holds exactly that text, and with it taken out the
+    pane still waits on the limit alone (or, with `or_sign_in_stop`, shows the stopped-continue line)."""
+    line = prompt_line(capture, adapter, width) if capture else None
+    if line is None or line.text != staged:
+        return False
+    rows = capture.splitlines()
+    i = max(n for n, raw in enumerate(rows) if _prompt_glyph(raw, adapter))
+    glyph = _prompt_glyph(rows[i], adapter)
+    rows[i] = rows[i][:rows[i].find(glyph) + len(glyph)] + " "
+    # A line longer than the pane wraps onto rows of its own, which go with it.
+    while width > 0 and i + 1 < len(rows) and staged and rows[i + 1].strip() and _SGR.sub("", rows[i + 1]).strip() in staged:
+        del rows[i + 1]
+    blank = "\n".join(rows)
+    return limit_holds(blank, adapter) or (or_sign_in_stop and stopped_by_sign_in(blank, adapter))
+
+
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
             runner: Callable = subprocess.run, env: Optional[dict] = None, workspace=None,
             probe=False) -> Verdict:
@@ -717,13 +755,34 @@ def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: s
 
 # tmux-send-line.sh's contract; 2 is its own argument rejection.
 EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pending", 6: "queued", 7: "unknown",
-               8: "not-limited"}
+               8: "not-limited", 9: "typed-not-sent"}
+
+
+# The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
+# key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8}), "codex": frozenset({2, 3, 4, 6, 8})}
+
+
+def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
+    """Row of the current prompt line in a visible-pane capture (the last row with the runtime's glyph),
+    the row tmux's cursor_y counts; None when there is none."""
+    rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
+    return rows[-1] if rows else None
+
+
+def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
+    """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
+    "unknown" for every other outcome (9: typed, Enter withheld; 1, 75, 124, 125; an exit no one
+    documented; a sender that did not finish: `code` None), since keys may have reached the pane."""
+    if code == 0:
+        return "sent"
+    return "refused" if code in REFUSED_BEFORE_TYPING.get(runtime, frozenset()) else "unknown"
 
 
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
     The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
     if runtime not in ADAPTERS:
@@ -737,6 +796,8 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--skip-if-queued", skip_if_queued]
     if require_limit:
         argv.append("--require-limit")
+    if require_stopped:
+        argv.append("--require-stopped")
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)
@@ -877,6 +938,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    pr = sub.add_parser("prompt-row")
+    pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
     ct.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     cf = sub.add_parser("composer-frame")
@@ -889,6 +952,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     hp.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
     lh = sub.add_parser("limit-holds")
     lh.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
+    lh.add_argument("--or-sign-in-stop", action="store_true",
+                    help="also accept the CLI's stopped-continue line at an empty composer")
+    lh.add_argument("--staged", default=None,
+                    help="after a write: the composer must hold exactly this text (staged_stop_holds)")
+    lh.add_argument("--width", type=int, default=0, help="pane width, to rejoin a wrapped staged line")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -959,6 +1027,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         print(text)
         return 0
+    if a.cmd == "prompt-row":
+        row = prompt_row(_read_stdin(), adapter)
+        if row is None:
+            print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
+            return EXIT_UNSAFE
+        print(row)
+        return 0
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser
         # Claude's indented word-wrap needs instead of a terminal-wrap width.
@@ -988,7 +1063,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
         return 0
     if a.cmd == "limit-holds":
-        if not limit_holds(_read_stdin(), adapter):
+        text = _read_stdin()
+        if a.staged is not None:
+            held = staged_stop_holds(text, adapter, a.staged, a.or_sign_in_stop, a.width)
+        else:
+            held = limit_holds(text, adapter) or (a.or_sign_in_stop and stopped_by_sign_in(text, adapter))
+        if not held:
             print("pane_gate: the pane does not wait on a usage limit alone", file=sys.stderr)
             return EXIT_UNSAFE
         return 0

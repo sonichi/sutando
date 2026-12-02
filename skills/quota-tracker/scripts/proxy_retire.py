@@ -229,7 +229,7 @@ def proxy_connections(runner: Callable = _run) -> Optional[List[str]]:
 def core_record_fresh(workspace) -> bool:
     from quota_availability import from_statusline, read_quota_record
     rec = read_quota_record(workspace)
-    return bool(rec and rec.fresh() and from_statusline(rec.payload))
+    return bool(rec and rec.fresh() and from_statusline(rec.payload, workspace=workspace))
 
 
 def decide(enabled: bool, sessions: List[str], connections: Optional[List[str]], fresh: bool,

@@ -133,9 +133,31 @@ class Declarations(_Tmp):
             skill_roots.declared_script(FIELD, self.engine)
         self.assertEqual(skill_roots.declared(FIELD, roots=[self.engine]).script, None)
 
+    def test_a_data_field_is_every_enabled_declarer_s_value_with_the_same_shadowing(self):
+        value = [{"card_id_prefix": "a:", "taps": {"go": "Go"}}]
+        self.skill(self.engine, "shipped", {"data": value}, script=None)
+        self.skill(self.engine, "off", {"data": value, "enabled": False}, script=None)
+        self.skill(self.engine, "none", {"other": 1}, script=None)
+        self.skill(self.engine, "broken", "{not json", script=None)
+        self.skill(self.ws / "skills", "shipped", {"data": "the owner's copy is shadowed"}, script=None)
+        self.skill(self.ws / "skills", "mine", {"data": {"any": "json"}}, script=None)
+        self.assertEqual(skill_roots.declared_values("data", [self.engine, self.ws / "skills"]),
+                         [("shipped", value), ("mine", {"any": "json"})])
+        self.assertEqual(skill_roots.declared_values("data", self.engine), [("shipped", value)])
+        self.assertEqual(skill_roots.declared_values("data", self.tmp / "absent"), [])
+
+    def test_a_data_field_from_a_skill_not_for_every_user_counts_for_nothing(self):
+        value = [{"card_id_prefix": "a:", "taps": {"go": "Go"}}]
+        for name, aud in (("dev", "developer"), ("typo", "devloper"), ("odd", 7)):
+            self.skill(self.ws / "skills", name, {"data": value, "audience": aud}, script=None)
+        self.skill(self.ws / "skills", "for-users", {"data": value, "audience": "user"}, script=None)
+        self.skill(self.ws / "skills", "unsaid", {"data": value}, script=None)
+        self.assertEqual([n for n, _ in skill_roots.declared_values("data", self.ws / "skills")],
+                         ["for-users", "unsaid"])
 
 
-class DeclaredValues(_Tmp):
+
+class DeclaredStrings(_Tmp):
     def test_string_values_of_enabled_manifests_with_the_shipped_copy_first(self):
         self.skill(self.engine, "a", {"name": "a", FIELD: "a/last.json"}, script=None)
         self.skill(self.engine, "off", {"name": "off", "enabled": False, FIELD: "x.json"}, script=None)
@@ -143,7 +165,7 @@ class DeclaredValues(_Tmp):
         self.skill(self.engine, "bad", "{not json", script=None)
         self.skill(self.ws / "skills", "a", {"name": "a", FIELD: "shadowed.json"}, script=None)
         self.skill(self.ws / "skills", "b", {"name": "b", FIELD: "b.json"}, script=None)
-        got = skill_roots.declared_values(FIELD, [self.engine, self.ws / "skills"])
+        got = skill_roots.declared_strings(FIELD, [self.engine, self.ws / "skills"])
         self.assertEqual(got, [("a", "a/last.json"), ("b", "b.json")])
 
 

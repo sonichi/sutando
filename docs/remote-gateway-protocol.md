@@ -433,8 +433,11 @@ heartbeat at once. A broker that answers `400` or `422` to a beat carrying the b
 same beat again without it at once, and beats without it for the next hour.
 
 On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
-`runtime_profile.v1` capability: the core's model, the models it can switch to and its plan's
-name (schema and literal bodies in `contracts/runtime_profile.v1/`). It carries no usage and no
+`runtime_profile.v1` capability: the core's model, the models it can switch to, its plan's
+name and, as `identity`, the email and organisation of the account it is signed in to (a Claude
+core only: a Codex core's sign-in file is a cache that can outlive a refused session, so it sends
+none; the key is absent when neither is known; the broker serves it only to the
+agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
 CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
@@ -459,6 +462,12 @@ re-read every 15 seconds and a change other than `reported_at` sends the beat at
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
 a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
 only if that beat is refused too are `health.recovery` and `health.quota` dropped.
+
+`health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
+the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
+the core's when the worker shares the core's Claude folder, else the account its current run was
+launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
+block and no capability.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
