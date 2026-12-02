@@ -271,6 +271,34 @@ with tempfile.TemporaryDirectory() as td:
               and not any("DROPPED" in line for line in logged),
               "and the result stays for the next pass, never reported dropped")
 
+        # --- create itself fails (503, then 429): the same backoff, the result stays pending
+        m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+        calls = []
+
+        def create_fails(method, path, payload=None, timeout=35):
+            if payload.get("op") == "create":
+                code = 503 if not calls else 429
+                calls.append(code)
+                raise urllib.error.HTTPError("https://gw/v1/room", code, "busy", {}, io.BytesIO(b"{}"))
+            return fake_req(method, path, payload, timeout)
+
+        sent.clear()
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+        m._req = create_fails
+        logged, got = [], []
+        clock = [1000.0]
+        with mock.patch.object(m, "_log", logged.append), \
+                mock.patch.object(m.time, "monotonic", lambda: clock[0]):
+            write_task(tasks, "task-create-raises")
+            for _ in range(120):
+                got.append(m._guarded_result_body("task-create-raises", BODY))
+                clock[0] += 1.0
+        m._req = fake_req
+        check(calls[:2] == [503, 429] and len(calls) <= 3,
+              f"a create that raises backs off too: at most 3 in 120 scans ({len(calls)})")
+        check(all(b is None for b, _ in got) and not any("DROPPED" in line for line in logged),
+              "and the result stays pending, never reported dropped")
+
         # --- no cache to forget (missing or unreadable): nothing is written
         m._WITHHELD_DM_CACHE.unlink()
         m._forget_review_room()

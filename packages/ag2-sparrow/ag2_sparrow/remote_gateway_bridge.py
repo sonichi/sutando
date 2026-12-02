@@ -844,6 +844,9 @@ def _owner_review_dm(owner: str) -> str:
     delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
     if time.monotonic() < due:
         raise RuntimeError("a new private review room is not due yet")
+    # Recorded before the request, so a create that raises waits too; a usable room clears it.
+    delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
+    _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
     answer = _req("POST", "/v1/room", {
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
@@ -851,8 +854,6 @@ def _owner_review_dm(owner: str) -> str:
     }, timeout=_ROOM_POST_TIMEOUT_S)
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
     if not room or room in refused:
-        delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
-        _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
         raise RuntimeError("gateway did not return a new private review room")
     _REVIEW_ROOM_CREATE_BACKOFF.pop(owner, None)
     _cache_review_room(owner, room, cached)
