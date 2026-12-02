@@ -911,7 +911,7 @@ def _review_room_upgraded(exc: BaseException) -> bool:
 
 
 def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False,
-                            room: str = "", tid: str = ""):
+                            room: str = "", tid: str = "", owner: str = ""):
     """After the review room `room` refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded,
     send the same review once to a new private room. -> the verdict to settle on, or None to leave
     the result for the next pass."""
@@ -932,7 +932,7 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             return None
     _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
          f"and the next one refused the send too; the record stays at {artifact}")
-    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too", tid)
+    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too", tid, owner)
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
@@ -973,7 +973,7 @@ def _drop_notice_binding(name: str, room: "str | None") -> "tuple[bool, str]":
     return True, ""
 
 
-def _report_dropped_review(artifact: Path, why: str, tid: str = "") -> None:
+def _report_dropped_review(artifact: Path, why: str, tid: str = "", owner: str = "") -> None:
     """Mark the review dropped, then queue the owner one notice bound to this lane's owner DM. A mark
     that fails is logged loudly and the notice still goes, since the health check cannot list it."""
     try:
@@ -989,21 +989,29 @@ def _report_dropped_review(artifact: Path, why: str, tid: str = "") -> None:
              f"the mark failed: {error or 'the write was refused'}; the health check cannot list it, "
              "so only the owner notice reports it")
     try:
-        _queue_drop_notice(artifact.stem, task, why)
+        _queue_drop_notice(artifact.stem, task, why, owner)
     except Exception as exc:  # noqa: BLE001 - the drop is logged above and in the caller
         _log(f"withheld review {artifact.stem}: the dropped notice for task {task} failed: "
              f"{diagnostics.describe(exc)}")
 
 
-def _queue_drop_notice(review_id: str, task: str, why: str) -> None:
-    """Queue the drop notice at most once per review: its ledger entry, which binds it to this lane,
-    is created first, and an existing entry means it was queued (or is held) already."""
-    try:
-        owner = _gateway_owner()
-    except Exception:  # noqa: BLE001 - unknown owner: the entry is held and bound on a later pass
-        owner = ""
+def _queue_drop_notice(review_id: str, task: str, why: str, addressed: str = "") -> None:
+    """Queue the drop notice at most once per review, bound to the owner the review was addressed to
+    (the lookup now when that is unknown); an existing ledger entry means it was queued or is held."""
+    owner = addressed
+    if not owner:
+        try:
+            owner = _gateway_owner()
+        except Exception:  # noqa: BLE001 - no provable owner: the entry stays held
+            owner = ""
+    room = resolve_destination(OWNER_PRIVATE) if owner else ""
+    if room:
+        try:
+            room = room if _gateway_owner() == owner else ""  # the lane's DM is only that owner's now
+        except Exception:  # noqa: BLE001 - unverifiable now: held, released by the retry
+            room = ""
     binding = {"review_id": review_id, "lane": GATEWAY_INSTANCE or "", "agent": _reenroll_identity(),
-               "owner": owner, "room": resolve_destination(OWNER_PRIVATE) if owner else "",
+               "owner": owner, "room": room,
                "task": task, "why": why, "queued": False, "at": time.time()}
     ledger = _drop_notice_ledger(review_id)
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -1044,15 +1052,19 @@ def _retry_held_drop_notices() -> None:
                 or binding.get("lane") != (GATEWAY_INSTANCE or "") or binding.get("agent") != _reenroll_identity():
             continue
         if not binding.get("room") or not binding.get("owner"):
+            if not binding.get("owner"):
+                _log_backoff(("drop-notice-held", ledger.stem), f"withheld review {ledger.stem}: the dropped "
+                             "notice stays held: the owner it was for cannot be proven")
+                continue  # never adopt whoever owns the lane now
             try:
                 owner = _gateway_owner()
             except Exception:  # noqa: BLE001 - still unverifiable: stays held
                 continue
-            if binding.get("owner") and owner != binding.get("owner"):
+            if owner != binding.get("owner"):
                 _log_backoff(("drop-notice-held", ledger.stem),
                              f"withheld review {ledger.stem}: the dropped notice stays held: its owner changed")
                 continue
-            binding = {**binding, "owner": owner, "room": resolve_destination(OWNER_PRIVATE)}
+            binding = {**binding, "room": resolve_destination(OWNER_PRIVATE)}
         _release_drop_notice(ledger, binding)
 
 
@@ -1135,7 +1147,7 @@ def _route_withheld_review(path: Path) -> bool:
         try:
             answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
         except urllib.error.HTTPError as exc:
-            exc.review_room = room  # the room that refused, which the caller forgets
+            exc.review_room, exc.review_owner = room, owner  # what the caller forgets, and who it was for
             raise
         if not isinstance(answer, dict) or not answer.get("ok"):
             raise RuntimeError(f"private review DM part {index}/{len(messages)} was not accepted")
@@ -1757,14 +1769,15 @@ def _handle_review_decision(task: dict) -> bool:
 
 
 def _retry_withheld_reviews() -> None:
-    """One poll beat's durable review retries, in order."""
+    """One poll beat's durable review retries, in order; held drop notices last, as they may wait on
+    an owner lookup that an owner-approved publication must not."""
+    _retry_pending_publications()
+    _retry_review_card_resolutions()
+    _retry_review_control_results()
     try:
         _retry_held_drop_notices()
     except Exception as exc:  # noqa: BLE001 — next poll retries
         _log(f"withheld review drop notices: retry deferred ({diagnostics.describe(exc)})")
-    _retry_pending_publications()
-    _retry_review_card_resolutions()
-    _retry_review_control_results()
 
 
 def _retry_pending_publications() -> None:
@@ -2063,7 +2076,8 @@ def _guarded_result_body(tid: str, body: str):
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
             verdict = _reroute_refused_review(artifact, verdict, refused, upgraded,
-                                              str(getattr(exc, "review_room", "") or ""), tid)
+                                              str(getattr(exc, "review_room", "") or ""), tid,
+                                              str(getattr(exc, "review_owner", "") or ""))
             if verdict is None:
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry

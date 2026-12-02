@@ -464,10 +464,39 @@ with tempfile.TemporaryDirectory() as td:
             m._gateway_owner = real_owner
             drain()
             check(not [b for _, b in sent if "task-owner-unknown" in b], "l) an unreadable owner holds the notice")
+            entry = json.loads(m._drop_notice_ledger(m.team_result_guard.withheld_review_artifact(
+                m._STATE, "task-owner-unknown", BODY).stem).read_text())
+            check(entry.get("owner") == OWNER and not entry.get("queued"),
+                  f"l) the held entry is bound to the owner the review was sent to, never empty ({entry.get('owner')!r})")
             m._retry_withheld_reviews()
             drain()
             check(len([b for _, b in sent if "task-owner-unknown" in b]) == 1,
-                  "l) and it is released once the owner reads")
+                  "l) and it is released once that same owner verifies")
+
+            # --- (m) the lookup fails at the drop AND the lane's owner changes before the retry: the notice
+            # stays bound to the owner the review was addressed to, so it stays held
+            sent.clear()
+            with mock.patch.object(m, "_queue_drop_notice", queue_without_owner):
+                got = drop("task-owner-moved", "!fresh-owner-moved:ag2.space")
+            check("dropped" in (got[-1][1] or ""), "m) the review is dropped")
+            lane("", AGENT, "@new-owner:ag2.space", OWNER_DM)
+            for _ in range(2):
+                m._retry_withheld_reviews()
+                drain()
+            check(not [b for _, b in sent if "task-owner-moved" in b],
+                  "m) a notice whose owner lookup failed is not adopted by the lane's new owner")
+            lane("", AGENT, OWNER, OWNER_DM)
+            m._retry_withheld_reviews()
+            drain()
+            check(len([b for _, b in sent if "task-owner-moved" in b]) == 1,
+                  "m) it is delivered once the original owner verifies again")
+            # no owner can be proven at all: held, whoever verifies
+            m._gateway_owner = owner_fails
+            m._queue_drop_notice("wr_00000000000000aa", "task-no-owner", "why")
+            m._gateway_owner = real_owner
+            m._retry_withheld_reviews()
+            drain()
+            check(not [b for _, b in sent if "task-no-owner" in b], "m) with no provable owner it stays held")
             with mock.patch.object(m, "_write_if_absent", lambda *_a, **_k: False):
                 drop("task-ledger-fails", "!fresh-ledger-fails:ag2.space")
             check(any("task task-ledger-fails was not queued" in ln for ln in logged),
