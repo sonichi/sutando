@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The core's runtime profile (runtime_profile.v1): the builder reproduces the contract fixtures'
-model and plan name for a Claude core and a Codex core; it carries no usage or limit state (that is
+model, plan name and account identity for a Claude core and a Codex core; it carries no usage or limit state (that is
 health.quota, quota_status.v1); its switch tokens are clicks the recovery executor admits; unknown
 is null; a missing or broken input never raises; and contracts/runtime_profile.v1/ is pinned.
 
@@ -27,6 +27,7 @@ isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+import codex_account
 import core_limit_hold
 import core_recovery_state
 import core_session_model
@@ -37,14 +38,14 @@ import runtime_profile as rp
 CONTRACTS = REPO / "contracts" / "runtime_profile.v1"
 # The consumers (ag2-space/ag2space-backend, ag2-space/cinny-webclient) pin their own copies.
 CONTRACT_HASHES = {
-    "README.md": "ef3a811f48f090cdb5065d6750339def2d79172d8416c9b241eb1a662e2549c6",
-    "heartbeat.claude.json": "d02490ee96a00fe009b7654ab9bc7a4c9c725dc4d2d4e41d094f2de40e2e5698",
-    "heartbeat.codex.json": "c2557f8712d1e42ead34f58c57b997091f8d915120b28228b40f05342f5c0e09",
+    "README.md": "24a9179aace395cae0e0540b65adc4f1f5b75077a05ab6b0af1f54c5f8bc9941",
+    "heartbeat.claude.json": "d3b956b77bf0e0b92769d87b6ca82182072acacad133827fb4117f4055c1dce8",
+    "heartbeat.codex.json": "f6d3adcda95fcd74ffa7acdd29910a83f3750833cf69afa8b8272fd46aaf806d",
     "heartbeat.limited.json": "22c78f0f95501624a8e4b3f7253fcbbdcbf901c0dc1c806c75789b998c5bdeb9",
-    "response.claude.json": "846b209c441a824cd30f58854819a0bdb1f530667aba402a87dc67d4eda72272",
-    "response.codex.json": "637b17d0aa771f5b609e4bfa894c3532dae0f0c0ac051fb0d492cdb7c1356653",
+    "response.claude.json": "97838535dbcf8ed3a9ff18cccfcda37c038e8b3dc67635661890c919f4af3060",
+    "response.codex.json": "8142afabcc390e42dfd8b931f8550281d8ec830ada2f638e1d1893e38ef78866",
     "response.limited.json": "57cc952524e593d832a958825f37f09d8151843fbfef7d58b0df874083d15f60",
-    "schema.json": "1144423a98ab38db231dce4a6ac02288c3a2e5741aad62b9611f35a2da96caf6",
+    "schema.json": "f6ba393f1ccf8e0eabb73591d9c07133714f9dd0b6cdd37345a640d1c415eaad",
 }
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 DIGEST = "3f9a2b" + "0" * 10  # core_limit_hold.account_fingerprint's shape: 16 hex
@@ -105,6 +106,7 @@ class Contract(unittest.TestCase):
             self.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
         schema = json.loads((CONTRACTS / "schema.json").read_text())
         jsonschema.Draft202012Validator(schema).validate(claude(1789999995))
+        jsonschema.Draft202012Validator(schema).validate(claude(1789999995, signed_in=WHO))
 
     def test_no_contract_file_carries_usage_or_limit_state(self):
         schema = json.loads((CONTRACTS / "schema.json").read_text())
@@ -124,6 +126,30 @@ class Contract(unittest.TestCase):
                dict(good, workers=[{"worker_id": "../w"}])]
         for b in bad:
             self.assertIsNone(rp.coerce(b), b)
+
+    def test_identity_is_optional_and_refused_unless_exactly_the_schemas(self):
+        good = block("heartbeat.claude.json")
+        self.assertEqual(rp.coerce(good)["identity"], {"email": "owner@example.com", "organization": "Example Org"})
+        bare = {k: v for k, v in good.items() if k != "identity"}
+        self.assertEqual(rp.coerce(bare), bare, "absent when unknown")
+        for who in ({"email": "owner@example.com"}, {"organization": "Example Org"}):
+            self.assertIsNotNone(rp.coerce(dict(good, identity=who)), who)
+        bad = [None, {}, [], "owner@example.com", {"email": "owner@example.com", "uuid": "u-1"},
+               {"email": "not an email"}, {"email": "a@b"}, {"email": "x" * 250 + "@e.co"},
+               {"email": "a\n@example.com"}, {"organization": ""}, {"organization": " Org"},
+               {"organization": "x" * 121}, {"organization": "Org\x00"}, {"email": None},
+               {"email": "a@" + "b" * 260 + ".co"}, {"email": "a\x1b[31m@b.co"}, {"email": "a\u202e@b.co"}]
+        for who in bad:
+            self.assertIsNone(rp.coerce(dict(good, identity=who)), who)
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator.validate(good)
+        for who in ({}, {"email": "owner@example.com", "uuid": "u-1"}, {"email": "not an email"},
+                    {"organization": "x" * 121}):
+            self.assertFalse(validator.is_valid(dict(good, identity=who)), who)
 
 
 class Shapes(unittest.TestCase):
@@ -202,6 +228,42 @@ class ClaudeCore(unittest.TestCase):
         self.assertIsNone(rp.derive(runtime="claude", model=None, offered=[], plan_name="Claude Max",
                                     account_digest=DIGEST, now=1),
                           "an unknown core model sends no block: the schema requires one")
+
+
+WHO = {"email": "owner@example.com", "organization": "Example Org"}
+
+
+class Identity(unittest.TestCase):
+    """The signed-in account's email and organisation: each member bounded and dropped on its own."""
+
+    def test_a_claude_core_carries_the_fixtures_identity(self):
+        want = block("heartbeat.claude.json")["identity"]
+        acct = {"accountUuid": "u-1", "emailAddress": "owner@example.com", "organizationName": "Example Org",
+                "organizationRole": "admin", "organizationUuid": "o-1", "planDisplayName": "Claude Max"}
+        got = claude(1789999995, signed_in=rp_identity(acct))
+        self.assertEqual(got["identity"], want)
+        self.assertEqual(set(got["identity"]), {"email", "organization"}, "no type, role, label or uuid")
+
+    def test_each_member_is_dropped_on_its_own_and_none_left_is_no_key(self):
+        self.assertEqual(claude(1, signed_in={"email": "not an email", "organization": "Example Org"})["identity"],
+                         {"organization": "Example Org"})
+        self.assertEqual(claude(1, signed_in={"email": "owner@example.com", "organization": "x" * 121})["identity"],
+                         {"email": "owner@example.com"})
+        for account in (None, {}, {"email": "", "organization": ""}, {"label": "owner@example.com"}, "x"):
+            self.assertNotIn("identity", claude(1, signed_in=account), account)
+
+    def test_a_codex_block_carries_an_email_it_is_given(self):
+        want = block("heartbeat.codex.json")
+        rows = [{"key": "o0123456789ab", "label": "GPT-5.5", "model": "gpt-5.5", "arg": None, "current": True}]
+        got = rp.derive(runtime="codex", model=rp.codex_model(rows), offered=[], plan_name=None, account_digest=None,
+                        now=want["reported_at"],
+                        signed_in={"email": "owner@example.com", "plan": "pro", "kind": "chatgpt"})
+        self.assertEqual(got["identity"], want["identity"])
+
+
+def rp_identity(acct):
+    import claude_account
+    return claude_account.account_identity(acct)
 
 
 class Labels(unittest.TestCase):
@@ -304,9 +366,45 @@ class Gather(unittest.TestCase):
         self.assertEqual(got["plan"]["name"], "Claude Max")
         self.assertRegex(got["plan"]["account"], r"^acct_[0-9a-f]{6}$")
         self.assertEqual(keys_of(got) & QUOTA_KEYS, set())
+        self.assertEqual(got.pop("identity"), {"email": "someone@example.com"}, "the email rides only as identity")
         text = json.dumps(got)
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
+
+    def test_the_identity_is_the_signed_in_accounts_and_absent_when_it_names_none(self):
+        self.model_list()
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationName": "Example Org",
+            "organizationUuid": "o-1", "planDisplayName": "Claude Max"}}))
+        self.assertEqual(rp.read(self.ws, self.now + 1)["identity"],
+                         {"email": "someone@example.com", "organization": "Example Org"})
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "planDisplayName": "Claude Max"}}))
+        self.assertNotIn("identity", rp.read(self.ws, self.now + 1))
+
+    def codex_core(self, auth):
+        home = self.ws.parent / "codex-home"
+        home.mkdir(exist_ok=True)
+        if auth is not None:
+            (home / "auth.json").write_text(json.dumps(auth))
+        rows = [{"key": "gpt-5.5", "label": "gpt-5.5", "model": "gpt-5.5", "arg": None, "current": True}]
+        self.write("core-runtime.json", {"runtime": "codex", "session": "s", "started_at": self.now - 60})
+        runtime_models.record(self.ws, "codex", rows, now=self.now - 30)
+        return home
+
+    def test_a_codex_core_never_presents_its_cached_sign_in_as_the_account(self):
+        """A sign-in file can outlive a session the provider has refused, so its email is not sent."""
+        payload = json.dumps({"email": "someone@example.com"}).encode()
+        jwt = "h." + __import__("base64").urlsafe_b64encode(payload).decode().rstrip("=") + ".s"
+        for auth in ({"tokens": {"id_token": jwt, "access_token": "secret-token"}}, {"OPENAI_API_KEY": "sk-secret"}):
+            home = self.codex_core(auth)
+            self.assertFalse(codex_account.from_auth_file(home)["verified"], "the file is a cache")
+            with mock.patch.object(codex_account, "home", return_value=home):
+                got = rp.read(self.ws, self.now)
+            self.assertEqual(got["model"]["id"], "gpt-5.5")
+            self.assertNotIn("identity", got)
+            for private in ("someone@example.com", "secret-token", "sk-secret"):
+                self.assertNotIn(private, json.dumps(got))
 
     def quota(self, at, util, account=True):
         """The proxy's write; `account` True stamps the signed-in account's label, a str another's."""
@@ -485,6 +583,7 @@ class SelfRunCore(unittest.TestCase):
         self.assertEqual(got["model"], {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "runtime": "claude"})
         self.assertEqual((got["switch_options"], got["plan"], got["workers"]), ([], None, []))
         self.assertEqual(rp.coerce(got), got)
+        self.assertEqual(got.pop("identity"), {"email": "someone@example.com"}, "the email rides only as identity")
         text = json.dumps(got)
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)

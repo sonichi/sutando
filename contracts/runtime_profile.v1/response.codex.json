@@ -10,6 +10,7 @@
       {"token": "gpt-5.5-mini", "display_name": "GPT-5.5 mini"}
     ],
     "plan": {"name": "ChatGPT Pro"},
+    "identity": {"email": "owner@example.com"},
     "workers": []
   }
 }
