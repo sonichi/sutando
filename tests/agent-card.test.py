@@ -831,6 +831,32 @@ class PlatformTaps(unittest.TestCase):
         self.assertEqual(ac.tap_families([("a", [f]), ("b", [other])]), {}, "two maps for one prefix: none")
         self.assertEqual(ac.tap_families(None), {})
 
+    def test_a_card_this_agent_posted_settled_replaced_or_expired_is_never_a_platform_card(self):
+        def offer(event, now=1000.0):
+            card = ac.build("onboarding-agents:mine", "pending", title="t", body="b",
+                            buttons=[ac.button("Continue", "reply", reply="Continue")])[1]
+            issued_cards.record(self.ws, event, card, room=DM, lane="s_dspace", now=now)
+
+        def tap(event, now):
+            h = {"access_tier": "owner", "user_id": OWNER, "channel_kind": "dm", "channel_id": DM, "reply_to_me": "true",
+                 "id": "task-s_dspace~t1", "reply_to_event": event,
+                 "card_click": json.dumps({"card_id": "onboarding-agents:mine", "action": "continue"})}
+            return ac.click_verdict(h, "Continue", self.ws, lambda lane: OWNER, now=now, platform_taps=self.taps)
+
+        self.assertEqual(tap("$fresh", 1001.0).verdict, ac.WORDS, "an event the ledger never saw: the platform's")
+        offer("$settled")
+        self.assertTrue(issued_cards.settle(self.ws, "$settled", now=1001.0))
+        offer("$replaced", now=1000.0)
+        offer("$newer", now=1002.0)
+        offer("$expired", now=1003.0)
+        later = 1003.0 + issued_cards.TTL_S + 1
+        for event, now in (("$settled", 1004.0), ("$replaced", 1004.0), ("$expired", later)):
+            self.assertTrue(issued_cards.known(self.ws, event, now=now), event)
+            self.assertIsNone(issued_cards.live(self.ws, event, now=now), event)
+            self.assertEqual(tap(event, now).verdict, ac.FORGED, event)
+        self.assertEqual([issued_cards.known(self.ws, e, now=1004.0) for e in ("$newer", "$fresh", "")],
+                         [True, False, False])
+
     def test_a_card_this_agent_recorded_keeps_its_own_rules_whatever_its_id(self):
         text, command = "Get a new link for Pylon", "card:worker-approval:w1:resend"
         card = ac.build("onboarding-agents:mine", "pending", title="t", body="b",

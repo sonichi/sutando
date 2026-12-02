@@ -691,18 +691,18 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
                   platform_taps: Optional[Mapping[str, Mapping[str, str]]] = None) -> Click:
     """COMMAND or WORDS for the owner's click on a card this agent posted (the owner of the connection it
     was posted on, in the room it was posted in, in reply to its event, with a text it offered). A click
-    on a family in `platform_taps` (declared_platform_taps(), injected by the caller) that answers no card
-    of this agent's is judged by _platform_tap alone. FORGED for any other click, for a click header that
+    on a family in `platform_taps` (declared_platform_taps(), injected by the caller) on an event the card
+    ledger has no record of, live, expired or retired, is judged by _platform_tap alone. FORGED for any other click, for a click header that
     cannot be read, and for a card command's text sent without a click. Without a click, the owner's other
     words in reply to their card are WORDS, and everything else is NOT_A_CARD."""
     import issued_cards
-    entry = issued_cards.live(workspace, str(headers.get("reply_to_event") or ""), now=now)
+    event = str(headers.get("reply_to_event") or "")
+    entry = issued_cards.live(workspace, event, now=now)
     click = card_click(headers)
     if click is None and click_tagged(headers):
         return Click(FORGED, why="its click header cannot be read")
-    family = _platform_family(platform_taps or {}, click["card_id"]) if click is not None and entry is None \
-        else None
-    if family is not None:
+    family = _platform_family(platform_taps or {}, click["card_id"]) if click is not None else None
+    if family is not None and not issued_cards.known(workspace, event, now=now):
         return _platform_tap(headers, said, click["action"], family, owner_of)
     if click is not None and click["action"] != said:
         return Click(FORGED, why="the click names another action than the words")
