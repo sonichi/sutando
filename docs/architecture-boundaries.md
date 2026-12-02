@@ -304,6 +304,12 @@ actor, executor map) — no injection framework. Note the executor map must be *
 from the instance, not from the module global, or the argument is decorative and a
 caller injecting fakes silently gets the real executors.
 
+`RequestStore.get()` lazily expires overdue pending requests through the store's
+compare-and-swap transition, then rereads the committed record before returning.
+A competing terminal decision retains its result, resolver and timestamps;
+a successful expiry includes its saved resolution timestamp. Reads that do not
+attempt expiry keep their ordinary snapshot semantics.
+
 ## Skill-internal boundaries
 
 The core/adapter/skill split is not the only boundary that matters. A large skill
