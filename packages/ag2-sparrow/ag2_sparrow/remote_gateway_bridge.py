@@ -2020,7 +2020,22 @@ def _sweep_orphan_result_labels(now: float) -> None:
         _archive_result_labels(stem)
 
 
-def _guarded_result_body(tid: str, body: str):
+_PROCESS_STARTED_AT = time.time()
+
+
+def _queued_before_start(path: "Path | None") -> bool:
+    """Whether the result file was already queued when this process started; unknowable reads as yes."""
+    if path is None:
+        return False
+    try:
+        return os.stat(path).st_mtime < _PROCESS_STARTED_AT
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _guarded_result_body(tid: str, body: str, queued_path: "Path | None" = None):
     """Scan a non-owner result BEFORE any marker is interpreted.
 
     Returns (safe_body, withheld_reason), or (None, reason) when the guard
@@ -2069,6 +2084,10 @@ def _guarded_result_body(tid: str, body: str):
             unverified = "" if owner else "the gateway returned no owner"
         if _unbindable(tid, body):  # an earlier pass could neither verify the owner nor record a hold
             owner, unverified = "", unverified or "an earlier pass could not verify the owner"
+        elif owner and _queued_before_start(queued_path):  # its first pass may have failed in a process now gone
+            existing = review_artifact(_STATE, tid, body)
+            if not (existing.is_file() and (_read_review_json(existing) or {}).get("review_owner")):
+                owner, unverified = "", "it was queued before this bridge started, with no owner bound to it"
     verdict = materialize(
         verdict, body, _STATE, tid, context=context, agent_id=agent_id,
         now=time.time(), owner=owner)
@@ -10321,7 +10340,7 @@ def _quarantine_unsent(result_file, tid: str, item_id: str, generation=None) -> 
                                     f"{REVIEW_UNSENT}; it answers an owner-mention task, so it may "
                                     "only ever reach the owner's DM, never a room"))
         return
-    body, withheld = _guarded_result_body(tid, raw)
+    body, withheld = _guarded_result_body(tid, raw, queued_path=result_file)
     if body is None:
         _log(f"result {tid}: {why}; the result guard is unavailable ({withheld}), left for the next pass")
         return
@@ -11047,7 +11066,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         return changed
     # The guard honours suppression on every tier now, so there is no stub
     # to pre-apply; the ordinary guarded path returns the body unchanged.
-    body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw)
+    body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw, queued_path=rfile)
     if body is None:
         _log_backoff((tid, "guard-unavailable"),
                      f"result guard unavailable for {tid} — leaving for retry: {_withheld}")
@@ -11504,7 +11523,7 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
             continue
         # Recovery is still a delivery: the ordinary path's guard runs BEFORE
         # any marker is interpreted, so tier + suppression cannot be skipped.
-        body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw)
+        body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw, queued_path=rfile)
         if body is None:
             _log_backoff((tid, "orphan-guard-unavailable"),
                          f"orphan sweep: result guard unavailable for {tid} — leaving for retry: {_withheld}")
