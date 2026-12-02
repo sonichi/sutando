@@ -563,6 +563,19 @@ class StopHookWhileAnswering(unittest.TestCase):
         self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
         self.assertIn("task-abc", self.stop_hook())
 
+    def test_a_mark_that_cannot_be_written_or_cleared_never_stands_between_the_task_and_its_answer(self):
+        from unittest import mock
+        import task_delegation
+        self.file.write_text(task_envelope.stamp_text(task("switch account"), self.ws))
+        ok = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout='{"status": "posted"}\n', stderr="")
+        failed = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        with mock.patch.object(task_delegation, "mark", side_effect=OSError("read-only")):
+            self.assertEqual(sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=ok, log=lambda m: None),
+                             sci.ANSWERED)
+        (self.ws / "results" / "task-abc.txt").unlink()
+        with mock.patch.object(task_delegation, "clear", side_effect=OSError("read-only")):
+            self.assertEqual(sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=failed, log=lambda m: None), "")
+
 
 class Watcher(unittest.TestCase):
     def test_the_watcher_asks_before_announcing(self):
