@@ -199,7 +199,10 @@ pick is handed as it is to `skills/runtime-switch/scripts/runtime_card.py`'s own
 owner's tap, in the DM the card was posted in, on a card this agent posted, acts
 (`agent_card.click_verdict`). A "Use" tap acts only for a key that card offered and the store still
 holds; a tap on the account already in use changes nothing; a second switch while one is under way is
-refused. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
+refused. A tap on a card a newer account card replaced (the card posted again, or the fresh card a switch
+posts) acts when the newer card offers the same choice; otherwise nothing acts: a "Use" of the account
+already in use answers "You're already on X.", anything else answers that the card was out of date, with
+the current card. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
