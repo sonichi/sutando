@@ -4663,8 +4663,8 @@ def _with_recovery(health: "dict | None") -> "dict | None":
     return {**(health or {"alive": None, "motion": "unknown"}), "recovery": rec}
 
 
-# The core's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
-# adapter's injected reader; a standalone sparrow and a pool worker's lane send none.
+# The agent's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
+# adapter's injected reader; a standalone sparrow sends none.
 _RUNTIME_PROFILE_READER = globals().get("_SUTANDO_RUNTIME_PROFILE_READER")
 RUNTIME_PROFILE_CAPABILITY = "runtime_profile.v1"
 RUNTIME_PROFILE_MAX_BYTES = 8192

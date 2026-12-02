@@ -32,6 +32,11 @@ option's `token` is the runtime list's opaque row key, the id a recovery card's
 `switch_model:<token>` click names, so a client's switch reaches the executor's own allowlist.
 The literal wire examples are `contracts/runtime_profile.v1/heartbeat.*.json`.
 
+A pool worker's own lane sends `read_worker()` for the worker's own agent: its model (the owner's
+pick for it, else its Claude folder's), no switches, and the plan and account of the folder it
+signs in from. One on the core's folder carries `shared_with_core: true`: its plan, account and
+usage are the core's, so it reports nothing of its own beyond its model.
+
     runtime_profile.py show     the block as the next heartbeat would send it
 """
 from __future__ import annotations
@@ -42,7 +47,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -152,8 +157,10 @@ def _identity_ok(value: Any) -> bool:
 def coerce(block: Any) -> Optional[dict]:
     """`block` when it is exactly a runtime_profile.v1 block (schema.json), else None."""
     keys = {"v", "reported_at", "model", "switch_options", "plan", "workers"}
-    if not isinstance(block, dict) or set(block) - {"identity"} != keys or block["v"] != VERSION \
-            or isinstance(block["v"], bool):
+    if not isinstance(block, dict) or set(block) - {"identity", "shared_with_core"} != keys \
+            or block["v"] != VERSION or isinstance(block["v"], bool):
+        return None
+    if "shared_with_core" in block and block["shared_with_core"] is not True:
         return None
     if "identity" in block and not _identity_ok(block["identity"]):
         return None
@@ -264,7 +271,7 @@ def switch_options(runtime: str, offered: List[dict]) -> List[dict]:
 
 def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict],
            plan_name: Optional[str], account_digest: Optional[str], now: float,
-           signed_in: Optional[dict] = None) -> Optional[dict]:
+           signed_in: Optional[dict] = None, shared_with_core: bool = False) -> Optional[dict]:
     """The block for one heartbeat, or None when the core's runtime or model is unknown."""
     if runtime not in RUNTIMES or _model(model) is None or model["runtime"] != runtime:
         return None
@@ -280,7 +287,11 @@ def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict]
            "switch_options": switch_options(runtime, offered), "plan": plan, "workers": []}
     who = identity(signed_in.get("email"), signed_in.get("organization")) \
         if isinstance(signed_in, dict) else None
-    return coerce(dict(out, identity=who) if who else out)
+    if who:
+        out["identity"] = who
+    if shared_with_core:
+        out["shared_with_core"] = True
+    return coerce(out)
 
 
 # ---- gathering ------------------------------------------------------------------------------
@@ -350,6 +361,49 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
                   offered=[by_key[k] for k in keys if k in by_key],
                   plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest, now=at,
                   signed_in=claude_account.account_identity(acct))
+
+
+def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
+                  folder_of: Optional[Callable[[str], Optional[str]]] = None,
+                  pick: Optional[Callable[[str], Optional[str]]] = None,
+                  now: Optional[float] = None) -> Optional[dict]:
+    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or an
+    unknown model. The adapter injects the pool's answers: `own_folder` (has a Claude folder of its
+    own), `folder_of` (that folder's path) and `pick` (the owner's model pick for it)."""
+    import claude_account
+    import core_limit_hold
+    import core_session_model
+    import quota_availability as qa
+    import quota_status
+    import runtime_models
+    workspace = Path(workspace)
+    at = time.time() if now is None else now
+    before = quota_status.worker_account(workspace, worker, own_folder)
+    run, _account, runtime, shared = before
+    if run is None or runtime != "claude":
+        return None
+    folder = core_limit_hold.launch_config_dir() if shared else (folder_of(worker) if folder_of else None)
+    acct = core_limit_hold.oauth_account(folder) if folder else None
+    digest = core_limit_hold.account_digest(acct)
+    value = (pick(worker) if pick else None) or (core_limit_hold.launch_model(workspace, folder) if folder else None)
+    # A bare alias is versioned by the core session's report of the same family, else the account's last request.
+    seen = core_session_model.observed(workspace)
+    record = qa.read_quota_record(workspace, at)
+    hint = seen if seen and core_session_model.family(seen) == core_session_model.family(value) \
+        else qa.record_model(_own_record(record.payload if record else None, digest))
+    block = derive(runtime="claude", model=claude_model(value, runtime_models.entries(workspace, "claude"), hint),
+                   offered=[], plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest,
+                   now=at, signed_in=claude_account.account_identity(acct), shared_with_core=shared)
+    return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
+
+
+def read_worker(workspace: Path, worker: str, now: Optional[float] = None, **sources: Any) -> Optional[dict]:
+    """`gather_worker` for a worker lane's heartbeat: a valid block within MAX_BYTES, else None. Never raises."""
+    try:
+        block = coerce(gather_worker(workspace, worker, now=now, **sources))
+        return block if block is not None and len(json.dumps(block)) <= MAX_BYTES else None
+    except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
+        return None
 
 
 def read(workspace: Path, now: Optional[float] = None) -> Optional[dict]:

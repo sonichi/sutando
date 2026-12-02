@@ -126,15 +126,6 @@ def _sutando_core_recovery():
 _SUTANDO_CORE_RECOVERY_READER = None if _OWN_DIRS else _sutando_core_recovery
 
 
-def _sutando_runtime_profile():
-    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
-    import runtime_profile
-    return runtime_profile.read(WS)
-
-
-# Like the recovery record: the core's lanes carry the core's profile, a pool worker's lane none.
-_SUTANDO_RUNTIME_PROFILE_READER = None if _OWN_DIRS else _sutando_runtime_profile
-
 _QUOTA_TRACKER_MANIFEST = _REPO / "skills" / "quota-tracker" / "manifest.json"
 
 
@@ -145,24 +136,45 @@ def _sutando_quota_status():
     return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS))
 
 
-_WORKER_FOLDER_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_claude_folder.py"
-_WORKER_FOLDER_MODULE: dict = {}
+_WORKER_POOL_SCRIPTS = _REPO / "skills" / "worker-pool" / "scripts"
+_WORKER_FOLDER_SCRIPT = _WORKER_POOL_SCRIPTS / "worker_claude_folder.py"
+_WORKER_POOL_MODULES: dict = {}
+
+
+def _sutando_worker_pool_module(name):
+    """The worker-pool skill's script module `name`, loaded once; None without the skill."""
+    import importlib.util
+    mod = _WORKER_POOL_MODULES.get(name)
+    script = _WORKER_POOL_SCRIPTS / f"{name}.py"
+    if mod is None and script.is_file():
+        spec = importlib.util.spec_from_file_location(f"_sutando_{name}", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKER_POOL_MODULES[name] = mod
+    return mod
 
 
 def _sutando_worker_has_own_folder(worker):
     """Whether the pool gave `worker` a Claude folder of its own; None when that cannot be told."""
-    import importlib.util
     import core_limit_hold
     core = core_limit_hold.launch_config_dir()
-    if not core or not _WORKER_FOLDER_SCRIPT.is_file():
-        return None
-    mod = _WORKER_FOLDER_MODULE.get("mod")
-    if mod is None:
-        spec = importlib.util.spec_from_file_location("_sutando_worker_claude_folder", _WORKER_FOLDER_SCRIPT)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _WORKER_FOLDER_MODULE["mod"] = mod
-    return mod.folder(core, worker).is_dir()
+    mod = _sutando_worker_pool_module("worker_claude_folder") if core else None
+    return mod.folder(core, worker).is_dir() if mod else None
+
+
+def _sutando_worker_folder(worker):
+    """The path of `worker`'s own Claude folder, None when it has none or that cannot be told."""
+    import core_limit_hold
+    core = core_limit_hold.launch_config_dir()
+    mod = _sutando_worker_pool_module("worker_claude_folder") if core else None
+    path = mod.folder(core, worker) if mod else None
+    return str(path) if path is not None and path.is_dir() else None
+
+
+def _sutando_worker_model_pick(worker):
+    """The owner's model pick for `worker`, None when there is none."""
+    mod = _sutando_worker_pool_module("worker_model")
+    return (mod.get(WS, worker) or None) if mod else None
 
 
 def _sutando_worker_quota_status(worker):
@@ -193,6 +205,34 @@ def _sutando_quota_status_reader():
 
 # A pool worker's lane carries its own seat's quota, the core's lanes the core's; off without quota-tracker.
 _SUTANDO_QUOTA_STATUS_READER = _sutando_quota_status_reader()
+
+
+def _sutando_runtime_profile():
+    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
+    import runtime_profile
+    return runtime_profile.read(WS)
+
+
+def _sutando_runtime_profile_reader():
+    """The core's reader on the core's lanes; a pool worker's lane reads its own worker's block."""
+    if not _OWN_DIRS:
+        return _sutando_runtime_profile
+    try:
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[remote-gateway-bridge] runtime profile off: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+    if not worker:
+        return None
+    import runtime_profile
+    return lambda: runtime_profile.read_worker(WS, worker, own_folder=_sutando_worker_has_own_folder,
+                                               folder_of=_sutando_worker_folder,
+                                               pick=_sutando_worker_model_pick)
+
+
+_SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
