@@ -470,10 +470,45 @@ def _claimed(workspace: Path, task: str) -> bool:
         return False
 
 
+# While a recognised task is being answered here, the core's Stop hook must not hand it to the core too
+# (task_delegation is its one "held" predicate). The result's publish clears the mark.
+HOLD_TTL_S = 300
+
+
+def _hold(task_file: Path, workspace: Path, held: list) -> Optional[str]:
+    """'' once this run holds the task; HELD while another holder's live marker stands (the watcher
+    retries); None when no hold could be taken, so nothing is posted and the core takes the task."""
+    try:
+        import task_delegation
+        token = task_delegation.acquire(workspace, Path(task_file).stem, HOLD_TTL_S, task_file=task_file)
+    except (OSError, ValueError, ImportError):
+        return None
+    if token is None:
+        return HELD
+    held.append(token)
+    return ""
+
+
+def _release(task_file: Path, workspace: Path, token: float) -> None:
+    try:
+        import task_delegation
+        task_delegation.release(workspace, Path(task_file).stem, token)
+    except (OSError, ValueError, ImportError):
+        pass
+
+
 def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = _REPO,
               run=subprocess.run, log=None) -> str:
-    """ANSWERED, HELD (recognised, its line not written: never the core's, the watcher holds and retries it),
-    or '' (not ours, or not done: the core takes it)."""
+    """ANSWERED, HELD (recognised, its line not written or another holder has it: never the core's, the
+    watcher holds and retries it), or '' (not ours, or not done: the core takes it)."""
+    held = []
+    verdict = _intercept(task_file, workspace, results_dir, repo, run, log, held)
+    if held and verdict != ANSWERED:
+        _release(task_file, workspace, held[0])     # not answered: a held retry must find no hold of ours
+    return verdict
+
+
+def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
@@ -495,12 +530,20 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
             return ""
         if asked is None:
             return ""
+        hold = _hold(task_file, workspace, held)
+        if hold is None or hold:
+            log(f"{Path(task_file).name}: {'another holder has it' if hold else 'no hold taken'}; not answered here")
+            return hold or ""
         line = not_owner_line(asked, workspace, repo, run)
         if not any(say_in_room(results_dir, Path(task_file).name, line) for _ in range(SAY_TRIES)):
             log(f"{Path(task_file).name}: the line to a {asked['tier']} sender was not written; held from the core")
             return HELD
         log(f"{Path(task_file).name}: a {asked['tier']} sender asked about the account or model; answered in one line")
         return ANSWERED
+    hold = _hold(task_file, workspace, held)
+    if hold is None or hold:
+        log(f"{Path(task_file).name}: {'another holder has it' if hold else 'no hold taken'}; no card posted here")
+        return hold or ""
     line = in_room(text, workspace)
     if line:
         line = limit_in_room(workspace) or line     # out of usage: the limit is the answer in a room too
