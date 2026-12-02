@@ -908,11 +908,10 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
 
 
 def _hold_review(artifact: Path, verdict, why: str):
-    """Settle a review whose owner changed: it is sent nowhere and its record stays on disk."""
-    _log(f"withheld review {artifact.stem}: HELD, not sent to the agent's new owner: {why}; "
-         f"the record stays at {artifact}")
+    """Settle a review not bound to the agent's current owner: sent nowhere, its record kept."""
+    _log(f"withheld review {artifact.stem}: HELD, not sent: {why}; the record stays at {artifact}")
     return verdict._replace(reason=(
-        f"{verdict.reason}; owner review {artifact.stem} held: the agent's owner changed; "
+        f"{verdict.reason}; owner review {artifact.stem} held: not bound to the agent's current owner; "
         f"the record stays at {artifact}"))
 
 
@@ -969,7 +968,7 @@ def _review_buttons(review_id: str) -> dict:
 
 
 class ReviewOwnerChanged(RuntimeError):
-    """The agent's owner is no longer the one a withheld review was first routed to."""
+    """The agent's owner is not the one recorded on a withheld review, or none is recorded."""
 
 
 def _route_withheld_review(path: Path) -> bool:
@@ -983,13 +982,10 @@ def _route_withheld_review(path: Path) -> bool:
     if not owner:
         raise RuntimeError("gateway returned no registered owner")
     recorded = str(record.get("review_owner") or "")
-    if recorded and owner != recorded:
-        raise ReviewOwnerChanged("the agent's owner changed since the review was first routed")
-    if not recorded:  # recorded before any send, so every later send is bound to this owner
-        record["review_owner"] = owner
-        if not team_result_guard.update_record(path, record, expect=version):
-            raise RuntimeError("the review record changed while its owner was recorded")
-        version = team_result_guard.record_version(record)
+    if not recorded:
+        raise ReviewOwnerChanged("the review record carries no owner (written by an older build)")
+    if owner != recorded:
+        raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
     room = _owner_review_dm(owner)
     answer = None
     messages = _review_messages(record)
@@ -1895,9 +1891,17 @@ def _guarded_result_body(tid: str, body: str):
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
+    owner = ""
+    if is_leak:  # nothing is stored or settled before the owner it would go to is known
+        try:
+            owner = _gateway_owner()
+        except Exception as exc:  # noqa: BLE001 - left for the next pass
+            return None, f"{verdict.reason}; the owner cannot be looked up yet: {diagnostics.describe(exc)}"
+        if not owner:
+            return None, f"{verdict.reason}; the gateway returned no owner yet"
     verdict = materialize(
         verdict, body, _STATE, tid, context=context, agent_id=agent_id,
-        now=time.time())
+        now=time.time(), owner=owner)
     if guarded_tier(tier) and suppression_only(
             body, skip_after_channel=DELIVERY_SKIP_AFTER_CHANNEL):
         # Honouring a guarded close without recording it is the accountability
@@ -1917,7 +1921,7 @@ def _guarded_result_body(tid: str, body: str):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
         except ReviewOwnerChanged:
-            verdict = _hold_review(artifact, verdict, "the agent's owner changed before the review was sent")
+            verdict = _hold_review(artifact, verdict, "the review is not bound to the agent's current owner")
         except urllib.error.HTTPError as exc:
             upgraded = not room_refused_sender(exc) and _review_room_upgraded(exc)
             if not (upgraded or room_refused_sender(exc)):

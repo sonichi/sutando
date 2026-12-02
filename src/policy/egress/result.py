@@ -936,8 +936,9 @@ def _write_artifact(path: Path, payload: dict, field: str) -> bool:
 
 def materialize_withheld_verdict(verdict: TeamResultVerdict, body: str,
                                  state_dir: Path, task_id: str, context=None,
-                                 agent_id: str = "", now=None) -> TeamResultVerdict:
-    """Persist a leak verdict for private owner review and suppress the room post."""
+                                 agent_id: str = "", now=None, owner: str = "") -> TeamResultVerdict:
+    """Persist a leak verdict for private owner review and suppress the room post. `owner`, the
+    agent's verified owner, is written with the body: the only owner the review is ever sent to."""
     if verdict.kind != VERDICT_LEAK:
         return verdict
     timestamp = float(time.time() if now is None else now)
@@ -955,6 +956,7 @@ def materialize_withheld_verdict(verdict: TeamResultVerdict, body: str,
             "created_at": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
             "task_id": task_id,
             "agent_id": agent_id,
+            **({"review_owner": owner} if owner else {}),
             "reason": verdict.reason,
             "context": bounded,
             "withheld_body": body,
