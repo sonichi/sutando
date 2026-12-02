@@ -266,6 +266,10 @@ with tempfile.TemporaryDirectory() as td:
                   f"e) after the restart nothing is sent and no owner is bound ({sent}, {bound})")
             check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "") and any("HELD" in ln for ln in logged),
                   f"e) and the result is reported held ({got[-1]})")
+            check(not m._queued_before_start(root / "results" / "no-such-result.txt"),
+                  "e) a result file that is gone is not counted as queued before the start")
+            with mock.patch.object(m.os, "stat", side_effect=PermissionError(13, "denied")):
+                check(m._queued_before_start(queued), "e) an unreadable file time counts as queued before the start")
             # a result queued in this process is unchanged
             start("task-fresh-queued")
             refusing.clear()
