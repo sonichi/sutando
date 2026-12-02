@@ -174,7 +174,7 @@ class Base(unittest.TestCase):
         got = codex_account.from_auth_file(home)
         return dict(got, verified=True) if got else got
 
-    def restart(self, rt):
+    def restart(self, rt, handoff=""):
         """graceful-restart + launcher: on success the launcher records the confirmed core and selection."""
         self.restarts.append(rt)
         self.clock.t += 30
@@ -1364,7 +1364,7 @@ class Switch(Base):
         before = self.ws.joinpath(*rtc.RECORD).read_text()
         seen = []
 
-        def restart(rt):
+        def restart(rt, handoff=""):
             self.restarts.append(rt)
             self.clock.t += 30
             if rt == "claude":
@@ -1396,7 +1396,7 @@ class Switch(Base):
         self.record("claude", T0 - 9000)
         self.selected, self.panes = "claude", ("codex",)
 
-        def restart(rt):
+        def restart(rt, handoff=""):
             self.restarts.append(rt)
             self.clock.t += 30
             if rt == "codex":
@@ -1460,24 +1460,21 @@ class Switch(Base):
                 self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
                     {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": 1e12}))
 
-    def prep_ready(self, ts):
-        """graceful-restart.sh's prep said READY at `ts`; it then execs the launcher."""
-        path = self.ws / "state" / "restart-ready.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"restart_id": "grp-1-2", "ts": int(ts), "synced": True}))
-
-    def launcher_refuses(self, back_ok=True):
-        """Live 2026-12-01: prep READY, then the target's launcher found the old core's window and exit 3."""
-        def restart(rt):
+    def launcher_refuses(self, back_ok=True, dead=False):
+        """Live 2026-12-01: graceful-restart.sh handed off (prep READY, or a dead core whose prep failed) and the
+        target's launcher found the old core's window, exit 3. The mark is what graceful-restart.sh writes."""
+        def restart(rt, handoff=""):
             self.restarts.append(rt)
             self.clock.t += 30
             if rt == "claude":
-                self.prep_ready(self.clock.t - 20)
+                self.handoffs.append(handoff)
+                Path(handoff).write_text("grp-1-2 " + ("agent-dead-abrupt" if dead else "prep-ready") + "\n")
                 return 3
             if back_ok:
                 self.record("codex", self.clock.t - 5)
                 self.current = self.selected = "codex"
             return 0
+        self.handoffs = []
         self.restart = restart
         return self.carded()
 
@@ -1490,8 +1487,20 @@ class Switch(Base):
                                      "it (exit 3). I started Codex again, and the core is running on it.")
         self.assertEqual((rc, out["outcome"], out["reason"], out["restart"]), (1, "error", "launcher-refused", "requested"))
         self.assertEqual(self.restarts, ["claude", "codex"], "the helpers it tore down come back with the old core")
-        self.assertNotIn("could not get ready", out["say"])
         self.assertEqual(self.fake.edits()[-1], ("$card1", "Runtime: " + out["say"]))
+        self.assertIn(self.attempt, Path(self.handoffs[0]).name, "the mark is this attempt's own")
+        self.assertFalse(Path(self.handoffs[0]).exists(), "the mark is removed once read")
+
+    def test_a_dead_core_handed_off_without_ready_is_the_launchers_3_and_is_recovered(self):
+        # graceful-restart.sh's agent-dead-abrupt path: prep wrote no READY, the launcher ran anyway.
+        self.record("codex", T0 - 600)
+        self.panes = ("codex",)
+        rc, out = self.launcher_refuses(dead=True)
+        self.assertFalse(self.ws.joinpath("state", "restart-ready.json").exists())
+        self.assertEqual((rc, out["reason"], out["fell_back"], out["fell_back_confirmed"]),
+                         (1, "launcher-refused", "codex", True))
+        self.assertNotIn("could not get ready", out["say"])
+        self.assertIn("I started Codex again", out["say"])
 
     def test_a_launcher_refusal_with_nothing_to_roll_back_to_still_names_the_launcher(self):
         rc, out = self.launcher_refuses(back_ok=False)
@@ -1501,27 +1510,39 @@ class Switch(Base):
                         out["say"])
         self.assertIn("I could not confirm it is running on Claude Code", out["say"])
 
-    def test_an_exit_3_with_no_ready_prep_of_this_restart_is_still_a_prep_failure(self):
-        for stale in (None, T0 - 600, "not a time"):
-            with self.subTest(ready=stale):
+    def test_an_exit_3_with_no_hand_off_mark_is_still_a_prep_failure(self):
+        # A READY sentinel alone (another run's, or this run's before its own failure) is no hand-off.
+        ready = self.ws / "state" / "restart-ready.json"
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        ready.write_text(json.dumps({"restart_id": "grp-1-2", "ts": int(T0) + 10}))
+        self.restart_rc = 3
+        rc, out = self.switch()
+        self.assertEqual((rc, out["restart"], out["reason"]), (1, "not-restarted", "prep-failed"))
+        self.assertEqual(out["say"], "Couldn't switch to Claude Code: the core could not get ready to "
+                                     "restart. The core is still on Codex.")
+        self.assertEqual(self.restarts, ["claude"])
+
+    def test_a_4_or_5_from_the_launcher_after_the_hand_off_is_the_launchers_too(self):
+        for code in (rtc.DEFERRED, 5):
+            with self.subTest(rc=code):
                 self.restarts.clear()
                 self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
                     {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": self.clock.t}))
-                if stale is not None:
-                    self.prep_ready(stale) if stale != "not a time" else \
-                        self.ws.joinpath("state", "restart-ready.json").write_text(json.dumps({"ts": stale}))
-                self.restart_rc = 3
-                rc, out = self.switch()
-                self.assertEqual((rc, out["restart"], out["reason"]), (1, "not-restarted", "prep-failed"))
-                self.assertEqual(out["say"], "Couldn't switch to Claude Code: the core could not get ready to "
-                                             "restart. The core is still on Codex.")
-                self.assertEqual(self.restarts, ["claude"])
 
-    def test_only_exit_3_is_read_as_the_launchers_even_after_a_ready_prep(self):
-        self.prep_ready(T0 + 10)
-        self.restart_rc = 5
-        rc, out = self.switch()
-        self.assertEqual((rc, out["restart"], out["reason"]), (1, "not-restarted", "dry-run"))
+                def restart(rt, handoff="", code=code):
+                    self.restarts.append(rt)
+                    Path(handoff).write_text("grp-1-2 prep-ready\n")
+                    return code
+                self.restart = restart
+                rc, out = self.switch()
+                self.assertEqual((rc, out["reason"], out["restart"]), (1, "launcher-failed", "requested"))
+                self.assertIn(f"the claude code launcher stopped (exit {code})", out["say"].lower())
+                self.assertNotIn("Waiting", json.dumps(self.fake.calls), "not taken for a put-off restart")
+
+    def test_a_refused_switch_leaves_no_mark_and_no_mark_dir_is_needed(self):
+        rc, out = self.switch(attempt="not-the-one")
+        self.assertEqual(rc, 2)
+        self.assertFalse(self.ws.joinpath(*rtc.HANDOFF_DIR).exists())
 
     def carded(self):
         return self.run_(["switch", "--room", DM, "--runtime", "claude", "--attempt", self.attempt, "--card", "$card1"])
@@ -1547,7 +1568,7 @@ class Switch(Base):
         self.restart_rc = rtc.DEFERRED
         polls, real, first = [], self.clock.sleep, self.restart
 
-        def restart(rt):
+        def restart(rt, handoff=""):
             code = first(rt)
             self.restart_rc = 0             # the next one is not in anybody's way
             return code
@@ -1585,7 +1606,7 @@ class Switch(Base):
                 self.ends(lock, "claude")
         self.clock.sleep = sleep
 
-        def restart(rt):
+        def restart(rt, handoff=""):
             self.restarts.append(rt)
             self.clock.t += 30
             if len(self.restarts) == 1:
@@ -1832,6 +1853,9 @@ class Restart(unittest.TestCase):
         self.assertEqual(seen["argv"][1:], [str(rtc.RESTART), "--", "--runtime", "claude"])
         self.assertEqual(seen["env"]["SUTANDO_ALLOW_INSESSION_RESTART"], "1")
         self.assertNotIn("SUTANDO_CORE_RUNTIME", seen["env"])
+        self.assertNotIn("GR_HANDOFF_MARK", seen["env"])
+        self.assertEqual(rtc.restart_core("claude", run=run, handoff="/ws/state/mark"), 0)
+        self.assertEqual(seen["env"]["GR_HANDOFF_MARK"], "/ws/state/mark")
 
     def test_configured_runtime_ignores_the_callers_own_override(self):
         with tempfile.TemporaryDirectory() as app:
@@ -2008,7 +2032,7 @@ class SwitchEdges(Base):
     def test_a_rollback_whose_gateway_did_not_come_back_says_so(self):
         self.record("codex", T0 - 600)
 
-        def restart(rt):
+        def restart(rt, handoff=""):
             self.restarts.append(rt)
             self.clock.t += 30
             if rt == "codex":

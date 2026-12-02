@@ -101,9 +101,9 @@ RESTART_REASONS = {3: "the core could not get ready to restart",
                    4: "another restart was under way or the core was busy, so the restart was put off",
                    5: "the restart was only rehearsed"}
 REASON_CODES = {3: "prep-failed", 4: "deferred", 5: "dry-run"}
-# Prep's READY sentinel, removed as each graceful-restart.sh run begins: once it is written the script
-# execs start-cli.sh, so an exit 3 after it is the launcher's, not graceful-restart.sh's own.
-RESTART_READY = ("state", "restart-ready.json")
+# One file per restart a switch asks for, which graceful-restart.sh writes just before it execs the
+# launcher (GR_HANDOFF_MARK), on every path: an exit code after it is the launcher's, not its own.
+HANDOFF_DIR = ("state", "runtime-card-handoff")
 POST_TRIES, POST_PAUSE_S = 4, 15
 CARD_TRIES = 20
 # A tap on a runtime that is not signed in: the card carries the account controls (the same marker the
@@ -837,10 +837,10 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
 
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────
 
-def restart_core(rt: str, run=subprocess.run) -> int:
+def restart_core(rt: str, run=subprocess.run, handoff: str = "") -> int:
     """graceful-restart.sh's exit code for a restart onto `rt`; it waits for the core's turn to end.
     This process has a session of its own, outside the core's, which the in-session guard allows."""
-    env = dict(detached_env(), SUTANDO_ALLOW_INSESSION_RESTART="1")
+    env = dict(detached_env(), SUTANDO_ALLOW_INSESSION_RESTART="1", **({"GR_HANDOFF_MARK": handoff} if handoff else {}))
     try:
         return run(["bash", str(RESTART), "--", "--runtime", rt], cwd=str(_REPO), env=env,
                    stdin=subprocess.DEVNULL, timeout=RESTART_TIMEOUT_S).returncode
@@ -951,21 +951,15 @@ def settle_and_tell(ws: Path, room: str, rt: str, was: str, since: float, attemp
             "selection_confirmed": got["selected"]}
 
 
-def handed_off(ws: Path, since: float) -> bool:
-    """Whether this restart's prep said READY (at or after `since`), so the launcher ran."""
-    try:
-        return float(_read_json(ws.joinpath(*RESTART_READY)).get("ts")) >= int(since)
-    except (TypeError, ValueError):
-        return False
-
-
-def launcher_failure(ws: Path, rt: str, rc: int, since: float) -> tuple:
-    """(reason code, words) for an exit 3 that came from the launcher after the hand-off, else ("", "").
-    Only 3: a put-off (4) or rehearsal (5) can follow another run's or this run's own READY."""
-    if rc != 3 or not handed_off(ws, since):
+def launcher_failure(rt: str, rc: int, mark: Optional[Path]) -> tuple:
+    """(reason code, words) for a 3/4/5 the launcher returned after this restart's hand-off `mark` was
+    written, else ("", ""): graceful-restart.sh's own 3/4/5 all come before it."""
+    if rc not in NOT_RESTARTED or mark is None or not mark.is_file():
         return "", ""
-    return "launcher-refused", (f"the {name(rt)} launcher found a window in the core's session it could not "
-                                "identify and would not start a second core beside it (exit 3)")
+    if rc == 3:
+        return "launcher-refused", (f"the {name(rt)} launcher found a window in the core's session it could not "
+                                    "identify and would not start a second core beside it (exit 3)")
+    return "launcher-failed", f"the {name(rt)} launcher stopped (exit {rc})"
 
 
 def why_not(rt: str, got: dict, rc: int, why: str = "") -> str:
@@ -1053,6 +1047,12 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             or not is_recorded(ws, rec):
         return _emit({"status": "refused", "why": "that attempt is not the one under way"}, 2)
     lock = ws.joinpath(*EXEC_LOCK)
+    marks: list = []
+
+    def restart_here() -> int:
+        marks.append(ws.joinpath(*HANDOFF_DIR, f"{args.attempt}-{len(marks)}"))
+        marks[-1].parent.mkdir(parents=True, exist_ok=True)
+        return restart(args.runtime, handoff=str(marks[-1]))
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         if not try_lock_fd(fd):
@@ -1063,10 +1063,10 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             was = configured_runtime()
             ran, before = rollback_point(ws)
             started = clock()
-            rc = restart(args.runtime)
+            rc = restart_here()
             restarted = rc not in NOT_RESTARTED
             waited = False
-            if rc == DEFERRED:
+            if rc == DEFERRED and not marks[-1].is_file():
                 # Not a failure yet: say so on the card, wait for the other restart, and ask once more.
                 waited = True
                 _answer(ws, args.room, args.card, "pending", "Waiting",
@@ -1083,7 +1083,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                     elif left and left != args.runtime:
                         was, started = configured_runtime(), clock()    # confirmed on another runtime
                         ran, before = rollback_point(ws)                # the rollback is to that one now
-                        rc = restart(args.runtime)
+                        rc = restart_here()
                         restarted = rc not in NOT_RESTARTED
                     else:
                         words = (f"Another restart finished, but I could not read which runtime the core is on "
@@ -1095,7 +1095,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                         return _emit({**out, "outcome": "error", "say": words, "restart": "not-restarted",
                                       "rc": rc, "why": "inconclusive"}, 1)
             # The launcher's own exit 3 is a restart that ran and failed, told by its real reason.
-            code, why = launcher_failure(ws, args.runtime, rc, started)
+            code, why = launcher_failure(args.runtime, rc, marks[-1])
             restarted = restarted or bool(why)
             if rc in NOT_RESTARTED and not why:
                 reason = RESTART_REASONS[rc]
@@ -1125,6 +1125,8 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                                        gateway=gateway, got=got, why=why)
             told = dict(told, **({"gateway": gateway} if gateway else {}), **({"reason": code} if code else {}))
         finally:
+            for mark in marks:
+                mark.unlink(missing_ok=True)
             release(ws, rec)
             unlock_fd(fd)
     finally:
