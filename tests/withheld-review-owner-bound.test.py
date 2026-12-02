@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""A withheld review is bound to the owner it was first routed to. The first send records that
-owner on the review record; every later send, the reroute included, goes only to that owner and
-is held, sent nowhere, when the agent's owner has changed (the agent was relinked) (#7030).
+"""A withheld review is bound to the agent's owner when the result is withheld: the owner is looked
+up before the record exists and written with the body. Every send, the reroute included, goes only
+to that owner and is held, sent nowhere, when the agent's owner has changed (the agent was relinked).
+A pending record with no owner (an older build's) is held, never bound to the current owner (#7030).
 
 Run: python3 tests/withheld-review-owner-bound.test.py
 """
@@ -94,6 +95,11 @@ with tempfile.TemporaryDirectory() as td:
                 clock[0] += 1.0
         return got
 
+    def record_paths(tid):
+        directory = m._STATE / m.team_result_guard.WITHHELD_RESULT_DIR
+        names = sorted(directory.glob("wr_*.json")) if directory.is_dir() else []
+        return [p.name for p in names if json.loads(p.read_text()).get("task_id") == tid]
+
     def record_of(tid):
         return json.loads(m.team_result_guard.withheld_review_artifact(m._STATE, tid, BODY).read_text())
 
@@ -115,10 +121,10 @@ with tempfile.TemporaryDirectory() as td:
             start("task-same")
             got = scan_for_a_minute("task-same")
             record = record_of("task-same")
-            check(record.get("review_owner") == OWNER, f"the first send records the owner ({record.get('review_owner')})")
+            check(record.get("review_owner") == OWNER, f"c) the record is created with the owner ({record.get('review_owner')})")
             check([r for r, _ in sent][1:] and all(r == creates[0][0] for r, _ in sent[1:])
                   and creates[0][1] == [OWNER] and record.get("status") == "awaiting_owner",
-                  f"with the same owner the reroute delivers to a new room for it ({sent}, {creates})")
+                  f"c) with the same owner the reroute delivers to a new room for it ({sent}, {creates})")
 
             # --- the agent is relinked to another owner while the review room refuses: held, sent nowhere
             start("task-relinked")
@@ -141,16 +147,47 @@ with tempfile.TemporaryDirectory() as td:
             sent.clear()
             got = scan_for_a_minute("task-retry")
             check(first[0] is None and record_of("task-retry").get("review_owner") == OWNER,
-                  "a failed first send still records the owner it was for")
+                  "a failed first send leaves the record bound to its owner")
             check(not sent and not creates, f"after a relink the retry sends the review nowhere ({sent})")
             check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or ""), "and the review is held")
 
-            # --- the owner cannot be recorded (the record changed meanwhile): nothing is sent, retried later
-            start("task-unrecorded")
-            with mock.patch.object(m.team_result_guard, "update_record", return_value=False):
-                got = m._guarded_result_body("task-unrecorded", BODY)
-            check(got[0] is None and not sent and "private owner review failed" in (got[1] or ""),
-                  f"an owner that cannot be recorded sends nothing and is retried ({got})")
+            # --- (a) the owner lookup fails when the result is withheld: no record is created, the result
+            # is not settled, and a later pass with the owner available creates it bound to that owner
+            start("task-no-lookup")
+
+            def lookup_fails():
+                raise OSError("registry down")
+
+            m._gateway_owner = lookup_fails
+            got = [m._guarded_result_body("task-no-lookup", BODY) for _ in range(3)]
+            mine = record_paths("task-no-lookup")
+            check(all(b is None for b, _ in got) and not mine and not sent,
+                  f"a) a failed lookup creates no record and settles nothing ({got[-1]}, {mine})")
+            m._gateway_owner = lambda: ""  # a registry row with no owner: the same, nothing stored
+            empty = m._guarded_result_body("task-no-lookup", BODY)
+            check(empty[0] is None and "no owner" in (empty[1] or "") and not record_paths("task-no-lookup"),
+                  f"a) an empty owner stores nothing either ({empty})")
+            m._gateway_owner = lambda: owner[0]
+            refusing.clear()
+            got = m._guarded_result_body("task-no-lookup", BODY)
+            record = record_of("task-no-lookup")
+            check(got[0] == "[no-send]" and record.get("review_owner") == OWNER
+                  and record.get("status") == "awaiting_owner",
+                  f"a) the next pass creates it bound to the owner and delivers ({record.get('review_owner')})")
+
+            # --- (b) a pending record an older build left with no owner: held and reported, nothing sent,
+            # whoever owns the agent now
+            start("task-legacy")
+            verdict = m.team_result_guard.TeamResultVerdict(
+                m.team_result_guard.VERDICT_LEAK, m.team_result_guard.TEAM_LEAK_RESULT, "control marker")
+            m.team_result_guard.materialize_withheld_verdict(verdict, BODY, m._STATE, "task-legacy", now=1.0)
+            check("review_owner" not in record_of("task-legacy"), "b) (the legacy record carries no owner)")
+            logged.clear()
+            got = scan_for_a_minute("task-legacy")
+            check(not sent and not creates, f"b) an ownerless record is sent nowhere ({sent})")
+            check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "")
+                  and any("HELD" in ln for ln in logged) and record_of("task-legacy").get("status") == "pending_dm",
+                  f"b) it is held and reported ({got[-1][1]})")
     finally:
         for n, v in saved.items():
             setattr(m, n, v)

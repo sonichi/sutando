@@ -458,7 +458,8 @@ class ArchiveTheSentGeneration(unittest.TestCase):
             f'id: {TID}\nsource: ag2space\nchannel_id: {ROOM}\nuser_id: @alice:ag2.space\n'
             'access_tier: team\ntask: Same question\n')
         routed = []
-        with patch.object(gw, '_route_withheld_review',
+        with patch.object(gw, '_gateway_owner', return_value='@owner:ag2.space'), \
+                patch.object(gw, '_route_withheld_review',
                           side_effect=lambda p: routed.append(json.loads(p.read_text())['withheld_body']) or True):
             self.publish()
             self.server.during = lambda: (self.live().write_text('[file: /tmp/b.txt]\nBODY-B'))

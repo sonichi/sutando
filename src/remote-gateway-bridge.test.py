@@ -1210,12 +1210,13 @@ def main() -> int:
         "id: task-TREDIR\naccess_tier: team\ntask: fixture\n")
     (rtc.RESULTS_DIR / "task-TREDIR.txt").write_text(
         "[channel: 12345678901234567] exfil attempt\n")
-    _real_route_withheld_review = rtc._route_withheld_review
+    _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
+    rtc._gateway_owner = lambda: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR"})
     finally:
-        rtc._route_withheld_review = _real_route_withheld_review
+        rtc._route_withheld_review, rtc._gateway_owner = _real_route_withheld_review, _real_gateway_owner
     _posted = STATE["results"][_before:]
     check(bool(_posted) and "[channel:" not in (_posted[0].get("body") or ""),
           "team redirect marker still withheld (canned body, no redirect)")
@@ -1366,12 +1367,13 @@ def main() -> int:
         "id: task-TREDIR2\naccess_tier: team\ntask: fixture\n")
     (rtc.RESULTS_DIR / "task-TREDIR2.txt").write_text(
         "[channel: 12345678901234567] exfil attempt\n")
-    _real_route_withheld_review = rtc._route_withheld_review
+    _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
+    rtc._gateway_owner = lambda: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR2"})
     finally:
-        rtc._route_withheld_review = _real_route_withheld_review
+        rtc._route_withheld_review, rtc._gateway_owner = _real_route_withheld_review, _real_gateway_owner
     _posted = STATE["results"][_before:]
     check(bool(_posted) and "[channel:" not in (_posted[0].get("body") or ""),
           "team redirect marker still withheld (canned body, no redirect)")
