@@ -27,6 +27,10 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 isolate_os_environ()
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+_TMP = Path(tempfile.mkdtemp(prefix="platform-card-tap-cli-"))
+# Pinned before any import: the gateway writer's state and envelope key stay in this scratch workspace.
+mock.patch("workspace_default.resolve_workspace", return_value=_TMP).start()
 PYBASE = [sys.executable]
 if os.environ.get("SUTANDO_TEST_SUBPROCESS_COVERAGE") == "1":
     PYBASE += ["-m", "coverage", "run", f"--rcfile={REPO / '.coveragerc'}"]
@@ -53,7 +57,7 @@ class AgentsCardTap(unittest.TestCase):
                "added_at": "2026-12-01T00:00:00Z", "verified": True, "server_source": "identity",
                "agent_mxid": AGENT, "owner_mxid": OWNER, "launch_keys": ["AG2_REMOTE_TOKEN_DESKTOP"]}
         (self.ws / "state" / "connections.json").write_text(json.dumps({"schema_version": 1, "connections": [row]}))
-        for name, value in (("TASKS_DIR", self.ws / "tasks"), ("RESULTS_DIR", self.ws / "results"),
+        for name, value in (("WS", self.ws), ("TASKS_DIR", self.ws / "tasks"), ("RESULTS_DIR", self.ws / "results"),
                             ("ARCHIVE_RESULTS_DIR", self.ws / "results" / "archive"), ("GATEWAY_INSTANCE", LANE)):
             patch = mock.patch.object(rgb, name, value)
             patch.start()
@@ -99,6 +103,12 @@ class AgentsCardTap(unittest.TestCase):
             path = self.tap()
         self.assertTrue(path.name.startswith("task-desktop~"), path.name)
         self.assertEqual(self.click(path).get("status"), "owner_words")
+
+    def test_the_gateway_writer_keeps_its_state_in_scratch_workspaces(self):
+        import task_envelope
+        self.tap()
+        self.assertTrue(task_envelope.key_path().is_relative_to(_TMP))
+        self.assertTrue((_TMP / "state" / "last-owner-activity.json").exists())
 
     def test_a_tap_the_broker_does_not_attest_answers_this_agent_stays_refused(self):
         self.declare()

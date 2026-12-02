@@ -29,6 +29,9 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
+_TMP = Path(tempfile.mkdtemp(prefix="platform-card-taps-"))
+# Pinned before any import: the gateway writer's state and envelope key stay in this scratch workspace.
+mock.patch("workspace_default.resolve_workspace", return_value=_TMP).start()
 
 
 def _load(name, path):
@@ -43,7 +46,6 @@ import agent_card as ac, skill_roots, switch_card_intercept as sci  # noqa: E401
 
 rgb = _load("remote_gateway_bridge", REPO / "src" / "remote-gateway-bridge.py")
 lint = _load("lint_skill", REPO / "scripts" / "lint-skill.py")
-_TMP = Path(tempfile.mkdtemp(prefix="platform-card-taps-"))
 rgb.TASKS_DIR = _TMP / "tasks"
 rgb.RESULTS_DIR = _TMP / "results"
 rgb.ARCHIVE_RESULTS_DIR = _TMP / "results" / "archive"
@@ -157,6 +159,15 @@ class Taps(unittest.TestCase):
             path = tap_task()
             self.assertEqual(sci.tap(path, path.read_text(), self.ws, results, REPO, log=lambda m: None), "")
             self.assertFalse((results / path.name).exists())
+
+
+class Scratch(unittest.TestCase):
+    def test_the_gateway_writer_keeps_its_state_in_the_scratch_workspace(self):
+        import task_envelope
+        tap_task()
+        self.assertEqual(rgb.WS, _TMP)
+        self.assertTrue(task_envelope.key_path().is_relative_to(_TMP))
+        self.assertTrue((_TMP / "state" / "last-owner-activity.json").exists())
 
 
 class Lint(unittest.TestCase):
