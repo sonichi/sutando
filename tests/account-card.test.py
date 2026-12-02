@@ -2747,6 +2747,9 @@ class SelfRunClaudeRefresh(SelfRunBase):
                                              "refreshed, not if you just switched away from another account.")
 
 
+_REAL_TOKEN_POST = acc.signins._token_post
+
+
 class SelfRunClaudeHealth(SelfRunBase):
     """A saved sign-in goes into the folder only once it is known to work: an expired one is refreshed
     first, and one refused or not answered for is never switched to."""
@@ -2819,6 +2822,46 @@ class SelfRunClaudeHealth(SelfRunBase):
         self.assertTrue(ok, words)
         self.assertIn("going back to alice@example.com · Acme may need a new sign-in", words)
         self.assertNotIn("going back to bob@work.io", words)
+
+    def test_a_renewed_sign_in_that_cannot_be_saved_back_is_still_switched_to(self):
+        real = self.sg._keep
+
+        def keep(ws, accounts, key, acct, oauth):
+            if oauth["accessToken"] == SECRET_A + "-fresh":
+                raise self.sg.KeychainError("x")
+            return real(ws, accounts, key, acct, oauth)
+        with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 60}), \
+                mock.patch.object(self.sg, "_keep", side_effect=keep):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertTrue(ok, words)
+        self.assertEqual(self.live_oauth()["accessToken"], SECRET_A + "-fresh")
+
+    def test_the_token_request_posts_to_the_endpoint_and_returns_a_refusals_status(self):
+        import urllib.error
+        import urllib.request
+        sent = []
+
+        class Answer:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b'{"ok":1}'
+
+        def opened(req, timeout):
+            sent.append((req.full_url, req.get_method(), req.data, timeout))
+            return Answer()
+        with mock.patch.object(urllib.request, "urlopen", opened):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (200, b'{"ok":1}'))
+        self.assertEqual(sent, [(self.sg.TOKEN_URL, "POST", b"{}", self.sg.REFRESH_TIMEOUT_S)])
+        refused = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, None)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=refused):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b""))
 
 
 class Identity(unittest.TestCase):
