@@ -7,6 +7,8 @@ hook would report it as unprocessed at every turn end. A delegation marker says 
 off at T for S seconds"; while it is live the hook does not report the task, and once it
 expires the task blocks again, so an agent that died is still caught. A marker covers only
 the turn it was written for: a task file rewritten after it (a wake turn) reads as undelegated.
+The task watcher's switch-card intercept (src/switch_card_intercept.py) marks a task the same
+way while it answers it in code, so the hook never hands that task to the core as well.
 
     python3 src/task_delegation.py mark <task-file-or-id> [--ttl SECONDS] [--workspace DIR]
     python3 src/task_delegation.py check <task-file-or-id> [--task-file PATH] [--workspace DIR]

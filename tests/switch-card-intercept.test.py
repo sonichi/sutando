@@ -520,6 +520,50 @@ class CardWords(unittest.TestCase):
         self.assertEqual(pkg.read_text(), (REPO / "src" / "card_words.py").read_text())
 
 
+class StopHookWhileAnswering(unittest.TestCase):
+    """The core's turn ending while the card is being posted: its Stop hook (src/check-pending-tasks.sh)
+    must not hand the same task to the core, which posted a second card for it."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.ws = Path(self.td.name)
+        task_envelope.load_or_create_key(self.ws)
+        for d in ("tasks", "results", "deliveries", "state"):
+            (self.ws / d).mkdir(exist_ok=True)
+        self.file = self.ws / "tasks" / "task-abc.txt"
+        self.seen = []
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def stop_hook(self) -> str:
+        from _helpers.hermetic_env import isolated_child_env
+        env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), SUTANDO_CORE_SESSION="1",
+                                 SUTANDO_STOP_HOOK_WATCHER_GATE="0")
+        done = subprocess.run(["bash", str(REPO / "src" / "check-pending-tasks.sh")], input="", env=env,
+                              capture_output=True, text=True, timeout=60)
+        return done.stdout
+
+    def intercept(self, words, status="posted", rc=0):
+        self.file.write_text(task_envelope.stamp_text(task(words), self.ws))
+
+        def run(argv, **kw):
+            self.seen.append(self.stop_hook())
+            return subprocess.CompletedProcess(argv, rc, stdout=json.dumps({"status": status}) + "\n", stderr="")
+        return sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=run, log=lambda m: None)
+
+    def test_the_hook_does_not_hand_over_a_task_whose_card_is_being_posted(self):
+        self.assertEqual(self.intercept("switch account"), sci.ANSWERED)
+        self.assertEqual(len(self.seen), 1)
+        self.assertNotIn("task-abc", self.seen[0])
+        self.assertEqual(self.stop_hook().count("task-abc"), 0, "answered: its result stands")
+        self.assertFalse((self.ws / "state" / "task-delegations" / "task-abc.json").exists())
+
+    def test_a_card_not_posted_is_the_cores_again(self):
+        self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
+        self.assertIn("task-abc", self.stop_hook())
+
+
 class Watcher(unittest.TestCase):
     def test_the_watcher_asks_before_announcing(self):
         src = (REPO / "src" / "watch-tasks-stream.sh").read_text()

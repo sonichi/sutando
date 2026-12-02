@@ -469,10 +469,40 @@ def _claimed(workspace: Path, task: str) -> bool:
         return False
 
 
+# While a recognised task is being answered here, the core's Stop hook must not hand it to the core too
+# (task_delegation is its one "held" predicate). The result's publish clears the mark.
+HOLD_TTL_S = 300
+
+
+def _hold(task_file: Path, workspace: Path, held: list) -> None:
+    try:
+        import task_delegation
+        task_delegation.mark(workspace, Path(task_file).stem, HOLD_TTL_S)
+        held.append(True)
+    except (OSError, ValueError, ImportError):
+        pass
+
+
+def _release(task_file: Path, workspace: Path) -> None:
+    try:
+        import task_delegation
+        task_delegation.clear(workspace, Path(task_file).stem)
+    except (OSError, ValueError, ImportError):
+        pass
+
+
 def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = _REPO,
               run=subprocess.run, log=None) -> str:
     """ANSWERED, HELD (recognised, its line not written: never the core's, the watcher holds and retries it),
     or '' (not ours, or not done: the core takes it)."""
+    held = []
+    verdict = _intercept(task_file, workspace, results_dir, repo, run, log, held)
+    if held and not verdict:
+        _release(task_file, workspace)      # not answered here: the core's, the Stop hook included
+    return verdict
+
+
+def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
@@ -494,12 +524,14 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
             return ""
         if asked is None:
             return ""
+        _hold(task_file, workspace, held)
         line = not_owner_line(asked, workspace, repo, run)
         if not any(say_in_room(results_dir, Path(task_file).name, line) for _ in range(SAY_TRIES)):
             log(f"{Path(task_file).name}: the line to a {asked['tier']} sender was not written; held from the core")
             return HELD
         log(f"{Path(task_file).name}: a {asked['tier']} sender asked about the account or model; answered in one line")
         return ANSWERED
+    _hold(task_file, workspace, held)
     line = in_room(text, workspace)
     if line:
         line = limit_in_room(workspace) or line     # out of usage: the limit is the answer in a room too
