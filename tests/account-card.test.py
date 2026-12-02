@@ -2164,7 +2164,8 @@ class SelfRunClaude(SelfRunBase):
         card = self.fake.cards()[-1]
         self.assertEqual(len(self.fake.calls), 3)
         self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card2"))
-        self.assertTrue(card["text"].startswith(out["say"] + " I'm using alice@example.com · Acme."), card["text"])
+        # The outcome is the card's one line; its Account row names the account now in use.
+        self.assertEqual((card["text"], card["groups"][0]["rows"][0]["subtitle"]), (out["say"], "alice@example.com · Acme"))
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
                          [("alice@example.com · Acme (current)", True), ("bob@work.io", False)])
 
@@ -2189,7 +2190,9 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap("Use bob@work.io", event=tapped, source_message_id="$t2")
         self.assertEqual((rc, out["status"]), (0, "done"), out)
         self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B))
-        self.assertIn("I'm using bob@work.io.", self.fake.cards()[-1]["text"])
+        card = self.fake.cards()[-1]
+        self.assertEqual((card["text"], card["groups"][0]["rows"][0]["subtitle"]),
+                         ("Switched to bob@work.io. Sessions follow on their next request.", "bob@work.io"))
         # A second "Use B", on either earlier card: B is in use, so it is told so and nothing changes.
         for event, tap in ((tapped, "$t3"), (newer, "$t4")):
             calls, item = len(self.fake.calls), self.item(self.service)
@@ -2207,7 +2210,7 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B), "nothing switched")
         card = self.fake.cards()[-1]
         self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card2"))
-        self.assertTrue(card["text"].startswith(acc.STALE_LEAD + " I'm using bob@work.io."), card["text"])
+        self.assertEqual((card["text"], card["groups"][0]["rows"][0]["subtitle"]), (acc.STALE_LEAD, "bob@work.io"))
         # The fresh card's own "Use" acts.
         rc, out = self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}", source_message_id="$t2")
         self.assertEqual((rc, out["status"]), (0, "done"))
