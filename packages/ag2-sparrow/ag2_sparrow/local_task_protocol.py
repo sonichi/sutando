@@ -248,6 +248,9 @@ KNOWN_HEADER_KEYS = (
     # AgentTrigger context (vocabulary: agent_triggers.py). Bridge-written above task:,
     # so the guard defangs forged body copies.
     "event_type", "agent_trigger_id", "playbook",
+    # A guided-setup trigger's run (one JSON line: run_id, step). Bridge-written above task:,
+    # so the guard defangs a forged body copy.
+    "onboarding",
     # The message this task is the sender's edit of (the broker's replaces_event_id) and the edit's
     # own time in ms, which orders two edits of one message. Bridge-written above task:.
     "edit_of", "edit_ts",
