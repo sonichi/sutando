@@ -747,6 +747,96 @@ class Issued(unittest.TestCase):
         self.assertEqual(run("nope", "--event-id", "$x")[0], 2)
 
 
+class PlatformTaps(unittest.TestCase):
+    """A card the platform posts as this agent and draws itself is in no record: a declared family's tap
+    is the owner's own words when everything about it holds, and forged or stale otherwise."""
+    CARD_ID = "onboarding-agents:gs-3f9a1c0e2b7d"
+    FAMILY = {"card_id_prefix": "onboarding-agents:", "taps": {"continue": "Continue", "later": "I'll do the rest later"}}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        self.taps = ac.tap_families([("guided-setup", [self.FAMILY])])
+
+    def ask(self, said="Continue", action="continue", *, card_id=None, owner=OWNER, taps=None, **headers):
+        h = {"id": "task-s_dspace~t1", "access_tier": "owner", "user_id": OWNER, "channel_kind": "dm",
+             "channel_id": DM, "reply_to_event": "$agents", "reply_to_me": "True",
+             "card_click": json.dumps({"card_id": card_id or self.CARD_ID, "action": action}), **headers}
+        h = {k: v for k, v in h.items() if v is not None}
+        return ac.click_verdict(h, said, self.ws, lambda lane: owner if lane == "s_dspace" else "",
+                                platform_taps=self.taps if taps is None else taps)
+
+    def forged(self, *a, **kw):
+        got = self.ask(*a, **kw)
+        self.assertEqual((got.verdict, got.command), (ac.FORGED, None), (a, kw))
+        self.assertEqual(ac.click_answer(got, "x")["say"], ac.UNMATCHED_CLICK, (a, kw))
+        return got.why
+
+    def test_the_owner_s_tap_is_their_own_words_never_a_command(self):
+        for action, words in self.FAMILY["taps"].items():
+            got = self.ask(words, action)
+            self.assertEqual(got, ac.Click(ac.WORDS), action)
+            self.assertEqual(ac.click_answer(got, words), {"status": "owner_words", "words": words})
+        self.assertEqual(self.ask(reply_to_me="true").verdict, ac.WORDS, "the broker's string form too")
+
+    def test_undeclared_the_tap_is_refused_as_before(self):
+        self.assertIn("another action", self.forged(taps={}))
+
+    def test_another_family_or_an_id_that_is_not_plain_is_not_this_family(self):
+        for card_id in ("onboarding-room:gs-3f9a1c0e2b7d", "onboarding-agents:", "onboarding-agents:a b",
+                        "onboarding-agents:a:b", "xonboarding-agents:gs-1", "Onboarding-agents:gs-1"):
+            self.forged(card_id=card_id)
+
+    def test_an_action_outside_the_map_or_other_words_are_refused(self):
+        for said, action in (("Continue", "Continue"), ("Continue", "skip"), ("I'll do the rest later", "continue"),
+                             ("continue", "continue"), ("Continue please", "continue"), ("", "continue")):
+            self.assertIn("another action than the words", self.forged(said, action), (said, action))
+
+    def test_it_must_answer_a_message_the_broker_says_this_agent_sent(self):
+        for kw in ({"reply_to_me": "False"}, {"reply_to_me": None}, {"reply_to_me": "yes"},
+                   {"reply_to_event": ""}, {"reply_to_event": None}, {"reply_to_event": "agents"}):
+            self.assertEqual(self.forged(**kw), "it does not answer a message I sent", kw)
+
+    def test_only_the_owner_of_this_connection_in_their_dm_may_tap(self):
+        for kw in ({"user_id": "@member:s.space"}, {"access_tier": "team"}, {"access_tier": None},
+                   {"collaborator": "true"}, {"channel_kind": "room"}, {"channel_kind": None}):
+            self.forged(**kw)
+        self.assertEqual(self.forged(owner=""), "the owner is not known")
+        self.assertEqual(self.forged(id="task-other~t1"), "the owner is not known", "another connection's owner")
+
+    def test_a_declaration_is_kept_only_whole_and_unambiguous(self):
+        f = self.FAMILY
+        bad = [{**f, "card_id_prefix": "onboarding-agents"}, {**f, "card_id_prefix": "Onboarding:"},
+               {**f, "card_id_prefix": "a:b:"}, {**f, "taps": {}}, {**f, "taps": {"Continue": "Continue"}},
+               {**f, "taps": {"go": "two\nlines"}}, {**f, "taps": {"go": " Go"}}, {**f, "taps": {"go": ""}},
+               {**f, "taps": {"go": "card:workers:w1:pause"}}, {**f, "taps": {f"a{i}": "x" for i in range(7)}},
+               {**f, "taps": {"go": 7}}, {"taps": f["taps"]}, "onboarding-agents:"]
+        for family in bad:
+            self.assertEqual(ac.tap_families([("s", [family])]), {}, family)
+        self.assertEqual(ac.tap_families([("s", f)]), {}, "the field is a list of families")
+        self.assertEqual(ac.tap_families([("a", [f]), ("b", [f])]), {"onboarding-agents:": f["taps"]})
+        other = {**f, "taps": {"continue": "Go on"}}
+        self.assertEqual(ac.tap_families([("a", [f]), ("b", [other])]), {}, "two maps for one prefix: none")
+        self.assertEqual(ac.tap_families(None), {})
+
+    def test_a_card_this_agent_recorded_keeps_its_own_rules_whatever_its_id(self):
+        text, command = "Get a new link for Pylon", "card:worker-approval:w1:resend"
+        card = ac.build("onboarding-agents:mine", "pending", title="t", body="b",
+                        buttons=[ac.button(text, "reply", reply=text, command=command)])[1]
+        issued_cards.record(self.ws, "$agents", card, room=DM, lane="s_dspace", now=1000.0)
+        h = {"access_tier": "owner", "user_id": OWNER, "channel_kind": "dm", "channel_id": DM, "reply_to_me": "true",
+             "id": "task-s_dspace~t1", "reply_to_event": "$agents"}
+        ours = dict(h, card_click=json.dumps({"card_id": card["id"], "action": text}))
+        got = ac.click_verdict(ours, text, self.ws, lambda lane: OWNER, now=1001.0, platform_taps=self.taps)
+        self.assertEqual(got.verdict, ac.COMMAND, "its own command, not the family's words")
+        plain = "onboarding-agents:w1"
+        self.assertEqual(ac.click_verdict(dict(h, card_click=json.dumps({"card_id": plain, "action": "continue"})),
+                                          "Continue", self.ws, lambda lane: OWNER, now=1001.0,
+                                          platform_taps=self.taps).verdict,
+                         ac.FORGED, "a family's click on an event this agent recorded is that record's to judge")
+
+
 class ChoiceRow(unittest.TestCase):
     def test_a_choice_row_is_its_value_and_one_change_menu_the_one_in_use_marked(self):
         items = [ac.current_item("Codex", "Switch to Codex", ac.reply("runtime", "core", "codex")),

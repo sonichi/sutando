@@ -379,7 +379,8 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         return reply(outcome.answer(rec))
     if not core_waits(workspace):
         return ""
-    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace))
+    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
+                                       platform_taps=agent_card.declared_platform_taps(workspace))
     if verdict.verdict == agent_card.FORGED:
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
         return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD

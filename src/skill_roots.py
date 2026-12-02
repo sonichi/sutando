@@ -9,7 +9,8 @@ except the same skill name in both roots: the shipped copy wins and shadows the 
 rule `skills/install.sh` applies to the same pair.
 
 `declared(field, workspace, override=...)` is what an edge injects into a core helper: the one
-script, or none and why. Core helpers receive that; they do not call this.
+script, or none and why; `declared_values` gives a data field's value per declaring skill. Core
+helpers receive those; they do not call this.
 """
 from __future__ import annotations
 
@@ -58,13 +59,9 @@ def read_manifest(path: Path):
     return json.loads(data.decode("utf-8"))
 
 
-def declared_scripts(field: str, roots, suffixes=None) -> list:
-    """(skill name, script) per enabled manifest under `roots` declaring `field` with a script that
-    resolves inside its skill, and ends in one of `suffixes` when given. `roots`: one directory or
-    several. A manifest that cannot be read or resolved, whatever the error, is skipped; the others
-    still count."""
+def _manifests(roots):
+    """(skill name, manifest path) under `roots`, one directory or several, in root order."""
     dirs = [Path(roots)] if isinstance(roots, (str, Path)) else [Path(d) for d in roots]
-    out: list = []
     seen: set = set()
     for d in dirs:  # root order is precedence: a same-name skill in a later root is shadowed
         for manifest in sorted(d.glob("*/manifest.json")):
@@ -72,12 +69,36 @@ def declared_scripts(field: str, roots, suffixes=None) -> list:
             if name in seen:
                 continue
             seen.add(name)
-            try:
-                found = _declaration(manifest, field, suffixes)
-            except Exception:  # noqa: BLE001 — one unreadable or unresolvable manifest skips only itself
-                continue
-            if found:
-                out.append((name, found))
+            yield name, manifest
+
+
+def declared_scripts(field: str, roots, suffixes=None) -> list:
+    """(skill name, script) per enabled manifest under `roots` declaring `field` with a script that
+    resolves inside its skill, and ends in one of `suffixes` when given. `roots`: one directory or
+    several. A manifest that cannot be read or resolved, whatever the error, is skipped; the others
+    still count."""
+    out: list = []
+    for name, manifest in _manifests(roots):
+        try:
+            found = _declaration(manifest, field, suffixes)
+        except Exception:  # noqa: BLE001 — one unreadable or unresolvable manifest skips only itself
+            continue
+        if found:
+            out.append((name, found))
+    return out
+
+
+def declared_values(field: str, roots) -> list:
+    """(skill name, value) per enabled manifest under `roots` that declares `field`, whatever its JSON
+    value, with the same shadowing and skipping as declared_scripts. Checking the value is the caller's."""
+    out: list = []
+    for name, manifest in _manifests(roots):
+        try:
+            data = read_manifest(manifest)
+        except Exception:  # noqa: BLE001 — one unreadable manifest skips only itself
+            continue
+        if isinstance(data, dict) and field in data and data.get("enabled") is not False:
+            out.append((name, data[field]))
     return out
 
 
