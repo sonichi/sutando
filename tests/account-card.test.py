@@ -2043,8 +2043,9 @@ ACCT_A = {"accountUuid": "11111111-aaaa-4aaa-8aaa-111111111111", "emailAddress":
           "organizationRole": "admin"}
 ACCT_B = {"accountUuid": "33333333-cccc-4ccc-8ccc-333333333333", "emailAddress": "bob@work.io",
           "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444"}  # no organisation name: email alone
-OAUTH_A = {"accessToken": SECRET_A, "refreshToken": SECRET_A + "-r", "expiresAt": 1, "scopes": ["user:inference"]}
-OAUTH_B = {"accessToken": SECRET_B, "refreshToken": SECRET_B + "-r", "expiresAt": 2, "scopes": ["user:inference"]}
+FAR = 4102444800000  # 2100: a saved sign-in no switch needs to check
+OAUTH_A = {"accessToken": SECRET_A, "refreshToken": SECRET_A + "-r", "expiresAt": FAR, "scopes": ["user:inference"]}
+OAUTH_B = {"accessToken": SECRET_B, "refreshToken": SECRET_B + "-r", "expiresAt": FAR + 1, "scopes": ["user:inference"]}
 MCP = {"mcpOAuth": {"server": {"accessToken": SECRET_C}}}
 
 
@@ -2055,7 +2056,14 @@ class SelfRunBase(Base):
     def setUp(self):
         super().setUp()
         self.service = "Claude Code-credentials-" + hashlib.sha256(str(self.cdir).encode()).hexdigest()[:8]
+        self.token_posts = []
+        net = mock.patch.object(acc.signins, "_token_post", side_effect=self.no_network)
+        net.start()
+        self.addCleanup(net.stop)
         self.sign_in(ACCT_A, OAUTH_A)
+
+    def no_network(self, body):
+        raise AssertionError("an unexpired saved sign-in was checked over the network")
 
     def items(self):
         return json.loads(self.keychain.read_text()) if self.keychain.exists() else []
@@ -2817,6 +2825,142 @@ class SelfRunClaudeRefresh(SelfRunBase):
         self.assertEqual(replace["confirm"], "Keep this as the saved sign-in for bob@work.io? I can't tell whose it is: "
                                              "choose this only if you signed in to bob@work.io again or it was "
                                              "refreshed, not if you just switched away from another account.")
+
+
+_REAL_TOKEN_POST = acc.signins._token_post
+
+
+class SelfRunClaudeHealth(SelfRunBase):
+    """A saved sign-in goes into the folder only once it is known to work: an expired one is refreshed
+    first, and one refused or not answered for is never switched to."""
+
+    def setUp(self):
+        super().setUp()
+        self.sg = acc.signins
+        self.both_saved()                                                 # on B, A saved
+        self.ka, self.kb = self.sg.account_digest(ACCT_A), self.sg.account_digest(ACCT_B)
+        items = self.items()
+        for i in items:                                                   # A's saved copy has expired
+            if i["s"] == self.sg.SAVED_SERVICE and i["a"] == self.ka:
+                i["p"] = json.dumps(dict(json.loads(i["p"]), expiresAt=1000), separators=(",", ":"), sort_keys=True)
+        self.keychain.write_text(json.dumps(items))
+        self.before = (self.item(self.service), self.identity())
+
+    def answer(self, status=None, body=None, error=None):
+        def post(raw):
+            self.token_posts.append(json.loads(raw))
+            if error is not None:
+                raise error
+            return status, json.dumps(body).encode() if body is not None else b""
+        return mock.patch.object(self.sg, "_token_post", side_effect=post)
+
+    def unchanged(self):
+        self.assertEqual((self.item(self.service), self.identity()), self.before, "the live sign-in was touched")
+
+    def test_an_expired_sign_in_whose_refresh_is_refused_is_not_switched_to(self):
+        with self.answer(400, {"error": "invalid_grant"}):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertFalse(ok)
+        self.assertEqual(words, "alice@example.com · Acme's saved sign-in has expired, so I kept the account in use. "
+                                "Tap \"Add account\" to sign alice@example.com · Acme in again.")
+        self.assertEqual([p["refresh_token"] for p in self.token_posts], [SECRET_A + "-r"])
+        self.unchanged()
+
+    def test_an_expired_sign_in_that_refreshes_is_switched_to_and_its_saved_copy_renewed(self):
+        fresh = {"access_token": SECRET_A + "-fresh", "refresh_token": SECRET_A + "-fresh-r", "expires_in": 28800}
+        with self.answer(200, fresh):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertTrue(ok, words)
+        self.assertEqual(self.token_posts[0]["grant_type"], "refresh_token")
+        saved = json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))
+        self.assertEqual((saved["accessToken"], saved["refreshToken"]), (SECRET_A + "-fresh", SECRET_A + "-fresh-r"))
+        self.assertGreater(saved["expiresAt"], time.time() * 1000)
+        self.assertEqual(saved["scopes"], OAUTH_A["scopes"])
+        self.assertEqual(self.live_oauth(), saved)
+        self.assertEqual(self.identity(), ACCT_A)
+        self.assertEqual(self.sg.save_current(self.ws, self.cdir)["current"], self.ka, "the renewed token is known")
+
+    def test_no_answer_or_an_unclear_one_is_not_taken_as_working(self):
+        import urllib.error
+        for name, kw in (("network", {"error": urllib.error.URLError("offline")}),
+                         ("timeout", {"error": TimeoutError()}),
+                         ("server", {"status": 503}),
+                         ("garbled", {"status": 200, "body": {"token_type": "bearer"}})):
+            with self.subTest(case=name), self.answer(**kw):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertFalse(ok)
+                self.assertTrue(words.startswith("I couldn't check that alice@example.com · Acme's saved sign-in "
+                                                 "still works ("), words)
+                self.unchanged()
+                self.assertEqual(json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))["accessToken"], SECRET_A)
+
+    def test_the_unsaved_note_names_the_account_being_left_not_the_one_switched_to(self):
+        with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 28800}):
+            self.assertTrue(self.sg.switch(self.ws, self.cdir, self.ka)[0])       # B -> A
+        self.sign_in(ACCT_B, dict(OAUTH_B, accessToken=SECRET_B + "-wb", refreshToken=SECRET_B + "-wb-r"))
+        ok, words = self.sg.switch(self.ws, self.cdir, self.kb)                    # a B session wrote back; -> B
+        self.assertTrue(ok, words)
+        self.assertIn("going back to alice@example.com · Acme may need a new sign-in", words)
+        self.assertNotIn("going back to bob@work.io", words)
+
+    def test_a_renewal_without_a_future_expiry_is_not_taken_as_working(self):
+        for name, extra in (("missing", {}), ("zero", {"expires_in": 0}), ("negative", {"expires_in": -5}),
+                            ("not a number", {"expires_in": "28800"}), ("infinite", {"expires_in": float("inf")}),
+                            ("under a millisecond", {"expires_in": 0.0004}), ("five minutes", {"expires_in": 300})):
+            with self.subTest(case=name), self.answer(200, {"access_token": SECRET_A + "-fresh", **extra}):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertFalse(ok)
+                self.assertIn("(an answer with no expiry)", words)
+                self.unchanged()
+
+    def test_the_renewed_sign_in_stays_known_after_the_switch(self):
+        fresh = {"access_token": SECRET_A + "-fresh", "refresh_token": SECRET_A + "-fresh-r", "expires_in": 28800}
+        with self.answer(200, fresh):
+            self.assertTrue(self.sg.switch(self.ws, self.cdir, self.ka)[0])
+        fps = self.sg._index(self.ws)[self.ka]["fps"]
+        self.assertIn(self.sg._fp(self.live_oauth()), fps, "the final index write dropped the renewed fingerprint")
+        got = self.sg.save_current(self.ws, self.cdir)
+        self.assertEqual((got["current"], got["replace"], got["note"]), (self.ka, "", ""))
+
+    def test_a_renewed_sign_in_that_cannot_be_saved_back_is_still_switched_to(self):
+        real = self.sg._keep
+
+        def keep(ws, accounts, key, acct, oauth):
+            if oauth["accessToken"] == SECRET_A + "-fresh":
+                raise self.sg.KeychainError("x")
+            return real(ws, accounts, key, acct, oauth)
+        with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 28800}), \
+                mock.patch.object(self.sg, "_keep", side_effect=keep):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertTrue(ok, words)
+        self.assertEqual(self.live_oauth()["accessToken"], SECRET_A + "-fresh")
+
+    def test_the_token_request_posts_to_the_endpoint_and_returns_a_refusals_status(self):
+        import urllib.error
+        import urllib.request
+        sent = []
+
+        class Answer:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n):
+                return b'{"ok":1}'
+
+        def opened(req, timeout):
+            sent.append((req.full_url, req.get_method(), req.data, timeout))
+            return Answer()
+        with mock.patch.object(urllib.request, "urlopen", opened):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (200, b'{"ok":1}'))
+        self.assertEqual(sent, [(self.sg.TOKEN_URL, "POST", b"{}", self.sg.REFRESH_TIMEOUT_S)])
+        refused = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, None)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=refused):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b""))
 
 
 class Identity(unittest.TestCase):
