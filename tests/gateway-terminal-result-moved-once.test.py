@@ -84,6 +84,10 @@ class TerminalResultMovedOnce(unittest.TestCase):
         self.server = Gateway()
         observer = patch.object(outbox, '_activity_completed', return_value=None)
         observer.start()
+        # These results are backdated past the orphan grace; the bridge started before all of them.
+        started = patch.object(gw, '_PROCESS_STARTED_AT', 0.0)
+        started.start()
+        self.addCleanup(started.stop)
         self.addCleanup(observer.stop)
         self.results = self.root / 'results'
         self.tasks = self.root / 'tasks'

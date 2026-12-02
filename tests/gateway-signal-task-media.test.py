@@ -263,7 +263,7 @@ class TaskMediaRoute(unittest.TestCase):
         (own / "chart.png").write_bytes(b"payload")
         self._result(mod, "task-team-gone", f"x [file: {own / 'chart.png'}]")
         with patch.object(mod, "_guarded_result_body",
-                          side_effect=lambda tid, raw: (raw, None)):
+                          side_effect=lambda tid, raw, **_kw: (raw, None)):
             mod._post_ready_results({"task-team-gone"})
         self.assertEqual(self._media_posts(), [])
         posts = self._result_posts()
