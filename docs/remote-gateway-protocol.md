@@ -832,7 +832,14 @@ credentials are sent to the configured gateway, never to the supplied link.
 Selecting a channel environment does not supply room context for a bare MXC
 ref: without `--room`, the client reports the missing argument before HTTP.
 
-Outbound `[file: …]` markers upload through `POST /v1/rooms/<room>/media`. A
+Outbound `[file: …]` markers upload through `POST /v1/rooms/<room>/media`, into
+the room the task came from, before the result is posted. A result that redirects
+its text with `[channel:]` to any other room uploads nothing on this route: where
+that text lands is the broker's decision, made after the result is accepted, so a
+file uploaded ahead of it would be posted in a room its reply was sent away from.
+Each file is reported in the text instead, by file name only:
+`[attachment not sent: <file name> (a redirected reply carries no files; ask for it
+in this room)]`. A redirect that names the task's own room uploads as before. A
 task the server marked with a `signal` object instead uploads against its own
 lease, `POST /v1/tasks/<id>/media` with `{ "ordinal": 0..9, "filename":
 "<name>", "content_b64": "…" }`, where `<id>` is the id the result is delivered

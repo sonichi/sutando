@@ -139,6 +139,12 @@ blocks) before anything is persisted; detected values are replaced with
 placeholders and the task carries an in-band notice so downstream agents
 don't reproduce them.
 
+A result's files (`[file: …]`, `[send: …]` or `[attach: …]` in the result body) are uploaded
+to the room the task came from. A result whose leading `[channel: <room>]` line sends its
+text to another room uploads none of them, so no file is left in a room its reply did not
+go to; the text says `[attachment not sent: <file name> (a redirected reply carries no
+files; ask for it in this room)]` for each. Every engine's result body is treated the same.
+
 **Behind an HTTP proxy?** Sparrow's task pull is a long-poll (`GET /v1/tasks?wait=25`,
 held open for up to 25 s), and the standard-library HTTP client honours
 `http_proxy` / `https_proxy` (not `ALL_PROXY`, which `urllib` ignores). A proxy
