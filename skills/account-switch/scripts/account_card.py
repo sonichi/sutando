@@ -52,7 +52,7 @@ On a Codex core "Add API key…" saves an OpenAI key through the same box (codex
 switch like any other Codex account: `codex login --with-api-key` (the key on its stdin) into the core's home, then
 the restart. A "Saved" row forgets a key that is not in use.
 
-"Add another account" never signs in from chat. On a self-run Claude core it starts Claude Code's
+"Add account" never signs in from chat. On a self-run Claude core it starts Claude Code's
 sign-in in a new folder of its own (claude_add.py): a card shows its page and a code box sealed to a key
 made for that one sign-in, the gateway keeps only ciphertext, and the new account is saved beside the
 others, never put in use (`add-watch`, detached, tells the owner when the sign-in ends unfinished).
@@ -139,9 +139,9 @@ NOT_RESTARTED = (3, 4, 5)
 SETTLE_TRIES, SETTLE_PAUSE_S = 4, 15
 # The card's choices are two row menus of `reply` items, so a phone or a browser gets them too (listed()).
 MENU_ITEMS = ac.LIMITS["menu_items"]
-ADD_ITEM, ADD_WORDS = "Add account…", "Add another account"
+ADD_ITEM, ADD_WORDS = "Add account…", "Add account"
 # A self-run Claude core's API keys (claude_api_keys.py): saved entries are keyed PREFIX + id.
-KEY_ADD, KEY_ITEM, KEY_WORDS = "apikey-add", "Add API key…", "Add an API key"
+KEY_ADD, KEY_ITEM, KEY_WORDS = "apikey-add", "Add API key…", "Add API key"
 KEY_SHOWN = "an API key"
 UNKNOWN_CREDENTIAL = ("I can't tell which credential the core is using: its Claude settings can't be read. Ask me for "
                       "this card again once they can.")
@@ -158,10 +158,10 @@ RUNTIME_KIND, RUNTIMES = "runtime", (("claude", "Claude Code"), ("codex", "Codex
 RUNTIME_SCRIPT = _REPO / "skills" / "runtime-switch" / "scripts" / "runtime_card.py"
 # The pool's move of the workers that share the core's Claude folder (skills/worker-pool), when installed.
 MOVE_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "pool_account_move.py"
-WORKERS_FOLLOW = " Workers that share this sign-in follow it too; a card shows each one."
+WORKERS_FOLLOW = " Workers on this sign-in follow too."
 SETTINGS = ("Settings → Connections → the Sutando (on this computer) row → \"Switch account\". "
             "A sign-in opens there; paste the code only into that box in the app, never in this chat.")
-NO_CODE = "Never send me a sign-in code or token here."
+NO_CODE = "Never send sign-in codes or tokens here."
 SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
@@ -186,7 +186,7 @@ REPLACE_WORDS = "Replace saved sign-in"
 POOL_RESTARTS = ("I can't switch this core here yet: on this version the worker pool would restart idle workers "
                  "after the account changes, and this switch restarts nothing. Switch in Settings, or update "
                  "Sutando first.")
-LOCAL_PICK = " Pick an account to switch to; sessions move to it on their next request, with no restart."
+LOCAL_PICK = ""
 LOCAL_NONE = (" No other account is saved on this computer yet. The account in use is saved each time you ask "
               "for this card.")
 # A Claude core switched by the desktop (ag2space-cinny-desktop#1348): its files in the core's Claude folder.
@@ -820,7 +820,8 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     refused, so the card drops the account in use and, with no `lead`, opens with SIGNED_OUT. `retry`
     (the quota card) adds a Retry button whose words are the owner's own "retry now", which the Claude
     core's limit hold acts on; a Codex core has no such hold, so its card carries none. Saved accounts
-    are menu items only; "Add another account" is also a button, for a client that draws no row menus."""
+    are menu items only; "Add account" is also a button, for a client that draws no row menus. A `lead`
+    stands in for the line naming the account in use: the "Account" row names it too."""
     names = names if names is not None else shown_names(others)
     buttons = []
     if retry and cur["runtime"] != "codex":
@@ -858,7 +859,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     note = NO_CODE
     lead = ac.md_escape(lead)[:1000]
     # The quota card says the limit and its reset alone: a probe at the limit may read the account as signed out.
-    using = "" if signed_out or retry else in_use_words(cur)
+    using = "" if signed_out or retry or lead else in_use_words(cur)
     words = " ".join(w for w in (lead, using, more.strip()) if w)
     words = words or "Pick an account below."
     # Out of usage or signed out, the core waits on the owner: `pending`, as the app's needs-you bar lists it.
@@ -1974,7 +1975,7 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         if held(home, key):
             return "error", (f"Couldn't switch to {label}: another Codex on this computer is signed in with that "
                              "account, and two copies of one sign-in end each other when either refreshes. Sign in "
-                             "to it here with \"Add another account\" instead. Nothing changed.")
+                             "to it here with \"Add account\" instead. Nothing changed.")
     try:
         before = _previous_auth(home)
     except Unreadable as e:
