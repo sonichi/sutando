@@ -229,9 +229,8 @@ with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(m.os, "stat", side_effect=PermissionError(13, "denied")):
                 check(m._unbindable("task-any", BODY), "d) a mark that cannot be checked counts as present")
 
-            # --- (e) both hold writes fail, the bridge restarts on the same workspace, and the owner lookup
-            # works again: the result it did not accept itself is never bound or sent, it is held. The
-            # clock may also have moved: the old result file can look newer than the new bridge.
+            # --- (e) both hold writes fail, a restart (clock possibly moved back), the lookup works again:
+            # a result this bridge did not accept is never bound or sent, it is held
             def guard_queued(tid, path):
                 for kw in ({"queued": True}, {"queued_path": path}):
                     try:
