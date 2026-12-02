@@ -34,7 +34,8 @@ client mic (PCM16, 16 kHz, 20 ms frames)
               end of turn: hangMs of silence (default 300 ms) → onUserSpeechStopped
             mlx-whisper large-v3-turbo on the whole utterance → transcript
   └─ TextLLM.stream(system, history, tools)            ← pluggable
-       ClaudeCliLLM       the core's Claude Code CLI, one long-lived stream-json process (default)
+       ClaudeCliLLM       the core's Claude Code CLI, one long-lived process via the Agent SDK (default);
+                          the session's voice tools are its only tools, as an in-process MCP server
        OpenAICompatLLM    any /chat/completions endpoint (mlx_lm.server, Ollama, LM Studio), tools
   └─ onTextOutput deltas → VoiceSession → LocalKokoroTTS.synthesize
        SpeechChunker: first clause as soon as it is 24+ characters, then whole sentences
@@ -47,7 +48,31 @@ generating, the transport also aborts it and fires `onInterrupted`. The Claude p
 CLI's `interrupt` control request.
 
 Both workers are long-lived JSON-lines processes so a turn never pays a model load. Files:
-`skills/local-voice/` (transport, workers, `bench.py`, `setup.sh`), `tests/local-voice-transport.test.ts`.
+`skills/local-voice/` (transport, workers, `bench.py`, `tool-roundtrip.ts`, `setup.sh`),
+`tests/local-voice-transport.test.ts`.
+
+### Tool calls on the Claude path
+
+The Claude Code CLI only calls tools it knows, so the session's voice tools are handed to it as an
+MCP server. `ClaudeCliLLM` runs the CLI through the Agent SDK (`@anthropic-ai/claude-agent-sdk`,
+already a dependency) with `createSdkMcpServer`: the server lives in the voice agent's own process
+and the SDK carries the MCP traffic over the CLI's control channel, so there is no extra process,
+socket or port, and no new key (the CLI's own sign-in is used). The SDK was chosen over a stdio MCP
+shim for that reason: a shim would be a second process plus an IPC channel back to the transport.
+
+The CLI gets `tools: []` (no Bash, Read, Edit or any other built-in), `allowedTools` set to exactly
+`mcp__voice__<name>` for each voice tool, `permissionMode: 'dontAsk'` (anything not pre-approved is
+denied, never prompted), `strictMcpConfig` and no setting sources, so neither the user's MCP servers
+nor any CLAUDE.md reach it. Each tool's input schema is its own zod object.
+
+A tool call does not end the CLI's turn: the MCP handler waits. `stream()` yields the call and
+returns, `LocalCascadeTransport` hands it to `VoiceSession` as usual, and the follow-up `stream()`,
+whose history carries the result, resolves the handler and streams the rest of the same CLI turn.
+So the transport's turn logic is unchanged, and the model sees a real tool result. If the user speaks while a
+call is still pending (a result sent silently, late, or never), the pending call is answered
+"not run: the user interrupted", the CLI turn is interrupted and drained unheard, and the new
+utterance starts a fresh turn; a result that arrives after that reaches the model as a note in the
+next user message. Barge-in mid-generation interrupts the CLI as before.
 
 ## Measurements
 
@@ -103,6 +128,33 @@ live Claude, the transport's own chunker):
 Turn 1 was slow because its first sentence had no clause break before 24 characters and ran to
 10 s of audio, and because the CLI's first request on a new process pays prompt-cache creation.
 
+### A tool call through the transport
+
+`skills/local-voice/scripts/tool-roundtrip.ts`: a spoken request ("Please echo the word pineapple.",
+macOS `say`, 16 kHz) played into `LocalCascadeTransport` + `LocalKokoroTTS` at real-time pace, live
+Claude Haiku through the CLI, one stub tool `test_echo` that returns `Echo: <text>. Ticket <random
+4 digits>.` (it touches nothing). The control is a question that needs no tool ("How far is the
+moon from the earth?"). n = 5 each, times from end of speech.
+
+| | tool request, median (range) | control, median (range) |
+|---|---|---|
+| Transcript back | 859 (759–922) | 756 (736–806) |
+| Claude's tool call reaches the session | 1741 (1672–1915) | — |
+| Follow-up first token after the tool result | 625 (579–686) | — |
+| First token of the spoken answer | 2422 (2297–2494) | 1528 (1458–1922) |
+| **First audio of the spoken answer** | **2650 (2575–2747)** | **2064 (1889–2300)** |
+
+In every tool run Claude called `test_echo` with `{"text":"pineapple"}` and spoke the result,
+e.g. "The echo came back as: Echo: pineapple. Ticket 8181." In a sixth run, transcribing the
+synthesized reply audio with Whisper gave back that run's random ticket number, so what was spoken
+carried the real tool result.
+Claude never spoke before calling the tool.
+
+The tool round trip adds about 0.6 s to first audio (2650 vs 2064 ms median): the follow-up is a
+second model request (about 0.6 s to first token), and the model takes about 0.9 s from the
+transcript to emit the call. With a real tool, its own run time comes on top; `work` only writes a
+task file and returns.
+
 ### Memory (physical footprint, after warm-up)
 
 | Process | Footprint |
@@ -132,19 +184,20 @@ turn is the client VAD firing after 512 ms of silence.
 
 Read with care: the Gemini numbers are real sessions (real mics, a long Sutando system prompt,
 long conversations, the network as it was), the local numbers are clean synthetic audio, a short
-prompt and no tools. The honest summary is that the local median is in the same range as Gemini
+prompt and (in these runs) no tools. The honest summary is that the local median is in the same range as Gemini
 Live (not clearly worse), its tail is set by the text LLM's API, and Gemini's long tail (p90
 ≈ 4.7 s) is not something the cascade inherits.
 
 ## Gaps
 
-- **Tool calls on the Claude path.** The Claude Code CLI runs its own tools, not the session's, so
-  with `llm: "claude"` the voice tools (including `work`, the delegation to the core) are
-  unavailable and a warning is logged. This is the blocker for real use. Options: an MCP bridge
-  exposing the session's tools to the CLI process, the Messages API with a key (tool use and a
-  lower first token, but most installs have no Anthropic key), or a local model with function
-  calling behind `openai-compatible` (Qwen3 4B/8B via `mlx_lm.server`; adds 3–6 GB and was not
-  measured here, no weights are on this Mac).
+- **Tool calls are proven with a stub, not `work`.** The MCP bridge carries the session's tools
+  (see Design), and a spoken request led to a tool call and a spoken result, but only with a stub.
+  `work`'s long description and background-result flow (a `still_in_progress` reply, then the
+  result as a later user message) have not been run through it, nor has a long Sutando system
+  prompt with every voice tool. Claude also sees the tools as `mcp__voice__<name>`; prompts that
+  name a tool by its bare name worked here but were not tested at scale.
+- **Agent SDK client.** The CLI now runs under the Agent SDK (it sets `CLAUDE_CODE_ENTRYPOINT=sdk-ts`)
+  instead of a plain `claude -p`; whether that draws on a different usage allowance was not checked.
 - **Barge-in quality.** Detection is fast (~85 ms) but it is plain VAD: any voiced sound interrupts,
   including a cough, a "mm-hm" backchannel, or the assistant's own voice if the client's echo
   cancellation lets it through. Gemini Live decides interruptions with the model. Silero VAD or a
@@ -174,10 +227,11 @@ than expected: a median of about 1.8 s from end of speech to first audio, in the
 Gemini Live on this Mac, with no audio leaving the machine except the text sent to the LLM. What
 blocks a switch is function, not speed:
 
-1. Give the LLM step tool calls (MCP bridge to the Claude CLI first, since it needs no new key),
-   then run it in the live voice agent with a real mic and record a session as PR evidence.
+1. Tool calls on the Claude path are in (MCP bridge through the Agent SDK, no new key). Next:
+   run it in the live voice agent with a real mic and the real `work` tool, and record a session
+   as PR evidence.
 2. Harden barge-in (Silero VAD, minimum speech duration, echo check) before anyone uses it
    hands-free.
 3. Only then the phone path, with an accuracy check on 8 kHz audio.
 
-Until step 1 lands, the local pipeline is a demo of the audio path, not a replacement.
+Until step 1 is done in a live session, the local pipeline is a working prototype, not a replacement.

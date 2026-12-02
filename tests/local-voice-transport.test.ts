@@ -1,12 +1,16 @@
 /**
  * The local voice backend's turn logic, without its Python workers: the speech chunker, a transcript
- * starting a model turn, tool calls round-tripping, and barge-in cancelling a turn still generating.
+ * starting a model turn, tool calls round-tripping, and barge-in cancelling a turn still generating;
+ * and the Claude CLI path's MCP tool bridge against a stand-in for the CLI process.
  */
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { z } from 'zod';
+
 import {
+	ClaudeCliLLM,
 	LocalCascadeTransport,
 	SpeechChunker,
 	type ChatMessage,
@@ -111,4 +115,123 @@ test('speech with no turn in flight is not an interruption', () => {
 	t.onInterrupted = () => (interrupted = true);
 	sttEvent({ ev: 'speech_start' });
 	assert.equal(interrupted, false);
+});
+
+// ---- Claude CLI path: the voice tools reach the CLI as an in-process MCP server (Agent SDK).
+
+type McpCall = (req: unknown, extra: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+
+/**
+ * Stands in for the CLI process behind the SDK's query(): reads the user messages it is fed and, per
+ * turn, calls the voice MCP server the real way (its tools/call request handler, zod validation and
+ * all) when the script says so.
+ */
+function fakeCli(turn: (text: string, callTool: (name: string, args: unknown) => Promise<string>, say: (t: string) => void) => Promise<void>) {
+	const seen = { options: undefined as Record<string, any> | undefined, users: [] as string[], interrupts: 0, tools: [] as any[] };
+	const startQuery = ((params: { prompt: AsyncIterable<{ message: { content: string } }>; options: Record<string, any> }) => {
+		seen.options = params.options;
+		const server = params.options.mcpServers?.voice?.instance?.server as { _requestHandlers: Map<string, McpCall> } | undefined;
+		const out: unknown[] = [];
+		let wake: (() => void) | undefined;
+		const emit = (m: unknown) => {
+			out.push(m);
+			wake?.();
+		};
+		const callTool = async (name: string, args: unknown) => {
+			const r = await server!._requestHandlers.get('tools/call')!({ method: 'tools/call', params: { name, arguments: args } }, { signal: new AbortController().signal });
+			return `${r.isError ? 'ERROR ' : ''}${r.content.map((c) => c.text).join('')}`;
+		};
+		void (async () => {
+			if (server) seen.tools = ((await server._requestHandlers.get('tools/list')!({ method: 'tools/list', params: {} }, {})) as unknown as { tools: any[] }).tools;
+			for await (const m of params.prompt) {
+				seen.users.push(m.message.content);
+				await turn(m.message.content, callTool, (t) => emit({ type: 'stream_event', event: { delta: { type: 'text_delta', text: t } } }));
+				emit({ type: 'result', subtype: 'success' });
+			}
+		})();
+		return {
+			async *[Symbol.asyncIterator]() {
+				for (;;) {
+					while (out.length) yield out.shift();
+					await new Promise<void>((r) => (wake = r));
+				}
+			},
+			interrupt: async () => {
+				seen.interrupts += 1;
+			},
+		};
+	}) as unknown as NonNullable<ConstructorParameters<typeof ClaudeCliLLM>[2]>['startQuery'];
+	return { seen, startQuery };
+}
+
+const echoTool = {
+	name: 'echo',
+	description: 'Echo text back (test tool).',
+	parameters: z.object({ text: z.string().describe('What to echo') }),
+	execution: 'inline' as const,
+	execute: async () => ({}),
+};
+
+const settle = async () => {
+	for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 1));
+};
+
+test('claude path: the voice tools are the CLI\'s only tools, offered over MCP with their own schema', async () => {
+	const { seen, startQuery } = fakeCli(async () => {});
+	const llm = new ClaudeCliLLM('haiku', () => {}, { executable: '/bin/true', startQuery });
+	llm.warm('sys', [echoTool]);
+	await settle();
+	assert.deepEqual(seen.options?.tools, []);
+	assert.deepEqual(seen.options?.allowedTools, ['mcp__voice__echo']);
+	assert.equal(seen.options?.permissionMode, 'dontAsk');
+	assert.deepEqual(seen.options?.settingSources, []);
+	assert.deepEqual(seen.options?.extraArgs, { 'disable-slash-commands': null });
+	assert.deepEqual(seen.tools.map((t) => t.name), ['echo']);
+	assert.deepEqual(seen.tools[0].inputSchema.required, ['text']);
+	assert.equal(seen.tools[0].inputSchema.properties.text.description, 'What to echo');
+	llm.close();
+});
+
+test('claude path: a tool call round-trips through the transport and the same CLI turn speaks its result', async () => {
+	const { seen, startQuery } = fakeCli(async (_text, callTool, say) => {
+		say('Let me check. ');
+		const r = await callTool('echo', { text: 'banana' });
+		say(`It said ${r}.`);
+	});
+	const { t, sttEvent } = transport(new ClaudeCliLLM('haiku', () => {}, { executable: '/bin/true', startQuery }));
+	t.updateSession({ instructions: 'sys', tools: [echoTool] });
+	const said: string[] = [];
+	const calls: Array<{ id: string; name: string; args: unknown }> = [];
+	t.onTextOutput = (x) => said.push(x);
+	t.onToolCall = (c) => calls.push(...c);
+	sttEvent({ ev: 'transcript', text: 'echo banana' });
+	await settle();
+	assert.deepEqual(said, ['Let me check. ']);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].name, 'echo');
+	assert.deepEqual(calls[0].args, { text: 'banana' });
+	t.sendToolResult({ id: calls[0].id, name: 'echo', result: { echoed: 'banana' } });
+	await settle();
+	assert.deepEqual(said, ['Let me check. ', 'It said {"echoed":"banana"}.']);
+	assert.deepEqual(seen.users, ['echo banana']);
+});
+
+test('claude path: speaking over a pending tool call ends that turn and starts a new one', async () => {
+	const results: string[] = [];
+	const { seen, startQuery } = fakeCli(async (text, callTool, say) => {
+		if (text === 'echo banana') results.push(await callTool('echo', { text: 'banana' }));
+		else say('OK.');
+	});
+	const { t, sttEvent } = transport(new ClaudeCliLLM('haiku', () => {}, { executable: '/bin/true', startQuery }));
+	t.updateSession({ instructions: 'sys', tools: [echoTool] });
+	const said: string[] = [];
+	t.onTextOutput = (x) => said.push(x);
+	sttEvent({ ev: 'transcript', text: 'echo banana' });
+	await settle();
+	sttEvent({ ev: 'transcript', text: 'never mind' });
+	await settle();
+	assert.deepEqual(results, ['ERROR Not run: the user interrupted.']);
+	assert.equal(seen.interrupts, 1);
+	assert.deepEqual(seen.users, ['echo banana', 'never mind']);
+	assert.deepEqual(said, ['OK.']);
 });

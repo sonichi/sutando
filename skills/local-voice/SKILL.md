@@ -9,7 +9,7 @@ A cascaded voice backend that plugs into the voice agent's existing session fram
 
 ```
 mic PCM16 16 kHz → stt_worker.py (webrtcvad endpointing → mlx-whisper large-v3-turbo)
-                 → text LLM (Claude Code CLI by default, or any OpenAI-compatible endpoint)
+                 → text LLM (Claude Code CLI by default, voice tools over MCP; or any OpenAI-compatible endpoint)
                  → tts_worker.py (Kokoro-82M, first clause early, then by sentence) → PCM16 24 kHz
 ```
 
@@ -41,7 +41,15 @@ python3 skills/local-voice/scripts/bench.py --runs 3 --hang-ms 300 --first-chunk
 
 WAVs are 16 kHz mono 16-bit, e.g. `say -o u1.wav --data-format=LEI16@16000 "…"`.
 
+A tool call end to end (spoken request → Claude calls a stub `test_echo` tool → the result is spoken):
+
+```bash
+npx tsx skills/local-voice/scripts/tool-roundtrip.ts --runs 3 --out /tmp/replies \
+  --stt-python <workspace>/venvs/voice-local/bin/python \
+  --tts-python <workspace>/venvs/tts/bin/python  echo.wav
+```
+
 ## Not yet
 
-The Claude LLM path has no tool calls (so no delegation to the core), there is no vision, and the
-phone path (8 kHz μ-law) is not wired. See the doc's Gaps section.
+Not yet run inside the live voice agent with a real client, there is no vision, barge-in is plain
+VAD, and the phone path (8 kHz μ-law) is not wired. See the doc's Gaps section.

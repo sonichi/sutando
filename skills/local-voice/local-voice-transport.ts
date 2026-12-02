@@ -2,7 +2,7 @@
  * Local cascaded voice backend for bodhi's VoiceSession (prototype, opt-in).
  *
  *   client PCM16 16 kHz -> [stt_worker.py: webrtcvad endpointing + mlx-whisper]
- *     -> TextLLM (Claude Code CLI, or any OpenAI-compatible endpoint)
+ *     -> TextLLM (Claude Code CLI with the voice tools over MCP, or any OpenAI-compatible endpoint)
  *     -> text deltas -> [tts_worker.py: Kokoro, clause/sentence chunks] -> PCM16 24 kHz
  *
  * LocalCascadeTransport fills bodhi's LLMTransport seam in text-response mode; LocalKokoroTTS fills
@@ -10,12 +10,13 @@
  * Design, measurements and gaps: docs/local-voice-pipeline.md.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createSdkMcpServer, query, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { zodToJsonSchema } from 'bodhi-realtime-agent';
+import type { ZodTypeAny } from 'zod';
 import type {
 	AudioFormatSpec,
 	ContentTurn,
@@ -36,7 +37,7 @@ const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), 'scripts');
 
 export interface LocalPipelineConfig {
 	enabled?: boolean;
-	/** 'claude' (default): the core's Claude Code CLI, text only. 'openai-compatible': mlx_lm.server, Ollama, LM Studio. */
+	/** 'claude' (default): the core's Claude Code CLI, the voice tools as its only (MCP) tools. 'openai-compatible': mlx_lm.server, Ollama, LM Studio. */
 	llm?: 'claude' | 'openai-compatible';
 	llmModel?: string;
 	llmBaseUrl?: string;
@@ -117,7 +118,7 @@ export interface TextLLM {
 	readonly supportsTools: boolean;
 	stream(system: string, messages: ChatMessage[], tools: ToolDefinition[], signal: AbortSignal): AsyncGenerator<LLMChunk>;
 	/** Start whatever the first turn would otherwise wait for (a process, a connection). */
-	warm?(system: string): void;
+	warm?(system: string, tools?: ToolDefinition[]): void;
 	close(): void;
 }
 
@@ -176,71 +177,239 @@ export class OpenAICompatLLM implements TextLLM {
 	close(): void {}
 }
 
+/** A push-fed async iterable: the CLI's input stream, as the Agent SDK takes it. */
+class Inbox<T> implements AsyncIterable<T> {
+	private items: T[] = [];
+	private wake?: () => void;
+	private closed = false;
+	push(item: T): void {
+		this.items.push(item);
+		this.wake?.();
+	}
+	close(): void {
+		this.closed = true;
+		this.wake?.();
+	}
+	async *[Symbol.asyncIterator](): AsyncIterator<T> {
+		for (;;) {
+			while (this.items.length) yield this.items.shift()!;
+			if (this.closed) return;
+			await new Promise<void>((r) => (this.wake = r));
+			this.wake = undefined;
+		}
+	}
+}
+
+/** The MCP input shape the Agent SDK takes: the voice tool's own zod object, unwrapped. */
+export function zodShape(schema: unknown): Record<string, ZodTypeAny> | undefined {
+	let s = schema as { shape?: unknown; _def?: { schema?: unknown; innerType?: unknown } } | undefined;
+	for (let i = 0; i < 4 && s; i++) {
+		if (s.shape && typeof s.shape === 'object') return s.shape as Record<string, ZodTypeAny>;
+		s = (s._def?.schema ?? s._def?.innerType) as typeof s;
+	}
+	return undefined;
+}
+
+function findOnPath(cmd: string): string | undefined {
+	for (const dir of (process.env.PATH ?? '').split(':')) {
+		if (dir && existsSync(join(dir, cmd))) return join(dir, cmd);
+	}
+	return undefined;
+}
+
+const INTERRUPTED = 'Not run: the user interrupted.';
+type CallToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type CliEvent = SDKMessage | { type: 'tool_call'; call: TransportToolCall } | { type: 'exit' };
+
 /**
- * The core's Claude Code CLI kept alive in stream-json mode, so a turn pays the API's first token
- * and not a process start. Text only.
- * TODO(local-voice): tool calls on the Claude path. The CLI runs its own tools, not the session's;
- * exposing the voice tools needs an MCP bridge into this process or the Messages API with a key.
+ * The core's Claude Code CLI kept alive through the Agent SDK, so a turn pays the API's first token
+ * and not a process start. The session's voice tools reach the CLI as an in-process MCP server and
+ * are its only tools. A call suspends the CLI's turn inside the MCP handler: stream() yields it and
+ * returns, and the next stream(), whose history carries the result, resumes that same turn.
  */
 export class ClaudeCliLLM implements TextLLM {
-	readonly supportsTools = false;
-	private worker?: JsonWorker;
-	private system = '';
+	readonly supportsTools = true;
+	private q?: Query;
+	private inbox?: Inbox<SDKUserMessage>;
+	private abortCtl?: AbortController;
+	private key = '';
 	private sent = 0;
-	private sink?: (e: WorkerEvent) => void;
+	private nextCall = 0;
+	/** A user message went to the CLI and its result has not come back. */
+	private turnOpen = false;
+	private readonly events: CliEvent[] = [];
+	private wake?: () => void;
+	private readonly pending = new Map<string, (r: CallToolResult) => void>();
+	private idle: Promise<void> = Promise.resolve();
 
-	constructor(private readonly model: string, private readonly log: Log) {}
+	constructor(
+		private readonly model: string,
+		private readonly log: Log,
+		private readonly opts: { executable?: string; startQuery?: typeof query } = {},
+	) {}
 
-	private ensure(system: string): JsonWorker {
-		if (this.worker && system === this.system) return this.worker;
-		this.worker?.stop();
-		this.system = system;
+	private push(e: CliEvent): void {
+		this.events.push(e);
+		this.wake?.();
+	}
+
+	private async next(): Promise<CliEvent> {
+		while (!this.events.length) await new Promise<void>((r) => (this.wake = r));
+		return this.events.shift()!;
+	}
+
+	private ensure(system: string, tools: ToolDefinition[]): void {
+		const key = `${system}\0${tools.map((t) => t.name).join(',')}`;
+		if (this.q && key === this.key) return;
+		this.close();
+		this.key = key;
 		this.sent = 0;
-		const dir = mkdtempSync(join(tmpdir(), 'voice-llm-'));
-		const promptFile = join(dir, 'system.txt');
-		writeFileSync(promptFile, system);
-		this.worker = new JsonWorker(
-			'claude',
-			['claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-				'--model', this.model, '--tools', '', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands',
-				'--no-session-persistence', '--system-prompt-file', promptFile],
-			(e) => this.sink?.(e),
-			this.log,
-		);
-		void this.worker.start().catch(() => {});
-		return this.worker;
+		const defs = tools.flatMap((t) => {
+			const shape = zodShape(t.parameters);
+			if (!shape) {
+				this.log(`[local-voice] tool ${t.name} has no object schema; not offered to Claude`);
+				return [];
+			}
+			const handler = (args: Record<string, unknown>) =>
+				new Promise<CallToolResult>((resolve) => {
+					const id = `cc_${++this.nextCall}`;
+					this.pending.set(id, resolve);
+					this.push({ type: 'tool_call', call: { id, name: t.name, args } });
+				});
+			return [{ name: t.name, description: t.description, inputSchema: shape, handler }];
+		});
+		const inbox = new Inbox<SDKUserMessage>();
+		const abortCtl = new AbortController();
+		const q = (this.opts.startQuery ?? query)({
+			prompt: inbox,
+			options: {
+				model: this.model,
+				systemPrompt: system,
+				pathToClaudeCodeExecutable: this.opts.executable ?? findOnPath('claude'),
+				tools: [],
+				...(defs.length
+					? {
+						mcpServers: { voice: createSdkMcpServer({ name: 'voice', version: '1.0.0', tools: defs }) },
+						allowedTools: defs.map((d) => `mcp__voice__${d.name}`),
+					}
+					: {}),
+				strictMcpConfig: true,
+				settingSources: [],
+				permissionMode: 'dontAsk',
+				includePartialMessages: true,
+				persistSession: false,
+				extraArgs: { 'disable-slash-commands': null },
+				abortController: abortCtl,
+			},
+		});
+		this.q = q;
+		this.inbox = inbox;
+		this.abortCtl = abortCtl;
+		void (async () => {
+			try {
+				for await (const m of q) if (this.q === q) this.push(m);
+			} catch (err) {
+				if (this.q === q) this.log(`[local-voice:claude] ${(err as Error).message.slice(0, 300)}`);
+			}
+			if (this.q === q) {
+				this.q = undefined;
+				this.push({ type: 'exit' });
+			}
+		})();
 	}
 
-	warm(system: string): void {
-		this.ensure(system);
+	warm(system: string, tools: ToolDefinition[] = []): void {
+		this.ensure(system, tools);
 	}
 
-	async *stream(system: string, messages: ChatMessage[], _tools: ToolDefinition[], signal: AbortSignal): AsyncGenerator<LLMChunk> {
-		const w = this.ensure(system);
-		// The CLI holds the conversation itself (its own replies included); send only new user text.
-		const text = messages.slice(this.sent).flatMap((m) => (m.role === 'user' ? [m.content] : [])).join('\n');
+	private resolveAll(text: string): void {
+		for (const [id, resolve] of this.pending) {
+			this.pending.delete(id);
+			resolve({ content: [{ type: 'text', text }], isError: true });
+		}
+	}
+
+	/** Ends an open turn nobody will hear the rest of: the user spoke over a pending tool call. */
+	private async discardTurn(): Promise<void> {
+		void this.q?.interrupt().catch(() => {});
+		this.resolveAll(INTERRUPTED);
+		while (this.turnOpen) {
+			const e = await this.next();
+			if (e.type === 'tool_call') this.resolveAll(INTERRUPTED);
+			if (e.type === 'result' || e.type === 'exit') this.turnOpen = false;
+		}
+	}
+
+	async *stream(system: string, messages: ChatMessage[], tools: ToolDefinition[], signal: AbortSignal): AsyncGenerator<LLMChunk> {
+		// One reader of the CLI at a time: a superseded turn drains to its result before the next starts.
+		const prev = this.idle;
+		let done!: () => void;
+		this.idle = new Promise<void>((r) => (done = r));
+		try {
+			await prev;
+			yield* this.turn(system, messages, tools, signal);
+		} finally {
+			done();
+		}
+	}
+
+	private async *turn(system: string, messages: ChatMessage[], tools: ToolDefinition[], signal: AbortSignal): AsyncGenerator<LLMChunk> {
+		this.ensure(system, tools);
+		const fresh = messages.slice(this.sent);
 		this.sent = messages.length;
-		const queue: WorkerEvent[] = [];
-		let wake: (() => void) | undefined;
-		this.sink = (e) => {
-			queue.push(e);
-			wake?.();
+		const parts: string[] = [];
+		for (const m of fresh) {
+			if (m.role === 'tool') {
+				const resolve = this.pending.get(m.tool_call_id);
+				this.pending.delete(m.tool_call_id);
+				if (resolve) resolve({ content: [{ type: 'text', text: m.content }] });
+				else parts.push(`[A tool call finished after its turn ended. Result: ${m.content}]`);
+			} else if (m.role === 'user') parts.push(m.content);
+		}
+		if (parts.length) {
+			// A turn still open here was held on a tool result that came silent, late or not at all.
+			if (this.turnOpen) await this.discardTurn();
+			this.inbox!.push({ type: 'user', message: { role: 'user', content: parts.join('\n') }, parent_tool_use_id: null, session_id: '' });
+			this.turnOpen = true;
+		}
+		const onAbort = () => {
+			void this.q?.interrupt().catch(() => {});
+			this.resolveAll(INTERRUPTED);
 		};
-		w.send({ type: 'user', message: { role: 'user', content: text } });
-		signal.addEventListener('abort', () => w.send({ type: 'control_request', request_id: `int-${Date.now()}`, request: { subtype: 'interrupt' } }), { once: true });
-		while (true) {
-			if (!queue.length) await new Promise<void>((r) => (wake = r));
-			const e = queue.shift()!;
-			if (e.type === 'result' || e.ev === 'exit') return;
-			// An aborted turn still drains to its result, so the next turn starts clean.
-			if (signal.aborted || e.type !== 'stream_event') continue;
-			const delta = (e.event as { delta?: { type?: string; text?: string } } | undefined)?.delta;
-			if (delta?.type === 'text_delta' && delta.text) yield { type: 'text', text: delta.text };
+		signal.addEventListener('abort', onAbort, { once: true });
+		try {
+			while (this.turnOpen) {
+				const e = await this.next();
+				if (e.type === 'result' || e.type === 'exit') {
+					this.turnOpen = false;
+				} else if (e.type === 'tool_call') {
+					// An aborted turn still drains to its result, so the next turn starts clean.
+					if (signal.aborted) {
+						this.resolveAll(INTERRUPTED);
+						continue;
+					}
+					yield { type: 'tool', call: e.call };
+					// Parallel calls the CLI already made go out with this one; the turn waits for their results.
+					while (this.events[0]?.type === 'tool_call') yield { type: 'tool', call: (this.events.shift() as { call: TransportToolCall }).call };
+					return;
+				} else if (e.type === 'stream_event' && !signal.aborted) {
+					const delta = (e.event as { delta?: { type?: string; text?: string } }).delta;
+					if (delta?.type === 'text_delta' && delta.text) yield { type: 'text', text: delta.text };
+				}
+			}
+		} finally {
+			signal.removeEventListener('abort', onAbort);
 		}
 	}
 
 	close(): void {
-		this.worker?.stop();
+		this.resolveAll('Not run: the voice session ended.');
+		this.inbox?.close();
+		this.abortCtl?.abort();
+		this.q = undefined;
+		this.inbox = undefined;
+		this.turnOpen = false;
+		this.events.length = 0;
 	}
 }
 
@@ -313,7 +482,7 @@ export class LocalCascadeTransport implements LLMTransport {
 		if (this.tools.length && !this.llm.supportsTools) {
 			this.log(`[local-voice] LLM backend has no tool calls: ${this.tools.length} voice tools unavailable this session`);
 		}
-		this.llm.warm?.(this.instructions);
+		this.llm.warm?.(this.instructions, this.tools);
 		const ready = await this.stt.start();
 		this.log(`[local-voice] STT ready (load ${String(ready.load_ms ?? '?')} ms)`);
 		this.isConnected = true;
