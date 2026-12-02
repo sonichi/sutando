@@ -51,7 +51,7 @@ class AgentsCardTap(unittest.TestCase):
         row = {"server": "example.org", "instance": LANE, "gateway_url": "https://chat.example.org",
                "token_ref": "AG2_REMOTE_TOKEN_S_DSPACE", "primary": True, "added_by": "login",
                "added_at": "2026-12-01T00:00:00Z", "verified": True, "server_source": "identity",
-               "agent_mxid": AGENT, "owner_mxid": OWNER}
+               "agent_mxid": AGENT, "owner_mxid": OWNER, "launch_keys": ["AG2_REMOTE_TOKEN_DESKTOP"]}
         (self.ws / "state" / "connections.json").write_text(json.dumps({"schema_version": 1, "connections": [row]}))
         for name, value in (("TASKS_DIR", self.ws / "tasks"), ("RESULTS_DIR", self.ws / "results"),
                             ("ARCHIVE_RESULTS_DIR", self.ws / "results" / "archive"), ("GATEWAY_INSTANCE", LANE)):
@@ -92,6 +92,13 @@ class AgentsCardTap(unittest.TestCase):
             got = self.click(self.tap(words, action))
             self.assertEqual(got.get("status"), "owner_words", f"verdict: {got}")
             self.assertEqual(got.get("words"), words)
+
+    def test_a_tap_queued_under_the_lane_s_launch_key_alias_is_the_owner_s_too(self):
+        self.declare()
+        with mock.patch.object(rgb, "GATEWAY_INSTANCE", "desktop"):
+            path = self.tap()
+        self.assertTrue(path.name.startswith("task-desktop~"), path.name)
+        self.assertEqual(self.click(path).get("status"), "owner_words")
 
     def test_a_tap_the_broker_does_not_attest_answers_this_agent_stays_refused(self):
         self.declare()

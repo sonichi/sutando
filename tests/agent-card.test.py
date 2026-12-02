@@ -576,6 +576,17 @@ class Issued(unittest.TestCase):
             self.assertEqual([owner_of(x) for x in ("s_dspace", "primary", "gone", "")],
                              ["@second:s.space", OWNER, "", "@fallback:s.space"])
 
+    def test_a_lane_running_under_a_launch_key_alias_is_its_row_s_owner(self):
+        rows = [{"instance": "s_example_org", "owner_mxid": OWNER, "launch_keys": ["AG2_REMOTE_TOKEN_DESKTOP"]},
+                {"instance": "w", "owner_mxid": "@worker-owner:s.space", "worker": "w1",
+                 "launch_keys": ["AG2_REMOTE_TOKEN_SIDE"]},
+                {"instance": "desk", "owner_mxid": "@second:s.space"},
+                {"instance": "x", "owner_mxid": "@third:s.space", "launch_keys": ["AG2_REMOTE_TOKEN_DESK"]}]
+        with mock.patch("connections.read_rows", lambda ws=None: rows):
+            owner_of = ac.lane_owner(self.ws)
+            self.assertEqual([owner_of(x) for x in ("desktop", "s_example_org", "side", "desk", "")],
+                             [OWNER, OWNER, "", "@second:s.space", ""], "a row's own instance wins over an alias")
+
     def test_a_card_with_no_lane_is_the_legacy_connection_s_owner(self):
         # A core on the env (legacy) connection has `instance: ""`, and its cards record no lane:
         # a tap on one must reach that row's owner, also through `agent_card.py click` (no default).
