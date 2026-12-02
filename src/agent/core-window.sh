@@ -2,6 +2,9 @@
 # Core-window policy shared by the runtime launchers: a restart or heal replaces only the
 # core's own window, so sibling windows in the session (gateway lanes, monitor) keep running.
 
+# start-cli's exit code for refusing to heal beside an unidentified live window; 1-12 are taken.
+SUTANDO_EXIT_CORE_UNIDENTIFIED=13
+
 # sutando_core_window_ids <socket> <session> <live|all> <cli>...: ids of windows whose pane
 # was started as one of the named CLIs (`live`: still running). Fails when panes are unreadable.
 sutando_core_window_ids() {

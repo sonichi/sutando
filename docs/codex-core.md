@@ -147,7 +147,8 @@ The Codex implementation:
   where the task notifier types, and leaves every sibling untouched. A session
   with no other window still ends with its core, as before. A live window that is neither a
   known sibling (`gateway-*`, `monitor`) nor started as `codex` could be a core the
-  launcher cannot identify, so it refuses to heal (exit 3) rather than start a second core.
+  launcher cannot identify, so it refuses to heal (exit 13, one `start-cli: refusing to launch:`
+  stderr line) rather than start a second core.
 
 ### Pickup while delegated work continues
 
