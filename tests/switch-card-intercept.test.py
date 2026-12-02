@@ -545,7 +545,8 @@ class StopHookWhileAnswering(unittest.TestCase):
         return done.stdout
 
     def intercept(self, words, status="posted", rc=0):
-        self.file.write_text(task_envelope.stamp_text(task(words), self.ws))
+        if not self.file.exists():
+            self.file.write_text(task_envelope.stamp_text(task(words), self.ws))
 
         def run(argv, **kw):
             self.seen.append(self.stop_hook())
@@ -563,18 +564,42 @@ class StopHookWhileAnswering(unittest.TestCase):
         self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
         self.assertIn("task-abc", self.stop_hook())
 
-    def test_a_mark_that_cannot_be_written_or_cleared_never_stands_between_the_task_and_its_answer(self):
+    def test_no_hold_taken_means_no_card_here_and_the_core_takes_it(self):
+        # Never both: a card posted here while the hook hands the same task to the core.
         from unittest import mock
         import task_delegation
-        self.file.write_text(task_envelope.stamp_text(task("switch account"), self.ws))
-        ok = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout='{"status": "posted"}\n', stderr="")
-        failed = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
         with mock.patch.object(task_delegation, "mark", side_effect=OSError("read-only")):
-            self.assertEqual(sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=ok, log=lambda m: None),
-                             sci.ANSWERED)
-        (self.ws / "results" / "task-abc.txt").unlink()
+            self.assertEqual(self.intercept("switch account"), "")
+        self.assertEqual(self.seen, [], "no card was posted")
+        self.assertFalse((self.ws / "results" / "task-abc.txt").exists())
+        self.assertIn("task-abc", self.stop_hook(), "the core takes it")
+
+    def test_another_holders_live_marker_is_kept_and_nothing_is_posted(self):
+        import task_delegation
+        self.file.write_text(task_envelope.stamp_text(task("switch account"), self.ws))
+        task_delegation.mark(self.ws, "task-abc", 1800)
+        theirs = (self.ws / "state" / "task-delegations" / "task-abc.json").read_text()
+        for status, rc in (("posted", 0), ("failed", 1)):
+            self.seen.clear()
+            self.assertEqual(self.intercept("switch account", status=status, rc=rc), sci.HELD)
+            self.assertEqual(self.seen, [], "no card while another holder has it")
+            self.assertEqual((self.ws / "state" / "task-delegations" / "task-abc.json").read_text(), theirs)
+        self.assertNotIn("task-abc", self.stop_hook())
+
+    def test_a_failed_post_releases_only_its_own_hold(self):
+        import task_delegation
+        self.file.write_text(task_envelope.stamp_text(task("switch account"), self.ws))
+        marker = self.ws / "state" / "task-delegations" / "task-abc.json"
+
+        def run(argv, **kw):    # another holder takes the task while the post is out
+            task_delegation.mark(self.ws, "task-abc", 1800)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        self.assertEqual(sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=run, log=lambda m: None), "")
+        self.assertTrue(marker.exists(), "the other holder's marker stays")
+        marker.unlink()
+        from unittest import mock
         with mock.patch.object(task_delegation, "clear", side_effect=OSError("read-only")):
-            self.assertEqual(sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=failed, log=lambda m: None), "")
+            self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
 
 
 class Watcher(unittest.TestCase):

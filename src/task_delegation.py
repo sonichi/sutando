@@ -7,8 +7,9 @@ hook would report it as unprocessed at every turn end. A delegation marker says 
 off at T for S seconds"; while it is live the hook does not report the task, and once it
 expires the task blocks again, so an agent that died is still caught. A marker covers only
 the turn it was written for: a task file rewritten after it (a wake turn) reads as undelegated.
-The task watcher's switch-card intercept (src/switch_card_intercept.py) marks a task the same
-way while it answers it in code, so the hook never hands that task to the core as well.
+The task watcher's switch-card intercept (src/switch_card_intercept.py) takes the same marker
+(`acquire`, never over another holder's live one) while it answers a task in code, so the hook
+never hands that task to the core as well, and gives back only its own (`release`).
 
     python3 src/task_delegation.py mark <task-file-or-id> [--ttl SECONDS] [--workspace DIR]
     python3 src/task_delegation.py check <task-file-or-id> [--task-file PATH] [--workspace DIR]
@@ -138,6 +139,29 @@ def holder(workspace, task_id: str, *, task_file=None, worker_holder=None,
     if include_background and is_delegated(workspace, task_id, task_file=task_file, now=now):
         return BACKGROUND_HOLDER
     return None
+
+
+def acquire(workspace, task_id: str, ttl_s: float = DEFAULT_TTL_S, *, task_file=None,
+            now: float | None = None) -> float | None:
+    """Mark the task only when no live marker holds it: the new marker's delegated_at (the token
+    `release` needs), or None when another holder's live marker stands. A failed write raises."""
+    if is_delegated(workspace, task_id, task_file=task_file, now=now):
+        return None
+    now = time.time() if now is None else now
+    mark(workspace, task_id, ttl_s, now=now)
+    return now
+
+
+def release(workspace, task_id: str, token: float) -> bool:
+    """Clear the marker only while it is still the one `acquire` wrote (same delegated_at)."""
+    try:
+        path = marker_path(workspace, task_id)
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(d, dict) or d.get("delegated_at") != token:
+        return False
+    return clear(workspace, task_id)
 
 
 def clear(workspace, task_id: str) -> bool:

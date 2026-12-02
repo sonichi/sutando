@@ -133,6 +133,19 @@ class Marker(unittest.TestCase):
         with self.assertRaises(PermissionError):
             m.holder(self.ws, TID, worker_holder=unreadable)
 
+    def test_acquire_never_overwrites_a_live_marker_and_release_takes_back_only_its_own(self):
+        ws = self.task_file("task-x") and self.ws
+        token = m.acquire(ws, "task-x", 60)
+        self.assertIsNotNone(token)
+        self.assertIsNone(m.acquire(ws, "task-x", 60), "a live marker is someone's hold")
+        m.mark(ws, "task-x", 60, now=token + 1)          # another holder's marker replaced it
+        self.assertFalse(m.release(ws, "task-x", token))
+        self.assertTrue(m.is_delegated(ws, "task-x", now=token + 2))
+        self.assertTrue(m.release(ws, "task-x", token + 1))
+        self.assertFalse(m.release(ws, "task-x", token + 1), "nothing left to release")
+        m.marker_path(ws, "task-x").write_text("not json")
+        self.assertFalse(m.release(ws, "task-x", token))
+
     def test_clear_removes_it(self):
         m.mark(self.ws, TID, 600)
         self.assertTrue(m.clear(self.ws, TID))
