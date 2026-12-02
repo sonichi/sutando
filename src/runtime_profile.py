@@ -396,7 +396,9 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
     _launched, folder, value = core_limit_hold.seat_launch_run(workspace, seat, run)
     if not value:
         core = gather(workspace, at) if shared else None
-        block = dict(core, switch_options=[], workers=[], shared_with_core=True) if core else None
+        # Sharing the core's Claude folder says nothing of the runtime the core runs now.
+        ok = core and core["model"]["runtime"] == runtime
+        block = dict(core, switch_options=[], workers=[], shared_with_core=True) if ok else None
         return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
     folder = folder or (core_limit_hold.launch_config_dir() if shared else None)
     acct = core_limit_hold.oauth_account(folder) if folder else None

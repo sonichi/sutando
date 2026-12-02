@@ -795,6 +795,15 @@ class PoolWorker(unittest.TestCase):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertEqual(self.read(), got, "a record of this run on the core's folder with no model: the same")
 
+    def test_a_claude_worker_never_carries_a_codex_cores_block(self):
+        (self.ws / "state" / "core-runtime.json").write_text(json.dumps(
+            {"runtime": "codex", "session": "s", "started_at": 1}))
+        (self.ws / "state" / "runtime-models.codex.json").write_text(json.dumps({
+            "v": 1, "runtime": "codex", "at": 2, "entries": [
+                {"key": "o0123456789ab", "label": "gpt-5.5", "model": "gpt-5.5", "arg": None, "current": True}]}))
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["runtime"], "codex", "the core's profile is valid")
+        self.assertIsNone(self.read(), "a Claude worker with no recorded model: nothing, never the Codex core's")
+
     def test_an_own_account_worker_with_no_launch_record_sends_nothing(self):
         core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
         self.has_own = True
