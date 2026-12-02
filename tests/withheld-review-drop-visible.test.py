@@ -567,6 +567,22 @@ with tempfile.TemporaryDirectory() as td:
             entry = json.loads(m._drop_notice_ledger(unowned.stem).read_text())
             check(not [b for _, b in sent if "task-unowned" in b] and entry.get("owner") == "",
                   f"o) with no owner on the record the notice stays held ({entry.get('owner')!r})")
+
+            # --- (p) the owner lookup fails as the result is withheld: held visibly (marked, listed by the
+            # probe), nothing sent, and its notice stays held even once a lookup works again
+            sent.clear()
+            lane("", AGENT, OWNER, OWNER_DM)
+            write_task("task-unverified")
+            m._gateway_owner = owner_fails
+            got = m._guarded_result_body("task-unverified", "[channel: !elsewhere:ag2.space]\nunverified output\n")
+            m._gateway_owner = lambda: OWNER
+            for _ in range(2):
+                m._retry_withheld_reviews()
+                drain()
+            listed = [d["task_id"] for d in m.team_result_guard.dropped_reviews(m._STATE)]
+            check(got[0] == "[no-send]" and "held" in (got[1] or "") and "task-unverified" in listed
+                  and not [b for _, b in sent if "task-unverified" in b or "unverified output" in b],
+                  f"p) an unverified owner is held visibly and nothing is sent ({got[1]})")
     finally:
         for n, v in saved.items():
             setattr(m, n, v)
