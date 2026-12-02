@@ -1603,6 +1603,8 @@ _hold_back_edits() {
 # finish each one the same way, never writing over a file changed since.
 _reconcile_held_back() {
     local _m _keep="$HELD_DIR"
+    # It visits every manifest, so it alone decides whether any edit is still not back.
+    HELD_INCOMPLETE=0
     for _m in "$(git rev-parse --absolute-git-dir)"/sutando-held-back/*.list; do
         [ -f "$_m" ] || continue
         HELD_DIR="${_m%.list}"
@@ -1615,6 +1617,7 @@ _reconcile_held_back() {
 # Puts each held edit back unless a merge changed or removed that file; then the local
 # version stays in the held folder and the owner is told where.
 HELD_INCOMPLETE=0
+PULL_HELD_ONLY=0
 _restore_held_back() {
     local _sha _p _now _retry _t _wfail=0 _pending=0
     local -a _done
@@ -1644,6 +1647,9 @@ _restore_held_back() {
             continue
         fi
         log "_restore_held_back: '$_p' changed while held back; the local edit stays at $HELD_DIR/$_p"
+        # Once per path: a manifest that could not be updated lists it again next run.
+        grep -Fxq -- "$_p" "$HELD_DIR.changed" 2>/dev/null && continue
+        printf '%s\n' "$_p" >> "$HELD_DIR.changed" 2>/dev/null || true
         _alert_owner "'$_p' changed while your local edit was held back (a peer changed it, or it was edited after an interrupted sync); your version is at $HELD_DIR/$_p." || true
     done < "$HELD_DIR.list"
     # Copies go only once the manifest no longer lists them; a failed write keeps the
@@ -1654,8 +1660,8 @@ _restore_held_back() {
     fi
     if [ "$_wfail" = 1 ]; then
         rm -f "$_retry" 2>/dev/null || true
-        _pending=1
         log "_restore_held_back: could not update $HELD_DIR.list; kept it as it was"
+        [ "$_pending" = 1 ] || { color_warn "sync-workspace: every held-back edit is back on disk, but $HELD_DIR.list could not be updated; the next sync tidies it"; return 0; }
     elif [ "${#_done[@]}" -gt 0 ]; then
         rm -f -- "${_done[@]}"
     fi
@@ -1667,7 +1673,7 @@ _restore_held_back() {
         fi
         return 0
     fi
-    rm -f "$HELD_DIR.list.tmp" "$HELD_DIR.alerted"
+    rm -f "$HELD_DIR.list.tmp" "$HELD_DIR.alerted" "$HELD_DIR.changed"
     find "$HELD_DIR" -type d -empty -delete 2>/dev/null || true
 }
 
@@ -1759,7 +1765,13 @@ _pull_only_impl() {
     # D/F-conflicts every subsequent fetch ("cannot lock ref") — wedging
     # this host permanently while the error is swallowed into the log below.
     # Bit for 6 days on Qingyuns-MBP 2026-06-05..11.
-    _log_cmd git fetch --all --prune --quiet
+    # Every step checks its own result: the default sync calls this inside `||`, where errexit is off.
+    local _frc=0
+    _log_cmd git fetch --all --prune --quiet || _frc=$?
+    if [ "$_frc" -ne 0 ]; then
+        log "_pull_only_impl: fetch failed (exit $_frc); nothing merged"
+        return "$_frc"
+    fi
 
     # Retire any pre-#1459 flat `host/<host>` branch before the checkout below,
     # which would otherwise D/F-conflict with the nested wsId ref.
@@ -1799,7 +1811,13 @@ _pull_only_impl() {
     # count so we can detect + roll back a mass-delete merge.
     local pre_pull_sha pre_pull_count
     pre_pull_sha="$(git rev-parse HEAD 2>/dev/null || echo "")"
-    pre_pull_count="$(git ls-files | wc -l | tr -d ' ')"
+    pre_pull_count="$(git ls-files | wc -l | tr -d ' ')" \
+        || { log "_pull_only_impl: could not count tracked files; nothing merged"; return 1; }
+    # Sort peer branches by last-push time, oldest first (per design)
+    local peers
+    peers=$(git for-each-ref --format='%(committerdate:unix) %(refname:short)' refs/remotes/origin/host/ 2>/dev/null \
+                | sort -n | awk '{print $2}') \
+        || { log "_pull_only_impl: could not list peer branches; nothing merged"; return 1; }
     # Cleared only when the pull ends cleanly or its rollback finishes; see _finish_pending_rollback.
     if [ -n "$pre_pull_sha" ]; then
         { rm -rf "$(_rollback_dir)" && mkdir -p "$(_rollback_dir)" && echo "$pre_pull_sha" > "$(_rollback_dir)/target.tmp" \
@@ -1807,10 +1825,6 @@ _pull_only_impl() {
             || die "pull-only: cannot record the pre-pull state; nothing merged"
     fi
 
-    # Sort peer branches by last-push time, oldest first (per design)
-    local peers
-    peers=$(git for-each-ref --format='%(committerdate:unix) %(refname:short)' refs/remotes/origin/host/ 2>/dev/null \
-                | sort -n | awk '{print $2}')
     # shellcheck disable=SC2086
     if ! _hold_back_edits $(printf '%s\n' $peers | grep -vFx "origin/${current_branch}"); then
         _restore_held_back
@@ -1879,13 +1893,17 @@ _pull_only_impl() {
         # `-M` enables rename detection (default 50% similarity) so legitimate
         # file moves count as rename, not delete+add — they don't trip the
         # tripwire. Mini #1445 v4 Low.
-        deleted_via_merge=$(git diff -M --name-only --diff-filter=D "$pre_pull_sha" HEAD 2>/dev/null | wc -l | tr -d ' ')
+        deleted_via_merge=$(git diff -M --name-only --diff-filter=D "$pre_pull_sha" HEAD 2>/dev/null | wc -l | tr -d ' ') \
+            || deleted_via_merge=-1
     else
         deleted_via_merge=0
     fi
     tripped=0
     tripped_reason=""
-    if [ "$deleted_via_merge" -gt "$max_delete" ]; then
+    if [ "$deleted_via_merge" -lt 0 ]; then
+        tripped=1
+        tripped_reason="could not be checked for deletions"
+    elif [ "$deleted_via_merge" -gt "$max_delete" ]; then
         tripped=1
         tripped_reason="deleted $deleted_via_merge files (>SUTANDO_SYNC_MAX_DELETE=$max_delete)"
     elif [ "$pre_pull_count" -gt 0 ] && [ "$deleted_via_merge" -gt 0 ]; then
@@ -1910,7 +1928,8 @@ _pull_only_impl() {
     fi
 
     _restore_held_back
-    rm -rf "$(_rollback_dir)"
+    rm -rf "$(_rollback_dir)" \
+        || { log "_pull_only_impl: could not clear $(_rollback_dir); the next run rolls this pull back"; return 1; }
     local _mmark
     _mmark="$(git rev-parse --git-dir)/sutando-merge-failed-alerted"
     if [ -n "$_mfail" ]; then
@@ -1924,6 +1943,7 @@ _pull_only_impl() {
     rm -f "$_mmark"
     if [ "$HELD_INCOMPLETE" = 1 ]; then
         echo "sync-workspace: pull-only incomplete (merged $merged peer branches; a held-back edit is not back on disk yet)" >&2
+        PULL_HELD_ONLY=1
         return 1
     fi
     echo "sync-workspace: pull-only complete (merged $merged peer branches)"
@@ -2166,11 +2186,10 @@ _recover_oversize_impl() {
 
 cmd_push_only() {
     acquire_lock
-    local _rc=0
-    _push_only_impl || _rc=$?
+    # A bare call, so errexit still holds inside; a failure exits with its own code.
+    _push_only_impl
     # 4, as for the default sync: pushed, but a held-back edit is not back on disk yet.
-    [ "$_rc" -ne 0 ] || [ "$HELD_INCOMPLETE" != 1 ] || _rc=4
-    return "$_rc"
+    [ "$HELD_INCOMPLETE" != 1 ] || return 4
 }
 
 _push_only_impl() {
@@ -2276,7 +2295,9 @@ _push_only_impl() {
     local deleted staged_d untracked_by_policy max_delete _p
     # `-M` for rename detection: legitimate moves (refactor) don't count as
     # deletions. Mirrors pull-side tripwire fix. Mini #1445 v4 Low.
-    staged_d=$(git diff -M --cached --name-only --diff-filter=D | wc -l | tr -d ' ')
+    # Every step checks its own result: the default sync calls this inside `||`, where errexit is off.
+    staged_d=$(git diff -M --cached --name-only --diff-filter=D | wc -l | tr -d ' ') \
+        || { log "_push_only_impl: could not count staged deletions; nothing pushed"; _record_push_result fail; return 1; }
     # A policy untrack leaves the file on disk; a real deletion does not. Both
     # stage a D under an excluded path, so disk presence is the discriminator.
     untracked_by_policy=0
@@ -2301,7 +2322,12 @@ _push_only_impl() {
 
     # Same path= suffix as _init_impl — see comment there. Cross-host
     # wsId → folder discovery works from `git log host/<host>/<wsId>`.
-    git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}"
+    if ! git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}"; then
+        log "_push_only_impl: commit failed; nothing pushed"
+        echo "sync-workspace: commit failed, so nothing was pushed; check $LOG" >&2
+        _record_push_result fail
+        return 1
+    fi
 
     local host_ws_seg _rs="" _rs_ok=""
     host_ws_seg="$(_host_ws_segment)"
@@ -2342,6 +2368,8 @@ cmd_default_bidirectional() {
     # `_push_only_impl` would exit before the reporter below ever runs.
     local _rc=0
     _push_only_impl || _rc=$?
+    # A pull short only of a held-back edit counts as done once the push's reconcile put it back.
+    [ "$PULL_HELD_ONLY" != 1 ] || [ "$HELD_INCOMPLETE" = 1 ] || _prc=0
     [ "$_rc" -ne 0 ] || [ "$_prc" -eq 0 ] || _rc=4
     [ "$_rc" -ne 0 ] || [ "$HELD_INCOMPLETE" != 1 ] || _rc=4
     # Report rather than auto-merge: a union merge loses no line but resurrects

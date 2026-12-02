@@ -386,6 +386,127 @@ assert_eq "the first edit is still there" "v2-local" "$(cat "$T_A/notes/token.js
 assert_eq "no false 'changed while held back' alert" "0" "$(grep -l 'changed while your local edit was held back' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
 assert_eq "and the manifest is cleared" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
 
+echo
+echo "==== Test 90: a commit that fails pushes nothing, from --push-only and the default sync (#5107) ===="
+_two_hosts t90 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+t90_tip="$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+mkdir -p "$T_ROOT/hooks"; printf '#!/bin/sh\nexit 1\n' > "$T_ROOT/hooks/pre-commit"; chmod +x "$T_ROOT/hooks/pre-commit"
+git -C "$T_A" config core.hooksPath "$T_ROOT/hooks"
+# A deletion only: the pre-pull commit skips removals, so only the push-side commit meets the hook.
+rm "$T_A/notes/b.md"
+t90_fails() { tr -dc '0-9' < "$T_A/.git/sutando-push-failures" 2>/dev/null || true; }
+t90_n=0
+for t90_mode in --push-only default; do
+  t90_args=(--vault-url "$T_VAULT"); [ "$t90_mode" = default ] || t90_args+=("$t90_mode")
+  t90_rc=0; t90_out="$(env "${t_a[@]}" bash "$SYNC" "${t90_args[@]}" 2>&1)" || t90_rc=$?
+  t90_n=$((t90_n + 1))
+  assert_eq "$t90_mode: a failed commit exits nonzero" "nonzero" "$([ "$t90_rc" -ne 0 ] && echo nonzero || echo zero)"
+  assert_eq "$t90_mode: nothing is pushed" "$t90_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+  assert_eq "$t90_mode: no 'pushed' line" "0" "$(grep -c 'sync-workspace: pushed' <<<"$t90_out" || true)"
+  assert_eq "$t90_mode: counted as a failed push" "$t90_n" "$(t90_fails)"
+done
+git -C "$T_A" config --unset core.hooksPath
+t90_rc=0; env "${t_a[@]}" bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t90_rc=$?
+assert_eq "once the commit works, the deletion is pushed" "gone" "$(git --git-dir="$T_VAULT" cat-file -e "$T_BR_A:notes/b.md" 2>/dev/null && echo present || echo gone)"
+
+echo
+echo "==== Test 91: when every held edit went back and only the manifest update fails, the run is not incomplete (#5107) ===="
+_held_cred_tripwire t91
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*) exit 1 ;; esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+# The copy back now works, but the retry list cannot be created.
+t91_m="$(ls "$T_A"/.git/sutando-held-back/*.list)"; ln -s /nonexistent-dir/retry "$t91_m.retry"
+t91_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t91_rc=$?
+assert_eq "the edit is back" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+assert_eq "--push-only exits 0" "0" "$t91_rc"
+assert_eq "no second 'not back on disk' alert" "1" "$(grep -l 'not back on disk yet' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "the next run tidies the manifest" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "and the edit is still there" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+
+echo
+echo "==== Test 92: a changed held file alerts once while its manifest cannot be updated (#5107) ===="
+_held_cred_tripwire t92
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*) exit 1 ;; esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+echo v4-later > "$T_A/notes/credentials.json"
+t92_m="$(ls "$T_A"/.git/sutando-held-back/*.list)"
+for t92_i in 1 2; do
+  ln -sf /nonexistent-dir/retry "$t92_m.retry"
+  env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+done
+assert_eq "the manifest is still kept" "1" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "one 'changed while held back' alert across both runs" "1" "$(grep -l 'changed while your local edit was held back' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "the later edit is untouched" "v4-later" "$(cat "$T_A/notes/credentials.json")"
+
+echo
+echo "==== Test 93: an edit already back on disk keeps its copy when the manifest update fails (#5107) ===="
+_held_cred_tripwire t93
+cat > "$T_ROOT/bin/cp" <<'CP'
+#!/bin/sh
+for a in "$@"; do src="$dst"; dst="$a"; done
+case "$src" in */sutando-held-back/*) exit 1 ;; esac
+exec /bin/cp "$@"
+CP
+chmod +x "$T_ROOT/bin/cp"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+# The edit is put back by hand, so the next run finds it already on disk; its manifest update fails.
+cp "$(ls -d "$T_A"/.git/sutando-held-back/*/)notes/credentials.json" "$T_A/notes/credentials.json"
+ln -s /nonexistent-dir/retry "$(ls "$T_A"/.git/sutando-held-back/*.list).retry"
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || true
+assert_eq "no false 'changed while held back' alert" "0" "$(grep -l 'changed while your local edit was held back' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "the manifest is cleared" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "the edit is on disk" "v2-local" "$(cat "$T_A/notes/credentials.json")"
+
+# A cp that fails its first $T_ROOT/cp-fails copies out of the held folder.
+_cp_fail_first_stub() {
+  echo "$1" > "$T_ROOT/cp-fails"
+  cat > "$T_ROOT/bin/cp" <<CP
+#!/bin/sh
+for a in "\$@"; do src="\$dst"; dst="\$a"; done
+case "\$src" in */sutando-held-back/*)
+  n=\$(cat "$T_ROOT/cp-fails")
+  if [ "\$n" -gt 0 ]; then echo \$((n - 1)) > "$T_ROOT/cp-fails"; exit 1; fi ;;
+esac
+exec /bin/cp "\$@"
+CP
+  chmod +x "$T_ROOT/bin/cp"
+}
+
+echo
+echo "==== Test 94: a restore that fails, then succeeds later in the same run, does not leave the run incomplete (#5107) ===="
+for t94_mode in --push-only default; do
+  _held_cred_tripwire "t94${t94_mode#--}"
+  printf '#!/bin/sh\n[ "$1" = reset ] && [ "$2" = --hard ] && exit 1\nexec "%s" "$@"\n' "$(type -P git)" > "$T_ROOT/bin/git"; chmod +x "$T_ROOT/bin/git"
+  env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE=1 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only >/dev/null 2>&1 || true
+  rm -f "$T_ROOT/bin/git"
+  t94_args=(--vault-url "$T_VAULT")
+  if [ "$t94_mode" = default ]; then
+    # The pull's two reconciles fail; the push's reconcile clears the manifest.
+    _cp_fail_first_stub 2
+  else
+    # The finished rollback's reconcile fails; the push's own reconcile succeeds.
+    _cp_fail_first_stub 1; t94_args+=(--push-only)
+  fi
+  t94_rc=0; env "${t_a[@]}" SUTANDO_SYNC_MAX_DELETE_PCT=100 PATH="$T_ROOT/bin:$PATH" bash "$SYNC" "${t94_args[@]}" >/dev/null 2>&1 || t94_rc=$?
+  assert_eq "$t94_mode: the manifest is cleared" "0" "$(ls "$T_A"/.git/sutando-held-back/*.list 2>/dev/null | wc -l | tr -d ' ')"
+  assert_eq "$t94_mode: the run exits 0" "0" "$t94_rc"
+done
+
 # ============================================================================
 echo
 echo "===================="
