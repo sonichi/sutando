@@ -2807,13 +2807,13 @@ class Upgrade(Base):
     class Killed(BaseException):
         """The worker process dies at pip install, before any file changes."""
 
-    def crash_at_install(self, cfg):
-        """Run the upgrade worker for `cfg` until it dies at pip install."""
+    def crash_at_install(self, cfg, at="pip-install"):
+        """Run the upgrade worker for `cfg` until it dies at step `at`."""
         fake = self.fake()
         real = fake.__class__.__call__
 
         def dies(argv, timeout):
-            if FakeRun.kind(argv) == "pip-install":
+            if FakeRun.kind(argv) == at:
                 raise self.Killed()
             return real(fake, argv, timeout)
         with mock.patch.object(self_upgrade, "_run", side_effect=dies), \
@@ -2908,6 +2908,81 @@ class Upgrade(Base):
         with mock.patch.object(self_upgrade, "load_state", side_effect=self_upgrade.JournalError("x")):
             before = time.time()
             self.assertGreaterEqual(self_upgrade.failed_since(self.state), before)
+
+    def held_for(self, cfg):
+        err = io.StringIO()
+        with mock.patch.object(self_upgrade, "_spawn", return_value=True), contextlib.redirect_stderr(err):
+            return self_upgrade.maybe_start(cfg, self.setup("0.7.0"), self.site.version()), err.getvalue()
+
+    def test_a_restore_failed_install_keeps_every_other_install_held(self):
+        self.connected.side_effect = [1]
+        with mock.patch.object(self_upgrade, "restore", side_effect=OSError("disk full")):
+            self.assertEqual(self.run_upgrade(self.fake()), "restore-failed")
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["outcome"], "restore-failed")
+        self.assertEqual(self_upgrade.load_env_record()["inflight"]["state_dir"], str(self.state.resolve()))
+        cfg_a, _ = self.other_install()
+        got, err = self.held_for(cfg_a)
+        self.assertEqual(got, "env-held")
+        self.assertIn("(the upgrade to 0.6.0 left unverified files (restore-failed))", err)
+
+    def test_a_started_attempt_past_its_snapshot_holds_others_and_clears_when_it_crashes(self):
+        self.crash_at_install(self.cfg, at="pip-check")  # after the snapshot phase, before any stop
+        tried = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]
+        self.assertEqual((tried["outcome"], tried["phase"]), ("started", "snapshot"))
+        self.assertIsNone(self_upgrade.recovery_blocked(self.state), "held by the started rule alone")
+        cfg_a, _ = self.other_install()
+        got, err = self.held_for(cfg_a)
+        self.assertEqual(got, "env-held")
+        self.assertIn("is not settled (snapshot)", err)
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:crashed")
+        self.assertNotIn("inflight", self_upgrade.load_env_record(), "the crash settles its entry")
+        self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started")
+
+    def test_only_a_newer_version_verified_after_the_attempt_began_supersedes_it(self):
+        for version, later in (("0.9.0", False), ("0.5.4", True)):
+            with self.subTest(version=version, verified_after=later):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.site.install("0.5.4")
+                self_upgrade.env_record_path().unlink(missing_ok=True)
+                self.crash_at_install(self.cfg)
+                began = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["at"]
+                self.verified_elsewhere(version, began + 1 if later else began - 1)
+                self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
+                self.assertEqual(self.site.version(), "0.5.4")
+
+    def test_uninstalling_the_keepawake_mid_upgrade_releases_the_other_installs(self):
+        self.crash_at_install(self.cfg)
+        cfg_a, _ = self.other_install()
+        self.assertEqual(self.held_for(cfg_a)[0], "env-held")
+        before = self.inventory()
+        with self_upgrade.upgrade_lock(self.state):
+            failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 1)
+        self.assertIn("an upgrade holds this environment's lock", note)
+        self.assertIn("inflight", self_upgrade.load_env_record())
+        failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 0)
+        self.assertIn("cleared: this install's in-flight upgrade to 0.6.0 (installing)", note)
+        self.assertIn("nothing was restored. Its files may be unverified", note)
+        self.assertEqual(self.inventory(), before, "nothing restored")
+        self.assertNotIn("inflight", self_upgrade.load_env_record())
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["phase"], "installing",
+                         "its journal is kept")
+        self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started")
+        self.assertEqual(self_upgrade.release_inflight(self.state), (0, ""), "nothing of its own left")
+        mine = {"inflight": {"state_dir": str(self.state.resolve()), "target": "0.6.0"}}
+        with mock.patch.object(self_upgrade, "load_env_record", side_effect=[mine, {}]):
+            self.assertEqual(self_upgrade.release_inflight(self.state), (0, ""), "another took it meanwhile")
+        self_upgrade.env_record_path().write_text(json.dumps(mine))
+        self_upgrade.state_path(self.state).write_text("not a journal")
+        failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 0)
+        self.assertIn("(unknown)", note)
+        self.assertIn("may be unverified", note, "an unreadable journal is never taken as verified")
+        self_upgrade.env_record_path().write_text("not json")
+        failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 1)
+        self.assertIn("cannot be read (JSONDecodeError); other installs stay held", note)
 
     def test_a_single_install_crash_is_restored_as_before(self):
         self.crash_at_install(self.cfg)

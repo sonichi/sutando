@@ -1221,8 +1221,14 @@ def uninstall(args) -> int:
         return 2
     rc = 0
     if args.keepalive:
-        from . import keepalive
-        rc = keepalive.uninstall_tasks(_installed_config())
+        from . import keepalive, self_upgrade
+        cfg = _installed_config()
+        rc = keepalive.uninstall_tasks(cfg)
+        # Its keepawake no longer settles this install's upgrade, so it holds no other install.
+        failed, note = self_upgrade.release_inflight(keepalive._state_dir(cfg))
+        if note:
+            print(f"error: {note}" if failed else note, file=sys.stderr if failed else sys.stdout)
+        rc = max(rc, failed)
     return max(rc, uninstall_service(not args.keepalive)) if args.service else rc
 
 

@@ -495,6 +495,33 @@ class Instances(ha.Base):
         self.assertIn(f"FAIL hook script: {script} missing", r.stdout)
 
 
+    def test_uninstalling_a_named_keepawake_clears_only_its_own_inflight_entry(self):
+        self.install("install", "--mxid", AGENT, "--no-service")
+        self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
+        before = snapshot(self.home)
+        r = self.cli("uninstall", "--keepalive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("cleared:", r.stdout + r.stderr, "no record: the primary's uninstall is as before")
+        self.assertEqual(set(snapshot(self.home)) - set(before), set(), "no lock or record written")
+        dev_state = (self.dev_root() / "state").resolve()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            record = self_upgrade.env_record_path()
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({"inflight": {"state_dir": str(dev_state), "target": "9.9.9",
+                                                   "from": "1.0.0", "at": 1.0}}))
+        r = self.cli("--instance", "dev", "uninstall", "--keepalive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cleared: this install's in-flight upgrade to 9.9.9 (unknown)", r.stdout)
+        self.assertEqual(json.loads(record.read_text()), {})
+        record.write_text("not json")
+        r = self.cli("--instance", "dev", "uninstall", "--keepalive")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: the environment's upgrade record", r.stderr)
+        r = self.cli("--instance", "dev", "uninstall", "--service")
+        self.assertIn("nothing to remove: ", r.stdout)
+        self.assertIn("ag2-sparrow.dev.service is not installed", r.stdout)
+
+
 class NamedUnit(ha.Base):
     """Every systemctl call a named install makes names its own unit, on each path."""
     UNIT = "ag2-sparrow.dev.service"

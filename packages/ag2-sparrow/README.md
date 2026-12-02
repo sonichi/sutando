@@ -916,8 +916,12 @@ dir. Beside that lock, the environment's record (`<same name>.json`) holds the a
 changing its files (which install, its target and its snapshot) and the last version verified
 there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
 attempt is unsettled, and a crashed attempt is never restored over a newer version another
-install verified after it began: it is settled as `superseded`, nothing restored. The other
-install's Sparrow keeps its old code until it restarts.
+install verified after it began: it is settled as `superseded`, nothing restored.
+`uninstall --keepalive` removes the keepawake that settles an install's attempt, so it also
+clears that install's in-flight entry from the record (nothing is restored; it says when the
+files may be unverified, which `pip install --force-reinstall ag2-sparrow` fixes). A record
+that cannot be read holds every install's upgrades: once the installed files verify, remove it.
+The other install's Sparrow keeps its old code until it restarts.
 
 A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE`
 in its environment) keeps that name under the unsuffixed files: `--instance NAME`

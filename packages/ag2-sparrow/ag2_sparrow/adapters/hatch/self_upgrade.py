@@ -43,7 +43,9 @@ Every install on one Python environment (--instance) shares its record (env_reco
 under the same lock): the attempt changing its files, with its snapshot, and the last version
 verified there. No upgrade starts while another install's attempt is unsettled (env-held), and
 a dead attempt is never restored over a newer version another install verified after it began:
-it is settled as superseded instead."""
+it is settled as superseded instead. With the hold in place that arises only from a record an
+install left before this rule (no in-flight entry held the other). Uninstalling the keepawake
+of an install clears its own in-flight entry (release_inflight), restoring nothing."""
 from __future__ import annotations
 
 import argparse
@@ -443,6 +445,38 @@ def env_hold(state_dir: Path) -> "str | None":
         return (f"the upgrade to {target} by the install in {other} is not settled "
                 f"({blocked or tried.get('phase') or 'started'}); it settles on that install's keepawake")
     return None
+
+
+def release_inflight(state_dir: Path) -> "tuple[int, str]":
+    """For uninstall, which removes the keepawake that would settle it: clear this install's
+    in-flight entry from the environment's record, under the lock, restoring nothing, so other
+    installs are no longer held by it. (0, what was done or ''), or (1, why nothing was)."""
+    own = str(Path(state_dir).resolve())
+    try:
+        if (load_env_record().get("inflight") or {}).get("state_dir") != own:
+            return 0, ""
+    except JournalError as e:
+        return 1, f"{e}; other installs stay held until it is removed"
+    with upgrade_lock(state_dir) as held:
+        if not held:
+            return 1, ("an upgrade holds this environment's lock, so its in-flight record was left; "
+                       "run uninstall --keepalive again once it ends")
+        record = load_env_record()
+        inflight = record.get("inflight") or {}
+        if inflight.get("state_dir") != own:
+            return 0, ""
+        try:
+            tried = load_state(state_dir)["attempted"].get(inflight.get("target")) or {}
+        except JournalError:
+            tried = {}
+        record.pop("inflight")
+        _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
+    phase = tried.get("phase") or tried.get("outcome") or "unknown"
+    unverified = phase in MUTATING_PHASES or recovery_blocked(state_dir)
+    return 0, (f"cleared: this install's in-flight upgrade to {inflight.get('target')} ({phase}) from "
+               f"{env_record_path()}, so other installs are no longer held by it; nothing was restored"
+               + (". Its files may be unverified: reinstall ag2-sparrow with pip --force-reinstall"
+                  if unverified else "") + f"; its journal is kept in {state_path(state_dir)}")
 
 
 def _superseded_by(state_dir: Path, tried: dict, previous: str) -> "dict | None":
