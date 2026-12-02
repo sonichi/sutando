@@ -166,7 +166,7 @@ skills/voice-agent-test-harness/
 
 **v1 — implemented and component-tested** (macOS):
 
-- `audio.py` TTS — `gemini-tts` skill → mp3 → `afplay`; `say` offline fallback.
+- `audio.py` TTS — `local-tts` skill (Kokoro-82M on this Mac) → mp3 → `afplay`; `say` fallback.
 - `audio.py` mic capture + onset — `sox` `rec` (CoreAudio) capture to wav + numpy RMS-window onset/endpoint detection. Calibration gate confirms the mic path is live before a run. (`ffmpeg` avfoundation was dropped — it truncated ~75% of mic samples on macOS; see the REC note in `audio.py`.)
 - `score.py` STT + judge — Gemini REST `generateContent` (Sutando-standard provider), stdlib `urllib`, no extra deps.
 

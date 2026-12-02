@@ -1,7 +1,7 @@
 """Audio transport for the voice-agent test harness (prober side) — v1, macOS.
 
 The ONLY transport-coupled module. Same-room speaker->mic:
-  speak()     -> gemini-tts (mp3) played via afplay; `say` fallback.
+  speak()     -> local-tts (Kokoro mp3) played via afplay; `say` fallback.
   listen()    -> sox `rec` (CoreAudio) mic capture to wav + RMS voice-onset.
   calibrate() -> 1s ambient capture; confirms the mic produces usable signal.
 
@@ -23,7 +23,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[3]          # ~/GitHub/sutando
 SKILL = Path(__file__).resolve().parents[1]
-TTS = REPO / "skills" / "gemini-tts" / "scripts" / "synthesize.sh"
+TTS = REPO / "skills" / "local-tts" / "scripts" / "synthesize.sh"
 WORKDIR = SKILL / "results" / "audio"
 SR = 16000                                          # capture sample rate
 # Recorder: sox `rec`. ffmpeg's avfoundation input drops ~75% of mic samples on
@@ -60,7 +60,7 @@ def speak(text: str) -> SpokenPrompt:
     started = time.time()
     try:
         subprocess.run(["bash", str(TTS), "--out", str(out), "--", text],
-                       check=True, capture_output=True, timeout=30)
+                       check=True, capture_output=True, timeout=120)
         _afplay(str(out))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         # offline fallback: macOS `say`
@@ -198,7 +198,7 @@ def prompt_and_listen(text: str, timeout_s: float, onset_rms: float = 0.010,
     used_tts = True
     try:
         subprocess.run(["bash", str(TTS), "--out", str(out), "--", text],
-                       check=True, capture_output=True, timeout=30)
+                       check=True, capture_output=True, timeout=120)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         used_tts = False
     tts_dur = _audio_dur(str(out)) if used_tts else 6.0
