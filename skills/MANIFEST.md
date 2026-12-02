@@ -316,7 +316,8 @@ replies to an event the broker says this agent sent (`reply_to_me: true`, which 
 post as this agent is); and it is the owner of the connection the task came in on, at owner tier,
 in their DM. Anything else on that family is `forged_or_stale_click`. A prefix two skills map
 differently is dropped (nobody picks), and so is a malformed family; `scripts/lint-skill.py` uses
-the same check. The run or revision a card id names is not checked here: the words are what the
+the same check. A skill whose `audience` is not `user` is skipped by the scan itself, not only by the
+linter: the scan reads `<repo>/skills` past the installers' audience check. The run or revision a card id names is not checked here: the words are what the
 owner could have typed, and the skill reading them checks its own state, as for typed words.
 
 ## Claude plugin (`claude_plugin`)

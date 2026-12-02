@@ -102,7 +102,7 @@ class Taps(unittest.TestCase):
 
     def refused(self, path, why=None):
         got = self.click(path)
-        self.assertEqual((got["status"], got["say"]), ("forged_or_stale_click", ac.UNMATCHED_CLICK))
+        self.assertEqual((got.get("status"), got.get("say")), ("forged_or_stale_click", ac.UNMATCHED_CLICK), got)
         if why:
             self.assertEqual(got["why"], why)
 
@@ -119,6 +119,12 @@ class Taps(unittest.TestCase):
         self.refused(tap_task())
         self.declare(enabled=False)
         self.refused(tap_task())
+
+    def test_a_developer_only_skill_s_declaration_is_never_used(self):
+        self.declare(root=self.ws / "skills", name="dev-cards", audience="developer")
+        self.refused(tap_task())
+        self.declare(root=self.ws / "skills", name="user-cards", audience="user")
+        self.assertEqual(self.click(tap_task())["status"], "owner_words")
 
     def test_two_skills_mapping_one_family_differently_leave_it_undeclared(self):
         self.declare()

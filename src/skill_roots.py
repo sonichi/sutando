@@ -90,14 +90,18 @@ def declared_scripts(field: str, roots, suffixes=None) -> list:
 
 def declared_values(field: str, roots) -> list:
     """(skill name, value) per enabled manifest under `roots` that declares `field`, whatever its JSON
-    value, with the same shadowing and skipping as declared_scripts. Checking the value is the caller's."""
+    value, with the same shadowing and skipping as declared_scripts. A skill that is not for every user
+    (skill_audience) counts for nothing: this scan reads past the installers' audience check, as
+    lint-skill's rule for runtime-activated fields says. Checking the value is the caller's."""
+    from skill_audience import USER, audience  # noqa: PLC0415
     out: list = []
     for name, manifest in _manifests(roots):
         try:
             data = read_manifest(manifest)
         except Exception:  # noqa: BLE001 — one unreadable manifest skips only itself
             continue
-        if isinstance(data, dict) and field in data and data.get("enabled") is not False:
+        if isinstance(data, dict) and field in data and data.get("enabled") is not False \
+                and audience(manifest.parent).value == USER:
             out.append((name, data[field]))
     return out
 

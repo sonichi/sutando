@@ -146,6 +146,15 @@ class Declarations(_Tmp):
         self.assertEqual(skill_roots.declared_values("data", self.engine), [("shipped", value)])
         self.assertEqual(skill_roots.declared_values("data", self.tmp / "absent"), [])
 
+    def test_a_data_field_from_a_skill_not_for_every_user_counts_for_nothing(self):
+        value = [{"card_id_prefix": "a:", "taps": {"go": "Go"}}]
+        for name, aud in (("dev", "developer"), ("typo", "devloper"), ("odd", 7)):
+            self.skill(self.ws / "skills", name, {"data": value, "audience": aud}, script=None)
+        self.skill(self.ws / "skills", "for-users", {"data": value, "audience": "user"}, script=None)
+        self.skill(self.ws / "skills", "unsaid", {"data": value}, script=None)
+        self.assertEqual([n for n, _ in skill_roots.declared_values("data", self.ws / "skills")],
+                         ["for-users", "unsaid"])
+
 
 
 class ReadManifest(_Tmp):
