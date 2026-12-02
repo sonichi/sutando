@@ -370,7 +370,7 @@ def main():
         rgb._INTAKE_ROUND_WAIT_S = 0.6
         acks, real_post = [], rgb._post_task_ack
         t0 = time.monotonic()
-        rgb._post_task_ack = lambda tid, durable, lease, dropped=None: acks.append((tid, time.monotonic() - t0)) or True
+        rgb._post_task_ack = lambda tid, durable, lease, dropped=None, **k: acks.append((tid, time.monotonic() - t0)) or True
         rgb.GATEWAY_INSTANCE = ""
         try:
             batch = [{"id": f"task-W{n}", "task": "hello", "source_message_id": f"$w{n}",

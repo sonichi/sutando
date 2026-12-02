@@ -8234,27 +8234,41 @@ def _queue_served(task: dict, inflight: "set[str]", pending_ack: list, fates: "d
     return fresh
 
 
-def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict) -> None:
+def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict,
+                       deadline: "float | None" = None, held: "list | None" = None) -> None:
     """Ack only after task file, in-flight set and ack ledger are durable;
-    any failure withholds every ack in `pending_ack`, redeliveries included."""
+    any failure withholds every ack in `pending_ack`, redeliveries included. With `held`, the
+    committed acks are set aside there instead of posted; `deadline` bounds each post."""
     committed = _save_inflight(inflight) if pending_ack else True
     if pending_ack and committed:
         committed = _record_pending_acks(pending_ack)
     if pending_ack and not committed:
         _log(f"acks withheld for {len(pending_ack)} task(s): the in-flight set or "
              "ack ledger did not commit")
+    if held is not None:
+        held.extend(pending_ack if committed else ())
+        return
     for tid, durable, lease in pending_ack if committed else ():
-        if _post_task_ack(tid, durable, lease, dropped=dropped):
+        if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=deadline):
             fates[_broker_tid(tid)] = "acked"
 
 
+# How long one task's ack may hold up the next sibling's write. An ack that runs this long is left
+# to the pending-ack retry, and the round's later acks wait until every sibling is written.
+ACK_INLINE_S = 2.0
+
+
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
-                       dropped: list) -> bool:
+                       dropped: list, received_at: "float | None" = None) -> bool:
     """Take and ack every non-`ack_first` task, each as soon as its own file is written, so a
-    slow sibling (its media) never holds an ack already earned. One whose intake gate would
-    wait on another lane is taken after every sibling's ack, so the wait delays no one else's lease."""
+    slow sibling (its media) never holds an ack already earned. Each ack is bounded by
+    ACK_INLINE_S; after one slow ack the rest are posted once every sibling is written, within
+    ACK_RETRY_BUDGET_S of the poll's answer. One whose intake gate would wait on another lane
+    is taken after every sibling's ack, so the wait delays no one else's lease."""
     added = False
     deferred: list = []
+    round_end = (time.monotonic() if received_at is None else received_at) + ACK_RETRY_BUDGET_S
+    held: "list | None" = None
     _INTAKE_MODE["defer"] = True
     try:
         for task in tasks:
@@ -8262,10 +8276,17 @@ def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fat
                 own: list = []
                 added |= _isolated(task, _take_served_task, task, inflight, own,
                                    fates, deferred, fates=fates)
-                _commit_round_acks(own, inflight, dropped, fates)
+                started = time.monotonic()
+                _commit_round_acks(own, inflight, dropped, fates,
+                                   deadline=min(started + ACK_INLINE_S, round_end), held=held)
+                if held is None and time.monotonic() - started >= ACK_INLINE_S:
+                    held = []
                 pending_ack.extend(own)
     finally:
         _INTAKE_MODE["defer"] = False
+    for tid, durable, lease in held or ():
+        if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
+            fates[_broker_tid(tid)] = "acked"
     if deferred:
         _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
         try:
@@ -11996,7 +12017,7 @@ def main() -> int | None:
                 if task.get("ack_first") is True:
                     added |= _isolated(task, _take_ack_first, task, inflight, fates, dropped,
                                        fates=fates)
-            added |= _take_served_round(tasks, inflight, pending_ack, fates, dropped)
+            added |= _take_served_round(tasks, inflight, pending_ack, fates, dropped, received_at)
             _retry_dropped_acks(dropped, received_at, fates)
             _settle_round(fates)
             if added:

@@ -369,6 +369,40 @@ def test_a_task_whose_inflight_set_does_not_commit_is_not_acked():
         print("PASS test_a_task_whose_inflight_set_does_not_commit_is_not_acked")
 
 
+def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
+    """An ack that hangs is cut at ACK_INLINE_S and left on the pending-ack ledger; the rest of the
+    batch is written at once and acked after, so a slow broker never delays local intake."""
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        m._ACK_TIMEOUT_S, m.ACK_INLINE_S = 1.0, 0.2
+        t0 = time.monotonic()
+        written, posts = {}, []
+
+        def slow_ack(method, path, body=None, timeout=10, deadline=None, **k):
+            posts.append(body["id"])
+            wait = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            time.sleep(max(0.0, wait))
+            raise TimeoutError("timed out")
+
+        real_write = m._write_task
+
+        def write(task, *a, **k):
+            out = real_write(task, *a, **k)
+            written[task["id"]] = time.monotonic() - t0
+            return out
+
+        m._req, m._write_task = slow_ack, write
+        batch = [_served(f"task-s{n}") for n in (1, 2, 3, 4)]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        assert set(written) == {"task-s1", "task-s2", "task-s3", "task-s4"}, written
+        assert written["task-s4"] < 0.6, written
+        assert posts[0] == "task-s1", posts
+        assert set(m._load_pending_acks()) == {"task-s1", "task-s2", "task-s3", "task-s4"}
+        print("PASS test_slow_acks_do_not_hold_later_tasks_out_of_the_queue")
+
+
 if __name__ == "__main__":
     test_ack_success_no_backoff()
     test_ack_invalid_tid_never_hits_network()
@@ -387,4 +421,5 @@ if __name__ == "__main__":
     test_each_task_is_acked_before_a_later_siblings_media_is_fetched()
     test_a_task_whose_write_fails_is_not_acked_and_its_siblings_are()
     test_a_task_whose_inflight_set_does_not_commit_is_not_acked()
+    test_slow_acks_do_not_hold_later_tasks_out_of_the_queue()
     print("ALL PASS test_ack_retry")
