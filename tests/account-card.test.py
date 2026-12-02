@@ -2825,7 +2825,8 @@ class SelfRunClaudeHealth(SelfRunBase):
 
     def test_a_renewal_without_a_future_expiry_is_not_taken_as_working(self):
         for name, extra in (("missing", {}), ("zero", {"expires_in": 0}), ("negative", {"expires_in": -5}),
-                            ("not a number", {"expires_in": "28800"}), ("infinite", {"expires_in": float("inf")})):
+                            ("not a number", {"expires_in": "28800"}), ("infinite", {"expires_in": float("inf")}),
+                            ("under a millisecond", {"expires_in": 0.0004}), ("five minutes", {"expires_in": 300})):
             with self.subTest(case=name), self.answer(200, {"access_token": SECRET_A + "-fresh", **extra}):
                 ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
                 self.assertFalse(ok)
@@ -2848,7 +2849,7 @@ class SelfRunClaudeHealth(SelfRunBase):
             if oauth["accessToken"] == SECRET_A + "-fresh":
                 raise self.sg.KeychainError("x")
             return real(ws, accounts, key, acct, oauth)
-        with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 60}), \
+        with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 28800}), \
                 mock.patch.object(self.sg, "_keep", side_effect=keep):
             ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
         self.assertTrue(ok, words)

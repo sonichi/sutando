@@ -83,7 +83,7 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   is refreshed with its refresh token at Claude Code's token endpoint; the renewed one is saved back to
   its item and used. Refused by the endpoint (400/401/403): "<label>'s saved sign-in has expired, so I kept
   the account in use. Tap "Add another account" to sign <label> in again." No answer, another status, or an
-  answer without a token and a future expiry is "I couldn't check …", never taken as working. Either way the folder is untouched.
+  answer without a token and an expiry more than 5 minutes away is "I couldn't check …", never taken as working. Either way the folder is untouched.
   When the sign-in being left was not saved, the answer names that account, not the one switched to.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So

@@ -434,11 +434,13 @@ def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
     if not isinstance(access, str) or not access:
         raise Unchecked("an answer I couldn't read")
     secs = data.get("expires_in")
-    if not (isinstance(secs, (int, float)) and not isinstance(secs, bool) and math.isfinite(secs) and secs > 0):
+    ok = isinstance(secs, (int, float)) and not isinstance(secs, bool) and math.isfinite(secs)
+    expires = now_ms + int(secs * 1000) if ok else 0
+    if expires <= now_ms + FRESH_FOR_MS:
         raise Unchecked("an answer with no expiry")
     renewed = data.get("refresh_token")
     return dict(oauth, accessToken=access, refreshToken=renewed if isinstance(renewed, str) and renewed
-                else oauth["refreshToken"], expiresAt=now_ms + int(secs * 1000))
+                else oauth["refreshToken"], expiresAt=expires)
 
 
 def _left_label(ws: Path, was: dict, key: str) -> str:
