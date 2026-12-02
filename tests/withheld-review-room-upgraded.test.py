@@ -71,10 +71,11 @@ with tempfile.TemporaryDirectory() as td:
     m._WITHHELD_TASK_OUTPUT.clear()
     m._STATE.mkdir(parents=True)
 
-    sent, refusing, created, refusal = [], {OLD}, [FRESH], [upgraded]
+    sent, refusing, created, refusal, creates = [], {OLD}, [FRESH], [upgraded], []
 
     def fake_req(method, path, payload=None, timeout=35):
         if path == "/v1/room" and payload.get("op") == "create":
+            creates.append(created[0])
             return {"ok": True, "room_id": created[0]}
         if path == "/v1/room" and payload.get("op") == "members":  # every room reads as owner-only
             return {"members": [{"user_id": AGENT}, {"user_id": OWNER}]}
@@ -182,6 +183,79 @@ with tempfile.TemporaryDirectory() as td:
                   f"{label}: the result settles, not reported dropped")
             check(record_of(f"task-hint-{n}").get("dm_room_id") == fresh,
                   f"{label}: the owner's review is open in the new room")
+
+        # --- the hint keeps naming the upgraded room: three reviews in a row open ONE new room,
+        # which the second and third reuse; a hint that moves to another room clears the memory
+        for kind in (upgraded, not_in_room):
+            label = kind.__name__
+            sent.clear()
+            creates.clear()
+            refusing.clear()
+            refusing.add(OLD)
+            refusal[0], created[0] = kind, f"!once-{label}:ag2.space"
+            m._GATEWAY_OWNER_DM_HINT = OLD
+            m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+            for n in range(3):
+                write_task(tasks, f"task-row-{label}-{n}")
+                scan_for_a_minute(f"task-row-{label}-{n}")
+            once = created[0]
+            first = sent[:sent.index(once)] if once in sent else sent
+            check(creates == [once], f"{label}: three reviews create exactly one new room ({creates})")
+            check(sent[len(first):] == [once] * 6 and OLD not in sent[len(first):],
+                  f"{label}: the second and third reviews reuse it, never the refused hint ({sent})")
+            check(all(record_of(f"task-row-{label}-{n}").get("dm_room_id") == once for n in range(3)),
+                  f"{label}: all three reviews are open in that one room")
+        m._GATEWAY_OWNER_DM_HINT = "!moved:ag2.space"
+        sent.clear()
+        creates.clear()
+        write_task(tasks, "task-moved")
+        scan_for_a_minute("task-moved")
+        check(sent == ["!moved:ag2.space"] * 2 and not creates,
+              f"a hint that moves to another private room is used again ({sent})")
+        m._GATEWAY_OWNER_DM_HINT = OLD
+        sent.clear()
+        write_task(tasks, "task-back")
+        scan_for_a_minute("task-back")
+        check(sent[:1] == [OLD], f"and the earlier refusal has expired with that change ({sent[:1]})")
+
+        # --- the replacement fails once for another reason (HTTP 500) with the stale hint still set:
+        # the next scan keeps the replacement, never the hint, and no further room is created
+        flaky, failed = "!flaky:ag2.space", []
+        sent.clear()
+        creates.clear()
+        refusing.clear()
+        refusing.add(OLD)
+        refusal[0], created[0] = upgraded, flaky
+        m._GATEWAY_OWNER_DM_HINT = OLD
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+
+        def fails_once(method, path, payload=None, timeout=35):
+            if payload.get("op") == "message" and payload["room_id"] == flaky and not failed:
+                failed.append(1)
+                sent.append(flaky)
+                raise urllib.error.HTTPError("https://gw/v1/room", 500, "Server Error", {},
+                                             io.BytesIO(b"{}"))
+            return fake_req(method, path, payload, timeout)
+
+        m._req = fails_once
+        write_task(tasks, "task-transient")
+        got = scan_for_a_minute("task-transient")
+        m._req = fake_req
+        check(failed == [1] and any(b is None for b, _ in got), "the replacement failed once (HTTP 500)")
+        check(sent == [OLD, flaky, flaky, flaky] and creates == [flaky],
+              f"the next scan resends to the same replacement, not the hint or a new room ({sent}, {creates})")
+        check(got[-1][0] == "[no-send]" and record_of("task-transient").get("dm_room_id") == flaky,
+              "and the review settles there")
+
+        # --- the remembered refusals stay bounded
+        many = [f"!r{n}:ag2.space" for n in range(12)]
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": "!last:ag2.space",
+                                                    "private": True, "refused": many,
+                                                    "refused_hint": OLD}))
+        m._forget_review_room()
+        kept = json.loads(m._WITHHELD_DM_CACHE.read_text()).get("refused")
+        check(len(kept) == 8 and kept[-1] == "!last:ag2.space",
+              f"at most 8 refused rooms are kept, newest last ({len(kept)})")
         m._GATEWAY_OWNER_DM_HINT = ""
     finally:
         for n, v in saved.items():

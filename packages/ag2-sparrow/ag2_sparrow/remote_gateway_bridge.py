@@ -807,16 +807,36 @@ def _owner_dm_is_private(room: str, owner: str) -> "bool | None":
     return bool(members) and members <= {agent, owner}
 
 
-def _owner_review_dm(owner: str, avoid: str = "") -> str:
-    """The owner's private review room; never `avoid`, a room that just refused the review."""
-    if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT != avoid
-            and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True):
-        _atomic_private_json(_WITHHELD_DM_CACHE,
-                             {"owner": owner, "room_id": _GATEWAY_OWNER_DM_HINT, "private": True})
-        return _GATEWAY_OWNER_DM_HINT
+_REFUSED_REVIEW_ROOMS_KEPT = 8
+
+
+def _refused_review_rooms(cached: dict) -> list:
+    """Rooms that refused a review send; they expire when the owner-DM hint moves to another room."""
+    rooms = cached.get("refused")
+    hint = _GATEWAY_OWNER_DM_HINT
+    if not isinstance(rooms, list) or (hint and hint != cached.get("refused_hint", hint)):
+        return []
+    return [r for r in rooms if isinstance(r, str)][-_REFUSED_REVIEW_ROOMS_KEPT:]
+
+
+def _cache_review_room(owner: str, room: str, cached: dict) -> None:
+    data = {"owner": owner, "room_id": room, "private": True}
+    refused = _refused_review_rooms(cached)
+    if refused:
+        data.update(refused=refused, refused_hint=_GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", ""))
+    _atomic_private_json(_WITHHELD_DM_CACHE, data)
+
+
+def _owner_review_dm(owner: str) -> str:
+    """The owner's private review room, never one that refused a review send."""
     cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+    refused = set(_refused_review_rooms(cached))
+    if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
+            and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True):
+        _cache_review_room(owner, _GATEWAY_OWNER_DM_HINT, cached)
+        return _GATEWAY_OWNER_DM_HINT
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
-    if cached.get("owner") == owner and room and room != avoid and cached.get("private") is True:
+    if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
         return room  # an unmarked cache predates the membership check and may name a shared room
     answer = _req("POST", "/v1/room", {
         "op": "create", "invite": [owner], "is_direct": True,
@@ -824,17 +844,23 @@ def _owner_review_dm(owner: str, avoid: str = "") -> str:
         "topic": "Owner-only review of results withheld from shared rooms.",
     }, timeout=_ROOM_POST_TIMEOUT_S)
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
-    if not room or room == avoid:
+    if not room or room in refused:
         raise RuntimeError("gateway did not return a new private review room")
-    _atomic_private_json(_WITHHELD_DM_CACHE, {"owner": owner, "room_id": room, "private": True})
+    _cache_review_room(owner, room, cached)
     return room
 
 
 def _forget_review_room() -> None:
-    """Unmark the cached review room as private, so the next review opens a new one."""
+    """Record the cached review room as refused and unmark it, so the next review opens a new one;
+    the cache names the room every review send used, hint or not."""
     cached = _read_private_json(_WITHHELD_DM_CACHE)
-    if cached and cached.get("private") is True:
-        _atomic_private_json(_WITHHELD_DM_CACHE, {**cached, "private": False})
+    if not cached:
+        return
+    room = str(cached.get("room_id") or "")
+    refused = [r for r in _refused_review_rooms(cached) if r != room] + ([room] if room else [])
+    _atomic_private_json(_WITHHELD_DM_CACHE, {
+        **cached, "private": False, "refused": refused[-_REFUSED_REVIEW_ROOMS_KEPT:],
+        "refused_hint": _GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", "")})
 
 
 def _review_room_upgraded(exc: BaseException) -> bool:
@@ -850,10 +876,8 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
     why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
            else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
-        # The cache names the room every review send used, hint or not.
-        refusing = str((_read_private_json(_WITHHELD_DM_CACHE) or {}).get("room_id") or "")
         _forget_review_room()
-        if _route_withheld_review(artifact, avoid=refusing):
+        if _route_withheld_review(artifact):
             _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
@@ -923,7 +947,7 @@ def _review_buttons(review_id: str) -> dict:
     }
 
 
-def _route_withheld_review(path: Path, avoid: str = "") -> bool:
+def _route_withheld_review(path: Path) -> bool:
     record = _read_review_json(path)
     if not record:
         return False
@@ -933,7 +957,7 @@ def _route_withheld_review(path: Path, avoid: str = "") -> bool:
     owner = _gateway_owner()
     if not owner:
         raise RuntimeError("gateway returned no registered owner")
-    room = _owner_review_dm(owner, avoid)
+    room = _owner_review_dm(owner)
     answer = None
     messages = _review_messages(record)
     for index, message in enumerate(messages, 1):
