@@ -8390,20 +8390,31 @@ def _attachment_refusal(reason: str) -> str:
     return reason if reason == "path not allowlisted" else f"read failed: {reason}"
 
 
-def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
+# The room-scoped upload's thread target, echoed in the answer of a gateway that posted the
+# file in that thread; one that predates the field ignores it and posts at the top level.
+MEDIA_THREAD_FIELD = "thread_root"
+
+
+def _upload_attachment(room: str, path_str: str, thread_root: "str | None" = None) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
-    media endpoint. Returns (ok, reason)."""
+    media endpoint, inside `thread_root` when one is given. Returns (ok, reason)."""
     name, content_b64, reason = _read_attachment(path_str)
     if reason:
         return False, reason
     safe_room = urllib.parse.quote(room, safe="")
+    payload = {"filename": name, "content_b64": content_b64}
+    if thread_root:
+        payload[MEDIA_THREAD_FIELD] = thread_root
     try:
-        _req("POST", f"/v1/rooms/{safe_room}/media",
-             {"filename": name, "content_b64": content_b64}, timeout=_UPLOAD_TIMEOUT_S)
+        answer = _req("POST", f"/v1/rooms/{safe_room}/media", payload, timeout=_UPLOAD_TIMEOUT_S)
     except urllib.error.HTTPError as e:
         return False, f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:
         return False, f"network error: {e}"
+    if thread_root and not (isinstance(answer, dict) and answer.get(MEDIA_THREAD_FIELD)):
+        _log_backoff(("upload-unthreaded",),
+                     f"attachment posted at the top level of {room}, not in its reply's thread: "
+                     "the gateway did not place it there")
     return True, ""
 
 
@@ -8706,11 +8717,13 @@ def _proactive_attachments(body: str) -> "list[str]":
     return [a.value for a in parsed.actions if a.kind == "attach"]
 
 
-def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> None:
-    """Upload a delivered proactive message's files to its room. The text is already sent,
-    so a refusal cannot go in-band: each outcome is logged, a refused file loudly."""
+def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner",
+                                  thread_root: "str | None" = None) -> None:
+    """Upload a delivered proactive message's files to its room, in the thread it was posted in.
+    The text is already sent, so a refusal cannot go in-band: each outcome is logged, a refused
+    file loudly."""
     for fp in attaches:
-        ok, reason = _upload_attachment(room, fp)
+        ok, reason = _upload_attachment(room, fp, thread_root)
         shown = team_result_guard.attachment_notice_name(fp, tier)
         if ok:
             _log(f"attached {shown} to proactive {name} in {room}")
@@ -8830,6 +8843,15 @@ def _payload_room(payload) -> "str | None":
         return None
 
 
+def _payload_thread_root(payload) -> "str | None":
+    """The thread a stored proactive payload is sent in; None for the top level."""
+    try:
+        root = json.loads(payload or "{}").get("thread_root")
+    except (ValueError, AttributeError):
+        return None
+    return root if isinstance(root, str) and root else None
+
+
 def _proactive_item_id(stem: str, body: str, attachments=()) -> str:
     return proactive_item_id(stem, body, attachments, admit=is_path_sendable, max_bytes=MAX_MEDIA_BYTES)
 
@@ -8853,10 +8875,9 @@ def _record_proactive_receipt(item_id: str, event_id: str) -> None:
         raise OSError(f"proactive receipt for {item_id} not recorded")
 
 
-def _about_task_headers(tid: str) -> dict:
-    """The routing headers of the task a proactive message is about; {} when it cannot be read.
+def _routing_headers(path: "Path | None") -> dict:
+    """A task file's routing headers; {} when it cannot be read.
     The trusted scan applies only to a file this gateway wrote and declared task-mid."""
-    path = find_archived_task(TASKS_DIR, tid)
     if path is None:
         return {}
     try:
@@ -8867,6 +8888,11 @@ def _about_task_headers(tid: str) -> dict:
     if strict.get("task_layout") == "mid":
         return local_task_protocol.parse_task_headers_trusted(text).headers
     return strict
+
+
+def _about_task_headers(tid: str) -> dict:
+    """The routing headers of the task a proactive message is about; {} when it cannot be read."""
+    return _routing_headers(find_archived_task(TASKS_DIR, tid))
 
 
 def _task_thread_root(headers: dict, room: str) -> "str | None":
@@ -8880,6 +8906,15 @@ def _task_thread_root(headers: dict, room: str) -> "str | None":
         return root if _EVENT_ID_RE.fullmatch(root) else None
     source = headers.get("source_message_id") or ""
     return source if _EVENT_ID_RE.fullmatch(source) else None
+
+
+def _result_thread_root(tid: str, room: str, thread_ask: bool) -> "str | None":
+    """The thread the broker answers a task in, for the files uploaded ahead of the answer: the
+    ask's own thread, or one rooted on the ask when the result opens it. None is the top level."""
+    headers = _routing_headers(find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid))
+    if not (headers.get("thread_root") or thread_ask):
+        return None
+    return _task_thread_root(headers, room)
 
 
 def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
@@ -9299,7 +9334,8 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _ENGINE_COUNTS["core_confirmed"] += 1
             _log(f"delivered proactive {f.name} to {room} ({item.get('provider_ref')})")
             # Only after this pass's own send: a resend never repeats an upload.
-            _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier,
+                                          _payload_thread_root(item.get("payload")))
         else:
             _log(f"proactive {f.name} was already delivered to {room} "
                  f"({item.get('provider_ref') or 'receipt recorded'}) — archived, not sent again")
@@ -10850,6 +10886,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # re-stitch the marker the parser stripped so the server still
         out_body = f"[channel: {redirect.value}]\n{out_body}"
     attaches = [a.value for a in parsed.actions if a.kind == "attach"]
+    # A redirected answer leaves the asking room, so it never asks for a thread there.
+    thread_ask = redirect is None and any(a.kind == "thread-ask" for a in parsed.actions)
     # Resolved before the uploads: a Signal task posts its media under the
     # DELIVERY id, and an unreadable ledger must defer rather than guess.
     _delivery = _delivery_tid(tid)
@@ -10873,6 +10911,9 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 tier = team_result_guard.resolve_access_tier(task_file)
                 confine_root = _team_task_media_root(tid, tier)
         room = _load_task_rooms().get(tid, "")
+        # A Signal task's upload is threaded by its lease; a redirected answer leaves this room.
+        reply_thread = (None if task_media or redirect is not None
+                        else _result_thread_root(tid, room, thread_ask))
         sent = 0
         deferred = False
         for ordinal, fp in enumerate(attaches):
@@ -10885,7 +10926,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 status, reason = _upload_task_attachment(
                     _wire, ordinal, fp, confine_root=confine_root)
             else:
-                ok, reason = (_upload_attachment(room, fp) if room
+                ok, reason = (_upload_attachment(room, fp, reply_thread) if room
                               else (False, "origin room unknown"))
                 status = "ok" if ok else "note"
             if status == "defer":
@@ -10907,8 +10948,6 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             return changed
         if not out_body.strip() and sent:
             out_body = "(file attached)"
-    # A redirected answer leaves the asking room, so it never asks for a thread there.
-    thread_ask = redirect is None and any(a.kind == "thread-ask" for a in parsed.actions)
     delivered = _deliver_result_payload(tid, _wire, out_body, result_file=rfile,
                                         generation=generation, thread_ask=thread_ask,
                                         dm_only=_dm_only(parsed))
