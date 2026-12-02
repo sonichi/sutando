@@ -342,6 +342,16 @@ class NotOwner(Intercept):
         done = sci.intercept(self.file, self.ws, self.results, REPO, run=run, log=lambda m: None)
         return out.read_text().rstrip("\n") if done else None
 
+    def test_no_hold_or_another_holder_means_no_line_here(self):
+        from unittest import mock
+        import task_delegation
+        with mock.patch.object(task_delegation, "_write", side_effect=OSError("read-only")):
+            self.assertIsNone(self.ask("what model are you using?"))
+        with mock.patch.object(task_delegation, "acquire", return_value=None):
+            self.assertEqual(sci.intercept(self.file, self.ws, self.results, REPO, run=None, log=lambda m: None), sci.HELD)
+        self.assertFalse((self.results / "task-abc.txt").exists())
+        self.assertEqual(self.calls, [], "nothing read or said while it is not this run's")
+
     def test_team_asking_which_model_is_told_its_name_only(self):
         for words, line in (("what model are you using?", "I'm running on Sonnet (1M context)."),
                             ("你在用什么模型", "我现在用的模型是 Sonnet (1M context)。"),

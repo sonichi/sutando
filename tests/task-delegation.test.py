@@ -146,6 +146,26 @@ class Marker(unittest.TestCase):
         m.marker_path(ws, "task-x").write_text("not json")
         self.assertFalse(m.release(ws, "task-x", token))
 
+    def test_acquire_refuses_a_bad_ttl_and_release_without_a_store_is_false(self):
+        with self.assertRaises(ValueError):
+            m.acquire(self.ws, "task-x", 0)
+        self.assertFalse((self.ws / "state" / "task-delegations").exists())
+        self.assertFalse(m.release(self.ws, "task-x", 1.0))
+        self.assertFalse(m.clear(self.ws, "task-x"))
+        self.assertFalse((self.ws / "state").exists(), "releasing nothing creates no store")
+
+    def test_without_flock_the_writers_still_work(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("task_delegation_noflock", REPO / "src" / "task_delegation.py")
+        bare = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"fcntl": None}):
+            spec.loader.exec_module(bare)
+        self.assertIsNone(bare.fcntl)
+        self.task_file("task-x")
+        token = bare.acquire(self.ws, "task-x", 60)
+        self.assertIsNone(bare.acquire(self.ws, "task-x", 60))
+        self.assertTrue(bare.release(self.ws, "task-x", token))
+
     def test_two_acquirers_racing_on_one_task_get_one_token(self):
         # A pauses right after its "is anyone holding it" check; B must not get past its own check meanwhile.
         import threading
