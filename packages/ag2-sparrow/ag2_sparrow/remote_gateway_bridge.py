@@ -7326,8 +7326,8 @@ RESERVE_CLEANED = "reserve_cleaned"
 RESERVE_INTAKE_OWNER = "reserve_intake_owner"
 # 2: the copy is redacted, and the envelope's `cleaned` lists what was found.
 _RESERVE_FORMAT = 2
-# Written by the owner-aware saver: only an envelope of this format may carry a verified intake owner.
-_RESERVE_OWNER_FORMAT = 3
+# Set only by the owner-aware saver; earlier readers ignore it, so a rollback still reads every copy.
+_RESERVE_OWNER_FLAG = "owner_verified"
 # What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
 QUESTION_REDACTED = "room_question_redacted"
 
@@ -7388,13 +7388,11 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
         path.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(path):
             return kept()
-        body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
-        if intake_owner:
-            body[RESERVE_INTAKE_OWNER] = intake_owner
+        body, cleaned = _reserve_body(wire_tid, task, intake_owner)
         digest = _digest(body)
-        text = json.dumps({"format": _RESERVE_OWNER_FORMAT, "owner": {"task": wire_tid, "candidate_run": run,
-                                                                     "lease": lease},
-                           "sha256": digest, "cleaned": cleaned, "task": body}, sort_keys=True)
+        text = json.dumps({"format": _RESERVE_FORMAT, "owner": {"task": wire_tid, "candidate_run": run, "lease": lease},
+                           "sha256": digest, "cleaned": cleaned, "task": body,
+                           **({_RESERVE_OWNER_FLAG: True} if intake_owner else {})}, sort_keys=True)
         if task_attempts.write_if_absent(path, text, mode=0o600) is None:
             return kept()
     except (OSError, ValueError, _ReserveLost) as e:
@@ -7402,6 +7400,14 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
                      f"({diagnostics.describe(e)})")
         return None
     return {"id": rid, "run": run, "lease": lease, "sha256": digest}
+
+
+def _reserve_body(wire_tid: str, task: dict, intake_owner: str = "") -> "tuple[dict, list]":
+    """The body a held serve's copy is saved with, and its redaction record; nothing is written."""
+    body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
+    if intake_owner:
+        body[RESERVE_INTAKE_OWNER] = intake_owner
+    return body, cleaned
 
 
 def _digest(body: dict) -> str:
@@ -7432,11 +7438,11 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
         if (not isinstance(body, dict) or env.get("owner") != owner or env.get("sha256") != ref.get("sha256")
                 or _digest(body) != ref.get("sha256")):
             raise _ReserveLost("the saved serve is not the one its reference names")
-        verified = ref["id"].startswith("v2-") and env.get("format") == _RESERVE_OWNER_FORMAT
+        verified = ref["id"].startswith("v2-") and env.get(_RESERVE_OWNER_FLAG) is True
         body = {k: v for k, v in body.items()
                 if k != RESERVE_CLEANED and (verified or k != RESERVE_INTAKE_OWNER)}  # older: owner unknown
         if ref["id"].startswith("v2-"):
-            if env.get("format") not in (_RESERVE_FORMAT, _RESERVE_OWNER_FORMAT) or not isinstance(env.get("cleaned"), list):
+            if env.get("format") != _RESERVE_FORMAT or not isinstance(env.get("cleaned"), list):
                 raise _ReserveLost("a redacted serve's copy without its redaction record")
             body[RESERVE_CLEANED] = env["cleaned"]
         return body
@@ -7461,19 +7467,25 @@ def _drop_reserve(wire_tid: str, ref) -> None:
 
 
 def _same_held_copy(t, pending: dict, lease: "str | None", task: dict, intake_owner: str = "") -> bool:
-    """Whether the held serve's saved copy is this serve's, made again when it is gone. A v1- copy an
-    earlier bridge saved is kept while it reads as this serve's; a lost one is replaced redacted."""
+    """Whether the held serve's saved copy is this serve's, rebuilt when it is lost or damaged: under
+    its reference only when the rebuild reproduces it exactly, else re-pointed with no owner (held)."""
     ref, run = pending["reserve"], pending["run"]
-    if not (isinstance(ref, dict) and str(ref.get("id", "")).startswith("v1-")):
-        return _save_reserve(t.wire, run, lease, task, intake_owner=intake_owner) == ref
     try:
         _read_reserve(t.wire, ref, run, lease)
         return True
     except _ReserveLost:
-        new = _save_reserve(t.wire, run, lease, task)  # the original owner is unknown: held
-        return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
+        pass
     except OSError:
         return False
+    rid = _reserve_id(t.wire, run, lease)
+    if isinstance(ref, dict) and ref.get("id") == rid:
+        for owner in dict.fromkeys([intake_owner, ""]):  # the legacy copy recorded no owner
+            if _digest(_reserve_body(t.wire, task, owner)[0]) == ref.get("sha256"):
+                _unlink_reserve(_reserve_dir() / f"{rid}.json")  # a damaged copy under its name
+                return _save_reserve(t.wire, run, lease, task, intake_owner=owner) == ref
+    _unlink_reserve(_reserve_dir() / f"{rid}.json")
+    new = _save_reserve(t.wire, run, lease, task)  # the original owner cannot be shown: held
+    return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
 
 
 def _hold_reserve(t, first: str, task: dict, lease: "str | None",
