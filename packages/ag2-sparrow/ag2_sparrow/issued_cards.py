@@ -235,6 +235,14 @@ def successor(workspace: Path, event_id: str, *, now: Optional[float] = None) ->
     return (at, entry) if entry is not None and isinstance(cards.get(at), dict) else None
 
 
+def known(workspace: Path, event_id: str, *, now: Optional[float] = None) -> bool:
+    """Whether the ledger holds any record of `event_id` as a card this agent posted: live, past its time but
+    still kept, or retired and not yet forgotten."""
+    path, event = ledger_path(workspace), str(event_id or "")
+    return bool(event) and (isinstance(_read(path).get(event), dict)
+                            or event in _retired(path, time.time() if now is None else now))
+
+
 def issued(workspace: Path, event_id: str, room: str = "", *, now: Optional[float] = None) -> bool:
     """Whether this agent's ledger knows `event_id` as a card it posted, in `room` when one is given: live,
     or retired and not yet forgotten. A record that names no room vouches for none; an id it does not know
