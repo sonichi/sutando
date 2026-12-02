@@ -128,7 +128,7 @@ class AddBase(suite.SelfRunBase):
     def add(self, **kw):
         kw.setdefault("source_message_id", "$add")
         menus = [i for i, c in enumerate(self.fake.cards()) if c["id"] == acc.CARD_ID]
-        return self.tap("Add another account", event=f"$card{menus[-1] + 1}", **kw)
+        return self.tap("Add account", event=f"$card{menus[-1] + 1}", **kw)
 
     def code_card(self):
         calls = [i for i, c in enumerate(self.fake.calls) if c[1]["extra_content"][ac.CARD_KEY]["id"] == acc.ADD_CARD_ID]

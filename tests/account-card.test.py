@@ -3,13 +3,13 @@
 
 - The card names the core's account masked: a Codex core's from codex_account, a Claude core's from
   `claude auth status --json`. A Codex core's card has a "Use" button per other account in the
-  desktop's store and always "Add another account"; a Claude core's has only the latter, unless the desktop's
+  desktop's store and always "Add account"; a Claude core's has only the latter, unless the desktop's
   marker in the core's Claude folder says it switches the core (ag2space-cinny-desktop#1348): then the
   desktop's saved Claude accounts are listed, a "Use" pick leaves a `"target":"core"` request there, and a
   detached `await-core` tells the desktop's answer, or withdraws a request left unclaimed for 90 s.
 - `post` saves the signed-in Codex account in the store in the desktop's format and key rule
   (16 hex of sha256(account id)), folder 0700 and file 0600.
-- Only the owner's tap in the DM on a card this agent posted acts. "Add another account" points to
+- Only the owner's tap in the DM on a card this agent posted acts. "Add account" points to
   Settings and starts nothing. "Use" starts the detached switch for a key that card offered and the
   store still holds; the account already in use, a second switch under way, or a Claude core start
   nothing.
@@ -340,7 +340,7 @@ class CodexCard(Base):
         self.assertIn("alice@example.com", card["text"])
         self.assertNotIn("(plus)", json.dumps(card))  # the full email, never a plan
         labels = [b["reply"] for b in picks(card)]
-        self.assertEqual(labels, ["Use bob@work.io", "Use carol@example.org", "Add another account", "Add an API key"])
+        self.assertEqual(labels, ["Use bob@work.io", "Use carol@example.org", "Add account", "Add API key"])
         self.assertEqual([b["command"] for b in picks(card)],
                          [f"card:account:core:{key_of('acct-b')}", f"card:account:core:{key_of('acct-c')}",
                           "card:account:core:add", "card:account:core:apikey-add"])
@@ -363,7 +363,7 @@ class CodexCard(Base):
         self.assertEqual(json.loads(path.read_text()), {"label": "alice@example.com", "auth": A})
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o700)
-        self.assertEqual([b["reply"] for b in picks(self.fake.cards()[0])], ["Add another account", "Add an API key"])
+        self.assertEqual([b["reply"] for b in picks(self.fake.cards()[0])], ["Add account", "Add API key"])
         self.assertIn("No other account is saved", self.fake.cards()[0]["text"])
 
     def test_an_api_key_sign_in_is_named_and_not_saved(self):
@@ -381,7 +381,8 @@ class CodexCard(Base):
         self.assertEqual(self.fake.calls[0][3], DM)
         card = self.fake.cards()[0]
         self.assertIsNone(ac.problem(card))
-        self.assertTrue(card["text"].startswith(lead + " I'm using alice@example.com"))
+        self.assertTrue(card["text"].startswith(lead))
+        self.assertNotIn("I'm using", card["text"], "the lead stands in for it; the Account row names the account")
         self.assertNotIn("Settings", card["note"])
         self.assertNotIn("Retry", [b["label"] for b in card.get("buttons", [])])
         # The desktop draws the core's own account controls (saved accounts, Add account…) in it.
@@ -402,7 +403,7 @@ class CodexCard(Base):
         self.assertIsNone(ac.problem(self.fake.cards()[-1]))
         self.assertNotIn("Retry", [b["label"] for b in self.fake.cards()[-1].get("buttons", [])])
         self.assertTrue(self.fake.calls[0][1]["body"].startswith(lead))
-        self.assertEqual(picks(card)[-1]["reply"], "Add an API key")
+        self.assertEqual(picks(card)[-1]["reply"], "Add API key")
 
     def test_the_quota_card_says_the_limit_alone_never_that_the_core_is_not_signed_in(self):
         # 2026-11-25: at the limit the card read "... The core (Claude Code) is not signed in." over the account it
@@ -458,16 +459,16 @@ class CodexCard(Base):
             card = self.fake.cards()[-1]
             self.assertEqual(rc, 0, extra)
             self.assertIsNone(ac.problem(card))
-            add = [b for b in card["buttons"] if b["label"] == "Add another account"]
+            add = [b for b in card["buttons"] if b["label"] == "Add account"]
             self.assertEqual([(b["kind"], b["reply"], b["command"]) for b in add],
-                             [("reply", "Add another account", "card:account:core:add")], extra)
+                             [("reply", "Add account", "card:account:core:add")], extra)
             # Same words and command as the menu's item, so the tap is one the card's record offers.
-            self.assertEqual(issued_cards.offered(card)["Add another account"], "card:account:core:add")
+            self.assertEqual(issued_cards.offered(card)["Add account"], "card:account:core:add")
             self.assertNotIn("Use ", " ".join(b["label"] for b in card["buttons"]))
         self.RUNTIME = "claude"
         rc, _ = self.run_(["post", "--room", DM, "--retry", "--lead", "At the limit."])
         self.assertEqual([b["label"] for b in self.fake.cards()[-1]["buttons"]],
-                         ["Retry", "Add another account", "Add an API key"])
+                         ["Retry", "Add account", "Add API key"])
 
     def test_the_quota_notice_with_no_owner_dm_posts_nothing(self):
         self.signed_in(A)
@@ -498,7 +499,7 @@ class CodexCard(Base):
         card = self.fake.cards()[0]
         self.assertTrue(card["text"].startswith(acc.SIGNED_OUT + " Pick an account"), card["text"])
         self.assertNotIn("signed in as", card["text"])
-        self.assertEqual([b["reply"] for b in picks(card)], ["Use bob@work.io", "Add another account", "Add an API key"])
+        self.assertEqual([b["reply"] for b in picks(card)], ["Use bob@work.io", "Add account", "Add API key"])
         self.assertEqual(self.fake.calls[0][3], DM)
 
     def test_a_lead_replaces_the_signed_out_line_and_owner_dm_is_the_default_dm(self):
@@ -529,7 +530,7 @@ class ClaudeCard(Base):
         card = self.fake.cards()[0]
         self.assertIn("I'm using susan@example.com", card["text"])
         self.assertNotIn("(max)", card["text"])  # the email alone, never the plan
-        self.assertEqual([b["reply"] for b in picks(card)], ["Add another account", "Add an API key"])
+        self.assertEqual([b["reply"] for b in picks(card)], ["Add account", "Add API key"])
         self.assertFalse(self.store.exists())
 
     def test_a_replayed_answer_to_an_older_message_keeps_the_newer_cards_buttons(self):
@@ -1055,7 +1056,7 @@ class Taps(Base):
         self.use_b = "Use bob@work.io"
 
     def test_add_points_to_settings_and_starts_nothing(self):
-        rc, out = self.tap("Add another account")
+        rc, out = self.tap("Add account")
         self.assertEqual((rc, out["status"]), (0, "say"))
         self.assertIn("Settings → Connections", out["say"])
         self.assertIn("never in this chat", out["say"])
@@ -1071,7 +1072,7 @@ class Taps(Base):
 
     def test_add_answers_each_tap_once_however_often_it_is_retried(self):
         for msg in ("$tap1", "$tap1", "$tap2"):
-            self.tap("Add another account", source_message_id=msg)
+            self.tap("Add account", source_message_id=msg)
         ops = [c[2] for c in self.fake.calls[1:]]
         self.assertEqual((ops[0] == ops[1], ops[1] == ops[2]), (True, False))
 
@@ -1305,7 +1306,7 @@ class RemoteTaps(Base):
         self.assertEqual(self.audited(), [])
 
     def test_add_says_it_needs_the_computer_that_runs_the_core(self):
-        rc, out = self.tap("Add another account")
+        rc, out = self.tap("Add account")
         self.assertIn("needs the computer that runs the core", out["say"])
         self.assertEqual(self.launch.calls, [])
 
@@ -1396,7 +1397,7 @@ class ChoiceRows(Base):
     def assert_shape(self, card: dict, who: str, on: str) -> None:
         self.assertEqual(card["v"], 1, "menus in rows are v1 for every client that draws cards")
         self.assertEqual(self.rows(card), [("Account", who, ["menu"]), ("Runs on", on, ["menu"])])
-        adds = ["Add another account", "Add an API key"]
+        adds = ["Add account", "Add API key"]
         self.assertEqual([b["label"] for b in card["buttons"]], adds, "saved accounts are menu items only")
         self.assertEqual(card["account_controls"]["core"], True, "the desktop's marker stays")
 
@@ -1424,7 +1425,7 @@ class ChoiceRows(Base):
                           "Add account…", "Add API key…"])
         self.assertEqual([i["reply"] for i in account_menu(card)],
                          ["In use: alice@example.com", "Use bob@work.io", "Use carol@example.org",
-                          "Use dave@example.com", "Add another account", "Add an API key"])
+                          "Use dave@example.com", "Add account", "Add API key"])
         self.assertNotIn("not listed", card["text"])
 
     def test_the_menu_holds_eight_items_and_says_how_many_are_left_out(self):
@@ -1511,7 +1512,7 @@ class ChoiceRows(Base):
         self.assertEqual((rc, seen[0][0], seen[0][2]["core"]), (0, self.ws, CORE))
         # Then "Use" and "Add" act as before.
         self.assertEqual(self.tap("Use bob@work.io", source_message_id="$t3")[1]["status"], "started")
-        self.assertEqual(self.tap("Add another account", source_message_id="$t4")[1]["status"], "say")
+        self.assertEqual(self.tap("Add account", source_message_id="$t4")[1]["status"], "say")
         self.assertEqual(self.launch.calls[0][0][self.launch.calls[0][0].index("--key") + 1], key_of("acct-b"))
 
     def run_tap_raw(self, label):
@@ -1575,7 +1576,7 @@ class Switch(Base):
         self.assertEqual((rc, out["outcome"]), (1, "error"))
         self.assertEqual(out["say"], "Couldn't switch to bob@work.io: another Codex on this computer is signed in "
                                      "with that account, and two copies of one sign-in end each other when either "
-                                     "refreshes. Sign in to it here with \"Add another account\" instead. Nothing changed.")
+                                     "refreshes. Sign in to it here with \"Add account\" instead. Nothing changed.")
         self.assertEqual((self.live(), self.restarts), (A, []), "nothing written, no restart")
 
     def test_an_agent_sharing_the_cores_own_login_file_is_not_another_holder(self):
@@ -2132,7 +2133,8 @@ class SelfRunClaude(SelfRunBase):
         forget = rows[2]["actions"][0]["items"]
         self.assertEqual(rows[2]["title"], "Saved")
         self.assertEqual([(i["label"], bool(i.get("confirm"))) for i in forget], [("Forget alice@example.com · Acme", True)])
-        self.assertIn("sessions move to it on their next request, with no restart", card["text"])
+        self.assertEqual(card["text"], "I'm using bob@work.io.")
+        self.assertEqual(card["note"], "Never send sign-in codes or tokens here.")
         shown = json.dumps([card["text"], [i["label"] for i in menu + forget], [r.get("subtitle") for r in rows]])
         for ident in ("11111111", "22222222", "33333333", "44444444", "org "):
             self.assertNotIn(ident, shown)
@@ -2141,8 +2143,7 @@ class SelfRunClaude(SelfRunBase):
         self.both_saved()
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertEqual((rc, out["status"]), (0, "done"))
-        self.assertEqual(out["say"], "Switched to alice@example.com · Acme. Sessions move on their next request, "
-                                     "within about a minute.")
+        self.assertEqual(out["say"], "Switched to alice@example.com · Acme. Sessions follow on their next request.")
         self.assertNotIn("restart", out["say"].lower())
         self.assertEqual(self.live_oauth(), OAUTH_A)
         self.assertEqual(json.loads(self.item(self.service))["mcpOAuth"], MCP["mcpOAuth"])  # the rest kept
@@ -2231,6 +2232,20 @@ class SelfRunClaude(SelfRunBase):
     def test_labels_never_show_an_id(self):
         self.assertEqual(acc.signins.label_of(ACCT_B), "bob@work.io")
         self.assertEqual(acc.signins.label_of({"accountUuid": "u", "organizationUuid": "o"}), "Claude account")
+
+    def test_a_personal_organisation_is_not_named_twice(self):
+        personal = dict(ACCT_B, organizationName="bob@work.io's Organization")
+        self.assertEqual(acc.signins.label_of(personal), "bob@work.io")
+        # An entry saved before reads the same: the label comes from the identity kept.
+        self.both_saved()
+        index = self.ws / "state" / "claude-signins.json"
+        data = json.loads(index.read_text())
+        for entry in data["accounts"].values():
+            if entry["account"]["emailAddress"] == "bob@work.io":
+                entry.update(account=personal, label="bob@work.io · bob@work.io's Organization")
+        index.write_text(json.dumps(data))
+        self.assertEqual(sorted(s["label"] for s in acc.signins.saved(self.ws, self.cdir)),
+                         ["alice@example.com · Acme", "bob@work.io"])
 
     def test_the_in_use_line_and_row_name_the_organisation(self):
         self.post()
@@ -2555,8 +2570,8 @@ class SelfRunClaudeProof(SelfRunBase):
         move.write_text("import x\n\ndef adopts(folder):\n    return True\n")
         with mock.patch.object(acc, "MOVE_SCRIPT", move):
             rc, out = self.use("Use bob@work.io", "$t5")
-        self.assertEqual(out["say"], "Switched to bob@work.io. Sessions move on their next request, within about a "
-                                     "minute." + acc.WORKERS_FOLLOW)
+        self.assertEqual(out["say"], "Switched to bob@work.io. Sessions follow on their next request. Workers on "
+                                     "this sign-in follow too.")
         self.assertEqual([c[0][-1] for c in self.launch.calls], ["follow"])
 
 
@@ -2597,8 +2612,8 @@ class SelfRunClaudeHolds(SelfRunBase):
                 raise OSError("directory sync failed")
         with mock.patch.object(local_record, "write_text_whole", renamed_then_failed):
             ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
-        self.assertEqual((ok, words), (True, "Switched to alice@example.com · Acme. Sessions move on their next "
-                                             "request, within about a minute."))
+        self.assertEqual((ok, words), (True, "Switched to alice@example.com · Acme. Sessions follow on their next "
+                                             "request."))
         self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_A, ACCT_A))  # both stores agree
 
     def test_a_settings_write_that_left_something_else_is_put_back_and_said(self):

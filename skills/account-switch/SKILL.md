@@ -51,7 +51,7 @@ a new key with "Add API key…".
   A file an earlier engine filed under the workspace id alone is read too and listed once under the
   account's current key. A button made before then never switches (that file was shared by everyone in
   the workspace, so it may hold another person now): it asks for a fresh card.
-- **Add another account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
+- **Add account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
   Anywhere else it answers with where to sign in: Settings → Connections → the Sutando (on this
   computer) row → "Switch account". The app's sign-in terminal shows the link and takes the code in its
   own box. Then the owner asks for the card again.
@@ -77,8 +77,7 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   (written whole). A failure puts the previous item back; a settings write that failed is read back
   first: the switch is told as made only when the new identity is in place and the Keychain item reads
   back as the new sign-in (by fingerprint); otherwise both stores are put back and read back, and the
-  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions move on their next request, within about a
-  minute." Running sessions re-read the item within about 30 s; the core is not restarted.
+  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions follow on their next request." Running sessions re-read the item within about 30 s; the core is not restarted.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists
