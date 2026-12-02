@@ -50,6 +50,7 @@ def write_task(tasks, tid):
     (tasks / f"{tid}.txt").write_text(
         f"id: {tid}\nsource: ag2space\nchannel_id: !shared:ag2.space\n"
         "task: hello\naccess_tier: team\n", encoding="utf-8")
+    m._mark_accepted(tid)  # as the bridge does when it accepts a task
 
 
 with tempfile.TemporaryDirectory() as td:

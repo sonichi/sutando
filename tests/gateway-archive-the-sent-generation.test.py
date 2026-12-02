@@ -457,6 +457,7 @@ class ArchiveTheSentGeneration(unittest.TestCase):
         (self.tasks / f'{TID}.txt').write_text(
             f'id: {TID}\nsource: ag2space\nchannel_id: {ROOM}\nuser_id: @alice:ag2.space\n'
             'access_tier: team\ntask: Same question\n')
+        gw._mark_accepted(TID)  # as the bridge does when it accepts a task
         routed = []
         with patch.object(gw, '_gateway_owner', return_value='@owner:ag2.space'), \
                 patch.object(gw, '_route_withheld_review',

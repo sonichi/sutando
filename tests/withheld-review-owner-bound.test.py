@@ -230,54 +230,66 @@ with tempfile.TemporaryDirectory() as td:
                 check(m._unbindable("task-any", BODY), "d) a mark that cannot be checked counts as present")
 
             # --- (e) both hold writes fail, the bridge restarts on the same workspace, and the owner lookup
-            # works again: the result queued before the restart is never bound or sent, it is held
+            # works again: the result it did not accept itself is never bound or sent, it is held. The
+            # clock may also have moved: the old result file can look newer than the new bridge.
             def guard_queued(tid, path):
-                try:
-                    return m._guarded_result_body(tid, BODY, queued_path=path)
-                except TypeError:  # a build without the queued-result rule
-                    return m._guarded_result_body(tid, BODY)
+                for kw in ({"queued": True}, {"queued_path": path}):
+                    try:
+                        return m._guarded_result_body(tid, BODY, **kw)
+                    except TypeError:  # a build without that rule
+                        continue
+                return m._guarded_result_body(tid, BODY)
 
-            tid = "task-restart"
-            start(tid)
+            def restart():
+                getattr(m, "_UNBINDABLE", set()).clear()  # a fresh process on the same workspace remembers nothing
+                getattr(m, "_ACCEPTED_TASKS", set()).clear()
+                m._WITHHELD_TASK_OUTPUT.clear()
+                m._REVIEW_ROOM_REFUSALS.clear()
+                m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+                if hasattr(m, "_PROCESS_STARTED_AT"):
+                    m._PROCESS_STARTED_AT = m.time.time()
+
+            for label, skew in (("restart", -60), ("clock moved back", 3600)):
+                tid = f"task-restart-{skew}"
+                start(tid)
+                refusing.clear()
+                queued = root / "results" / f"{tid}.txt"
+                queued.parent.mkdir(parents=True, exist_ok=True)
+                queued.write_text(BODY, encoding="utf-8")
+                m._gateway_owner = lookup_fails
+                with mock.patch.object(guard, "materialize_withheld_verdict", unsaved), \
+                        mock.patch.object(m, "_atomic_private_json", side_effect=OSError("disk")):
+                    first = guard_queued(tid, queued)
+                check(first[0] is None and not sent and not record_paths(tid),
+                      f"e) {label}: total write failure records and sends nothing ({first})")
+                restart()
+                when = m.time.time() + skew  # skew > 0: the old file now looks newer than the new bridge
+                m.os.utime(queued, (when, when))
+                m._gateway_owner = lambda: owner[0]
+                logged.clear()
+                got = [guard_queued(tid, queued) for _ in range(3)]
+                bound = [n for n in record_paths(tid)
+                         if json.loads((m._STATE / guard.WITHHELD_RESULT_DIR / n).read_text()).get("review_owner")]
+                check(not sent and not creates and not bound,
+                      f"e) {label}: after the restart nothing is sent and no owner is bound ({sent}, {bound})")
+                check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "") and any("HELD" in ln for ln in logged),
+                      f"e) {label}: and the result is reported held ({got[-1]})")
+
+            # a task this bridge accepts itself still flows normally
+            start("task-accepted")
             refusing.clear()
-            queued = root / "results" / f"{tid}.txt"
-            queued.parent.mkdir(parents=True, exist_ok=True)
-            queued.write_text(BODY, encoding="utf-8")
-            m._gateway_owner = lookup_fails
-            with mock.patch.object(guard, "materialize_withheld_verdict", unsaved), \
-                    mock.patch.object(m, "_atomic_private_json", side_effect=OSError("disk")):
-                first = guard_queued(tid, queued)
-            check(first[0] is None and not sent and not record_paths(tid),
-                  f"e) total write failure: nothing recorded or sent ({first})")
-            past = m.time.time() - 60
-            m.os.utime(queued, (past, past))  # queued before the restart below
-            getattr(m, "_UNBINDABLE", set()).clear()  # a fresh process on the same workspace remembers nothing
-            m._WITHHELD_TASK_OUTPUT.clear()
-            m._REVIEW_ROOM_REFUSALS.clear()
-            m._REVIEW_ROOM_CREATE_BACKOFF.clear()
-            if hasattr(m, "_PROCESS_STARTED_AT"):
-                m._PROCESS_STARTED_AT = m.time.time()
-            m._gateway_owner = lambda: owner[0]
-            logged.clear()
-            got = [guard_queued(tid, queued) for _ in range(3)]
-            bound = [n for n in record_paths(tid)
-                     if json.loads((m._STATE / guard.WITHHELD_RESULT_DIR / n).read_text()).get("review_owner")]
-            check(not sent and not creates and not bound,
-                  f"e) after the restart nothing is sent and no owner is bound ({sent}, {bound})")
-            check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "") and any("HELD" in ln for ln in logged),
-                  f"e) and the result is reported held ({got[-1]})")
-            check(not m._queued_before_start(root / "results" / "no-such-result.txt"),
-                  "e) a result file that is gone is not counted as queued before the start")
-            with mock.patch.object(m.os, "stat", side_effect=PermissionError(13, "denied")):
-                check(m._queued_before_start(queued), "e) an unreadable file time counts as queued before the start")
-            # a result queued in this process is unchanged
-            start("task-fresh-queued")
-            refusing.clear()
-            fresh = root / "results" / "task-fresh-queued.txt"
+            (tasks / "task-accepted.txt").unlink()  # the bridge itself accepts it below
+            accepted = m._write_task({"id": "task-accepted", "task": "hello", "source": "ag2space",
+                                      "channel_id": "!shared:ag2.space", "access_tier": "team"})
+            fresh = root / "results" / "task-accepted.txt"
             fresh.write_text(BODY, encoding="utf-8")
-            got = guard_queued("task-fresh-queued", fresh)
-            check(got[0] == "[no-send]" and record_of("task-fresh-queued").get("status") == "awaiting_owner",
-                  f"e) a result queued after the start is delivered for review as before ({got})")
+            got = guard_queued("task-accepted", fresh)
+            check(accepted and got[0] == "[no-send]" and record_of("task-accepted").get("status") == "awaiting_owner",
+                  f"e) a task accepted by this bridge is delivered for review as before ({accepted}, {got})")
+            held_task = m._write_task({"id": "task-accepted-held", "task": "hello", "source": "ag2space",
+                                       "channel_id": "!shared:ag2.space", "access_tier": "team"}, hold=True)
+            check(held_task and "task-accepted-held" in m._ACCEPTED_TASKS,
+                  f"e) a task this bridge stages on hold counts as accepted too ({held_task})")
 
             # --- (b) a pending record an older build left with no owner: held and reported, nothing sent,
             # whoever owns the agent now

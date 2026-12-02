@@ -84,10 +84,6 @@ class TerminalResultMovedOnce(unittest.TestCase):
         self.server = Gateway()
         observer = patch.object(outbox, '_activity_completed', return_value=None)
         observer.start()
-        # These results are backdated past the orphan grace; the bridge started before all of them.
-        started = patch.object(gw, '_PROCESS_STARTED_AT', 0.0)
-        started.start()
-        self.addCleanup(started.stop)
         self.addCleanup(observer.stop)
         self.results = self.root / 'results'
         self.tasks = self.root / 'tasks'
@@ -1058,6 +1054,7 @@ class TerminalResultMovedOnce(unittest.TestCase):
         lines = [f'id: {TID}', 'source: ag2space', f'channel_id: {ROOM}', 'user_id: @alice:ag2.space',
                  'access_tier: team'] + [f'{k}: {v}' for k, v in extra.items()] + ['task: Same question']
         (self.tasks / f'{TID}.txt').write_text('\n'.join(lines) + '\n')
+        gw._mark_accepted(TID)  # as the bridge does when it accepts a task
 
     def _team_delivered_then_late(self, late, **extra):
         self.bridge()
