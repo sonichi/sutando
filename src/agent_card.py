@@ -579,9 +579,13 @@ def owner_may_act(headers: Mapping[str, str], owner_mxid: str = "", *, dm_only: 
 
 
 NOT_A_CARD, FORGED, WORDS, COMMAND = "not_a_card", "forged_or_stale_click", "owner_words", "command"
+STALE = "stale_card"
 # What the agent says, once, to a click it cannot match; it then does nothing else with the message.
 UNMATCHED_CLICK = ("I couldn't match that button to a card I sent, so I haven't done anything. "
                    "Tell me what you'd like in your own words.")
+# The owner's tap on a card of this agent's that a newer one replaced, or that was finished, offering it no more.
+STALE_CLICK = ("That card is out of date, so I haven't acted on that tap. "
+               "Ask me for the card again, or tell me what you'd like in your own words.")
 # The same, for a button's own text sent as a reply to the card without a tap.
 UNTAPPED_ACTION = ("That reads like a button on my card, but it didn't arrive as a tap, so I haven't done "
                    "anything. Tap the button, or tell me what you'd like in your own words.")
@@ -596,9 +600,9 @@ _HANDLER_RE = re.compile(r"skills/[A-Za-z0-9_-]+/scripts/[A-Za-z0-9_-]+\.py( [a-
 
 @dataclass(frozen=True)
 class Click:
-    """What a task is to this agent's cards: `verdict`, the `command` of a COMMAND, why a FORGED click
-    was refused and the fixed line to `say` for it, and the card's handler script and connection as its
-    poster recorded them."""
+    """What a task is to this agent's cards: `verdict`, the `command` of a COMMAND (or the one a STALE
+    card offered), why a FORGED click was refused and the fixed line to `say` for it, and the card's
+    handler script and connection as its poster recorded them."""
     verdict: str
     command: Optional[Reply] = None
     why: str = ""
@@ -694,11 +698,18 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
     on a family in `platform_taps` (declared_platform_taps(), injected by the caller) on an event the card
     ledger has no record of, live, expired or retired, is judged by _platform_tap alone. FORGED for any other click, for a click header that
     cannot be read, and for a card command's text sent without a click. Without a click, the owner's other
-    words in reply to their card are WORDS, and everything else is NOT_A_CARD."""
+    words in reply to their card are WORDS, and everything else is NOT_A_CARD. The owner's tap on a card this agent replaced or finished acts through
+    the card that replaced it when that one offers the same text for the same command, else is STALE."""
     import issued_cards
     event = str(headers.get("reply_to_event") or "")
     entry = issued_cards.live(workspace, event, now=now)
     click = card_click(headers)
+    if entry is None and click is not None and click["action"] == said:
+        old = issued_cards.retired(workspace, event, now=now)
+        if old is not None and old.get("card_id") == click["card_id"] and isinstance(old.get("offers"), dict) \
+                and said in old["offers"]:
+            return _retired_click(headers, said, old, issued_cards.successor(workspace, event, now=now),
+                                  owner_of)
     if click is None and click_tagged(headers):
         return Click(FORGED, why="its click header cannot be read")
     family = _platform_family(platform_taps or {}, click["card_id"]) if click is not None else None
@@ -735,12 +746,44 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
     return Click(FORGED, why="that card did not offer it")
 
 
+def _retired_click(headers: Mapping[str, str], said: str, old: dict, newer: Optional[tuple],
+                   owner_of: Callable[[str], str]) -> Click:
+    """A tap, with text it offered, on a card this agent posted that is no longer live. The card that
+    replaced it offering that text for the same command takes the tap; otherwise it is STALE. The owner,
+    room and DM checks are those of a live card."""
+    owner = owner_of(str(old.get("lane") or ""))
+    why = ("it is not in the room the card was posted in"
+           if str(old.get("room") or "") != str(headers.get("channel_id") or "")
+           else owner_may_act(headers, owner) if owner else "the owner is not known")
+    if why:
+        return Click(FORGED, why=why)
+    if newer is not None:
+        entry = newer[1]
+        if entry.get("card_id") == old.get("card_id") and str(entry.get("room") or "") == str(old.get("room") or "") \
+                and said in entry["offers"] and entry["offers"][said] == old["offers"][said] \
+                and str(entry.get("lane") or "") == str(old.get("lane") or ""):
+            command = entry["offers"][said]
+            if not command:
+                return Click(WORDS)
+            parsed = parse_reply(command)
+            if parsed is None:
+                return Click(FORGED, why="its command is unreadable")
+            return Click(COMMAND, parsed, handler=str(entry.get("handler") or ""), lane=str(entry.get("lane") or ""))
+    return Click(STALE, parse_reply(str(old["offers"][said] or "")), why="a newer card replaced it or it was finished",
+                 handler=str(old.get("handler") or ""), lane=str(old.get("lane") or ""), say=STALE_CLICK)
+
+
 def click_answer(verdict: Click, said: str, mine: Tuple[str, ...] = ()) -> Optional[dict]:
     """What a card handler prints for a task that is not a command of its own kinds (`mine`): the fixed
     refusal for a forged click, the owner's words, ordinary chat, or another handler's card. None for
     its own command."""
     if verdict.verdict == FORGED:
         return {"status": FORGED, "say": verdict.say, "why": verdict.why}
+    if verdict.verdict == STALE:
+        # Refused like a forged click, so no handler acts on it; one that knows the card may add a fresh one.
+        kind = verdict.command.kind if verdict.command else ""
+        return {"status": FORGED, "say": verdict.say, "why": verdict.why, "stale": True, "card": kind,
+                "run": verdict.handler if _HANDLER_RE.fullmatch(verdict.handler) else None}
     if verdict.verdict == WORDS:
         return {"status": WORDS, "words": said}
     if verdict.verdict == NOT_A_CARD:
@@ -786,6 +829,10 @@ def main(argv=None) -> int:
     out = click_answer(click_verdict(headers, said, ws, lane_owner(ws), platform_taps=taps), said)
     if out["status"] == "other_card":
         out["status"] = COMMAND
+    elif out.get("stale"):
+        # The card's own handler answers a stale tap (the line and a fresh card); with none, the line alone.
+        out = ({"status": COMMAND, "card": out["card"], "run": out["run"], "stale": True} if out["run"]
+               else {"status": FORGED, "say": out["say"], "why": out["why"]})
     print(json.dumps(out, sort_keys=True))
     return 1 if out["status"] == FORGED else 0
 

@@ -1,7 +1,9 @@
 # runtime_profile.v1 contract fixtures
 
 Which model the core and each worker run, the models its runtime offers to
-switch to, and the account's plan name. A heartbeat carries it as
+switch to, the account's plan name, and the account the core is signed in to
+(`identity`: its email and organisation, each optional, the key absent when
+neither is known; served only to the agent's owner). A heartbeat carries it as
 `runtime_profile` when its `capabilities` list `runtime_profile.v1`;
 `schema.json` describes that block.
 
