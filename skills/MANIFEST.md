@@ -200,8 +200,8 @@ refuses their fields on a developer-only skill. Which directories depends on the
   when set, each `$SUTANDO_EXTERNAL_PLUGIN_DIRS` entry's `skills/`, and sibling checkouts' `skills/`;
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
-- `pending_questions_store`, `on_launch`, `on_stop_requested` and `on_session_config` (`src/skill_roots.py`):
-  `<repo>/skills` and `<workspace>/skills`;
+- `pending_questions_store`, `on_launch`, `on_stop_requested`, `on_session_config`, `on_session_route` and
+  `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
   `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
 
@@ -244,6 +244,13 @@ skill. The contract:
   (then killed), 20 seconds for all of them; the exit status is reported and never fails the launch;
 - it runs on every launch, so it must be idempotent and leave alone what it did not write.
 
+`"on_session_route": "scripts/<hook>.py"` (or `.sh`) declares a script run the same way, with no
+arguments, by `apply_skill_session_route` (`session_config_hooks.py --route`) just before the
+launcher decides the session's API routing (`resolve_claude_credential_proxy`), in both launchers.
+The launchers' env-printing probes (`--print-core-env`, `--print-env`) skip it. A route hook gets
+a longer budget than a config hook (`ROUTE_HOOK_SECONDS`, 40 s; the phase `ROUTE_TOTAL_SECONDS`, 45 s), since it may wait out
+work a config hook holds; it is still killed past that, and the launch continues.
+
 ## Stop handler (`on_stop_requested`)
 
 `"on_stop_requested": "scripts/<handler>.py"` (or `.sh`) declares a script the task watcher offers
@@ -285,6 +292,33 @@ the cause is leftover test processes, the reaper has not run this episode, and
 `SUTANDO_HEALTH_LOAD_REAP` is exactly `1`. `action=none` means `--fix` will not reap for any reason
 (another cause, already ran or failed this episode, or reaping off, which is the default); with
 `cause=leftover-test-processes` the core can still run the reaper by hand.
+
+## Platform card taps (`platform_card_taps`)
+
+Some cards are posted by the platform as this agent and drawn by the client from the platform's own
+data (the guided-setup Agents card is one). The agent never sent them, so no record of its own
+(`src/issued_cards.py`) holds them, and their buttons send a short action in the click with fixed
+words as the message, not the words themselves. A skill that expects such a tap declares the card
+family:
+
+```json
+"platform_card_taps": [
+  {"card_id_prefix": "onboarding-agents:", "taps": {"continue": "Continue", "later": "I'll do the rest later"}}
+]
+```
+
+`python3 src/agent_card.py click` (the edge) scans the field across `<repo>/skills` and
+`<workspace>/skills` (`src/skill_roots.py` `declared_values`) and passes the families to
+`click_verdict`, which names no skill. A click whose card id is the prefix plus a plain id
+(`[A-Za-z0-9._-]{1,64}`) is then the owner's own words (`owner_words`), never a command, only when
+all of these hold: the action is in `taps` and maps to exactly the message's words; the message
+replies to an event the broker says this agent sent (`reply_to_me: true`, which the platform's
+post as this agent is); and it is the owner of the connection the task came in on, at owner tier,
+in their DM. Anything else on that family is `forged_or_stale_click`. A prefix two skills map
+differently is dropped (nobody picks), and so is a malformed family; `scripts/lint-skill.py` uses
+the same check. A skill whose `audience` is not `user` is skipped by the scan itself, not only by the
+linter: the scan reads `<repo>/skills` past the installers' audience check. The run or revision a card id names is not checked here: the words are what the
+owner could have typed, and the skill reading them checks its own state, as for typed words.
 
 ## Claude plugin (`claude_plugin`)
 

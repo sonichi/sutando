@@ -13,12 +13,15 @@ WATCHER; the session is started once, here, and resumed only when asked.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -39,6 +42,51 @@ import tmux_probe  # noqa: E402
 import worker_identity as wi  # noqa: E402
 
 
+def launch_account(worker_id: str) -> tuple:
+    """(digest, folder) of the account a Claude run of this worker launches under: the account its
+    Claude folder (its own when it has one, else the core's) is signed in to. An unread account is
+    (None, folder). Never raises."""
+    try:
+        import core_limit_hold
+        import worker_claude_folder
+        core = core_limit_hold.launch_config_dir()
+        own = worker_claude_folder.folder(core, worker_id) if core else None
+        folder = str(own) if own is not None and own.is_dir() else core
+        return core_limit_hold.account_fingerprint(folder), folder
+    except Exception:  # noqa: BLE001 - unread, the seat is never restarted for a new sign-in
+        return None, None
+
+
+def settled_launch(before: tuple, after: tuple) -> tuple:
+    """The account to record for a launch: the one read before it, when the read after it agrees;
+    else unknown (None), since the CLI may have loaded either."""
+    return before if before == after and before[0] else (None, after[1])
+
+
+def launch_model(workspace, worker_id: str, folder) -> "str | None":
+    """The model a Claude run of this worker starts on: the owner's pick for it (passed as --model),
+    else its folder's default. None when neither says. Never raises."""
+    try:
+        import core_limit_hold
+        import worker_model
+        return worker_model.get(workspace, worker_id) or core_limit_hold.launch_model(Path(workspace), folder)
+    except Exception:  # noqa: BLE001 - unrecorded, the worker's profile names no model
+        return None
+
+
+def record_launch_account(workspace, session: str, launch: tuple, run=None, model=None) -> None:
+    """Keep, for the seat's limit hold and its profile, the account and model its run (incarnation
+    id `run`) was launched under."""
+    try:
+        import core_limit_hold
+        core_limit_hold.record_launch_account(workspace, launch[0], seat=session, config_dir=launch[1], run=run,
+                                              model=model)
+    except Exception:  # noqa: BLE001 - the launch is done; unrecorded, the seat waits for its reset
+        pass
+
+
+# The Codex worker launcher's exit when another launch holds the session name.
+LAUNCH_LOST = 75
 # The core's own identity: inherited, these stamp a worker's direct posts as
 # "worker-<core id>" while pool delivery stamps the worker's real id.
 _CORE_ONLY_ENV = ("SUTANDO_CORE_ID", "SUTANDO_CORE_POOL_SIZE", "SUTANDO_WORKER_SEAT")
@@ -393,6 +441,29 @@ def ensure_remedy_timer(workspace, repo, *, runner=None,
         return {"ensured": False, "why": f"{type(e).__name__}: {e}"}
 
 
+@contextlib.contextmanager
+def launch_lock(workspace, session_name: str, wait: float = 1.0):
+    """Hold the launch of one tmux session name, from its probe to its committed run; refuse a
+    second launch while one is in progress rather than queue it behind a session it would find.
+    A viewer's shared hold (pool_sessions) lasts one read, so it is waited out for `wait` seconds."""
+    path = Path(workspace) / "state" / "worker-launch" / f"{session_name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as fh:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SpawnRefused(f"another launch of tmux session {session_name!r} is in progress")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def spawn(workspace, repo, *, runtime=None, cwd: str = "",
           socket=None, label: str = "", runner=_run,
           require_sentinel: bool = True, resume: str = "",
@@ -450,73 +521,89 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
     p = plan(workspace, repo, runtime=runtime, cwd=cwd, socket=socket,
              label=label, worker_id=worker_id)
     name = p["tmux"]["session_name"]
-    state, detail = session_probe(name, socket, runner)
-    if state == "exists":
-        raise SpawnRefused(f"tmux session {name!r} already exists")
-    if state != "absent":
-        raise SpawnRefused(f"tmux could not say whether session {name!r} exists "
-                           f"({detail}); refusing rather than minting a worker over one")
-    run = None
-    if existing_worker_id:
-        run = wi.start_incarnation(workspace, worker_id, None,
-                                   tmux_socket=socket, tmux_session=name,
-                                   runtime="codex", cwd=str(cwd or repo))
-        rec = {"worker_id": worker_id}
-    elif resumed_id:
-        run = wi.start_incarnation(workspace, worker_id, session_id, tmux_socket=socket,
-                                   tmux_session=name)
-        rec = {"worker_id": worker_id}
-    else:
-        rec = wi.create_worker(workspace, runtime=runtime, cwd=str(cwd or repo),
-                               host=os.uname().nodename, session_id=session_id,
-                               tmux_socket=socket, worker_id=worker_id)
-    Path(p["delivery_dir"]).mkdir(parents=True, exist_ok=True)
+    # One launch per session name: a competing spawn must not register a run or write its files.
+    with launch_lock(workspace, name):
+        state, detail = session_probe(name, socket, runner)
+        if state == "exists":
+            raise SpawnRefused(f"tmux session {name!r} already exists")
+        if state != "absent":
+            raise SpawnRefused(f"tmux could not say whether session {name!r} exists "
+                               f"({detail}); refusing rather than minting a worker over one")
+        run = None
+        if existing_worker_id:
+            run = wi.start_incarnation(workspace, worker_id, None,
+                                       tmux_socket=socket, tmux_session=name,
+                                       runtime="codex", cwd=str(cwd or repo))
+            rec = {"worker_id": worker_id}
+        elif resumed_id:
+            run = wi.start_incarnation(workspace, worker_id, session_id, tmux_socket=socket,
+                                       tmux_session=name)
+            rec = {"worker_id": worker_id}
+        else:
+            rec = wi.create_worker(workspace, runtime=runtime, cwd=str(cwd or repo),
+                                   host=os.uname().nodename, session_id=session_id,
+                                   tmux_socket=socket, worker_id=worker_id)
+        Path(p["delivery_dir"]).mkdir(parents=True, exist_ok=True)
 
-    # start-cli prefers RESUME, so an INHERITED one would beat the SESSION_ID a
-    # fresh spawn sets: drop both, then state the single intent.
-    env = inherited_env(drop=("SUTANDO_CLAUDE_RESUME", "SUTANDO_CLAUDE_SESSION_ID"))
-    env.update(p["env"])
-    if runtime == "claude":
-        env.update({"SUTANDO_CLAUDE_RESUME": session_id} if resumed_id
-                   else {"SUTANDO_CLAUDE_SESSION_ID": session_id})
-    r = runner(p["launcher_argv"], env=env)
-    if r.returncode != 0:
-        why = (r.stderr or "").strip()
-        # A non-zero launcher may still have started the session (a readiness
-        # probe that times out); deleting then would strip a live worker.
-        after, detail = session_probe(name, socket, runner)
-        if after != "absent":
-            fate = ("is alive" if after == "exists"
-                    else f"could not be checked ({detail})")
-            raise SpawnRetained(
-                f"the runtime launcher failed ({why}), and tmux session {name!r} "
-                f"{fate}, so worker {rec['worker_id']} was KEPT with its records "
-                f"and inbox {p['delivery_dir']}. Attach with "
-                f"`{attach_command(socket, name)}` to finish or stop it, then "
-                f"remove the worker if it is not wanted.",
-                worker_id=rec["worker_id"], delivery_dir=str(p["delivery_dir"]),
-                tmux_session=name, tmux_socket=str(socket))
-        # No session: nothing can be pointing at either path, so roll back
-        # exactly what this call minted.
-        # A resumed worker existed before this call: its records and inbox are
-        # not ours to remove, only the run we failed to start.
-        if run is not None:
-            wi.end_incarnation(workspace, worker_id, run["incarnation_id"], "crashed")
-        if not resumed_id and not existing_worker_id:
-            shutil.rmtree(wi.worker_dir(workspace, rec["worker_id"]), ignore_errors=True)
-            shutil.rmtree(p["delivery_dir"], ignore_errors=True)
-        raise SpawnRefused(f"the runtime launcher failed: {why}")
+        # start-cli prefers RESUME, so an INHERITED one would beat the SESSION_ID a
+        # fresh spawn sets: drop both, then state the single intent.
+        env = inherited_env(drop=("SUTANDO_CLAUDE_RESUME", "SUTANDO_CLAUDE_SESSION_ID"))
+        env.update(p["env"])
+        # The Codex seat stamps this on its declaration, so a viewer can tell this run's seat from a stale one.
+        env["SUTANDO_WORKER_INCARNATION_ID"] = (run or rec).get("incarnation_id") or ""
+        if runtime == "claude":
+            env.update({"SUTANDO_CLAUDE_RESUME": session_id} if resumed_id
+                       else {"SUTANDO_CLAUDE_SESSION_ID": session_id})
+        # Read before the CLI starts: one read after it can name a sign-in made while it loaded.
+        before = launch_account(rec["worker_id"]) if runtime == "claude" else None
+        started_on = launch_model(workspace, rec["worker_id"], before[1]) if before else None
+        r = runner(p["launcher_argv"], env=env)
+        if r.returncode == LAUNCH_LOST and session_probe(name, socket, runner)[0] == "exists":
+            # Another launch holds the session name: this run never started, so it must not stay the open one.
+            wi.end_incarnation(workspace, worker_id, (run or rec)["incarnation_id"], "superseded")
+            raise SpawnRefused(f"another launch holds tmux session {name!r}; this attempt did not start")
+        if r.returncode != 0:
+            why = (r.stderr or "").strip()
+            # A non-zero launcher may still have started the session (a readiness
+            # probe that times out); deleting then would strip a live worker.
+            after, detail = session_probe(name, socket, runner)
+            if after != "absent":
+                if runtime == "claude":
+                    record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),
+                                          (run or rec).get("incarnation_id"), started_on)
+                fate = ("is alive" if after == "exists"
+                        else f"could not be checked ({detail})")
+                raise SpawnRetained(
+                    f"the runtime launcher failed ({why}), and tmux session {name!r} "
+                    f"{fate}, so worker {rec['worker_id']} was KEPT with its records "
+                    f"and inbox {p['delivery_dir']}. Attach with "
+                    f"`{attach_command(socket, name)}` to finish or stop it, then "
+                    f"remove the worker if it is not wanted.",
+                    worker_id=rec["worker_id"], delivery_dir=str(p["delivery_dir"]),
+                    tmux_session=name, tmux_socket=str(socket))
+            # No session, so nothing points at what this call minted: roll that back. A resumed
+            # or recovered worker predates the call, so only the run we failed to start is ours.
+            if run is not None:
+                wi.end_incarnation(workspace, worker_id, run["incarnation_id"], "crashed")
+            if not resumed_id and not existing_worker_id:
+                shutil.rmtree(wi.worker_dir(workspace, rec["worker_id"]), ignore_errors=True)
+                shutil.rmtree(p["delivery_dir"], ignore_errors=True)
+            raise SpawnRefused(f"the runtime launcher failed: {why}")
 
-    # Best-effort: a beat that fails to start is `state: live, beat: absent`,
-    # which the roster's own three-state design already tolerates.
-    beat_started = False
-    watch_pid = pane_pid(name, socket, runner)
-    if watch_pid is not None:
-        beat_started = start_worker_beat(workspace, rec["worker_id"], watch_pid, repo=repo)
+        # Only once a session is up, so a failed start leaves the last run's record as it was.
+        if runtime == "claude":
+            record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),
+                                  (run or rec).get("incarnation_id"), started_on)
+        # Best-effort: a beat that fails to start is `state: live, beat: absent`,
+        # which the roster's own three-state design already tolerates.
+        beat_started = False
+        watch_pid = pane_pid(name, socket, runner)
+        if watch_pid is not None:
+            beat_started = start_worker_beat(workspace, rec["worker_id"], watch_pid, repo=repo)
 
-    remedy = ensure_remedy_timer(workspace, repo, runner=runner)
-    return {**p, **rec, "runtime_session_id": session_id, "started": True,
-            "beat_started": beat_started, "remedy_timer": remedy}
+        remedy = ensure_remedy_timer(workspace, repo, runner=runner)
+        return {**p, **rec, "runtime_session_id": session_id, "started": True,
+                "beat_started": beat_started, "remedy_timer": remedy}
 
 
 def main(argv=None) -> int:

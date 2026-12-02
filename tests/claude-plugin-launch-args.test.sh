@@ -37,7 +37,7 @@ launch '{"claude_plugin": "./plugin"}'
 check $? "a manifest without enabled:true adds nothing"
 
 launch '{"enabled": true, "claude_plugin": "../outside"}'
-[ "${#SURFACE_ARGS[@]}" -eq 0 ] && echo "$err" | grep -q "ignoring claude_plugin"
+[ "${#SURFACE_ARGS[@]}" -eq 0 ] && grep -q <<<"$err" "ignoring claude_plugin"
 check $? "a claude_plugin escaping the skill is ignored and reported"
 
 ln -s "$TMP/repo/skills/outside" "$TMP/repo/skills/zz-skill/link" 2>/dev/null

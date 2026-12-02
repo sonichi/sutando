@@ -72,7 +72,7 @@ run_direct() {
 
 # 1. Live listener → the proxy URL is forwarded into the core env.
 out="$(run_probe "$TMP/live-bin")"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 check $? "live proxy listener forwards ANTHROPIC_BASE_URL=http://localhost:7846"
 
 # 2. Dead port, not expected → unwired AND no wait (real sleep on PATH; the
@@ -80,7 +80,7 @@ check $? "live proxy listener forwards ANTHROPIC_BASE_URL=http://localhost:7846"
 _t0=$(date +%s)
 out="$(run_probe "$TMP/dead-bin")"
 _elapsed=$(( $(date +%s) - _t0 ))
-echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "dead proxy port omits ANTHROPIC_BASE_URL (never point the core at a dead port)"
 [ "$_elapsed" -le 5 ]
@@ -88,14 +88,14 @@ check $? "proxy-less host does not wait (fast path, ${_elapsed}s elapsed)"
 
 # 3. Caller preset → forwarded verbatim, not clobbered by the live-listener path.
 out="$(run_probe "$TMP/live-bin" ANTHROPIC_BASE_URL=http://example.test:1)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://example.test:1"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://example.test:1"
 check $? "caller-set ANTHROPIC_BASE_URL wins over the listener autowire"
-echo "$out" | grep -q "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 [ $? -ne 0 ]
 check $? "caller preset is not duplicated/overridden with the local proxy URL"
 
 # 4. Baseline markers still forwarded in all modes (guard didn't eat the array).
-echo "$out" | grep -q "SUTANDO_CORE_SESSION=1"
+grep -q <<<"$out" "SUTANDO_CORE_SESSION=1"
 check $? "core-session marker still present in CORE_ENV_ARGS"
 
 # 5. Expected + LATE listener (the launch-order race): the launchd job is
@@ -105,7 +105,7 @@ rm -f "$TMP/probe-count"
 _t0=$(date +%s)
 out="$(run_probe "$TMP/exp-late-bin")"
 _elapsed=$(( $(date +%s) - _t0 ))
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 check $? "expected + late listener → bounded wait catches it and wires the proxy"
 [ "$_elapsed" -ge 1 ] && [ "$(cat "$TMP/probe-count" 2>/dev/null || echo 0)" -ge 4 ]
 check $? "the wait actually re-polled (${_elapsed}s, $(cat "$TMP/probe-count" 2>/dev/null || echo 0) lsof probes)"
@@ -115,12 +115,12 @@ check $? "the wait actually re-polled (${_elapsed}s, $(cat "$TMP/probe-count" 2>
 #    proves the poll is iteration-bounded (exactly 20 probes), not open-ended.
 rm -f "$TMP/stderr"
 out="$(run_probe "$TMP/exp-never-bin")"
-echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "expected + never-listener → budget exhausts, core env stays unwired (no dead port)"
 grep -q "no proxy protection, no quota telemetry" "$TMP/stderr"
 check $? "budget exhaustion warns with the consequence (no proxy protection / telemetry)"
-echo "$out" | grep -q "SUTANDO_CORE_SESSION=1"
+grep -q <<<"$out" "SUTANDO_CORE_SESSION=1"
 check $? "unwired launch still proceeds (core env intact after budget exhaustion)"
 
 # 7. Caller preset + expected + dead port: the preset wins verbatim AND skips
@@ -128,7 +128,7 @@ check $? "unwired launch still proceeds (core env intact after budget exhaustion
 _t0=$(date +%s)
 out="$(run_probe "$TMP/exp-dead-bin" ANTHROPIC_BASE_URL=http://example.test:1)"
 _elapsed=$(( $(date +%s) - _t0 ))
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://example.test:1"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://example.test:1"
 check $? "caller preset still wins when the proxy is expected but down"
 [ "$_elapsed" -le 5 ]
 check $? "caller preset skips the wait (fast path, ${_elapsed}s elapsed)"
@@ -137,7 +137,7 @@ check $? "caller preset skips the wait (fast path, ${_elapsed}s elapsed)"
 #    process is alive and binds on the 4th poll. The wait must apply here too.
 rm -f "$TMP/app-probe-count"
 out="$(run_probe "$TMP/app-late-bin")"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 check $? "app-supervised (no launchd job) + late listener → bounded wait wires the proxy"
 [ "$(cat "$TMP/app-probe-count" 2>/dev/null || echo 0)" -ge 4 ]
 check $? "app-supervised path re-polled ($(cat "$TMP/app-probe-count" 2>/dev/null || echo 0) lsof probes)"
@@ -145,7 +145,7 @@ check $? "app-supervised path re-polled ($(cat "$TMP/app-probe-count" 2>/dev/nul
 # 9. App-supervised + never a listener: unwired, and the warning names the signal.
 rm -f "$TMP/stderr"
 out="$(run_probe "$TMP/app-never-bin")"
-echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "app-supervised + never-listener → core env stays unwired"
 grep -q "expected (proxy process running).*no proxy protection" "$TMP/stderr"
@@ -153,38 +153,38 @@ check $? "app-supervised budget exhaustion warns instead of staying silent"
 
 # 10. Recorder on (the manifest default): a live proxy is not wired.
 out="$(run_direct "$TMP/live-bin")"
-echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "recorder on: a live proxy listener is not forwarded (sessions go direct)"
-echo "$out" | grep -qx "QUOTA_STATUSLINE_ENABLED=true"
+grep -qx <<<"$out" "QUOTA_STATUSLINE_ENABLED=true"
 check $? "recorder on: the switch reaches the session from the manifest"
 
 # 11. Recorder on: an inherited local-proxy URL (any loopback spelling) is dropped.
 for u in http://localhost:7846 http://127.0.0.1:7846/ "http://[::1]:7846"; do
   out="$(run_direct "$TMP/live-bin" ANTHROPIC_BASE_URL="$u")"
-  echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+  grep -q <<<"$out" "ANTHROPIC_BASE_URL"
   [ $? -ne 0 ]
   check $? "recorder on: inherited $u is dropped"
 done
 
 # 12. Recorder on: an owner-set base URL that is not the local proxy is kept verbatim.
 out="$(run_direct "$TMP/live-bin" ANTHROPIC_BASE_URL=http://example.test:1)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://example.test:1"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://example.test:1"
 check $? "recorder on: a custom ANTHROPIC_BASE_URL is left alone"
 out="$(run_direct "$TMP/live-bin" ANTHROPIC_BASE_URL=http://localhost:7847)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7847"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7847"
 check $? "recorder on: another local port is not the proxy and is kept"
 
 # 14. Opt-out: the first launch after the switch goes off is routed through the proxy again,
 #     decided at that launch (the proxy was never stopped, so its port is still served).
 out="$(run_direct "$TMP/live-bin")"
-echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "before opt-out: the launch goes direct"
 out="$(run_direct "$TMP/live-bin" QUOTA_STATUSLINE_ENABLED=false)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 check $? "first launch after opt-out: the proxy URL is set again"
-echo "$out" | grep -qx "QUOTA_STATUSLINE_ENABLED=false"
+grep -qx <<<"$out" "QUOTA_STATUSLINE_ENABLED=false"
 check $? "first launch after opt-out: the session carries the switch as off"
 
 # 15. Always direct with tracking on, signed in or not: the launch never runs `claude auth status`
@@ -192,11 +192,36 @@ check $? "first launch after opt-out: the session carries the switch as off"
 printf '#!/bin/sh\n[ "$1 $2" = "auth status" ] && echo called >> "%s/probe-calls"\necho '"'"'{"loggedIn": false}'"'"'\n' "$TMP" > "$TMP/out-bin/claude"
 rm -f "$TMP/probe-calls"
 out="$(run_direct "$TMP/out-bin")"
-echo "$out" | grep -q "ANTHROPIC_BASE_URL"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "recorder on, config dir not signed in: the launch still goes direct (no proxy fallback)"
 [ ! -e "$TMP/probe-calls" ]
 check $? "the launch path never runs the sign-in probe"
+
+# 16. Tracking off and the owner keeps the proxy off: a live proxy is not wired, an inherited
+#     local URL is dropped, a custom one is kept, and the session's own environment is cleaned too.
+out="$(run_direct "$TMP/live-bin" QUOTA_STATUSLINE_ENABLED=false CREDENTIAL_PROXY_ENABLED=false)"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
+[ $? -ne 0 ]
+check $? "owner off: a live proxy listener is not forwarded"
+for u in http://localhost:7846 "http://[::1]:7846"; do
+  out="$(run_direct "$TMP/live-bin" QUOTA_STATUSLINE_ENABLED=false CREDENTIAL_PROXY_ENABLED=false ANTHROPIC_BASE_URL="$u")"
+  grep -q <<<"$out" "ANTHROPIC_BASE_URL"
+  [ $? -ne 0 ]
+  check $? "owner off: inherited $u is dropped"
+done
+out="$(run_direct "$TMP/live-bin" QUOTA_STATUSLINE_ENABLED=false CREDENTIAL_PROXY_ENABLED=false ANTHROPIC_BASE_URL=http://example.test:1)"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://example.test:1"
+check $? "owner off: a custom ANTHROPIC_BASE_URL is kept"
+resolve="$(awk '/^resolve_claude_credential_proxy\(\) \{/,/^\}/' "$REPO/src/agent/claude/cli/session-launch.sh")"
+prefix="$(env -i PATH="$TMP/live-bin:/usr/bin:/bin" QUOTA_STATUSLINE_ENABLED=false CREDENTIAL_PROXY_ENABLED=false \
+  ANTHROPIC_BASE_URL=http://localhost:7846 REPO="$REPO" bash -c "$resolve"'
+resolve_claude_credential_proxy >/dev/null; echo "${#CLAUDE_ROUTE_PREFIX[@]} ${ANTHROPIC_BASE_URL-unset}"')"
+[ "$prefix" = "5 unset" ]
+check $? "owner off: the session is wrapped to drop a tmux-inherited proxy URL (got: $prefix)"
+out="$(run_direct "$TMP/live-bin" QUOTA_STATUSLINE_ENABLED=false CREDENTIAL_PROXY_ENABLED=true)"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
+check $? "owner on, tracking off: the proxy is wired as before"
 
 # 13. The session itself drops a proxy URL its tmux server environment carries.
 . "$REPO/src/claude_routing.sh"

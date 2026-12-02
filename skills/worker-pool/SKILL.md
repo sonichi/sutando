@@ -21,6 +21,7 @@ contracts are in [`docs/worker-pool-design.md`](../../docs/worker-pool-design.md
 - `worker_bootstrap.py` — a worker session's first-turn decision (worker vs core mode) from its env.
 - `pool_roster.py` — owner bindings + compiled roster; `register_worker` is the locked read-merge-write. `set_worker_state` / `remove_worker` are its writers for a worker's lifecycle; `set_worker_plugin_dirs` writes a row's `plugin_dirs`.
 - `pool_manage.py` — stop, retire, re-enable, remove, reseat or retry (restart at once after a provider limit, on the owner's "retry now") a worker, record its extra Claude plugin dirs, and bind or unbind a room (below).
+- `pool_account_move.py` — after the core's Claude folder is signed in to another account, keeps one card of where every Claude session launched from it is. With no stored sign-in file (`.credentials.json`, only checked for, never opened) nothing restarts: each session picks up the new sign-in from its next request, and a worker stopped at its usage limit is sent `continue` once per switch of the folder's sign-in (A→B→A counts twice) through the guarded sender (`tmux-send-line.sh`). With that file, sessions keep the old sign-in, so it falls back to restarting each worker (`retry --account-move`) only when it is parked at a limit or idle with no background work (its own task-watcher Monitor discounted when the pool can tell it is one), with "Move now" for one that waits on background work. The sweep runs `pass` each tick; the account card runs `follow` after a switch. Codex workers and workers on their own folder are never touched (`docs/worker-pool-design.md`, "A second exception").
 - `pool_identity.py` — give a worker an s.space agent of its own, show it, rotate its token or remove it (below).
 - `pool_provision.py` — the local half of creating that agent without a pasted token: claim secret, redeem, retire (below).
 - `provision_e2e.py` — check that whole flow against one server, with a scan for leaked secrets (below).
@@ -116,6 +117,7 @@ python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
 | create | `create_worker.py`: records, folder, session, roster; then the identity step starts | yes | no | |
 | identity | approval link in the owner's DM; on approval the token is saved, the worker's lane starts and its seat restarts as its own agent | the request and the save | approve the link (15 minutes; "Get a new link" after) | `agent.create` (`provision-*`) is not offered on s.space |
 | work | tasks addressed to its agent go to it; it posts as its own agent | yes | no | |
+| account switch | the core's folder is signed in to another account: each session launched from it uses the new account from its next request, and a worker stopped at its limit is sent `continue` once; with a stored sign-in file in the folder, each worker restarts into the same conversation once its turn and background work have ended instead; a card shows each session | yes | "Move now" (restart fallback only) for a worker whose background work should be ended | |
 | stop / enable / reseat | `pool_manage.py stop`, `enable`, `reseat`: the identity row, lane and vault secret are kept, so the seat starts again as its own agent | yes | no | |
 | retire | `pool_manage.py retire`: routing closed, sessions down, work handed off, then its identity lane, row and vault secret removed here, and an open approval withdrawn | yes | delete the agent in the app (the owner gets a DM note naming it, also when an approval lands after the retirement) | deleting a live agent from here (`account.agents.retire` refuses it) |
 | remove | `pool_manage.py remove`: the retired worker's roster row goes | yes | no | |
@@ -178,6 +180,10 @@ creates that agent in AG2 Space, and its access token becomes a connection row n
   unstamped notes that a core lane sends.
 - It never becomes primary, and owns no unaddressed message or owner card.
 
+A worker holds at most one such agent per server: one on each homeserver the core is connected to, each its own
+row and lane. Rooms use the agent on their server; a note naming no room goes from the one on the primary's server.
+`show` lists them all; `rotate` and `remove` take `--server` (or infer it while there is one); `retire` removes all.
+
 The core owns that identity's lifecycle and its lane; the worker's session uses it. From the worker's seat, room
 clients (`room_ops.py`, `notify.py`, the room-database adapters) act as the worker's own agent in rooms on its
 server, through the one resolver (`connections.acting_identity`, see `docs/connections.md`, "In a pool worker's
@@ -194,9 +200,9 @@ naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py
 
 ```bash
 python3 skills/worker-pool/scripts/pool_identity.py add <worker> --repo . --logs-dir "$(bash scripts/sutando-config.sh workspace)/logs"
-python3 skills/worker-pool/scripts/pool_identity.py show <worker>
-python3 skills/worker-pool/scripts/pool_identity.py rotate <worker> --repo . --logs-dir <logs dir>
-python3 skills/worker-pool/scripts/pool_identity.py remove <worker>
+python3 skills/worker-pool/scripts/pool_identity.py show <worker> [--server <server>]
+python3 skills/worker-pool/scripts/pool_identity.py rotate <worker> --repo . --logs-dir <logs dir> [--server <server>]
+python3 skills/worker-pool/scripts/pool_identity.py remove <worker> [--server <server>]
 ```
 
 `add` asks for the token at a hidden prompt (`-` reads it from stdin), then shows what the token's gateway says and
@@ -219,11 +225,11 @@ worker that already had its agent, or got it through `provision-*`, is switched 
 queues straight into `<workspace>/agents/<segment>/tasks`, nothing is routed through `deliveries/<id>/`, and
 its session answers in that folder's `results/`; see `docs/connections.md`, "A worker on its own folders".
 
-`pool_manage.py retire` also removes the worker's agent identity: its lane, its row and its vault secret. s.space
-cannot delete a live agent for us yet (`account.agents.retire` refuses one with `identity_retire_unavailable`), so
-the agent itself stays on its server until the owner deletes it in the app. Retire says so in its JSON line
+`pool_manage.py retire` also removes the worker's agent identities, one per server: it marks them all retiring,
+stops every lane, then drops their rows and vault secrets. s.space cannot delete a live agent for us yet (`account.agents.retire` refuses one with `identity_retire_unavailable`), so
+each agent itself stays on its server until the owner deletes it in the app. Retire says so in its JSON line
 (`identity.agent_removal: "owner_step"`, `identity.owner_told`) and sends the owner a note in their DM naming the
-agent to delete.
+agents to delete.
 
 Retiring a worker whose device-flow approval is still open withdraws it (`pool_device_connect.withdraw`): the
 approval record turns `withdrawn`, the approval card turns to "Withdrawn" (or the owner gets a text note) telling the

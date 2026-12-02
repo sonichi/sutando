@@ -981,7 +981,113 @@ def main() -> int:
     for _f in ("core-runtime.json", "runtime-models.codex.json"):
         (_st / _f).unlink()
     check(_wrtc._QUOTA_STATUS_READER is None and rtc._QUOTA_STATUS_READER is not None,
-          "quota-tracker's switch is on by default; a pool worker's lane carries no core quota")
+          "quota-tracker's switch is on by default; a lane of an unknown pool worker carries no quota")
+    # A pool worker's own lane carries the quota of the account its seat was launched on.
+    import connections as _conn
+    _lane_worker = _conn.lane_worker
+    _wl.lane_dirs = lambda ws, inst: (Path(tmp, "wtasks"), Path(tmp, "wresults"), True)
+    _conn.lane_worker = lambda inst, ws=None: "w1"
+    try:
+        _w1spec = importlib.util.spec_from_file_location("rtc_worker_quota", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _w1rtc = importlib.util.module_from_spec(_w1spec)
+        _w1spec.loader.exec_module(_w1rtc)
+    finally:
+        _wl.lane_dirs, _conn.lane_worker = _lane_dirs, _lane_worker
+    check(_w1rtc._QUOTA_STATUS_READER is not None, "a pool worker's own lane gets a seat-bound quota reader")
+    from unittest import mock as _wmock
+    import core_limit_hold as _wclh
+    _w1dir = rtc.WS / "state" / "workers" / "w1"
+    _w1dir.mkdir(parents=True, exist_ok=True)
+
+    def _w1run(run_id):
+        (_w1dir / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": run_id}))
+        (_w1dir / "incarnations.json").write_text(json.dumps({"incarnations": [
+            {"incarnation_id": run_id, "started_at": "2026-11-20T11:00:00Z",
+             "tmux": {"session_name": "sutando-worker-w1"}, "ended_at": None}]}))
+
+    def _w1beat():
+        _w1rtc._last_heartbeat_at = 0.0
+        STATE["heartbeats"].clear()
+        _w1rtc._post_heartbeat(set(), force=True)
+        return STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+
+    def _w1pct(beat):
+        return (beat.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct")
+
+    def _w1prof(beat):
+        return beat.get("runtime_profile") if "runtime_profile.v1" in beat.get("capabilities", []) else None
+
+    _w1run("i1")
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
+        "accounts": {"abababababab": {"source": "statusline", "utilization_5h": 0.17, "limit_state": "allowed"},
+                     "cdcdcdcdcdcd": {"source": "statusline", "utilization_5h": 0.172, "limit_state": "allowed"}}}))
+    _own_folder = _w1rtc._sutando_worker_has_own_folder
+    _w1rtc._sutando_worker_has_own_folder = lambda w: True
+    with _wmock.patch.object(_wclh, "launch_identity", return_value=("opus", "c0c0c0c0c0c0")), \
+            _wmock.patch("claude_account.core_account", return_value="c0c0c0c0c0c0"):
+        _hbw = _w1beat()
+        check("quota" not in (_hbw.get("health") or {}) and "quota_status.v1" not in _hbw.get("capabilities", []),
+              "an own-folder worker whose launch account is unrecorded sends no quota block and no capability")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i0")
+        _hbw = _w1beat()
+        check("quota" not in (_hbw.get("health") or {}),
+              "a launch record written for the worker's previous run never speaks for its current one")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i1")
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 17.0 and "quota_status.v1" in _hbw.get("capabilities", []),
+              "an own-folder worker's lane sends its own launch account's quota, with quota_status.v1")
+        _w1run("i2")
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2")
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 17.2,
+              "a new run on another account replaces the held block at once, however close its numbers")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: False
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir())
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 90.0 and "quota_status.v1" in _hbw.get("capabilities", []),
+              "a worker on the core's Claude folder sends the core's quota, its own account unread")
+        check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
+              "a run whose launch record names no model sends no runtime_profile and no capability")
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir(),
+                                    run="i2", model="claude-sonnet-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-sonnet-5" and _w1p.get("shared_with_core") is True
+              and _w1p.get("switch_options") == [] and _w1p.get("workers") == [],
+              "a shared-folder worker's lane sends its launched model as runtime_profile, marked shared with the core")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: True
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2", model="claude-haiku-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and "shared_with_core" not in _w1p,
+              "an own-folder worker's profile is its own launched model, never marked shared")
+    _lane_worker = _conn.lane_worker
+    try:
+        _conn.lane_worker = lambda inst, ws=None: None
+        check(_w1rtc._sutando_runtime_profile_reader() is None, "a lane of an unknown pool worker reads no profile")
+        def _lane_boom(inst, ws=None):
+            raise OSError("connections unreadable")
+        _conn.lane_worker = _lane_boom
+        check(_w1rtc._sutando_runtime_profile_reader() is None,
+              "an unreadable connection record turns the worker's profile off, never the lane")
+    finally:
+        _conn.lane_worker = _lane_worker
+    _w1rtc._sutando_worker_has_own_folder = _own_folder
+    _cfg = Path(tmp, "claude-core")
+    with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):
+        check(_own_folder("w1") is False, "the pool gave the worker no Claude folder of its own")
+        (Path(tmp, "claude-core-workers") / "w1").mkdir(parents=True)
+        check(_own_folder("w1") is True, "the pool gave the worker a Claude folder of its own")
+    with _wmock.patch.object(_wclh, "launch_config_dir", return_value=None):
+        check(_own_folder("w1") is None, "without the core's folder, whether a worker has its own is unknown")
+    (rtc.WS / "state" / "quota-state.json").unlink()
+    shutil.rmtree(_w1dir)
+    (rtc.WS / "state" / "core-launch-account.sutando-worker-w1.json").unlink()
     # A proxy record speaks for the core only with the core's own acct_ label (none while unread).
     import core_limit_hold as _clh
     import quota_availability as _qa
@@ -1947,7 +2053,11 @@ def main() -> int:
     _real_resolve, _asked = rtc.resolve_destination, []
     rtc.resolve_destination = lambda audience, **kw: _asked.append(audience) or ""
     rtc.OWNS_UNADDRESSED = lambda: False
-    check(rtc._project_hitl() == 0 and not _asked, "a bridge that is not the primary projects no cards")
+    _claim, rtc.CARD_CLAIM = rtc.CARD_CLAIM, None
+    check(rtc._project_hitl() == 0 and not _asked, "without a card claim, a bridge that is not the primary projects no cards")
+    rtc.CARD_CLAIM = _claim
+    check(rtc._project_hitl() == 0, "a core lane that is not the primary claims none of the core's cards")
+    _asked.clear()
     rtc.GATEWAY_INSTANCE, rtc.OWNS_UNADDRESSED = "dev", lambda: True
     check(rtc._project_hitl() == 0 and _asked == [rtc.OWNER_PRIVATE], "a named primary looks for the owner DM to project cards")
     rtc.resolve_destination, rtc.GATEWAY_INSTANCE, rtc.OWNS_UNADDRESSED = _real_resolve, _inst, _saved_owns

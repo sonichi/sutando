@@ -525,6 +525,185 @@ class HoldFromTheScreen(_Base):
         self.assertEqual(M.compose_state(FOOTER, "paused", gateway_alive=True)[0], "blocked-known")
 
 
+class ConfigNamesAnotherAccount(_Base):
+    def test_a_config_switch_does_not_release_the_core_still_running_on_the_held_account(self):
+        """The config names account B while the running core (account A) stands at A's limit: the
+        hold stays for every tick, one notice; once the core relaunches on B it is released."""
+        clh.record_launch_account(self.ws, "acct-A")
+        state, _d, prompt, kind = M.compose_state(USAGE_LIMIT, "idle", gateway_alive=True, runtime="claude")
+        settled = (state, kind, prompt)
+        start = time.time()
+        with mock.patch.object(clh, "launch_identity", lambda ws, config_dir=None: ("claude-opus-5-5", "acct-B")):
+            for step in range(0, 15 * 60, 2):
+                at = start + step
+                M.limit_reply_step(self.ws, settled, settled, USAGE_LIMIT, "claude", now=at)
+                hold = clh.read_hold(self.ws)
+                self.assertEqual((hold["status"], hold["account"]), ("held", "acct-A"), f"released at +{step}s")
+            self.assertEqual(len(self.notices()), 1, "the hold flapped and told the owner again")
+            clh.record_launch_account(self.ws, "acct-B")   # the core restarted on B
+            quiet = ("idle", None, "")
+            M.limit_reply_step(self.ws, quiet, quiet, "", "claude", now=start + 15 * 60)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold.get("cleared_by")), ("cleared", "account-change"))
+
+
+    def test_a_launch_that_recorded_no_account_keeps_its_hold_when_the_same_account_reads_again(self):
+        """Launched with its account unread, the folder then reads as A with no switch: A's limit
+        still holds the next launch on A."""
+        clh.record_launch_account(self.ws, None)
+        with mock.patch.object(clh, "launch_identity", lambda ws, config_dir=None: ("claude-opus-5-5", "acct-A")):
+            now = time.time()
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", now)
+            self.assertIsNotNone(clh.binding_hold(self.ws, now + 1, identity=("claude-opus-5-5", "acct-A")))
+            self.assertIsNone(clh.binding_hold(self.ws, now + 1, identity=("claude-opus-5-5", "acct-B")))
+
+    def _folder(self):
+        """A real sign-in folder for the core, and the next launch read from it."""
+        cfg = Path(self.td.name) / "claude"
+        cfg.mkdir()
+        for p in (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}),
+                  mock.patch.object(clh, "launch_identity", lambda ws, config_dir=None: (
+                      "claude-opus-5-5", clh.account_fingerprint(str(cfg))))):
+            p.start()
+            self.addCleanup(p.stop)
+        return cfg
+
+    def sign_in(self, cfg, who):
+        (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": f"uuid-{who}", "emailAddress": f"{who}@example.test", "organizationUuid": f"org-{who}"}}))
+        return clh.account_fingerprint(str(cfg))
+
+    def test_a_launch_that_recorded_no_account_then_a_switch_holds_unread_not_on_the_new_account(self):
+        """Launched with its account unread while the folder was on A; the owner switches the folder to
+        B; the still-running core then shows a limit. It is held unread, so a launch on B is not held."""
+        for tick_after_switch, read_before_launch in ((True, False), (False, False), (True, True)):
+            with self.subTest(tick_after_switch=tick_after_switch, read_before_launch=read_before_launch):
+                self.setUp()
+                cfg = self._folder()
+                self.sign_in(cfg, "A")
+                t0 = time.time()
+                if read_before_launch:
+                    clh.observe_session_switch(self.ws, None, t0 - 10)
+                clh.record_launch_account(self.ws, None, now=t0)
+                clh.observe_session_switch(self.ws, None, t0 + 1)  # a monitor tick reads A
+                b = self.sign_in(cfg, "B")
+                if tick_after_switch:
+                    clh.observe_session_switch(self.ws, None, t0 + 2)
+                hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 3)
+                self.assertEqual((hold.get("account"), hold.get("account_unread")), (None, True))
+                self.assertIsNone(clh.binding_hold(self.ws, t0 + 4, identity=("claude-opus-5-5", b)))
+
+    def test_a_launch_that_recorded_no_account_keeps_its_hold_without_a_switch_after_the_launch(self):
+        """Launched unread, with no evidence the folder's account changed after the launch: the limit
+        stays on the account the folder reads, and holds that account's next launch."""
+        cases = {
+            "no switch": ["launch", 1],
+            "switched before the launch and seen then": [-10, "B", -5, "launch", 1],
+            "switched before the launch, first seen at the limit": [-10, "B", "launch"],
+            "switched before the launch, first seen by a tick after it": [-10, "B", "launch", 1],
+            "same-account token refresh after the launch": [-10, "launch", 1, "rewrite"],
+            "metadata rewrite after the launch, never read in between": [-10, "launch", "rewrite"],
+            "a round trip back to the launch's account (A to B to A)": [-10, "launch", 1, "B", 1.5, "A"],
+            "a round trip seen only at its end": [-10, "launch", 1, "B", "A"],
+        }
+        for name, steps in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                cfg = self._folder()
+                t0 = time.time()
+                on = self.sign_in(cfg, "A")
+                for step in steps:
+                    if step == "launch":
+                        clh.record_launch_account(self.ws, None, now=t0)
+                    elif step == "rewrite":  # the same account, other fields, a newer file
+                        data = json.loads((cfg / ".claude.json").read_text())
+                        data.update(numStartups=7, oauthAccount={**data["oauthAccount"], "displayName": "x"})
+                        (cfg / ".claude.json").write_text(json.dumps(data))
+                        os.utime(cfg / ".claude.json", (t0 + 60, t0 + 60))
+                    elif isinstance(step, str):
+                        on = self.sign_in(cfg, step)
+                    else:
+                        clh.observe_session_switch(self.ws, None, t0 + step)  # a monitor tick
+                hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
+                self.assertEqual((hold.get("account"), hold.get("account_unread")), (on, None))
+                self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 3, identity=("claude-opus-5-5", on)))
+
+    def test_a_worker_on_the_shared_folder_never_moves_the_cores_baseline(self):
+        """The core launches unread on A and reads A; the folder switches to B; a worker on the same
+        folder launches on B and reads it, before or after the core's next tick. The core's limit is
+        still held unread: only the core's own launch sets its baseline, once."""
+        for core_ticks_last in (False, True):
+            with self.subTest(core_ticks_last=core_ticks_last):
+                self.setUp()
+                cfg = self._folder()
+                self.sign_in(cfg, "A")
+                t0 = time.time()
+                clh.record_launch_account(self.ws, None, now=t0)
+                clh.observe_session_switch(self.ws, None, t0 + 1)
+                b = self.sign_in(cfg, "B")
+                seat = "sutando-worker-w1"
+                clh.record_launch_account(self.ws, b, now=t0 + 2, seat=seat, config_dir=str(cfg))
+                clh.observe_session_switch(self.ws, seat, t0 + 3)
+                if core_ticks_last:
+                    clh.observe_session_switch(self.ws, None, t0 + 4)
+                hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 5)
+                self.assertEqual((hold.get("account"), hold.get("account_unread")), (None, True))
+                self.assertIsNone(clh.binding_hold(self.ws, t0 + 6, identity=("claude-opus-5-5", b)))
+
+    def test_a_baseline_from_an_earlier_core_launch_is_never_used(self):
+        """The core's previous run read A; the folder moved to B; the core relaunches unread on B and
+        hits B's limit before any tick. The old run's A is not this launch's baseline: B's hold stays."""
+        cfg = self._folder()
+        self.sign_in(cfg, "A")
+        t0 = time.time()
+        clh.record_launch_account(self.ws, None, now=t0 - 100)
+        clh.observe_session_switch(self.ws, None, t0 - 99)
+        b = self.sign_in(cfg, "B")
+        clh.record_launch_account(self.ws, None, now=t0)
+        hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
+        self.assertEqual((hold.get("account"), hold.get("account_unread")), (b, None))
+        self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 3, identity=("claude-opus-5-5", b)))
+
+    def test_each_core_launch_takes_its_own_baseline(self):
+        """The previous run's baseline was A. This launch (unread) first reads B, then the folder
+        switches to C: that switch is this launch's, so the limit is held unread."""
+        cfg = self._folder()
+        self.sign_in(cfg, "A")
+        t0 = time.time()
+        clh.record_launch_account(self.ws, None, now=t0 - 100)
+        clh.observe_session_switch(self.ws, None, t0 - 99)
+        self.sign_in(cfg, "B")
+        clh.record_launch_account(self.ws, None, now=t0)
+        clh.observe_session_switch(self.ws, None, t0 + 1)
+        self.sign_in(cfg, "C")
+        hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 2)
+        self.assertEqual((hold.get("account"), hold.get("account_unread")), (None, True))
+
+    def test_a_launch_that_read_its_account_keeps_its_limit_on_that_account_after_a_switch(self):
+        """The core's launch read A; a tick reads A, the folder switches to B, a tick reads B, then the
+        limit. As before this change, the limit is A's: held under A, never unread."""
+        cfg = self._folder()
+        a = self.sign_in(cfg, "A")
+        t0 = time.time()
+        clh.record_launch_account(self.ws, a, now=t0)
+        clh.observe_session_switch(self.ws, None, t0 + 1)
+        b = self.sign_in(cfg, "B")
+        clh.observe_session_switch(self.ws, None, t0 + 2)
+        hold = clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", t0 + 3)
+        self.assertEqual((hold.get("account"), hold.get("account_unread")), (a, None))
+        self.assertIsNotNone(clh.binding_hold(self.ws, t0 + 4, identity=("claude-opus-5-5", a)))
+        self.assertIsNone(clh.binding_hold(self.ws, t0 + 4, identity=("claude-opus-5-5", b)))
+
+    def test_the_switch_check_uses_only_this_launchs_baseline(self):
+        launch = {"account": None, "at": 1000.0}
+        for base_at, want in ((1000.0, True), (900.0, False), (None, False)):
+            seen = {"account": "acct-B", "base_launch_at": base_at, "base_account": "acct-A"}
+            with self.subTest(base_launch_at=base_at), \
+                    mock.patch.object(clh, "observe_session_switch", lambda *a, **k: seen):
+                self.assertIs(clh._switched_since(self.ws, launch, 1010.0), want)
+        with mock.patch.object(clh, "observe_session_switch", lambda *a, **k: None):
+            self.assertFalse(clh._switched_since(self.ws, launch, 1010.0), "an unread folder keeps the hold")
+
 class Relaunch(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()

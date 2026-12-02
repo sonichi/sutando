@@ -128,6 +128,8 @@ class HumanRequirement:
     updated_at: float = field(default_factory=time.time)
     # The room the card is for; when set, a reply from any other room is stale.
     room: str = ""
+    # The revision the accepted tap answered: with `chosen_action`, which tap the card is on.
+    accepted_revision: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -159,6 +161,18 @@ class HumanRequirement:
         self.revision += 1
         self.updated_at = time.time()
 
+    def reopen(self) -> None:
+        """The same card asks again: pending, its choice cleared, as a new revision, so a tap
+        on any earlier revision is stale."""
+        if self.terminal:
+            raise StaleRequirementError(f"{self.id} is terminal ({self.status})")
+        self.status = STATUS_PENDING
+        self.chosen_action = None
+        self.accepted_revision = None
+        self.answer = None
+        self.revision += 1
+        self.updated_at = time.time()
+
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
         machine's label) when the producer left it out. Every card, one place.
@@ -174,6 +188,28 @@ class HumanRequirement:
             if host:
                 device["host"] = host
         return device
+
+    def wire_outcome(self) -> Optional[Dict[str, str]]:
+        """What came of the human's answer, for the card's result line (the client reads `running`,
+        `done`, `failed` and neutral `closed`): `running` once an answer was taken and is being applied;
+        `done` once the driver that sent it saw the runtime carry on (`subject.driven_settled`);
+        `failed` when a driver gave it up, with the driver's own words (`subject.driver_note`, never
+        `answer`, which holds what the human submitted); `closed` when a driver sent the answer
+        (`subject.driven_at`) and the card closed with no such evidence, which is never read as success.
+        None for a card nobody answered, and for a closed card no driver handled: its status says it."""
+        if not self.chosen_action or self.decided_by == "policy":
+            return None
+        subject = self.subject or {}
+        if self.status == STATUS_IN_PROGRESS:
+            return dict(state="running")
+        note = subject.get("driver_note")
+        if self.status == STATUS_EXPIRED and isinstance(note, str) and note.strip():
+            return dict(state="failed", text=" ".join(note.split())[:200])
+        if self.status == STATUS_RESOLVED and subject.get("driven_settled"):
+            return dict(state="done")
+        if self.terminal and subject.get("driven_at"):
+            return dict(state="closed")
+        return None
 
     def to_wire(self) -> Dict[str, Any]:
         wire: Dict[str, Any] = {
@@ -204,6 +240,9 @@ class HumanRequirement:
             subject["superseded"] = True  # closed for a fresh card: a done receipt here is not success
         if subject:
             wire["subject"] = subject
+        outcome = self.wire_outcome()
+        if outcome:
+            wire["outcome"] = outcome
         if self.expires_at is not None:
             wire["expires_at"] = self.expires_at
         if self.turn_on_action:

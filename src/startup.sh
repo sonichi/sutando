@@ -5,6 +5,8 @@
 set -e
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# A run from inside the core inherits its setup-token client secret; it must reach no file or launch.
+. "$REPO/src/claude_setup_token.sh" && claude_drop_setup_token_client
 
 # --with-app is opt-in and parsed here so an unknown flag cannot silently do
 # nothing: every other argument is still ignored exactly as before.
@@ -742,15 +744,17 @@ fi
 # with the tree. The legacy bare-& launch below runs only when no launchd job
 # exists (older checkout without the template, or an install that refused).
 # The proxy keeps running either way; with the status line recorder on, sessions go direct.
+_sessions_go_direct() {
+  [ -r "$REPO/src/skill-manifest-config.sh" ] && [ -r "$REPO/src/claude_routing.sh" ] || return 1
+  . "$REPO/src/skill-manifest-config.sh"
+  . "$REPO/src/claude_routing.sh"
+  claude_direct_routing
+}
 _route_sessions_to_proxy() {
-  if [ -r "$REPO/src/skill-manifest-config.sh" ] && [ -r "$REPO/src/claude_routing.sh" ]; then
-    . "$REPO/src/skill-manifest-config.sh"
-    . "$REPO/src/claude_routing.sh"
-    if claude_direct_routing; then
-      claude_unset_local_proxy
-      echo "  ✓ Claude sessions call Anthropic directly (proxy left running, unused by them)"
-      return 0
-    fi
+  if _sessions_go_direct; then
+    claude_unset_local_proxy
+    echo "  ✓ Claude sessions call Anthropic directly (proxy left running, unused by them)"
+    return 0
   fi
   export ANTHROPIC_BASE_URL=http://localhost:7846
 }
@@ -759,6 +763,17 @@ start_credential_proxy() {
   local _PROXY_INSTALLER="$REPO/src/install-credential-proxy-launchd.sh"
   local _PROXY_SERVICE _PROXY_SCRIPT _state _exit
   _PROXY_SERVICE="gui/$(id -u)/$_PROXY_LABEL"
+  # Direct sessions need no proxy; a loaded job is left for proxy_retire.py to judge.
+  if _sessions_go_direct; then
+    claude_unset_local_proxy
+    echo "  ✓ Claude sessions call Anthropic directly; credential proxy not started"
+    return 0
+  fi
+  if claude_proxy_owner_off 2>/dev/null; then
+    claude_unset_local_proxy
+    echo "  credential proxy kept off (CREDENTIAL_PROXY_ENABLED is off); Claude will connect directly"
+    return 0
+  fi
   if [ -f "$_PROXY_INSTALLER" ] && [ -f "$REPO/src/launchd/$_PROXY_LABEL.plist" ]; then
     # An already-loaded job may carry a plist generated before the current pins existed;
     # the installer owns that comparison because it owns what the plist renders.
@@ -805,6 +820,8 @@ start_credential_proxy() {
     _PROXY_SCRIPT="$REPO/skills/quota-tracker/scripts/credential-proxy.ts"
     [ -f "$_PROXY_SCRIPT" ] || _PROXY_SCRIPT="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path skills/quota-tracker/scripts/credential-proxy.ts)"
   fi
+  # The child inherits the CLAUDE_CONFIG_DIR exported above (the core's own, from
+  # resolve_claude_config_dir), so it hashes to the same keychain item as the core.
   run_node_service credential-proxy "$_PROXY_SCRIPT" > /tmp/credential-proxy.log 2>&1 &
   sleep 1
   if lsof -i :7846 > /dev/null 2>&1; then

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The core's runtime profile (runtime_profile.v1): the builder reproduces the contract fixtures'
-model and plan name for a Claude core and a Codex core; it carries no usage or limit state (that is
+model, plan name and account identity for a Claude core and a Codex core; it carries no usage or limit state (that is
 health.quota, quota_status.v1); its switch tokens are clicks the recovery executor admits; unknown
 is null; a missing or broken input never raises; and contracts/runtime_profile.v1/ is pinned.
 
@@ -8,7 +8,9 @@ Run: python3 tests/runtime-profile.test.py
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
@@ -25,8 +27,10 @@ isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+import codex_account
 import core_limit_hold
 import core_recovery_state
+import core_session_model
 import recovery_actions
 import runtime_models
 import runtime_profile as rp
@@ -34,14 +38,14 @@ import runtime_profile as rp
 CONTRACTS = REPO / "contracts" / "runtime_profile.v1"
 # The consumers (ag2-space/ag2space-backend, ag2-space/cinny-webclient) pin their own copies.
 CONTRACT_HASHES = {
-    "README.md": "ef3a811f48f090cdb5065d6750339def2d79172d8416c9b241eb1a662e2549c6",
-    "heartbeat.claude.json": "d02490ee96a00fe009b7654ab9bc7a4c9c725dc4d2d4e41d094f2de40e2e5698",
-    "heartbeat.codex.json": "c2557f8712d1e42ead34f58c57b997091f8d915120b28228b40f05342f5c0e09",
+    "README.md": "b14635e48d5115176b817e3ce3e469e68bc3980ed43a620a3d3bfe7f6197db6e",
+    "heartbeat.claude.json": "d3b956b77bf0e0b92769d87b6ca82182072acacad133827fb4117f4055c1dce8",
+    "heartbeat.codex.json": "f6d3adcda95fcd74ffa7acdd29910a83f3750833cf69afa8b8272fd46aaf806d",
     "heartbeat.limited.json": "22c78f0f95501624a8e4b3f7253fcbbdcbf901c0dc1c806c75789b998c5bdeb9",
-    "response.claude.json": "846b209c441a824cd30f58854819a0bdb1f530667aba402a87dc67d4eda72272",
-    "response.codex.json": "637b17d0aa771f5b609e4bfa894c3532dae0f0c0ac051fb0d492cdb7c1356653",
+    "response.claude.json": "97838535dbcf8ed3a9ff18cccfcda37c038e8b3dc67635661890c919f4af3060",
+    "response.codex.json": "8142afabcc390e42dfd8b931f8550281d8ec830ada2f638e1d1893e38ef78866",
     "response.limited.json": "57cc952524e593d832a958825f37f09d8151843fbfef7d58b0df874083d15f60",
-    "schema.json": "1144423a98ab38db231dce4a6ac02288c3a2e5741aad62b9611f35a2da96caf6",
+    "schema.json": "22383f12a08c07bf5fae17945b858b5e086b15feb70dbb58913874f6500a7c60",
 }
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 DIGEST = "3f9a2b" + "0" * 10  # core_limit_hold.account_fingerprint's shape: 16 hex
@@ -102,6 +106,7 @@ class Contract(unittest.TestCase):
             self.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
         schema = json.loads((CONTRACTS / "schema.json").read_text())
         jsonschema.Draft202012Validator(schema).validate(claude(1789999995))
+        jsonschema.Draft202012Validator(schema).validate(claude(1789999995, signed_in=WHO))
 
     def test_no_contract_file_carries_usage_or_limit_state(self):
         schema = json.loads((CONTRACTS / "schema.json").read_text())
@@ -121,6 +126,30 @@ class Contract(unittest.TestCase):
                dict(good, workers=[{"worker_id": "../w"}])]
         for b in bad:
             self.assertIsNone(rp.coerce(b), b)
+
+    def test_identity_is_optional_and_refused_unless_exactly_the_schemas(self):
+        good = block("heartbeat.claude.json")
+        self.assertEqual(rp.coerce(good)["identity"], {"email": "owner@example.com", "organization": "Example Org"})
+        bare = {k: v for k, v in good.items() if k != "identity"}
+        self.assertEqual(rp.coerce(bare), bare, "absent when unknown")
+        for who in ({"email": "owner@example.com"}, {"organization": "Example Org"}):
+            self.assertIsNotNone(rp.coerce(dict(good, identity=who)), who)
+        bad = [None, {}, [], "owner@example.com", {"email": "owner@example.com", "uuid": "u-1"},
+               {"email": "not an email"}, {"email": "a@b"}, {"email": "x" * 250 + "@e.co"},
+               {"email": "a\n@example.com"}, {"organization": ""}, {"organization": " Org"},
+               {"organization": "x" * 121}, {"organization": "Org\x00"}, {"email": None},
+               {"email": "a@" + "b" * 260 + ".co"}, {"email": "a\x1b[31m@b.co"}, {"email": "a\u202e@b.co"}]
+        for who in bad:
+            self.assertIsNone(rp.coerce(dict(good, identity=who)), who)
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator.validate(good)
+        for who in ({}, {"email": "owner@example.com", "uuid": "u-1"}, {"email": "not an email"},
+                    {"organization": "x" * 121}):
+            self.assertFalse(validator.is_valid(dict(good, identity=who)), who)
 
 
 class Shapes(unittest.TestCase):
@@ -199,6 +228,42 @@ class ClaudeCore(unittest.TestCase):
         self.assertIsNone(rp.derive(runtime="claude", model=None, offered=[], plan_name="Claude Max",
                                     account_digest=DIGEST, now=1),
                           "an unknown core model sends no block: the schema requires one")
+
+
+WHO = {"email": "owner@example.com", "organization": "Example Org"}
+
+
+class Identity(unittest.TestCase):
+    """The signed-in account's email and organisation: each member bounded and dropped on its own."""
+
+    def test_a_claude_core_carries_the_fixtures_identity(self):
+        want = block("heartbeat.claude.json")["identity"]
+        acct = {"accountUuid": "u-1", "emailAddress": "owner@example.com", "organizationName": "Example Org",
+                "organizationRole": "admin", "organizationUuid": "o-1", "planDisplayName": "Claude Max"}
+        got = claude(1789999995, signed_in=rp_identity(acct))
+        self.assertEqual(got["identity"], want)
+        self.assertEqual(set(got["identity"]), {"email", "organization"}, "no type, role, label or uuid")
+
+    def test_each_member_is_dropped_on_its_own_and_none_left_is_no_key(self):
+        self.assertEqual(claude(1, signed_in={"email": "not an email", "organization": "Example Org"})["identity"],
+                         {"organization": "Example Org"})
+        self.assertEqual(claude(1, signed_in={"email": "owner@example.com", "organization": "x" * 121})["identity"],
+                         {"email": "owner@example.com"})
+        for account in (None, {}, {"email": "", "organization": ""}, {"label": "owner@example.com"}, "x"):
+            self.assertNotIn("identity", claude(1, signed_in=account), account)
+
+    def test_a_codex_block_carries_an_email_it_is_given(self):
+        want = block("heartbeat.codex.json")
+        rows = [{"key": "o0123456789ab", "label": "GPT-5.5", "model": "gpt-5.5", "arg": None, "current": True}]
+        got = rp.derive(runtime="codex", model=rp.codex_model(rows), offered=[], plan_name=None, account_digest=None,
+                        now=want["reported_at"],
+                        signed_in={"email": "owner@example.com", "plan": "pro", "kind": "chatgpt"})
+        self.assertEqual(got["identity"], want["identity"])
+
+
+def rp_identity(acct):
+    import claude_account
+    return claude_account.account_identity(acct)
 
 
 class Labels(unittest.TestCase):
@@ -301,9 +366,45 @@ class Gather(unittest.TestCase):
         self.assertEqual(got["plan"]["name"], "Claude Max")
         self.assertRegex(got["plan"]["account"], r"^acct_[0-9a-f]{6}$")
         self.assertEqual(keys_of(got) & QUOTA_KEYS, set())
+        self.assertEqual(got.pop("identity"), {"email": "someone@example.com"}, "the email rides only as identity")
         text = json.dumps(got)
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
+
+    def test_the_identity_is_the_signed_in_accounts_and_absent_when_it_names_none(self):
+        self.model_list()
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationName": "Example Org",
+            "organizationUuid": "o-1", "planDisplayName": "Claude Max"}}))
+        self.assertEqual(rp.read(self.ws, self.now + 1)["identity"],
+                         {"email": "someone@example.com", "organization": "Example Org"})
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "planDisplayName": "Claude Max"}}))
+        self.assertNotIn("identity", rp.read(self.ws, self.now + 1))
+
+    def codex_core(self, auth):
+        home = self.ws.parent / "codex-home"
+        home.mkdir(exist_ok=True)
+        if auth is not None:
+            (home / "auth.json").write_text(json.dumps(auth))
+        rows = [{"key": "gpt-5.5", "label": "gpt-5.5", "model": "gpt-5.5", "arg": None, "current": True}]
+        self.write("core-runtime.json", {"runtime": "codex", "session": "s", "started_at": self.now - 60})
+        runtime_models.record(self.ws, "codex", rows, now=self.now - 30)
+        return home
+
+    def test_a_codex_core_never_presents_its_cached_sign_in_as_the_account(self):
+        """A sign-in file can outlive a session the provider has refused, so its email is not sent."""
+        payload = json.dumps({"email": "someone@example.com"}).encode()
+        jwt = "h." + __import__("base64").urlsafe_b64encode(payload).decode().rstrip("=") + ".s"
+        for auth in ({"tokens": {"id_token": jwt, "access_token": "secret-token"}}, {"OPENAI_API_KEY": "sk-secret"}):
+            home = self.codex_core(auth)
+            self.assertFalse(codex_account.from_auth_file(home)["verified"], "the file is a cache")
+            with mock.patch.object(codex_account, "home", return_value=home):
+                got = rp.read(self.ws, self.now)
+            self.assertEqual(got["model"]["id"], "gpt-5.5")
+            self.assertNotIn("identity", got)
+            for private in ("someone@example.com", "secret-token", "sk-secret"):
+                self.assertNotIn(private, json.dumps(got))
 
     def quota(self, at, util, account=True):
         """The proxy's write; `account` True stamps the signed-in account's label, a str another's."""
@@ -428,6 +529,293 @@ class Gather(unittest.TestCase):
         self.assertIsNotNone(rp.coerce(big))
         with mock.patch.object(rp, "gather", return_value=big):
             self.assertIsNone(rp.read(self.ws))
+
+
+CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
+WORKER_ENV = {"SUTANDO_CORE_SESSION": "", "SUTANDO_WORKER_ID": "w1", "SUTANDO_INSTANCE_ID": "w1"}
+
+
+def status_line(model_id, shown="Opus 5.5"):
+    return {"model": {"id": model_id, "display_name": shown}}
+
+
+class SelfRunCore(unittest.TestCase):
+    """A core started from a checkout: no model list was ever read, the account names no plan, and
+    pool workers share its sign-in and its settings. Its own session's report names the model."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name) / "ws"
+        self.cfg = Path(tmp.name) / "cfg"
+        (self.ws / "state").mkdir(parents=True)
+        self.cfg.mkdir()
+        p = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.now = time.time()
+        self.write("core-runtime.json", {"runtime": "claude", "session": "s", "started_at": self.now - 600})
+        self.settings("sonnet")
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com"}}))
+        self.digest = core_limit_hold.account_fingerprint(str(self.cfg))
+
+    def write(self, name, data):
+        (self.ws / "state" / name).write_text(json.dumps(data))
+
+    def settings(self, model):
+        (self.cfg / "settings.json").write_text(json.dumps({"model": model} if model else {}))
+
+    def report(self, model_id, env=CORE_ENV, ago=30, shown="Opus 5.5"):
+        return core_session_model.record_statusline(self.ws, status_line(model_id, shown), env=env,
+                                                    now=self.now - ago)
+
+    def shared_quota(self, model_id):
+        """The status line record of the core's sign-in, last refreshed by another session on it."""
+        self.write("quota-state.json", {"source": "statusline", "account": self.digest,
+                                        "last_request": {"model": model_id},
+                                        "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))})
+
+    def test_no_model_list_still_sends_the_model_with_no_switches(self):
+        self.assertFalse((self.ws / "state" / "runtime-models.claude.json").exists())
+        self.assertTrue(self.report("claude-opus-5-5"))
+        got = rp.read(self.ws, self.now)
+        self.assertEqual(got["model"], {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "runtime": "claude"})
+        self.assertEqual((got["switch_options"], got["plan"], got["workers"]), ([], None, []))
+        self.assertEqual(rp.coerce(got), got)
+        self.assertEqual(got.pop("identity"), {"email": "someone@example.com"}, "the email rides only as identity")
+        text = json.dumps(got)
+        for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
+            self.assertNotIn(private, text)
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+
+    def test_the_sessions_model_wins_over_settings_and_the_switch_record(self):
+        """Settings were rewritten by another session's switch; the record is older still."""
+        self.write("model-switch.json", {"model": "haiku", "accepted": True, "ts": "2026-01-01T00:00:00Z"})
+        self.report("claude-opus-5-5")
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["id"], "claude-opus-5-5")
+        self.assertEqual(recovery_actions.current_model(self.ws), "claude-opus-5-5")
+
+    def test_a_switch_record_older_than_a_settings_change_does_not_name_the_model(self):
+        self.write("model-switch.json", {"model": "opus", "accepted": True, "ts": "2026-01-01T00:00:00Z"})
+        runtime_models.record(self.ws, "claude", runtime_models.parse_picker(PICKER, "claude"))
+        self.assertEqual(core_session_model.in_use(self.ws), {"model": "sonnet", "source": "settings"})
+        self.assertEqual(recovery_actions.current_model(self.ws), "sonnet")
+        self.assertIn("Sonnet", rp.read(self.ws, self.now)["model"]["display_name"])
+
+    def test_a_workers_request_on_the_shared_quota_record_is_not_the_cores_model(self):
+        self.shared_quota("claude-haiku-4-5")
+        self.report("claude-opus-5-5")
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["id"], "claude-opus-5-5")
+
+    def test_the_shared_quota_record_alone_never_names_another_family(self):
+        self.shared_quota("claude-haiku-4-5")
+        self.assertIsNone(rp.read(self.ws, self.now), "settings say sonnet, the record a worker's haiku")
+
+    def test_only_the_cores_own_session_reports(self):
+        self.assertFalse(self.report("claude-haiku-4-5", env=WORKER_ENV))
+        self.assertFalse(self.report("claude-haiku-4-5", env={}))
+        for worker in ({"SUTANDO_INSTANCE_ID": "w1"}, {"SUTANDO_WORKER_ID": "w1"}):
+            self.assertFalse(self.report("claude-haiku-4-5", env=dict(CORE_ENV, **worker)),
+                             "a worker that inherited the core's mark is still a worker")
+        self.assertIsNone(core_session_model.observed(self.ws))
+        self.assertTrue(self.report("claude-opus-5-5"))
+        self.assertFalse(self.report("claude-haiku-4-5", env=WORKER_ENV, ago=1))
+        self.assertEqual(core_session_model.observed(self.ws), "claude-opus-5-5")
+
+    def test_a_report_from_before_this_launch_is_not_this_sessions(self):
+        self.report("claude-opus-5-5", ago=900)
+        self.assertIsNone(core_session_model.observed(self.ws))
+        self.assertEqual(core_session_model.in_use(self.ws)["source"], "settings")
+        self.write("core-runtime.json", {"runtime": "codex", "session": "s", "started_at": 1})
+        self.assertIsNone(core_session_model.observed(self.ws), "a Codex core has no Claude session")
+
+    def test_a_quick_restart_on_the_same_model_keeps_the_first_report_of_the_new_launch(self):
+        self.assertTrue(self.report("claude-opus-5-5", ago=40))
+        self.write("core-runtime.json", {"runtime": "claude", "session": "s", "started_at": self.now - 20})
+        self.assertIsNone(core_session_model.observed(self.ws), "the saved report is the previous launch's")
+        self.assertTrue(self.report("claude-opus-5-5", ago=10), "30 s after the last write, and still kept")
+        self.assertEqual(rp.read(self.ws, self.now)["model"]["id"], "claude-opus-5-5")
+        self.assertFalse(self.report("claude-opus-5-5", ago=5), "within this launch the throttle holds")
+
+    def test_a_report_is_kept_whole_or_not_at_all(self):
+        self.assertFalse(self.report("gpt-5.5"))
+        self.assertFalse(self.report("claude-opus; rm -rf"))
+        self.assertFalse(core_session_model.record_statusline(self.ws, None, env=CORE_ENV))
+        self.assertTrue(self.report("claude-opus-5-5", ago=100))
+        self.assertFalse(self.report("claude-opus-5-5", ago=90), "unchanged within a minute: no rewrite")
+        self.assertTrue(self.report("claude-opus-5-5", ago=20))
+        self.assertTrue(self.report("claude-sonnet-5", ago=19, shown="Sonnet 5 (1M context)"), "a change is kept at once")
+        self.assertEqual(rp.read(self.ws, self.now)["model"],
+                         {"id": "claude-sonnet-5[1m]", "display_name": "Claude Sonnet 5", "runtime": "claude"})
+        (self.ws / "state" / core_session_model.FILE).write_text("{ not json")
+        self.assertEqual(core_session_model.in_use(self.ws)["source"], "settings")
+        for bad in ({"v": 2, "id": "claude-opus-5-5", "at": self.now}, {"v": 1, "id": "opus", "at": self.now},
+                    {"v": 1, "id": "claude-opus-5-5", "at": "now"}, [1]):
+            self.write(core_session_model.FILE, bad)
+            self.assertIsNone(core_session_model.observed(self.ws), bad)
+
+    def test_nothing_readable_is_no_model_and_show_prints_what_readers_see(self):
+        with mock.patch.object(core_limit_hold, "launch_model", side_effect=OSError("no config")):
+            self.assertEqual(core_session_model.in_use(self.ws), {"model": None, "source": None})
+        self.report("claude-opus-5-5")
+        out = io.StringIO()
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws), contextlib.redirect_stdout(out):
+            self.assertEqual(core_session_model.main(["show"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"model": "claude-opus-5-5", "source": "session"})
+
+
+
+class PoolWorker(unittest.TestCase):
+    """A pool worker's own lane: the model and folder its run was launched on, no switches, and that
+    folder's plan and account while it is still the account its quota is read for; on the core's
+    folder those are the core's and the block says so."""
+
+    SEAT = "sutando-worker-w1"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.ws, self.cfg, self.own = root / "ws", root / "cfg", root / "cfg-workers" / "w1"
+        for d in (self.ws / "state" / "workers" / "w1", self.cfg, self.own):
+            d.mkdir(parents=True)
+        p = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.now = time.time()
+        (self.ws / "state" / "core-runtime.json").write_text(json.dumps(
+            {"runtime": "claude", "session": "s", "started_at": self.now - 600}))
+        self.account(self.cfg, "core@example.com", "Claude Max", model="opus")
+        self.account(self.own, "worker@example.com", "Claude Pro", model="sonnet")
+        self.run_record("i1")
+        self.has_own = False
+
+    def account(self, folder, email, plan, model):
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": email, "emailAddress": email, "planDisplayName": plan}}))
+        (folder / "settings.json").write_text(json.dumps({"model": model}))
+
+    def run_record(self, run_id, runtime=None):
+        base = self.ws / "state" / "workers" / "w1"
+        (base / "current.json").write_text(json.dumps({"incarnation_id": run_id}))
+        run = {"incarnation_id": run_id, "tmux": {"session_name": self.SEAT}, "ended_at": None}
+        if runtime:
+            run["runtime"] = runtime
+        (base / "incarnations.json").write_text(json.dumps({"incarnations": [run]}))
+
+    def launched(self, folder, model, run="i1"):
+        core_limit_hold.record_launch_account(self.ws, core_limit_hold.account_fingerprint(str(folder)),
+                                              seat=self.SEAT, config_dir=str(folder), run=run, model=model)
+
+    def read(self):
+        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own)
+
+    def test_a_worker_on_the_cores_folder_carries_the_cores_account_marked_shared(self):
+        self.launched(self.cfg, "opus")
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        got = self.read()
+        self.assertEqual(got["model"], {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "runtime": "claude"})
+        self.assertIs(got["shared_with_core"], True)
+        self.assertEqual(got["plan"]["name"], "Claude Max")
+        self.assertEqual(got["plan"]["account"], rp.read(self.ws, self.now)["plan"]["account"])
+        self.assertEqual(got["identity"], {"email": "core@example.com"})
+        self.assertEqual((got["switch_options"], got["workers"]), ([], []))
+        self.assertEqual(rp.coerce(got), got)
+        self.assertEqual(keys_of(got) & QUOTA_KEYS, set())
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+
+    def test_a_worker_on_its_own_folder_reports_its_own_launched_account_unmarked(self):
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-sonnet-5")
+        self.assertNotIn("shared_with_core", got)
+        self.assertEqual((got["plan"]["name"], got["identity"]), ("Claude Pro", {"email": "worker@example.com"}))
+        self.assertEqual(got["plan"]["account"],
+                         core_recovery_state.account_label(core_limit_hold.account_fingerprint(str(self.own))))
+
+    def test_a_re_sign_or_a_new_pick_after_launch_never_renames_the_running_session(self):
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        self.account(self.own, "other@example.com", "Claude Team", model="haiku")
+        (self.ws / "state" / "workers" / "w1" / "model").write_text("claude-haiku-5\n")
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-sonnet-5", "the launched model, not the new pick or settings")
+        self.assertIsNone(got["plan"], "the folder now names another account: no plan, never the new one")
+        self.assertNotIn("identity", got)
+        self.assertNotIn("other@example.com", json.dumps(got))
+
+    def test_only_a_worker_on_the_cores_sign_in_borrows_the_cores_version_of_an_alias(self):
+        """The core's account runs Sonnet 5 as "sonnet"; a worker's own account may resolve it otherwise."""
+        runtime_models.record(self.ws, "claude", runtime_models.parse_picker(PICKER, "claude"))
+        core_session_model.record_statusline(self.ws, status_line("claude-sonnet-5", "Sonnet 5"), env=CORE_ENV,
+                                             now=self.now - 30)
+        self.launched(self.cfg, "sonnet")
+        self.assertEqual(self.read()["model"]["id"], "claude-sonnet-5", "shared: the core's version")
+        self.has_own = True
+        self.launched(self.own, "sonnet")
+        got = self.read()
+        self.assertEqual(got["model"], {"id": "sonnet", "display_name": "Claude Sonnet", "runtime": "claude"},
+                         "own account: the alias by its family, never the core's version")
+        self.assertNotIn("shared_with_core", got)
+        self.launched(self.own, "opus[1m]")
+        self.assertEqual(self.read()["model"]["id"], "opus[1m]")
+        self.launched(self.own, "claude-haiku-5")
+        self.assertEqual(self.read()["model"]["id"], "claude-haiku-5", "a launched full id is its own")
+        for bad in ("default", "gpt-5.5", "sonnet; rm"):
+            self.launched(self.own, bad)
+            self.assertIsNone(self.read(), bad)
+
+    def test_an_own_folder_worker_whose_quota_account_is_unknown_sends_no_plan_or_identity(self):
+        self.has_own = True
+        core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.own), run="i1",
+                                              model="claude-sonnet-5")
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-sonnet-5")
+        self.assertIsNone(got["plan"])
+        self.assertNotIn("identity", got)
+
+    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
+        core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
+        self.assertIsNone(self.read(), "a launch record without the model")
+        self.launched(self.cfg, "opus")
+        self.assertIsNone(self.read(), "a bare alias with nothing to version it is unknown")
+        self.launched(self.cfg, "claude-opus-5-5", run="i0")
+        self.assertIsNone(self.read(), "another run's record never speaks for this one")
+        self.run_record("i2", runtime="codex")
+        self.launched(self.cfg, "claude-opus-5-5", run="i2")
+        self.assertIsNone(self.read())
+        (self.ws / "state" / "workers" / "w1" / "current.json").unlink()
+        self.assertIsNone(self.read())
+
+    def test_a_run_that_changes_mid_read_sends_nothing_and_a_failure_never_raises(self):
+        self.launched(self.cfg, "claude-opus-5-5")
+        real = core_limit_hold.seat_launch_run
+
+        def relaunched(*args):
+            out = real(*args)
+            self.run_record("i9")
+            return out
+        with mock.patch.object(core_limit_hold, "seat_launch_run", relaunched):
+            self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
+        boom = mock.Mock(side_effect=RuntimeError("x"))
+        with mock.patch.object(core_limit_hold, "seat_launch_run", boom):
+            self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
+
+    def test_the_marker_is_exactly_true_or_absent(self):
+        good = block("heartbeat.claude.json")
+        self.assertEqual(rp.coerce(dict(good, shared_with_core=True))["shared_with_core"], True)
+        for bad in (False, 1, "true", None):
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=bad)), bad)
 
 
 if __name__ == "__main__":

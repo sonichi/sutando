@@ -1,0 +1,10 @@
+#!/bin/bash
+# `claude <secret file> <session> <claude> [args]`: takes the launch's one-time client secret, then execs claude.
+# Named claude so the core-window finder still knows the pane; fails closed when the secret cannot be read.
+. "$(cd "$(dirname "$0")/../../../.." && pwd)/claude_setup_token.sh" || exit 78
+if ! claude_take_setup_token_client "$1" "$2"; then
+  echo "setup-token: the launch's client secret could not be read; not starting Claude without it" >&2
+  exit 78
+fi
+shift 2
+exec "$@"

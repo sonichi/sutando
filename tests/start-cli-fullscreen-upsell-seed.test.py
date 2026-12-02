@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -22,19 +21,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "src" / "agent" / "claude" / "cli" / "session-launch.sh"
+SEED = SCRIPT.parent / "seed_claude_config.py"
 
 
 def _seed_program() -> str:
-    m = re.search(r"<<'PY'.*?\n(.*?)\nPY\b", SCRIPT.read_text(), re.S)
-    assert m, "seed PY heredoc not found in session-launch.sh"
-    prog = m.group(1)
+    assert SEED.name in SCRIPT.read_text(), "session-launch.sh no longer runs the seed file"
+    prog = SEED.read_text()
     assert "fullscreenUpsellSeenCount" in prog, "the seed program no longer seeds the upsell counter"
     return prog
 
 
 def _run(ccd: Path, home: Path) -> dict:
-    env = dict(os.environ, _ccd=str(ccd), _cwd="", _accept_bypass="", HOME=str(home))
-    r = subprocess.run([sys.executable, "-c", _seed_program()], env=env, capture_output=True, text=True, timeout=30)
+    env = dict(os.environ, HOME=str(home))
+    r = subprocess.run([sys.executable, "-c", _seed_program(), "--config-dir", str(ccd)], env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     return json.loads((ccd / ".claude.json").read_text()), r.stdout
 

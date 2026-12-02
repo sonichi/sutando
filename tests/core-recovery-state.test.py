@@ -616,6 +616,13 @@ class Contract(unittest.TestCase):
         self.assertEqual(rec["actions"], ["retry_now"])
 
     def test_the_receipt_fixture_uses_the_shared_vocabulary(self):
+        for name in ("receipt.tap.json", "receipt.pending.json"):  # the shapes written today
+            with self.subTest(fixture=name):
+                today = fixture(name)
+                self.assertIn(today["outcome"], crs.RECEIPT_OUTCOMES)
+                self.assertIsNotNone(crs.parse_action_id(today["action_id"]))
+                self.assertIn(today["recovery"]["state"], crs.STATES)
+                self.assertIsInstance(today["tap_revision"], int)
         body = fixture("receipt.json")
         self.assertIn(body["outcome"], crs.RECEIPT_OUTCOMES)
         self.assertIsNotNone(crs.parse_action_id(body["action_id"]))

@@ -75,11 +75,13 @@ import cli_wedge  # noqa: E402
 import core_block_signal  # noqa: E402
 import core_gate_notice  # noqa: E402
 import core_limit_hold  # noqa: E402
+import core_quota_notice  # noqa: E402
 import core_recovery_state  # noqa: E402
 import self_opened_gate  # noqa: E402
 import tmux_probe  # noqa: E402
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -130,8 +132,9 @@ from delivery.pane_gate import (  # noqa: E402
     COMPOSER_PLACEHOLDER, FABLE_TEXT, SGR_STRIP as _ANSI_SGR, TURN_DONE, TURN_SHORT,
     classify_pane as _pg_classify_pane, composer_text as _pg_composer_text, gate_evidence,
     slash_menu_gate_rows,
-    is_usage_limit, limit_baseline, limit_step, live_tail,
-    prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners,
+    is_usage_limit, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
+    deliver as _pg_deliver, send_verdict,
+    prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners, turn_running,
 )
 
 _FABLE_TEXT = FABLE_TEXT
@@ -221,6 +224,71 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
     if not _composer_is_empty(pane) or not idle_since_sign_in(pane, runtime):
         return None
     return RESUME_AFTER_SIGN_IN
+
+
+# Set by --hold-file: while that file exists no key reaches the pane (core_input_hold.py).
+_HOLD_FILE = None
+
+
+def _held(what):
+    """An early no under --hold-file. The sender itself (tmux_pane_keys.hold_gate, which every
+    child script reaches too) is what locks and re-reads the hold as each key goes."""
+    import core_input_hold
+    if not core_input_hold.held(_HOLD_FILE):
+        return False
+    print(f"hold file present: not sending {what}", file=_sys.stderr, flush=True)
+    return True
+
+
+@contextlib.contextmanager
+def _hold_open(what):
+    """The gate on a recovery tap's claim: True when it may be claimed now. Under --hold-file
+    the launcher's lock is held for the block and the hold re-read in it; one claim, never a
+    handler or a wait on a child."""
+    if not _HOLD_FILE:
+        yield True
+        return
+    import core_input_hold
+    with core_input_hold.locked(_HOLD_FILE, wait=False) as mine:
+        ok = bool(mine) and not core_input_hold.held(_HOLD_FILE)
+        if not ok:
+            print(f"{'hold file present' if mine else 'hold lock not had'}: not sending {what}",
+                  file=_sys.stderr, flush=True)
+        yield ok
+
+
+# Typed once into the core's own pane after a sign-in change, while it is stopped at its usage limit.
+CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
+
+
+def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=None):
+    """(key, switch) to type into the core's own pane, else (None, None): it waits on its usage limit
+    at an empty composer (or shows the CLI's stopped-continue line) after its folder's sign-in switched
+    to an account its session picks up by itself, once per switch
+    (core_limit_hold.claim_account_continue). The core is never restarted for it."""
+    if not enabled or seat or runtime not in (None, "claude") or not styled:
+        return None, None
+    stopped = stopped_by_sign_in(styled, CLAUDE)
+    if not (stopped or limit_holds(styled, CLAUDE)):
+        return None, None
+    key = core_limit_hold.claim_account_continue(workspace, now, stopped_line=stopped)
+    return (CONTINUE_AFTER_ACCOUNT_CHANGE, key) if key else (None, None)
+
+
+def send_account_continue(socket, session) -> str:
+    """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
+    its send lock it re-reads the pane and types only into an empty composer that still waits on
+    the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
+    if _held("the account continue"):
+        return "refused"
+    try:
+        out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
+                          refuse_if_pending=True, require_stopped=True)
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    except OSError:
+        return "refused"
+    return send_verdict(out.code)
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -516,7 +584,7 @@ def compose_state(pane, base_health, gateway_alive, process=True, prev_pane=None
         return "blocked-known", _BASE_TO_STATE["paused"][1], None, None
     # A sign-in, refusal or limit (on screen, or a paused queue) outranks a held dialog.
     if (hook and hook[0] == core_block_signal.BLOCKED and pane
-            and not _is_idle_ready(pane, runtime) and not _turn_moving(pane, prev_pane, still_s)):
+            and not _is_idle_ready(pane, runtime) and not _turn_moving(pane, prev_pane, still_s, runtime)):
         kind = _HOOK_KIND.get(hook[1], "permission")
         tail = "\n".join([ln for ln in pane.splitlines() if ln.strip()][-14:])
         return "blocked-human", f"awaiting user: {kind} (hook)", tail or None, kind
@@ -534,7 +602,7 @@ def compose_state(pane, base_health, gateway_alive, process=True, prev_pane=None
         # frozen) still reads hung, preserving genuine wedge detection.
         if pane and _is_idle_ready(pane, runtime, hook):
             return "idle-ready", _BASE_TO_STATE["idle"][1], None, None
-        if pane and _turn_moving(pane, prev_pane, still_s):
+        if pane and _turn_moving(pane, prev_pane, still_s, runtime):
             return "running", _BASE_TO_STATE["working"][1], None, None
         tail = "\n".join([ln for ln in (pane or "").splitlines() if ln.strip()][-14:])
         if process is None:  # no session observed = no wedge evidence; never RECOVER
@@ -549,10 +617,10 @@ def compose_state(pane, base_health, gateway_alive, process=True, prev_pane=None
 FROZEN_TURN_S = cli_wedge.PROVISIONAL_THRESHOLDS["static_high_conf_s"]
 
 
-def _turn_moving(pane, prev_pane, still_s=None):
+def _turn_moving(pane, prev_pane, still_s=None, runtime=None):
     """A turn in flight whose pane changed since the last poll, or within FROZEN_TURN_S. Clocks
     and spinners are normalised away, so a frozen CLI whose timer still ticks is not motion."""
-    if not cli_wedge.frame_working(pane):
+    if not (cli_wedge.frame_working(pane) or turn_running(pane, ADAPTERS.get(runtime or "", CLAUDE))):
         return False
     if still_s is not None and still_s < FROZEN_TURN_S:
         return True
@@ -706,23 +774,48 @@ def capture_styled(socket, session):
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
 
+def _hold_pane(socket, target):
+    """(pane_id, pane_pid) of the target's active pane, or None. The id names one pane for
+    good; the pid is what `respawn-pane` changes while the id stays."""
+    try:
+        r = subprocess.run(["tmux", "-S", socket, "display-message", "-p", "-t", target,
+                            "#{pane_id} #{pane_pid}"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    m = re.fullmatch(r"(%\d+) (\d+)", (r.stdout or "").strip()) if r.returncode == 0 else None
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def _send_step(socket, target, keys, expected_pid=None):
+    import tmux_pane_keys
+    try:
+        r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys, expected_pid=expected_pid),
+                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except Exception:
+        return False
+    return r.returncode == 0
+
+
+def _send_step_held(socket, pane, keys):
+    """One key to the pane read at the start: the sender locks and re-reads the hold, and tmux
+    compares the pane's pid as it sends, so a held or replaced pane gets nothing."""
+    return not _held(repr(keys[-1])) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
+
+
 def send_keys(socket, session, key):
     """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
-    when tmux accepted every step."""
-    import tmux_pane_keys
+    when tmux accepted every step; under --hold-file, False whenever a hold was seen."""
     target = cli_wedge.core_target(socket, session)
     if not target:
+        return False
+    pane = _hold_pane(socket, target) if _HOLD_FILE else None
+    if _HOLD_FILE and pane is None:
         return False
     steps = key if isinstance(key, tuple) else (key,)
     for i, step in enumerate(steps):
         literal = isinstance(key, tuple) and step != "Enter"
         keys = (["-l"] if literal else []) + [step]
-        try:
-            r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys),
-                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-        except Exception:
-            return False
-        if r.returncode != 0:
+        if not (_send_step_held(socket, pane, keys) if _HOLD_FILE else _send_step(socket, target, keys)):
             return False
         if step == "Enter" and i < len(steps) - 1:
             time.sleep(1.0)  # let the command settle before the next line is typed
@@ -857,6 +950,11 @@ def _name_seat(req, session, seat):
     return req
 
 
+def host_reports(state, kind, states=(), kinds=()):
+    """True when the host said (--no-card-state / --no-card-kind) it reports this block itself."""
+    return state in states or (kind is not None and kind in kinds)
+
+
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
              workspace=None):
     """Raise ONE requirement per episode. The Manager dedups on
@@ -893,7 +991,12 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
             req = _name_seat(req, session, seat)
-        return manager.create(req)
+        got = manager.create(req)
+        if got.id == req.id:
+            return got
+        # A limit card kept open after a tap is rewritten from this screen, as the same message.
+        import recovery_actions as _ra
+        return _ra.reread_card(manager, got, req)
     except Exception as exc:  # noqa: BLE001 — never let the card take down the monitor
         print(f"hitl escalation failed: {exc}", file=_sys.stderr)
         return None
@@ -976,7 +1079,9 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd)
         owed = []
-        recovery_actions.run_pending(manager, target, follow_ups=owed)
+        # A tap can run a script that types (a model switch): the hold is read as it is claimed.
+        recovery_actions.run_pending(manager, target, follow_ups=owed,
+                                     admit=lambda: _hold_open("a recovery tap"))
         if not seat:
             recovery_actions.hold_card_step(manager, workspace, session, runtime,
                                             queued=core_gate_notice.queued_count(workspace) or 0)
@@ -1034,6 +1139,11 @@ def crash_loop_step(manager, workspace, session, runtime, last_pane, now):
         return []
 
 
+# The pane states that show the runtime carried on after a driven answer. A blocked state is not
+# one: it is also a refused turn, a usage limit and a paused queue, so it closes the card neutral.
+_CARRIED_ON_STATES = ("idle-ready", "running")
+
+
 def settle_driven(manager, session, prompt, state):
     """Resolve each driven card whose dialog has left the screen: its keys took, so a later
     prompt, even an identical one, mints a new card instead of deduping onto the answered one."""
@@ -1050,6 +1160,13 @@ def settle_driven(manager, session, prompt, state):
                     or tui_gate.limit_card(r)):
                 continue
             if tui_gate.guard_for(session, prompt, state) != r.guard:
+                if state in _CARRIED_ON_STATES:
+                    # Only a runtime seen carrying on is success; a crash or a stall closes neutral.
+                    with manager.store.locked():
+                        cur = manager.get(r.id)
+                        if cur is not None:
+                            cur.subject = {**(cur.subject or {}), "driven_settled": time.time()}
+                            manager.store.save(cur)
                 manager.resolve(r.id)
                 done.append(r.id)
         return done
@@ -1058,9 +1175,15 @@ def settle_driven(manager, session, prompt, state):
         return []
 
 
+def _ask_again(manager, req_id, note):
+    import recovery_actions
+    return recovery_actions.ask_again(manager, req_id, note)
+
+
 def drive_escalations(manager, session, prompt, state, send):
     """Realise a click as keys against the dialog on screen NOW, once; a dialog that
-    changed since the click expires the card. Returns [(req_id, keys or None)]."""
+    changed since the click expires the card (a usage-limit card asks again instead).
+    Returns [(req_id, keys or None)]."""
     if manager is None:
         return []
     acted = []
@@ -1070,10 +1193,15 @@ def drive_escalations(manager, session, prompt, state, send):
         from hitl.schema import STATUS_IN_PROGRESS
 
         def _expire(req_id, note):
+            # A limit card is one message per episode: it asks again with the note, never a new card.
+            if _ask_again(manager, req_id, note):
+                return
             with manager.store.locked():
                 cur = manager.get(req_id)
                 if cur is not None:
                     cur.answer = {"note": note}
+                    # The driver's own words, apart from `answer`: the card's result line shows only these.
+                    cur.subject = {**(cur.subject or {}), "driver_note": note}
                     manager.store.save(cur)
             manager.expire(req_id)
 
@@ -1125,13 +1253,93 @@ def drive_escalations(manager, session, prompt, state, send):
 _REPO = _Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 
 
+_LIMIT_LINE = tuple(rx for name, rx in cli_wedge.ABNORMAL_PATTERNS if name in cli_wedge.PROVIDER_LIMIT_PATTERNS)
+
+
+def limit_reset(text, now=None):
+    """(words, epoch or None): when the limit banner's own line says it resets; ('', None) when it does
+    not. No other line of the pane is read: none of it may reach the DM."""
+    now = time.time() if now is None else now
+    lines = str(text or "").splitlines()
+    for line in reversed(lines):
+        if any(rx.search(line) for rx in _LIMIT_LINE):
+            at = core_limit_hold.parse_reset(line, now)
+            words = core_quota_notice.reset_from_epoch(at, now) if at else core_quota_notice.reset_from_text(line)
+            if words:
+                return words, at
+            break
+    # The limit menu's own option names the time when the banner does not:
+    # "Wait here, then continue automatically at Nov 28 at 1pm".
+    for line in reversed(lines):
+        if _MENU_RESUME.search(line):
+            at = core_limit_hold.parse_reset(line, now)
+            if at:
+                return core_quota_notice.reset_from_epoch(at, now), at
+    return "", None
+
+
+_MENU_RESUME = re.compile(r"\bcontinue automatically at\b", re.I)
+
+
+def quota_step(quota, limited, text, now=None):
+    """The core's quota notice (core_quota_notice): the account card once per limit, cleared once the
+    pane shows the core idle or working again. Never fatal to the monitor."""
+    if quota is None:
+        return ""
+    try:
+        done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
+                         credits=core_quota_notice.credits_offered(text, quota.workspace)) \
+            if limited else quota.cleared()
+    except Exception as exc:  # noqa: BLE001
+        done = f"quota-failed ({type(exc).__name__})"
+    if done:
+        print(f"quota: {done}", file=_sys.stderr, flush=True)
+    return done
+
+
+def is_signed_out(state, kind):
+    """A settled reading of the core signed out: its login refused, or Claude's login menu on screen."""
+    return state == "logged-out" or (state in ("blocked-human", "blocked-known") and kind == "login")
+
+
+def signed_out_step(quota, state, kind, runtime, now=None):
+    """While the core (Claude Code) stands signed out, the owner gets the account card the way a usage
+    limit sends it: once when it starts, then once for each owner message that arrives meanwhile
+    (core_quota_notice, why SIGNED_OUT). The episode ends where a limit's does: the pane idle or
+    working again (limit_reply_step). Returns what was done, or ''."""
+    if quota is None or runtime not in (None, "claude") or not is_signed_out(state, kind):
+        return ""
+    try:
+        done = quota.hit(tasks=core_quota_notice.owner_waiting(quota.workspace),
+                         why=core_quota_notice.SIGNED_OUT)
+    except Exception as exc:  # noqa: BLE001 - never let the card take down the monitor
+        done = f"signed-out-card-failed ({type(exc).__name__})"
+    if done:
+        print(f"signed out: {done}", file=_sys.stderr, flush=True)
+    return done
+
+
+def card_replaces_notice(quota, kind, prompt, now=None):
+    """Whether the core's usage-limit screen is told by the account card, posted, in place of the
+    paused notice and the monitor's limit card. A rate limit keeps its notice."""
+    if quota is None or not is_usage_limit(kind, prompt):
+        return False
+    limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
+    return (limit is None or limit.kind == "usage-limit") and quota.carded()
+
+
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
-                     seat=None, label=None, retry_cmd=None, card_surface=False):
+                     seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
+                     account_cmd=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
     prompt) after and before the debounce. The core's seat is `seat` None; a worker seat (its tmux
-    session) acts only with the `retry_cmd` argv its pool injected. Returns the reply ids acted on."""
+    session) acts only with the `retry_cmd` argv its pool injected. The core's `quota` notice, when
+    given, sends the account card for a usage limit in place of the paused notice; a card that cannot
+    be posted leaves the notice to tell it. A held worker seat whose folder is signed in to another
+    account than the one it runs on is restarted with the `account_cmd` argv its pool injected
+    (core_limit_hold.restart_seat_on_account_change). Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1140,16 +1348,32 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 {"launcher": str(repo / "src" / "agent" / "start-cli.sh"),
                  "switch": str(repo / "scripts" / "switch-model.sh")})
     try:
+        if not seat and core_limit_hold.release_on_account_change(workspace, now, live=True):
+            print("limit hold lifted: the core is signed in to another account", file=_sys.stderr, flush=True)
         state, kind, prompt = settled
         if state == "blocked-human" and is_usage_limit(kind, prompt):
+            carded = False
+            limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
+            if not seat and quota is not None and (limit is None or limit.kind == "usage-limit"):
+                quota_step(quota, True, prompt, now)
+                carded = card_replaces_notice(quota, kind, prompt, now)
+                if not carded:
+                    quota.yield_to_notice()
             if core_limit_hold.hold_while_wedged(workspace, prompt, now, seat=seat, seat_label=label,
-                                                 card_surface=card_surface) is None:
+                                                 card_surface=card_surface, account_card=carded) is None:
+                return []
+            if seat and account_cmd and core_limit_hold.restart_seat_on_account_change(
+                    workspace, seat, account_cmd, now):
+                print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
                 return []
             return core_limit_hold.handle_owner_actions(workspace, now, relaunch=relaunch, seat=seat)
         seen_state, seen_kind, seen_prompt = seen
         if pane and pane.strip() and not (seen_state == "blocked-human" and is_usage_limit(seen_kind, seen_prompt)) \
+                and not is_signed_out(seen_state, seen_kind) \
                 and ((_is_idle_ready(pane, runtime) and refused_turn(pane) is None) or cli_wedge.frame_working(pane)):
             core_limit_hold.release_pane_hold(workspace, now, seat=seat)
+            if not seat:
+                quota_step(quota, False, "", now)
     except Exception as exc:  # noqa: BLE001 — never let the hold take down the monitor
         print(f"limit reply step failed: {exc}", file=_sys.stderr)
     return []
@@ -1170,6 +1394,11 @@ def _atomic_write(path, payload):
     with open(tmp, "w") as f:
         json.dump(payload, f, indent=2)
     os.replace(tmp, path)
+
+
+def _sleep(seconds):
+    """The loop's own wait. A test stubs this one, not time.sleep: libraries the loop calls sleep too."""
+    time.sleep(seconds)
 
 
 def main():
@@ -1194,7 +1423,26 @@ def main():
     ap.add_argument("--retry-cmd", default="",
                     help="a worker seat's restart, as one shell-quoted argv its pool injects; with it "
                          "the owner's \"retry now\" reply to the seat's limit pause restarts that seat")
+    ap.add_argument("--account-change-cmd", default="",
+                    help="a worker seat's restart for a sign-in to another account, as one shell-quoted "
+                         "argv its pool injects; without it a seat is never restarted for that")
+    ap.add_argument("--quota-card-script", default=str(_REPO / "skills" / "account-switch" / "scripts" / "account_card.py"),
+                    help="the core's account card script (default: this checkout's), so a usage-limit "
+                         "screen sends the owner that card whichever launcher started this monitor (one "
+                         "started while the core ran on Codex outlives a switch to Claude Code); '' for none")
+    ap.add_argument("--no-card-state", action="append", default=[], metavar="STATE",
+                    help="raise no card for this state: the host reports it itself (repeatable)")
+    ap.add_argument("--no-card-kind", action="append", default=[], metavar="KIND",
+                    help="raise no card for this gate kind: the host reports it itself (repeatable)")
+    ap.add_argument("--hold-file", default="",
+                    help="send no keys to the pane while this file exists; a host re-launching the core sets "
+                         "it with `core_input_hold.py set`, which waits out a key being sent")
     a = ap.parse_args()
+    global _HOLD_FILE
+    _HOLD_FILE = a.hold_file or None
+    if _HOLD_FILE:
+        import tmux_pane_keys
+        os.environ[tmux_pane_keys.HOLD_ENV] = _HOLD_FILE  # every sender this monitor starts
     if a.helper_receipt_dir:
         from external_core_helpers import publish
         from workspace_default import resolve_workspace
@@ -1233,6 +1481,14 @@ def main():
     last_live_pane = None
     state_dir = os.path.dirname(os.path.abspath(a.out))
     workspace = _Path(os.path.dirname(state_dir))
+    quota = None
+    if a.quota_card_script and not a.seat and os.path.isfile(a.quota_card_script):
+        def _log(*parts):
+            print(*parts, file=_sys.stderr, flush=True)
+        quota = core_quota_notice.QuotaNotice(
+            workspace, "Claude Code",
+            core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
+            runtime="claude")
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1264,7 +1520,7 @@ def main():
             # The model picker on screen is the one read for the card's model list; it is no gate.
             if a.once:
                 return
-            time.sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+            _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
             continue
         if a.chat_escalation and not a.seat:
             crash_loop_step(hitl, workspace, a.session, runtime, last_live_pane, time.time())
@@ -1297,7 +1553,10 @@ def main():
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
                              pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
-                             card_surface=a.chat_escalation)
+                             card_surface=a.chat_escalation, quota=quota,
+                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None)
+            if not a.seat:
+                signed_out_step(quota, state, kind, runtime)
 
         # The actor: only a settled, allowlisted gate is typed at, once per instance.
         key = answer_step(state, kind, prompt, answered_prompt, a.auto_answer)
@@ -1321,11 +1580,20 @@ def main():
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
+        if a.auto_answer and runtime in (None, "claude"):
+            core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.
         rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer)
         if rkey and send_keys(a.socket, a.session, rkey):
             resumed_at = time.time()
             last_answered = {"kind": "signed-in", "key": rkey, "at": resumed_at}
+        ckey, cto = (None, None) if attempted or rkey else account_continue_step(
+            workspace, styled_pane, runtime, a.seat, a.auto_answer)
+        if ckey:
+            verdict = send_account_continue(a.socket, a.session)
+            core_limit_hold.settle_account_continue(workspace, cto, verdict)
+            if verdict == "sent":
+                last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)
@@ -1359,13 +1627,19 @@ def main():
                             socket=a.socket, seat=a.seat or None,
                             retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None)
             verdict, idle_ticks = card_step(bool(pane and pane.strip()), state, idle_ticks, a.stable, settling)
-            if verdict == "escalate":
+            if verdict == "escalate" and not a.seat and (
+                    card_replaces_notice(quota, kind, prompt)
+                    or (is_signed_out(state, kind) and quota is not None
+                        and quota.carded(core_quota_notice.SIGNED_OUT))):
+                pass  # the account card is this limit's (or sign-out's) one message
+            elif verdict == "escalate":
                 drive_escalations(hitl, a.session, prompt, state,
                                   lambda k: send_keys(a.socket, a.session, k))
                 # Only the core's own seat owns tasks/; a worker's queue lives elsewhere.
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
-                req = escalate(hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                               queued=queued, runtime=runtime, workspace=workspace)
+                req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
+                    hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
+                    queued=queued, runtime=runtime, workspace=workspace)
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
@@ -1377,7 +1651,7 @@ def main():
                     core_gate_notice.end_outage(workspace)
         if a.once:
             return
-        time.sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+        _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
 
 
 if __name__ == "__main__":

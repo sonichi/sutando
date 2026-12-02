@@ -157,10 +157,22 @@ the id is its name, the recipient is its folder, and the worker reads the payloa
 location records nothing, because it does not move until `finish`. Two records, two
 different facts — who owns it, what it says — so nothing can disagree.
 
+The router does write one thing into a sentinel it creates or renews: a lease,
+`{"delivered_at": <unix time>, "ttl_s": <seconds>}` (`pool_delivery.lease_body`,
+`WORKER_POOL_DELIVERY_TTL_S`, default 4 h). It never changes who holds the task; every
+reader still keys on the name. It bounds how long the holding worker may answer that
+task as a core agent (`connections.task_reply_agent` through `pool_holder.pool_delegation`).
+A lapsed, missing or unreadable lease is logged as `pool_delegation_not_current` and still
+allowed (`WORKER_POOL_DELIVERY_EXPIRY=warn`). `enforce`, which would refuse it, is not
+available: until `pool_delivery.ENFORCE_AVAILABLE` flips, a configured `enforce` reads as
+`warn` and logs `pool_delegation_enforce_unavailable`. A refused reply would leave the task
+in neither lane, with no hand-back or renewal path (the review gap raised on #6760); the
+constant flips only in the change that adds that path.
+
 **Why not move the payload into the folder instead** (the rescue line's shape, and a
 draft of this section): a set to N workers then costs N copies of the payload plus a
 persisted member list so a crash mid-copy resumes rather than repeats. With sentinels a
-set is N empty files and one payload, and that machinery does not exist. The price is
+set is N small sentinels and one payload, and that machinery does not exist. The price is
 two extra residue rows below — a sentinel whose payload was archived, and a payload
 archived between noticing the sentinel and reading it — both bounded and cheap.
 
@@ -384,6 +396,147 @@ deduplicates the login request onto it; cleanup closes it after the pane recover
 not merely because its older card type differs. Other legacy acknowledgments keep
 their existing behavior. No login warning restarts or types into a worker session.
 
+**One exception: a sign-in to another account.** A usage limit belongs to the account.
+Claude Code (2.1.332) picks up a sign-in another session made in the same folder by
+itself, on its next request, unless the folder holds a stored sign-in file
+(`.credentials.json`). A session parked at the limit sends no request of its own: the
+sign-in change stops its automatic continue ("Automatic continue stopped · your login
+changed or ended · send a prompt to continue"), and the next prompt it gets runs on the
+new sign-in. So a Claude seat held on a limit when its folder's sign-in switches is sent
+one `continue` through the pool's guarded sender (`pane_gate.deliver`, i.e.
+`scripts/tmux-send-line.sh --refuse-if-pending --require-stopped`: under its send lock the
+pane must still wait on the limit alone or show the CLI's stopped-continue line, at an empty
+composer), once per seat and switch (`account-move-continue.<session>.json`,
+claimed before the send, so the seat's watcher and the pass below never both type it). Only
+exit 0 counts as sent, and only an exit the sender gives before typing anything (2 to 8) is a
+refusal; after typing, the sender re-reads the pane and withholds Enter unless the composer holds
+exactly the line on a pane still stopped (exit 9), and any later failure is 125. An outcome nobody
+confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did not finish) keeps
+its claim, is never typed again, and the card says continue may not have gone
+through while the seat still shows its limit. Claude Code's usage-limit menu takes no typed
+line: nothing is typed and the card says to choose an option on its usage-limit card.
+Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). A session is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. It is not restarted. Only when the seat's folder
+holds a stored sign-in file, which keeps sessions on the old sign-in, is it restarted
+into its own session with its owed work kept (below), and its card closes when the
+restarted pane is idle. The file is only checked for (`os.path.lexists`); nothing opens,
+moves or removes it. Nothing else restarts a wedged live session.
+
+- Each Claude run that starts records the account it launched under, for its seat only
+  (`core-launch-account.<session>.json`: a digest of the account and the folder it
+  signs in from, the worker's own folder when it has one). It is read before the
+  launcher runs and again after; when the two differ, a sign-in landed while the CLI
+  loaded, so the record is unknown, never the newer account. The seat's limit hold
+  carries that account.
+- The seat's input watcher compares it with the folder's sign-in on each pass while
+  the seat stands at a limit screen, and starts the command the pool injected,
+  `pool_manage.py retry <worker> --parked-only`. The core's own monitor never does.
+- With no stored sign-in file in the seat's folder, that command types `continue` as
+  above, when the pane still waits on the limit (or shows the CLI's stopped-continue
+  line at an idle prompt) and the composer is empty; a refused send is tried again on
+  the watcher's next try. The rest of this list is the restart fallback.
+- That command re-checks under the pool's lock, right before the kill: the pool is
+  not suspended, the owner has not stopped or retired the worker, the hold's
+  account still differs from the sign-in, and the pane
+  still waits on the limit and nothing else (the wait banner or the CLI's limit
+  menu; a running turn or any other dialog is left alone), with no background work
+  in its footer (as below; a parked seat's shells and agents are not ended without
+  the owner's "Move now"). A seat it skips is not
+  touched or announced. Its runs close `crashed`, so a seat whose start then fails
+  reads as dead and the death ladder starts it again.
+- An account that cannot be read, on either side, restarts nothing. At most
+  `SEAT_RESTART_MAX` (3) tries are started per sign-in, 5 then 10 minutes apart;
+  after that the card and the owner's "retry now" remain.
+
+Known limits: a seat started before its account was recorded, or by a watcher
+started before this command existed, waits for its reset or the owner's tap. A try
+the pool skipped is not counted, up to 12 of them, and the next one still waits its
+turn. This restart never lifts a pause: it puts back the state it found, under the
+lock the owner's stop takes, and a stop that lands before the start leaves the seat
+down for the owner to start. A seat idle
+under a banner left from a finished turn has no hold and is not restarted: it is not
+blocked until a turn is refused. Codex seats are out of scope.
+
+**A second exception: the owner's account switch moves every session on the shared
+folder** (owner decision, 2026-11-30). After the core's folder is signed in to another
+account, the pool's pass (`pool_account_move.py`, run by every sweep and, for 45 minutes
+after a switch the account card made, once a minute) compares each session's launch
+record with the folder's sign-in now.
+
+With no stored sign-in file in the core's folder (the usual case), nothing is
+restarted: every session there picks up the new sign-in from its next request, within
+about 30 seconds of the sign-in. A worker that is stopped at its usage limit is sent
+`continue` once per switch, as in the exception above (the same record, so
+it is sent once whichever path gets there first). The card says per session "will use
+the new account from its next request", "sent continue (was stopped at its limit)", or,
+when the send was refused (a draft in its composer, the CLI's limit menu), "stopped at
+its limit; continue not sent yet", tried again on the next pass. It offers no Move now.
+"On the new account ✓" needs evidence: a launch on the new account since the switch. A
+session that adopted the sign-in in place keeps its old launch record, so the card never
+claims it; there is one card per switch, a card the next switch finds open is withdrawn,
+and it closes once nothing is left to send (or after 24 hours) and is not raised again for
+that switch (`account-move-adopted.json`); a session that stops later is still sent its one. The core is not restarted either: its
+own monitor types it one `continue` when it is stopped at its limit
+(`docs/core-recovery-record.md`, "A sign-in to another account while the core waits on
+its limit").
+
+With a stored sign-in file there, sessions keep the old sign-in until about five minutes
+before its token expires, so the pass falls back to restarting, and the card says why
+("A stored sign-in file stops sessions picking up the new account by themselves; they
+restart instead."). A worker on the old account is moved with
+`pool_manage.py retry <worker> --account-move safe`: the same conversation resumed,
+owed work kept. This restarts a live session that is not wedged, deliberately:
+
+- Only a Claude worker whose run launched from the core's folder; never a Codex worker,
+  a worker on a folder of its own, one whose launch account was not recorded, or one
+  whose account (or the folder's) cannot be read. The core is never restarted here;
+  its own switch path restarts it.
+- Only at a safe moment, re-read under the pool's lock right before the kill: parked
+  at a usage limit (as above) or idle at its prompt, and in both cases with no
+  background work, which is what Claude Code's footer counts below the prompt row
+  ("2 shells, 1 monitor", "← 2 agents", "1 background task") or a running background
+  agent's row. A turn in flight or a dialog waits; the next pass looks again.
+- The seat's own task watcher is not background work when it is known to run as a
+  Monitor: its launcher set `SUTANDO_TASK_WATCH_MOD` empty in the seat's tmux session
+  (so `/startup --worker` starts the watcher with the Monitor tool) and a session-role
+  watcher holds its inbox (`pool_supervise.session_watcher_holds`). Then one monitor is
+  discounted. When the Mod hosts the watcher, or either reading fails, every monitor
+  counts, and a row that cannot tell says "its task watcher may be one of them".
+- A worker with background work waits too: a restart ends its shells and agents. The
+  card offers "Move now" for it, and only for it (never for a turn or a dialog); that
+  is `--account-move now`, the owner's choice to end that work. The pool re-reads the
+  pane under its lock: a turn or a dialog now on screen is not ended, and the card
+  says Move now was not done. The move is bound to the account digest the card was
+  made for (`--account-to`): if the folder holds another account by then, nothing is
+  moved and the card says the account changed again. It still needs a live run on the
+  old account, not stopped, retired or suspended. A press is never held back by the
+  automatic retry spacing; the pool's lock still serializes it.
+- The same pause, suspension and lock rules as the parked restart: the pause found is
+  put back; a stop that lands first leaves the seat down. Each restart records its
+  outcome (`account-move-outcome.<session>.json`); a skipped one (a turn started in
+  between, background work appeared) puts the row back to its waiting reason and is not
+  a spent try. At most 3 restarts that ran (or never reported) are asked per worker and
+  account, 10 minutes apart; after that the card keeps "Move now".
+- One HITL card per new account names every session on the folder (both modes): "on the new
+  account ✓" only once that session's launch record says so; otherwise waiting (and
+  why), restarting, or still on the old account until it restarts. Each change is a
+  new revision of that one card, which the projector edits in place. One DM reminder
+  after 30 minutes of waiting; the card closes when every session is on the new
+  account, or after 24 hours.
+
+Known limits: the footer wording is Claude Code's and can change; a count it no longer
+shows reads as no background work, so the move would end that work. A watcher Monitor
+that has stopped while the session env still says Monitor is not discounted, because no
+watcher holds the inbox; a seat whose Mod was enabled but whose boot still fell back to a
+Monitor waits until "Move now". A worker started
+before launch accounts were recorded is never moved and the card says so. A core with
+no desktop account store can only move onto whatever account the folder is signed in
+to now; nothing here stores or copies a sign-in. Until it has moved, the worker's status
+line names the account it launched on and "restart to use <new>" (or "previous account ·
+restart to switch"), never the folder's new account. The adoption relies on Claude Code's
+behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
+otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
+next task.
+
 A card decision repeats on each tick until the card is actually created, so one
 unreadable capture delays it by a tick rather than suppressing it. The clocks are
 tick-bound: with the 300 s timer the three-sighting sustain, not the 90 s line,
@@ -530,7 +683,7 @@ parses the headers with `local_task_protocol`, never by hand.
  "bindings":{"!abc:ag2.space":"7c54b230a8d94ea9b86f52d70134ac68","!def:ag2.space":["7c54b230a8d94ea9b86f52d70134ac68","e1f0a94c73bd4a1e8c6f2b5d09a7e341"]}}
 ```
 
-A sentinel is empty, so an assignment carries no roster `version`; the router reports the version of the pass in its status output only.
+A sentinel carries only its lease, so an assignment carries no roster `version`; the router reports the version of the pass in its status output only.
 
 `create_worker.py` validates an existing roster through
 `pool_roster.validate_current_roster` before previewing or launching a worker.
