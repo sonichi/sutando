@@ -162,14 +162,21 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
             self.assertEqual(self.answer(path).strip(), agent_card.UNMATCHED_CLICK, kw)
         self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
 
-    def test_a_tap_on_a_card_since_replaced_is_refused(self):
+    def test_a_tap_on_a_card_since_replaced_acts_through_the_newer_one_and_only_once(self):
         card, eid = self.quota_card()
         self.post()                                    # the owner asked for the card again: a newer one acts
         use = [i for i in suite.picks(card) if i["reply"].startswith("Use ")][0]["reply"]
         path = self.tap_task(use, eid)
         self.assertEqual(self.intercept(path), sci.ANSWERED)
-        self.assertEqual(self.answer(path).strip(), agent_card.UNMATCHED_CLICK)
-        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+        self.assertTrue(self.answer(path).strip().startswith("Switched to alice@example.com"), self.answer(path))
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        # The switch's fresh card no longer offers it: the same pick again (the core answers, no longer held)
+        # goes to the card's handler as stale, is told so, and changes nothing.
+        path = self.tap_task(use, eid, name="task-again", source_message_id="$again")
+        self.assertEqual(self.click(path), {"status": "command", "card": "account", "run": acc.HANDLER, "stale": True})
+        self.assertEqual(self.run_(["reply", "--task-file", str(path)]),
+                         (0, {"status": "say", "say": "You're already on alice@example.com · Acme."}))
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
 
     def test_a_tap_waits_for_the_core_when_it_can_answer(self):
         _, eid = self.quota_card()

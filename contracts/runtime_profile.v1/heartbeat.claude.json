@@ -22,6 +22,7 @@
       {"token": "haiku", "display_name": "Claude Haiku 5"}
     ],
     "plan": {"account": "acct_3f9a2b", "name": "Claude Max"},
+    "identity": {"email": "owner@example.com", "organization": "Example Org"},
     "workers": [
       {
         "worker_id": "w-research",

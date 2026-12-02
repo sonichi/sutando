@@ -51,7 +51,7 @@ a new key with "Add API key…".
   A file an earlier engine filed under the workspace id alone is read too and listed once under the
   account's current key. A button made before then never switches (that file was shared by everyone in
   the workspace, so it may hold another person now): it asks for a fresh card.
-- **Add another account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
+- **Add account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
   Anywhere else it answers with where to sign in: Settings → Connections → the Sutando (on this
   computer) row → "Switch account". The app's sign-in terminal shows the link and takes the code in its
   own box. Then the owner asks for the card again.
@@ -77,8 +77,13 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   (written whole). A failure puts the previous item back; a settings write that failed is read back
   first: the switch is told as made only when the new identity is in place and the Keychain item reads
   back as the new sign-in (by fingerprint); otherwise both stores are put back and read back, and the
-  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions move on their next request, within about a
-  minute." Running sessions re-read the item within about 30 s; the core is not restarted.
+  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions follow on their next request." Running sessions re-read the item within about 30 s; the core is not restarted.
+- **Only a working sign-in is switched to.** Before the write, a saved sign-in expiring within 5 minutes
+  is refreshed with its refresh token at Claude Code's token endpoint; the renewed one is saved back to
+  its item and used. Refused by the endpoint (400/401/403): "<label>'s saved sign-in has expired, so I kept
+  the account in use. Tap "Add account" to sign <label> in again." No answer, another status, or an
+  answer without a token and an expiry more than 5 minutes away is "I couldn't check …", never taken as working. Either way the folder is untouched.
+  When the sign-in being left was not saved, the answer names that account, not the one switched to.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists
@@ -199,7 +204,10 @@ pick is handed as it is to `skills/runtime-switch/scripts/runtime_card.py`'s own
 owner's tap, in the DM the card was posted in, on a card this agent posted, acts
 (`agent_card.click_verdict`). A "Use" tap acts only for a key that card offered and the store still
 holds; a tap on the account already in use changes nothing; a second switch while one is under way is
-refused. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
+refused. A tap on a card a newer account card replaced (the card posted again, or the fresh card a switch
+posts) acts when the newer card offers the same choice; otherwise nothing acts: a "Use" of the account
+already in use answers "You're already on X.", anything else answers that the card was out of date, with
+the current card. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
