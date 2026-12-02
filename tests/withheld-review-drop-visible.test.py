@@ -228,7 +228,14 @@ with tempfile.TemporaryDirectory() as td:
             # a second pass, after the first notice was delivered and its file removed, sends no second one
             logged.clear()
             sent.clear()
-            with mock.patch.object(m.team_result_guard, "update_record", side_effect=OSError("disk full")):
+            real_update = m.team_result_guard.update_record
+
+            def mark_write_fails(path, record, *args, **kw):
+                if m.team_result_guard.DROPPED_FIELD in record:
+                    raise OSError("disk full")
+                return real_update(path, record, *args, **kw)
+
+            with mock.patch.object(m.team_result_guard, "update_record", side_effect=mark_write_fails):
                 got = drop("task-drop-unmarked", "!fresh-unmarked:ag2.space")
                 drain()
                 first_gone = not list(m.RESULTS_DIR.glob("proactive-*withheld-dropped*"))
@@ -466,7 +473,9 @@ with tempfile.TemporaryDirectory() as td:
             check(not [b for _, b in sent if "task-owner-unknown" in b], "l) an unreadable owner holds the notice")
             entry = json.loads(m._drop_notice_ledger(m.team_result_guard.withheld_review_artifact(
                 m._STATE, "task-owner-unknown", BODY).stem).read_text())
-            check(entry.get("owner") == OWNER and not entry.get("queued"),
+            recorded = json.loads(m.team_result_guard.withheld_review_artifact(
+                m._STATE, "task-owner-unknown", BODY).read_text()).get("review_owner")
+            check(entry.get("owner") == recorded == OWNER and not entry.get("queued"),
                   f"l) the held entry is bound to the owner the review was sent to, never empty ({entry.get('owner')!r})")
             m._retry_withheld_reviews()
             drain()
@@ -504,6 +513,60 @@ with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(m, "_retry_held_drop_notices", side_effect=OSError("disk")):
                 m._retry_withheld_reviews()
             check(any("drop notices: retry deferred" in ln for ln in logged), "l) a retry pass that raises is logged")
+
+            # --- (n) the agent is relinked to another owner between the refused send and the reroute: the
+            # review is held and sent nowhere; with the same owner the reroute still delivers
+            for relinked in (True, False):
+                tid, fresh = f"task-relink-{relinked}", f"!fresh-relink-{relinked}:ag2.space"
+                sent.clear()
+                creates.clear()
+                logged.clear()
+                lane("", AGENT, OWNER, OWNER_DM)
+                m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+                m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+                refusing.clear()
+                refusing.add(OLD)
+                created[0] = fresh
+                if relinked:
+                    hook[OLD] = lambda: lane("", AGENT, "@new-owner:ag2.space", OWNER_DM)
+                write_task(tid)
+                got = scan_for_a_minute(tid)
+                hook.pop(OLD, None)
+                reviews = [r for r, b in sent if "Private result review" in b or "Yes" in b]
+                if relinked:
+                    check(reviews == [OLD] and not creates,
+                          f"n) after a relink the reroute sends the review nowhere ({reviews}, {creates})")
+                    check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "")
+                          and any("HELD" in ln for ln in logged),
+                          f"n) the review is held, visibly ({got[-1][1]})")
+                    listed = [d["task_id"] for d in m.team_result_guard.dropped_reviews(m._STATE)]
+                    check(tid in listed, "n) the record the health-check probe lists marks the held review")
+                    drain()
+                    check(not [b for r, b in sent if tid in b], "n) no notice reaches the new owner's DM")
+                else:
+                    check(reviews == [OLD, fresh, fresh] and creates == [fresh],
+                          f"n) with the same owner the reroute delivers to a new room ({reviews})")
+            lane("", AGENT, OWNER, OWNER_DM)
+
+            # --- (o) a dropped review whose record carries no owner: its notice stays held, never bound to
+            # whoever owns the lane when it is queued
+            sent.clear()
+            lane("", AGENT, OWNER, OWNER_DM)
+            write_task("task-unowned")
+            m._guarded_result_body("task-unowned", "[channel: !elsewhere:ag2.space]\nunowned output\n")
+            unowned = m.team_result_guard.withheld_review_artifact(
+                m._STATE, "task-unowned", "[channel: !elsewhere:ag2.space]\nunowned output\n")
+            bare = json.loads(unowned.read_text())
+            bare.pop("review_owner", None)
+            bare["status"] = "pending_dm"
+            unowned.write_text(json.dumps(bare))
+            m._report_dropped_review(unowned, "both rooms refused", "task-unowned")
+            for _ in range(2):
+                m._retry_withheld_reviews()
+                drain()
+            entry = json.loads(m._drop_notice_ledger(unowned.stem).read_text())
+            check(not [b for _, b in sent if "task-unowned" in b] and entry.get("owner") == "",
+                  f"o) with no owner on the record the notice stays held ({entry.get('owner')!r})")
     finally:
         for n, v in saved.items():
             setattr(m, n, v)

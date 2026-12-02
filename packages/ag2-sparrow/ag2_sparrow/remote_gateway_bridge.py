@@ -911,7 +911,7 @@ def _review_room_upgraded(exc: BaseException) -> bool:
 
 
 def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False,
-                            room: str = "", tid: str = "", owner: str = ""):
+                            room: str = "", tid: str = ""):
     """After the review room `room` refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded,
     send the same review once to a new private room. -> the verdict to settle on, or None to leave
     the result for the next pass."""
@@ -924,7 +924,7 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             return verdict
         return None
     except ReviewOwnerChanged:
-        return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed")
+        return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed", tid)
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
         # room_refused_sender buffers the body that _review_room_upgraded then reads.
         if not (isinstance(exc, urllib.error.HTTPError)
@@ -934,7 +934,7 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             return None
     _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
          f"and the next one refused the send too; the record stays at {artifact}")
-    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too", tid, owner)
+    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too", tid)
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
@@ -975,7 +975,7 @@ def _drop_notice_binding(name: str, room: "str | None") -> "tuple[bool, str]":
     return True, ""
 
 
-def _report_dropped_review(artifact: Path, why: str, tid: str = "", owner: str = "") -> None:
+def _report_dropped_review(artifact: Path, why: str, tid: str = "") -> None:
     """Mark the review dropped, then queue the owner one notice bound to this lane's owner DM. A mark
     that fails is logged loudly and the notice still goes, since the health check cannot list it."""
     try:
@@ -991,21 +991,15 @@ def _report_dropped_review(artifact: Path, why: str, tid: str = "", owner: str =
              f"the mark failed: {error or 'the write was refused'}; the health check cannot list it, "
              "so only the owner notice reports it")
     try:
-        _queue_drop_notice(artifact.stem, task, why, owner)
+        _queue_drop_notice(artifact.stem, task, why, str(record.get("review_owner") or ""))
     except Exception as exc:  # noqa: BLE001 - the drop is logged above and in the caller
         _log(f"withheld review {artifact.stem}: the dropped notice for task {task} failed: "
              f"{diagnostics.describe(exc)}")
 
 
-def _queue_drop_notice(review_id: str, task: str, why: str, addressed: str = "") -> None:
-    """Queue the drop notice at most once per review, bound to the owner the review was addressed to
-    (the lookup now when that is unknown); an existing ledger entry means it was queued or is held."""
-    owner = addressed
-    if not owner:
-        try:
-            owner = _gateway_owner()
-        except Exception:  # noqa: BLE001 - no provable owner: the entry stays held
-            owner = ""
+def _queue_drop_notice(review_id: str, task: str, why: str, owner: str = "") -> None:
+    """Queue the drop notice at most once per review, bound to the owner recorded on the review; with
+    none it stays held. An existing ledger entry means it was queued or is held already."""
     room = resolve_destination(OWNER_PRIVATE) if owner else ""
     if room:
         try:
@@ -1070,10 +1064,12 @@ def _retry_held_drop_notices() -> None:
         _release_drop_notice(ledger, binding)
 
 
-def _hold_review(artifact: Path, verdict, why: str):
-    """Settle a review whose owner changed: it is sent nowhere and its record stays on disk."""
+def _hold_review(artifact: Path, verdict, why: str, tid: str = ""):
+    """Settle a review whose owner changed: it is sent nowhere, its record stays on disk, and it is
+    reported like a dropped one, its notice bound to the owner recorded on it."""
     _log(f"withheld review {artifact.stem}: HELD, not sent to the agent's new owner: {why}; "
          f"the record stays at {artifact}")
+    _report_dropped_review(artifact, f"held: {why}", tid)
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} held: the agent's owner changed; "
         f"the record stays at {artifact}"))
@@ -1170,7 +1166,7 @@ def _route_withheld_review(path: Path) -> bool:
         try:
             answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
         except urllib.error.HTTPError as exc:
-            exc.review_room, exc.review_owner = room, owner  # what the caller forgets, and who it was for
+            exc.review_room = room  # the room that refused, which the caller forgets
             raise
         if not isinstance(answer, dict) or not answer.get("ok"):
             raise RuntimeError(f"private review DM part {index}/{len(messages)} was not accepted")
@@ -2089,7 +2085,7 @@ def _guarded_result_body(tid: str, body: str):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
         except ReviewOwnerChanged:
-            verdict = _hold_review(artifact, verdict, "the agent's owner changed before the review was sent")
+            verdict = _hold_review(artifact, verdict, "the agent's owner changed before the review was sent", tid)
         except urllib.error.HTTPError as exc:
             upgraded = not room_refused_sender(exc) and _review_room_upgraded(exc)
             if not (upgraded or room_refused_sender(exc)):
@@ -2101,8 +2097,7 @@ def _guarded_result_body(tid: str, body: str):
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
             verdict = _reroute_refused_review(artifact, verdict, refused, upgraded,
-                                              str(getattr(exc, "review_room", "") or ""), tid,
-                                              str(getattr(exc, "review_owner", "") or ""))
+                                              str(getattr(exc, "review_room", "") or ""), tid)
             if verdict is None:
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry
