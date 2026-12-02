@@ -6,7 +6,8 @@ with the snapshot restored if another version was left installed. Then at most o
 attempt per target version, and only up; never when min_version is above the target,
 without the target's sha256 map (wheel filename -> sha256), with AUTO_UPGRADE=0, or for
 an editable or URL install. The upgrade runs detached (`run_upgrade`) under
-STATE_DIR/upgrade.lock, which keepawake also holds across its probe and restart, and
+STATE_DIR/upgrade.lock and the Python environment's own lock (every named install of one
+environment shares it), which keepawake also holds across its probe and restart, and
 first re-reads the installed version: a target not above it is skipped. Its order is
 fetch, snapshot, stop, install, start, verify: the pinned wheel is downloaded and its
 own RECORD and entry points name every path the target installs (wheel_inventory);
@@ -361,10 +362,26 @@ def failed_since(state_dir: Path, installed: str = __version__) -> "float | None
     return None
 
 
+def env_lock_path() -> Path:
+    """One lock per Python environment, which every install upgrading it shares (--instance)."""
+    key = hashlib.sha256(os.path.realpath(sys.prefix).encode("utf-8")).hexdigest()[:16]
+    return _cli._home() / ".ag2-sparrow" / "upgrade-locks" / f"{key}.lock"
+
+
 @contextlib.contextmanager
 def upgrade_lock(state_dir: Path):
-    """Yields True while this process holds the upgrade lock, False when another does."""
-    path = Path(state_dir) / LOCK_NAME
+    """Yields True while this process holds the install's upgrade lock and its Python
+    environment's (env_lock_path), False when another process holds either."""
+    with _held(Path(state_dir) / LOCK_NAME) as mine:
+        if not mine:
+            yield False
+            return
+        with _held(env_lock_path()) as shared:
+            yield shared
+
+
+@contextlib.contextmanager
+def _held(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     try:

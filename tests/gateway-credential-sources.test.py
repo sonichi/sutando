@@ -2895,9 +2895,14 @@ class Guard(unittest.TestCase):
         tree2 = ast.parse((PKG / "ag2_sparrow" / "adapters" / "hatch" / "keepalive.py").read_text(encoding="utf-8"))
         calls = [n for t in (tree, tree2) for n in ast.walk(t) if isinstance(n, ast.Call) and _callee(n) == "_systemctl"]
         names = {e.value for n in calls for e in n.args[0].elts if e.value.endswith(".service")}
-        self.assertEqual(names, {"ag2-sparrow.service"})
-        self.assertGreaterEqual(len(calls), 10)
+        self.assertEqual(names, set(), "the unit goes in unit=, which the helper checks against UNIT_RE")
+        units = [ast.unparse(k.value) for n in calls for k in n.keywords if k.arg == "unit"]
+        self.assertEqual(set(units), {"service_name()", "_cli.service_name()"})
+        self.assertGreaterEqual(len(units), 10)
         self.assertIn("SERVICE_NAME = 'ag2-sparrow.service'", ast.unparse(tree))
+        # The per-install unit is SERVICE_NAME, a named install's carrying its instance.
+        self.assertIn("return SERVICE_NAME.replace('.service', f'{gateway_instance.suffix(instance())}.service')",
+                      ast.unparse(tree))
 
     def test_the_vendored_and_generated_copies_match_their_sources(self):
         for cmd in ([sys.executable, str(PKG / "tools" / "sync_from_src.py"), "--check"],

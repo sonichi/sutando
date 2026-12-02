@@ -4366,8 +4366,9 @@ class Quiesce(Base):
         self.props = {"ActiveState": "inactive", "MainPID": 0, "ExecMainStartTimestampMonotonic": 0}
         self.calls = []
 
-        def systemctl(args, **kw):
-            self.calls.append(("systemctl",) + tuple(args))
+        def systemctl(args, unit=None, **kw):
+            # The argv the real helper runs: the literal tuple, then the unit.
+            self.calls.append(("systemctl",) + tuple(args) + ((unit,) if unit else ()))
             if args[1:2] == ("stop",):
                 pid = self.props["MainPID"]
                 if pid not in self.stubborn:

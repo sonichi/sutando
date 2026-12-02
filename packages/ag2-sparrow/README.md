@@ -874,10 +874,14 @@ self-upgrade off; install keeps it.
 
 One Hatch host can run a second Sparrow beside the first, for example one agent on
 s.space and another on dev.s.space. Each is a named install: pass `--instance NAME`
-(letters, digits, `_` and `-`, at most 32) to `install` and to every later command,
-before or after the subcommand. Without it a command reads `GATEWAY_INSTANCE` from
-its environment, else acts on the primary install, whose names are the unsuffixed
-ones above and stay as they are.
+(1 to 32 lowercase letters, digits, `_` and `-`, starting with a letter or digit, so it
+is a valid unit name, path and shell word) to `install` and to every later command,
+before or after the subcommand. Without it, `install` alone reads `GATEWAY_INSTANCE`
+from its environment; every other command acts on the primary install, whose names are
+the unsuffixed ones above and stay as they are. The commands install writes for a named
+install (hook prompt, keepawake task, health command) pass `--instance` themselves.
+A named install refuses (exit 2) a `SPARROW_HATCH_CONFIG` that is not its own config,
+and its hook script never reads that variable.
 
 ```sh
 ag2-sparrow-hatch install --mxid @prod-agent:s.space    # token in ~/.config/ag2-sparrow/relay.env
@@ -904,8 +908,10 @@ like the hook prompt, the keepawake task and Sparrow's health command, carries
 `install` refuses a task, result or state dir another install on the host already
 uses. The activity marker (`~/.muse/last_active`) and the cron dir are shared: they
 belong to the host's worker and scheduler, not to one listener. The package is shared
-too: a self-upgrade run by either install upgrades the one Python environment both run
-from, and the other install's Sparrow keeps its old code until it restarts.
+too: every install on one Python environment takes that environment's upgrade lock
+(`~/.ag2-sparrow/upgrade-locks/<hash of sys.prefix>.lock`) with its own, so only one of
+them upgrades, rolls back or restarts at a time; each keeps its own journal in its state
+dir. The other install's Sparrow keeps its old code until it restarts.
 
 A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE`
 in its environment) keeps that name under the unsuffixed files: `--instance NAME`

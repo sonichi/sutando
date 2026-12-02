@@ -330,12 +330,12 @@ def restart_listener(cfg: dict, bound: "tuple | None" = None) -> "tuple[bool | N
         if bound is not None and bound[0] == "stopped":
             # Only `start`, a no-op for a unit that came up after the check; a failed unit that
             # needs reset-failed is left to the next pass's down-listener restart.
-            r = _cli._systemctl(("--user", "start", _cli.service_name()))
+            r = _cli._systemctl(("--user", "start"), unit=_cli.service_name())
             if _cli._ok(r):
                 return True, f"systemctl --user start {_cli.service_name()}"
             return False, f"systemctl --user start {_cli.service_name()} failed ({_cli._why(r)})"
-        _cli._systemctl(("--user", "reset-failed", _cli.service_name()))
-        r = _cli._systemctl(("--user", "restart", _cli.service_name()))
+        _cli._systemctl(("--user", "reset-failed"), unit=_cli.service_name())
+        r = _cli._systemctl(("--user", "restart"), unit=_cli.service_name())
         if _cli._ok(r):
             return True, f"systemctl --user restart {_cli.service_name()}"
         return False, f"systemctl --user restart {_cli.service_name()} failed ({_cli._why(r)})"
@@ -713,7 +713,7 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
         unproven = unproven_holder(record, outside) if outside is not None else None
         if unproven:
             return False, f"{unproven}, beside {_cli.service_name()}; nothing was signalled", None
-        r = _cli._systemctl(("--user", "stop", _cli.service_name()))
+        r = _cli._systemctl(("--user", "stop"), unit=_cli.service_name())
         how = f"systemctl --user stop {_cli.service_name()}"
         if not _cli._ok(r):
             return False, f"{how} failed ({_cli._why(r)})", "unit"

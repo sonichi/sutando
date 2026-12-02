@@ -119,7 +119,7 @@ def script_name() -> str:
 
 
 def service_name() -> str:
-    return f"ag2-sparrow{gateway_instance.suffix(instance())}.service"
+    return SERVICE_NAME.replace(".service", f"{gateway_instance.suffix(instance())}.service")
 
 
 def command_line(command: str, *args: str) -> str:
@@ -129,19 +129,19 @@ def command_line(command: str, *args: str) -> str:
 
 
 # Lines of the shipped hook script a named instance's copy replaces; each occurs exactly once.
-_SCRIPT_CONFIG = '$HOME/.config/ag2-sparrow-hatch/config}"'
+_SCRIPT_CONFIG = 'CONFIG_FILE="${SPARROW_HATCH_CONFIG:-$HOME/.config/ag2-sparrow-hatch/config}"'
 _SCRIPT_REPLY = 'REPLY="${REPLY_COMMAND:-ag2-sparrow-hatch}"'
 _SCRIPT_HOOK_ID = 'HOOK_ID="${HATCH_HOOK_ID:-ag2-sparrow-hatch}"'
 
 
 def hook_script() -> str:
     """The hook script for this install: the shipped one for the primary, else the shipped one
-    reading the instance's config and lock and replying with --instance."""
+    reading only the instance's config, its own lock, and replying with --instance."""
     text = _shipped(SCRIPT_NAME)
     name = instance()
     if not name:
         return text
-    for old, new in ((_SCRIPT_CONFIG, f'$HOME/.config/{hook_id()}/config}}"'),
+    for old, new in ((_SCRIPT_CONFIG, f'CONFIG_FILE="$HOME/.config/{hook_id()}/config"'),
                      (_SCRIPT_REPLY, f'REPLY="${{REPLY_COMMAND:-ag2-sparrow-hatch}} --instance {name}"'),
                      (_SCRIPT_HOOK_ID, f'HOOK_ID="${{HATCH_HOOK_ID:-{hook_id()}}}"')):
         if text.count(old) != 1:
@@ -150,11 +150,26 @@ def hook_script() -> str:
     return text
 
 
+# A named install's name: a GATEWAY_INSTANCE that is also a unit-name, path and shell word.
+NAMED_INSTANCE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
 def instance_problem(name: str) -> str:
     """Why `name` cannot name an install; '' when it can ('' itself is the primary)."""
-    if name and not INSTANCE_RE.fullmatch(name):
-        return f"instance {name!r} must match {INSTANCE_RE.pattern}"
+    if name and not NAMED_INSTANCE_RE.fullmatch(name):
+        return (f"instance {name!r} must be 1 to 32 lowercase letters, digits, '_' or '-', "
+                "starting with a letter or digit")
     return ""
+
+
+def config_override_problem() -> str:
+    """SPARROW_HATCH_CONFIG names one file; a named install refuses one that is not its own."""
+    env = os.environ.get("SPARROW_HATCH_CONFIG")
+    own = _home() / ".config" / hook_id() / "config"
+    if not instance() or not env or Path(env).expanduser().resolve() == own.resolve():
+        return ""
+    return (f"SPARROW_HATCH_CONFIG={env} is not instance {instance()}'s config ({own}); unset it "
+            "to act on that instance")
 
 
 def resolve_instance(name: str) -> str:
@@ -479,8 +494,8 @@ def render_service(exec_start: str, env: dict, unset: "tuple[str, ...]" = ()) ->
                    for k, v in env.items())
     if unset:
         rows += f"UnsetEnvironment={' '.join(unset)}\n"
-    named = f", instance {instance()}" if instance() else ""
-    return (f"{SERVICE_MARKER}\n[Unit]\nDescription=ag2-sparrow (s.space listener{named})\n"
+    named = f" {instance()}" if instance() else ""
+    return (f"{SERVICE_MARKER}\n[Unit]\nDescription=ag2-sparrow{named} (s.space listener)\n"
             "# A Sparrow that dies 5 times in 5 minutes (e.g. a rejected token) is left failed.\n"
             "StartLimitIntervalSec=300\nStartLimitBurst=5\n\n"
             f"[Service]\n{rows}ExecStart={exec_start}\nRestart=always\nRestartSec=10\n"
@@ -514,8 +529,8 @@ _UNIT_NUMBERS = {"MainPID": (10, 4194304), "ExecMainStartTimestampMonotonic": (2
 def _unit_props() -> "dict | None":
     """ActiveState (a documented state), MainPID and ExecMainStartTimestampMonotonic (ints in
     _UNIT_NUMBERS bounds), each exactly once and fully parsed here. Anything else is None."""
-    r = _systemctl(("--user", "show", service_name(), "--property=ActiveState",
-                    "--property=MainPID", "--property=ExecMainStartTimestampMonotonic"))
+    r = _systemctl(("--user", "show", "--property=ActiveState", "--property=MainPID",
+                    "--property=ExecMainStartTimestampMonotonic"), unit=service_name())
     try:
         return _parse_unit_props(r.stdout) if _ok(r) else None
     except Exception:  # noqa: BLE001 - any surprise in the answer is an unknown state
@@ -745,7 +760,7 @@ def install_service(task_dir: Path, result_dir: Path, state_dir: Path, instance:
              "user manager answers")
         return False
     if before.get("ActiveState") in ("active", "reloading"):
-        r = _systemctl(("--user", "stop", service_name()))
+        r = _systemctl(("--user", "stop"), unit=service_name())
         stopped = _ok(r)
         print(f"stopped: {service_name()} before installing" if stopped else
               f"NOTE service: stop failed ({_why(r)}); "
@@ -779,9 +794,9 @@ def install_service(task_dir: Path, result_dir: Path, state_dir: Path, instance:
     has_token = device_env.is_file()
     start = may_start and has_token and not outside
     if start and state == "failed":
-        _systemctl(("--user", "reset-failed", service_name()))
-    r = _systemctl(("--user", "enable", "--now", service_name())) if start else \
-        _systemctl(("--user", "enable", service_name()))
+        _systemctl(("--user", "reset-failed"), unit=service_name())
+    r = _systemctl(("--user", "enable", "--now"), unit=service_name()) if start else \
+        _systemctl(("--user", "enable"), unit=service_name())
     if not _ok(r):
         note(f"systemctl --user enable {service_name()} failed ({_why(r)}); fix that and run "
              f"systemctl --user enable --now {service_name()}")
@@ -790,7 +805,7 @@ def install_service(task_dir: Path, result_dir: Path, state_dir: Path, instance:
         note(f"the unit changed but was not restarted (--no-start); run systemctl --user "
              f"restart {service_name()} to run it")
     elif active and changed:
-        r = _systemctl(("--user", "restart", service_name()))
+        r = _systemctl(("--user", "restart"), unit=service_name())
         print(f"restarted: {service_name()} with the new unit" if _ok(r) else
               f"NOTE service: restart failed ({_why(r)}); run systemctl --user restart "
               f"{service_name()}")
@@ -832,11 +847,11 @@ def service_status(reply_command: str = "") -> "tuple[bool | None, str]":
     if not unit.is_file():
         return None, (f"{unit} not installed; {keepawake_note(reply_command)}. Run "
                       "ag2-sparrow-hatch install to set the service up")
-    enabled = _systemctl(("--user", "is-enabled", service_name()))
+    enabled = _systemctl(("--user", "is-enabled"), unit=service_name())
     if not _ok(enabled):
         return False, (f"{unit} installed but not enabled; run systemctl --user enable --now "
                        f"{service_name()}")
-    active = _ok(_systemctl(("--user", "is-active", "--quiet", service_name())))
+    active = _ok(_systemctl(("--user", "is-active", "--quiet"), unit=service_name()))
     return True, f"{unit} installed and enabled ({'active' if active else 'not active'})"
 
 
@@ -1207,7 +1222,7 @@ def uninstall_service(keepalive_on: bool = True) -> int:
         print(f"error: {unit} was not written by install; remove it yourself", file=sys.stderr)
         return 1
     if systemd_user_available():
-        r = _systemctl(("--user", "disable", "--now", service_name()))
+        r = _systemctl(("--user", "disable", "--now"), unit=service_name())
         if not _ok(r):
             print(f"error: systemctl --user disable --now {service_name()} failed ({_why(r)}); "
                   f"{unit} was kept", file=sys.stderr)
@@ -1819,8 +1834,8 @@ def _keepalive(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ag2-sparrow-hatch",
                                  description="Meta Hatch adapter for ag2-sparrow.")
-    instance_help = ("the named install to act on, for a second listener on this host (default: "
-                     "GATEWAY_INSTANCE from the environment, else the primary install)")
+    instance_help = ("the named install to act on, for a second listener on this host (default: the "
+                     "primary install; install alone reads GATEWAY_INSTANCE from the environment)")
     ap.add_argument("--instance", help=instance_help)
     named = argparse.ArgumentParser(add_help=False)
     # SUPPRESS: a subcommand without --instance keeps the one given before it.
@@ -1930,13 +1945,25 @@ def main(argv=None) -> int:
             return 2
     elif gateway is not None:
         name = ""  # --gateway-instance alone sets the primary install's, as it always has
-    else:
+    elif args.cmd == "install":
+        # Only install reads the environment; every command it writes passes --instance.
         name = (os.environ.get("GATEWAY_INSTANCE") or "").strip()
-    if instance_problem(name):
+    else:
+        name = ""
+    gateway = name if gateway is None else gateway
+    if name and not INSTANCE_RE.fullmatch(name):
         print(f"error: {instance_problem(name)}", file=sys.stderr)
         return 2
-    set_instance(resolve_instance(name))
-    _INSTANCE["gateway"] = name if gateway is None else gateway
+    # A primary already carrying this GATEWAY_INSTANCE keeps it under the bridge's rule alone.
+    resolved = resolve_instance(name)
+    if instance_problem(resolved):
+        print(f"error: {instance_problem(resolved)}", file=sys.stderr)
+        return 2
+    set_instance(resolved)
+    _INSTANCE["gateway"] = gateway
+    if config_override_problem():
+        print(f"error: {config_override_problem()}", file=sys.stderr)
+        return 2
     return args.func(args)
 
 

@@ -14,6 +14,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hatch_adapter as ha  # noqa: E402
 
@@ -125,7 +131,7 @@ class Instances(ha.Base):
         self.assertIn(f"`{self.reply_stub} --instance dev reply <result_file>`", definition["prompt"])
         self.assertIn(f"`{self.reply_stub} --instance dev wake-context`", definition["prompt"])
         script = (self.home / "hooks/scripts/ag2-sparrow-hatch.dev.sh").read_text()
-        self.assertIn('$HOME/.config/ag2-sparrow-hatch.dev/config}"', script)
+        self.assertIn('CONFIG_FILE="$HOME/.config/ag2-sparrow-hatch.dev/config"', script)
         self.assertIn('HOOK_ID="${HATCH_HOOK_ID:-ag2-sparrow-hatch.dev}"', script)
         self.assertIn('REPLY="${REPLY_COMMAND:-ag2-sparrow-hatch} --instance dev"', script)
         task = (self.home / "workspace/cron.d/minutely/sparrow-keepawake.dev__interval@15m.md").read_text()
@@ -139,16 +145,101 @@ class Instances(ha.Base):
             self.assertEqual(hatch_cli.device_env_path(),
                              self.home / ".config" / "ag2-sparrow" / "relay.dev.env")
 
-    def test_the_instance_can_follow_the_subcommand_or_come_from_the_environment(self):
+    def test_the_instance_can_follow_the_subcommand_and_only_install_reads_the_environment(self):
         self.install("install", "--mxid", DEV_AGENT, "--no-service", "--instance", "dev")
         self.assertTrue((self.home / ".config/ag2-sparrow-hatch.dev/config").is_file())
-        r = self.cli("keepalive", "status", GATEWAY_INSTANCE="dev")
-        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.home / ".config/ag2-sparrow-hatch/config").exists())
-        self.assertEqual(self.cli("--instance", "a b", "verify").returncode, 2)
+        # Any other command ignores GATEWAY_INSTANCE: it acts on the primary, not installed here.
+        with mock.patch.object(hatch_cli, "verify", return_value=0) as verify:
+            self.assertEqual(self.cli("verify", GATEWAY_INSTANCE="dev").returncode, 0)
+            self.assertEqual(verify.call_count, 1)
+        self.assertEqual(hatch_cli.instance(), "")
+        self.assertEqual(self.cli("--instance", "dev", "keepalive", "status").returncode, 0)
+        self.assertEqual(hatch_cli.instance(), "dev")
+        self.install("install", "--mxid", AGENT, "--no-service", "--instance", "qa",
+                     GATEWAY_INSTANCE="dev")
+        self.assertTrue((self.home / ".config/ag2-sparrow-hatch.qa/config").is_file(), "the flag wins")
         r = self.cli("--instance", "dev", "install", "--mxid", DEV_AGENT, "--gateway-instance", "prod")
         self.assertEqual(r.returncode, 2)
         self.assertIn("differ", r.stderr)
+
+    def test_install_reads_gateway_instance_from_its_environment(self):
+        self.install("install", "--mxid", DEV_AGENT, "--no-service", GATEWAY_INSTANCE="dev")
+        self.assertEqual(hatch_cli.read_config(self.home / ".config/ag2-sparrow-hatch.dev/config")
+                         ["GATEWAY_INSTANCE"], "dev")
+        self.assertFalse((self.home / ".config/ag2-sparrow-hatch/config").exists())
+
+    def test_a_name_unsafe_in_a_unit_path_or_shell_word_is_refused(self):
+        for bad in ("-x", "--", "_x", "Dev", "a b", "a.b", "a/b", "../x", "x;y", "$x", "a" * 33, "é"):
+            with self.subTest(name=bad):
+                before = snapshot(self.home)
+                for args in (["--instance", bad, "install", "--mxid", DEV_AGENT, "--no-service"],
+                             [f"--instance={bad}", "verify"], ["reply", f"--instance={bad}", "x.txt"]):
+                    r = self.cli(*args)
+                    self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+                self.assertEqual(snapshot(self.home), before, "nothing written")
+                self.assertTrue(hatch_cli.instance_problem(bad))
+        r = self.cli("install", "--mxid", DEV_AGENT, "--no-service", GATEWAY_INSTANCE="-x")
+        self.assertEqual(r.returncode, 2)
+        for good in ("dev", "a", "0", "a_b-c", "a" * 32):
+            with self.subTest(name=good):
+                self.assertEqual(hatch_cli.instance_problem(good), "")
+                hatch_cli.set_instance(good)
+                self.assertRegex(hatch_cli.service_name(), sm.UNIT_RE)
+                self.assertEqual(hatch_cli.command_line("/x/c", "reply"), f"/x/c --instance {good} reply")
+        self.assertEqual(self_upgrade.main(["9.9.9", "{}", "--instance=-x"]), 2)
+
+    def test_a_named_install_refuses_a_config_override_that_is_not_its_own(self):
+        self.install("install", "--mxid", AGENT, "--no-service")
+        primary = self.home / ".config/ag2-sparrow-hatch/config"
+        before = snapshot(self.home)
+        for args in (["--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service"],
+                     ["--instance", "dev", "verify"], ["--instance", "dev", "keepalive", "status"]):
+            with self.subTest(args=args):
+                r = self.cli(*args, SPARROW_HATCH_CONFIG=str(primary))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("is not instance dev's config", r.stderr)
+                self.assertEqual(snapshot(self.home), before, "the primary's config was not rewritten")
+        own = self.home / ".config/ag2-sparrow-hatch.dev/config"
+        self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service",
+                     SPARROW_HATCH_CONFIG=str(own))
+        self.assertEqual(hatch_cli.read_config(own)["AGENT_MXID"], DEV_AGENT)
+        self.assertEqual(hatch_cli.read_config(primary)["AGENT_MXID"], AGENT)
+        script = (self.home / "hooks/scripts/ag2-sparrow-hatch.dev.sh").read_text()
+        self.assertIn('CONFIG_FILE="$HOME/.config/ag2-sparrow-hatch.dev/config"\n', script)
+        self.assertNotIn("SPARROW_HATCH_CONFIG", script, "the named hook never reads another config")
+
+    def test_a_shipped_script_without_an_anchor_once_fails_to_render(self):
+        shipped = ha.SCRIPT.read_text()
+        hatch_cli.set_instance("dev")
+        for anchor in (hatch_cli._SCRIPT_CONFIG, hatch_cli._SCRIPT_REPLY, hatch_cli._SCRIPT_HOOK_ID):
+            for text in (shipped.replace(anchor, ""), shipped.replace(anchor, anchor + "\n" + anchor)):
+                with self.subTest(anchor=anchor, count=text.count(anchor)), \
+                        mock.patch.object(hatch_cli, "_shipped", return_value=text):
+                    with self.assertRaises(RuntimeError):
+                        hatch_cli.hook_script()
+
+    def test_two_installs_on_one_python_share_one_upgrade_lock(self):
+        dev_state, qa_state = self.home / "dev-state", self.home / "qa-state"
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
+            hatch_cli.set_instance("dev")
+            dev_lock = self_upgrade.env_lock_path()
+            hatch_cli.set_instance("qa")
+            self.assertEqual(self_upgrade.env_lock_path(), dev_lock, "keyed by the Python environment")
+            self.assertEqual(dev_lock.parent, self.home / ".ag2-sparrow" / "upgrade-locks")
+            with self_upgrade.upgrade_lock(dev_state) as dev:
+                self.assertTrue(dev)
+                # Another process holding the environment's lock: here, a second open of it.
+                with self_upgrade.upgrade_lock(qa_state) as qa:
+                    self.assertFalse(qa, "qa may not upgrade the shared environment while dev does")
+                cfg = {"STATE_DIR": str(qa_state), "AGENT_MXID": DEV_AGENT}
+                with mock.patch.object(self_upgrade, "_upgrade_locked") as inner:
+                    self.assertEqual(self_upgrade.run_upgrade(cfg, "9.9.9", {}), "already-running")
+                inner.assert_not_called()
+                self.assertFalse((qa_state / self_upgrade.STATE_NAME).exists(), "qa's journal untouched")
+            with self_upgrade.upgrade_lock(qa_state) as qa:
+                self.assertTrue(qa)
+            self.assertEqual(sorted(p.name for p in dev_state.iterdir()), [self_upgrade.LOCK_NAME])
 
     def test_installing_b_refuses_a_dir_a_uses(self):
         self.install("install", "--mxid", AGENT, "--no-service")
@@ -194,7 +285,7 @@ class Instances(ha.Base):
         for call in systemctl:
             self.assertNotIn("ag2-sparrow.service", call, f"dev's install reached the primary's unit: {call}")
         self.assertIn(["--user", "enable", "--now", "ag2-sparrow.dev.service"], systemctl)
-        self.assertIn("Description=ag2-sparrow (s.space listener, instance dev)", dev_unit)
+        self.assertIn("Description=ag2-sparrow dev (s.space listener)", dev_unit)
         self.assertIn(f"Environment=AGENT_CONNECT_STATE_DIR={(self.dev_root() / 'state').resolve()}", dev_unit)
         self.assertIn("Environment=GATEWAY_INSTANCE=dev", dev_unit)
         self.assertIn(f"Environment=AG2_DEVICE_ENV={relay / 'relay.dev.env'}", dev_unit)
@@ -292,7 +383,7 @@ class Instances(ha.Base):
         self.add_task("task-1784700000009", "$primary")  # the primary's, never dev's
         (self.home / "runtime.sh").write_text(ha.RUNTIME)
         events, wake = self.home / "events", self.home / "wake.json"
-        env = ha.py_env(self.home)
+        env = hermetic_env(self.home, PYTHONPATH=str(ha.PKG_ROOT))
         env.update(PATH=f"{self.bin}:{os.environ['PATH']}", HATCH_HOOK_RUNTIME=str(self.home / "runtime.sh"),
                    STATE_FILE=str(self.home / "hook-state.json"), EVENTS=str(events), WAKE_OUT=str(wake),
                    PYTHONPATH=str(ha.PKG_ROOT))
