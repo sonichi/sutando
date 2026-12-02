@@ -507,6 +507,54 @@ for t94_mode in --push-only default; do
   assert_eq "$t94_mode: the run exits 0" "0" "$t94_rc"
 done
 
+echo
+echo "==== Test 95: with the vault unreachable, unpushed commits are a failed push, not 'nothing to push' (#5107) ===="
+_two_hosts t95 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+# The vault is unreachable: every network git command fails.
+mkdir -p "$T_ROOT/offline"
+printf '#!/bin/sh\ncase "$1" in fetch|ls-remote|push) echo "fatal: unable to access the vault" >&2; exit 128 ;; esac\nexec "%s" "$@"\n' "$(type -P git)" > "$T_ROOT/offline/git"; chmod +x "$T_ROOT/offline/git"
+t95_rc=0; env "${t_a[@]}" PATH="$T_ROOT/offline:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t95_rc=$?
+assert_eq "control: nothing unpushed, so an unreachable vault is not a failure" "0" "$t95_rc"
+# A local commit the vault never got: --pull-only commits before it merges, and never pushes.
+echo new > "$T_A/notes/new.md"; SYNC_MODE=(--pull-only); _sync_a
+t95_tip="$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+t95_alerts=$(_alerts_a)
+t95_rc=0; t95_out="$(env "${t_a[@]}" PATH="$T_ROOT/offline:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --push-only 2>&1)" || t95_rc=$?
+assert_eq "--push-only fails" "1" "$t95_rc"
+assert_eq "it does not say 'nothing to push'" "0" "$(grep -c 'nothing to push' <<<"$t95_out" || true)"
+for t95_i in 1 2; do
+  t95_rc=0; env "${t_a[@]}" PATH="$T_ROOT/offline:$PATH" bash "$SYNC" --vault-url "$T_VAULT" >/dev/null 2>&1 || t95_rc=$?
+  assert_eq "default sync $t95_i fails, and not with 4 (pushed)" "1" "$t95_rc"
+done
+assert_eq "each run counts a failed push" "3" "$(tr -dc '0-9' < "$T_A/.git/sutando-push-failures" 2>/dev/null)"
+assert_eq "the owner is alerted at the third" "$((t95_alerts + 1))" "$(_alerts_a)"
+assert_eq "the vault is unchanged" "$t95_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+t95_rc=0; env "${t_a[@]}" bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t95_rc=$?
+assert_eq "once the vault is back, the commit is pushed" "new" "$(git --git-dir="$T_VAULT" show "$T_BR_A:notes/new.md" 2>/dev/null)"
+
+echo
+echo "==== Test 96: a failed git add stops the pre-pull commit and init, and says so (#5107) ===="
+_two_hosts t96 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+mkdir -p "$T_ROOT/bin"
+printf '#!/bin/sh\n[ "$1" = add ] && exit 1\nexec "%s" "$@"\n' "$(type -P git)" > "$T_ROOT/bin/git"; chmod +x "$T_ROOT/bin/git"
+echo edit > "$T_A/notes/a.md"
+t96_rc=0; t96_out="$(env "${t_a[@]}" PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --pull-only 2>&1)" || t96_rc=$?
+assert_eq "--pull-only fails" "nonzero" "$([ "$t96_rc" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "it does not say the pull completed" "0" "$(grep -c 'pull-only complete' <<<"$t96_out" || true)"
+T96_C="$T_ROOT/wsC"; mkdir -p "$T96_C/notes"; echo c > "$T96_C/notes/c.md"
+t96_rc=0; t96_out="$(env "${t_a[@]}" SUTANDO_WORKSPACE="$T96_C" SUTANDO_WS_ID_OVERRIDE=t96c PATH="$T_ROOT/bin:$PATH" bash "$SYNC" --vault-url "$T_VAULT" --init 2>&1)" || t96_rc=$?
+assert_eq "--init fails" "nonzero" "$([ "$t96_rc" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "it pushes no branch" "absent" "$(git --git-dir="$T_VAULT" rev-parse -q --verify "refs/heads/host/t96hostA/t96c" >/dev/null && echo present || echo absent)"
+
+echo
+echo "==== Test 97: a lock that cannot be created is an error, not 'another instance' (#5107) ===="
+_two_hosts t97 "$PUB_REPO"
+t97_rc=0; t97_out="$(env "${t_a[@]}" SUTANDO_SYNC_LOCK_DIR=/nonexistent-parent/lock.d bash "$SYNC" --vault-url "$T_VAULT" --push-only 2>&1)" || t97_rc=$?
+assert_eq "it exits nonzero" "nonzero" "$([ "$t97_rc" -ne 0 ] && echo nonzero || echo zero)"
+assert_eq "it does not say another instance is running" "0" "$(grep -c 'another instance' <<<"$t97_out" || true)"
+
 # ============================================================================
 echo
 echo "===================="

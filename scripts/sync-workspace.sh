@@ -454,6 +454,7 @@ acquire_lock() {
         fi
     fi
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        [ -d "$LOCK_DIR" ] || die "cannot create the lock $LOCK_DIR (missing parent or not writable); nothing synced"
         log "Another sync already in progress, exiting."
         echo "sync-workspace: another instance is running, skipping."
         exit 0
@@ -924,9 +925,8 @@ _oversize_candidates() {
         | while IFS= read -r -d '' _p; do printf '%s\0' "${_p#./}"; done
 }
 
-# `git add` that never hashes a refused file: hashing a 200 MB SQLite file every tick
-# fills the object store, and committing it makes every later push fail.
-# Returns 2, staging nothing, when the size scan fails.
+# `git add` that never hashes a refused file (a 200 MB SQLite file every tick fills the store).
+# Returns 2, staging nothing, when the size scan fails; git's own code when `git add` fails.
 _stage_carrier() {
     local _p _n=0 _specs _cands
     _specs="$(git rev-parse --git-dir)/sutando-stage-pathspec"
@@ -1276,6 +1276,7 @@ _init_impl() {
     local _stage_rc=0
     _stage_carrier -A 2>/dev/null || _stage_rc=$?
     [ "$_stage_rc" -ne 2 ] || die "init: size scan failed, nothing committed; see $LOG"
+    [ "$_stage_rc" -eq 0 ] || die "init: staging failed (exit $_stage_rc), nothing committed; see $LOG"
     _refuse_staged_secrets || die "init: the credential guard failed, nothing committed; see $LOG"
     # First-init must push a host branch to the vault even on an empty
     # workspace (no carrier-set files yet). The pre-(6) layout had an
@@ -1554,7 +1555,7 @@ _commit_local_pre_pull() {
     generate_exclude 2>/dev/null || true
     local _stage_rc=0
     _stage_carrier --ignore-removal 2>/dev/null || _stage_rc=$?
-    [ "$_stage_rc" -ne 2 ] || return 1
+    [ "$_stage_rc" -eq 0 ] || { color_warn "sync-workspace: staging failed, so nothing was committed before the pull; see $LOG"; return 1; }
     _refuse_staged_secrets || { color_warn "sync-workspace: the credential guard failed, so nothing was committed before the pull; see $LOG"; return 1; }
     if ! git diff --cached --quiet 2>/dev/null; then
         git commit -q -m "Sync ${SUTANDO_HOST_OVERRIDE:-$(hostname)} $(date +%Y-%m-%dT%H:%M) path=${WORKSPACE_DIR}" \
@@ -1566,9 +1567,8 @@ _commit_local_pre_pull() {
 # save is complete. It is cleared only after the edits are restored.
 _rollback_dir() { echo "$WORKSPACE_DIR/.git/sutando-rollback"; }
 
-# Edits a guard kept out of the commit (credential or over-cap files the vault already has)
-# stay on disk, and git refuses to merge a peer change over them. Those the peers ($@) change
-# wait in a per-run folder during the merges; $HELD_DIR.list has "<HEAD blob>\t<path>" each.
+# Guard-kept edits to files the vault has block a peer's merge; those the peers ($@) change wait
+# in a per-run folder during the merges. $HELD_DIR.list has "<HEAD blob>\t<path>" each.
 HELD_DIR=""
 _hold_back_edits() {
     local _p _sha _list _peer _touched _t
@@ -1630,10 +1630,8 @@ _restore_held_back() {
         if [ -f "$_p" ] && cmp -s -- "$_p" "$HELD_DIR/$_p"; then _done+=("$HELD_DIR/$_p"); continue; fi
         _now="$(git rev-parse -q --verify "HEAD:$_p" || true)"
         if [ "$_now" = "$_sha" ] && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null; then
-            # Copy beside the copy, check it, then rename over the file while it is still
-            # HEAD's version: a failed copy never leaves a truncated working file.
-            # The temp sits in the held folder (same filesystem), never in the worktree, where a
-            # leftover would be committed; it is created, never derived from a path name.
+            # A checked temp in the held folder (same filesystem; a worktree leftover would be
+            # committed) renamed over HEAD's version, so a failed copy never truncates the file.
             _t="$(mktemp "$HELD_DIR/.restore.XXXXXX" 2>/dev/null)" || _t=""
             if [ -n "$_t" ] && cp -p -- "$HELD_DIR/$_p" "$_t" && cmp -s -- "$_t" "$HELD_DIR/$_p" \
                 && git diff --quiet HEAD -- ":(literal)$_p" 2>/dev/null && mv -f -- "$_t" "$_p"; then
@@ -1916,9 +1914,8 @@ _pull_only_impl() {
     if [ "$tripped" = "1" ] && [ "${SUTANDO_FORCE_SYNC:-0}" != "1" ]; then
         log "_pull_only_impl: ABORT — pull $tripped_reason; resetting to $pre_pull_sha"
         if [ -n "$pre_pull_sha" ] && ! _run_rollback; then
-            # Stop the whole run: pushing an unfinished rollback would publish the refused merge.
-            # Held edits go back only once HEAD is the pre-pull commit again; otherwise the
-            # reconcile after the rollback finishes does it.
+            # Pushing an unfinished rollback would publish the refused merge. Held edits go back
+            # only once HEAD is the pre-pull commit; otherwise the post-rollback reconcile does.
             [ "$(git rev-parse HEAD 2>/dev/null)" != "$pre_pull_sha" ] || _restore_held_back
             die "pull-only: rollback to $pre_pull_sha did not finish; local edits are saved under $(_rollback_dir)/keep${HELD_DIR:+, and held-back edits under $HELD_DIR}; nothing pushed"
         fi
@@ -1981,9 +1978,8 @@ cmd_recover_oversize() {
     esac
 }
 
-# Owner-run fix for a stuck vault. Replays this host's own unpushed commits, oldest first,
-# onto the vault tip without files over the cap, so merged peer changes are never claimed as
-# this host's; the next pull merges them again. The new commit is built before HEAD moves.
+# Owner-run fix for a stuck vault: replays this host's own unpushed commits onto the vault tip
+# without over-cap files (peer changes are merged again later); built before HEAD moves.
 _recover_oversize_impl() {
     cd "$WORKSPACE_DIR" || die "recover-oversize: cannot cd to $WORKSPACE_DIR"
     [ -d ".git" ] || die "recover-oversize: $WORKSPACE_DIR is not a git repo; run --init first"
@@ -2263,10 +2259,10 @@ _push_only_impl() {
             return 0
         fi
         if [ "$ls_rc" -ne 0 ]; then
-            # Couldn't reach the remote to verify — don't thrash a push that
-            # would also fail; let the next tick retry.
-            # A standing failure count means a commit is still unpushed, so this tick failed too.
-            if [ -s "$(git rev-parse --git-dir)/sutando-push-failures" ]; then
+            # Unreachable remote: no push attempt. Unpushed unless HEAD is within the last-known
+            # vault tip and no earlier push failed; then this tick fails too.
+            if [ -s "$(git rev-parse --git-dir)/sutando-push-failures" ] \
+                || ! git merge-base --is-ancestor HEAD "refs/remotes/origin/host/${host_ws_seg}" 2>/dev/null; then
                 _record_push_result fail
                 echo "sync-workspace: push still pending (could not reach remote); check $LOG" >&2
                 return 1

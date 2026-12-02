@@ -164,7 +164,7 @@
 50 tests/sync-workspace-recover.test.sh
 0 tests/sync-workspace-redact-git-output.test.sh
 0 tests/sync-workspace-redact-url-userinfo.test.sh
-30 tests/sync-workspace-rollback.test.sh
+34 tests/sync-workspace-rollback.test.sh
 0 tests/sync-workspace-uninit-guard.test.sh
 1 tests/sync-workspace-vault-url-origin-fallback.test.sh
 45 tests/sync-workspace.test.sh
