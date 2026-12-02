@@ -87,7 +87,10 @@ def _writer(workspace, home, connection, start, seam, rotate):
         def save_index(path, index):
             if seam == "index" and _TASK not in index:
                 park(target)
-            return real_save(path, index)
+            result = real_save(path, index)
+            if seam == "indexed" and index.get(_TASK, {}).get("applied", {}).get("2") == 5:
+                park(target)
+            return result
 
         with mock.patch.object(bus.ActivityStore, "_default_project", project), \
                 mock.patch.object(rows, "_ack", ack), mock.patch.object(rows, "_save_index", save_index):
@@ -202,12 +205,16 @@ class ProcessDeathRecovery(unittest.TestCase):
         self.assertEqual(snapshot["sessions"], {"S1": 4})
         self.assertEqual([row["pid"] for row in snapshot["pending"]], _PIDS[6:] if terminal else _PIDS[4:6])
         self.assertEqual([row.get("attempts", 0) for row in snapshot["pending"]], [1] if terminal else [1, 0])
-        count = {"projection": 4, "ack": 5, "index": 7}[seam]
+        count = {"projection": 4, "ack": 5, "indexed": 5, "index": 7}[seam]
         self.assertEqual([row["pid"] for row in disk["rows"]], _PIDS[:count])
         index = disk["index"][_TASK]
-        self.assertEqual(index["rows"], 6 if terminal else 4)
-        self.assertEqual(index["applied"], {"0": 1, "1": 4, "2": 6} if terminal else {"0": 1, "1": 4})
-        self.assertEqual(disk["acks"], None if terminal else _PIDS[:4])
+        indexed = seam == "indexed"
+        self.assertEqual(index["rows"], 6 if terminal else 5 if indexed else 4)
+        applied = {"0": 1, "1": 4}
+        if terminal or indexed:
+            applied["2"] = 6 if terminal else 5
+        self.assertEqual(index["applied"], applied)
+        self.assertEqual(disk["acks"], None if terminal else _PIDS[:5 if indexed else 4])
         self.assertEqual(disk["summaries"], [self._expected_summary()] if terminal else [])
         self._assert_locks(workspace, task_available=False, writer_available=seam == "projection")
 
@@ -257,7 +264,7 @@ class ProcessDeathRecovery(unittest.TestCase):
             archived = [row for path in (candidate / "state").glob("agent-activity.archive*.jsonl")
                         for row in _json_lines(path)]
             self.assertEqual([row["pid"] for row in archived], _PIDS[:5])
-            self.assertNotIn(target, self._acknowledged(candidate))
+            self.assertEqual(target in self._acknowledged(candidate), seam == "indexed")
         self._run(candidate, start=target_index)
         self.assertEqual(self._assert_complete(candidate, rotated=rotate), expected)
         before = {str(path.relative_to(candidate)): path.read_bytes() for path in candidate.rglob("*") if path.is_file()}
@@ -274,6 +281,12 @@ class ProcessDeathRecovery(unittest.TestCase):
 
     def test_kill_after_append_before_ack_recovers_from_live_log(self):
         self._exercise("ack", target_index=4)
+
+    def test_kill_after_index_save_before_dequeue_recovers_from_live_log(self):
+        self._exercise("indexed", target_index=4)
+
+    def test_kill_after_index_save_before_dequeue_recovers_after_rotation(self):
+        self._exercise("indexed", target_index=4, rotate=True)
 
     def test_kill_after_summary_and_ack_close_before_index_recovers_once(self):
         self._exercise("index", target_index=5)
