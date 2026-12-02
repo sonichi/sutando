@@ -619,18 +619,22 @@ def _one_line_text(value, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def mark_review_dropped(path: Path, why: str, now=None) -> bool:
-    """Record on a live, undelivered review that no private room took it. True only the first time,
-    so the owner is told once; the record keeps its body and stays where it is."""
-    try:
-        record = read_json_strict(Path(path))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(record, dict) or record.get(DROPPED_FIELD) or record.get("status") != "pending_dm":
+def mark_review_dropped(path: Path, why: str, now=None) -> "bool | None":
+    """Mark a live, undelivered review dropped: True marked now, False nothing to mark (already marked
+    or no longer pending), None the write was refused; an unreadable or unwritable record raises."""
+    record = read_json_strict(Path(path))
+    if not isinstance(record, dict):
+        raise ValueError("the review record is not a JSON object")
+    if record.get(DROPPED_FIELD) or record.get("status") != "pending_dm":
         return False
     when = datetime.fromtimestamp(float(time.time() if now is None else now), timezone.utc).isoformat()
     marked = {**record, DROPPED_FIELD: {"at": when, "why": _one_line_text(why, _DROP_WHY_MAX)}}
-    return update_record(Path(path), marked, expect=record_version(record))
+    if update_record(Path(path), marked, expect=record_version(record)):
+        return True
+    current = read_json_strict(Path(path))
+    if isinstance(current, dict) and (current.get(DROPPED_FIELD) or current.get("status") != "pending_dm"):
+        return False  # another writer marked it or moved it on meanwhile
+    return None
 
 
 def dropped_review_notice(task_id: str, why: str) -> str:

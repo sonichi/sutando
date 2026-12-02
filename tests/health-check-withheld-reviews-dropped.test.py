@@ -77,12 +77,29 @@ class WithheldReviewsDropped(unittest.TestCase):
         for n in range(6):
             guard.mark_review_dropped(self._review(f"task-{n}", f"body {n}"), f"why {n}")
         (self.state / guard.WITHHELD_RESULT_DIR / "wr_ffffffffffffffff.json").write_text("{")
-        self.assertFalse(guard.mark_review_dropped(
-            self.state / guard.WITHHELD_RESULT_DIR / "wr_ffffffffffffffff.json", "x"))
+        with self.assertRaises(ValueError):
+            guard.mark_review_dropped(self.state / guard.WITHHELD_RESULT_DIR / "wr_ffffffffffffffff.json", "x")
         r = self.hc.check_withheld_reviews_dropped(self.ws)
         self.assertEqual(r["status"], "warn")
         self.assertTrue(r["detail"].startswith("6 withheld"))
         self.assertIn("(+2 more)", r["detail"])
+
+    def test_a_mark_that_cannot_be_written_is_told_apart_from_nothing_to_mark(self):
+        path = self._review("task-refused")
+        with unittest.mock.patch.object(guard, "update_record", return_value=False):
+            self.assertIsNone(guard.mark_review_dropped(path, "why"), "a refused write is not 'nothing to mark'")
+        moved = {**json.loads(path.read_text()), "status": "awaiting_owner"}
+
+        def another_writer(p, record, **_kw):
+            p.write_text(json.dumps(moved))
+            return False
+
+        with unittest.mock.patch.object(guard, "update_record", side_effect=another_writer):
+            self.assertFalse(guard.mark_review_dropped(path, "why"), "moved on meanwhile: nothing to mark")
+        odd = self.state / guard.WITHHELD_RESULT_DIR / "wr_eeeeeeeeeeeeeeee.json"
+        odd.write_text("[]")
+        with self.assertRaises(ValueError):
+            guard.mark_review_dropped(odd, "why")
 
     def test_a_directory_that_cannot_be_read_warns(self):
         with unittest.mock.patch.object(guard, "entries", side_effect=OSError("no access")):

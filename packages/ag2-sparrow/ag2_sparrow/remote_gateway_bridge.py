@@ -328,6 +328,7 @@ from .local_task_protocol import find_archived_task
 from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
                gateway_credentials, gateway_instance, local_task_protocol, routing_migrations,
                setup_fetch)
+from .file_lock import locked_file
 from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_regular_text
 from .result_markers import parse_markers, render_skill_prelude
 from .result_markers import has_skip_action
@@ -830,46 +831,77 @@ def _cache_review_room(owner: str, room: str, cached: dict) -> None:
     _atomic_private_json(_WITHHELD_DM_CACHE, data)
 
 
+_REVIEW_CACHE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _review_cache_locked():
+    """The review-room cache's read-modify-write: one thread at a time here, and one process at a
+    time across the lanes that share this state directory. Never held across a network call."""
+    with _REVIEW_CACHE_LOCK, locked_file(
+            _WITHHELD_DM_CACHE.with_name(_WITHHELD_DM_CACHE.name + ".lock"), create_mode=0o600):
+        yield
+
+
+def _usable_review_room(owner: str, cached: dict) -> str:
+    room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
+    if cached.get("owner") == owner and room and room not in _refused_review_rooms(cached) \
+            and cached.get("private") is True:
+        return room  # an unmarked cache predates the membership check and may name a shared room
+    return ""
+
+
 def _owner_review_dm(owner: str) -> str:
     """The owner's private review room, never one that refused a review send."""
-    cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
-    refused = set(_refused_review_rooms(cached))
-    if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
-            and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True):
-        _cache_review_room(owner, _GATEWAY_OWNER_DM_HINT, cached)
-        return _GATEWAY_OWNER_DM_HINT
-    room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
-    if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
-        return room  # an unmarked cache predates the membership check and may name a shared room
-    delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
-    if time.monotonic() < due:
-        raise RuntimeError("a new private review room is not due yet")
-    # Recorded before the request, so a create that raises waits too; a usable room clears it.
-    delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
-    _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
+    with _review_cache_locked():
+        cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+    hint = _GATEWAY_OWNER_DM_HINT
+    if (hint and hint not in _refused_review_rooms(cached)
+            and _owner_dm_is_private(hint, owner) is True):
+        with _review_cache_locked():
+            cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+            if hint not in _refused_review_rooms(cached):
+                _cache_review_room(owner, hint, cached)
+                return hint
+    with _review_cache_locked():
+        room = _usable_review_room(owner, _read_private_json(_WITHHELD_DM_CACHE) or {})
+        if room:
+            return room
+        delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
+        if time.monotonic() < due:
+            raise RuntimeError("a new private review room is not due yet")
+        # Recorded before the request, so a create that raises waits too; a usable room clears it.
+        delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
+        _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
     answer = _req("POST", "/v1/room", {
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
         "topic": "Owner-only review of results withheld from shared rooms.",
     }, timeout=_ROOM_POST_TIMEOUT_S)
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
-    if not room or room in refused:
-        raise RuntimeError("gateway did not return a new private review room")
-    _REVIEW_ROOM_CREATE_BACKOFF.pop(owner, None)
-    _cache_review_room(owner, room, cached)
+    with _review_cache_locked():
+        cached = _read_private_json(_WITHHELD_DM_CACHE) or {}  # re-read: it may have changed during the create
+        if not room or room in _refused_review_rooms(cached):
+            raise RuntimeError("gateway did not return a new private review room")
+        _REVIEW_ROOM_CREATE_BACKOFF.pop(owner, None)
+        current = _usable_review_room(owner, cached)
+        if current:
+            return current  # another review cached a usable room meanwhile: keep it
+        _cache_review_room(owner, room, cached)
     return room
 
 
 def _forget_review_room(room: str) -> None:
     """Record `room` as refused and unmark it, so the next review opens a new one; only while the
     cache still names it, so a replacement another review already opened is kept."""
-    cached = _read_private_json(_WITHHELD_DM_CACHE)
-    if not cached or not room or str(cached.get("room_id") or "") != room:
-        return
-    refused = [r for r in _refused_review_rooms(cached) if r != room] + ([room] if room else [])
-    _atomic_private_json(_WITHHELD_DM_CACHE, {
-        **cached, "private": False, "refused": refused[-_REFUSED_REVIEW_ROOMS_KEPT:],
-        "refused_hint": _GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", "")})
+    with _review_cache_locked():
+        cached = _read_private_json(_WITHHELD_DM_CACHE)
+        if not cached or not room or str(cached.get("room_id") or "") != room:
+            return
+        refused = [r for r in _refused_review_rooms(cached) if r != room] + [room]
+        _atomic_private_json(_WITHHELD_DM_CACHE, {
+            **cached, "private": False, "refused": refused[-_REFUSED_REVIEW_ROOMS_KEPT:],
+            "refused_hint": _GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", "")})
 
 
 def _review_room_upgraded(exc: BaseException) -> bool:
@@ -879,7 +911,7 @@ def _review_room_upgraded(exc: BaseException) -> bool:
 
 
 def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False,
-                            room: str = ""):
+                            room: str = "", tid: str = ""):
     """After the review room `room` refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded,
     send the same review once to a new private room. -> the verdict to settle on, or None to leave
     the result for the next pass."""
@@ -900,25 +932,128 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             return None
     _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
          f"and the next one refused the send too; the record stays at {artifact}")
-    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too")
+    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too", tid)
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
 
 
-def _report_dropped_review(artifact: Path, why: str) -> None:
-    """Mark the review dropped and queue the owner one notice on the proactive lane, which holds
-    for an upgraded owner DM; the health check lists the mark if that notice never lands."""
+_DROP_NOTICE_PREFIX = "proactive-withheld-dropped-"
+
+
+def _drop_notice_ledger(review_id: str) -> Path:
+    return _STATE / "withheld-dropped-notices" / f"{review_id}.json"
+
+
+def _drop_notice_review(name: str) -> str:
+    """The review id a drop-notice file is about, or "" for any other proactive file."""
+    if not name.startswith(_DROP_NOTICE_PREFIX):
+        return ""
+    return name[len(_DROP_NOTICE_PREFIX):].split(".", 1)[0]
+
+
+def _drop_notice_binding(name: str, room: "str | None") -> "tuple[bool, str]":
+    """(deliver here, why not) for a drop notice addressed to `room`: only on the lane that queued
+    it, while that lane's agent, owner and verified owner DM are still the ones it was bound to."""
     try:
-        if not team_result_guard.mark_review_dropped(artifact, why, now=time.time()):
-            return
-        record = _read_review_json(artifact) or {}
-        notice = team_result_guard.dropped_review_notice(str(record.get("task_id") or artifact.stem), why)
-        name = proactive_filename(f"withheld-dropped-{artifact.stem}", "ag2space")
-        if not _durable_write(RESULTS_DIR / name, notice + "\n"):
-            _log(f"withheld review {artifact.stem}: the dropped notice was not queued; the health check lists it")
-    except Exception as exc:  # noqa: BLE001 - the drop is already logged; the health check lists the mark
-        _log(f"withheld review {artifact.stem}: the dropped notice failed: {diagnostics.describe(exc)}")
+        bound = json.loads(_drop_notice_ledger(_drop_notice_review(name)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "its binding cannot be read"
+    if not isinstance(bound, dict) or bound.get("lane") != (GATEWAY_INSTANCE or "") \
+            or bound.get("agent") != _reenroll_identity():
+        return False, "it belongs to another lane"
+    if not room or bound.get("room") != room or resolve_destination(OWNER_PRIVATE) != room:
+        return False, "its owner DM is not verified as the one it was bound to"
+    try:
+        owner = _gateway_owner()
+    except Exception as exc:  # noqa: BLE001 - an unverifiable owner holds it
+        return False, f"its owner cannot be verified ({diagnostics.describe(exc)})"
+    if owner != bound.get("owner"):
+        return False, "its owner changed"
+    return True, ""
+
+
+def _report_dropped_review(artifact: Path, why: str, tid: str = "") -> None:
+    """Mark the review dropped, then queue the owner one notice bound to this lane's owner DM. A mark
+    that fails is logged loudly and the notice still goes, since the health check cannot list it."""
+    try:
+        marked, error = team_result_guard.mark_review_dropped(artifact, why, now=time.time()), ""
+    except Exception as exc:  # noqa: BLE001 - treated as an unrecorded drop
+        marked, error = None, diagnostics.describe(exc)
+    if marked is False:
+        return  # already recorded (and told once), or no longer pending
+    record = _read_review_json(artifact) or {}
+    task = tid or str(record.get("task_id") or "") or artifact.stem
+    if marked is None:
+        _log(f"withheld review {artifact.stem}: DROP NOT RECORDED for task {task} (dropped because {why}): "
+             f"the mark failed: {error or 'the write was refused'}; the health check cannot list it, "
+             "so only the owner notice reports it")
+    try:
+        _queue_drop_notice(artifact.stem, task, why)
+    except Exception as exc:  # noqa: BLE001 - the drop is logged above and in the caller
+        _log(f"withheld review {artifact.stem}: the dropped notice for task {task} failed: "
+             f"{diagnostics.describe(exc)}")
+
+
+def _queue_drop_notice(review_id: str, task: str, why: str) -> None:
+    """Queue the drop notice at most once per review: its ledger entry, which binds it to this lane,
+    is created first, and an existing entry means it was queued (or is held) already."""
+    try:
+        owner = _gateway_owner()
+    except Exception:  # noqa: BLE001 - unknown owner: the entry is held and bound on a later pass
+        owner = ""
+    binding = {"review_id": review_id, "lane": GATEWAY_INSTANCE or "", "agent": _reenroll_identity(),
+               "owner": owner, "room": resolve_destination(OWNER_PRIVATE) if owner else "",
+               "task": task, "why": why, "queued": False, "at": time.time()}
+    ledger = _drop_notice_ledger(review_id)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    written = _write_if_absent(ledger, json.dumps(binding))
+    if written is None:
+        return
+    if not written:
+        _log(f"withheld review {review_id}: the dropped notice for task {task} was not queued")
+        return
+    _release_drop_notice(ledger, binding)
+
+
+def _release_drop_notice(ledger: Path, binding: dict) -> None:
+    """Write the notice addressed to its bound owner DM, then record it queued; with no verified owner
+    or DM yet the entry is held, and _retry_held_drop_notices binds it once this lane has both."""
+    review_id, task = ledger.stem, binding.get("task")
+    room = binding.get("room")
+    if not room or not binding.get("owner"):
+        _log_backoff(("drop-notice-held", review_id),
+                     f"withheld review {review_id}: the dropped notice for task {task} is held: no verified owner DM")
+        return
+    body = f"[channel: {room}]\n{team_result_guard.dropped_review_notice(str(task), str(binding.get('why')))}\n"
+    name = proactive_filename(f"withheld-dropped-{review_id}", "ag2space")
+    if not (_durable_write(RESULTS_DIR / name, body)
+            and _durable_write(ledger, json.dumps({**binding, "queued": True}))):
+        _log(f"withheld review {review_id}: the dropped notice for task {task} was not queued; retried")
+
+
+def _retry_held_drop_notices() -> None:
+    """This lane's held drop notices: bound to its owner DM once verified, never to another owner."""
+    directory = _STATE / "withheld-dropped-notices"
+    for ledger in sorted(directory.glob("*.json")) if directory.is_dir() else []:
+        try:
+            binding = json.loads(ledger.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(binding, dict) or binding.get("queued") \
+                or binding.get("lane") != (GATEWAY_INSTANCE or "") or binding.get("agent") != _reenroll_identity():
+            continue
+        if not binding.get("room") or not binding.get("owner"):
+            try:
+                owner = _gateway_owner()
+            except Exception:  # noqa: BLE001 - still unverifiable: stays held
+                continue
+            if binding.get("owner") and owner != binding.get("owner"):
+                _log_backoff(("drop-notice-held", ledger.stem),
+                             f"withheld review {ledger.stem}: the dropped notice stays held: its owner changed")
+                continue
+            binding = {**binding, "owner": owner, "room": resolve_destination(OWNER_PRIVATE)}
+        _release_drop_notice(ledger, binding)
 
 
 def _review_messages(record: dict) -> list[str]:
@@ -1623,6 +1758,10 @@ def _handle_review_decision(task: dict) -> bool:
 
 def _retry_withheld_reviews() -> None:
     """One poll beat's durable review retries, in order."""
+    try:
+        _retry_held_drop_notices()
+    except Exception as exc:  # noqa: BLE001 — next poll retries
+        _log(f"withheld review drop notices: retry deferred ({diagnostics.describe(exc)})")
     _retry_pending_publications()
     _retry_review_card_resolutions()
     _retry_review_control_results()
@@ -1924,7 +2063,7 @@ def _guarded_result_body(tid: str, body: str):
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
             verdict = _reroute_refused_review(artifact, verdict, refused, upgraded,
-                                              str(getattr(exc, "review_room", "") or ""))
+                                              str(getattr(exc, "review_room", "") or ""), tid)
             if verdict is None:
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry
@@ -9174,6 +9313,11 @@ def _post_proactive() -> None:
             continue  # racing consumer already claimed it
         if route == "foreign":
             continue
+        if _drop_notice_review(f.name):
+            bound, why_not = _drop_notice_binding(f.name, peek_room)
+            if not bound:
+                _log_backoff(("drop-notice-held", f.name), f"proactive {f.name} held: {why_not}")
+                continue
         if route == "send" and peek_room is not None and GATEWAY_INSTANCE and not _own_homeserver():
             _log_backoff(("proactive-lane-unknown", f.name),
                          f"proactive {f.name} held: lane {GATEWAY_INSTANCE}'s own identity is unknown, so it "
@@ -9243,6 +9387,9 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
+        if _drop_notice_review(f.name) and not _drop_notice_binding(f.name, room_override)[0]:
+            _hand_back(claim, f)  # re-judged on the claimed body; the peek above logs why
+            continue
         if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
             # Its room was the owner DM when queued; send to the owner DM read now, or hold.
             room_override = resolve_destination(OWNER_PRIVATE)

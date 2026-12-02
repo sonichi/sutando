@@ -17,6 +17,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import urllib.error
 from unittest import mock
 
@@ -88,7 +89,7 @@ with tempfile.TemporaryDirectory() as td:
     names = ("TASKS_DIR", "_STATE", "_WITHHELD_DM_CACHE", "_WITHHELD_CONTROL_DIR", "_LOG_DIR",
              "_LOG_FILE", "_LOCK_WS", "_GATEWAY_OWNER_DM_HINT", "_reenroll_identity",
              "_gateway_owner", "_req", "RESULTS_DIR", "ARCHIVE_RESULTS_DIR",
-             "UNDELIVERABLE_RESULTS_DIR", "PROACTIVE_ROOM", "PROACTIVE_CLAIM_GATE")
+             "UNDELIVERABLE_RESULTS_DIR", "PROACTIVE_ROOM", "PROACTIVE_CLAIM_GATE", "GATEWAY_INSTANCE")
     saved = {n: getattr(m, n) for n in names if hasattr(m, n)}
     tasks = root / "tasks"
     tasks.mkdir()
@@ -150,7 +151,8 @@ with tempfile.TemporaryDirectory() as td:
 
     def drop(tid, fresh):
         """The cached room and the new one both refuse: the review is dropped."""
-        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
+        m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": m._gateway_owner(), "room_id": OLD,
+                                                    "private": True}))
         m._REVIEW_ROOM_CREATE_BACKOFF.clear()
         refusing.clear()
         refusing.update({OLD, fresh})
@@ -213,17 +215,266 @@ with tempfile.TemporaryDirectory() as td:
             check(got[0] == "[no-send]" and "dropped" not in (got[1] or ""),
                   f"c) the second review settles in the replacement ({got})")
 
-            # --- the notice cannot be queued, or marking raises: logged, and the probe still lists it
-            for label, patch in (("write", mock.patch.object(m, "_durable_write", lambda *_a: False)),
-                                 ("raise", mock.patch.object(m.team_result_guard, "mark_review_dropped",
-                                                             side_effect=OSError("disk")))):
-                logged.clear()
-                with patch:
-                    got = drop(f"task-drop-{label}", f"!fresh-{label}:ag2.space")
-                check("dropped" in (got[-1][1] or "") and any("dropped notice" in ln for ln in logged),
-                      f"{label}: a notice that cannot be queued is logged, the review still settles")
+            # --- the notice cannot be queued: logged, and the probe still lists the drop
+            logged.clear()
+            with mock.patch.object(m, "_durable_write", lambda *_a: False):
+                got = drop("task-drop-write", "!fresh-write:ag2.space")
+            check("dropped" in (got[-1][1] or "") and any("dropped notice" in ln for ln in logged),
+                  "write: a notice that cannot be queued is logged, the review still settles")
             listed = load_health_check().check_withheld_reviews_dropped(root)["detail"]
             check("task-drop-write" in listed, "write: the health-check probe lists the unnoticed drop")
+
+            # --- (d) the mark's write raises: one notice is still sent and the failure is logged loudly;
+            # a second pass, after the first notice was delivered and its file removed, sends no second one
+            logged.clear()
+            sent.clear()
+            with mock.patch.object(m.team_result_guard, "update_record", side_effect=OSError("disk full")):
+                got = drop("task-drop-unmarked", "!fresh-unmarked:ag2.space")
+                drain()
+                first_gone = not list(m.RESULTS_DIR.glob("proactive-*withheld-dropped*"))
+                m._WITHHELD_TASK_OUTPUT.clear()
+                m._REVIEW_ROOM_REFUSALS.clear()
+                drop("task-drop-unmarked", "!fresh-unmarked2:ag2.space")  # a second pass over the same review
+                drain()
+            notes = [b for b in dm_sends() if "task-drop-unmarked" in b]
+            check("dropped" in (got[-1][1] or "") and first_gone and len(notes) == 1
+                  and all(no_secret(b) for b in notes),
+                  f"d) a drop whose mark fails sends the owner exactly one notice over two passes ({len(notes)})")
+            loud = [ln for ln in logged if "NOT RECORDED" in ln and "task-drop-unmarked" in ln]
+            check(bool(loud) and "OSError" in loud[0] and "upgraded" in loud[0] and all(no_secret(ln) for ln in loud),
+                  f"d) the failed mark is logged loudly with the task id and reason ({loud[:1]})")
+
+            # --- (f) two lanes on one homeserver: lane b's notice is bound to lane b's agent, owner and DM
+            def lane(instance, agent, owner, dm):
+                m.GATEWAY_INSTANCE = instance
+                m._reenroll_identity = lambda: agent
+                m._gateway_owner = lambda: owner
+                m._ROUTING.update(owner_dm=dm, persisted=dm, persisted_private=bool(dm), identity=agent,
+                                  gateway=m.URL, loaded=True, next=m.time.time() + 3600)
+
+            AGENT_B, OWNER_B, DM_B = "@agentb:ag2.space", "@ownerb:ag2.space", "!dmb:ag2.space"
+            sent.clear()
+            lane("b", AGENT_B, OWNER_B, DM_B)
+            got = drop("task-lane-b", "!fresh-lane-b:ag2.space")
+            check("dropped" in (got[-1][1] or ""), "f) lane b's review is dropped")
+            lane("", AGENT, OWNER, OWNER_DM)  # the primary drains the shared results dir
+            drain()
+            leaked = [(r, b) for r, b in sent if "task-lane-b" in b]
+            check(not leaked, f"f) the primary never delivers lane b's notice, nor to its own owner ({leaked})")
+            lane("b", AGENT_B, OWNER_B, "")  # lane b cannot verify its own owner DM
+            drain()
+            check(not [b for r, b in sent if "task-lane-b" in b] and list(m.RESULTS_DIR.glob("*withheld-dropped*")),
+                  "f) lane b holds its notice while its own DM cannot be verified")
+            lane("b", AGENT_B, "@someone-else:ag2.space", DM_B)  # the lane's owner changed since the drop
+            drain()
+            check(not [b for r, b in sent if "task-lane-b" in b], "f) and holds it when the owner changed")
+            lane("b", AGENT_B, OWNER_B, DM_B)
+            drain()
+            delivered = [(r, b) for r, b in sent if "task-lane-b" in b]
+            check([r for r, _ in delivered] == [DM_B], f"f) lane b delivers it to its own owner DM ({delivered})")
+            lane("", AGENT, OWNER, OWNER_DM)
+
+            # --- (e) two threads race on the review-room cache: one forgets the refused room while the
+            # other opens its replacement. Both read before either writes; the replacement must survive.
+            created[0] = "!raced:ag2.space"
+            creates.clear()
+            m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+            m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": False,
+                                                        "refused": [OLD], "refused_hint": ""}))
+            barrier, opened = threading.Barrier(2, timeout=1.0), threading.Event()
+            real_read, real_write = m._read_private_json, m._atomic_private_json
+
+            def read_together(path):
+                value = real_read(path)
+                # the forget's read meets the read the opener makes after its create, right before it writes
+                if path == m._WITHHELD_DM_CACHE and (threading.current_thread().name == "forget" or creates):
+                    try:
+                        barrier.wait()  # under a lock the other thread cannot read yet: this times out
+                    except threading.BrokenBarrierError:
+                        pass
+                return value
+
+            def write_in_order(path, payload):
+                if path == m._WITHHELD_DM_CACHE and threading.current_thread().name == "forget":
+                    opened.wait(1.0)  # the forget lands last, as a slow writer would
+                real_write(path, payload)
+                if threading.current_thread().name == "open":
+                    opened.set()
+
+            errors = []
+
+            def run(fn):
+                try:
+                    fn()
+                except Exception as exc:  # noqa: BLE001 - reported below
+                    errors.append(exc)
+
+            with mock.patch.object(m, "_read_private_json", read_together), \
+                    mock.patch.object(m, "_atomic_private_json", write_in_order):
+                threads = [threading.Thread(target=run, name="forget", args=(lambda: m._forget_review_room(OLD),)),
+                           threading.Thread(target=run, name="open", args=(lambda: m._owner_review_dm(OWNER),))]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(10)
+            cache = json.loads(m._WITHHELD_DM_CACHE.read_text())
+            check(not errors and (cache.get("room_id"), cache.get("private")) == ("!raced:ag2.space", True),
+                  f"e) the replacement survives a concurrent forget ({cache}, {errors})")
+            again = m._owner_review_dm(OWNER)
+            check(again == "!raced:ag2.space" and creates == ["!raced:ag2.space"],
+                  f"e) the next review reuses it, no extra room ({again}, {creates})")
+
+            # --- (g) a slow room create holds no lock: another review's cache access goes on meanwhile,
+            # and the create re-reads the cache before it writes, so the concurrent change is not lost
+            creates.clear()
+            m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+            m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": False}))
+            created[0] = "!slow:ag2.space"
+            entered, release = threading.Event(), threading.Event()
+            real_req = m._req
+
+            def slow_create(method, path, payload=None, timeout=35, **kw):
+                if (payload or {}).get("op") == "create":
+                    entered.set()
+                    release.wait(5.0)
+                return real_req(method, path, payload, timeout, **kw)
+
+            m._req = slow_create
+            errors.clear()
+            slow = threading.Thread(target=run, args=(lambda: m._owner_review_dm(OWNER),))
+            slow.start()
+            entered.wait(5.0)
+            fast = threading.Thread(target=run, args=(lambda: m._forget_review_room(OLD),))
+            began = m.time.monotonic()
+            fast.start()
+            fast.join(3.0)
+            unblocked = not fast.is_alive() and m.time.monotonic() - began < 1.0
+            release.set()
+            slow.join(10)
+            m._req = real_req
+            cache = json.loads(m._WITHHELD_DM_CACHE.read_text())
+            check(unblocked, "g) a slow create does not block another review's cache access")
+            check(not errors and (cache.get("room_id"), cache.get("private")) == ("!slow:ag2.space", True)
+                  and OLD in (cache.get("refused") or []),
+                  f"g) the new room is cached and the concurrent refusal is kept ({cache}, {errors})")
+
+            # --- (h) no verified owner DM when the review drops: the notice is held, then released once
+            # this lane's DM is verified, exactly once; another lane's held entry is never released here
+            sent.clear()
+            lane("", AGENT, OWNER, "")
+            drop("task-held", "!fresh-held:ag2.space")
+            m._retry_withheld_reviews()
+            check(not [p for p in m.RESULTS_DIR.glob("*withheld-dropped*.txt") if "task-held" in p.read_text()],
+                  "h) a drop with no verified owner DM queues no notice yet")
+            lane("", AGENT, "@someone-else:ag2.space", OWNER_DM)
+            m._retry_withheld_reviews()
+            drain()
+            check(not [b for _, b in sent if "task-held" in b], "h) a held notice is not bound to a new owner")
+            lane("", AGENT, OWNER, OWNER_DM)
+            m._retry_withheld_reviews()
+            m._retry_withheld_reviews()
+            drain()
+            held = [r for r, b in sent if "task-held" in b]
+            check(held == [OWNER_DM], f"h) once verified, the held notice is sent once to that DM ({held})")
+            ledgers = m._STATE / "withheld-dropped-notices"
+            (ledgers / "wr_0000000000000077.json").write_text(json.dumps(
+                {"lane": "b", "agent": AGENT_B, "owner": "", "room": "", "task": "x", "why": "y"}))
+            (ledgers / "wr_0000000000000078.json").write_text("{")
+            m._retry_withheld_reviews()
+            check(not list(m.RESULTS_DIR.glob("*wr_0000000000000077*")), "h) another lane's held entry stays held")
+
+            # --- (i) the drain holds a notice whose binding cannot be read or whose owner cannot be read
+            sent.clear()
+            stray = m.RESULTS_DIR / m.proactive_filename("withheld-dropped-wr_0000000000000078", "ag2space")
+            stray.write_text(f"[channel: {OWNER_DM}]\nnotice for task-stray\n")
+            drain()
+            check(stray.exists() and not sent, "i) a notice with an unreadable binding is held")
+            stray.unlink()
+            lane("", AGENT, OWNER, OWNER_DM)
+            drop("task-owner-raises", "!fresh-owner-raises:ag2.space")
+            sent.clear()
+
+            def owner_fails():
+                raise OSError("registry down")
+
+            m._gateway_owner = owner_fails
+            drain()
+            check(not [b for _, b in sent if "task-owner-raises" in b], "i) an owner that cannot be read holds it")
+            m._gateway_owner = lambda: OWNER
+            with mock.patch.object(m, "_drop_notice_binding", side_effect=[(True, ""), (False, "moved")] * 3):
+                drain(1)
+            check(not [b for _, b in sent if "task-owner-raises" in b]
+                  and list(m.RESULTS_DIR.glob("*withheld-dropped*")),
+                  "i) a binding that no longer holds on the claimed file hands it back")
+            drain()
+            check(len([b for _, b in sent if "task-owner-raises" in b]) == 1, "i) and it is sent once it holds")
+
+            # --- (j) a drop already recorded is not told twice; a queue that raises is logged
+            artifact = m.team_result_guard.withheld_review_artifact(m._STATE, "task-owner-raises", BODY)
+            before = sorted(p.name for p in ledgers.iterdir())
+            m._report_dropped_review(artifact, "again", "task-owner-raises")
+            check(sorted(p.name for p in ledgers.iterdir()) == before, "j) an already recorded drop is not re-told")
+            logged.clear()
+            with mock.patch.object(m, "_queue_drop_notice", side_effect=OSError("boom")):
+                drop("task-queue-raises", "!fresh-queue-raises:ag2.space")
+            check(any("dropped notice for task task-queue-raises failed" in ln for ln in logged),
+                  "j) a notice queue that raises is logged")
+
+            # --- (k) another review caches a usable room while this one's create is in flight: it is kept
+            creates.clear()
+            m._REVIEW_ROOM_CREATE_BACKOFF.clear()
+            m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": False}))
+            created[0] = "!unused:ag2.space"
+
+            def other_caches(method, path, payload=None, timeout=35, **kw):
+                if (payload or {}).get("op") == "create":
+                    m._WITHHELD_DM_CACHE.write_text(json.dumps(
+                        {"owner": OWNER, "room_id": "!other:ag2.space", "private": True}))
+                return real_req(method, path, payload, timeout, **kw)
+
+            m._req = other_caches
+            got_room = m._owner_review_dm(OWNER)
+            m._req = real_req
+            cache = json.loads(m._WITHHELD_DM_CACHE.read_text())
+            check(got_room == "!other:ag2.space" and cache.get("room_id") == "!other:ag2.space",
+                  f"k) the room another review cached meanwhile is kept ({got_room}, {cache})")
+
+            # --- (l) an unreadable owner holds the notice until it reads; a ledger that cannot be written,
+            # or a retry pass that raises, is logged
+            sent.clear()
+            logged.clear()
+            lane("", AGENT, OWNER, OWNER_DM)
+            real_owner, real_queue = m._gateway_owner, m._queue_drop_notice
+
+            def owner_fails():
+                raise OSError("registry down")
+
+            def queue_without_owner(*args):
+                m._gateway_owner = owner_fails  # only the notice's own owner lookup fails
+                try:
+                    real_queue(*args)
+                finally:
+                    m._gateway_owner = real_owner
+
+            with mock.patch.object(m, "_queue_drop_notice", queue_without_owner):
+                got = drop("task-owner-unknown", "!fresh-owner-unknown:ag2.space")
+            check("dropped" in (got[-1][1] or ""), "l) the review is dropped")
+            m._gateway_owner = owner_fails
+            m._retry_withheld_reviews()  # still unreadable: stays held
+            m._gateway_owner = real_owner
+            drain()
+            check(not [b for _, b in sent if "task-owner-unknown" in b], "l) an unreadable owner holds the notice")
+            m._retry_withheld_reviews()
+            drain()
+            check(len([b for _, b in sent if "task-owner-unknown" in b]) == 1,
+                  "l) and it is released once the owner reads")
+            with mock.patch.object(m, "_write_if_absent", lambda *_a, **_k: False):
+                drop("task-ledger-fails", "!fresh-ledger-fails:ag2.space")
+            check(any("task task-ledger-fails was not queued" in ln for ln in logged),
+                  "l) a ledger that cannot be written is logged")
+            with mock.patch.object(m, "_retry_held_drop_notices", side_effect=OSError("disk")):
+                m._retry_withheld_reviews()
+            check(any("drop notices: retry deferred" in ln for ln in logged), "l) a retry pass that raises is logged")
     finally:
         for n, v in saved.items():
             setattr(m, n, v)
