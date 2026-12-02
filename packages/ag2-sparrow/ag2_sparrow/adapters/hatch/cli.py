@@ -95,7 +95,80 @@ def definitions_dir() -> Path:
 
 def config_path() -> Path:
     env = os.environ.get("SPARROW_HATCH_CONFIG")
-    return Path(env) if env else _home() / ".config" / HOOK_ID / "config"
+    return Path(env) if env else _home() / ".config" / hook_id() / "config"
+
+
+# The install this process acts on (--instance); '' is the primary, with the unsuffixed names.
+_INSTANCE = {"name": ""}
+
+
+def set_instance(name: str) -> None:
+    _INSTANCE["name"] = name
+
+
+def instance() -> str:
+    return _INSTANCE["name"]
+
+
+def hook_id() -> str:
+    return f"{HOOK_ID}{gateway_instance.suffix(instance())}"
+
+
+def script_name() -> str:
+    return f"{hook_id()}.sh"
+
+
+def service_name() -> str:
+    return f"ag2-sparrow{gateway_instance.suffix(instance())}.service"
+
+
+def command_line(command: str, *args: str) -> str:
+    """`command` run for this install: a named instance's commands carry --instance."""
+    named = ["--instance", instance()] if instance() else []
+    return shlex.join([command, *named, *args]) if named or args else command
+
+
+# Lines of the shipped hook script a named instance's copy replaces; each occurs exactly once.
+_SCRIPT_CONFIG = '$HOME/.config/ag2-sparrow-hatch/config}"'
+_SCRIPT_REPLY = 'REPLY="${REPLY_COMMAND:-ag2-sparrow-hatch}"'
+_SCRIPT_HOOK_ID = 'HOOK_ID="${HATCH_HOOK_ID:-ag2-sparrow-hatch}"'
+
+
+def hook_script() -> str:
+    """The hook script for this install: the shipped one for the primary, else the shipped one
+    reading the instance's config and lock and replying with --instance."""
+    text = _shipped(SCRIPT_NAME)
+    name = instance()
+    if not name:
+        return text
+    for old, new in ((_SCRIPT_CONFIG, f'$HOME/.config/{hook_id()}/config}}"'),
+                     (_SCRIPT_REPLY, f'REPLY="${{REPLY_COMMAND:-ag2-sparrow-hatch}} --instance {name}"'),
+                     (_SCRIPT_HOOK_ID, f'HOOK_ID="${{HATCH_HOOK_ID:-{hook_id()}}}"')):
+        if text.count(old) != 1:
+            raise RuntimeError(f"the shipped hook script no longer has {old!r} once")
+        text = text.replace(old, new)
+    return text
+
+
+def instance_problem(name: str) -> str:
+    """Why `name` cannot name an install; '' when it can ('' itself is the primary)."""
+    if name and not INSTANCE_RE.fullmatch(name):
+        return f"instance {name!r} must match {INSTANCE_RE.pattern}"
+    return ""
+
+
+def resolve_instance(name: str) -> str:
+    """The install `name` names. The primary may carry a GATEWAY_INSTANCE (--gateway-instance):
+    while no install has that name of its own, the name is the primary's."""
+    if not name or os.environ.get("SPARROW_HATCH_CONFIG"):
+        return name
+    own = _home() / ".config" / f"{HOOK_ID}.{name}" / "config"
+    primary = _home() / ".config" / HOOK_ID / "config"
+    try:
+        legacy = not own.exists() and read_config(primary).get("GATEWAY_INSTANCE") == name
+    except OSError:
+        legacy = False
+    return "" if legacy else name
 
 
 def installed_marker_path() -> Path:
@@ -212,13 +285,13 @@ def _install_file(path: Path, text: str, mode: int, *, refuse_drift: bool, force
 
 
 def definition_path() -> Path:
-    return definitions_dir() / f"{HOOK_ID}.json"
+    return definitions_dir() / f"{hook_id()}.json"
 
 
 def render_definition(mxid: str, reply_command: str, script_path: str) -> str:
     d = json.loads(_shipped("hook-definition.json").replace("<AGENT_MXID>", mxid)
                    .replace(REPLY_PLACEHOLDER, reply_command))
-    d["script_path"] = script_path
+    d["id"], d["script_path"] = hook_id(), script_path
     return json.dumps(d, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -254,9 +327,9 @@ def _stage_definition(want: str) -> Path:
 def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
     """Stage the hook definition for the agent's hooks tool (REQUIRED hook:); never write
     ~/hooks/definitions, which the hooks tool owns. False = refused."""
-    shipped = _shipped(SCRIPT_NAME)
+    shipped = hook_script()
     sha = _sha256(shipped)
-    canonical, def_path = scripts_dir() / SCRIPT_NAME, definition_path()
+    canonical, def_path = scripts_dir() / script_name(), definition_path()
     registered = registered_definition()
     if registered is None:
         fresh = not (canonical.is_file()
@@ -286,7 +359,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
                       "--force to stage the copy above for your hooks tool", file=sys.stderr)
                 return False
         # A new file beside the running hook's script, which stays as it is.
-        target = scripts_dir() / f"{HOOK_ID}.{sha[:12]}.sh"
+        target = scripts_dir() / f"{hook_id()}.{sha[:12]}.sh"
         if target.is_file() and target.read_text(encoding="utf-8", errors="replace") == shipped:
             print(f"unchanged: {target}")
         else:
@@ -296,10 +369,10 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
         script_path = _script_path(target)
     want = render_definition(mxid, reply_command, script_path)
     if definition_matches(registered, json.loads(want)):
-        print(f"unchanged: hook {HOOK_ID} ({current} and {def_path}; install did not touch them)")
+        print(f"unchanged: hook {hook_id()} ({current} and {def_path}; install did not touch them)")
         return True
     staged = _stage_definition(want)
-    print(f"REQUIRED hook: {staged} (update hook {HOOK_ID} to it through your hooks tool)")
+    print(f"REQUIRED hook: {staged} (update hook {hook_id()} to it through your hooks tool)")
     print(want, end="")
     return True
 
@@ -376,12 +449,16 @@ def reply_command_problem(path: str) -> str:
 
 
 def service_path() -> Path:
-    return _home() / ".config" / "systemd" / "user" / SERVICE_NAME
+    return _home() / ".config" / "systemd" / "user" / service_name()
 
 
 def device_env_path() -> Path:
-    """The .env file holding REMOTE_TASK_TOKEN that Sparrow reads at startup (the shared owner's)."""
-    return _dirs.device_env_path()
+    """The .env file holding REMOTE_TASK_TOKEN that Sparrow reads at startup (the shared owner's);
+    a named instance's own, relay.<instance>.env beside it, unless AG2_DEVICE_ENV names one."""
+    path = _dirs.device_env_path()
+    if instance() and not os.environ.get("AG2_DEVICE_ENV"):
+        path = path.with_name(f"relay.{instance()}.env")
+    return path
 
 
 def _ok(r) -> bool:
@@ -402,7 +479,8 @@ def render_service(exec_start: str, env: dict, unset: "tuple[str, ...]" = ()) ->
                    for k, v in env.items())
     if unset:
         rows += f"UnsetEnvironment={' '.join(unset)}\n"
-    return (f"{SERVICE_MARKER}\n[Unit]\nDescription=ag2-sparrow (s.space listener)\n"
+    named = f", instance {instance()}" if instance() else ""
+    return (f"{SERVICE_MARKER}\n[Unit]\nDescription=ag2-sparrow (s.space listener{named})\n"
             "# A Sparrow that dies 5 times in 5 minutes (e.g. a rejected token) is left failed.\n"
             "StartLimitIntervalSec=300\nStartLimitBurst=5\n\n"
             f"[Service]\n{rows}ExecStart={exec_start}\nRestart=always\nRestartSec=10\n"
@@ -436,7 +514,7 @@ _UNIT_NUMBERS = {"MainPID": (10, 4194304), "ExecMainStartTimestampMonotonic": (2
 def _unit_props() -> "dict | None":
     """ActiveState (a documented state), MainPID and ExecMainStartTimestampMonotonic (ints in
     _UNIT_NUMBERS bounds), each exactly once and fully parsed here. Anything else is None."""
-    r = _systemctl(("--user", "show", "ag2-sparrow.service", "--property=ActiveState",
+    r = _systemctl(("--user", "show", service_name(), "--property=ActiveState",
                     "--property=MainPID", "--property=ExecMainStartTimestampMonotonic"))
     try:
         return _parse_unit_props(r.stdout) if _ok(r) else None
@@ -585,7 +663,7 @@ def keepawake_note(reply_command: str, keepalive_on: bool = True) -> str:
     """Who keeps Sparrow running when no user service does."""
     if not keepalive_on:
         return "with no keepalive task, nothing restarts Sparrow after a crash or reboot"
-    cmd = shlex.join([reply_command or REPLY_COMMAND, "keepalive", "keepawake"])
+    cmd = command_line(reply_command or REPLY_COMMAND, "keepalive", "keepawake")
     return f"the agent keeps Sparrow running with {cmd} from its scheduler"
 
 
@@ -662,14 +740,14 @@ def install_service(task_dir: Path, result_dir: Path, state_dir: Path, instance:
     stopped = False
     before = _unit_props() if changed else {}
     if before is None:
-        note(f"systemctl --user show {SERVICE_NAME} did not give a well-formed state, so nothing was "
+        note(f"systemctl --user show {service_name()} did not give a well-formed state, so nothing was "
              "stopped, written, reloaded or enabled; run ag2-sparrow-hatch install again once the "
              "user manager answers")
         return False
     if before.get("ActiveState") in ("active", "reloading"):
-        r = _systemctl(("--user", "stop", "ag2-sparrow.service"))
+        r = _systemctl(("--user", "stop", service_name()))
         stopped = _ok(r)
-        print(f"stopped: {SERVICE_NAME} before installing" if stopped else
+        print(f"stopped: {service_name()} before installing" if stopped else
               f"NOTE service: stop failed ({_why(r)}); "
               + ("it is restarted after the install instead" if may_start else
                  "it keeps running the old unit (--no-start)"))
@@ -679,16 +757,16 @@ def install_service(task_dir: Path, result_dir: Path, state_dir: Path, instance:
         r = _systemctl(("--user", "daemon-reload"))
         if not _ok(r):
             note(f"systemctl --user daemon-reload failed ({_why(r)}); run it, then "
-                 f"systemctl --user enable --now {SERVICE_NAME}")
+                 f"systemctl --user enable --now {service_name()}")
             return False
     props = _unit_props()
     if props is None and stopped:
-        print(f"error: service: this install stopped {SERVICE_NAME} and did not start it again, because "
-              f"systemctl --user show {SERVICE_NAME} then did not give a well-formed state; it stays "
-              f"stopped until you run: systemctl --user start {SERVICE_NAME}", file=sys.stderr)
+        print(f"error: service: this install stopped {service_name()} and did not start it again, because "
+              f"systemctl --user show {service_name()} then did not give a well-formed state; it stays "
+              f"stopped until you run: systemctl --user start {service_name()}", file=sys.stderr)
         return True
     if props is None:
-        note(f"systemctl --user show {SERVICE_NAME} did not give a well-formed state, so whether it runs "
+        note(f"systemctl --user show {service_name()} did not give a well-formed state, so whether it runs "
              "is unknown; it was neither enabled, started nor restarted; run ag2-sparrow-hatch install "
              "again once the user manager answers")
         return False
@@ -701,31 +779,31 @@ def install_service(task_dir: Path, result_dir: Path, state_dir: Path, instance:
     has_token = device_env.is_file()
     start = may_start and has_token and not outside
     if start and state == "failed":
-        _systemctl(("--user", "reset-failed", "ag2-sparrow.service"))
-    r = _systemctl(("--user", "enable", "--now", "ag2-sparrow.service")) if start else \
-        _systemctl(("--user", "enable", "ag2-sparrow.service"))
+        _systemctl(("--user", "reset-failed", service_name()))
+    r = _systemctl(("--user", "enable", "--now", service_name())) if start else \
+        _systemctl(("--user", "enable", service_name()))
     if not _ok(r):
-        note(f"systemctl --user enable {SERVICE_NAME} failed ({_why(r)}); fix that and run "
-             f"systemctl --user enable --now {SERVICE_NAME}")
+        note(f"systemctl --user enable {service_name()} failed ({_why(r)}); fix that and run "
+             f"systemctl --user enable --now {service_name()}")
         return False
     if active and changed and not may_start:
         note(f"the unit changed but was not restarted (--no-start); run systemctl --user "
-             f"restart {SERVICE_NAME} to run it")
+             f"restart {service_name()} to run it")
     elif active and changed:
-        r = _systemctl(("--user", "restart", "ag2-sparrow.service"))
-        print(f"restarted: {SERVICE_NAME} with the new unit" if _ok(r) else
+        r = _systemctl(("--user", "restart", service_name()))
+        print(f"restarted: {service_name()} with the new unit" if _ok(r) else
               f"NOTE service: restart failed ({_why(r)}); run systemctl --user restart "
-              f"{SERVICE_NAME}")
-    print(f"enabled: {SERVICE_NAME}" + (" (running)" if start or active else " (not started)"))
+              f"{service_name()}")
+    print(f"enabled: {service_name()}" + (" (running)" if start or active else " (not started)"))
     if outside:
         note("Sparrow is already running outside systemd, so the service was enabled but not "
              "started yet; install replaces that Sparrow with the service below")
     elif not has_token:
         note(f"{device_env} is missing, so the service was not started. Put your relay token "
              f"in it as one line REMOTE_TASK_TOKEN=<token>, chmod 600 it, then run: "
-             f"systemctl --user start {SERVICE_NAME}")
+             f"systemctl --user start {service_name()}")
     elif not may_start and not active:
-        note(f"not started (--no-start); run systemctl --user start {SERVICE_NAME}")
+        note(f"not started (--no-start); run systemctl --user start {service_name()}")
     user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("linger: skipped (running as root)")
@@ -754,11 +832,11 @@ def service_status(reply_command: str = "") -> "tuple[bool | None, str]":
     if not unit.is_file():
         return None, (f"{unit} not installed; {keepawake_note(reply_command)}. Run "
                       "ag2-sparrow-hatch install to set the service up")
-    enabled = _systemctl(("--user", "is-enabled", "ag2-sparrow.service"))
+    enabled = _systemctl(("--user", "is-enabled", service_name()))
     if not _ok(enabled):
         return False, (f"{unit} installed but not enabled; run systemctl --user enable --now "
-                       f"{SERVICE_NAME}")
-    active = _ok(_systemctl(("--user", "is-active", "--quiet", "ag2-sparrow.service")))
+                       f"{service_name()}")
+    active = _ok(_systemctl(("--user", "is-active", "--quiet", service_name())))
     return True, f"{unit} installed and enabled ({'active' if active else 'not active'})"
 
 
@@ -771,6 +849,44 @@ def install(args) -> int:
         _INSTALL_MASK.clear()
 
 
+def instance_root(name: str) -> Path:
+    """Where a named instance's task, result and state dirs go by default."""
+    return _home() / ".ag2-sparrow" / "instances" / name
+
+
+def _install_dirs(args) -> "tuple[Path, Path, Path]":
+    """The flags', else the primary's as ag2-sparrow resolves them, else the instance's own."""
+    if instance():
+        root = instance_root(instance())
+        defaults = (root / "task_dir", root / "result_dir", root / "state")
+    else:
+        defaults = (_dirs.task_dir(), _dirs.result_dir(), _dirs.state_dir())
+    return tuple(Path(flag) if flag else d for flag, d in
+                 zip((args.task_dir, args.result_dir, args.state_dir), defaults))
+
+
+def _other_configs() -> "list[Path]":
+    """Every other install's config on this host (the primary's and each named instance's)."""
+    own = config_path().resolve()
+    found = sorted((_home() / ".config").glob(f"{HOOK_ID}*/config"))
+    return [c for c in found if c.parent.name == HOOK_ID or c.parent.name.startswith(f"{HOOK_ID}.")
+            if c.resolve() != own]
+
+
+def _shared_dirs(task_dir: Path, result_dir: Path, state_dir: Path) -> str:
+    """Which dir of this install another install on the host already uses; '' when none."""
+    ours = {"TASK_DIR": task_dir, "RESULT_DIR": result_dir, "STATE_DIR": state_dir}
+    for other in _other_configs():
+        try:
+            cfg = read_config(other)
+        except OSError:
+            continue
+        for key, mine in ours.items():
+            if cfg.get(key) and Path(cfg[key]).resolve() == mine.resolve():
+                return f"{key} {mine} is already the one {other} uses"
+    return ""
+
+
 def _install(args) -> int:
     from . import keepalive
     reply_command = find_reply_command()
@@ -781,18 +897,23 @@ def _install(args) -> int:
     if not valid_mxid(args.mxid):
         print(f"error: {args.mxid!r} is not an MXID like @my-agent:ag2.space", file=sys.stderr)
         return 2
-    instance = (os.environ.get("GATEWAY_INSTANCE") if args.gateway_instance is None
-                else args.gateway_instance)
-    instance = (instance or "").strip()
+    # The bridge's GATEWAY_INSTANCE: the install's own name, or one an older install kept.
+    instance = _INSTANCE.get("gateway", "")
     if instance and not INSTANCE_RE.fullmatch(instance):
         print(f"error: GATEWAY_INSTANCE {instance!r} must match {INSTANCE_RE.pattern}",
               file=sys.stderr)
         return 2
-    task_dir = Path(args.task_dir) if args.task_dir else _dirs.task_dir()
-    result_dir = Path(args.result_dir) if args.result_dir else _dirs.result_dir()
-    state_dir = Path(args.state_dir) if args.state_dir else _dirs.state_dir()
+    task_dir, result_dir, state_dir = _install_dirs(args)
+    clash = _shared_dirs(task_dir, result_dir, state_dir)
+    if clash:
+        print(f"error: {clash}; give each instance its own --task-dir, --result-dir and "
+              "--state-dir (a named instance defaults to its own)", file=sys.stderr)
+        return 2
     activity = Path(args.activity_file) if args.activity_file else _home() / ".muse" / "last_active"
-    if not install_hook(args.mxid, reply_command, args.force):
+    if instance and not _INSTANCE["name"]:
+        print(f"NOTE instance: GATEWAY_INSTANCE {instance} is kept under the unsuffixed names an "
+              "earlier install used for it")
+    if not install_hook(args.mxid, command_line(reply_command), args.force):
         return 1
     # Empty = resolved under the home directory when the keepalive runs.
     cron = str(Path(args.cron_dir).expanduser().resolve()) if args.cron_dir else ""
@@ -854,7 +975,7 @@ def _check(results: list, ok: bool, name: str, detail: str) -> None:
 def restart_hint() -> str:
     """keepawake restarts Sparrow with REMOTE_HEALTH_COMMAND; a bare ag2-sparrow lacks it."""
     command = _installed_config().get("REPLY_COMMAND") or find_reply_command() or REPLY_COMMAND
-    return f"restart it: run {shlex.join([command, 'keepalive', 'keepawake'])}"
+    return f"restart it: run {command_line(command, 'keepalive', 'keepawake')}"
 
 
 def sparrow_status_path(state_dir: Path, instance: str | None = None) -> Path:
@@ -910,7 +1031,7 @@ def verify(_args) -> int:
     results: list = []
     registered = registered_definition() or {}
     script = Path(os.path.expanduser(str(registered.get("script_path") or
-                                         _script_path(scripts_dir() / SCRIPT_NAME))))
+                                         _script_path(scripts_dir() / script_name()))))
     staged = staged_definition_path()
     pending = (f"; update the hook through your hooks tool to the definition in {staged}, as "
                "install's REQUIRED hook: line says" if staged.is_file() else "")
@@ -918,7 +1039,7 @@ def verify(_args) -> int:
         _check(results, False, "hook script", f"{script} missing; run ag2-sparrow-hatch install")
     elif not os.access(script, os.X_OK):
         _check(results, False, "hook script", f"{script} is not executable")
-    elif script.read_text(encoding="utf-8", errors="replace") != _shipped(SCRIPT_NAME):
+    elif script.read_text(encoding="utf-8", errors="replace") != hook_script():
         _check(results, False, "hook script",
                f"{script} differs from this ag2-sparrow's copy{pending}")
     else:
@@ -929,7 +1050,7 @@ def verify(_args) -> int:
     try:
         definition = json.loads(def_path.read_text(encoding="utf-8"))
         bad = any(p in json.dumps(definition) for p in ("<AGENT_MXID>", REPLY_PLACEHOLDER)) or \
-            not re.fullmatch(rf"{re.escape(HOOK_ID)}(\.[0-9a-f]{{12}})?\.sh", script.name) or \
+            not re.fullmatch(rf"{re.escape(hook_id())}(\.[0-9a-f]{{12}})?\.sh", script.name) or \
             script.parent != scripts_dir()
         detail = (f"{def_path} has a placeholder or a script_path that is not an installed "
                   "hook script" if bad else str(def_path))
@@ -995,7 +1116,7 @@ def verify(_args) -> int:
                              f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(run[0]))} "
                              f"({int(time.time() - run[0])}s ago); check that your hooks tool "
                              "lists it enabled, and its hooks.logs")
-    elif run[1] != _sha256(_shipped(SCRIPT_NAME)):
+    elif run[1] != _sha256(hook_script()):
         ok, detail = False, f"the hook runs an older script{pending or '; run install again'}"
     else:
         ok, detail = True, f"last run {int(time.time() - run[0])}s ago, this ag2-sparrow's script"
@@ -1010,8 +1131,8 @@ def verify(_args) -> int:
     reply_command = cfg.get("REPLY_COMMAND", "")
     problem = reply_command_problem(reply_command) if reply_command else \
         "REPLY_COMMAND missing from the config; run ag2-sparrow-hatch install again"
-    if not problem and reply_command not in definition.get("prompt", ""):
-        problem = f"the hook prompt does not name {reply_command}; run install again"
+    if not problem and command_line(reply_command) not in definition.get("prompt", ""):
+        problem = f"the hook prompt does not name {command_line(reply_command)}; run install again"
     _check(results, not problem, "reply command",
            problem or f"{reply_command} (by absolute path, so the worker's PATH does not matter)")
 
@@ -1033,7 +1154,7 @@ def verify(_args) -> int:
     from . import keepalive
     line, row = keepalive.status_line(cfg)
     never = keepalive.last_keepawake(keepalive.log_path(cfg)) is None
-    task, step = keepalive.TASK, keepalive.register_step(cfg)
+    task, step = keepalive.task_name(), keepalive.register_step(cfg)
     if row is None:
         print(f"NOTE keepalive: {line} (no {task} task is installed)")
     elif row["condition"] == "abnormal" and row["reason"] != keepalive.NOT_RUNNING:
@@ -1086,12 +1207,12 @@ def uninstall_service(keepalive_on: bool = True) -> int:
         print(f"error: {unit} was not written by install; remove it yourself", file=sys.stderr)
         return 1
     if systemd_user_available():
-        r = _systemctl(("--user", "disable", "--now", "ag2-sparrow.service"))
+        r = _systemctl(("--user", "disable", "--now", service_name()))
         if not _ok(r):
-            print(f"error: systemctl --user disable --now {SERVICE_NAME} failed ({_why(r)}); "
+            print(f"error: systemctl --user disable --now {service_name()} failed ({_why(r)}); "
                   f"{unit} was kept", file=sys.stderr)
             return 1
-        print(f"stopped and disabled: {SERVICE_NAME}")
+        print(f"stopped and disabled: {service_name()}")
     unit.unlink()
     print(f"removed: {unit}")
     if systemd_user_available():
@@ -1675,8 +1796,8 @@ def wake_context(_args) -> int:
     _register_device_secrets()
     cfg = _installed_config()
     values = {"<AGENT_MXID>": cfg.get("AGENT_MXID") or "<AGENT_MXID>",
-              "<REPLY_COMMAND>": cfg.get("REPLY_COMMAND") or find_reply_command()
-              or REPLY_COMMAND,
+              "<REPLY_COMMAND>": command_line(cfg.get("REPLY_COMMAND") or find_reply_command()
+                                              or REPLY_COMMAND),
               "<ACTIVITY_FILE>": cfg.get("ACTIVITY_FILE")
               or str(_home() / ".muse" / "last_active")}
     state = Path(cfg.get("STATE_DIR") or _dirs.state_dir())
@@ -1698,15 +1819,28 @@ def _keepalive(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ag2-sparrow-hatch",
                                  description="Meta Hatch adapter for ag2-sparrow.")
+    instance_help = ("the named install to act on, for a second listener on this host (default: "
+                     "GATEWAY_INSTANCE from the environment, else the primary install)")
+    ap.add_argument("--instance", help=instance_help)
+    named = argparse.ArgumentParser(add_help=False)
+    # SUPPRESS: a subcommand without --instance keeps the one given before it.
+    named.add_argument("--instance", default=argparse.SUPPRESS, help=instance_help)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("install", help="install the Hatch hook script, definition and config")
+
+    def add(name: str, **kw) -> argparse.ArgumentParser:
+        return sub.add_parser(name, parents=[named], **kw)
+
+    p = add("install", help="install the Hatch hook script, definition and config")
     p.add_argument("--mxid", required=True, help="the agent's s.space MXID")
-    p.add_argument("--task-dir", help="Sparrow's task dir (default: as ag2-sparrow resolves it)")
-    p.add_argument("--result-dir", help="Sparrow's result dir (default: as ag2-sparrow resolves it)")
-    p.add_argument("--state-dir", help="Sparrow's state dir (default: as ag2-sparrow resolves it)")
+    p.add_argument("--task-dir", help="Sparrow's task dir (default: as ag2-sparrow resolves it; "
+                   "a named instance's is ~/.ag2-sparrow/instances/<name>/task_dir)")
+    p.add_argument("--result-dir", help="Sparrow's result dir (default: as ag2-sparrow resolves it; "
+                   "a named instance's is ~/.ag2-sparrow/instances/<name>/result_dir)")
+    p.add_argument("--state-dir", help="Sparrow's state dir (default: as ag2-sparrow resolves it; "
+                   "a named instance's is ~/.ag2-sparrow/instances/<name>/state)")
     p.add_argument("--activity-file", help="activity marker (default: ~/.muse/last_active)")
-    p.add_argument("--gateway-instance", help="Sparrow's GATEWAY_INSTANCE (default: from the "
-                   "environment, as ag2-sparrow reads it)")
+    p.add_argument("--gateway-instance", help="the primary install's GATEWAY_INSTANCE; with "
+                   "--instance it must equal it (default: from the environment, as ag2-sparrow reads it)")
     p.add_argument("--force", action="store_true", help="replace a locally modified hook script, "
                    "ag2-sparrow.service, or keepalive tasks install did not write")
     p.add_argument("--no-service", action="store_true", help="do not set up the ag2-sparrow "
@@ -1720,13 +1854,13 @@ def main(argv=None) -> int:
     p.add_argument("--keepalive-log", help="the keepalive log (default: "
                    "~/keepalive-probe.log)")
     p.set_defaults(func=install)
-    u = sub.add_parser("uninstall", help="remove what install set up")
+    u = add("uninstall", help="remove what install set up")
     u.add_argument("--service", action="store_true", help="stop, disable and remove the "
                    "ag2-sparrow user service")
     u.add_argument("--keepalive", action="store_true", help="remove the keepalive tasks install "
                    "wrote (the keepalive log is kept)")
     u.set_defaults(func=uninstall)
-    k = sub.add_parser("keepalive", help="what the keepalive task and Sparrow run")
+    k = add("keepalive", help="what the keepalive task and Sparrow run")
     k.add_argument("action", choices=("keepawake", "health", "status", "report"),
                    help="keepawake: restart Sparrow if it is down and append a line to the log; "
                    "health: print Sparrow's health row (JSON); status: print the state, writing "
@@ -1738,15 +1872,15 @@ def main(argv=None) -> int:
                    help=f"report: a gap longer than this is a stop (default "
                    f"{keepalive.GAP_MINUTES})")
     k.set_defaults(func=_keepalive)
-    v = sub.add_parser("verify", help="check the installed hook")
+    v = add("verify", help="check the installed hook")
     v.set_defaults(func=verify)
-    s = sub.add_parser("sparrow", help=f"check that Sparrow is running (exit {SPARROW_DOWN}) "
+    s = add("sparrow", help=f"check that Sparrow is running (exit {SPARROW_DOWN}) "
                        f"and connected (exit {SPARROW_NOT_CONNECTED})")
     s.add_argument("--state-dir", help="Sparrow's state dir (default: as ag2-sparrow resolves it)")
     s.add_argument("--gateway-instance", help="Sparrow's GATEWAY_INSTANCE (default: from the "
                    "environment)")
     s.set_defaults(func=sparrow)
-    r = sub.add_parser("reply", help=f"answer one wake item: write its result_file and wait until "
+    r = add("reply", help=f"answer one wake item: write its result_file and wait until "
                        f"Sparrow posted it (exit {REPLY_POSTED} posted, {REPLY_NOT_POSTED} not "
                        f"posted, {REPLY_UNCONFIRMED} queued but not confirmed)")
     r.add_argument("result_file", help="the item's result_file from the wake payload")
@@ -1763,7 +1897,7 @@ def main(argv=None) -> int:
     r.add_argument("--wait", type=float, default=REPLY_WAIT_S,
                    help=f"seconds to wait for Sparrow to confirm (default {REPLY_WAIT_S:g})")
     r.set_defaults(func=reply)
-    n = sub.add_parser("no-reply", help=f"end one wake item with nothing posted and wait until "
+    n = add("no-reply", help=f"end one wake item with nothing posted and wait until "
                        f"Sparrow settled it (exit {REPLY_POSTED} settled, {REPLY_NOT_POSTED} not "
                        f"settled, {REPLY_UNCONFIRMED} queued but not confirmed)")
     n.add_argument("result_file", help="the item's result_file from the wake payload")
@@ -1778,14 +1912,31 @@ def main(argv=None) -> int:
     n.add_argument("--wait", type=float, default=REPLY_WAIT_S,
                    help=f"seconds to wait for Sparrow to confirm (default {REPLY_WAIT_S:g})")
     n.set_defaults(func=no_reply)
-    h = sub.add_parser("hold", help="park one wake item for your owner's go: mark it held and "
+    h = add("hold", help="park one wake item for your owner's go: mark it held and "
                        "post one line saying so in its room, once")
     h.add_argument("result_file", help="the item's result_file from the wake payload")
     h.set_defaults(func=hold)
-    w = sub.add_parser("wake-context", help="print the prompt and worker note a woken worker "
+    w = add("wake-context", help="print the prompt and worker note a woken worker "
                        "follows (the backend's served copy when valid, else the built-in one)")
     w.set_defaults(func=wake_context)
     args = ap.parse_args(argv)
+    gateway = getattr(args, "gateway_instance", None) if args.cmd == "install" else None
+    gateway = gateway.strip() if gateway is not None else None
+    if args.instance is not None:
+        name = args.instance.strip()
+        if gateway is not None and gateway != name:
+            print(f"error: --instance {name!r} and --gateway-instance {gateway!r} differ; a named "
+                  "install's GATEWAY_INSTANCE is its name", file=sys.stderr)
+            return 2
+    elif gateway is not None:
+        name = ""  # --gateway-instance alone sets the primary install's, as it always has
+    else:
+        name = (os.environ.get("GATEWAY_INSTANCE") or "").strip()
+    if instance_problem(name):
+        print(f"error: {instance_problem(name)}", file=sys.stderr)
+        return 2
+    set_instance(resolve_instance(name))
+    _INSTANCE["gateway"] = name if gateway is None else gateway
     return args.func(args)
 
 

@@ -713,7 +713,8 @@ def own_check_problems() -> "set[str] | None":
 
 def install_argv(cfg: dict) -> list:
     """`install` with the choices the config recorded, so a re-run changes nothing else."""
-    argv = [_keepalive._command(cfg), "install", "--mxid", cfg.get("AGENT_MXID", ""),
+    named = ["--instance", _cli.instance()] if _cli.instance() else []
+    argv = [_keepalive._command(cfg), *named, "install", "--mxid", cfg.get("AGENT_MXID", ""),
             "--no-start", f"--gateway-instance={_keepalive._instance(cfg)}"]
     for key, flag in (("TASK_DIR", "--task-dir"), ("RESULT_DIR", "--result-dir"),
                       ("STATE_DIR", "--state-dir"), ("ACTIVITY_FILE", "--activity-file"),
@@ -726,7 +727,7 @@ def install_argv(cfg: dict) -> list:
         ours = False
     if not ours:
         argv.append("--no-service")
-    if not _keepalive._found(_keepalive.cron_dir(cfg), _keepalive.TASK):
+    if not _keepalive._found(_keepalive.cron_dir(cfg), _keepalive.task_name()):
         argv.append("--no-keepalive")
     return argv
 
@@ -869,6 +870,8 @@ def maybe_start(cfg: dict, setup: "dict | None", installed: str = __version__,
         save_state(state_dir, state)
     argv = [sys.executable, "-m", "ag2_sparrow.adapters.hatch.self_upgrade", target,
             json.dumps(hashes, sort_keys=True)]
+    if _cli.instance():
+        argv += ["--instance", _cli.instance()]
     if not _spawn(argv, state_dir / LOG_NAME):
         # Under the writer lock, and only over the record written above: else it ages to crashed.
         with upgrade_lock(state_dir) as held:
@@ -1166,7 +1169,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ag2-sparrow-hatch-upgrade")
     ap.add_argument("target")
     ap.add_argument("hashes", help="JSON {wheel filename: sha256}")
+    ap.add_argument("--instance", default="", help="the named install to upgrade (default: the primary)")
     args = ap.parse_args(argv)
+    if _cli.instance_problem(args.instance):
+        print(f"error: {_cli.instance_problem(args.instance)}", file=sys.stderr)
+        return 2
+    _cli.set_instance(args.instance)
     try:
         hashes = valid_hashes(json.loads(args.hashes))
     except ValueError:
