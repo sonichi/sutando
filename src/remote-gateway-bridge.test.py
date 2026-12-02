@@ -1078,6 +1078,13 @@ def main() -> int:
     finally:
         _conn.lane_worker = _lane_worker
     _w1rtc._sutando_worker_has_own_folder = _own_folder
+    check(_w1rtc._sutando_worker_model_pick("w1") == "", "a worker with no model pick has none")
+    (_w1dir / "model").write_text("claude-sonnet-5\n")
+    check(_w1rtc._sutando_worker_model_pick("w1") == "claude-sonnet-5",
+          "the owner's model pick for a worker is read from the pool's record")
+    (_w1dir / "model").unlink()
+    with _wmock.patch.object(_w1rtc, "_WORKER_MODEL_SCRIPT", Path(tmp, "absent.py")):
+        check(_w1rtc._sutando_worker_model_pick("w1") is None, "without the worker-pool skill no pick is known")
     _cfg = Path(tmp, "claude-core")
     with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):
         check(_own_folder("w1") is False, "the pool gave the worker no Claude folder of its own")

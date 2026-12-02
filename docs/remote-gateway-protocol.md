@@ -448,8 +448,8 @@ signed in to the account the worker's quota is read for; on the core's folder th
 and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
 core's model list and session; one on its own account sends the alias by its family alone
 (`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
-model (started before models were recorded) sends the core's block, marked shared; one on its own
-account sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+model (started before models were recorded) sends the core's block, marked shared, unless the
+owner picked a model for it or the core runs another runtime; one on its own account sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
 workers report their own model, and a core whose model is unknown sends no block at all. A
 Codex core's model counts only when its picker was read during the launch `core-runtime.json`
 records. A model alias with no row in the runtime's list is given its version by the quota

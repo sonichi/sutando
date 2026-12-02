@@ -795,6 +795,15 @@ class PoolWorker(unittest.TestCase):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertEqual(self.read(), got, "a record of this run on the core's folder with no model: the same")
 
+    def test_a_shared_worker_with_its_own_model_pick_and_no_record_sends_nothing(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        read = lambda pick: rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False,  # noqa: E731
+                                           pick=lambda w: pick)
+        self.assertIsNone(read("claude-sonnet-5"), "it may run its pick, not the core's model: unknown")
+        self.assertEqual(read("")["model"]["id"], "claude-opus-5-5", "no pick: the core's")
+        self.launched(self.cfg, "claude-sonnet-5")
+        self.assertEqual(read("claude-haiku-5")["model"]["id"], "claude-sonnet-5", "a recorded model wins")
+
     def test_a_claude_worker_never_carries_a_codex_cores_block(self):
         (self.ws / "state" / "core-runtime.json").write_text(json.dumps(
             {"runtime": "codex", "session": "s", "started_at": 1}))

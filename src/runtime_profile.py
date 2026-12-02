@@ -375,11 +375,13 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
 
 
 def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
+                  pick: Optional[Callable[[str], Optional[str]]] = None,
                   now: Optional[float] = None) -> Optional[dict]:
     """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run on
     its own account whose launch record names no model. The model and folder are the ones its run was
     launched on; the plan and identity only while the folder is still signed in to the account its
-    quota is read for. A run on the core's sign-in with no recorded model carries the core's block."""
+    quota is read for. A run on the core's sign-in with no recorded model carries the core's block,
+    unless the owner picked a model for the worker (`pick`, injected): which one it runs is unknown."""
     import claude_account
     import core_limit_hold
     import core_session_model
@@ -395,7 +397,7 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
         return None
     _launched, folder, value = core_limit_hold.seat_launch_run(workspace, seat, run)
     if not value:
-        core = gather(workspace, at) if shared else None
+        core = gather(workspace, at) if shared and not (pick and pick(worker)) else None
         # Sharing the core's Claude folder says nothing of the runtime the core runs now.
         ok = core and core["model"]["runtime"] == runtime
         block = dict(core, switch_options=[], workers=[], shared_with_core=True) if ok else None

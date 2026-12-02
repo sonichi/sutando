@@ -156,6 +156,23 @@ def _sutando_worker_has_own_folder(worker):
     return mod.folder(core, worker).is_dir()
 
 
+_WORKER_MODEL_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_model.py"
+
+
+def _sutando_worker_model_pick(worker):
+    """The owner's model pick for `worker` ('' for none); None without the worker-pool skill."""
+    import importlib.util
+    if not _WORKER_MODEL_SCRIPT.is_file():
+        return None
+    mod = _WORKER_FOLDER_MODULE.get("model")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("_sutando_worker_model", _WORKER_MODEL_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKER_FOLDER_MODULE["model"] = mod
+    return mod.get(WS, worker)
+
+
 def _sutando_worker_quota_status(worker):
     """A reader of pool worker `worker`'s (identity, quota block), read together (quota_status.read_worker)."""
     import quota_status
@@ -206,7 +223,8 @@ def _sutando_runtime_profile_reader():
     if not worker:
         return None
     import runtime_profile
-    return lambda: runtime_profile.read_worker(WS, worker, own_folder=_sutando_worker_has_own_folder)
+    return lambda: runtime_profile.read_worker(WS, worker, own_folder=_sutando_worker_has_own_folder,
+                                               pick=_sutando_worker_model_pick)
 
 
 _SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
