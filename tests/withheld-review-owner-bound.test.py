@@ -343,13 +343,87 @@ with tempfile.TemporaryDirectory() as td:
                     check(done and not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or ""),
                           f"f) {label}: held, nothing sent ({sent}, {got})")
             owner[0] = OWNER
-            if hasattr(m, "_reserve_intake_owner"):
+
+            # --- (g) recovery of a saved generation never attaches a later owner: a lost copy rebuilt
+            # after a relink, or a stored owner altered on disk, leaves the generation held
+            def recorded_owner(wire, ref, run, lease):
+                """The intake owner recovery would publish with; "" when the copy reads as lost."""
+                try:
+                    body = m._read_reserve(wire, ref, run, lease)
+                except m._ReserveLost:
+                    return ""
+                key = getattr(m, "RESERVE_INTAKE_OWNER", None)
+                return body.get(key, "") if key else m._reserve_intake_owner(ref)
+
+            class Txn:
+                def __init__(self, wire):
+                    self.wire, self.puts = wire, []
+
+                def put(self, **kw):
+                    self.puts.append(kw)
+                    return True
+
+            def publish_recovered(run, stored):
+                owner[0] = NEW_OWNER  # whoever owns the agent when recovery publishes it
+                done, path = publish_saved(run, stored)
+                got = guard_queued(run, path)
+                owner[0] = OWNER
+                return done, got
+
+            saved_task = {"id": "task-rec", "task": "hello", "source": "ag2space",
+                          "channel_id": "!shared:ag2.space", "access_tier": "team"}
+            # R1: a legacy (v1) copy is lost; the same held serve is delivered again after a relink to B
+            run, lease = "task-rec.run-1", "lease-r1"
+            start(run)
+            refusing.clear()
+            (tasks / f"{run}.txt").unlink()
+            t = Txn("task-rec")
+            pending = {"run": run, "lease": lease, "reserve": {"id": "v1-" + "1" * 32, "run": run, "lease": lease}}
+            rebuilt = m._same_held_copy(t, pending, lease, saved_task, NEW_OWNER)
+            new_ref = (t.puts[-1].get("pending_serve") or {}).get("reserve") if t.puts else None
+            stored = recorded_owner("task-rec", new_ref, run, lease) if new_ref else ""
+            check(stored != NEW_OWNER, f"g) a rebuilt legacy copy never records the owner of the moment ({stored!r})")
+            sent.clear()
+            done, got = publish_recovered(run, stored)
+            check(not sent and not creates and "held" in (got[1] or ""),
+                  f"g) and its generation is held when published, nothing sent ({sent}, {got})")
+            # R2: a v2 copy saved under A is lost, and the serve is delivered again after a relink to B
+            run, lease = "task-rec.run-2", "lease-r2"
+            ref = m._save_reserve("task-rec", run, lease, saved_task, intake_owner=OWNER)
+            (m._reserve_dir() / f"{ref['id']}.json").unlink()
+            t = Txn("task-rec")
+            same = m._same_held_copy(t, {"run": run, "lease": lease, "reserve": ref}, lease, saved_task, NEW_OWNER)
+            stored = recorded_owner("task-rec", ref, run, lease)
+            check(not same or stored == OWNER,
+                  f"g) a lost copy is never rebuilt with a later owner ({same}, {stored!r})")
+            # R3: the stored owner is altered on disk: never read as the new owner
+            run, lease = "task-rec.run-3", "lease-r3"
+            ref = m._save_reserve("task-rec", run, lease, saved_task, intake_owner=OWNER)
+            path = m._reserve_dir() / f"{ref['id']}.json"
+            env = json.loads(path.read_text())
+            if "intake_owner" in env:
+                env["intake_owner"] = NEW_OWNER
+            if isinstance(env.get("task"), dict) and getattr(m, "RESERVE_INTAKE_OWNER", None) in env["task"]:
+                env["task"][m.RESERVE_INTAKE_OWNER] = NEW_OWNER
+            path.write_text(json.dumps(env, sort_keys=True))
+            stored = recorded_owner("task-rec", ref, run, lease)
+            check(stored != NEW_OWNER, f"g) an owner altered on disk is never read ({stored!r})")
+            start(run)
+            refusing.clear()
+            (tasks / f"{run}.txt").unlink()
+            sent.clear()
+            done, got = publish_recovered(run, stored)
+            check(not sent and not creates and "held" in (got[1] or ""),
+                  f"g) and that generation is held, nothing sent ({sent}, {got})")
+
+            if hasattr(m, "_reserve_intake_owner") or hasattr(m, "RESERVE_INTAKE_OWNER"):
                 ref = m._save_reserve("task-saved-wire", "task-saved-wire.run-1", "lease-1",
                                       {"id": "task-saved-wire", "task": "hello", "access_tier": "team"},
                                       intake_owner=OWNER)
-                check(m._reserve_intake_owner(ref) == OWNER and m._reserve_intake_owner(None) == ""
-                      and m._reserve_intake_owner({"id": "v2-" + "0" * 32}) == "",
-                      "f) the saved generation carries its intake owner; a legacy or missing one reads empty")
+                check(recorded_owner("task-saved-wire", ref, "task-saved-wire.run-1", "lease-1") == OWNER
+                      and recorded_owner("task-saved-wire", {"id": "v2-" + "0" * 32, "run": "task-saved-wire.run-1",
+                                                             "lease": "lease-1"}, "task-saved-wire.run-1", "lease-1") == "",
+                      "f) the saved generation carries its intake owner; a missing one reads empty")
             else:
                 check(False, "f) the saved generation carries its intake owner")
             held_task = m._write_task({"id": "task-accepted-held", "task": "hello", "source": "ag2space",
