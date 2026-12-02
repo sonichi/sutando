@@ -749,7 +749,7 @@ class ClaudeCoreSwitch(Base):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             rc = acc.claude_pick(self.ws, headers, ckey("susan@example.com"), self.cdir, 100.0, core=CORE,
                                  execute=self.fake.execute, popen=self.launch, run=self.claude_run)
-        self.assertEqual(json.loads(out.getvalue())["say"], "Already using susan@example.com — nothing to change.")
+        self.assertEqual(json.loads(out.getvalue())["say"], "You're already on susan@example.com.")
         self.assertEqual(rc, 0)
         self.assertFalse((self.cdir / acc.REQUEST).exists())
 
@@ -766,7 +766,7 @@ class ClaudeCoreSwitch(Base):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             acc.claude_pick(self.ws, headers, ckey("susan@example.com"), self.cdir, 100.0, core=CORE,
                             execute=self.fake.execute, popen=self.launch, run=self.claude_run)
-        self.assertEqual(json.loads(out.getvalue())["say"], "Already using susan@example.com — nothing to change.")
+        self.assertEqual(json.loads(out.getvalue())["say"], "You're already on susan@example.com.")
         self.assertFalse((self.cdir / acc.REQUEST).exists())
 
     def watch(self, answer=None, *, claim=False, write_at=0.0):
@@ -1216,7 +1216,7 @@ class Taps(Base):
         self.signed_in(B)
         rc, out = self.tap(self.use_b)
         self.assertEqual(out["status"], "say")
-        self.assertIn("Already using bob@work.io", out["say"])
+        self.assertEqual(out["say"], "You're already on bob@work.io.")
         self.assertEqual(self.launch.calls, [])
 
     def test_a_second_switch_while_one_runs_is_refused(self):
@@ -2075,6 +2075,14 @@ class SelfRunBase(Base):
         self.keychain.write_text(json.dumps(items))
         self.claude_json = {"loggedIn": True, "email": acct["emailAddress"]}
 
+    def claude_run(self, argv, **kw):
+        """`claude auth status` reads the folder: the account its config names once a switch wrote it."""
+        if self.auth_follows_folder:
+            self.claude_json = {"loggedIn": True, "email": self.identity()["emailAddress"]}
+        return super().claude_run(argv, **kw)
+
+    auth_follows_folder = False
+
     def put_raw(self, blob):
         """The folder's Claude Code item holding `blob` as it is."""
         items = [i for i in self.items() if i["s"] != self.service] + [{"s": self.service, "a": "me", "p": blob}]
@@ -2141,6 +2149,7 @@ class SelfRunClaude(SelfRunBase):
 
     def test_use_switches_the_folders_item_and_identity_with_no_restart(self):
         self.both_saved()
+        self.auth_follows_folder = True
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertEqual((rc, out["status"]), (0, "done"))
         self.assertEqual(out["say"], "Switched to alice@example.com · Acme. Sessions follow on their next request.")
@@ -2151,7 +2160,13 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual(self.identity(), ACCT_A)
         self.assertEqual(json.loads((self.cdir / ".claude.json").read_text())["numStartups"], 7)
         self.assertEqual((self.launch.calls, self.restarts), ([], []))
-        self.assertEqual(self.fake.cards()[-1]["text"], out["say"])
+        # One fresh card tells the outcome and names the account now in use, offering the way back.
+        card = self.fake.cards()[-1]
+        self.assertEqual(len(self.fake.calls), 3)
+        self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card2"))
+        self.assertTrue(card["text"].startswith(out["say"] + " I'm using alice@example.com · Acme."), card["text"])
+        self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
+                         [("alice@example.com · Acme (current)", True), ("bob@work.io", False)])
 
     def test_a_switch_can_always_be_undone(self):
         self.both_saved()
@@ -2159,6 +2174,53 @@ class SelfRunClaude(SelfRunBase):
         self.post()
         rc, out = self.tap("Use bob@work.io", event=f"$card{len(self.fake.calls)}", source_message_id="$t2")
         self.assertEqual((rc, out["status"]), (0, "done"))
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B))
+
+    def test_a_tap_on_the_card_as_it_read_after_a_switch_acts_even_once_a_repost_replaced_it(self):
+        # Switched to A; "switch account" then posted the card twice, the second replacing the first.
+        self.auth_follows_folder = True
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t1")
+        self.post()
+        self.post()
+        tapped, newer = f"$card{len(self.fake.calls) - 1}", f"$card{len(self.fake.calls)}"
+        self.assertIsNone(acc.issued_cards.live(self.ws, tapped), "the repost retired the card the owner sees")
+        self.assertIn("I'm using alice@example.com · Acme.", self.fake.cards()[-2]["text"])
+        rc, out = self.tap("Use bob@work.io", event=tapped, source_message_id="$t2")
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B))
+        self.assertIn("I'm using bob@work.io.", self.fake.cards()[-1]["text"])
+        # A second "Use B", on either earlier card: B is in use, so it is told so and nothing changes.
+        for event, tap in ((tapped, "$t3"), (newer, "$t4")):
+            calls, item = len(self.fake.calls), self.item(self.service)
+            rc, out = self.tap("Use bob@work.io", event=event, source_message_id=tap)
+            self.assertEqual((rc, out), (0, {"status": "say", "say": "You're already on bob@work.io."}), event)
+            self.assertEqual((len(self.fake.calls), self.item(self.service)), (calls, item), "nothing changed")
+
+    def test_a_tap_on_a_finished_card_gets_a_plain_line_and_the_current_card(self):
+        self.auth_follows_folder = True
+        self.both_saved()
+        acc.issued_cards.settle(self.ws, "$card2")
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t1")
+        self.assertEqual((rc, out["status"], out["say"]), (0, "say", acc.STALE_LEAD), out)
+        self.assertNotIn("couldn't match", out["say"])
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B), "nothing switched")
+        card = self.fake.cards()[-1]
+        self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card2"))
+        self.assertTrue(card["text"].startswith(acc.STALE_LEAD + " I'm using bob@work.io."), card["text"])
+        # The fresh card's own "Use" acts.
+        rc, out = self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}", source_message_id="$t2")
+        self.assertEqual((rc, out["status"]), (0, "done"))
+
+    def test_only_the_owner_in_the_dm_can_use_a_replaced_card(self):
+        self.both_saved()
+        self.post()  # replaces $card2, offering the same
+        for kw in ({"user_id": "@member:s.space"}, {"access_tier": "team"}, {"room": ROOM}, {"kind": "room"}):
+            rc, out = self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t", **kw)
+            self.assertEqual((rc, out["status"]), (1, "forged_or_stale_click"), kw)
+            self.assertNotEqual(out["say"], acc.STALE_LEAD, kw)
+        rc, out = self.tap("Use mallory@evil.io", event="$card2", source_message_id="$t")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "forged_or_stale_click", ac.UNMATCHED_CLICK))
         self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_B, ACCT_B))
 
     def test_the_previous_sign_in_is_saved_before_it_is_replaced(self):
@@ -2433,7 +2495,7 @@ class SelfRunClaudeEdges(SelfRunBase):
                 rc = acc.local_pick(self.ws, {**headers, **kw}, verb, self.cdir, 100.0, core=CORE,
                                     execute=self.fake.execute)
             return rc, json.loads(out.getvalue())
-        self.assertEqual(pick(kb), (0, {"status": "say", "say": "Already using bob@work.io — nothing to change."}))
+        self.assertEqual(pick(kb), (0, {"status": "say", "say": "You're already on bob@work.io."}))
         acc.take_tap(self.ws, "$t1", 1.0)
         self.assertEqual(pick(ka)[1]["say"], acc.ACTED)
         with mock.patch.object(acc, "take_tap", side_effect=OSError("disk")):
