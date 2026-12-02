@@ -981,6 +981,7 @@ m._team_guard_fns = lambda: (lambda *a, **k: verdict, lambda v, *a, **k: v, lamb
 def route(path):
     raise OSError(13, "x", "/p/canary-path-5531")
 m._route_withheld_review = route
+m._gateway_owner = lambda: "@owner:example"
 body, reason = m._guarded_result_body("task-canary", "a body")
 m._log(f"result task-canary: why; the result guard is unavailable ({reason}), left for the next pass")
 print(json.dumps({"body": body, "reason": reason}))

@@ -978,12 +978,12 @@ def _route_withheld_review(path: Path) -> bool:
     if record.get("status") != "pending_dm":
         return True
     version = team_result_guard.record_version(record)
+    recorded = str(record.get("review_owner") or "")
+    if not recorded:  # no owner was verified when it was withheld: no later lookup may bind one
+        raise ReviewOwnerChanged("the review record carries no verified owner")
     owner = _gateway_owner()
     if not owner:
         raise RuntimeError("gateway returned no registered owner")
-    recorded = str(record.get("review_owner") or "")
-    if not recorded:
-        raise ReviewOwnerChanged("the review record carries no owner (written by an older build)")
     if owner != recorded:
         raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
     room = _owner_review_dm(owner)
@@ -1891,14 +1891,14 @@ def _guarded_result_body(tid: str, body: str):
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
-    owner = ""
-    if is_leak:  # nothing is stored or settled before the owner it would go to is known
+    owner, unverified = "", ""
+    if is_leak:  # an owner not verified now is never bound later: the review is held instead
         try:
             owner = _gateway_owner()
-        except Exception as exc:  # noqa: BLE001 - left for the next pass
-            return None, f"{verdict.reason}; the owner cannot be looked up yet: {diagnostics.describe(exc)}"
-        if not owner:
-            return None, f"{verdict.reason}; the gateway returned no owner yet"
+        except Exception as exc:  # noqa: BLE001 - held below, unless the record already has its owner
+            unverified = f"the owner could not be looked up ({diagnostics.describe(exc)})"
+        else:
+            unverified = "" if owner else "the gateway returned no owner"
     verdict = materialize(
         verdict, body, _STATE, tid, context=context, agent_id=agent_id,
         now=time.time(), owner=owner)
@@ -1913,6 +1913,11 @@ def _guarded_result_body(tid: str, body: str):
         artifact = review_artifact(_STATE, tid, body)
         if not artifact.is_file():
             return None, verdict.reason
+        if unverified:
+            if (_read_review_json(artifact) or {}).get("review_owner"):
+                return None, f"{verdict.reason}; {unverified}; retried on the next pass"
+            verdict = _hold_review(artifact, verdict, f"{unverified} when the result was withheld")
+            return _settle_withheld(cached, verdict)
         refused, due = _REVIEW_ROOM_REFUSALS.get(artifact.stem, (0, 0.0))
         if time.monotonic() < due:
             return None, f"{verdict.reason}; private review room refused the agent, next send not due yet"
@@ -1937,6 +1942,10 @@ def _guarded_result_body(tid: str, body: str):
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry
             return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
+    return _settle_withheld(cached, verdict)
+
+
+def _settle_withheld(cached: tuple, verdict) -> tuple:
     result = (verdict.body, verdict.reason)
     if verdict.reason is not None:
         _WITHHELD_TASK_OUTPUT[cached] = result
