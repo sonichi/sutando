@@ -193,6 +193,42 @@ with tempfile.TemporaryDirectory() as td:
             check(got[0] == "[no-send]" and record_of("task-bound-then-outage").get("status") == "awaiting_owner",
                   "a) and it is delivered once the bound owner reads again")
 
+            # --- (d) the lookup AND the hold write both fail; then storage and lookup recover: the result
+            # is never treated as a fresh first attempt, so nothing is sent and no owner is ever bound
+            guard = m.team_result_guard
+            unsaved = lambda v, *a, **k: guard.TeamResultVerdict(guard.VERDICT_LEAK, guard.TEAM_LEAK_RESULT_UNSAVED,
+                                                                 v.reason)
+            for label, marker_fails in (("marker kept", False), ("nothing writable", True)):
+                tid = f"task-unbindable-{marker_fails}"
+                start(tid)
+                refusing.clear()
+                logged.clear()
+                m._gateway_owner = lookup_fails
+                with mock.patch.object(guard, "materialize_withheld_verdict", unsaved), \
+                        mock.patch.object(m, "_atomic_private_json",
+                                          side_effect=OSError("disk") if marker_fails else m._atomic_private_json):
+                    first = m._guarded_result_body(tid, BODY)
+                check(first[0] is None and not record_paths(tid) and not sent,
+                      f"d) {label}: nothing recorded, nothing sent, the result left unsettled ({first})")
+                check(any("UNBINDABLE" in ln and tid in ln for ln in logged)
+                      and not any("routed output" in ln for ln in logged),
+                      f"d) {label}: logged loudly with the task id, never the body")
+                m._gateway_owner = lambda: owner[0]  # storage and lookup recover
+                if not marker_fails:  # and the bridge restarted: only the mark on disk remains
+                    m._UNBINDABLE.clear()
+                    m._WITHHELD_TASK_OUTPUT.clear()
+                got = scan_for_a_minute(tid)
+                bound = [n for n in record_paths(tid)
+                         if json.loads((m._STATE / guard.WITHHELD_RESULT_DIR / n).read_text()).get("review_owner")]
+                check(not sent and not creates and not bound,
+                      f"d) {label}: after recovery nothing is sent and no owner is bound ({sent}, {bound})")
+                check(got[-1][0] == "[no-send]" and "held" in (got[-1][1] or "") and record_paths(tid),
+                      f"d) {label}: once storage works it is held visibly, with no owner ({got[-1]})")
+
+            # a mark that cannot be checked counts as present
+            with mock.patch.object(m.os, "stat", side_effect=PermissionError(13, "denied")):
+                check(m._unbindable("task-any", BODY), "d) a mark that cannot be checked counts as present")
+
             # --- (b) a pending record an older build left with no owner: held and reported, nothing sent,
             # whoever owns the agent now
             start("task-legacy")
