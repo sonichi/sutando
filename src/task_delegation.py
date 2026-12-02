@@ -36,6 +36,7 @@ that hands a task to another runtime instance with no expiry, and notifiers rout
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -43,6 +44,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # no flock (Windows): writers there are not serialised
+    fcntl = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -82,13 +88,34 @@ def marker_path(workspace, task_id: str) -> Path:
     return _dir(workspace) / f"{task_id}.json"
 
 
+@contextlib.contextmanager
+def _store_lock(d: Path, *, create: bool = True):
+    """Every marker write and removal holds this one lock, so check-then-write is one step.
+    Yields False, without locking, when the store does not exist and create is False."""
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    elif not d.is_dir():
+        yield False
+        return
+    fd = os.open(d.parent / f"{d.name}.lock", os.O_CREAT | os.O_RDWR, 0o600)  # beside the store, not in it
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield True
+    finally:
+        os.close(fd)
+
+
 def mark(workspace, task_id: str, ttl_s: float = DEFAULT_TTL_S, *, now: float | None = None) -> Path:
     """Record the delegation atomically; raises ValueError on a bad id/TTL, OSError on a failed write."""
     if not _finite(ttl_s) or not 1 <= ttl_s <= MAX_TTL_S:
         raise ValueError(f"ttl must be between 1 and {MAX_TTL_S} seconds")
     path = marker_path(workspace, task_id)
-    now = time.time() if now is None else now
-    path.parent.mkdir(parents=True, exist_ok=True)
+    with _store_lock(path.parent):
+        return _write(path, task_id, ttl_s, time.time() if now is None else now)
+
+
+def _write(path: Path, task_id: str, ttl_s: float, now: float) -> Path:
     _prune_expired(path.parent, now)
     body = json.dumps({"task_id": task_id, "task_file": f"tasks/{task_id}.txt",
                        "delegated_at": now, "ttl_s": float(ttl_s)}, separators=(",", ":"))
@@ -145,28 +172,45 @@ def acquire(workspace, task_id: str, ttl_s: float = DEFAULT_TTL_S, *, task_file=
             now: float | None = None) -> float | None:
     """Mark the task only when no live marker holds it: the new marker's delegated_at (the token
     `release` needs), or None when another holder's live marker stands. A failed write raises."""
-    if is_delegated(workspace, task_id, task_file=task_file, now=now):
-        return None
-    now = time.time() if now is None else now
-    mark(workspace, task_id, ttl_s, now=now)
-    return now
+    if not _finite(ttl_s) or not 1 <= ttl_s <= MAX_TTL_S:
+        raise ValueError(f"ttl must be between 1 and {MAX_TTL_S} seconds")
+    path = marker_path(workspace, task_id)
+    with _store_lock(path.parent):
+        if is_delegated(workspace, task_id, task_file=task_file, now=now):
+            return None
+        now = time.time() if now is None else now
+        _write(path, task_id, ttl_s, now)
+        return now
 
 
 def release(workspace, task_id: str, token: float) -> bool:
     """Clear the marker only while it is still the one `acquire` wrote (same delegated_at)."""
-    try:
-        path = marker_path(workspace, task_id)
-        d = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(d, dict) or d.get("delegated_at") != token:
-        return False
-    return clear(workspace, task_id)
+    path = marker_path(workspace, task_id)
+    with _store_lock(path.parent, create=False) as store:
+        if not store:
+            return False
+        try:
+            d = _read_marker(path)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(d, dict) or d.get("delegated_at") != token:
+            return False
+        return _unlink(path)
+
+
+def _read_marker(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def clear(workspace, task_id: str) -> bool:
+    path = marker_path(workspace, task_id)
+    with _store_lock(path.parent, create=False) as store:
+        return _unlink(path) if store else False
+
+
+def _unlink(path: Path) -> bool:
     try:
-        marker_path(workspace, task_id).unlink()
+        path.unlink()
         return True
     except FileNotFoundError:
         return False

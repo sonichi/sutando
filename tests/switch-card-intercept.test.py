@@ -568,7 +568,7 @@ class StopHookWhileAnswering(unittest.TestCase):
         # Never both: a card posted here while the hook hands the same task to the core.
         from unittest import mock
         import task_delegation
-        with mock.patch.object(task_delegation, "mark", side_effect=OSError("read-only")):
+        with mock.patch.object(task_delegation, "_write", side_effect=OSError("read-only")):
             self.assertEqual(self.intercept("switch account"), "")
         self.assertEqual(self.seen, [], "no card was posted")
         self.assertFalse((self.ws / "results" / "task-abc.txt").exists())
@@ -598,7 +598,7 @@ class StopHookWhileAnswering(unittest.TestCase):
         self.assertTrue(marker.exists(), "the other holder's marker stays")
         marker.unlink()
         from unittest import mock
-        with mock.patch.object(task_delegation, "clear", side_effect=OSError("read-only")):
+        with mock.patch.object(task_delegation, "release", side_effect=OSError("read-only")):
             self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
 
 
