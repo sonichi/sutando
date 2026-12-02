@@ -277,7 +277,8 @@ class TaskMediaRoute(unittest.TestCase):
         mod.LOCAL_TIER = "team"
         mod._load_tier_map = lambda: {}
         self._allow_this_workspace_results(mod)
-        mod._write_task(self._team_signal_task("task-team-gone2"))
+        with patch.object(mod, "_gateway_owner", return_value="@owner:example"):  # verified at intake
+            mod._write_task(self._team_signal_task("task-team-gone2"))
         for f in mod.TASKS_DIR.glob("task-team-gone2*"):
             f.unlink()
         own = mod.RESULTS_DIR / "task-team-gone2"

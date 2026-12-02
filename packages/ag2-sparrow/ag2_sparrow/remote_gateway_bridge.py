@@ -2020,12 +2020,24 @@ def _sweep_orphan_result_labels(now: float) -> None:
         _archive_result_labels(stem)
 
 
-# Task ids this process accepted itself; only their withheld results may be bound by an owner lookup.
-_ACCEPTED_TASKS: "set[str]" = set()
+# Task id -> the agent's owner verified when this process accepted it ("" when none was). Only a
+# withheld result whose task is here, with that same owner verified again now, may be bound to it.
+_ACCEPTED_TASKS: "dict[str, str]" = {}
 
 
-def _mark_accepted(tid: str) -> None:
-    _ACCEPTED_TASKS.add(tid)
+def _mark_accepted(tid: str, owner: str) -> None:
+    _ACCEPTED_TASKS[tid] = owner
+
+
+def _intake_owner(sender_tier: str) -> str:
+    """The agent's owner as verified at intake, for a task whose result may be withheld; "" when the
+    lookup fails or returns none, which later holds that result."""
+    if not team_result_guard.is_guarded_tier(sender_tier):
+        return ""
+    try:
+        return _gateway_owner()
+    except Exception:  # noqa: BLE001 - unverified at intake: its withheld result is held
+        return ""
 
 
 def _guarded_result_body(tid: str, body: str, queued: bool = False):
@@ -2077,10 +2089,16 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             unverified = "" if owner else "the gateway returned no owner"
         if _unbindable(tid, body):  # an earlier pass could neither verify the owner nor record a hold
             owner, unverified = "", unverified or "an earlier pass could not verify the owner"
-        elif owner and queued and tid not in _ACCEPTED_TASKS:  # accepted by a process now gone, or unknown
+        elif owner and queued:  # bound only to the owner verified when this process accepted the task
             existing = review_artifact(_STATE, tid, body)
             if not (existing.is_file() and (_read_review_json(existing) or {}).get("review_owner")):
-                owner, unverified = "", "this bridge did not accept its task, and no owner is bound to it"
+                intake = _ACCEPTED_TASKS.get(tid)
+                why = ("this bridge did not accept its task" if intake is None
+                       else "no owner was verified when its task was accepted" if not intake
+                       else "the agent's owner changed since its task was accepted" if intake != owner
+                       else "")
+                if why:
+                    owner, unverified = "", f"{why}, and no owner is bound to it"
     verdict = materialize(
         verdict, body, _STATE, tid, context=context, agent_id=agent_id,
         now=time.time(), owner=owner)
@@ -7377,16 +7395,17 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         tmp.unlink(missing_ok=True)
         _log(f"media sidecar FAILED for {tid} — not queued, not acked")
         return None
+    intake_owner = _intake_owner(sender_tier)
     if hold:
         staged = _hold_staged(tid, tmp, task_text, task, sender_tier)
         if staged:
-            _mark_accepted(tid)
+            _mark_accepted(tid, intake_owner)
         return staged
     if not _publish_task(tid, tmp, dest):  # atomic publish: never a partial file
         tmp.unlink(missing_ok=True)
         return None
     _mark_published(tid)
-    _mark_accepted(tid)
+    _mark_accepted(tid, intake_owner)
     _on_published(tid, dest, task_text, task, sender_tier)
     return tid, True
 
