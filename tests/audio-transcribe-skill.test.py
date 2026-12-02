@@ -13,17 +13,21 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 import importlib.util
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 REPO = Path(__file__).parent.parent
 SKILL_SCRIPT = REPO / "skills" / "audio-transcribe" / "scripts" / "transcribe.py"
+WORKER_SCRIPT = REPO / "skills" / "audio-transcribe" / "scripts" / "local_whisper.py"
 sys.path.insert(0, str(REPO / "src"))
 from optional_script import run_optional_script  # noqa: E402
 
@@ -68,11 +72,16 @@ def _load_bridge_helper(bridge_name: str) -> types.ModuleType:
 # ---------------------------------------------------------------------------
 
 class TestSkillMimeFilter(unittest.TestCase):
+    """The Gemini path, reached only when AUDIO_TRANSCRIBE_BACKEND=gemini."""
+
     def setUp(self):
         self.mod = _load_skill()
+        env = patch.dict(os.environ, {"AUDIO_TRANSCRIBE_BACKEND": "gemini"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_supported_extension_reaches_api(self):
-        """An .m4a file with a valid key should attempt an API call."""
+        """An .m4a file with a valid key should attempt an API call when Gemini is configured."""
         with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as f:
             f.write(b"\x00" * 16)
             path = f.name
@@ -121,6 +130,178 @@ class TestSkillMimeFilter(unittest.TestCase):
             self.assertIsNone(result)
         finally:
             os.unlink(path)
+
+
+def _audio_file(test: unittest.TestCase, suffix: str = ".ogg") -> str:
+    fd, path = tempfile.mkstemp(suffix=suffix)
+    os.write(fd, b"\x00" * 16)
+    os.close(fd)
+    test.addCleanup(os.unlink, path)
+    return path
+
+
+class _FakeVenv:
+    """A ready venv in a temp workspace whose "python" is replaced by a fake worker run."""
+
+    def __init__(self, test: unittest.TestCase, mod, ready: bool = True):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name)
+        self.venv = self.workspace / "venvs" / "stt"
+        patcher = patch.object(mod, "resolve_workspace", return_value=self.workspace)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+        if ready:
+            py = mod._venv_python(self.venv)
+            py.parent.mkdir(parents=True)
+            py.write_text("")
+            engine = mod.local_engine()
+            (self.venv / mod.READY_MARKER).write_text(mod._ready_tag(engine, mod.local_model(engine)))
+
+
+class TestLocalDefault(unittest.TestCase):
+    """Local Whisper is the default; Gemini is never reached unless configured."""
+
+    def setUp(self):
+        self.mod = _load_skill()
+        env = patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("AUDIO_TRANSCRIBE_BACKEND", "AUDIO_TRANSCRIBE_GEMINI_FALLBACK"):
+            os.environ.pop(key, None)
+        no_gemini = patch.object(self.mod, "transcribe_gemini",
+                                 side_effect=AssertionError("Gemini must not be called"))
+        self.gemini = no_gemini.start()
+        self.addCleanup(no_gemini.stop)
+
+    def test_manifest_declares_local_default_and_fallback_off(self):
+        cfg = json.loads((SKILL_SCRIPT.parent.parent / "manifest.json").read_text())["config"]
+        self.assertEqual(cfg["AUDIO_TRANSCRIBE_BACKEND"], "local")
+        self.assertNotIn(cfg["AUDIO_TRANSCRIBE_GEMINI_FALLBACK"].lower(), ("1", "true", "yes", "on"))
+        self.assertEqual(cfg["AUDIO_TRANSCRIBE_MLX_MODEL"], "mlx-community/whisper-large-v3-turbo")
+
+    def test_ready_venv_runs_worker_and_returns_its_text(self):
+        fake = _FakeVenv(self, self.mod)
+        path = _audio_file(self)
+        done = MagicMock(returncode=0, stdout="  fake whisper text\n", stderr="")
+        with patch.object(self.mod.subprocess, "run", return_value=done) as run:
+            self.assertEqual(self.mod.transcribe(path), "fake whisper text")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], str(self.mod._venv_python(fake.venv)))
+        self.assertEqual(argv[1:4], [str(self.mod.WORKER), "transcribe", self.mod.local_engine()])
+        self.assertEqual(argv[-1], path)
+        self.assertLess(run.call_args.kwargs["timeout"], 25)
+
+    def test_worker_failure_returns_none_with_reason_and_no_gemini(self):
+        _FakeVenv(self, self.mod)
+        failed = MagicMock(returncode=1, stdout="", stderr="[local-whisper] ValueError: bad audio\n")
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "run", return_value=failed), redirect_stderr(err):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+        self.assertIn("bad audio", err.getvalue())
+        self.gemini.assert_not_called()
+
+    def test_worker_timeout_returns_none(self):
+        _FakeVenv(self, self.mod)
+        with patch.object(self.mod.subprocess, "run",
+                          side_effect=subprocess.TimeoutExpired("python", 20)), \
+             redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+
+    def test_missing_venv_starts_background_setup_and_returns_none(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "Popen") as popen, \
+             patch.object(self.mod.subprocess, "run") as run, redirect_stderr(err):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+        run.assert_not_called()
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0][-1], "--setup")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertIn("not installed yet", err.getvalue())
+        self.assertTrue((fake.workspace / "logs").is_dir())
+
+    def test_setup_in_progress_does_not_start_a_second(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        self.assertTrue(self.mod._take_setup_lock(self.mod._setup_lock(fake.venv)))
+        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+        popen.assert_not_called()
+
+    def test_ready_marker_for_another_model_is_not_ready(self):
+        fake = _FakeVenv(self, self.mod)
+        engine = self.mod.local_engine()
+        self.assertTrue(self.mod.local_ready(engine, self.mod.local_model(engine), fake.venv))
+        self.assertFalse(self.mod.local_ready(engine, "some/other-model", fake.venv))
+
+    def test_unknown_backend_returns_none(self):
+        os.environ["AUDIO_TRANSCRIBE_BACKEND"] = "cloud-magic"
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+
+    def test_gemini_fallback_only_when_opted_in(self):
+        _FakeVenv(self, self.mod, ready=False)
+        os.environ["AUDIO_TRANSCRIBE_GEMINI_FALLBACK"] = "on"
+        self.gemini.side_effect = None
+        self.gemini.return_value = "from gemini"
+        with patch.object(self.mod.subprocess, "Popen"), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.mod.transcribe(_audio_file(self)), "from gemini")
+        self.gemini.assert_called_once()
+
+    def test_venv_lives_under_the_workspace(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        self.assertEqual(self.mod.stt_venv(), fake.workspace / "venvs" / "stt")
+
+    def test_engine_choice_by_platform(self):
+        with patch.object(self.mod.sys, "platform", "darwin"), \
+             patch.object(self.mod.platform, "machine", return_value="arm64"):
+            self.assertEqual(self.mod.local_engine(), "mlx")
+        with patch.object(self.mod.sys, "platform", "darwin"), \
+             patch.object(self.mod.platform, "machine", return_value="x86_64"):
+            self.assertEqual(self.mod.local_engine(), "faster-whisper")
+        with patch.object(self.mod.sys, "platform", "linux"), \
+             patch.object(self.mod.platform, "machine", return_value="aarch64"):
+            self.assertEqual(self.mod.local_engine(), "faster-whisper")
+
+
+class TestLocalWorker(unittest.TestCase):
+    """local_whisper.py against fake engine modules (the real ones live only in the venv)."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("local_whisper", WORKER_SCRIPT)
+        self.worker = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(self.worker)  # type: ignore[union-attr]
+        load = patch.object(self.worker, "load_audio", return_value="SAMPLES")
+        load.start()
+        self.addCleanup(load.stop)
+
+    def test_mlx_engine_passes_decoded_audio_and_model(self):
+        fake = types.ModuleType("mlx_whisper")
+        fake.transcribe = MagicMock(return_value={"text": " hello from mlx "})
+        with patch.dict(sys.modules, {"mlx_whisper": fake}):
+            self.assertEqual(self.worker.transcribe("mlx", "repo/model", "x.ogg"), "hello from mlx")
+        fake.transcribe.assert_called_once_with("SAMPLES", path_or_hf_repo="repo/model", verbose=None)
+
+    def test_faster_whisper_engine_joins_segments(self):
+        fake = types.ModuleType("faster_whisper")
+        model = MagicMock()
+        model.transcribe.return_value = (iter([types.SimpleNamespace(text=" one"),
+                                               types.SimpleNamespace(text=" two ")]), None)
+        fake.WhisperModel = MagicMock(return_value=model)
+        with patch.dict(sys.modules, {"faster_whisper": fake}):
+            self.assertEqual(self.worker.transcribe("faster-whisper", "small", "x.ogg"), "one two")
+        fake.WhisperModel.assert_called_once_with("small", device="auto", compute_type="int8")
+
+    def test_main_exit_codes(self):
+        fake = types.ModuleType("mlx_whisper")
+        fake.transcribe = MagicMock(return_value={"text": ""})
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(sys.modules, {"mlx_whisper": fake}), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(self.worker.main(["w", "transcribe", "mlx", "m", "x.ogg"]), 1)
+            self.assertEqual(self.worker.main(["w", "transcribe", "nope", "m", "x.ogg"]), 1)
+            self.assertEqual(self.worker.main(["w"]), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("unknown engine", err.getvalue())
 
 
 class TestSkillCLI(unittest.TestCase):
