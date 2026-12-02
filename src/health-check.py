@@ -10292,6 +10292,26 @@ def check_withheld_reviews_readable(workspace_dir: Optional[Path] = None) -> dic
     return {"name": name, "status": "ok", "detail": "every withheld-review record reads"}
 
 
+def check_withheld_reviews_dropped(workspace_dir: Optional[Path] = None) -> dict:
+    """A withheld reply no private review room accepted never reached the owner; its notice may not
+    have either, so this lists each one from its own record (never its content)."""
+    name = "withheld-reviews-dropped"
+    workspace = Path(workspace_dir or WORKSPACE_DIR)
+    try:
+        from policy.egress import result as guard  # noqa: PLC0415 - the bridge's own record rule
+        dropped = guard.dropped_reviews(workspace / "state")
+    except (ImportError, OSError) as exc:
+        return {"name": name, "status": "warn", "detail": f"cannot read the withheld reviews ({exc})"}
+    if not dropped:
+        return {"name": name, "status": "ok", "detail": "no withheld review was dropped"}
+    shown = "; ".join(f"task {d['task_id']} (review {d['review_id']}, {d['at'] or '?'}): {d['why']}"
+                      for d in dropped[:4]) + (f" (+{len(dropped) - 4} more)" if len(dropped) > 4 else "")
+    return {"name": name, "status": "warn",
+            "detail": f"{len(dropped)} withheld reply(ies) never reached the owner for private review; "
+                      f"each record stays under state/{guard.WITHHELD_RESULT_DIR}/ until it is inspected "
+                      f"or removed: {shown}"}
+
+
 def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
     """A PARKED outbound item is a reply the owner never received, and nothing
     retries it: `outbox_cli`'s own header calls PARKED a durable terminal state
@@ -14171,6 +14191,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_a_fallback_hits())
     checks.append(check_outbox_parked())
     checks.append(check_withheld_reviews_readable())
+    checks.append(check_withheld_reviews_dropped())
     checks.append(check_codex_task_notifier())
     checks.append(check_claude_task_notifier())
     checks.append(check_codex_presence())

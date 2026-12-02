@@ -860,13 +860,12 @@ def _owner_review_dm(owner: str) -> str:
     return room
 
 
-def _forget_review_room() -> None:
-    """Record the cached review room as refused and unmark it, so the next review opens a new one;
-    the cache names the room every review send used, hint or not."""
+def _forget_review_room(room: str) -> None:
+    """Record `room` as refused and unmark it, so the next review opens a new one; only while the
+    cache still names it, so a replacement another review already opened is kept."""
     cached = _read_private_json(_WITHHELD_DM_CACHE)
-    if not cached:
+    if not cached or not room or str(cached.get("room_id") or "") != room:
         return
-    room = str(cached.get("room_id") or "")
     refused = [r for r in _refused_review_rooms(cached) if r != room] + ([room] if room else [])
     _atomic_private_json(_WITHHELD_DM_CACHE, {
         **cached, "private": False, "refused": refused[-_REFUSED_REVIEW_ROOMS_KEPT:],
@@ -879,14 +878,15 @@ def _review_room_upgraded(exc: BaseException) -> bool:
             and _room_upgraded_to(_http_error_body(exc)) is not None)
 
 
-def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False):
-    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, send the
-    same review once to a new private room. -> the verdict to settle on, or None to leave the result
-    for the next pass."""
+def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False,
+                            room: str = ""):
+    """After the review room `room` refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded,
+    send the same review once to a new private room. -> the verdict to settle on, or None to leave
+    the result for the next pass."""
     why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
            else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
-        _forget_review_room()
+        _forget_review_room(room)
         if _route_withheld_review(artifact):
             _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
@@ -900,9 +900,25 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             return None
     _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
          f"and the next one refused the send too; the record stays at {artifact}")
+    _report_dropped_review(artifact, f"the review room {why} and the next one refused the send too")
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
+
+
+def _report_dropped_review(artifact: Path, why: str) -> None:
+    """Mark the review dropped and queue the owner one notice on the proactive lane, which holds
+    for an upgraded owner DM; the health check lists the mark if that notice never lands."""
+    try:
+        if not team_result_guard.mark_review_dropped(artifact, why, now=time.time()):
+            return
+        record = _read_review_json(artifact) or {}
+        notice = team_result_guard.dropped_review_notice(str(record.get("task_id") or artifact.stem), why)
+        name = proactive_filename(f"withheld-dropped-{artifact.stem}", "ag2space")
+        if not _durable_write(RESULTS_DIR / name, notice + "\n"):
+            _log(f"withheld review {artifact.stem}: the dropped notice was not queued; the health check lists it")
+    except Exception as exc:  # noqa: BLE001 - the drop is already logged; the health check lists the mark
+        _log(f"withheld review {artifact.stem}: the dropped notice failed: {diagnostics.describe(exc)}")
 
 
 def _review_messages(record: dict) -> list[str]:
@@ -981,7 +997,11 @@ def _route_withheld_review(path: Path) -> bool:
             # Non-AG2 clients ignore it and retain the typed Yes/No fallback.
             payload["extra_content"] = {
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
-        answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        try:
+            answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        except urllib.error.HTTPError as exc:
+            exc.review_room = room  # the room that refused, which the caller forgets
+            raise
         if not isinstance(answer, dict) or not answer.get("ok"):
             raise RuntimeError(f"private review DM part {index}/{len(messages)} was not accepted")
     record.update({"status": "awaiting_owner", "owner": owner, "dm_room_id": room,
@@ -1903,7 +1923,8 @@ def _guarded_result_body(tid: str, body: str):
                 return None, (f"{verdict.reason}; private review room refused the agent "
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
-            verdict = _reroute_refused_review(artifact, verdict, refused, upgraded)
+            verdict = _reroute_refused_review(artifact, verdict, refused, upgraded,
+                                              str(getattr(exc, "review_room", "") or ""))
             if verdict is None:
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry

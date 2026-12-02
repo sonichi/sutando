@@ -301,7 +301,7 @@ with tempfile.TemporaryDirectory() as td:
 
         # --- no cache to forget (missing or unreadable): nothing is written
         m._WITHHELD_DM_CACHE.unlink()
-        m._forget_review_room()
+        m._forget_review_room(OLD)
         check(not m._WITHHELD_DM_CACHE.exists(), "forgetting with no cache writes no cache")
 
         # --- the remembered refusals stay bounded
@@ -309,7 +309,7 @@ with tempfile.TemporaryDirectory() as td:
         m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": "!last:ag2.space",
                                                     "private": True, "refused": many,
                                                     "refused_hint": OLD}))
-        m._forget_review_room()
+        m._forget_review_room("!last:ag2.space")
         kept = json.loads(m._WITHHELD_DM_CACHE.read_text()).get("refused")
         check(len(kept) == 8 and kept[-1] == "!last:ag2.space",
               f"at most 8 refused rooms are kept, newest last ({len(kept)})")
