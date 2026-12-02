@@ -299,16 +299,16 @@ Worked example, `src/runtime-api/server.py` → `src/runtime-api/dispatcher.py`:
 > identity is resolved daemon-side and passed in explicitly; a client parameter
 > must never override it.
 
-The dependencies are ordinary constructor arguments (store, human-action adapter,
-actor, executor map) — no injection framework. Note the executor map must be *read*
-from the instance, not from the module global, or the argument is decorative and a
-caller injecting fakes silently gets the real executors.
-
 `RequestStore.get()` lazily expires overdue pending requests through the store's
 compare-and-swap transition, then rereads the committed record before returning.
 A competing terminal decision retains its result, resolver and timestamps;
 a successful expiry includes its saved resolution timestamp. Reads that do not
 attempt expiry keep their ordinary snapshot semantics.
+
+The dependencies are ordinary constructor arguments (store, human-action adapter,
+actor, executor map) — no injection framework. Note the executor map must be *read*
+from the instance, not from the module global, or the argument is decorative and a
+caller injecting fakes silently gets the real executors.
 
 ## Skill-internal boundaries
 
