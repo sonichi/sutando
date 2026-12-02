@@ -784,9 +784,28 @@ class PoolWorker(unittest.TestCase):
         self.assertIsNone(got["plan"])
         self.assertNotIn("identity", got)
 
+    def test_a_shared_worker_launched_before_models_were_recorded_carries_the_cores_block(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        core = rp.read(self.ws, self.now)
+        self.assertFalse((self.ws / "state" / f"core-launch-account.{self.SEAT}.json").exists())
+        got = self.read()
+        self.assertEqual(got, dict(core, switch_options=[], workers=[], shared_with_core=True))
+        self.assertEqual((got["plan"]["name"], got["identity"]), ("Claude Max", {"email": "core@example.com"}))
+        self.assertEqual(rp.coerce(got), got)
+        core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
+        self.assertEqual(self.read(), got, "a record of this run on the core's folder with no model: the same")
+
+    def test_an_own_account_worker_with_no_launch_record_sends_nothing(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.has_own = True
+        self.assertIsNone(self.read(), "no record of its own account: never the core's numbers")
+        core_limit_hold.record_launch_account(self.ws, core_limit_hold.account_fingerprint(str(self.own)),
+                                              seat=self.SEAT, config_dir=str(self.own), run="i1")
+        self.assertIsNone(self.read(), "its own folder recorded with no model: nothing either")
+
     def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
-        self.assertIsNone(self.read(), "a launch record without the model")
+        self.assertIsNone(self.read(), "no recorded model, and the core's own model unknown")
         self.launched(self.cfg, "opus")
         self.assertIsNone(self.read(), "a bare alias with nothing to version it is unknown")
         self.launched(self.cfg, "claude-opus-5-5", run="i0")

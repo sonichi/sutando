@@ -376,9 +376,10 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
 
 def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
                   now: Optional[float] = None) -> Optional[dict]:
-    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run
-    whose launch record names no model. The model and folder are the ones its run was launched on;
-    the plan and identity only while the folder is still signed in to the account its quota is read for."""
+    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run on
+    its own account whose launch record names no model. The model and folder are the ones its run was
+    launched on; the plan and identity only while the folder is still signed in to the account its
+    quota is read for. A run on the core's sign-in with no recorded model carries the core's block."""
     import claude_account
     import core_limit_hold
     import core_session_model
@@ -394,7 +395,9 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
         return None
     _launched, folder, value = core_limit_hold.seat_launch_run(workspace, seat, run)
     if not value:
-        return None
+        core = gather(workspace, at) if shared else None
+        block = dict(core, switch_options=[], workers=[], shared_with_core=True) if core else None
+        return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
     folder = folder or (core_limit_hold.launch_config_dir() if shared else None)
     acct = core_limit_hold.oauth_account(folder) if folder else None
     digest = core_limit_hold.account_digest(acct)
