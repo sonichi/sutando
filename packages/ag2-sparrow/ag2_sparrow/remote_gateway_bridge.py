@@ -5872,6 +5872,7 @@ def _publish_owed_run(wire_tid: str, inflight: "set[str]") -> None:
         # An adopted run publishes the copy saved for the serve's candidate run, under the run's own id.
         owner = ref.get("run") if isinstance(ref, dict) else run
         task = {**_read_reserve(wire_tid, ref, owner, rec.get("lease_id")), "id": wire_tid}
+        intake = task.pop(RESERVE_INTAKE_OWNER, "")  # from the copy just validated; none in a legacy one
     except _ReserveLost as e:
         with _ATTEMPTS.transition(wire_tid) as t:
             if isinstance(t.rec, dict) and t.rec.get("owed_publish") == run and _fail_unanswered(
@@ -5883,7 +5884,7 @@ def _publish_owed_run(wire_tid: str, inflight: "set[str]") -> None:
                      f"({diagnostics.describe(e)}) — not published yet, retried next beat")
         return
     if not _write_task(task, run=run, rerun=rerun, woken=rec.get("wake_episode"),
-                       intake_owner=_reserve_intake_owner(ref)):
+                       intake_owner=intake if isinstance(intake, str) else ""):
         _log_backoff((run, "unpublished"), f"task {run}: its run is not published yet — retried next beat")
         return
     with _ATTEMPTS.transition(wire_tid) as t:
@@ -7122,6 +7123,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             task.pop("requested_worker")
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
+    task.pop(RESERVE_INTAKE_OWNER, None)        # handed over as `intake_owner`, never read from the task
     task.pop(QUESTION_REDACTED, None)
     # Before any durable writer (the reserve, the task file, the one-time store): a card's typed value
     # that did not come sealed for the agent is dropped here, where the task arrives.
@@ -7489,6 +7491,8 @@ _RESERVE_ID_RE = re.compile(r"v[12]-[0-9a-f]{32}")
 
 # A saved serve's copy whose envelope says it was redacted: its render must not redact it again.
 RESERVE_CLEANED = "reserve_cleaned"
+# Inside a saved serve's hashed body: the agent's owner verified when that serve was accepted.
+RESERVE_INTAKE_OWNER = "reserve_intake_owner"
 # 2: the copy is redacted, and the envelope's `cleaned` lists what was found.
 _RESERVE_FORMAT = 2
 # What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
@@ -7517,7 +7521,8 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     markers included, and its wake redacted, never storing a vault command (the owner's is told to
     resend); its room question was redacted as the task came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
-    out = {k: v for k, v in _sealed_click_only(task).items() if k not in (RESERVE_CLEANED, QUESTION_REDACTED)}
+    out = {k: v for k, v in _sealed_click_only(task).items()
+           if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
@@ -7551,10 +7556,11 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
         if os.path.lexists(path):
             return kept()
         body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
+        if intake_owner:
+            body[RESERVE_INTAKE_OWNER] = intake_owner
         digest = _digest(body)
         text = json.dumps({"format": _RESERVE_FORMAT, "owner": {"task": wire_tid, "candidate_run": run, "lease": lease},
-                           "sha256": digest, "cleaned": cleaned, "task": body,
-                           "intake_owner": intake_owner}, sort_keys=True)
+                           "sha256": digest, "cleaned": cleaned, "task": body}, sort_keys=True)
         if task_attempts.write_if_absent(path, text, mode=0o600) is None:
             return kept()
     except (OSError, ValueError, _ReserveLost) as e:
@@ -7562,19 +7568,6 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
                      f"({diagnostics.describe(e)})")
         return None
     return {"id": rid, "run": run, "lease": lease, "sha256": digest}
-
-
-def _reserve_intake_owner(ref) -> str:
-    """The agent's owner verified when a saved serve was accepted; "" for a legacy or unreadable copy,
-    whose result is then held."""
-    if not (isinstance(ref, dict) and type(ref.get("id")) is str and _RESERVE_ID_RE.fullmatch(ref["id"])):
-        return ""
-    try:
-        env = json.loads((_reserve_dir() / f"{ref['id']}.json").read_text())
-    except (OSError, ValueError):
-        return ""
-    owner = env.get("intake_owner") if isinstance(env, dict) else None
-    return owner if isinstance(owner, str) else ""
 
 
 def _digest(body: dict) -> str:
@@ -7641,7 +7634,7 @@ def _same_held_copy(t, pending: dict, lease: "str | None", task: dict, intake_ow
         _read_reserve(t.wire, ref, run, lease)
         return True
     except _ReserveLost:
-        new = _save_reserve(t.wire, run, lease, task, intake_owner=intake_owner)
+        new = _save_reserve(t.wire, run, lease, task)  # the original owner is unknown: held
         return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
     except OSError:
         return False
