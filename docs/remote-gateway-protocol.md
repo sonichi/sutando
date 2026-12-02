@@ -260,7 +260,9 @@ Claim/acknowledge a task so the server stops redelivering it.
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
 
-The client acks each task as it is accepted. A server with at-least-once
+The client acks each task as it is accepted: as soon as that task's own file is written, not after
+the rest of its served batch, so one task's slow media download never holds a sibling's ack past
+the delivery lease. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
 will not re-queue a task it already claimed or archived.
 

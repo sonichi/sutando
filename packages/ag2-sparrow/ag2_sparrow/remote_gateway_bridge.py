@@ -8250,19 +8250,22 @@ def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, f
 
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
                        dropped: list) -> bool:
-    """Take and ack every non-`ack_first` task. One whose intake gate would wait on another
-    lane is taken after every sibling's ack, so the wait delays no one else's lease."""
+    """Take and ack every non-`ack_first` task, each as soon as its own file is written, so a
+    slow sibling (its media) never holds an ack already earned. One whose intake gate would
+    wait on another lane is taken after every sibling's ack, so the wait delays no one else's lease."""
     added = False
     deferred: list = []
     _INTAKE_MODE["defer"] = True
     try:
         for task in tasks:
             if task.get("ack_first") is not True:
-                added |= _isolated(task, _take_served_task, task, inflight, pending_ack,
+                own: list = []
+                added |= _isolated(task, _take_served_task, task, inflight, own,
                                    fates, deferred, fates=fates)
+                _commit_round_acks(own, inflight, dropped, fates)
+                pending_ack.extend(own)
     finally:
         _INTAKE_MODE["defer"] = False
-    _commit_round_acks(pending_ack, inflight, dropped, fates)
     if deferred:
         _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
         try:

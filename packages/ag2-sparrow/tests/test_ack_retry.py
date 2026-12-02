@@ -305,6 +305,70 @@ def test_other_network_errors_are_not_retried_inline():
         print("PASS test_other_network_errors_are_not_retried_inline")
 
 
+def _round_events(m):
+    """Record each /ack and each media fetch, in order, answering every ack 200."""
+    events = []
+    m._req = lambda method, path, body=None, **k: events.append(("ack", body["id"])) or {"ok": True}
+    m._fetch_media_marker = lambda ref: events.append(("fetch", ref)) or None
+    return events
+
+
+def _served(tid, text="hello"):
+    return {"id": tid, "task": text, "access_tier": "owner", "source": "ag2space"}
+
+
+def test_each_task_is_acked_before_a_later_siblings_media_is_fetched():
+    """A served batch acks each task once its own file is written: a sibling's slow media
+    download cannot hold an earlier task's ack past the broker's delivery lease."""
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        events = _round_events(m)
+        media = f"[{m.MEDIA_MARKER_TAG}:mxc://example.org/slow]"
+        batch = [_served("task-a1"), _served("task-a2", f"look {media}"), _served("task-a3")]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        acks = [tid for kind, tid in events if kind == "ack"]
+        assert acks == ["task-a1", "task-a2", "task-a3"], events
+        fetch_at = next(i for i, e in enumerate(events) if e[0] == "fetch")
+        assert events.index(("ack", "task-a1")) < fetch_at, events
+        assert events.index(("ack", "task-a3")) > fetch_at, events
+        assert set(fates.values()) == {"acked"}, fates
+        print("PASS test_each_task_is_acked_before_a_later_siblings_media_is_fetched")
+
+
+def test_a_task_whose_write_fails_is_not_acked_and_its_siblings_are():
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        events = _round_events(m)
+        real_write = m._write_task
+
+        def write(task, *a, **k):
+            if task["id"] == "task-b2":
+                raise OSError("disk full")
+            return real_write(task, *a, **k)
+
+        m._write_task = write
+        batch = [_served("task-b1"), _served("task-b2"), _served("task-b3")]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        assert [tid for kind, tid in events if kind == "ack"] == ["task-b1", "task-b3"], events
+        assert fates["task-b2"] == "dropped", fates
+        print("PASS test_a_task_whose_write_fails_is_not_acked_and_its_siblings_are")
+
+
+def test_a_task_whose_inflight_set_does_not_commit_is_not_acked():
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        events = _round_events(m)
+        real_save = m._save_inflight
+        m._save_inflight = lambda inflight: "task-c2" not in inflight and real_save(inflight)
+        batch = [_served("task-c1"), _served("task-c2")]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        assert [tid for kind, tid in events if kind == "ack"] == ["task-c1"], events
+        print("PASS test_a_task_whose_inflight_set_does_not_commit_is_not_acked")
+
+
 if __name__ == "__main__":
     test_ack_success_no_backoff()
     test_ack_invalid_tid_never_hits_network()
@@ -320,4 +384,7 @@ if __name__ == "__main__":
     test_an_ack_on_a_dropped_connection_is_retried_once_with_the_same_lease()
     test_a_second_drop_gives_up_and_keeps_the_pending_ack_for_the_ledger_retry()
     test_other_network_errors_are_not_retried_inline()
+    test_each_task_is_acked_before_a_later_siblings_media_is_fetched()
+    test_a_task_whose_write_fails_is_not_acked_and_its_siblings_are()
+    test_a_task_whose_inflight_set_does_not_commit_is_not_acked()
     print("ALL PASS test_ack_retry")

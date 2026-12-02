@@ -338,6 +338,19 @@ class HookScript(Base):
         self.assertEqual(first["result_file"], str(self.results / "task-1784700000001.txt"))
         self.assertEqual((second["event_id"], second["thread_root"]), ("$mention", "$thread"))
 
+    def test_a_host_without_flock_is_logged_as_missing_tools_not_as_a_running_poll(self):
+        self.add_task("task-1784700000001", "$reply", mtime=1000)
+        bare = self.home / "bare-bin"
+        bare.mkdir()
+        for tool in ("bash", "jq", "mkdir"):
+            (bare / tool).symlink_to(shutil.which(tool))
+        (bare / "timeout").symlink_to(self.bin / "timeout")
+        r = self.run_script(PATH=str(bare))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events.read_text().splitlines(),
+                         ["LOG ag2-sparrow-hatch missing tools", "SILENT"])
+        self.assertFalse(self.wake_out.exists())
+
     def test_wake_carries_event_type_and_an_event_gets_the_event_note(self):
         self.add_task("task-1784700000001", "$m", mtime=1000)
         r = self.run_script()
@@ -5383,6 +5396,60 @@ class Reply(Base):
             p.stderr.close()
         self.assertEqual(codes, [1, 1, 1, 1, 1, 3])
         self.assertRegex(self.result_file.read_text(), r"^reply \d$")
+
+
+class CloseUnanswered(Base):
+    """keepawake answers a task nobody answered or held within the bound, so the asker hears it
+    was not answered instead of the broker dropping it after its redelivery cap."""
+    OLD, FRESH, HELD, OWN = ("task-1784700000001", "task-1784700000002",
+                             "task-1784700000003", "task-1784700000004")
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()
+        self.cfg = {"AGENT_MXID": AGENT, "TASK_DIR": str(self.tasks),
+                    "RESULT_DIR": str(self.results), "STATE_DIR": str(self.home / "state")}
+        old = self.now - (keepalive.UNANSWERED_CLOSE_MIN + 1) * 60
+        self.add_task(self.OLD, "$old", mtime=old)
+        self.add_task(self.FRESH, "$fresh", mtime=self.now - 600)
+        self.add_task(self.HELD, "$held", mtime=old)
+        task_hold.place(self.results, self.HELD)
+        self.add_task(self.OWN, "$own", sender=AGENT, mtime=old)
+
+    def close(self, cfg=None):
+        with mock.patch.object(outbox, "_activity_completed", return_value=None):
+            return keepalive.close_unanswered(cfg or self.cfg, self.now)
+
+    def test_only_the_old_unheld_task_of_another_sender_is_answered(self):
+        self.assertEqual(self.close(), 1)
+        self.assertEqual((self.results / f"{self.OLD}.txt").read_text(),
+                         f"@bob:ag2.space {keepalive.CLOSE_LINE}\n")
+        for tid in (self.FRESH, self.HELD, self.OWN):
+            self.assertFalse((self.results / f"{tid}.txt").exists(), tid)
+
+    def test_an_answered_task_is_left_alone_and_a_worker_reply_after_the_close_is_refused(self):
+        self.assertEqual(self.close(), 1)
+        self.assertEqual(self.close(), 0)
+        result_file = self.results / f"{self.OLD}.txt"
+        env = py_env(self.home)
+        env.update(AGENT_CONNECT_RESULT_DIR=str(self.results), AGENT_CONNECT_TASK_DIR=str(self.tasks),
+                   AGENT_CONNECT_STATE_DIR=str(self.home / "state"))
+        r = run_main(hatch_cli.main, ["reply", str(result_file), "--body", "late"], env)
+        self.assertEqual(r.returncode, hatch_cli.REPLY_NOT_POSTED, r.stderr)
+        self.assertIn(keepalive.CLOSE_LINE, result_file.read_text())
+
+    def test_the_config_sets_the_bound_and_zero_turns_it_off(self):
+        self.assertEqual(self.close(dict(self.cfg, UNANSWERED_CLOSE_MIN="0")), 0)
+        self.assertEqual(self.close(dict(self.cfg, UNANSWERED_CLOSE_MIN="5")), 2)
+        self.assertEqual(keepalive.close_after_s(dict(self.cfg, UNANSWERED_CLOSE_MIN="junk")),
+                         keepalive.UNANSWERED_CLOSE_MIN * 60)
+
+    def test_install_keeps_the_owners_bound(self):
+        self.assertIn("UNANSWERED_CLOSE_MIN=10\n", hatch_cli.render_config(
+            AGENT, self.tasks, self.results, self.home / "a", "python3", self.home / "state",
+            unanswered_close_min="10"))
+        self.assertNotIn("UNANSWERED_CLOSE_MIN", hatch_cli.render_config(
+            AGENT, self.tasks, self.results, self.home / "a", "python3", self.home / "state"))
 
 
 class ReplyWithoutAnswering(Base):
