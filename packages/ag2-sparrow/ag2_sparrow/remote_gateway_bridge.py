@@ -8356,8 +8356,7 @@ def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fat
                 _commit_round_acks(late_ack, inflight, dropped, fates, held=committed)
         finally:
             _INTAKE_MODE["deadline"] = None
-        # One budget of their own, from now: the intake wait may have spent the round's.
-        _post_round_acks(committed, time.monotonic() + ACK_RETRY_BUDGET_S, dropped, fates, refused)
+        _post_round_acks(committed, round_end, dropped, fates, refused)
     if refused:
         raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     return added

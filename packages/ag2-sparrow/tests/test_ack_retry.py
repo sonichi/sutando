@@ -470,6 +470,33 @@ def test_intake_gated_tasks_are_all_written_before_their_acks():
         print("PASS test_intake_gated_tasks_are_all_written_before_their_acks")
 
 
+def test_gated_acks_past_the_round_deadline_go_to_the_ledger():
+    """The gated pass keeps the round's deadline: once the gate wait has spent it, every gated
+    task is still written, and its ack is deferred to the ledger, never posted."""
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        base = pathlib.Path(d)
+        m = _load(base)
+        events = _round_events(m)
+        logs = []
+        m._log = logs.append
+
+        def take(task, inflight, pending_ack, fates=None, deferred=None):
+            deferred.append(task)
+            return False
+
+        m._take_served_task = take
+        batch = [_served("task-e1"), _served("task-e2")]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [], time.monotonic() - m.ACK_RETRY_BUDGET_S - 1)
+        assert (base / "tasks" / "task-e1.txt").exists() and (base / "tasks" / "task-e2.txt").exists()
+        assert not [e for e in events if e[0] == "ack"], events
+        assert set(m._load_pending_acks()) == {"task-e1", "task-e2"}
+        assert fates == {"task-e1": "deferred", "task-e2": "deferred"}, fates
+        assert len([line for line in logs if "ack budget is spent" in line]) == 2, logs
+        print("PASS test_gated_acks_past_the_round_deadline_go_to_the_ledger")
+
+
 def _round_with_raising_ack(m, error):
     """A batch of 4 whose first ack raises `error`: (exception the round raised, posts, fates)."""
     posts = []
@@ -631,4 +658,5 @@ if __name__ == "__main__":
     test_a_task_in_another_conversation_still_queues_before_the_photo()
     test_a_refused_ack_never_stops_an_intake_gated_task_being_written()
     test_intake_gated_tasks_are_all_written_before_their_acks()
+    test_gated_acks_past_the_round_deadline_go_to_the_ledger()
     print("ALL PASS test_ack_retry")
