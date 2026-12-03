@@ -74,7 +74,7 @@ REASON_HINTS = {
                             "this agent; a restart does not fix a rejected token: fix the relay "
                             "token (REMOTE_TASK_TOKEN) or the connection; ag2-sparrow-hatch "
                             "verify names the error",
-    TOKEN_REJECTED: "the s.space gateway rejected this agent's relay token (HTTP 401/403), so no "
+    TOKEN_REJECTED: "the gateway rejected this agent's relay token (HTTP 401/403), so no "
                     "task reaches this agent and restarting Sparrow does not help: put a valid relay "
                     "token in REMOTE_TASK_TOKEN (the .env file AG2_DEVICE_ENV names); Sparrow tries "
                     "again as soon as that file changes",
