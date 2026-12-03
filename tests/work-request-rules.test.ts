@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { ruleWorkCheck, ruleLane, sameRequest, relayChecksFor, createRuleWorkCheck } from '../src/work-request-rules.js';
 import { RelayAgent, createVoiceTaskStore } from '../src/relay-agent.js';
 import type { WorkCheck, WorkCheckInput } from '../src/work-request-check.js';
+import { resolveRelayCheck } from '../src/voice-config.js';
 
 const check = (task: string, recentConversation = '', extra: Partial<WorkCheckInput> = {}): WorkCheck =>
 	ruleWorkCheck({ task, recentConversation, ...extra });
@@ -100,6 +101,12 @@ describe('rules: duplicate only for the same request again', () => {
 	it('a task answered a moment ago counts too', () => {
 		assert.deepEqual(check('Check the status of PR 5333', '', { answeredTasks: open }), { action: 'duplicate', of: 'task-9' });
 	});
+	it('the same words in another order are another request', () => {
+		assert.equal(sameRequest('Move the report from Drafts to Archive', 'Move the report from Archive to Drafts'), false);
+		const moved = [{ id: 'task-7', text: 'Move the report from Drafts to Archive' }];
+		assert.equal(check('Move the report from Archive to Drafts', '', { openTasks: moved }).action, 'submit');
+		assert.deepEqual(check('please move the report from Drafts to Archive', '', { openTasks: moved }), { action: 'duplicate', of: 'task-7' });
+	});
 	it('empty texts never match', () => {
 		assert.equal(sameRequest('', ''), false);
 		assert.equal(sameRequest('???', '!!!'), false);
@@ -117,6 +124,12 @@ describe('relayCheck choice: no model call unless the owner opted in to Gemini',
 		assert.equal(classify, undefined);
 		assert.deepEqual(await c!({ task: 'Check the status of the PR', recentConversation: 'user: check the status of the PR' }), { action: 'ask', question: 'Which PR do you mean?' });
 		assert.equal(fetched, 0);
+	});
+
+	it('an install with no relayCheck key gets the rules and no turn classifier', () => {
+		const { check: c, classify } = relayChecksFor(resolveRelayCheck({}, 'm0'), { apiKey: () => 'k' });
+		assert.ok(c);
+		assert.equal(classify, undefined);
 	});
 
 	it('off is no check at all', () => {
