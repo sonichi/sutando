@@ -71,12 +71,13 @@ The boundaries the contract establishes (`outbox.py`, `outbox_adapter.py`,
 ## Install
 
 ```sh
-pipx install ag2-sparrow        # or: pip install ag2-sparrow
+pipx install 'ag2-sparrow[seal]'        # or: pip install 'ag2-sparrow[seal]'
 ```
 
-The phone sign-in's encrypted code box (the Add-account card) needs the `seal`
-extra: `pip install "ag2-sparrow[seal]"`. Without it that card says it cannot
-encrypt a sign-in code and takes none; everything else works.
+The `seal` extra (`cryptography`) is what the claude-local Add-account card's
+encrypted sign-in box needs. Without it (`pip install ag2-sparrow`) that card says
+it cannot encrypt a sign-in code and takes none; everything else works. The quotes
+keep zsh from reading the brackets as a glob.
 
 ## Single-file download
 
