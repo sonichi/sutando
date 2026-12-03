@@ -6,10 +6,15 @@
   "type": "object",
   "required": ["v", "reported_at", "model", "switch_options", "plan", "workers"],
   "additionalProperties": false,
+  "if": {"properties": {"model": {"type": "null"}}},
+  "then": {"required": ["shared_with_core"]},
   "properties": {
     "v": {"const": 1},
     "reported_at": {"$ref": "#/$defs/epoch"},
-    "model": {"$ref": "#/$defs/model"},
+    "model": {
+      "description": "Null only in a pool worker's own block that carries shared_with_core and has no launch-time record of its model.",
+      "oneOf": [{"$ref": "#/$defs/model"}, {"type": "null"}]
+    },
     "switch_options": {"$ref": "#/$defs/switch_options"},
     "plan": {"oneOf": [{"$ref": "#/$defs/plan"}, {"type": "null"}]},
     "identity": {"$ref": "#/$defs/identity"},
