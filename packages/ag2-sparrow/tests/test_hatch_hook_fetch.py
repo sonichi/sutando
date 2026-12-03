@@ -1301,6 +1301,90 @@ class HardStopInOutbound(unittest.TestCase):
         self.assertNotIn(TID, m._load_inflight())
 
 
+KILLED_HOLDING_LOCKS = """
+import sys, time
+from pathlib import Path
+from ag2_sparrow import remote_gateway_bridge as m, gateway_instance
+key = Path(sys.argv[1])
+gateway_instance.binding_key_path = lambda: key
+
+
+def req(method, path, body=None, **k):
+    if path.startswith("/v1/tasks?"):
+        print("polling", flush=True)
+        time.sleep(120)
+    return {"ok": True}
+
+
+m._req = req
+m.main()
+"""
+
+
+class KilledHoldingLocks(unittest.TestCase):
+    """A pass killed while it holds both locks: the next pass reaps them (their holder is dead),
+    proves it holds both and polls."""
+
+    def test_the_next_pass_reaps_a_dead_passs_locks_and_polls(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        key = base / "cfg" / "binding.key"
+        from ag2_sparrow import gateway_instance
+        with mock.patch.object(gateway_instance, "binding_key_path", lambda: key):
+            gateway_instance._binding_key(create=True)   # as a long-running bridge leaves it
+        env = dict(ha.py_env(base), **bridge_env(base), AGENT_MXID=ha.AGENT)
+        proc = subprocess.Popen([sys.executable, "-c", KILLED_HOLDING_LOCKS, str(key)], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.assertTrue(read_until(proc.stdout, "polling"))
+        proc.kill()
+        proc.wait()
+        m = load_bridge(base)
+        logs = []
+        m._log = logs.append
+        with mock.patch.object(m.gateway_instance, "binding_key_path", lambda: key), \
+                mock.patch.dict(os.environ, {"AGENT_MXID": ha.AGENT}):
+            held = workspace_lock.read_holder(m._LOCK_ROLE, m._LOCK_WS)
+            self.assertEqual(held["pid"], proc.pid, "the dead pass left its poller lock")
+            relay = FakeRelay([served()])
+            m._req = relay
+            self.addCleanup(m._release_singleton)
+            self.addCleanup(lambda: m.identity_lock.release(m._IDENTITY_LOCK["name"]))
+            self.addCleanup(m._IDENTITY_LOCK.update, name="")
+            self.assertIsNone(m.main(), logs)
+        self.assertTrue(any("(reaped)" in line for line in logs), logs)
+        self.assertTrue([c for c in relay.calls if c[1].startswith("/v1/tasks?")], "it polled")
+        self.assertTrue((base / "tasks" / f"{TID}.txt").is_file())
+
+    def test_a_pass_that_stands_down_says_why_in_its_status(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        m._log = lambda *a: None
+        self.addCleanup(m._release_singleton)
+        with self.assertRaises(SystemExit):
+            m.main()                              # no identity here: no identity lock
+        status = json.loads(m.GATEWAY_STATUS_FILE.read_text())
+        self.assertEqual(status["connected"], False)
+        self.assertIn("hook pass stood down: no identity lock", status["error"])
+        self.assertEqual(m._ownership_problem(), "no identity lock: this agent's identity is unknown")
+
+
+class LaunchEnvironment(unittest.TestCase):
+    def test_a_pass_runs_with_its_own_config_and_no_stray_instance(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        cfg = {"AGENT_MXID": ha.AGENT, "STATE_DIR": str(home / "state"), "GATEWAY_INSTANCE": ""}
+        with mock.patch.dict(os.environ, {"GATEWAY_INSTANCE": "dev",
+                                          "SPARROW_HATCH_CONFIG": str(home / "elsewhere")}):
+            env = keepalive.sparrow_environ(cfg)
+            self.assertEqual(env["SPARROW_HATCH_CONFIG"], str(hatch_cli.config_path()))
+        self.assertNotIn("GATEWAY_INSTANCE", env, "a primary's pass does not take another install's instance")
+        self.assertTrue(env["REMOTE_HEALTH_COMMAND"].endswith("keepalive health"))
+        env = keepalive.sparrow_environ(dict(cfg, GATEWAY_INSTANCE="dev"))
+        self.assertEqual(env["GATEWAY_INSTANCE"], "dev")
+
+
 class QuotedAttachment(unittest.TestCase):
     def test_a_cut_quoted_attachment_gets_a_neutral_note_and_its_name_stays_quoted(self):
         base = Path(tempfile.mkdtemp())

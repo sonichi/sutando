@@ -303,7 +303,8 @@ def sparrow_environ(cfg: dict) -> dict:
     if not mxid:
         print(_cli.NO_SAVED_MXID, file=sys.stderr)
     env = agent_identity.launch_environ(os.environ, mxid)
-    env.update(AG2_DEVICE_ENV=str(_cli.device_env_path()), REMOTE_HEALTH_COMMAND=health_command(_command(cfg)))
+    env.update(AG2_DEVICE_ENV=str(_cli.device_env_path()), REMOTE_HEALTH_COMMAND=health_command(_command(cfg)),
+               SPARROW_HATCH_CONFIG=str(_cli.config_path()))  # its health command reads this install's config
     for key, var in (("TASK_DIR", "AGENT_CONNECT_TASK_DIR"),
                      ("RESULT_DIR", "AGENT_CONNECT_RESULT_DIR"),
                      ("STATE_DIR", "AGENT_CONNECT_STATE_DIR")):
@@ -311,6 +312,8 @@ def sparrow_environ(cfg: dict) -> dict:
             env[var] = cfg[key]
     if _instance(cfg):
         env["GATEWAY_INSTANCE"] = _instance(cfg)
+    else:
+        env.pop("GATEWAY_INSTANCE", None)        # a stray one in the caller's shell is another install's
     return env
 
 
