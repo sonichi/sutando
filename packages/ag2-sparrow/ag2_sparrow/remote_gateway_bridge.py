@@ -8348,17 +8348,16 @@ def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fat
         _INTAKE_MODE["defer"] = False
     if deferred:
         _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
+        committed = []
         try:
             for task in deferred:
                 late_ack: list = []
                 added |= _isolated(task, _queue_served, task, inflight, late_ack, fates, fates=fates)
-                committed = []
                 _commit_round_acks(late_ack, inflight, dropped, fates, held=committed)
-                # Its own budget: the intake wait may have spent the round's.
-                _post_round_acks(committed, time.monotonic() + ACK_RETRY_BUDGET_S, dropped, fates,
-                                 refused)
         finally:
             _INTAKE_MODE["deadline"] = None
+        # One budget of their own, from now: the intake wait may have spent the round's.
+        _post_round_acks(committed, time.monotonic() + ACK_RETRY_BUDGET_S, dropped, fates, refused)
     if refused:
         raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     return added

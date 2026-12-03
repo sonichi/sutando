@@ -436,6 +436,40 @@ def test_a_refused_ack_never_stops_an_intake_gated_task_being_written():
         print("PASS test_a_refused_ack_never_stops_an_intake_gated_task_being_written")
 
 
+def test_intake_gated_tasks_are_all_written_before_their_acks():
+    """Gated tasks are written one after another and acked together afterwards, so a slow ack
+    never holds a later gated task out of the queue."""
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        written, posts = {}, []
+
+        def take(task, inflight, pending_ack, fates=None, deferred=None):
+            deferred.append(task)
+            return False
+
+        def slow_ack(method, path, body=None, **k):
+            posts.append(body["id"])
+            time.sleep(0.3)
+            return {"ok": True}
+
+        real_write = m._write_task
+
+        def write(task, *a, **k):
+            out = real_write(task, *a, **k)
+            written[task["id"]] = time.monotonic()
+            return out
+
+        m._take_served_task, m._req, m._write_task = take, slow_ack, write
+        batch = [_served(f"task-k{n}") for n in (1, 2, 3, 4)]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        assert written["task-k4"] - written["task-k1"] < 0.2, written
+        assert posts == ["task-k1", "task-k2", "task-k3", "task-k4"], posts
+        assert set(fates.values()) == {"acked"}, fates
+        print("PASS test_intake_gated_tasks_are_all_written_before_their_acks")
+
+
 def _round_with_raising_ack(m, error):
     """A batch of 4 whose first ack raises `error`: (exception the round raised, posts, fates)."""
     posts = []
@@ -596,4 +630,5 @@ if __name__ == "__main__":
     test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation()
     test_a_task_in_another_conversation_still_queues_before_the_photo()
     test_a_refused_ack_never_stops_an_intake_gated_task_being_written()
+    test_intake_gated_tasks_are_all_written_before_their_acks()
     print("ALL PASS test_ack_retry")
