@@ -432,8 +432,9 @@ minute before it exits, so its service manager does not restart it in a loop.
 resolves them (`AGENT_CONNECT_TASK_DIR` / `AGENT_CONNECT_RESULT_DIR` /
 `AGENT_CONNECT_STATE_DIR`, else under `~/.ag2-sparrow/`), so run `install` with
 the same environment as Sparrow, or pass `--task-dir` / `--result-dir` /
-`--state-dir`. `GATEWAY_INSTANCE` (empty for the primary gateway) is taken from
-the environment, or from `--gateway-instance`; it names the status file the
+`--state-dir`. `GATEWAY_INSTANCE` (empty for the primary gateway) is the
+install's `--instance` (see [Two listeners on one host](#two-listeners-on-one-host)),
+or the primary install's `--gateway-instance`; it names the status file the
 heartbeat and `verify` read, picks which tasks the hook wakes for (a named
 instance's are `task-<instance>~<id>`), and the outbox `reply` waits on
 (`.outbox.<instance>`), both read through the bridge's own `gateway_instance` rules. `--activity-file` moves the marker.
@@ -868,6 +869,67 @@ the snapshot are restored, and an interrupted restore resumes on the next run. E
 upgraded. A changed hook definition is not applied: the hook wakes the agent once
 with install's `REQUIRED hook:` line. `AUTO_UPGRADE=0` in the install config turns
 self-upgrade off; install keeps it.
+
+### Two listeners on one host
+
+One Hatch host can run a second Sparrow beside the first, for example one agent on
+s.space and another on dev.s.space. Each is a named install: pass `--instance NAME`
+(1 to 32 lowercase letters, digits, `_` and `-`, starting with a letter or digit, so it
+is a valid unit name, path and shell word) to `install` and to every later command,
+before or after the subcommand. Without it, `install` alone reads `GATEWAY_INSTANCE`
+from its environment; every other command acts on the primary install, whose names are
+the unsuffixed ones above and stay as they are. The commands install writes for a named
+install (hook prompt, keepawake task, health command) pass `--instance` themselves.
+A named install refuses (exit 2) a `SPARROW_HATCH_CONFIG` that is not its own config,
+and its hook script never reads that variable. Its `install` likewise refuses an
+`AG2_DEVICE_ENV` that is not its own token file (`relay.NAME.env`).
+
+```sh
+ag2-sparrow-hatch install --mxid @prod-agent:s.space    # token in ~/.config/ag2-sparrow/relay.env
+ag2-sparrow-hatch install --instance dev --mxid @dev-agent:dev.s.space    # relay.dev.env
+ag2-sparrow-hatch --instance dev verify
+```
+
+The named install is its own set of files, and installing, verifying, upgrading or
+uninstalling it never touches the primary's:
+
+| Primary | Instance `dev` |
+| --- | --- |
+| hook `ag2-sparrow-hatch`, `~/hooks/scripts/ag2-sparrow-hatch.sh` | hook `ag2-sparrow-hatch.dev`, `~/hooks/scripts/ag2-sparrow-hatch.dev.sh` (an upgrade's copy: `ag2-sparrow-hatch.dev.<sha12>.sh`) |
+| `~/.config/ag2-sparrow-hatch/` (config, staged definition, script record) | `~/.config/ag2-sparrow-hatch.dev/` |
+| `ag2-sparrow.service` | `ag2-sparrow.dev.service` |
+| task, result and state dirs as `ag2-sparrow` resolves them | `~/.ag2-sparrow/instances/dev/{task_dir,result_dir,state}` (the `AGENT_CONNECT_*` variables are not read for it; pass `--task-dir`, `--result-dir`, `--state-dir` to move them) |
+| keepawake task `sparrow-keepawake`, log `~/keepalive-probe.log` | `sparrow-keepawake.dev`, `~/keepalive-probe.dev.log` |
+| relay token in `~/.config/ag2-sparrow/relay.env` | `~/.config/ag2-sparrow/relay.dev.env` (`AG2_DEVICE_ENV` overrides the primary's; a named install accepts only its own) |
+| `GATEWAY_INSTANCE` empty, or the primary's `--gateway-instance` | `GATEWAY_INSTANCE=dev` |
+
+Its hook script reads its own config and lock, and every command it hands the worker,
+like the hook prompt, the keepawake task and Sparrow's health command, carries
+`--instance dev`, for example `ag2-sparrow-hatch --instance dev reply <result_file>`.
+`install` refuses a task, result or state dir another install on the host already
+uses. The activity marker (`~/.muse/last_active`) and the cron dir are shared: they
+belong to the host's worker and scheduler, not to one listener. The package is shared
+too: every install on one Python environment takes that environment's upgrade lock
+(`~/.ag2-sparrow/upgrade-locks/<hash of sys.prefix>.lock`) with its own, so only one of
+them upgrades, rolls back or restarts at a time; each keeps its own journal in its state
+dir. Beside that lock, the environment's record (`<same name>.json`) holds the attempt now
+changing its files (which install, its target and its snapshot) and the last version verified
+there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
+attempt is unsettled, and a crashed attempt is never restored over a newer version another
+install verified after it began: it is settled as `superseded`, nothing restored.
+While another install's attempt is unsettled, keepawake settles nothing of its own (settling can
+restart or roll back) and restarts no listener (`reason=upgrade-held`), and `install` starts none. `uninstall --keepalive` removes the keepawake that settles an install's
+attempt, so it clears that install's in-flight entry from the record, restoring nothing, but only
+once the environment is verified: the attempt settled, or the installed files verify against
+their RECORD. Otherwise it keeps the hold and prints how to clear it: `pip install
+--force-reinstall --no-deps ag2-sparrow==<version>`, deleting any file it names as unrecorded,
+then `uninstall --keepalive` again. A record that cannot be read holds every install's upgrades
+and settles no dead attempt: once the installed files verify, remove it.
+The other install's Sparrow keeps its old code until it restarts.
+
+A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE`
+in its environment) keeps that name under the unsuffixed files: `--instance NAME`
+acts on it while no `ag2-sparrow-hatch.NAME` install exists.
 
 ### Not from the single-file downloads
 
