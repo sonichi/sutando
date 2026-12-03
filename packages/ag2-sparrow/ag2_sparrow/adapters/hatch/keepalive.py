@@ -44,6 +44,14 @@ NOT_RUNNING = "keepawake-not-running"
 HOOK_NOT_RUNNING, HOOK_STALE_S = "hook-not-running", 5 * 60
 TASK_NOT_PICKED_UP, TASK_PICKUP_S = "task-not-picked-up", 15 * 60
 LISTENER_NOT_CONNECTED = "listener-not-connected"
+# Its gateway refused the relay token: a restart does not fix that, a new token does.
+TOKEN_REJECTED = "token-rejected"
+LISTENER_WEDGED = "listener-wedged"
+# No good poll for this long while holding the lock is wedged, not slow: an empty poll is answered
+# in 31-35 s, read timeouts pass as empty polls for 180 s and backoff caps at 60 s.
+WEDGED_AFTER_S = 600
+# A rejected token is tried again this often, and at once when the token file changes.
+TOKEN_RETRY_S = 3600
 # A healthy row's reason while a task waits on a deliberate hold, never a problem.
 TASK_HELD = "task-held-for-owner"
 # A hold whose room line the drain has not delivered this long is reported, never acted on: the
@@ -66,6 +74,12 @@ REASON_HINTS = {
                             "this agent; a restart does not fix a rejected token: fix the relay "
                             "token (REMOTE_TASK_TOKEN) or the connection; ag2-sparrow-hatch "
                             "verify names the error",
+    TOKEN_REJECTED: "the s.space gateway rejected this agent's relay token (HTTP 401/403), so no "
+                    "task reaches this agent and restarting Sparrow does not help: put a valid relay "
+                    "token in REMOTE_TASK_TOKEN (the .env file AG2_DEVICE_ENV names); Sparrow tries "
+                    "again as soon as that file changes",
+    LISTENER_WEDGED: f"Sparrow held its lock with no successful poll for over {WEDGED_AFTER_S // 60} "
+                     "minutes; keepawake stopped it",
     TASK_HELD: "a worker parked an s.space task for your go (ag2-sparrow-hatch hold)",
     TASK_HELD_UNDELIVERED: f"a task was held over {HELD_LINE_DELIVER_S // 60} minutes ago and its "
                            "room notice is still queued, being sent, was parked after failed "
@@ -175,8 +189,51 @@ def listener_not_connected(cfg: dict, now: float) -> bool:
 
 
 def listener_label(cfg: dict, now: float, up: bool) -> str:
-    """The `listener=` value for a listener_up result."""
-    return "down" if not up else "up-not-connected" if listener_not_connected(cfg, now) else "up"
+    """The `listener=` value for a listener_up result, judged by the last successful poll."""
+    if token_rejected(cfg):
+        return TOKEN_REJECTED
+    if not up:
+        return "down"
+    if wedged_holder(cfg, now) is not None:
+        return "wedged"
+    return "up-not-connected" if listener_not_connected(cfg, now) else "up"
+
+
+def _auth_refused(status: "dict | None") -> bool:
+    error = (status or {}).get("error")
+    return (status or {}).get("connected") is not True and isinstance(error, str) \
+        and error.startswith("auth rejected")
+
+
+def token_rejected(cfg: dict) -> bool:
+    """Sparrow's last status says the gateway refused the relay token."""
+    return _auth_refused(_status_snapshot(_state_dir(cfg), _instance(cfg)))
+
+
+def token_retry_due(cfg: dict, now: float) -> bool:
+    """Whether to talk to the gateway with the relay token now: always unless it was refused, then
+    once the token file is newer than that refusal or TOKEN_RETRY_S after it."""
+    status = _status_snapshot(_state_dir(cfg), _instance(cfg))
+    if not _auth_refused(status):
+        return True
+    refused = bounded_number(status.get("ts"), 0, 1e11) or 0
+    changed = _mtime(_cli.device_env_path())
+    return (changed is not None and changed > refused) or now - refused >= TOKEN_RETRY_S
+
+
+def wedged_holder(cfg: dict, now: float) -> "int | None":
+    """The live lock holder when it has had no successful poll for WEDGED_AFTER_S since the later of
+    its last good poll and taking the lock; never one whose token was refused (token_rejected)."""
+    state, instance = _state_dir(cfg), _instance(cfg)
+    record = _cli._lock_record(state, instance)
+    _, holder, _ = resolve_sparrow(cfg)
+    status = _status_snapshot(state, instance)
+    if holder is None or _auth_refused(status):
+        return None
+    last_ok = bounded_number((status or {}).get("last_ok_ts"), 0, 1e11)
+    began = bounded_number((record or {}).get("acquired_at"), 0, 1e11)
+    since = max([t for t in (last_ok, began) if t is not None], default=None)
+    return holder if since is not None and now - since >= WEDGED_AFTER_S else None
 
 
 def disconnected_since(cfg: dict) -> "float | None":
@@ -984,6 +1041,13 @@ def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
     (listener label as found, restarted, rc, reason)."""
     up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
     label = listener_label(cfg, now, up)
+    wedged = wedged_holder(cfg, now) if up else None
+    if wedged is not None:
+        return label, *_stop_wedged(cfg, wedged)
+    if not up and not token_retry_due(cfg, now):
+        print("listener is down: the gateway rejected the relay token; not restarted until the "
+              "token file changes", file=sys.stderr)
+        return label, 0, 1, TOKEN_REJECTED
     if not up:
         ok, how = restart_listener(cfg)
         if ok:
@@ -1010,6 +1074,23 @@ def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
                 print(f"the replace failed: {how}", file=sys.stderr)
                 rc = 1
     return label, restarted, rc, reason
+
+
+def _stop_wedged(cfg: dict, pid: int) -> "tuple[int, int, str]":
+    """Stop a wedged holder and prove it gone (quiesce_sparrow) before anything may poll; with
+    HOOK_FETCH=1 the hook's passes take over, else a fresh Sparrow starts: (restarted, rc, reason)."""
+    from . import hook_fetch
+    quiet, how, _ = quiesce_sparrow(cfg)
+    if not quiet:
+        print(f"listener is wedged (pid {pid}) and was not stopped: {how}", file=sys.stderr)
+        return 0, 1, LISTENER_WEDGED
+    print(f"listener was wedged: {how}")
+    if hook_fetch.enabled(cfg):
+        print("left stopped: the hook fetches tasks itself (HOOK_FETCH=1)")
+        return 0, 0, LISTENER_WEDGED
+    ok, how = restart_listener(cfg)
+    print(f"restarted: {how}" if ok else f"the restart failed: {how}", file=sys.stderr if not ok else sys.stdout)
+    return (1, 0, LISTENER_WEDGED) if ok else (0, 1, LISTENER_WEDGED)
 
 
 def _settle_upgrade(cfg: dict, now: float) -> "tuple[str | None, str | None]":
@@ -1132,7 +1213,12 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     if hook is not None and not _within(now, hook, hook_stale_s):
         problems.append((HOOK_NOT_RUNNING, hook + hook_stale_s))
     # Before TASK_NOT_PICKED_UP: a lost connection is why a task waits, so it is the reason sent.
-    if listener_not_connected(cfg, now):
+    if token_rejected(cfg):
+        refused = bounded_number((_status_snapshot(_state_dir(cfg), _instance(cfg)) or {}).get("ts"), 0, 1e11)
+        problems.append((TOKEN_REJECTED, refused))
+    elif wedged_holder(cfg, now) is not None:
+        problems.append((LISTENER_WEDGED, disconnected_since(cfg)))
+    elif listener_not_connected(cfg, now):
         down_s = tune["listener_disconnect_age_s"]
         since = disconnected_since(cfg)
         if since is None or not _within(now, since, down_s):

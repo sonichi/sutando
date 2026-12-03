@@ -31,7 +31,7 @@ sys.path.insert(0, str(PKG_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hatch_adapter as ha  # noqa: E402
 from ag2_sparrow import workspace_lock
-from ag2_sparrow.adapters.hatch import cli as hatch_cli, hook_fetch, task_fields
+from ag2_sparrow.adapters.hatch import cli as hatch_cli, hook_fetch, keepalive, task_fields
 
 TID = "task-1784700000001"
 # The hook script as shipped before hook fetch: the flag changes no byte of it. A deliberate
@@ -471,6 +471,189 @@ class FlagOff(HookHarness):
         start = time.monotonic()
         m._await_hook_pass()                  # no pass holds anything: returns at once
         self.assertLess(time.monotonic() - start, 1)
+
+
+WEDGED_HOLDER = """
+import json, os, signal, sys, time
+from ag2_sparrow import remote_gateway_bridge as m, workspace_lock
+linger, error, tid = float(sys.argv[1]), sys.argv[2], sys.argv[3]
+assert m._acquire_singleton()
+
+
+def term(*_):
+    time.sleep(linger)                    # still alive, still holding, for a while after SIGTERM
+    os._exit(0)
+
+
+signal.signal(signal.SIGTERM, term)
+task = {"id": tid, "task": "hi", "access_tier": "owner", "source": "ag2space", "channel_id": "!r:x",
+        "source_room_id": "!r:x", "source_message_id": "$e", "user_id": "@bob:x"}
+assert m._write_task(task)
+assert m._save_inflight({tid})
+old = int(time.time()) - int(sys.argv[4])
+lock = m._LOCK_WS / "state" / "locks" / (m._LOCK_ROLE + ".lock")
+rec = json.loads(lock.read_text())
+rec["acquired_at"] = old
+lock.write_text(json.dumps(rec))
+m.GATEWAY_STATUS_FILE.write_text(json.dumps({"pid": os.getpid(), "connected": False, "ts": int(time.time()),
+                                             "last_ok_ts": old, "error": error}))
+print("ready", flush=True)
+while True:
+    time.sleep(1)
+"""
+
+
+class Wedged(ha.Base):
+    """keepawake judges a holder by its last good poll: it stops one wedged past WEDGED_AFTER_S,
+    proves it gone before any pass may poll, and the next pass answers the in-flight task once."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.state = self.base / "state"
+        self.cfg = {"HOOK_FETCH": "1", "STATE_DIR": str(self.state), "GATEWAY_INSTANCE": "",
+                    "AGENT_MXID": ha.AGENT, "CRON_DIR": str(self.base / "cron")}
+        # Off Linux there is no pidfd; the proof itself is keepalive's own, covered in test_hatch_adapter.
+        stop = mock.patch.object(keepalive, "stop_proven", lambda record, pid: (keepalive._stop(pid), None))
+        stop.start()
+        self.addCleanup(stop.stop)
+
+    def holder(self, linger=0.0, error="network: connection reset", age=keepalive.WEDGED_AFTER_S + 60):
+        env = dict(ha.py_env(self.base), **bridge_env(self.base, once=""))
+        proc = subprocess.Popen([sys.executable, "-c", WEDGED_HOLDER, str(linger), error, TID, str(age)],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(lambda: proc.returncode is None and proc.kill())
+        self.assertTrue(read_until(proc.stdout, "ready"))
+        threading.Thread(target=proc.wait, daemon=True).start()   # reaped at once, never a zombie
+        return proc
+
+    def test_a_slow_holder_inside_the_window_is_left_alone(self):
+        proc = self.holder(age=keepalive.WEDGED_AFTER_S - 120)
+        self.assertIsNone(keepalive.wedged_holder(self.cfg, time.time()))
+        with mock.patch.object(keepalive, "restart_listener") as restart:
+            label, restarted, rc, reason = keepalive._keep_listener(self.cfg, time.time())
+        restart.assert_not_called()
+        self.assertIsNone(proc.returncode)
+        self.assertNotEqual(reason, keepalive.LISTENER_WEDGED)
+        self.assertEqual(label, "up-not-connected")
+
+    def test_the_holder_is_gone_before_any_pass_can_take_the_lock(self):
+        proc = self.holder(linger=1.5)
+        self.assertEqual(keepalive.wedged_holder(self.cfg, time.time()), proc.pid)
+        m = load_bridge(self.base)
+        self.addCleanup(m._release_singleton)
+        out = {}
+        stopper = threading.Thread(target=lambda: out.update(r=keepalive._keep_listener(self.cfg, time.time())))
+        stopper.start()
+        overlaps, got = [], False
+        while stopper.is_alive():
+            alive = proc.returncode is None
+            state = hook_fetch.bridge_state(self.cfg)
+            got = m._acquire_singleton()
+            if alive and (got or state == hook_fetch.NONE):
+                overlaps.append((state, got))
+            if got:
+                m._release_singleton()
+            time.sleep(0.05)
+        stopper.join()
+        self.assertEqual(overlaps, [], "a pass could poll beside the holder")
+        self.assertIsNotNone(proc.returncode)
+        self.assertEqual(out["r"][1:], (0, 0, keepalive.LISTENER_WEDGED), "left stopped: the hook takes over")
+        self.assertEqual(hook_fetch.bridge_state(self.cfg), hook_fetch.NONE)
+        self.assertTrue(m._acquire_singleton())
+
+    def test_after_the_stop_the_next_pass_answers_the_in_flight_task_exactly_once(self):
+        proc = self.holder()
+        (self.base / "results").mkdir(exist_ok=True)
+        (self.base / "results" / f"{TID}.txt").write_text("answered while wedged")
+        _, restarted, rc, reason = keepalive._keep_listener(self.cfg, time.time())
+        self.assertEqual((restarted, rc, reason), (0, 0, keepalive.LISTENER_WEDGED))
+        self.assertIsNotNone(proc.returncode)
+        m = load_bridge(self.base)
+        self.addCleanup(m._release_singleton)
+        self.assertTrue(m._acquire_singleton())
+        relay = FakeRelay([served()])          # the broker re-serves it: the holder never acked
+        m._req = relay
+        for _ in range(3):
+            self.assertEqual(m._serve_once(5), 0)
+        self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["answered while wedged"])
+        self.assertEqual(list((self.base / "tasks").glob("task-*.txt")), [], "archived, never queued again")
+
+    def test_without_hook_fetch_a_wedged_holder_is_replaced(self):
+        self.cfg["HOOK_FETCH"] = "0"
+        proc = self.holder()
+        with mock.patch.object(keepalive, "restart_listener", return_value=(True, "started")) as restart:
+            _, restarted, rc, reason = keepalive._keep_listener(self.cfg, time.time())
+        self.assertIsNotNone(proc.returncode)
+        restart.assert_called_once()
+        self.assertEqual((restarted, rc, reason), (1, 0, keepalive.LISTENER_WEDGED))
+
+
+class TokenRejected(Wedged):
+    """A refused token is never wedged and never a restart loop; it is a named health failure,
+    tried again once the token file changes."""
+
+    def keepawake_task(self):
+        cron = Path(self.cfg["CRON_DIR"])
+        cron.mkdir(parents=True, exist_ok=True)
+        (cron / f"{keepalive.TASK}.md").write_text("x")
+
+    def test_a_live_holder_whose_token_was_refused_is_reported_not_stopped(self):
+        proc = self.holder(error="auth rejected HTTP 401 — re-link claim pending")
+        self.keepawake_task()
+        now = time.time()
+        self.assertIsNone(keepalive.wedged_holder(self.cfg, now))
+        with mock.patch.object(keepalive, "restart_listener") as restart:
+            label, _, _, reason = keepalive._keep_listener(self.cfg, now)
+        restart.assert_not_called()
+        self.assertIsNone(proc.returncode)
+        self.assertEqual(label, keepalive.TOKEN_REJECTED)
+        row = keepalive.health_row(self.cfg, self.base / "log", now)
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TOKEN_REJECTED))
+        line, _ = keepalive.status_line(dict(self.cfg, KEEPALIVE_LOG=str(self.base / "log")), now)
+        self.assertIn(f"listener={keepalive.TOKEN_REJECTED}", line)
+        self.assertIn(f"health=abnormal ({keepalive.TOKEN_REJECTED})", line)
+        self.assertIn("REMOTE_TASK_TOKEN", keepalive.REASON_HINTS[keepalive.TOKEN_REJECTED])
+
+    def test_a_refused_token_is_not_restarted_or_fetched_until_the_token_file_changes(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        refused = int(time.time()) - 600       # Sparrow exited on it; its status is older than 180 s
+        (self.state / "gateway-status.json").write_text(json.dumps(
+            {"pid": 1, "connected": False, "ts": refused, "error": "auth rejected HTTP 403"}))
+        token = Path(self.base / "relay.env")
+        token.write_text("REMOTE_TASK_TOKEN=x\n")
+        os.utime(token, (refused - 60, refused - 60))
+        spawned = []
+        run = lambda argv, **k: spawned.append(argv) or subprocess.CompletedProcess(argv, 0)  # noqa: E731
+        with mock.patch.dict(os.environ, {"AG2_DEVICE_ENV": str(token)}), \
+                mock.patch.object(hatch_cli, "_find_console_script", return_value="/x/ag2-sparrow"), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(True, "started")) as restart:
+            _, restarted, rc, reason = keepalive._keep_listener(self.cfg, time.time())
+            self.assertEqual((restarted, rc, reason), (0, 1, keepalive.TOKEN_REJECTED))
+            restart.assert_not_called()
+            self.assertEqual(hook_fetch.fetch(self.cfg, run=run), hook_fetch.TOKEN_REJECTED)
+            self.assertEqual(spawned, [])
+            os.utime(token, (refused + 60, refused + 60))   # the owner put a new token in
+            self.assertEqual(hook_fetch.fetch(self.cfg, run=run), hook_fetch.RAN)
+            _, restarted, _, _ = keepalive._keep_listener(self.cfg, time.time())
+            self.assertEqual(restarted, 1)
+
+    def test_a_pass_refused_by_the_gateway_says_so_in_its_status(self):
+        m = load_bridge(self.base)
+
+        def refused(*a, **k):
+            raise urllib.error.HTTPError("https://gw/relay", 401, "unauthorized", {}, None)
+        m._req = refused
+        self.assertEqual(m._serve_once(5), 1)
+        status = json.loads(m.GATEWAY_STATUS_FILE.read_text())
+        self.assertEqual((status["connected"], status["error"]), (False, "auth rejected HTTP 401"))
+        self.assertTrue(keepalive.token_rejected(self.cfg))
+
+    test_a_slow_holder_inside_the_window_is_left_alone = None
+    test_the_holder_is_gone_before_any_pass_can_take_the_lock = None
+    test_after_the_stop_the_next_pass_answers_the_in_flight_task_exactly_once = None
+    test_without_hook_fetch_a_wedged_holder_is_replaced = None
 
 
 def read_until(stream, marker, lines=50):

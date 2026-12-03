@@ -8,9 +8,10 @@ a live bridge for this agent (this install or another) makes it stand down, and 
 while it runs waits for it to let go. The hook script itself is unchanged.
 
 A bridge counts as serving only by a recent successful poll of its own, not by its process. One
-that holds the lock without that is reported as wedged and is still not preempted: its lock
-heartbeat runs off its poll loop, so it may be mid-poll, and taking the lock from under it would
-put two pollers on one in-flight set.
+that holds the lock without that is wedged, and the hook still never takes its lock: its heartbeat
+runs off its poll loop, so it may be mid-poll. The keepawake stops a holder with no good poll for
+keepalive.WEDGED_AFTER_S and proves it gone; the next hook pass then takes over. A refused token
+is not retried every pass: only once the token file changes, or hourly (keepalive.token_retry_due).
 """
 from __future__ import annotations
 
@@ -30,8 +31,8 @@ STAND_DOWN_EXIT = 75
 # A healthy bridge's long poll is answered every ~35 s; two missed answers is not serving.
 POLL_FRESH_S = 90.0
 NONE, SERVING, WEDGED = "none", "serving", "wedged"
-OFF, RAN, STOOD_DOWN, TIMED_OUT, FAILED, MISSING = (
-    "off", "ran", "stood_down", "timed_out", "failed", "missing")
+OFF, RAN, STOOD_DOWN, TIMED_OUT, FAILED, MISSING, TOKEN_REJECTED = (
+    "off", "ran", "stood_down", "timed_out", "failed", "missing", "token_rejected")
 
 
 def enabled(cfg: dict) -> bool:
@@ -67,6 +68,8 @@ def fetch(cfg: dict, budget_s: float = FETCH_BUDGET_S, hard_s: float = FETCH_HAR
     if holder != NONE:
         return holder
     from . import cli, keepalive
+    if not keepalive.token_retry_due(cfg, time.time()):
+        return TOKEN_REJECTED
     exe = cli._find_console_script(cli.SPARROW_COMMAND)
     if not exe:
         return MISSING

@@ -11950,17 +11950,13 @@ def _hook_pass_declares() -> dict:
 
 
 def _hook_pass_holds() -> bool:
-    """A live one-pass fetch holds this workspace's poller lock or this agent's identity lock."""
+    """A live one-pass fetch of this install holds its workspace poller lock."""
     try:
-        holders = [workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)]
-        name = identity_lock.role(_reenroll_identity(), URL)
-        if name:
-            holders.append(workspace_lock.read_holder(name, identity_lock.place()))
+        h = workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)
     except Exception:  # noqa: BLE001 — unreadable: decided by the acquire, as before
         return False
-    return any(h and h.get(HOOK_PASS_DECLARE) is True and workspace_lock.lease_is_live(h, _LOCK_STALE_S)
-               and not workspace_lock._holder_is_dead(h, workspace_lock._host_label())
-               for h in holders)
+    return bool(h and h.get(HOOK_PASS_DECLARE) is True and workspace_lock.lease_is_live(h, _LOCK_STALE_S)
+                and not workspace_lock._holder_is_dead(h, workspace_lock._host_label()))
 
 
 def _await_hook_pass(wait_s: float = HOOK_PASS_WAIT_S) -> None:
@@ -12009,7 +12005,8 @@ def _serve_once(budget_s: float) -> int:
     except urllib.error.HTTPError as e:
         rc = 1
         _log(f"hook pass: poll HTTP {e.code}")
-        _emit_gateway_status(False, error=f"HTTP {e.code}")
+        # The loop's wording, so Hatch's health reads a refused token, not a network failure.
+        _emit_gateway_status(False, error=f"auth rejected HTTP {e.code}" if e.code in (401, 403) else f"HTTP {e.code}")
     except (_PollAnomaly, *_NETWORK_ERRORS) as e:
         rc = 1
         _log(f"hook pass: poll failed ({diagnostics.describe(e)})")
