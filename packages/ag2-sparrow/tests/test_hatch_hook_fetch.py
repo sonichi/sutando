@@ -142,8 +142,8 @@ class Bounds(unittest.TestCase):
             return {"ok": True}
         self.m._req = slow
         start = time.monotonic()
-        self.assertEqual(self.m._serve_once(3), 0)
-        self.assertLess(time.monotonic() - start, 3.5)
+        self.assertEqual(self.m._serve_once(4), 0)
+        self.assertLess(time.monotonic() - start, 4.5)
 
     def test_a_relay_that_is_down_ends_at_once_with_an_error_code(self):
         def down(*a, **k):
@@ -654,6 +654,128 @@ class TokenRejected(Wedged):
     test_the_holder_is_gone_before_any_pass_can_take_the_lock = None
     test_after_the_stop_the_next_pass_answers_the_in_flight_task_exactly_once = None
     test_without_hook_fetch_a_wedged_holder_is_replaced = None
+
+
+class Edges(unittest.TestCase):
+    """The non-happy paths of the pass, the outbound cycle and the hook's fetch."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.m = load_bridge(self.base)
+        self.logs = []
+        self.m._log = self.logs.append
+
+    def test_each_outbound_step_is_isolated(self):
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        with mock.patch.multiple(self.m, _post_ready_results=boom, _post_proactive=boom,
+                                 _project_hitl=boom, _retry_pending_acks=boom):
+            self.m._outbound_cycle(set(), {})
+        self.assertEqual(sum("(isolated)" in line for line in self.logs), 4, self.logs)
+
+    def test_the_worker_loop_runs_the_cycle(self):
+        ran = []
+
+        def cycle(inflight, first_seen):
+            ran.append(1)
+            self.m._OUTBOUND_STOP.set()
+        self.addCleanup(self.m._OUTBOUND_STOP.clear)
+        self.m._OUTBOUND_WAKE.set()
+        with mock.patch.object(self.m, "_outbound_cycle", cycle):
+            self.m._outbound_worker(set())
+        self.assertEqual(ran, [1])
+
+    def test_outbound_still_sending_at_the_deadline_is_left_to_the_next_pass(self):
+        with mock.patch.object(self.m, "_outbound_cycle", lambda *a: time.sleep(0.5)):
+            self.m._outbound_once(set(), time.monotonic() + 0.05)
+        self.assertTrue(any("next pass resumes it" in line for line in self.logs), self.logs)
+
+    def test_an_unexpected_error_ends_the_pass_with_1_and_an_ack_first_task_is_taken(self):
+        self.m._req = FakeRelay([dict(served(), ack_first=True)])
+        with mock.patch.object(self.m, "_take_ack_first", return_value=True) as first:
+            self.assertEqual(self.m._serve_once(5), 0)
+        first.assert_called_once()
+        with mock.patch.object(self.m, "_receive_round", side_effect=RuntimeError("bad")):
+            self.assertEqual(self.m._serve_once(5), 1)
+        self.assertTrue(any("unexpected" in line for line in self.logs), self.logs)
+
+    def test_a_ledger_it_cannot_own_is_said(self):
+        self.m._req = FakeRelay()
+        with mock.patch.object(self.m, "_ATTEMPTS", mock.Mock(take_ownership=lambda: False)):
+            self.m._serve_once(4)
+        self.assertTrue(any("ownership not taken" in line for line in self.logs), self.logs)
+
+    def test_main_in_once_mode_runs_one_pass_after_taking_the_locks(self):
+        self.m._req = FakeRelay([served()])
+        self.addCleanup(self.m._release_singleton)
+        self.assertIsNone(self.m.main())
+        self.assertTrue((self.base / "tasks" / f"{TID}.txt").is_file())
+
+    def test_a_starting_bridge_waits_for_a_live_pass_then_goes_on(self):
+        loop = load_bridge(self.base, once="")
+        loop._log = self.logs.append
+        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        locks = self.base / "state" / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        (locks / f"{loop._LOCK_ROLE}.lock").write_text(json.dumps(
+            {"role": loop._LOCK_ROLE, "pid": holder.pid, "host": workspace_lock._host_label(),
+             "workspace": str(self.base), "acquired_at": now, "heartbeat_at": now,
+             "schema_version": workspace_lock.SCHEMA_VERSION, loop.HOOK_PASS_DECLARE: True}))
+        self.assertTrue(loop._hook_pass_holds())
+        start = time.monotonic()
+        loop._await_hook_pass(0.5)
+        self.assertGreaterEqual(time.monotonic() - start, 0.5)
+        self.assertTrue(any("waiting for it" in line for line in self.logs))
+        with mock.patch.object(workspace_lock, "read_holder", side_effect=OSError("unreadable")):
+            self.assertFalse(loop._hook_pass_holds())
+        once = load_bridge(self.base)
+        start = time.monotonic()
+        once._await_hook_pass(5)                 # a pass never waits on another
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_the_hooks_fetch_reports_a_missing_or_unrunnable_sparrow_and_never_raises(self):
+        cfg = {"HOOK_FETCH": "1", "STATE_DIR": str(self.base / "state"), "AGENT_MXID": ha.AGENT}
+        with mock.patch.object(hatch_cli, "_find_console_script", return_value=""):
+            self.assertEqual(hook_fetch.fetch(cfg), hook_fetch.MISSING)
+
+        def cannot(*a, **k):
+            raise OSError("exec format error")
+        with mock.patch.object(hatch_cli, "_find_console_script", return_value="/x/ag2-sparrow"):
+            self.assertEqual(hook_fetch.fetch(cfg, run=cannot), hook_fetch.FAILED)
+            self.assertEqual(hook_fetch.fetch(cfg, run=lambda argv, **k: subprocess.CompletedProcess(argv, 2)),
+                             hook_fetch.FAILED)
+        with mock.patch.object(hook_fetch, "fetch", side_effect=RuntimeError("bug")):
+            self.assertEqual(hook_fetch.maybe_fetch(), hook_fetch.FAILED)
+
+    def test_install_parses_the_hook_fetch_option(self):
+        seen = {}
+        with mock.patch.object(hatch_cli, "install", lambda args: seen.update(v=args.hook_fetch) or 0):
+            for argv, want in ((["--hook-fetch"], True), (["--no-hook-fetch"], False), ([], None)):
+                hatch_cli.main(["install", "--mxid", ha.AGENT, *argv])
+                self.assertIs(seen["v"], want)
+
+    def test_keepawake_edges(self):
+        cfg = {"STATE_DIR": str(self.base / "state"), "GATEWAY_INSTANCE": "", "AGENT_MXID": ha.AGENT,
+               "HOOK_FETCH": "1", "CRON_DIR": str(self.base / "cron")}
+        self.assertEqual(keepalive.listener_label(cfg, time.time(), False), "down")
+        with mock.patch.object(hatch_cli, "_find_console_script", return_value=""):
+            self.assertFalse(keepalive._spawn_sparrow(cfg)[0])
+        with mock.patch.object(keepalive, "quiesce_sparrow", return_value=(False, "refused", None)):
+            self.assertEqual(keepalive._stop_wedged(cfg, 4242), (0, 1, keepalive.LISTENER_WEDGED))
+        with mock.patch.object(keepalive, "quiesce_sparrow", return_value=(True, "stopped", "detached")), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(False, "no exe")):
+            self.assertEqual(keepalive._stop_wedged(dict(cfg, HOOK_FETCH="0"), 4242),
+                             (0, 1, keepalive.LISTENER_WEDGED))
+        cron = Path(cfg["CRON_DIR"])
+        cron.mkdir(parents=True)
+        (cron / f"{keepalive.TASK}.md").write_text("x")
+        with mock.patch.object(keepalive, "wedged_holder", return_value=4242):
+            row = keepalive.health_row(cfg, self.base / "log", time.time())
+        self.assertEqual(row["reason"], keepalive.LISTENER_WEDGED)
 
 
 def read_until(stream, marker, lines=50):
