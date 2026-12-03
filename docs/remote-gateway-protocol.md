@@ -143,6 +143,23 @@ the inviter in `user_id` (its `access_tier` is the inviter's) and has no
 `event_type` keeps today's task: the self-describing body still reads as a
 system event.
 
+**`replaces_event_id` (an edited message).** When a sender edits a message whose
+task this agent already took, the broker serves the edit as a second task: its
+own id, the edited text, `source_message_id` still the original message, and
+`replaces_event_id` naming that original. The gateway writes it as the trusted
+pre-body header `edit_of: <original event id>` (dropped unless it is one event
+id) and adds one prose line under the headers: this is an edit of a message the
+agent was already given; if it has answered the earlier version it replies only
+to what the edit changes, or with `[no-send]` when nothing material changed,
+and otherwise it answers this version. The line is the same for every runtime
+and tier and says nothing about the earlier task's state. The broker's `edit_ts`
+(the edit's time in ms, which orders two edits of one message) is written beside
+it as `edit_ts:`, a trusted pre-body header too. The bridge never closes or
+folds the earlier task: a real supersede needs an atomic claim and result check
+in the runtime, at dispatch or settlement, so an original and its edit that are
+both still queued can each be answered. A task without `replaces_event_id` is
+written as before.
+
 **`capabilities` (the poll's proof).** Every poll carries
 `&capabilities=voice-outcome-v1`, the voice-outcome contract the heartbeat also
 declares (below). One agent's credential may be used by more than one bridge, so
@@ -243,7 +260,12 @@ Claim/acknowledge a task so the server stops redelivering it.
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
 
-The client acks each task as it is accepted. A server with at-least-once
+The client acks each task as it is accepted. In a served batch, the tasks with no media and no
+media task ahead of them in their own conversation (`channel_id`) are written first and then
+acked; the rest are then written and acked one at a time in their served order. A media download
+therefore holds no other conversation, while a conversation's own messages keep their order. Acks are posted within 10 s of the poll's answer, intake-gated tasks included (they are all written first, then acked under the same deadline); one that raises, or would
+start later, never stops a write: it is logged as deferred and stays on the pending-ack ledger
+for its retry. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
 will not re-queue a task it already claimed or archived.
 
@@ -406,6 +428,60 @@ the broker times freshness by when it received the heartbeat. A change in the ro
 sends the heartbeat at once, without waiting for the interval. A gateway with no
 Sutando checkout around it sends neither field.
 
+On the core's own lanes (not a pool worker's) the row also carries `recovery`, the core's
+recovery record, with the `core_recovery.v1` capability: what a remote client needs to show
+the state and offer the fix (see [Core recovery record](core-recovery-record.md); literal
+bodies in `contracts/core_recovery.v1/`). The adapter injects its reader, so a standalone
+Sparrow sends no such block. A missing, stale, malformed or oversized (over 4096 bytes)
+record is omitted, and the broker keeps its last value. A change in the record sends the
+heartbeat at once. A broker that answers `400` or `422` to a beat carrying the block gets the
+same beat again without it at once, and beats without it for the next hour.
+
+On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
+`runtime_profile.v1` capability: the core's model, the models it can switch to, its plan's
+name and, as `identity`, the email and organisation of the account it is signed in to (a Claude
+core only: a Codex core's sign-in file is a cache that can outlive a refused session, so it sends
+none; the key is absent when neither is known; the broker serves it only to the
+agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
+limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
+`src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
+CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow sends none. A
+pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
+model and folder its current run was launched on (the seat's launch record, which the pool writes
+at each start), no switch options, and the plan and `identity` of that folder while it is still
+signed in to the account the worker's quota is read for; on the core's folder those are the core's
+and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+core's model list and session; one on its own account sends the alias by its family alone
+(`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
+model (started before models were recorded) sends the core's plan and identity, marked shared,
+with `model: null`, unless the core runs another runtime; one on its own account sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+workers report their own model, and a core whose model is unknown sends no block at all. A
+Codex core's model counts only when its picker was read during the launch `core-runtime.json`
+records. A model alias with no row in the runtime's list is given its version by the quota
+record's last request model, and only when that record is the signed-in account's: a proxy record
+by its `acct_` label, a status line record by its login digest. The proxy stamps each reading and
+each rejection with the `acct_` label of the credential its request was sent with, and only when
+it took that credential from its config dir's own keychain item with the dir's account unchanged
+across the pick; a passed-through credential is unbound, and a rejection counts only for a record
+of its own account. The recovery state and the limit hold act on a proxy record only when it is
+labeled with the core's signed-in account (with that account unknown, only an unlabeled record,
+as before), and a hold set while the account was unread does not bind an account read since. A
+switch option is a row the recovery card
+itself offers (`recovery_actions.switch_offer`, the held model avoided), its `token` the runtime
+list's opaque row key that the card's `switch_model:<token>` click names; its name comes from the
+model the row runs, and the plan name must be a few plain words. `plan.account` is `acct_` and six
+hex digits of the signed-in account's digest, never a name or address. Between beats the block is
+re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
+exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
+a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
+only if that beat is refused too are `health.recovery` and `health.quota` dropped.
+
+`health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
+the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
+the core's when the worker shares the core's Claude folder, else the account its current run was
+launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
+block and no capability.
+
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
 - **Ack** adds `worker_id` (one lease-holder id per install, `state/relay-lease-worker-id`) and
@@ -432,7 +508,7 @@ Sutando checkout around it sends neither field.
   also stops the core. A stop names the local run it is for, so it never stops a later run. The other
   two, from a beat or an ack, withdraw the task file if the core has not
   taken it up (no turn row newer than the file), and otherwise stop the core; the log names the
-  broker's `reason` when it sends one. `task_cancelled` is a **cooperative Stop**: the core gets one
+  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. `task_cancelled` is a **cooperative Stop**: the core gets one
   `CANCEL_INSTRUCTION` task (`source: relay-control`, whose result is retired locally and never
   posted), and nothing is fenced. Once the core has handled that control task, a result it wrote
   for the task is posted normally and no cancel-ack is sent; with no result, or one with nothing to
@@ -728,24 +804,35 @@ Instead of raw bytes, a gateway may hand the task body a media marker:
 
 The client resolves it locally: downloads the bytes (default 25 MB cap) and
 rewrites the marker to `[File attached: <local path>]` (`[Photo attached: …]`
-for `kind=m.image`) — the same inbound convention the other bridges use. Any
-failure leaves the marker untouched.
+for `kind=m.image`) — the same inbound convention the other bridges use. Every
+marker in the body is resolved, up to 10 attempts per task (a failed fetch counts);
+any failure leaves that marker untouched.
 
-Config: `REMOTE_MEDIA_MARKER` (tag, default `remote-media`),
+A marker inside the broker's quoted reply-context record is the replied-to
+message's media; only the record's `body` is scanned, never its other fields or the
+room-metadata block. It is fetched the same way (same cap, routing and directory) and
+rewritten in place, JSON-escaped so the record stays well-formed quoted data, to
+`[Photo attached (from replied-to message): <local path>]` (`[File attached (from
+replied-to message): …]` otherwise). Its file is listed in `attachments:` after the
+message's own, so every adapter and the core get the bytes, not just the file name.
+For that, the broker must quote a media message's marker in the reply-context
+`body`, not only its file name.
+
+Config: `REMOTE_MEDIA_MARKER` (tag; unset, both `remote-media` and AG2 Space's `ag2space-media` are resolved),
 `REMOTE_MEDIA_HS_TOKEN` + `REMOTE_MEDIA_HS_ORIGIN` (homeserver bearer and the
 exact origin it may be sent to), `REMOTE_MEDIA_DIR`, `REMOTE_MEDIA_MAX_BYTES`.
 
-Credential routing is by parsed exact origin, never string matching:
+Only two kinds of URL are fetched, matched on the raw URL (no `.`/`..` segment or
+percent-encoding passes, no userinfo or fragment), each with its own bearer:
 
-- gateway bearer → only when the URL's scheme/host/port equal the gateway's
-  AND the path sits at/under the gateway base path with a `/` boundary;
-- homeserver bearer → only for `/_matrix/` paths on exactly
-  `REMOTE_MEDIA_HS_ORIGIN` (legacy media routes are upgraded to the MSC3916
-  authenticated route first); unset origin ⇒ Matrix media is never credentialed;
-- anything else → fetched with no credentials.
+- gateway bearer → `<gateway base>/v1/media/<server>/<id>` on exactly the
+  gateway's scheme/host/port, with at most a `room_id` query parameter;
+- homeserver bearer → `/_matrix/client/v1/media/(download|thumbnail)/<server>/<id>`
+  (or the legacy `/_matrix/media/(r0|v3)/download/…`, upgraded to the MSC3916
+  route) on exactly `REMOTE_MEDIA_HS_ORIGIN`; unset ⇒ never fetched;
+- anything else → never fetched; the marker is left untouched.
 
-Authenticated fetches refuse redirects (a 3xx is a failure), so a
-gateway-controlled URL can never bounce a bearer to another host.
+No media fetch follows a redirect (a 3xx is a failure).
 
 The local `room_ops.py fetch` fallback accepts `mxc://server/id` with an
 explicit `--room`, or a media link under the selected gateway's

@@ -6,6 +6,7 @@
  * bodhi 0.4.5 does not export its own pipeline, so this is a minimal one with the same contract.
  */
 import type { ConversationItem, VoiceSessionConfig } from 'bodhi-realtime-agent';
+import type { VoiceSessionOrigin } from './task-bridge.js';
 
 type Pipeline = NonNullable<VoiceSessionConfig['postSessionPipeline']>;
 type DispatchInput = Parameters<Pipeline['dispatch']>[0];
@@ -22,6 +23,8 @@ export interface EndedSession {
 	turnCount: number;
 	toolCallCount: number;
 	items: readonly ConversationItem[];
+	/** Where the call was docked when it ended; null or absent for none. */
+	origin?: VoiceSessionOrigin | null;
 }
 
 /** Longest transcript a session-end task carries; the start is cut, the end kept. */
@@ -32,17 +35,26 @@ export function worthATask(s: EndedSession): boolean {
 	return s.items.some((i) => i.role === 'user' && !!i.content?.trim() && !i.content.startsWith('[System:'));
 }
 
-/** The task body: the facts of the session, then its spoken lines. */
-export function sessionEndTask(s: EndedSession): { summary: string; transcript: string } {
+/** What the core is asked to do with an ended call, unless the host sets its own. */
+export const DEFAULT_CALL_END_INSTRUCTION =
+	`If the user asked for, or agreed to, something that was not finished on the call (a follow-up: something to look up, ` +
+	`send, write, remind them of, or do later), do it now, or schedule it if it has a time, and reply with what you did. ` +
+	`Keep any durable fact from the call (a preference, a commitment, a follow-up) in memory. ` +
+	`If the call leaves nothing to do, answer with [no-send].`;
+
+/** The host's end-of-call instruction (SUTANDO_VOICE_CALL_END_INSTRUCTION), or the default when unset or blank. */
+export function callEndInstruction(env: NodeJS.ProcessEnv = process.env): string {
+	return env.SUTANDO_VOICE_CALL_END_INSTRUCTION?.trim() || DEFAULT_CALL_END_INSTRUCTION;
+}
+
+/** The task body: the facts of the session, the instruction, then its spoken lines. */
+export function sessionEndTask(s: EndedSession, instruction: string = DEFAULT_CALL_END_INSTRUCTION): { summary: string; transcript: string } {
 	const mins = Math.round(s.durationMs / 60_000);
 	const summary =
 		`VOICE_SESSION_ENDED: the voice session ${s.sessionId} ended (${s.reason}). ` +
 		`${new Date(s.startedAt).toISOString()} to ${new Date(s.endedAt).toISOString()}, about ${mins} min, ` +
 		`${s.turnCount} turns, ${s.toolCallCount} tool calls. Read the spoken lines below. ` +
-		`If the user asked for, or agreed to, something that was not finished on the call (a follow-up: something to look up, ` +
-		`send, write, remind them of, or do later), do it now, or schedule it if it has a time, and reply with what you did. ` +
-		`Keep any durable fact from the call (a preference, a commitment, a follow-up) in memory. ` +
-		`If the call leaves nothing to do, answer with [no-send].`;
+		instruction;
 	let transcript = s.items
 		.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim())
 		.map((i) => `${i.role}: ${i.content.replace(/\s+/g, ' ').trim()}`)
@@ -111,6 +123,8 @@ export function createCallEndReporter(opts: {
 	sessionId: string;
 	items: () => readonly ConversationItem[];
 	onEnded: (s: EndedSession) => Promise<void> | void;
+	/** The docked origin now; read while the client is attached, since a disconnect releases it. */
+	origin?: () => VoiceSessionOrigin | null;
 	graceMs?: number;
 	now?: () => number;
 	log?: (m: string) => void;
@@ -122,6 +136,8 @@ export function createCallEndReporter(opts: {
 	// The call's items, kept as they come: a goodbye clears the live conversation before the hang-up.
 	let kept: ConversationItem[] = [];
 	let seen = new WeakSet<object>();
+	let origin: VoiceSessionOrigin | null = null;
+	const noteOrigin = () => { if (callStart !== null && opts.origin) origin = opts.origin(); };
 	const collect = (all: readonly ConversationItem[]) => {
 		if (callStart === null) return;
 		for (const i of all) if (i.timestamp >= callStart && !seen.has(i)) { seen.add(i); kept.push(i); }
@@ -131,7 +147,9 @@ export function createCallEndReporter(opts: {
 		collect(all);
 		const start = callStart;
 		const items = kept.sort((a, b) => a.timestamp - b.timestamp);
+		const where = origin;
 		callStart = null;
+		origin = null;
 		kept = [];
 		seen = new WeakSet();
 		const ended: EndedSession = {
@@ -139,6 +157,7 @@ export function createCallEndReporter(opts: {
 			turnCount: items.filter((i) => i.role === 'user').length,
 			toolCallCount: items.filter((i) => i.role === 'tool_call').length,
 			items,
+			origin: where,
 		};
 		if (!worthATask(ended)) return;
 		log(`[SessionEnd] call ended (${reason}); telling the core`);
@@ -149,12 +168,16 @@ export function createCallEndReporter(opts: {
 		/** After each turn, and right before the live conversation is cleared. */
 		collect(): void {
 			collect(opts.items());
+			if (!timer) noteOrigin();
 		},
 		clientConnected(): void {
 			if (timer) { clearTimeout(timer); timer = null; }
 			callStart ??= now();
+			noteOrigin();
 		},
+		/** Call before the host releases the client's origin. */
 		clientDisconnected(): void {
+			if (!timer) noteOrigin();
 			if (timer) clearTimeout(timer);
 			timer = setTimeout(() => {
 				timer = null;
@@ -164,7 +187,7 @@ export function createCallEndReporter(opts: {
 		},
 		/** For bodhi's postSessionPipeline: at shutdown, a call still in progress is reported. */
 		pipeline: createSessionEndPipeline(async (closing) => {
-			if (timer) { clearTimeout(timer); timer = null; }
+			if (timer) { clearTimeout(timer); timer = null; } else noteOrigin();
 			await report(closing.reason, closing.items);
 		}, log),
 	};
