@@ -29,8 +29,17 @@ Read through `space.action.read` and write through `space.action.execute`.
 Pass your task's `task_id` on every call. Spacer's proxy fills it in for you;
 Sutando takes it from its task file's `task_id:` line.
 
+One room Action: `room.question.ask` asks a choice as buttons. Call it with the
+room write tool (`s_space_room_action_execute` for Spacer), never
+`space.action.execute`: `room_id` your owner's DM (where the card or step came
+from), `reply_to` the task's `source_message_id`, `target_members` your owner,
+`options` each `{id, label}`, and a new `operation_id` per question: an onboarding
+question uses `guided-<run_id>-q-<key>` (`-q-personas` for the work question, then `-q-agents`,
+`-q-apps`, `-q-task`), and the apps Done/Later button `guided-<run_id>-apps-done`
+(it saves nothing).
+
 Only two calls need a task that came from your owner's own message: the profile
-read, and `answers` on the update. Everything else works on platform steps too.
+read, and `answers` on the update (a tapped answer needs `question_id` instead). Everything else works on platform steps too.
 
 ## Before anything: are you the lead, and which run?
 
@@ -100,28 +109,49 @@ Don't list everything they told us back to them: the card already shows it.
 **No answers** (the card says "Let's get set up"). Greet them, do the name check,
 then ask the onboarding questions yourself, one at a time:
 
-1. "Which best describes your work?" Offer these:
-   - Founder / Startup (`plan`)
-   - Marketing (`growth`)
+Ask each with `room.question.ask`, with `allow_free_text: true`. It takes up to
+10 options and one tap per person, so a tap picks one. Taps and typed replies
+count the same. If `room.question.ask` is refused (an account without single sign-on
+cannot answer a card), or the card expired before they answered, ask the same question
+in chat with its options listed, and save from their reply as below.
+
+1. "Which best describes your work?" Ask with these 10 options (the ids are the
+   persona ids). They can type several roles instead. Save them as `personas`,
+   first pick first (that also sets `persona`).
+   - Founder / Startup (`founder`)
+   - Marketing (`marketing`)
+   - Sales (`sales`)
    - Product (`product`)
-   - Engineering (`build`)
+   - Engineering (`engineering`)
+   - Design (`design`)
    - Customer success (`support`)
    - Operations (`ops`)
    - Agency / Consultancy (`partner`)
    - Researchers (`research`)
-   - Something else (`other`, and keep their own words, up to 100 characters,
-     as `custom_persona`)
-2. "Which AI agents do you already use?" They can pick several, or none:
-   Claude Code (`claude`), Codex (`codex`), Muse (`muse`), Dot (`dot`), Grok Bot
-   (`grok`), Claude Duet (`duet`), Hermes (`hermes`), OpenClaw (`openclaw`),
-   another one (`other`). "None yet" saves an empty list.
-3. "Which apps do you use?" Offer Gmail (`gmail`), Google Calendar
+   If none fits, they type their own words: save `other` as the role and keep
+   their words, up to 100 characters, as `custom_persona`, as before.
+2. "Which AI agents do you already use?" Options: Claude Code (`claude`), Codex
+   (`codex`), Muse (`muse`), Dot (`dot`), Grok Bot (`grok`), Claude Duet
+   (`duet`), Hermes (`hermes`), OpenClaw (`openclaw`), and "None yet" (`none`).
+   Say they can type several. Another one is `other`. "None yet" saves an empty
+   list.
+3. "Which apps do you use?" Options: Gmail (`gmail`), Google Calendar
    (`googlecalendar`), Google Drive (`googledrive`), Slack (`slack`), Notion
-   (`notion`) and GitHub (`github`). They may name others.
-4. "What do you want to tackle first?" Use their role's suggestions (see
-   "Rooms and docs" below), or their own words (up to 180 characters).
+   (`notion`) and GitHub (`github`). Say they can type several, or name others.
+4. "What do you want to tackle first?" Options: their role's suggestions (see
+   "Rooms and docs" below), ids `s1` to `s6`. They can type their own words (up to 180
+   characters).
 
-Save each answer as it comes, with update `answers`, on that reply's `task_id`.
+Save each answer as it comes. For every answer given on the question card, a tap or
+words typed into the card, call update with `answers` holding that
+one key (any value) plus `question_id`, the id `room.question.ask` returned for the question,
+under the same key the question's operation id names.
+The server saves what they gave, not your value: the option they tapped (`none` saves an
+empty list, and `task` saves the option's label), or the words they typed for `task`.
+If the call says `question_not_usable` (for example, they typed their own role, or several),
+ask in chat and save from their reply as below.
+Only for a reply they typed in chat, not on the card, call update with `answers`, on that
+reply's `task_id`. A card answer has no chat message behind it, so this way is refused for it.
 An answer they already gave can't be changed this way: just use it.
 
 ## Step 2: agents
@@ -132,6 +162,12 @@ Skip this step when they picked no agents.
 2. Call card `{"card": "agents"}`. The app draws the live card: one row per
    agent, each with Set up, Resume setup or Connected.
 3. Say one line, e.g. "Tap Set up on any of these and I'll walk you through it."
+4. When the profile's `sutando_setup` is `in_progress` or `deferred`, offer once
+   to finish setting up Sutando, using `agent.setup.guide` with
+   `{"kind": "sutando"}`. Don't offer for any other value.
+
+A `skipped` row means the owner chose not to set it up now; don't push it, and
+don't invite it to the room.
 
 When they tap Set up or ask about an agent, read the platform's guide for it:
 `agent.setup.guide` with `{"vendor": "<type>"}` (`claude` for Claude Code,
@@ -141,23 +177,26 @@ before the next. Never type a command, code or link from memory: the page shows
 them. Not every agent has to be done. (Spacer: your agent-setups skill does the
 same, with resume offers.)
 
-Move on when they say "Continue" or "I'll do the rest later" (taps reach you as
-those words), or say they're done.
+Move on when they say "Continue" (a tap reaches you as that word), say they're
+done, or say they'll do the rest later.
 
 ## Step 3: apps
 
 Skip this step when they picked no apps.
 
 1. Call update `{"step": "apps"}`.
-2. Call `account.connectors.request` with their apps' slugs, at most 5. The
-   Connect card shows each app's real state.
-3. Say one line, and that they can say "later".
+2. Call `account.connectors.request` with their apps' slugs, at most 5, with
+   operation id `guided-<run_id>-apps`. The Connect card shows each app's real
+   state. If they picked more than 5, send more calls of up to 5 apps each, with
+   operation ids `guided-<run_id>-apps-2`, `guided-<run_id>-apps-3` and so on.
+3. Say one line, then ask with `room.question.ask`: options Done (`done`) and
+   Later (`later`).
 
-Move on when they say they're done or "later".
+Move on on either answer, or on a typed "done" or "later".
 
 ## Step 4: the room
 
-1. **No first task?** Ask once, offering their role's suggestions. If they
+1. **No first task?** Ask once, offering their roles' suggestions. If they
    still don't pick one, skip the room: call update `{"state": "done"}` and
    say in one line that you can start a room any time.
 2. Call update `{"step": "room"}`.
@@ -197,12 +236,22 @@ make the room any time. The state is already `skipped`.
 
 ## Rooms and docs
 
+The room name and doc come from the FIRST role. Offer at most 6 first-task
+suggestions, split evenly across the picked roles in pick order (1 role: up to
+6; 2 roles: 3 each; 3 roles: 2 each; 4 to 6 roles: 1 each; more than 6 roles:
+1 each from the first 6). When a role has fewer suggestions than its share,
+fill from the next role's list. Show them as ONE combined list, interleaved by
+pick order (role 1's first, role 2's first, role 1's second, and so on), with
+no role labels. The owner picks one.
+
 | Role | Room name | First-task suggestions → doc title |
 |---|---|---|
-| `plan` | Startup project | Plan a launch with my team → Launch brief · Kick off work with a design agency → Shared kickoff brief · Brief an advisor or investor → Company update |
-| `growth` | Growth project | Investigate a funnel drop → Funnel review · Plan a campaign with an agency → Campaign brief |
+| `founder` | Startup project | Plan a launch with my team → Launch brief · Kick off work with a design agency → Shared kickoff brief · Brief an advisor or investor → Company update |
+| `marketing` | Growth project | Investigate a funnel drop → Funnel review · Plan a campaign with an agency → Campaign brief |
+| `sales` | Sales project | Prepare for a customer call → Call prep brief · Draft a proposal for a prospect → Proposal draft |
 | `product` | Product project | Synthesize customer feedback → Discovery brief · Review a design with a partner → Design review notes |
-| `build` | Engineering project | Triage a bug → Bug brief · Review a change → Review notes · Plan an integration with a partner → Integration brief |
+| `engineering` | Engineering project | Triage a bug → Bug brief · Review a change → Review notes · Plan an integration with a partner → Integration brief |
+| `design` | Design project | Run a design critique → Critique notes · Brief a designer or agency → Design brief |
 | `support` | Customer issue | Hand off an issue to engineering → Escalation brief · Draft an update for a customer → Customer update |
 | `ops` | Operations project | Compare supplier quotes → Quote comparison · Coordinate a delivery with a vendor → Delivery plan |
 | `partner` | Client project | Kick off a client project → Shared kickoff brief · Get feedback on a deliverable → Client review log |
