@@ -367,6 +367,22 @@ class Add(AddBase):
         self.assertIn("the replaced card was not updated (no lane)",
                       (self.ws / "logs" / "account-card.log").read_text())
 
+    def test_a_replacement_whose_card_cannot_be_shown_points_at_no_card(self):
+        self.add()
+        old_event, real = self.code_card()[1], acc._post
+
+        def post(ws, room, body, card, *a, **k):
+            return {"status": "failed", "why": "no lane"} if card.get("input") else real(ws, room, body, card, *a, **k)
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.add(source_message_id="$again")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "failed", acc.NOT_SHOWN_AGAIN), out)
+        self.assertIn("Tap Add account… to start again", out["say"])
+        notice = [c for c, call in zip(self.fake.cards(), self.fake.calls)
+                  if call[1].get("reply_to") == old_event]
+        self.assertEqual([c["text"] for c in notice], [claude_add.REPLACED])
+        self.assertNotIn("newer one", notice[0]["text"], "no newer card exists to point at")
+        self.left_nothing()
+
     def test_a_card_is_noted_only_for_the_sign_in_still_waiting(self):
         self.add()
         self.assertFalse(claude_add.remember_card(self.ws, "0" * 16, "$other"), "not the one waiting")

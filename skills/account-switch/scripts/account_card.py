@@ -1413,6 +1413,8 @@ SIGN_IN_TEXT = ("Open the sign-in page and sign in with the Claude account you w
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs the core: this app can't send a sign-in code encrypted."
 NOT_SHOWN = "I couldn't show the sign-in card, so I ended the sign-in. Nothing changed."
+NOT_SHOWN_AGAIN = ("I couldn't show the new sign-in card, so I ended that sign-in; the earlier one is ended too. "
+                   "Nothing changed. Tap Add account… to start again.")
 ALREADY_ENDED = "That sign-in already ended. Nothing changed in the core."
 
 
@@ -1479,7 +1481,8 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
         if not posted.get("event_id") or posted.get("why"):
             claude_add.end(ws, cdir, nonce, log)
             audit(ws, headers, "-", "failed", t, action="add_account")
-            return _emit({"status": "failed", "say": NOT_SHOWN, "why": posted.get("why", "")}, 1)
+            return _emit({"status": "failed", "say": NOT_SHOWN_AGAIN if old else NOT_SHOWN,
+                          "why": posted.get("why", "")}, 1)
         claude_add.remember_card(ws, nonce, posted["event_id"])
         try:
             start_add_watch(ws, room, nonce, posted["event_id"], popen)

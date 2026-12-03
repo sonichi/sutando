@@ -65,7 +65,8 @@ NOT_SUBSCRIPTION = ("That sign-in isn't a Claude subscription (claude.ai) accoun
 IN_USE = "That's the account the core is already on, so there's nothing to add. " + NOTHING
 EXPIRED = ("The sign-in wasn't finished within 10 minutes, so I ended it. " + NOTHING
            + " Tap Add account… to start again.")
-REPLACED = "Replaced by a newer Add account. This card takes no code; use the newer one."
+# Shown before the newer card is posted, so it names no card to use.
+REPLACED = "Replaced by a newer Add account, so this card takes no code."
 ENDED = "The sign-in ended before a code arrived, so I cleaned it up. " + NOTHING + " Tap Add account… to start again."
 
 
