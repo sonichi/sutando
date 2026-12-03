@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
 
@@ -1413,7 +1413,7 @@ class NoCryptographyImport(unittest.TestCase):
             "import ag2_sparrow.adapters.claude_code.account_card\n"
             "assert not any(m == 'cryptography' or m.startswith('cryptography.') for m in sys.modules)\n"
             "print('ok')\n")
-        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        env = hermetic_env(PYTHONPATH=str(Path(__file__).resolve().parents[1]))
         done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr[-2000:])
 
