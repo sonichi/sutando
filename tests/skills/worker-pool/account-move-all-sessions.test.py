@@ -84,6 +84,9 @@ ACCOUNTS = {"A": ("uuid-aaaa-1111", "first@example.test"), "B": ("uuid-bbbb-2222
 # Parked on the wait banner, its composer empty (the form the CLI shows when set to continue by itself).
 BANNER = ("❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
           f"{RULE}❯ \n{RULE}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n{FOOTER}")
+# The limit menu closed with Escape: the limit line above an empty prompt.
+AFTER_MENU = ("❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
+              f"{RULE}❯ \n{RULE}{FOOTER}")
 # The same seat once its session saw the sign-in change: the automatic continue is stopped.
 LOGIN_STOPPED = (f"{DONE}  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n"
                  f"{RULE}❯ \n{RULE}{FOOTER}")
@@ -121,6 +124,11 @@ class Pool(unittest.TestCase):
         self.socket = str(self.ws / "tmux.sock")
         self.alive, self.panes, self.kills, self.spawned, self.dispatched = set(), {}, [], [], []
         self.sent, self.printed, self.typed, self.send_code = [], "", [], None
+        # Escapes sent to a pane, and what an Escape on the limit menu leaves there (None: it did not land).
+        self.escapes, self.after_escape = [], AFTER_MENU
+        settle = patch.object(pam, "MENU_SETTLE_S", 0.0)
+        settle.start()
+        self.addCleanup(settle.stop)
         # How each seat's launcher hosted its task watcher (its tmux env), and who holds its inbox.
         self.watch_mod, self.holders = {}, {}
         for w, rt in self.WORKERS.items():
@@ -167,6 +175,11 @@ class Pool(unittest.TestCase):
                     gate.limit_holds(pane, gate.CLAUDE) or gate.stopped_by_sign_in(pane, gate.CLAUDE)) else 8
             return subprocess.CompletedProcess(argv, code, "", "")
         name = argv[argv.index("-t") + 1].lstrip("=").split(":")[0] if "-t" in argv else ""
+        if argv[:1] == ["bash"] and argv[1].endswith("tmux-pane-keys.sh"):
+            self.escapes.append((name, tuple(argv[argv.index("--") + 1:])))
+            if self.after_escape is not None and self.panes.get(name) == MENU:
+                self.panes[name] = self.after_escape
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.panes.get(name, "") if name in self.alive else "", "")
         if "has-session" in argv:
@@ -877,6 +890,16 @@ class Adoption(Pool):
         self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "already")
         self.assertEqual(len(self.continues()), 2)
 
+    def test_a_worker_on_the_limit_menu_follows_the_switch(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.continues()), 1, "the menu closed, then one continue")
+        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
+        self.assertNotIn("usage-limit menu", self.card().message)
+        self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "already")
+
     def test_a_banner_long_after_the_switch_is_not_its_doing(self):
         self.sign_in("B")
         self.cycle()  # seen; nobody parked
@@ -1035,20 +1058,46 @@ class AdoptionEdges(Pool):
         self.send_code = None
         self.assertEqual(self.go()["result"], "sent")
 
-    def test_the_limit_menu_is_never_typed_into_and_the_card_says_how_to_unblock_it(self):
-        self.panes[self.session(W1)] = MENU
+    def test_the_limit_menu_is_closed_with_escape_and_never_typed_into(self):
         self.assertEqual(pam.stopped_at_limit(MENU), "menu")
         gate = sup.pane_gate
         self.assertFalse(gate.limit_holds(MENU, gate.CLAUDE) or gate.stopped_by_sign_in(MENU, gate.CLAUDE),
                          "the sender's own guard refuses this frame")
+        self.panes[self.session(W1)] = MENU
         self.sign_in("B")
-        self.cycle()
-        self.cycle()
+        self.assertEqual(self.go()["result"], "sent")
+        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
+        self.assertEqual([t[1] for t in self.typed], ["continue"], "typed only once the menu was gone")
+        self.assertEqual(self.go()["result"], "already")
+        self.assertEqual(len(self.escapes), 1)
+
+    def test_a_limit_menu_on_a_stale_switch_is_left_to_its_card(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        self.assertEqual(self.go(fresh=False)["result"], "menu")
+        self.assertEqual((self.escapes, self.typed), ([], []))
+        self.assertIn("usage-limit menu, which takes no typed continue",
+                      pam.line("Mars", pam.MENU))
+
+    def test_an_escape_that_does_not_land_types_nothing_and_is_tried_again(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        self.after_escape = None
+        self.assertEqual(self.go()["result"], "menu")
         self.assertEqual(self.typed, [])
-        self.assertIn("usage-limit menu, which takes no typed continue", self.row(W1))
-        self.assertIn("Choose an option on its usage-limit card", self.row(W1))
-        self.assertFalse(self.card().terminal)
-        self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "menu")
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "nothing was typed: the claim is given back")
+        self.after_escape = AFTER_MENU
+        self.assertEqual(self.go()["result"], "sent")
+        self.assertEqual(len(self.escapes), 2)
+
+    def test_a_menu_that_closes_onto_no_limit_is_never_typed_into(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        self.after_escape = IDLE
+        self.assertEqual(self.go()["result"], "unknown")
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.go()["result"], "already", "never escaped or typed into again")
+        self.assertEqual((len(self.escapes), self.typed), (1, []))
 
 
     def test_records_that_cannot_be_read(self):

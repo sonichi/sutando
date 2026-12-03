@@ -9,7 +9,9 @@ of their own are never touched.
 
 With no stored sign-in file, nothing is restarted. A worker parked at its usage limit has its automatic
 continue stopped by the change, so it is sent one "continue" through the pool's guarded sender, once per
-worker and account; an idle or busy worker uses the new account from its next request.
+worker and account; one on Claude Code's usage-limit menu, which takes no typed line, has the menu closed
+with Escape first (only within a fresh switch: the switch is the owner's answer to that limit). An idle or
+busy worker uses the new account from its next request.
 
 With that file in the folder, sessions keep the old sign-in, so the pass falls back to restarting: a
 worker on the old account moves (the pool's own `retry --account-move safe`, the same conversation
@@ -60,6 +62,8 @@ WAIT_REMIND_S = 30 * 60.0
 CARD_GIVE_UP_S = 24 * 3600.0
 FOLLOW_FOR_S, FOLLOW_EVERY_S = 45 * 60.0, 60.0
 LABEL_MAX = 40
+# How long the pane gets to redraw after the Escape that closes the limit menu.
+MENU_SETTLE_S = 1.0
 
 ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "unknown", "not-running", "failed"
 # Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
@@ -171,12 +175,27 @@ def continued_for(workspace, wid: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def close_limit_menu(socket, session: str, runner=subprocess.run, sleep=time.sleep) -> str:
+    """Send Escape to a pane on Claude Code's usage-limit menu (cancel: no option chosen) and read the
+    pane again: its stopped_at_limit afterwards. Escape is sent only while the menu shows, never to a
+    prompt, where a second one opens the CLI's rewind menu."""
+    import tmux_pane_keys
+    try:
+        runner(tmux_pane_keys.argv(socket, f"={session}:0", "Escape"), capture_output=True, text=True,
+               timeout=tmux_pane_keys.TIMEOUT_S)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass  # the pane read below says whether it landed
+    sleep(MENU_SETTLE_S)
+    return stopped_at_limit(capture(socket, session, runner))
+
+
 def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.run, now=None,
-                    fresh: bool = True) -> dict:
+                    fresh: bool = True, sleep=time.sleep) -> dict:
     """Type "continue" into worker `wid`'s pane, stopped at its usage limit, at most once for switch `key`
     (core_limit_hold.observe_switch), through the pool's guarded sender (refused on a typed draft; on the
     wait banner, also once the pane no longer waits on the limit). A banner alone counts only while the
-    switch is `fresh`; the CLI's stopped-continue line always; never into the limit menu ("menu").
+    switch is `fresh`; the CLI's stopped-continue line always. The limit menu takes no typed line: while
+    the switch is `fresh` it is closed with Escape first (close_limit_menu), else left ("menu").
     {"result": sent|unknown|already|menu|not-stopped|refused}: "unknown" (keys may have reached the pane)
     keeps its claim and is never typed again."""
     import core_limit_hold as clh
@@ -195,7 +214,7 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         how = stopped_at_limit(capture(socket, session, runner))
         if not how or (how == "limit" and not fresh):
             return {"result": "not-stopped"}
-        if how == "menu":
+        if how == "menu" and not fresh:
             return {"result": "menu"}
         before = continued_for(workspace, wid)
         try:  # claimed before the send, so a record that cannot be kept never lets it go twice
@@ -203,6 +222,21 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
                              workspace=Path(workspace))
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
+        if how == "menu":
+            how = close_limit_menu(socket, session, runner, sleep)
+            if how == "menu":  # Escape did not land: nothing was typed, so the next pass may try again
+                try:
+                    clh.write_status(name, before, workspace=Path(workspace))
+                except (OSError, ValueError):
+                    pass
+                return {"result": "menu"}
+            if not how:  # the menu closed but the pane is not stopped at its limit: never typed into
+                try:
+                    clh.write_status(name, {**continued_for(workspace, wid), "state": "unknown"},
+                                     workspace=Path(workspace))
+                except (OSError, ValueError):
+                    pass
+                return {"result": "unknown", "why": "the usage-limit menu closed but its limit did not show"}
         gate = sup.pane_gate
         try:
             sent = gate.deliver(CONTINUE_LINE, session, "claude", socket_path=str(socket), refuse_if_pending=True,
