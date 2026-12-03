@@ -74,6 +74,26 @@ check("guide-register-links-the-app-and-backfills",
       and "Backfill your own" in register)
 check("guide-verify-and-reply-name-the-app",
       "**It is registered as an app:**" in guide and "the app's link" in flat)
+
+# Several people at once: discrete events are rows, emit is a lossy stream, and identity comes
+# from the host. What the bridge does not do yet is marked planned, never promised.
+multi = " ".join(guide.split("### Several people at once", 1)[-1].split("\n## ", 1)[0].split())
+check("guide-multiplayer-events-are-rows-replayed",
+      "is a row" in multi and "replaying the rows" in multi and "`createRow`" in multi)
+check("guide-multiplayer-conditional-write-is-ifversion-where-available",
+      "`{ifVersion: version}`" in multi and "off by default" in multi
+      and '"version changed"' in multi and "fall back to the replay rule" in multi)
+check("guide-multiplayer-emit-only-for-presence-and-streams",
+      "`emit` is for presence and continuous streams only" in multi
+      and "Never send a move" in multi and "`info.missed`" in multi)
+check("guide-multiplayer-trusts-the-host-sender",
+      "Trust the `sender` argument, never an id inside `data`" in multi)
+check("guide-emit-row-gives-the-handler-shape",
+      "`fn(data, from, sender, info)`" in flat and "at most 15 a second" in flat)
+check("guide-no-hard-coded-link-and-planned-members-are-marked",
+      "a room link or a page link" in flat
+      and "*Planned:* `artifact.app.database` set however the page is opened" in flat
+      and "`artifact.app.link()`" in flat and flat.count("artifact.app.link()") == 1)
 # The hosted-MCP skill states the same rule: its inspect-first line excepts a Commons write.
 mcp = " ".join((_ROOT / "skills" / "ag2-space-mcp" / "SKILL.md").read_text(encoding="utf-8").split())
 check("mcp-skill-excepts-commons-writes-from-inspect-first",

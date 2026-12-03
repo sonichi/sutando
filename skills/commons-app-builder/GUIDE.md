@@ -67,15 +67,15 @@ the whole call.
 | `app` | `{id, name, database}` when the page is opened as an app. It is absent when the page is opened on its own. |
 | `db.list()` | Resolves to `[{id, name}]`. |
 | `db.read(db, {bodies?})` | Resolves to `{id, name, props: [{id, name, type, options?}], rows: [{id, cells, body?}]}`; it rejects on refusal. `cells` is keyed by property name: selects and statuses come back as option names, person and `created_by` cells as arrays of account ids. |
-| `db.write(db, row, prop, value)` | Resolves to `{ok}` or `{ok: false, reason}`. It never rejects. |
-| `db.createRow(db, {prop: value})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`. Every value must fit, or nothing is created. |
+| `db.write(db, row, prop, value, {ifVersion?})` | Resolves to `{ok}` or `{ok: false, reason}`. It never rejects. With `ifVersion`, see "Several people at once". |
+| `db.createRow(db, {prop: value}, {ifVersion?})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`. Every value must fit, or nothing is created. |
 | `db.onChange(db, fn, {bodies?})` | Calls `fn(snapshot)` with the same shape as `read` (`null` once the database is gone), with changes coalesced. Returns an unsubscribe function. |
 | `members()` | Resolves to the room's joined members, `[{id, name, avatar, kind}]` (at most 200). |
 | `personId(cell)` | Resolves to the `me.id`-style id of a joined member named in a person or `created_by` cell, else `null`. |
 | `state.get/keys/all/on(key \| "*", fn)` | Shared, persisted state that belongs to this page, not the room: JSON values up to 4,096 bytes, at most 500 keys, keys matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. `get` returns the cached value. |
 | `state.read(key)` / `state.set(key, value, options?)` / `state.delete(key, options?)` | Ask the host. `read` resolves to `{key, exists, revision, value}`; `set` and `delete` resolve once saved (see "Saving state"). |
 | `state.draft(key)` | The last `set` or `delete` of that key not yet acknowledged, `{key, value, deleted, operation_id, expected_revision?}`, or `undefined`. |
-| `emit(name, data)` / `on(name, fn)` | One-shot events, at most 20 a second. Only viewers online at that moment see them. |
+| `emit(name, data)` / `on(name, fn)` | One-shot events, at most 15 a second. Only viewers online at that moment see them, and one can be missed. `fn(data, from, sender, info)`: `sender` is `{id, name, kind, session}` as the host resolved it (`id` as `me.id`), `info` is `{missed, dropped, gap, ts}`. |
 | `pages.list()` / `pages.read(kind)` | Read-only access to the room's pages. |
 | `agent.list()` | Resolves to the viewer's own agents, `[{id, name, kind, userId?}]` (see "Asking an agent from an app"). |
 | `agent.sendTask({agentId, text, key, actionId?, row?})` | Asks one of the viewer's own agents, after the viewer confirms. Resolves to `{ok: true, eventId}` or `{ok: false, reason}`. |
@@ -154,8 +154,13 @@ board grouped by the status column if there is one.
 })();
 ```
 
-- **Await `ready`**, then find each database by `artifact.app.database` or its exact name.
-  Never hard-code a database id: the page must work in a copy of the room.
+- **Await `ready`**, then take the app's database from `artifact.app.database`. Never hard-code
+  a database id, a room link or a page link: the page must work in a copy of the room, and in
+  another room. *Planned:* `artifact.app.database` set however the page is opened, and
+  `artifact.app.link()` for the app's own link. Until then, fall back to the exact name only
+  when `artifact.app` is absent, find any further database by its exact `<App> — <Entity>`
+  name (today's only route), and put no link to the room or the page in the page: the app's
+  `link` goes in your reply.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.
@@ -183,6 +188,31 @@ board grouped by the status column if there is one.
 - **Show consent states honestly.** Until the viewer allows the page, `personId` rejects. Show
   "?" for "yours" and for per-person tallies, plus a short "allow the page to see who is who".
   Never show 0 or "not you". Show data you could not read as unknown, not as empty.
+
+### Several people at once
+
+- **A turn, a move, a vote or a claim is a row.** Append one row per event with `createRow`
+  and derive the state of play by replaying the rows in the order `db.read` gives them, which
+  is the same for every viewer once they have synced. Skip a row that is not a legal next
+  event (a move out of turn, a second claim on a taken slot): the replay decides, so two people
+  who act at once end on the same result. An agent plays by the same rule, with
+  `databases.mutate` op `add`.
+- **Where one writer must win before anyone sees it,** make the write conditional. A read
+  carries `version` where the deployment has database versions on (off by default; absent
+  means not available). Pass it back as `{ifVersion: version}` on `createRow` or `write`: the
+  write lands only if the database has not changed since. `"version changed"` (with the new
+  `version`) means someone else got there first: read again and decide again. `"conditional
+  writes are not available here"` means fall back to the replay rule above. After `"no answer
+  from the room; read again before deciding"`, read before you retry: the write may have
+  landed. A conditional write is never queued or sent without its condition.
+- **`emit` is for presence and continuous streams only:** a cursor, a position, "is typing".
+  It is delivered at most once, to whoever is online, and a newer event from the same sender
+  can replace one nobody received (`info.missed`, `info.gap`). Never send a move, a score or
+  anything that must not be lost through it: write a row. Send streams as whole values (the
+  position now, not a delta), and drop a peer you have not heard from for a few seconds.
+- **Trust the `sender` argument, never an id inside `data`.** The host resolves `sender` from
+  the connection, so a page cannot forge it; anything in `data` is whatever the other page
+  chose to say. For rows the same holds: authorship is the `created_by` cell.
 
 ## 4. UX bar
 
