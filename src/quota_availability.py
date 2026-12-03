@@ -67,17 +67,17 @@ def core_on_api_key() -> bool:
 
 
 def core_current_account(workspace: Any = None) -> Optional[str]:
-    """The digest of the account the core runs on: the account it was launched with (recorded in
-    `workspace`), else the one its config dir is signed in to now; None on an API key. Digests only."""
+    """The digest of the account the core runs on (core_limit_hold.account_in_use, from `workspace`),
+    else the one its config dir is signed in to now; None on an API key. Digests only."""
     if core_on_api_key():
         return None
     if workspace is not None:
         try:
-            from core_limit_hold import running_account
-            launched = running_account(Path(workspace))
+            from core_limit_hold import account_in_use
+            launched = account_in_use(Path(workspace))
         except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
             launched = None
-        if launched:  # the core keeps its launch account until it restarts
+        if launched:  # its launch account, until it restarts or moves in place
             return launched
     from claude_account import core_account
     return core_account()
