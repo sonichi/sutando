@@ -338,6 +338,19 @@ class HookScript(Base):
         self.assertEqual(first["result_file"], str(self.results / "task-1784700000001.txt"))
         self.assertEqual((second["event_id"], second["thread_root"]), ("$mention", "$thread"))
 
+    def test_a_host_without_flock_is_logged_as_missing_tools_not_as_a_running_poll(self):
+        self.add_task("task-1784700000001", "$reply", mtime=1000)
+        bare = self.home / "bare-bin"
+        bare.mkdir()
+        for tool in ("bash", "jq", "mkdir"):
+            (bare / tool).symlink_to(shutil.which(tool))
+        (bare / "timeout").symlink_to(self.bin / "timeout")
+        r = self.run_script(PATH=str(bare))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.events.read_text().splitlines(),
+                         ["LOG ag2-sparrow-hatch missing tools", "SILENT"])
+        self.assertFalse(self.wake_out.exists())
+
     def test_wake_carries_event_type_and_an_event_gets_the_event_note(self):
         self.add_task("task-1784700000001", "$m", mtime=1000)
         r = self.run_script()
