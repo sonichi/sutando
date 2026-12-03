@@ -9291,6 +9291,8 @@ def _post_proactive() -> None:
     _lane_identity()  # published each pass, before any file needs it
     _reap_hidden_delivered()
     for f in sorted(RESULTS_DIR.glob("proactive-*.txt")):
+        if _outbound_spent():
+            break                       # a one-pass bridge's budget is spent: the rest waits, unclaimed
         # PEEK before claiming: a file explicitly routed to a non-Matrix
         # destination ([channel: <discord/slack id>]) belongs to that bridge —
         try:

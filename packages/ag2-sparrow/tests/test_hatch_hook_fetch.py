@@ -1151,6 +1151,28 @@ class OutboundDeadline(unittest.TestCase):
         self.assertEqual(sorted(b["body"] for b in relay.posts("/v1/results")),
                          [f"reply {n}" for n in range(1, 5)], "each reply once")
 
+    def test_proactive_files_are_checked_one_by_one(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        (base / "results").mkdir(exist_ok=True)
+        for n in (1, 2, 3):
+            (base / "results" / f"proactive-{n}.txt").write_text(f"nudge {n}\n")
+        peeked = []
+        end = time.monotonic() + 0.3
+
+        def route(text):
+            peeked.append(text.strip())
+            time.sleep(0.25)                  # a slow send per file, as on a slow relay
+            return ("foreign", None, text)    # left in place, never claimed, so nothing parks
+        m._PASS["outbound_deadline"] = end
+        self.addCleanup(m._PASS.update, outbound_deadline=None)
+        with mock.patch.object(m, "_proactive_route", route), mock.patch.object(m, "_lane_identity", lambda: ""):
+            m._post_proactive()
+        self.assertEqual(peeked, ["nudge 1", "nudge 2"], "no file is taken once the budget is spent")
+        self.assertEqual(sorted(p.name for p in (base / "results").glob("proactive-*.txt")),
+                         ["proactive-1.txt", "proactive-2.txt", "proactive-3.txt"], "the rest stays for the next pass")
+
     def test_nothing_new_starts_once_the_budget_is_spent(self):
         base = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, base, True)
