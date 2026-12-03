@@ -445,8 +445,14 @@ none; the key is absent when neither is known; the broker serves it only to the
 agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
-CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
-worker's lane send none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow sends none. A
+pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
+model and folder its current run was launched on (the seat's launch record, which the pool writes
+at each start), no switch options, and the plan and `identity` of that folder while it is still
+signed in to the account the worker's quota is read for; on the core's folder those are the core's
+and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+core's model list and session; one on its own account sends the alias by its family alone
+(`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run whose record names no model sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
 workers report their own model, and a core whose model is unknown sends no block at all. A
 Codex core's model counts only when its picker was read during the launch `core-runtime.json`
 records. A model alias with no row in the runtime's list is given its version by the quota
