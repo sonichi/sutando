@@ -15,6 +15,7 @@ is not retried every pass: only once the token file changes, or hourly (keepaliv
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -76,7 +77,10 @@ def maybe_fetch(gateway_instance: str = "") -> str:
     primary that carries it) decides, with its own config and token file; never raises."""
     from . import cli
     try:
-        name = cli.resolve_instance((gateway_instance or "").strip())
+        name = (gateway_instance or "").strip()
+        if name and cli.config_override_problem_for(name):
+            os.environ.pop("SPARROW_HATCH_CONFIG", None)   # another install's, inherited from the shell
+        name = cli.resolve_instance(name)
         if cli.instance_problem(name):
             return FAILED
         cli.set_instance(name)

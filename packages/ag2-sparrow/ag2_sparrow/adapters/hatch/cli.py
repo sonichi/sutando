@@ -172,6 +172,21 @@ def config_override_problem() -> str:
             "to act on that instance")
 
 
+def config_override_problem_for(name: str) -> bool:
+    """SPARROW_HATCH_CONFIG names a file that is neither the named install's config nor a primary's
+    that carries `name` as its GATEWAY_INSTANCE: a hook of `name` must not read it."""
+    env = os.environ.get("SPARROW_HATCH_CONFIG")
+    if not env:
+        return False
+    path = Path(env).expanduser()
+    if path.resolve() == (_home() / ".config" / f"{HOOK_ID}.{name}" / "config").resolve():
+        return False
+    try:
+        return read_config(path).get("GATEWAY_INSTANCE", "").strip() != name
+    except OSError:
+        return True
+
+
 def resolve_instance(name: str) -> str:
     """The install `name` names. The primary may carry a GATEWAY_INSTANCE (--gateway-instance):
     while no install has that name of its own, the name is the primary's."""
@@ -1060,6 +1075,11 @@ def check_sparrow(state_dir: Path, now: float | None = None,
 
 
 def sparrow(args) -> int:
+    # The hook calls this without --instance; its GATEWAY_INSTANCE names the install whose hint is shown.
+    if not instance() and args.gateway_instance:
+        name = resolve_instance(args.gateway_instance.strip())
+        if not instance_problem(name):
+            set_instance(name)
     code, detail = check_sparrow(Path(args.state_dir) if args.state_dir else _dirs.state_dir(),
                                  instance=args.gateway_instance)
     print(detail)

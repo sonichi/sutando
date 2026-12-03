@@ -530,6 +530,43 @@ class Instances(ha.Base):
         self.assertIn("ag2-sparrow.dev.service is not installed", r.stdout)
 
 
+class HookFetchInstance(ha.Base):
+    """The hook's fetch and its Sparrow check act on the install the hook's GATEWAY_INSTANCE names."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(hatch_cli.set_instance, "")
+        self.state = self.home / "state"
+
+    env = Instances.env
+    cli = Instances.cli
+    install = Instances.install
+
+    def test_a_dev_hook_reads_its_own_config_even_with_the_prods_inherited(self):
+        self.install("install", "--mxid", "@prod-agent:s.space", "--no-service", "--no-start", "--no-keepalive")
+        self.install("--instance", "dev", "install", "--mxid", "@dev-agent:dev.s.space", "--no-service",
+                     "--no-start", "--no-keepalive", "--hook-fetch")
+        prod = self.home / ".config" / "ag2-sparrow-hatch" / "config"
+        seen = {}
+
+        def fake(cfg, **k):
+            seen.update(mxid=cfg.get("AGENT_MXID"), fetch=cfg.get("HOOK_FETCH"),
+                        token=hatch_cli.device_env_path().name)
+            return hook_fetch.RAN
+        from ag2_sparrow.adapters.hatch import hook_fetch
+        with mock.patch.dict(os.environ, self.env(SPARROW_HATCH_CONFIG=str(prod)), clear=True), \
+                mock.patch.object(hook_fetch, "fetch", fake):
+            self.assertEqual(hook_fetch.maybe_fetch("dev"), hook_fetch.RAN)
+        self.assertEqual(seen, {"mxid": "@dev-agent:dev.s.space", "fetch": "1", "token": "relay.dev.env"})
+
+    def test_the_hooks_sparrow_check_names_the_instances_restart(self):
+        self.install("--instance", "dev", "install", "--mxid", "@dev-agent:dev.s.space", "--no-service",
+                     "--no-start", "--no-keepalive")
+        hatch_cli.set_instance("")
+        r = self.cli("sparrow", "--state-dir", str(self.home / "nowhere"), "--gateway-instance", "dev")
+        self.assertIn("--instance dev keepalive keepawake", r.stdout)
+
+
 class NamedUnit(ha.Base):
     """Every systemctl call a named install makes names its own unit, on each path."""
     UNIT = "ag2-sparrow.dev.service"
