@@ -15,7 +15,8 @@ Three parts, shared by every filter:
     only detections masking may remove.
 
 Evidence today: a GitHub check run, cited in the body by URL, in an
-allowlisted repository, with the allowlisted check name, created by GitHub
+allowlisted repository that is public (both read without credentials, so a
+record only this host can see never counts), with the allowlisted check name, created by GitHub
 Actions, whose own output states ``Assessment digest: <digest>`` in backticks. Anything
 else, any fetch error, or a missing or invalid allowlist clears nothing.
 
@@ -30,8 +31,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
 
@@ -44,6 +45,8 @@ PUBLISHED_DIGEST = re.compile(r"Assessment digest: `([0-9a-f]{64})`")
 CHECK_RUN_APP = "github-actions"
 MAX_CITED_RUNS = 5
 FETCH_TIMEOUT_S = 10
+GITHUB_API = "https://api.github.com/"
+MAX_RESPONSE_BYTES = 1 << 20
 
 # A digest is masked only as a whole token; next to a token character it may be part of a credential.
 _TOKEN_CHAR = r"[A-Za-z0-9_+/=.-]"
@@ -120,12 +123,19 @@ def configured_sources(repo_root=None, environ: Optional[Mapping[str, str]] = No
     return ()
 
 
-def gh_fetch(api_path: str) -> dict:
-    """GET one GitHub API path with the host's own `gh` credentials."""
-    done = subprocess.run(
-        ["gh", "api", api_path], capture_output=True, text=True,
-        timeout=FETCH_TIMEOUT_S, check=True)
-    return json.loads(done.stdout)
+def anonymous_fetch(api_path: str) -> dict:
+    """GET one GitHub API path with no credentials, so only what anyone can read is returned."""
+    request = urllib.request.Request(GITHUB_API + api_path, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "sutando-egress-guard"})
+    with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as response:
+        return json.loads(response.read(MAX_RESPONSE_BYTES))
+
+
+def _is_public_repo(record, owner: str, name: str) -> bool:
+    """Only an explicit public record counts; a missing or odd field is not public."""
+    return (isinstance(record, dict) and record.get("private") is False
+            and record.get("visibility") == "public"
+            and str(record.get("full_name") or "").lower() == f"{owner}/{name}".lower())
 
 
 def _published_digests(run: dict, owner: str, name: str, check: str) -> set:
@@ -141,8 +151,8 @@ def _published_digests(run: dict, owner: str, name: str, check: str) -> set:
     return set(PUBLISHED_DIGEST.findall(text))
 
 
-def verified_public_digests(body: str, sources: Iterable, fetch: Fetch = gh_fetch) -> frozenset:
-    """Digests in `body` that a cited, allowlisted check run itself published."""
+def verified_public_digests(body: str, sources: Iterable, fetch: Fetch = anonymous_fetch) -> frozenset:
+    """Digests in `body` that a cited, allowlisted check run in a public repository itself published."""
     allowed = {}
     for repo, check in sources or ():
         allowed.setdefault(str(repo).lower(), set()).add(check)
@@ -156,6 +166,8 @@ def verified_public_digests(body: str, sources: Iterable, fetch: Fetch = gh_fetc
         if not checks:
             continue
         try:
+            if not _is_public_repo(fetch(f"repos/{owner}/{name}"), owner, name):
+                continue
             run = fetch(f"repos/{owner}/{name}/check-runs/{run_id}")
         except Exception:
             continue
@@ -168,7 +180,8 @@ def mask_digests(text: str, digests: Iterable[str]):
     """Return (masked text, restore) with each verified digest swapped for a placeholder.
 
     Only a digest standing alone as a token is masked: one joined to other token
-    characters (`ghp_<digest>`, `<digest>.x`) stays visible to every detector. Returns the text unchanged when a placeholder already occurs in it, so a
+    characters (`ghp_<digest>`, `<digest>.x`) stays visible to every detector.
+    Returns the text unchanged when a placeholder already occurs in it, so a
     body cannot pre-plant one to have arbitrary text substituted back.
     """
     pairs = [(f"verified-public-digest-{i}-end", d)

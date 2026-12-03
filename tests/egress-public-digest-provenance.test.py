@@ -16,8 +16,6 @@ import hashlib
 import importlib
 import json
 import os
-import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -52,12 +50,27 @@ def run_record(digest=DIGEST, name=CHECK, app="github-actions", owner=OWNER, rep
     }
 
 
+def repo_record(private=False, visibility="public", owner=OWNER, repo=NAME):
+    return {"full_name": f"{owner}/{repo}", "private": private, "visibility": visibility}
+
+
+REPO_PATH = f"repos/{OWNER}/{NAME}"
+RUN_PATH = f"{REPO_PATH}/check-runs/{RUN_ID}"
+
+
 class Fetch:
-    def __init__(self, record=None, error=None):
+    """Answers the repository path with `repo` and the check-run path with `record`."""
+
+    def __init__(self, record=None, error=None, repo=None, repo_error=None):
         self.record, self.error, self.calls = record or run_record(), error, []
+        self.repo, self.repo_error = repo or repo_record(), repo_error
 
     def __call__(self, path):
         self.calls.append(path)
+        if "/check-runs/" not in path:
+            if self.repo_error:
+                raise self.repo_error
+            return self.repo
         if self.error:
             raise self.error
         return self.record
@@ -284,11 +297,38 @@ class HelperContract:
                              SOURCES)
             self.assertEqual(self.mod.configured_sources(REPO, environ={}), ())
 
-    def test_gh_fetch_reads_the_api_path(self):
-        done = subprocess.CompletedProcess([], 0, stdout='{"name": "x"}', stderr="")
-        with mock.patch.object(self.mod.subprocess, "run", return_value=done) as run:
-            self.assertEqual(self.mod.gh_fetch("repos/a/b/check-runs/1"), {"name": "x"})
-        self.assertEqual(run.call_args.args[0], ["gh", "api", "repos/a/b/check-runs/1"])
+    def test_anonymous_fetch_sends_no_credentials(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"name": "x"}'
+        with mock.patch.object(self.mod.urllib.request, "urlopen", return_value=response) as urlopen:
+            self.assertEqual(self.mod.anonymous_fetch("repos/a/b/check-runs/1"), {"name": "x"})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.github.com/repos/a/b/check-runs/1")
+        self.assertFalse(request.has_header("Authorization"))
+
+    def test_only_an_explicitly_public_repository_counts(self):
+        body = review_body()
+        self.assertEqual(self.mod.verified_public_digests(body, SOURCES, Fetch()), {DIGEST})
+        for repo in (repo_record(private=True, visibility="private"), repo_record(private=True),
+                     repo_record(visibility="internal"), repo_record(visibility=None),
+                     {"full_name": f"{OWNER}/{NAME}", "visibility": "public"},
+                     {"full_name": f"{OWNER}/{NAME}", "private": None, "visibility": "public"},
+                     repo_record(repo="other-repo"), ["not", "a", "repo"]):
+            with self.subTest(repo=repo):
+                fetch = Fetch(repo=repo)
+                self.assertEqual(self.mod.verified_public_digests(body, SOURCES, fetch), frozenset())
+                self.assertEqual(fetch.calls, [REPO_PATH])  # the run is never read
+
+    def test_unknown_visibility_releases_nothing(self):
+        import urllib.error
+        for error in (urllib.error.HTTPError("u", 403, "rate limited", {}, None),
+                      urllib.error.HTTPError("u", 404, "not found", {}, None),
+                      urllib.error.URLError("offline"), ValueError("bad json")):
+            with self.subTest(error=error):
+                fetch = Fetch(repo_error=error)
+                self.assertEqual(self.mod.verified_public_digests(review_body(), SOURCES, fetch),
+                                 frozenset())
+                self.assertEqual(fetch.calls, [REPO_PATH])
 
 
 class SrcHelper(HelperContract, unittest.TestCase):
@@ -299,39 +339,39 @@ class VendoredHelper(HelperContract, unittest.TestCase):
     mod = importlib.import_module("ag2_sparrow.public_digest")
 
 
-FAKE_GH = """#!/bin/sh
-printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
-cat "$FAKE_GH_RECORD"
-"""
-
-
 class DeliveryPath:
-    """The guard entry the adapters call, with the real filter, real config read and real `gh` subprocess.
+    """The guard entry the adapters call, with the real filter, real config read and real anonymous fetch.
 
-    Only the `gh` binary is a stand-in: a script on PATH that prints the check run it was given.
+    Only GitHub itself is a stand-in: `urlopen` answers from `self.served` and records each URL.
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        bin_dir = Path(self.tmp.name) / "bin"
-        bin_dir.mkdir()
-        gh = bin_dir / "gh"
-        gh.write_text(FAKE_GH)
-        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
-        self.log = Path(self.tmp.name) / "gh.log"
-        self.record = Path(self.tmp.name) / "run.json"
-        self.serve(run_record())
-        self.env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-                    "FAKE_GH_LOG": str(self.log), "FAKE_GH_RECORD": str(self.record),
-                    public_digest.CONFIG_KEY: json.dumps(
-                        [{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}])}
+        self.urls, self.served = [], {REPO_PATH: repo_record(), RUN_PATH: run_record()}
+        patcher = mock.patch("urllib.request.urlopen", side_effect=self.urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.env = {public_digest.CONFIG_KEY: json.dumps(
+            [{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}])}
+
+    def urlopen(self, request, timeout=None):
+        import urllib.error
+        self.assertFalse(request.has_header("Authorization"))
+        url = request.full_url
+        self.urls.append(url)
+        answer = self.served.get(url.removeprefix("https://api.github.com/"))
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(answer).encode()
+        return response
 
     def serve(self, record):
-        self.record.write_text(json.dumps(record))
+        self.served[RUN_PATH] = record
 
     def fetches(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        return [u.removeprefix("https://api.github.com/") for u in self.urls]
 
     def deliver(self, body, **env):
         merged = {k: v for k, v in {**self.env, **env}.items() if v is not None}
@@ -351,7 +391,28 @@ class DeliveryPath:
 
     def test_public_checksum_from_a_trusted_source_is_released(self):
         self.assertDelivered(review_body())
-        self.assertEqual(self.fetches(), [f"api repos/{OWNER}/{NAME}/check-runs/{RUN_ID}"])
+        self.assertEqual(self.fetches(), [REPO_PATH, RUN_PATH])
+
+    def test_matching_check_in_a_private_repository_is_held(self):
+        self.served[REPO_PATH] = repo_record(private=True, visibility="private")
+        self.assertWithheld(review_body())
+        self.assertEqual(self.fetches(), [REPO_PATH])
+
+    def test_repository_the_anonymous_client_cannot_see_is_held(self):
+        del self.served[REPO_PATH]  # what a private repository looks like without credentials
+        self.assertWithheld(review_body())
+
+    def test_unknown_visibility_is_held(self):
+        import urllib.error
+        for answer in (urllib.error.HTTPError("u", 403, "rate limit exceeded", {}, None),
+                       {"full_name": f"{OWNER}/{NAME}"}):
+            with self.subTest(answer=answer):
+                self.served[REPO_PATH] = answer
+                self.assertWithheld(review_body())
+
+    def test_check_run_the_anonymous_client_cannot_read_is_held(self):
+        del self.served[RUN_PATH]
+        self.assertWithheld(review_body())
 
     def test_same_checksum_from_an_untrusted_source_is_held(self):
         untrusted = json.dumps([{"repo": "someone/else", "check_name": CHECK}])
