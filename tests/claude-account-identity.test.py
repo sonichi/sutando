@@ -630,6 +630,44 @@ class MovedInPlace(_Launched):
                 self.seen(env, 100, "a")
                 self.assertEqual(self.line(self.core, env), self.new, "moved stays moved")
 
+    def test_a_first_reading_after_the_switch_that_is_already_the_new_accounts_proves_the_move(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.seen(self.CORE_ENV, 1)                              # idle on A through the switch
+        self.switch(self.core)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.seen(self.CORE_ENV, 2, "b")                         # its first line since is B's answer
+        self.assertIsNone(self.change())
+        self.assertEqual(self.clh.account_in_use(self.ws), self.b)
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        self.assertEqual((self.rec()["account"], self.rec()["utilization_5h"]), (self.b, 0.55))
+        self._login(Path(self.core), ORG_C)                      # B -> C: left from B's own readings
+        self.seen(self.CORE_ENV, 3, "c")
+        self.assertEqual(self.clh.account_in_use(self.ws), self.c)
+
+    def test_a_reset_a_few_seconds_off_is_the_same_window(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.seen(self.CORE_ENV, 1)
+        self.switch(self.core)
+        drift = _reading(2)
+        drift["rate_limits"]["five_hour"]["resets_at"] += 1
+        self.clh.observe_session_use(self.ws, drift, self.CORE_ENV, now=T0 + 60)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+
+    def test_a_switch_away_and_back_starts_over(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        for spent in (1, 2, 3):
+            self.seen(self.CORE_ENV, spent)
+        self.assertEqual(self.change()[2], self.clh.LIKELY)
+        self._login(Path(self.core), ORG_A)
+        self.clh.observe_session_switch(self.ws, None, T0 + 61)  # seen by a monitor, not by this session
+        self.switch(self.core)
+        self.seen(self.CORE_ENV, 3)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING), "the same account, a later switch")
+
     def test_a_request_in_flight_across_the_change_proves_nothing_and_files_nothing(self):
         self.sl(self.core)
         self.launch(self.CORE_ENV)

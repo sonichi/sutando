@@ -1090,6 +1090,8 @@ HELD, PENDING, LIKELY = "held", "pending", "likely"
 SIGNIN_USE_FILE = "session-signin-use.json"
 # A reading of the account just left may still arrive this long after the move (a request sent before it).
 MOVE_SETTLE_S = 15 * 60.0
+# Two readings of one window may give its reset this far apart; another account's is hours away.
+RESET_SLACK_S = 60.0
 
 
 def requests_from_statusline(status) -> Optional[float]:
@@ -1147,12 +1149,18 @@ def _still_open(left, now: float) -> dict:
     return {k: v for k, v in left.items() if isinstance(v, (int, float)) and v > now} if isinstance(left, dict) else {}
 
 
+def _same_windows(left: dict, resets: dict) -> bool:
+    """Whether a reading's `resets` are the kept windows' (`left`, not empty), within RESET_SLACK_S."""
+    return all(k in resets and abs(resets[k] - v) <= RESET_SLACK_S for k, v in left.items())
+
+
 def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
     """Called with each status line input of the session `env` describes, whose folder holds no stored
-    sign-in file. Each switch of the folder's sign-in (observe_switch) starts over: the usage windows'
-    resets first seen are the account's it is leaving, and only a reading whose still-open window
-    resets differ proves the session is on the folder's account. Finished requests alone (the request
-    total grew twice) only make it LIKELY. Never raises."""
+    sign-in file. While it is on its folder's account the usage windows' resets it reports are kept as
+    that account's. Each switch of the folder's sign-in (observe_switch) starts over from them (from
+    the first reading after it when none is kept): only a reading whose still-open window resets
+    differ proves the session is on the folder's account. Finished requests alone (the request total
+    grew twice) only make it LIKELY. Never raises."""
     try:
         known, seat = session_seat(env)
         record = _launch_record(workspace, seat) if known else {}
@@ -1165,20 +1173,25 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
             return
         spent, resets = requests_from_statusline(status), resets_from_statusline(status)
         seen = _seen_use(workspace, seat, record)
+        new, kept = dict(seen), seen.get("requests_ms")
         if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
-            new = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
-                   "to": switch["account"], "requests_ms": spent, "grown": 0, "left": resets}
-        elif seen["on"] == seen["to"]:
-            return
+            # The account being left: still the one an unproved switch was leaving, else its own readings.
+            was = seen.get("left") if seen and seen["on"] != seen.get("to") else seen.get("own")
+            new, kept = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
+                         "to": switch["account"], "requests_ms": spent, "grown": 0, "left": _still_open(was, now),
+                         "own": seen.get("own") or {}}, spent
+        left = _still_open(new.get("left"), now)
+        if new["on"] == new["to"]:
+            if resets and not (left and _same_windows(left, resets)):
+                new["own"] = resets
         else:
-            new, kept, left = dict(seen), seen.get("requests_ms"), _still_open(seen.get("left"), now)
             if spent is not None and spent != kept:
                 # A smaller total is a new conversation's: counted from there, never as a request.
-                new.update(requests_ms=spent, grown=int(seen.get("grown") or 0) + (kept is not None and spent > kept))
+                new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
             if not left:
                 new["left"] = resets
-            elif any(k in resets and resets[k] != v for k, v in left.items()):
-                new.update(on=seen["to"], moved_at=now, left=left)
+            elif resets and not _same_windows(left, resets):
+                new.update(on=new["to"], moved_at=now, left=left, own=resets)
         if new != seen:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
@@ -1194,8 +1207,8 @@ def reading_of_account_left(workspace: Path, status, env=None, now: Optional[flo
         now = time.time() if now is None else now
         if seen.get("on") != seen.get("to") or not 0 <= now - float(seen.get("moved_at")) <= MOVE_SETTLE_S:
             return False
-        left, resets = _still_open(seen.get("left"), now), resets_from_statusline(status)
-        return bool(left) and all(resets.get(k) == v for k, v in left.items())
+        left = _still_open(seen.get("left"), now)
+        return bool(left) and _same_windows(left, resets_from_statusline(status))
     except (OSError, ValueError, TypeError):
         return False
 
