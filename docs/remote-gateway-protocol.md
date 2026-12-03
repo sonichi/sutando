@@ -260,9 +260,12 @@ Claim/acknowledge a task so the server stops redelivering it.
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
 
-The client acks each task as it is accepted: as soon as that task's own file is written, not after
-the rest of its served batch, so one task's slow media download never holds a sibling's ack past
-the delivery lease. A server with at-least-once
+The client acks each task as it is accepted. In a served batch, the tasks with no media are
+written first and then acked; each task with media is then written and acked on its own, so a
+media download holds no sibling without media, though a task with media still waits for the media
+tasks ahead of it. Acks are posted within 10 s of the poll's answer; one that raises, or would
+start later, never stops a write: it is logged as deferred and stays on the pending-ack ledger
+for its retry. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
 will not re-queue a task it already claimed or archived.
 

@@ -317,9 +317,9 @@ def _served(tid, text="hello"):
     return {"id": tid, "task": text, "access_tier": "owner", "source": "ag2space"}
 
 
-def test_each_task_is_acked_before_a_later_siblings_media_is_fetched():
-    """A served batch acks each task once its own file is written: a sibling's slow media
-    download cannot hold an earlier task's ack past the broker's delivery lease."""
+def test_tasks_with_no_media_are_acked_before_a_siblings_media_is_fetched():
+    """The batch's tasks with no media are written and acked first; a task with media is then
+    written and acked on its own, so its download holds no sibling that needs none."""
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
         events = _round_events(m)
@@ -327,13 +327,10 @@ def test_each_task_is_acked_before_a_later_siblings_media_is_fetched():
         batch = [_served("task-a1"), _served("task-a2", f"look {media}"), _served("task-a3")]
         fates = {m._served_key(t): None for t in batch}
         m._take_served_round(batch, set(), [], fates, [])
-        acks = [tid for kind, tid in events if kind == "ack"]
-        assert acks == ["task-a1", "task-a2", "task-a3"], events
-        fetch_at = next(i for i, e in enumerate(events) if e[0] == "fetch")
-        assert events.index(("ack", "task-a1")) < fetch_at, events
-        assert events.index(("ack", "task-a3")) > fetch_at, events
+        assert events == [("ack", "task-a1"), ("ack", "task-a3"),
+                          ("fetch", "mxc://example.org/slow"), ("ack", "task-a2")], events
         assert set(fates.values()) == {"acked"}, fates
-        print("PASS test_each_task_is_acked_before_a_later_siblings_media_is_fetched")
+        print("PASS test_tasks_with_no_media_are_acked_before_a_siblings_media_is_fetched")
 
 
 def test_a_task_whose_write_fails_is_not_acked_and_its_siblings_are():
@@ -369,21 +366,73 @@ def test_a_task_whose_inflight_set_does_not_commit_is_not_acked():
         print("PASS test_a_task_whose_inflight_set_does_not_commit_is_not_acked")
 
 
+def _round_with_raising_ack(m, error):
+    """A batch of 4 whose first ack raises `error`: (exception the round raised, posts, fates)."""
+    posts = []
+
+    def ack(method, path, body=None, **k):
+        posts.append(body["id"])
+        if len(posts) == 1:
+            raise error
+        return {"ok": True}
+
+    m._req = ack
+    batch = [_served(f"task-r{n}") for n in (1, 2, 3, 4)]
+    fates = {m._served_key(t): None for t in batch}
+    raised = None
+    try:
+        m._take_served_round(batch, set(), [], fates, [])
+    except Exception as e:  # noqa: BLE001
+        raised = e
+    return raised, posts, fates
+
+
+def test_a_refused_ack_never_stops_the_rest_of_the_batch_being_written():
+    """A 403 on the first ack: every sibling is still written and on the pending-ack ledger, no
+    further ack is posted under the refused bearer, and the round then raises it for auth recovery."""
+    with tempfile.TemporaryDirectory() as d:
+        base = pathlib.Path(d)
+        m = _load(base)
+        raised, posts, fates = _round_with_raising_ack(
+            m, urllib.error.HTTPError("https://gw/relay", 403, "forbidden", {}, None))
+        assert isinstance(raised, urllib.error.HTTPError) and raised.code == 403, raised
+        assert sorted(p.name for p in (base / "tasks").glob("task-r*.txt")) == [
+            "task-r1.txt", "task-r2.txt", "task-r3.txt", "task-r4.txt"]
+        assert set(m._load_pending_acks()) == {"task-r1", "task-r2", "task-r3", "task-r4"}
+        assert posts == ["task-r1"], posts
+        assert set(fates.values()) == {"deferred"}, fates
+        print("PASS test_a_refused_ack_never_stops_the_rest_of_the_batch_being_written")
+
+
+def test_an_ack_answered_with_a_non_json_200_never_stops_the_batch():
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        base = pathlib.Path(d)
+        m = _load(base)
+        raised, posts, fates = _round_with_raising_ack(m, json.JSONDecodeError("not json", "<html>", 0))
+        assert raised is None, raised
+        assert len(list((base / "tasks").glob("task-r*.txt"))) == 4
+        assert posts == ["task-r1", "task-r2", "task-r3", "task-r4"], posts
+        assert fates["task-r1"] == "deferred" and "task-r1" in m._load_pending_acks(), fates
+        assert {fates[f"task-r{n}"] for n in (2, 3, 4)} == {"acked"}, fates
+        print("PASS test_an_ack_answered_with_a_non_json_200_never_stops_the_batch")
+
+
 def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
-    """An ack that hangs is cut at ACK_INLINE_S and left on the pending-ack ledger; the rest of the
-    batch is written at once and acked after, so a slow broker never delays local intake."""
+    """Twelve tasks with no media, each ack taking 0.4 s: every task reaches the local queue
+    before the first ack is posted, all on the calling thread, and nothing posts after the round."""
+    import threading
     import time
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
-        m._ACK_TIMEOUT_S, m.ACK_INLINE_S = 1.0, 0.2
         t0 = time.monotonic()
         written, posts = {}, []
+        caller = threading.get_ident()
 
-        def slow_ack(method, path, body=None, timeout=10, deadline=None, **k):
-            posts.append(body["id"])
-            wait = timeout if deadline is None else min(timeout, deadline - time.monotonic())
-            time.sleep(max(0.0, wait))
-            raise TimeoutError("timed out")
+        def slow_ack(method, path, body=None, **k):
+            posts.append((body["id"], threading.get_ident()))
+            time.sleep(0.4)
+            return {"ok": True}
 
         real_write = m._write_task
 
@@ -393,14 +442,62 @@ def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
             return out
 
         m._req, m._write_task = slow_ack, write
-        batch = [_served(f"task-s{n}") for n in (1, 2, 3, 4)]
+        batch = [_served(f"task-s{n}") for n in range(1, 13)]
         fates = {m._served_key(t): None for t in batch}
         m._take_served_round(batch, set(), [], fates, [])
-        assert set(written) == {"task-s1", "task-s2", "task-s3", "task-s4"}, written
-        assert written["task-s4"] < 0.6, written
-        assert posts[0] == "task-s1", posts
-        assert set(m._load_pending_acks()) == {"task-s1", "task-s2", "task-s3", "task-s4"}
+        after = len(posts)
+        time.sleep(0.5)
+        assert written["task-s12"] < 0.2, written
+        assert {ident for _tid, ident in posts} == {caller}, "acks and fates stay on the poll thread"
+        assert len(posts) == after == 12, posts
+        assert set(fates.values()) == {"acked"}, fates
         print("PASS test_slow_acks_do_not_hold_later_tasks_out_of_the_queue")
+
+
+def test_acks_past_the_round_budget_are_logged_as_deferred_not_sent():
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        events = _round_events(m)
+        logs = []
+        m._log = logs.append
+        batch = [_served("task-p1"), _served("task-p2")]
+        fates = {m._served_key(t): None for t in batch}
+        late = time.monotonic() - m.ACK_RETRY_BUDGET_S - 1
+        m._take_served_round(batch, set(), [], fates, [], late)
+        assert not [e for e in events if e[0] == "ack"], events
+        assert set(fates.values()) == {"deferred"}, fates
+        assert set(m._load_pending_acks()) == {"task-p1", "task-p2"}
+        deferred = [line for line in logs if "deferred to the pending-ack retry" in line]
+        assert len(deferred) == 2 and "ack budget is spent" in deferred[0], logs
+        assert not [line for line in logs if "network error" in line or "re-serves it" in line], logs
+        print("PASS test_acks_past_the_round_budget_are_logged_as_deferred_not_sent")
+
+
+def test_an_ack_being_posted_is_never_posted_again_by_another_thread():
+    """The ledger retry (outbound worker) and the round both post acks: while one posts a task's
+    ack, the other skips it and leaves it on the ledger."""
+    import threading
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        entered, release, posts = threading.Event(), threading.Event(), []
+
+        def held_ack(method, path, body=None, **k):
+            posts.append(body["id"])
+            entered.set()
+            release.wait(5)
+            return {"ok": True}
+
+        m._req = held_ack
+        first = threading.Thread(target=m._post_task_ack, args=("task-d1",))
+        first.start()
+        assert entered.wait(5)
+        assert m._post_task_ack("task-d1") is False
+        release.set()
+        first.join(5)
+        assert posts == ["task-d1"], posts
+        assert m._post_task_ack("task-d1") is True
+        print("PASS test_an_ack_being_posted_is_never_posted_again_by_another_thread")
 
 
 if __name__ == "__main__":
@@ -418,8 +515,12 @@ if __name__ == "__main__":
     test_an_ack_on_a_dropped_connection_is_retried_once_with_the_same_lease()
     test_a_second_drop_gives_up_and_keeps_the_pending_ack_for_the_ledger_retry()
     test_other_network_errors_are_not_retried_inline()
-    test_each_task_is_acked_before_a_later_siblings_media_is_fetched()
     test_a_task_whose_write_fails_is_not_acked_and_its_siblings_are()
     test_a_task_whose_inflight_set_does_not_commit_is_not_acked()
+    test_tasks_with_no_media_are_acked_before_a_siblings_media_is_fetched()
+    test_a_refused_ack_never_stops_the_rest_of_the_batch_being_written()
+    test_an_ack_answered_with_a_non_json_200_never_stops_the_batch()
     test_slow_acks_do_not_hold_later_tasks_out_of_the_queue()
+    test_acks_past_the_round_budget_are_logged_as_deferred_not_sent()
+    test_an_ack_being_posted_is_never_posted_again_by_another_thread()
     print("ALL PASS test_ack_retry")

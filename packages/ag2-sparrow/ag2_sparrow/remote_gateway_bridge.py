@@ -3910,9 +3910,28 @@ def _connection_dropped(e: BaseException) -> bool:
     return isinstance(reason, (ConnectionResetError, http.client.IncompleteRead))
 
 
-def _post_task_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
-                   dropped: "list | None" = None, deadline: "float | None" = None,
-                   retry_inline: bool = True) -> bool:
+# Tasks whose ack a thread is posting now: the poll's round and the outbound worker's
+# pending-ack retry both post acks, and one never posts a task the other holds.
+_ACKS_POSTING: "set[str]" = set()
+_ACKS_POSTING_LOCK = threading.Lock()
+
+
+def _post_task_ack(tid: str, *args, **kwargs) -> bool:
+    """`_post_one_ack`, unless another thread is posting this task's ack right now (False)."""
+    with _ACKS_POSTING_LOCK:
+        if tid in _ACKS_POSTING:
+            return False
+        _ACKS_POSTING.add(tid)
+    try:
+        return _post_one_ack(tid, *args, **kwargs)
+    finally:
+        with _ACKS_POSTING_LOCK:
+            _ACKS_POSTING.discard(tid)
+
+
+def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
+                  dropped: "list | None" = None, deadline: "float | None" = None,
+                  retry_inline: bool = True) -> bool:
     """Tell the gateway a task made it safely into the local queue. `durable`
     says the task file, its media sidecar and the in-flight set are all fsync'd,
     which is the only thing that lets the relay call the task accepted.
@@ -8171,7 +8190,8 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 
 def _settle_round(fates: dict) -> None:
-    """Every served task ends the round acked, staged, consumed or dropped with a reason."""
+    """Every served task ends the round acked, deferred to the ledger retry, staged, consumed or
+    dropped with a reason."""
     for key, fate in fates.items():
         if fate is None:
             _log(f"served {key} was not acked, staged, consumed or dropped this round "
@@ -8235,10 +8255,10 @@ def _queue_served(task: dict, inflight: "set[str]", pending_ack: list, fates: "d
 
 
 def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict,
-                       deadline: "float | None" = None, held: "list | None" = None) -> None:
+                       held: "list | None" = None) -> None:
     """Ack only after task file, in-flight set and ack ledger are durable;
     any failure withholds every ack in `pending_ack`, redeliveries included. With `held`, the
-    committed acks are set aside there instead of posted; `deadline` bounds each post."""
+    committed acks are handed there instead of posted."""
     committed = _save_inflight(inflight) if pending_ack else True
     if pending_ack and committed:
         committed = _record_pending_acks(pending_ack)
@@ -8249,44 +8269,65 @@ def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, f
         held.extend(pending_ack if committed else ())
         return
     for tid, durable, lease in pending_ack if committed else ():
-        if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=deadline):
+        if _post_task_ack(tid, durable, lease, dropped=dropped):
             fates[_broker_tid(tid)] = "acked"
 
 
-# How long one task's ack may hold up the next sibling's write. An ack that runs this long is left
-# to the pending-ack retry, and the round's later acks wait until every sibling is written.
-ACK_INLINE_S = 2.0
+def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
+                     refused: list) -> None:
+    """Post each committed ack within the round's budget. An ack that raises never stops the
+    round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
+    `refused` for the caller to raise once every sibling is written."""
+    for tid, durable, lease in acks:
+        if refused:
+            why = f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
+        elif time.monotonic() >= round_end:
+            why = f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
+        else:
+            try:
+                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
+                    fates[_broker_tid(tid)] = "acked"
+                continue
+            except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+                    refused.append(e)
+                why = diagnostics.describe(e)
+        fates[_broker_tid(tid)] = "deferred"
+        _log(f"ack for {tid} deferred to the pending-ack retry ({why})")
+
+
+def _needs_media(task: dict) -> bool:
+    return bool(MEDIA_MARKER_RE.search(str(task.get("task") or "")))
 
 
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
                        dropped: list, received_at: "float | None" = None) -> bool:
-    """Take and ack every non-`ack_first` task, each as soon as its own file is written, so a
-    slow sibling (its media) never holds an ack already earned. Each ack is bounded by
-    ACK_INLINE_S; after one slow ack the rest are posted once every sibling is written, within
-    ACK_RETRY_BUDGET_S of the poll's answer. One whose intake gate would wait on another lane
-    is taken after every sibling's ack, so the wait delays no one else's lease."""
+    """Take every non-`ack_first` task. Those with no media are written and then acked together;
+    each with media is then written and acked on its own, so no download holds a sibling with
+    none. Acks run within ACK_RETRY_BUDGET_S of the poll's answer and never stop a write. One
+    whose intake gate would wait on another lane is taken after every sibling's ack."""
     added = False
     deferred: list = []
     round_end = (time.monotonic() if received_at is None else received_at) + ACK_RETRY_BUDGET_S
-    held: "list | None" = None
+    refused: list = []
+    taken = [t for t in tasks if t.get("ack_first") is not True]
+    quick = [t for t in taken if not _needs_media(t)]
+    groups = [quick] + [[t] for t in taken if _needs_media(t)]
     _INTAKE_MODE["defer"] = True
     try:
-        for task in tasks:
-            if task.get("ack_first") is not True:
+        for group in groups:
+            committed: list = []
+            for task in group:
                 own: list = []
                 added |= _isolated(task, _take_served_task, task, inflight, own,
                                    fates, deferred, fates=fates)
-                started = time.monotonic()
-                _commit_round_acks(own, inflight, dropped, fates,
-                                   deadline=min(started + ACK_INLINE_S, round_end), held=held)
-                if held is None and time.monotonic() - started >= ACK_INLINE_S:
-                    held = []
+                _commit_round_acks(own, inflight, dropped, fates, held=committed)
                 pending_ack.extend(own)
+            _post_round_acks(committed, round_end, dropped, fates, refused)
     finally:
         _INTAKE_MODE["defer"] = False
-    for tid, durable, lease in held or ():
-        if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
-            fates[_broker_tid(tid)] = "acked"
+    if refused:
+        raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     if deferred:
         _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
         try:
