@@ -260,6 +260,7 @@ class HelperContract:
         good = [{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}]
         for bad in ("not json", "{}", '"x"',
                     json.dumps(good + [{"repo": "", "check_name": CHECK}]),
+                    json.dumps(good + ["a/b"]), json.dumps(good + [{"repo": "a/b"}]),
                     json.dumps([{"repo": "a/b"}]),
                     json.dumps([{"repo": "a/b", "check_name": CHECK, "extra": 1}]),
                     json.dumps([{"repo": "../b", "check_name": CHECK}]),
