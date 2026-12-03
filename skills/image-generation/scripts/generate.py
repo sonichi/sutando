@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Generate or edit an image with a Gemini image model (REST, standard library only), or a video with
-Veo (google-genai SDK, optional). The key is whatever the credential resolver finds for the
-`gemini-image` capability: the managed key of a desktop install, else GEMINI_API_KEY / GEMINI_VOICE_API_KEY.
+"""Generate an image from a prompt. By default an image-capable chat agent in a configured room draws
+it (IMAGE_BACKEND=room: the ask is posted there and the agent's image post is downloaded); Gemini is an
+explicit opt-in (IMAGE_BACKEND=gemini), which also edits images and makes videos with Veo (google-genai
+SDK). The Gemini key is whatever the credential resolver finds for the `gemini-image` capability.
 
 stdout is exactly one JSON line, always:
-  {"ok": true, "path": "<file>", "model": "<model>", "note": "<model text, if any>"}
-  {"ok": false, "error": "no_key|refused|no_image|api_error|sdk_missing|bad_input", "message": "...", "remedy": "..."}
-Exit 0 on ok; 1 when Gemini declined or answered without an image (refused, no_image, api_error);
-2 when this install cannot do it at all (no_key, sdk_missing, bad_input). Progress goes to stderr.
+  {"ok": true, "path": "<file>", "model": "<model, or room-agent:<mxid>>", "note": "<model text, if any>"}
+  {"ok": false, "error": "<kind>", "message": "...", "remedy": "..."}
+Exit 0 on ok; 1 when the attempt ran and produced no image (refused, no_image, no_reply, room_error,
+quota, api_error); 2 when this install cannot do it as configured (no_key, not_configured,
+unsupported, sdk_missing, bad_input). Progress goes to stderr.
 
 Usage:
   python3 generate.py --prompt "A sunset over mountains"
-  python3 generate.py --input photo.jpg --prompt "Replace the background"
-  python3 generate.py --video --prompt "A timelapse of a city" --output city.mp4
+  python3 generate.py --backend gemini --input photo.jpg --prompt "Replace the background"
+  python3 generate.py --backend gemini --video --prompt "A timelapse of a city" --output city.mp4
 Output defaults to <workspace>/results/media/generated-<ts>.png (.mp4), inside the attachment allowlist.
 """
 from __future__ import annotations
@@ -34,6 +36,8 @@ SKILL_DIR = Path(__file__).resolve().parent.parent  # lint-workspace-resolution:
 # parents[3] is the repo when the skill runs from its checkout (or the symlink skills/install.sh
 # makes); a copied install has no core tree, and every import below degrades to env-only.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import room_agent  # noqa: E402
 
 DEFAULT_IMAGE_MODEL = "gemini-3.1-flash-image-preview"
 DEFAULT_VIDEO_MODEL = "veo-3.1-generate-preview"
@@ -41,7 +45,10 @@ ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:gene
 TIMEOUT_S = 180
 REFUSAL_REASONS = ("SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION",
                    "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "IMAGE_OTHER")
-EXIT = {"ok": 0, "refused": 1, "no_image": 1, "api_error": 1, "quota": 1, "no_key": 2, "sdk_missing": 2, "bad_input": 2}
+EXIT = {"ok": 0, "refused": 1, "no_image": 1, "api_error": 1, "quota": 1, "no_reply": 1, "room_error": 1,
+        "no_key": 2, "not_configured": 2, "unsupported": 2, "sdk_missing": 2, "bad_input": 2}
+DEFAULT_DEADLINE_S = 600
+DEFAULT_PRIMARY_WAIT_S = 300
 REMEDY = {
     "no_key": "Add a Gemini API key in Agent settings → Agent → Gemini API (the managed voice credential is a Live-only token and cannot generate images).",
     "quota": "Google returned a quota error for the image model. A free-tier Gemini key has 0 image requests per day: enable billing on the key's Google Cloud project.",
@@ -50,6 +57,10 @@ REMEDY = {
     "api_error": "Try again in a moment; if it keeps failing, check the key and the model name (IMAGE_MODEL).",
     "sdk_missing": "Run `pip3 install google-genai` on this machine, or ask for an image instead of a video.",
     "bad_input": "Check the input image path and format (png, jpg, webp, gif).",
+    "not_configured": "Set IMAGE_WRITER_ROOM (a room the image agent is in) and IMAGE_WRITER_AGENT (its mxid), optionally IMAGE_FALLBACK_AGENT; or opt in to Gemini with IMAGE_BACKEND=gemini.",
+    "unsupported": "Editing an image and making a video need the Gemini backend: IMAGE_BACKEND=gemini (or --backend gemini) with a Gemini key.",
+    "no_reply": "The image agent did not answer in time; try again later, or set IMAGE_FALLBACK_AGENT to a second image-capable agent.",
+    "room_error": "Check that this agent can post in and read IMAGE_WRITER_ROOM (agent-room-ops), then try again.",
 }
 
 
@@ -105,6 +116,25 @@ def manifest_config(name: str) -> str | None:
         return cfg.get(name) or None
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def setting(name: str, cli: str | None = None) -> str:
+    """CLI > env > this skill's manifest config (skills/MANIFEST.md); '' when unset."""
+    try:
+        from skill_config import config_value  # noqa: PLC0415
+        return config_value(name, SKILL_DIR / "manifest.json", cli=cli)
+    except ImportError:  # a copied install has no core tree
+        for val in (cli, os.environ.get(name), manifest_config(name)):
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return ""
+
+
+def seconds(name: str, default: float) -> float:
+    try:
+        return max(1.0, float(setting(name) or default))
+    except ValueError:
+        return float(default)
 
 
 def media_dir() -> Path:
@@ -279,6 +309,38 @@ def generate_image(args, key: str, opener=None, source: str = "") -> int:
     return fail("no_image", text or "Gemini returned no image and no text")
 
 
+def generate_via_room(args, runner=None, clock=time.time, sleep=time.sleep) -> int:
+    """Ask the configured chat agent (then the fallback) in the room, and save its image post."""
+    if args.video or args.input:
+        return fail("unsupported", "The room agent path makes new images from a prompt; editing and video use Gemini")
+    room, agent = setting("IMAGE_WRITER_ROOM"), setting("IMAGE_WRITER_AGENT")
+    if not room or not agent:
+        return fail("not_configured", "No image agent is set up: IMAGE_WRITER_ROOM and IMAGE_WRITER_AGENT are required")
+    room_ops = room_agent.find_room_ops(setting("IMAGE_ROOM_OPS"), SKILL_DIR)
+    if not room_ops:
+        return fail("not_configured", "room_ops.py (the agent-room-ops skill) was not found; set IMAGE_ROOM_OPS")
+    log(f"Prompt: {args.prompt[:100]}{'...' if len(args.prompt) > 100 else ''}")
+    try:
+        msg, who = room_agent.ask_image(
+            args.prompt, room, agent, setting("IMAGE_FALLBACK_AGENT"),
+            primary_wait=seconds("IMAGE_PRIMARY_WAIT_S", DEFAULT_PRIMARY_WAIT_S),
+            deadline_s=seconds("IMAGE_DEADLINE_S", DEFAULT_DEADLINE_S),
+            runner=runner, room_ops=room_ops, clock=clock, sleep=sleep, log=log)
+    except room_agent.RoomImageError as err:
+        return fail(err.kind, str(err))
+    try:
+        data = room_agent.download(msg, room, runner=runner, room_ops=room_ops)
+    except RuntimeError as err:
+        return fail("room_error", f"The agent posted an image but it could not be downloaded: {err}")
+    mime = room_agent.sniff_mime(data, str(msg.get("mimetype") or ""))
+    if not mime:
+        return fail("no_image", "The agent's post is not a recognisable image file")
+    ext = {"image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}.get(mime, ".png")
+    out = save_image(data, mime, output_path(args.output, ext), args.quality)
+    log(f"Saved: {out} ({len(data)} bytes, {mime}) from {who}")
+    return emit({"ok": True, "path": str(out.resolve()), "model": f"room-agent:{who}"})
+
+
 def generate_video(args, key: str) -> int:
     """Veo needs the google-genai SDK (long-running operation + file download); say so when it is missing."""
     try:
@@ -317,8 +379,8 @@ def generate_video(args, key: str) -> int:
     return emit({"ok": True, "path": str(out.resolve()), "model": model})
 
 
-def main(argv: list[str] | None = None, opener=None) -> int:
-    ap = argparse.ArgumentParser(description="Generate images (Gemini, REST) or videos (Veo) from a prompt")
+def main(argv: list[str] | None = None, opener=None, runner=None, clock=time.time, sleep=time.sleep) -> int:
+    ap = argparse.ArgumentParser(description="Generate images (a room agent, or Gemini) or videos (Veo) from a prompt")
     ap.add_argument("--prompt", "-p", required=True, help="Text prompt")
     ap.add_argument("--input", "-i", action="append", default=[], help="Input image path(s) to edit or reference")
     ap.add_argument("--output", "-o", default=None, help="Output file path (default: <workspace>/results/media/generated-<ts>.png|.mp4)")
@@ -326,7 +388,14 @@ def main(argv: list[str] | None = None, opener=None) -> int:
     ap.add_argument("--quality", "-q", type=int, default=90, help="JPEG/WEBP quality 1-100 when converting with Pillow (default: 90)")
     ap.add_argument("--video", "-v", action="store_true", help="Generate a video instead of an image (needs google-genai)")
     ap.add_argument("--aspect", default=None, help="Video aspect ratio: 16:9 (default) or 9:16")
+    ap.add_argument("--backend", default=None, choices=("room", "gemini"),
+                    help="room (default: an agent in IMAGE_WRITER_ROOM) or gemini (opt-in; IMAGE_BACKEND)")
     args = ap.parse_args(argv)
+    backend = setting("IMAGE_BACKEND", args.backend).lower() or "room"
+    if backend == "room":
+        return generate_via_room(args, runner, clock, sleep)
+    if backend != "gemini":
+        return fail("not_configured", f"IMAGE_BACKEND is {backend!r}; it must be room or gemini")
     load_env()
     key, source = resolve_key()
     if not key:

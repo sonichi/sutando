@@ -1,20 +1,27 @@
 {
   "name": "image-generation",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "enabled": true,
   "access_tier": "owner",
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "stable",
-  "description": "Generate an image from a prompt (Gemini image model over REST, standard library only) or edit one, saved under <workspace>/results/media/ and attached to the reply; generate a video with Veo when the google-genai SDK is installed. The key is any Gemini key the credential resolver finds (managed voice key included).",
+  "description": "Generate an image from a prompt by asking an image-capable chat agent in a configured room (a fallback agent if the first does not answer in time) and downloading its image post, saved under <workspace>/results/media/ and attached to the reply. Gemini is an explicit opt-in (IMAGE_BACKEND=gemini): it also edits images and makes Veo videos, with any Gemini key the credential resolver finds.",
   "documented_for_core": true,
-  "core_description": "Generate an image from a text description (a logo, a hero image, a mascot, a mockup) or edit an existing image, and send it back as a file; generate a short video from a prompt or an image. Delegate through work; the result arrives as an attachment.",
+  "core_description": "Generate an image from a text description (a logo, a hero image, a mascot, a mockup) and send it back as a file; editing an existing image or a short video only when Gemini is opted in. Delegate through work; the result arrives as an attachment.",
   "permissions": {
     "network": true,
     "filesystem": "read-write",
     "secrets": ["GEMINI_API_KEY", "GEMINI_VOICE_API_KEY"]
   },
   "config": {
+    "IMAGE_BACKEND": "room",
+    "IMAGE_WRITER_ROOM": "",
+    "IMAGE_WRITER_AGENT": "",
+    "IMAGE_FALLBACK_AGENT": "",
+    "IMAGE_PRIMARY_WAIT_S": "300",
+    "IMAGE_DEADLINE_S": "600",
+    "IMAGE_ROOM_OPS": "",
     "IMAGE_MODEL": "gemini-3.1-flash-image-preview",
     "VIDEO_MODEL": "veo-3.1-generate-preview"
   },

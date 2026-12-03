@@ -346,18 +346,20 @@ app: which apps it needs, which are connected (from the cache), and the room kin
 Settings → Integrations; `card --switch` (or `await --switch`) arms a wait that resumes only once the
 app is signed in with a new account.
 
-**Generate an image** — `skills/image-generation`: a picture, logo, hero image, mockup or edited
-photo from a prompt, over the Gemini REST API with the standard library (no pip; any Gemini key the
-credential resolver finds, the managed key included):
+**Generate an image** — `skills/image-generation`: a picture, logo, hero image or mockup from a
+prompt. By default the owner's image-capable chat agent draws it: the ask is posted in the configured
+room (`IMAGE_WRITER_ROOM` / `IMAGE_WRITER_AGENT`, a fallback agent if it does not answer in time) and
+its image post is downloaded. Gemini is an explicit opt-in (`IMAGE_BACKEND=gemini`), which also edits
+photos (`--input`) and makes Veo videos (`--video`, needs the `google-genai` SDK). It can take
+minutes, so run it in the background:
 ```bash
 python3 skills/image-generation/scripts/generate.py --prompt "A flat-design mascot, teal and cream"
-python3 skills/image-generation/scripts/generate.py --input photo.jpg --prompt "Replace the background"
+python3 skills/image-generation/scripts/generate.py --backend gemini --input photo.jpg --prompt "Replace the background"
 ```
 stdout is one JSON line: `{"ok": true, "path": "<workspace>/results/media/generated-<ts>.png", "model"}`
-or `{"ok": false, "error": no_key|refused|no_image|api_error, "message", "remedy"}` (exit 0 / 1 / 2).
-Deliver with `[file: <path>]` on its own line in the reply; on a failure say the skill's verbatim
-message for that error (`skills/image-generation/SKILL.md`) and stop. `--video` (Veo) needs the
-`google-genai` SDK and reports `sdk_missing` without it.
+or `{"ok": false, "error": not_configured|no_reply|room_error|no_image|unsupported|no_key|refused|api_error, "message", "remedy"}`
+(exit 0 / 1 / 2). Deliver with `[file: <path>]` on its own line in the reply; on a failure say the
+skill's verbatim message for that error (`skills/image-generation/SKILL.md`) and stop.
 
 **Activate a cloud tool** — the `marketplace` skill (below) is the activation: `install <slug> --yes`
 after the plan; a newly activated tool is usable at once through `station_find` / `station_call`.

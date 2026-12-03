@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""skills/image-generation room-agent default: the ask is posted mentioning the agent, only that agent's
+image answering the ask counts, the fallback is asked once past the primary wait, one total deadline
+bounds it all, the image is fetched and saved under results/media, and Gemini is never touched.
+room_ops.py is a fake runner and the clock is simulated; nothing touches a room or the network.
+
+Run: python3 tests/image-generation-room-agent.test.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+SKILL = ROOT / "skills" / "image-generation"
+spec = importlib.util.spec_from_file_location("generate_room", SKILL / "scripts" / "generate.py")
+gen = importlib.util.module_from_spec(spec)
+assert spec and spec.loader
+spec.loader.exec_module(gen)
+
+AGENT, FALLBACK, OTHER, ROOM = "@image-a:example.org", "@image-b:example.org", "@someone:example.org", "!imgroom:example.org"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 24
+
+
+class FakeRoom:
+    """A room_ops.py runner. `script(n_read, asks)` returns the newest-first messages read n sees;
+    `asks` maps each posted event id to the mxid that opens its body."""
+
+    def __init__(self, script, tmp, say_ok=True, fetch_bytes=PNG, fetch_ok=True):
+        self.script, self.tmp, self.say_ok = script, tmp, say_ok
+        self.fetch_bytes, self.fetch_ok = fetch_bytes, fetch_ok
+        self.calls, self.bodies, self.asks, self.reads = [], [], {}, 0
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        verb = cmd[2]
+        if verb == "say":
+            body = Path(cmd[cmd.index("--body-file") + 1]).read_text(encoding="utf-8")
+            self.bodies.append(body)
+            if not self.say_ok:
+                return self._out({"ok": False, "reason": "client gate denied"})
+            ev = f"$ask{len(self.bodies)}"
+            self.asks[ev] = body.split()[0]
+            return self._out({"ok": True, "event_id": ev})
+        if verb == "read":
+            self.reads += 1
+            return self._out({"ok": True, "messages": self.script(self.reads, dict(self.asks))})
+        if verb == "fetch":
+            if not self.fetch_ok:
+                return self._out({"ok": False, "reason": "403 forbidden"})
+            path = Path(self.tmp) / "inbox.bin"
+            path.write_bytes(self.fetch_bytes)
+            return self._out({"ok": True, "path": str(path)})
+        raise AssertionError(cmd)
+
+    @staticmethod
+    def _out(obj):
+        return subprocess.CompletedProcess([], 0, json.dumps(obj), "")
+
+    def verbs(self):
+        return [c[2] for c in self.calls]
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def image(sender, ev="$img", thread=None, mime="image/png", msgtype="m.image"):
+    m = {"sender": sender, "event_id": ev, "body": "image.png", "media_ref": "mxc://example.org/abc",
+         "msgtype": msgtype, "mimetype": mime}
+    if thread:
+        m["thread_root"] = thread
+    return m
+
+
+def text(sender, body, ev="$t", thread=None):
+    m = {"sender": sender, "event_id": ev, "body": body}
+    if thread:
+        m["thread_root"] = thread
+    return m
+
+
+def ask_msg(ev, mxid):
+    return {"sender": "@me:example.org", "event_id": ev, "body": f"{mxid} please generate"}
+
+
+class Base(unittest.TestCase):
+    CONFIG = {"IMAGE_BACKEND": "", "IMAGE_WRITER_ROOM": ROOM, "IMAGE_WRITER_AGENT": AGENT,
+              "IMAGE_FALLBACK_AGENT": FALLBACK, "IMAGE_PRIMARY_WAIT_S": "60", "IMAGE_DEADLINE_S": "120",
+              "IMAGE_ROOM_OPS": ""}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+        room_ops = self.ws / "room_ops.py"
+        room_ops.write_text("# fake\n")
+        env = dict(self.CONFIG, IMAGE_ROOM_OPS=str(room_ops))
+        self.patches = [mock.patch.dict(os.environ, env),
+                        mock.patch.object(gen, "media_dir", lambda: self.ws / "results" / "media"),
+                        mock.patch.object(gen, "resolve_key", side_effect=AssertionError("Gemini key read")),
+                        mock.patch.object(gen, "call_gemini", side_effect=AssertionError("Gemini called"))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def run_main(self, room, *argv, env=None):
+        clock = Clock()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = gen.main(["--prompt", "a teal mascot", *argv], runner=room, clock=clock, sleep=clock.sleep)
+        lines = [l for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, f"stdout must be exactly one JSON line, got: {out.getvalue()!r}")
+        self.clock = clock
+        return rc, json.loads(lines[0])
+
+
+class Default(Base):
+    def test_the_agents_threaded_image_is_fetched_and_saved_without_gemini(self):
+        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1"), ask_msg("$ask1", AGENT)] if n >= 2
+                        else [ask_msg("$ask1", AGENT)], self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["ok"], line["model"]), (0, True, f"room-agent:{AGENT}"))
+        path = Path(line["path"])
+        self.assertEqual(path.parent, (self.ws / "results" / "media").resolve())
+        self.assertEqual(path.read_bytes(), PNG)
+        self.assertEqual(len(room.bodies), 1, "the fallback is not asked when the first answers")
+        self.assertTrue(room.bodies[0].startswith(AGENT + " "), "the literal mxid opens the ask")
+        self.assertIn("a teal mascot", room.bodies[0])
+        fetch = room.calls[room.verbs().index("fetch")]
+        self.assertEqual(fetch[3:], ["mxc://example.org/abc", "--room", ROOM])
+        self.assertFalse((self.ws / "inbox.bin").exists(), "the fetched inbox copy is removed")
+
+    def test_a_jpeg_keeps_its_own_extension(self):
+        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1", mime="image/jpeg"), ask_msg("$ask1", AGENT)],
+                        self.ws, fetch_bytes=JPEG)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, Path(line["path"]).suffix), (0, ".jpg"))
+
+    def test_only_the_asked_agents_image_answering_the_ask_counts(self):
+        def script(n, asks):
+            stale = image(AGENT, ev="$old")  # older than the ask: not an answer
+            noise = [image(OTHER, ev="$x", thread="$ask1"), text(AGENT, "on it, drawing now", thread="$ask1"),
+                     {"sender": AGENT, "event_id": "$f", "body": "notes.pdf", "media_ref": "mxc://e/f",
+                      "msgtype": "m.file", "mimetype": "application/pdf"}]
+            if n < 3:
+                return noise + [ask_msg("$ask1", AGENT), stale]
+            return [image(AGENT, ev="$good")] + noise + [ask_msg("$ask1", AGENT), stale]
+        room = FakeRoom(script, self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual(rc, 0)
+        self.assertEqual(room.reads, 3, "the older image, another sender's image, a progress note and a pdf were skipped")
+        self.assertEqual(len(room.bodies), 1)
+
+
+class Fallback(Base):
+    def test_past_the_primary_wait_the_fallback_is_asked_once_and_its_image_used(self):
+        def script(n, asks):
+            msgs = [ask_msg(ev, who) for ev, who in reversed(list(asks.items()))]
+            if "$ask2" in asks and n >= 9:
+                return [image(FALLBACK, thread="$ask2")] + msgs
+            return msgs
+        room = FakeRoom(script, self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["model"]), (0, f"room-agent:{FALLBACK}"))
+        self.assertEqual([b.split()[0] for b in room.bodies], [AGENT, FALLBACK])
+        self.assertGreaterEqual(self.clock.t, 60, "the fallback waits for the primary wait")
+
+    def test_a_late_image_from_the_first_agent_still_counts(self):
+        def script(n, asks):
+            msgs = [ask_msg(ev, who) for ev, who in reversed(list(asks.items()))]
+            return ([image(AGENT, thread="$ask1")] + msgs) if "$ask2" in asks else msgs
+        room = FakeRoom(script, self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["model"]), (0, f"room-agent:{AGENT}"))
+
+    def test_nobody_answers_within_the_total_deadline(self):
+        room = FakeRoom(lambda n, asks: [ask_msg(ev, who) for ev, who in asks.items()], self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["error"]), (1, "no_reply"))
+        self.assertEqual(len(room.bodies), 2, "each agent is asked once")
+        self.assertLessEqual(self.clock.t, 120, "nothing waits past the total deadline")
+        self.assertNotIn("fetch", room.verbs())
+
+    def test_no_fallback_means_the_first_agent_gets_the_whole_deadline(self):
+        room = FakeRoom(lambda n, asks: [ask_msg("$ask1", AGENT)], self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
+        self.assertEqual((rc, line["error"], len(room.bodies)), (1, "no_reply", 1))
+        self.assertEqual(self.clock.t, 120)
+
+    def test_a_text_only_answer_is_no_image_with_the_agents_words(self):
+        room = FakeRoom(lambda n, asks: [text(AGENT, "I can't draw that one", thread="$ask1"), ask_msg("$ask1", AGENT)],
+                        self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
+        self.assertEqual((rc, line["error"], line["message"]), (1, "no_image", "I can't draw that one"))
+
+    def test_a_failed_first_post_asks_the_fallback_at_once(self):
+        room = FakeRoom(lambda n, asks: [], self.ws, say_ok=False)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["error"]), (1, "room_error"))
+        self.assertEqual(len(room.bodies), 2)
+        self.assertNotIn("read", room.verbs())
+        self.assertIn("client gate denied", line["message"])
+
+
+class Config(Base):
+    def test_unset_room_or_agent_is_a_clean_refusal_with_no_room_call(self):
+        for env in ({"IMAGE_WRITER_ROOM": ""}, {"IMAGE_WRITER_AGENT": ""}):
+            room = FakeRoom(lambda n, asks: [], self.ws)
+            rc, line = self.run_main(room, env=env)
+            self.assertEqual((rc, line["error"], room.calls), (2, "not_configured", []))
+            self.assertIn("IMAGE_WRITER_ROOM", line["remedy"])
+            self.assertIn("IMAGE_BACKEND=gemini", line["remedy"])
+
+    def test_editing_and_video_need_the_gemini_opt_in(self):
+        src = self.ws / "in.png"
+        src.write_bytes(PNG)
+        for argv in (("--input", str(src)), ("--video",)):
+            room = FakeRoom(lambda n, asks: [], self.ws)
+            rc, line = self.run_main(room, *argv)
+            self.assertEqual((rc, line["error"], room.calls), (2, "unsupported", []))
+
+    def test_a_download_failure_is_room_error(self):
+        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1"), ask_msg("$ask1", AGENT)], self.ws, fetch_ok=False)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["error"]), (1, "room_error"))
+        self.assertIn("403", line["message"])
+
+    def test_gemini_runs_only_when_opted_in(self):
+        room = FakeRoom(lambda n, asks: [], self.ws)
+        with mock.patch.object(gen, "resolve_key", lambda: ("", "none")):
+            rc, line = self.run_main(room, "--backend", "gemini")
+            self.assertEqual((rc, line["error"], room.calls), (2, "no_key", []))
+            rc, line = self.run_main(room, env={"IMAGE_BACKEND": "gemini"})
+            self.assertEqual((rc, line["error"]), (2, "no_key"))
+
+    def test_the_shipped_manifest_defaults_to_the_room_with_no_account_values(self):
+        cfg = json.loads((SKILL / "manifest.json").read_text())["config"]
+        self.assertEqual(cfg["IMAGE_BACKEND"], "room")
+        for key in ("IMAGE_WRITER_ROOM", "IMAGE_WRITER_AGENT", "IMAGE_FALLBACK_AGENT", "IMAGE_ROOM_OPS"):
+            self.assertEqual(cfg[key], "", key)
+        self.assertGreater(float(cfg["IMAGE_DEADLINE_S"]), float(cfg["IMAGE_PRIMARY_WAIT_S"]))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
