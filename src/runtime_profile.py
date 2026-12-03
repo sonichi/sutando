@@ -166,7 +166,9 @@ def coerce(block: Any) -> Optional[dict]:
         return None
     if "identity" in block and not _identity_ok(block["identity"]):
         return None
-    if _epoch(block["reported_at"]) != block["reported_at"] or _model(block["model"]) is None:
+    # A null model only on a shared worker's block: it has no launch-time evidence of its model.
+    model_ok = _model(block["model"]) is not None or (block["model"] is None and "shared_with_core" in block)
+    if _epoch(block["reported_at"]) != block["reported_at"] or not model_ok:
         return None
     if _options(block["switch_options"]) is None or _plan(block["plan"]) is False:
         return None
@@ -376,9 +378,11 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
 
 def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
                   now: Optional[float] = None) -> Optional[dict]:
-    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run
-    whose launch record names no model. The model and folder are the ones its run was launched on;
-    the plan and identity only while the folder is still signed in to the account its quota is read for."""
+    """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run on
+    its own account whose launch record names no model. The model and folder are the ones its run was
+    launched on; the plan and identity only while the folder is still signed in to the account its
+    quota is read for. A run on the core's sign-in with no recorded model carries the core's plan
+    and identity, marked shared, and `model: null`: nothing says which model it started on."""
     import claude_account
     import core_limit_hold
     import core_session_model
@@ -394,7 +398,11 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
         return None
     _launched, folder, value = core_limit_hold.seat_launch_run(workspace, seat, run)
     if not value:
-        return None
+        core = gather(workspace, at) if shared else None
+        # Sharing the core's Claude folder says nothing of the runtime the core runs now.
+        ok = core and core["model"]["runtime"] == runtime
+        block = dict(core, model=None, switch_options=[], workers=[], shared_with_core=True) if ok else None
+        return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
     folder = folder or (core_limit_hold.launch_config_dir() if shared else None)
     acct = core_limit_hold.oauth_account(folder) if folder else None
     digest = core_limit_hold.account_digest(acct)

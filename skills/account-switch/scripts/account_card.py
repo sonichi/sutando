@@ -167,6 +167,7 @@ CONTROLS = "account_controls"  # the desktop draws the core's account controls i
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
 GONE = "That account is no longer on my list. Ask me for the account card again."
 STALE_LEAD = "That card was out of date, so I didn't act on that tap. This is the current one."
+NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you can do with its sign-in."
 
 
 def already_on(label: str) -> str:
@@ -1364,6 +1365,14 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         if ok is None:
             release_tap(ws, tap)
             audit(ws, headers, audit_key, "already_using", t)
+            if words.startswith(signins.IN_USE_UNSAVED.split("{")[0]):
+                # A fresh card carries the "Replace saved sign-in" button the words point to.
+                posted = fresh_card(ws, room, words, f"account-card:local:{ac.send_key(room, tap, now)}:card",
+                                    reply_to=event, core=core or None, execute=execute, now=now, run=run)
+                if posted.get("event_id"):
+                    return _emit({"status": "say", "say": words, "event_id": posted["event_id"]})
+                return _emit({"status": "say", "say": f"{already_on(names[key])} {NO_FRESH_CARD}",
+                              "card_why": posted.get("why", "")})
             return _emit({"status": "say", "say": already_on(names[key])})
         moved = moved if leaving else bool(ok)
         if ok and moved:
@@ -1413,6 +1422,8 @@ SIGN_IN_TEXT = ("Open the sign-in page and sign in with the Claude account you w
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs the core: this app can't send a sign-in code encrypted."
 NOT_SHOWN = "I couldn't show the sign-in card, so I ended the sign-in. Nothing changed."
+NOT_SHOWN_AGAIN = ("I couldn't show the new sign-in card, so I ended that sign-in; the earlier one is ended too. "
+                   "Nothing changed. Tap Add account… to start again.")
 ALREADY_ENDED = "That sign-in already ended. Nothing changed in the core."
 
 
@@ -1463,7 +1474,13 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
             posted = _post(ws, room, body, card, f"account-card:add:{ac.send_key(room, tap, now)}", reply_to=event,
                            core=core or None, execute=execute)
             return _emit({"status": "refused", "say": str(e), **_where(posted)}, 1)
-        nonce = got["nonce"]
+        nonce, old = got["nonce"], got.get("replaced") or {}
+        if old.get("event"):
+            body, card = add_card("expired", "Replaced", claude_add.REPLACED)
+            gone = _post(ws, room, body, card, f"account-card:add-outcome:{old['nonce']}", reply_to=old["event"],
+                         core=core or None, execute=execute)
+            if gone.get("why"):
+                log(f"add: the replaced card was not updated ({gone['why']})")
         try:
             body, card = code_card(got["link"], nonce, got["seal"], t + claude_add.handoff.LOGIN_WAIT_S)
             posted = _post(ws, room, body, card, f"account-card:add:{nonce}", reply_to=event, core=core or None,
@@ -1473,7 +1490,9 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
         if not posted.get("event_id") or posted.get("why"):
             claude_add.end(ws, cdir, nonce, log)
             audit(ws, headers, "-", "failed", t, action="add_account")
-            return _emit({"status": "failed", "say": NOT_SHOWN, "why": posted.get("why", "")}, 1)
+            return _emit({"status": "failed", "say": NOT_SHOWN_AGAIN if old else NOT_SHOWN,
+                          "why": posted.get("why", "")}, 1)
+        claude_add.remember_card(ws, nonce, posted["event_id"])
         try:
             start_add_watch(ws, room, nonce, posted["event_id"], popen)
         except OSError as e:

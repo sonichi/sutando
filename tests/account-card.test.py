@@ -2557,7 +2557,7 @@ class SelfRunClaudeProof(SelfRunBase):
         for days in (0, 1):                                                # however long it stays
             with mock.patch.object(self.sg.time, "time", return_value=time.time() + 601 + days * 86400):
                 card = self.card()
-            self.assertIn("The sign-in in use isn't saved", card["text"])
+            self.assertIn("This sign-in isn't saved yet", card["text"])
             self.assertEqual(self.saved_token(self.ka), SECRET_A)
         self.assertIn(acc.REPLACE_WORDS, [b["label"] for b in card["buttons"]])
         rc, out = self.use("Use bob@work.io", "$t2")                       # switching away is never refused
@@ -2599,7 +2599,7 @@ class SelfRunClaudeProof(SelfRunBase):
         fresh = dict(OAUTH_B, accessToken=SECRET_B + "-new", refreshToken=SECRET_B + "-new-r")
         self.put_token(fresh)                                              # /login again as B
         card = self.card()
-        self.assertIn("If you signed in to bob@work.io again yourself", card["text"])
+        self.assertIn("This sign-in isn't saved yet. Tap \"Replace saved sign-in\" to keep it", card["text"])
         self.assertEqual(self.saved_token(self.kb), SECRET_B)              # never automatic
         replace = next(b for b in card["buttons"] if b["label"] == acc.REPLACE_WORDS)
         self.assertIn("choose this only if you signed in to bob@work.io again or it was refreshed", replace["confirm"])
@@ -2782,7 +2782,7 @@ class SelfRunClaudeRefresh(SelfRunBase):
         self.put_token(self.rotated(OAUTH_B, SECRET_B + "-late", 99))     # B's session writes back, later expiry
         with mock.patch.object(self.sg.time, "time", return_value=time.time() + 601):
             self.post()
-        self.assertIn("The sign-in in use isn't saved", self.fake.cards()[-1]["text"])
+        self.assertIn("This sign-in isn't saved yet", self.fake.cards()[-1]["text"])
         self.assertEqual(self.saved_token(self.ka), SECRET_A)
         self.put_token(OAUTH_A)                                           # A's own copy back in place
         self.post()
@@ -2866,6 +2866,137 @@ class SelfRunClaudeHealth(SelfRunBase):
         self.assertEqual([p["refresh_token"] for p in self.token_posts], [SECRET_A + "-r"])
         self.unchanged()
 
+    def test_a_refusal_that_is_not_the_endpoints_verdict_on_the_token_is_not_called_expired(self):
+        for name, kw in (("waf 403", {"status": 403}), ("bare 400", {"status": 400}),
+                         ("other error", {"status": 401, "body": {"error": "invalid_client"}})):
+            with self.subTest(case=name), self.answer(**kw):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertFalse(ok)
+                self.assertTrue(words.startswith("I couldn't check that alice@example.com · Acme's saved sign-in "
+                                                 "still works (HTTP "), words)
+                self.unchanged()
+
+    def owner_logged_in_again_as_a(self):
+        """The owner signs the folder in to A from the terminal: a token no saved copy knows."""
+        self.sign_in(ACCT_A, dict(OAUTH_A, accessToken=SECRET_A + "-new", refreshToken=SECRET_A + "-new-r"))
+        self.before = (self.item(self.service), self.identity())
+
+    def test_use_of_the_account_the_folder_is_already_on_is_not_refused_for_a_dead_saved_copy(self):
+        self.owner_logged_in_again_as_a()
+        with self.answer(400, {"error": "invalid_grant"}):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertIsNone(ok)
+        self.assertEqual(words, "You're already on alice@example.com · Acme. The sign-in in use isn't saved yet: "
+                                "tap \"Replace saved sign-in\" to keep it as alice@example.com · Acme's.")
+        self.unchanged()
+
+    def test_use_of_the_account_already_on_never_writes_a_still_valid_saved_copy_over_the_one_in_use(self):
+        self.owner_logged_in_again_as_a()
+        saved = self.item(self.sg.SAVED_SERVICE, self.ka)
+        for name, kw in (("saved copy works", {"status": 200, "body": {"access_token": SECRET_A + "-fresh",
+                                                                     "refresh_token": SECRET_A + "-fresh-r",
+                                                                     "expires_in": 28800}}),
+                         ("no answer", {"status": 503})):
+            with self.subTest(case=name), self.answer(**kw):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertIsNone(ok)
+                self.assertTrue(words.startswith("You're already on alice@example.com · Acme. The sign-in in use "
+                                                 "isn't saved yet"), words)
+                self.unchanged()
+                self.assertEqual(json.loads(self.item(self.service))["claudeAiOauth"]["accessToken"], SECRET_A + "-new")
+                self.assertEqual(self.item(self.sg.SAVED_SERVICE, self.ka), saved)   # only Replace saves it
+                self.assertEqual(self.token_posts, [])
+
+    def saved_copy_shapes(self):
+        """(name, a patch making A's saved copy that shape): gone, not a sign-in, or not readable at all."""
+        real = self.sg._read
+
+        def shaped(value):
+            def read(service, account=""):
+                if (service, account) != (self.sg.SAVED_SERVICE, self.ka):
+                    return real(service, account)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return mock.patch.object(self.sg, "_read", read)
+        return (("missing", shaped(None)), ("malformed", shaped("{not json")),
+                ("unreadable", shaped(self.sg.KeychainError("security exited 51"))))
+
+    def test_use_of_the_account_already_on_needs_no_readable_saved_copy_when_its_sign_in_is_unsaved(self):
+        self.owner_logged_in_again_as_a()
+        for name, patch in self.saved_copy_shapes():
+            with self.subTest(case=name), patch:
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertIsNone(ok, words)
+                self.assertEqual(words, self.sg.IN_USE_UNSAVED.format(label="alice@example.com · Acme"))
+                self.unchanged()
+                self.assertEqual(self.token_posts, [])
+
+    def test_use_of_the_account_already_on_needs_no_readable_saved_copy_when_the_index_knows_its_sign_in(self):
+        self.sign_in(ACCT_A, OAUTH_A)                                      # on A, by the sign-in A was saved with
+        self.before = (self.item(self.service), self.identity())
+        for name, patch in self.saved_copy_shapes():
+            with self.subTest(case=name), patch, mock.patch.object(self.sg, "_write") as write:
+                if name == "missing":
+                    write.side_effect = self.sg.KeychainError("it did not read back")
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertEqual((ok, words), (None, "Already using alice@example.com · Acme — nothing to change."))
+                self.unchanged()
+                self.assertEqual(write.call_count, 0 if name == "unreadable" else 1)   # saved again when it can be
+
+    def test_a_dead_saved_copy_still_fails_use_of_another_account_or_an_unreadable_sign_in_in_use(self):
+        real = self.sg._read
+        for name, patch in self.saved_copy_shapes():                       # on B: A's copy is needed
+            with self.subTest(case=name), patch:
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
+                                                      "sign-in could not be read. Nothing changed."))
+                self.unchanged()
+        self.sign_in(ACCT_A, OAUTH_A)
+
+        def nothing_readable(service, account=""):
+            if service == self.sg.SAVED_SERVICE or service == self.service:
+                raise self.sg.KeychainError("x")
+            return real(service, account)
+        with mock.patch.object(self.sg, "_read", nothing_readable):
+            self.assertFalse(self.sg.switch(self.ws, self.cdir, self.ka)[0])
+
+    def test_a_folder_record_without_a_sign_in_still_answers_expired_for_a_refused_saved_copy(self):
+        self.sign_in(ACCT_A, OAUTH_A)                                      # on A by its settings...
+        items = [dict(i, p=json.dumps(MCP)) if i["s"] == self.service else i for i in self.items()]
+        self.keychain.write_text(json.dumps(items))                        # ...its record holding no sign-in
+        self.before = (self.item(self.service), self.identity())
+        with self.answer(400, {"error": "invalid_grant"}):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertFalse(ok)
+        self.assertEqual(words, self.sg.EXPIRED.format(label="alice@example.com · Acme"))
+        self.unchanged()
+
+    def test_a_use_tap_whose_fresh_card_cannot_be_posted_does_not_point_at_a_replace_button(self):
+        self.owner_logged_in_again_as_a()
+        with mock.patch.object(acc, "fresh_card", return_value={"why": "send_failed"}):
+            rc, out = self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t9")
+        self.assertEqual((rc, out), (0, {"status": "say", "card_why": "send_failed", "say":
+                                         "You're already on alice@example.com · Acme. Nothing changed. Open the "
+                                         "account card again to see what you can do with its sign-in."}))
+        self.assertNotIn("Replace saved sign-in", out["say"])
+        self.unchanged()
+
+    def test_a_tap_on_use_after_a_terminal_login_offers_replace_instead_of_looping_to_add(self):
+        self.owner_logged_in_again_as_a()
+        with self.answer(400, {"error": "invalid_grant"}):
+            rc, out = self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t9")
+        self.assertEqual((rc, out["status"]), (0, "say"), out)
+        self.assertTrue(out["say"].startswith("You're already on alice@example.com · Acme."), out)
+        self.assertNotIn("Add account", out["say"])
+        card = self.fake.cards()[-1]
+        self.assertEqual(card["text"].split(" ")[:4], ["You're", "already", "on", "alice@example.com"])
+        self.assertIn(acc.REPLACE_WORDS, [b.get("label") for b in card.get("buttons", [])])
+        self.unchanged()
+        rc, out = self.tap(acc.REPLACE_WORDS, event=f"$card{len(self.fake.calls)}", source_message_id="$t10")
+        self.assertEqual(out["status"], "done", out)
+        self.assertEqual(json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))["accessToken"], SECRET_A + "-new")
+
     def test_an_expired_sign_in_that_refreshes_is_switched_to_and_its_saved_copy_renewed(self):
         fresh = {"access_token": SECRET_A + "-fresh", "refresh_token": SECRET_A + "-fresh-r", "expires_in": 28800}
         with self.answer(200, fresh):
@@ -2897,8 +3028,10 @@ class SelfRunClaudeHealth(SelfRunBase):
     def test_the_unsaved_note_names_the_account_being_left_not_the_one_switched_to(self):
         with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 28800}):
             self.assertTrue(self.sg.switch(self.ws, self.cdir, self.ka)[0])       # B -> A
-        self.sign_in(ACCT_B, dict(OAUTH_B, accessToken=SECRET_B + "-wb", refreshToken=SECRET_B + "-wb-r"))
-        ok, words = self.sg.switch(self.ws, self.cdir, self.kb)                    # a B session wrote back; -> B
+        late = {"claudeAiOauth": dict(OAUTH_B, accessToken=SECRET_B + "-wb", refreshToken=SECRET_B + "-wb-r"), **MCP}
+        items = [dict(i, p=json.dumps(late)) if i["s"] == self.service else i for i in self.items()]
+        self.keychain.write_text(json.dumps(items))                                # a B session wrote its token back
+        ok, words = self.sg.switch(self.ws, self.cdir, self.kb)                    # the folder still names A; -> B
         self.assertTrue(ok, words)
         self.assertIn("going back to alice@example.com · Acme may need a new sign-in", words)
         self.assertNotIn("going back to bob@work.io", words)
@@ -2961,6 +3094,13 @@ class SelfRunClaudeHealth(SelfRunBase):
         refused = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, None)
         with mock.patch.object(urllib.request, "urlopen", side_effect=refused):
             self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b""))
+        grant = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, io.BytesIO(b'{"error":"invalid_grant"}'))
+        with mock.patch.object(urllib.request, "urlopen", side_effect=grant):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b'{"error":"invalid_grant"}'))
+        unreadable = urllib.error.HTTPError(self.sg.TOKEN_URL, 403, "Forbidden", {}, None)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=unreadable), \
+                mock.patch.object(unreadable, "read", side_effect=OSError("reset")):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (403, b""))
 
 
 class Identity(unittest.TestCase):
