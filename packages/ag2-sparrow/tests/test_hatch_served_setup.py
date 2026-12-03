@@ -2837,6 +2837,7 @@ class Upgrade(Base):
         record = self_upgrade.load_env_record()
         self.assertEqual(record["inflight"]["state_dir"], str(self.state.resolve()))
         self.assertEqual(record["inflight"]["snapshot"], str(self.state.resolve() / "rollback" / "0.5.4"))
+        self.assertEqual((record["inflight"]["generation"], record["generation"]), (1, 1))
         # A B from before the record left none behind, so nothing holds A.
         self_upgrade.env_record_path().unlink()
         cfg_a, state_a = self.other_install()
@@ -2844,16 +2845,55 @@ class Upgrade(Base):
         self.assertEqual(self.site.version(), "0.6.0")
         verified = self_upgrade.load_env_record()["verified"]
         self.assertEqual((verified["version"], verified["state_dir"]), ("0.6.0", str(state_a.resolve())))
+        journal = self_upgrade.state_path(self.state).read_text()
+        before = self.inventory()
         self.events.clear()
-        with mock.patch.object(self_upgrade, "restore") as restore:
-            self.assertEqual(self.settle(time.time() + 1), "0.6.0:superseded")
+        err = io.StringIO()
+        with mock.patch.object(self_upgrade, "restore") as restore, \
+                mock.patch.object(self_upgrade, "_run", self.fake()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(self_upgrade.maybe_start(self.cfg, None, "0.5.4", time.time() + 1),
+                             "0.6.0:order-unknown")
         restore.assert_not_called()
-        self.assertNotIn("stop", self.events)
-        self.assertEqual(self.site.version(), "0.6.0", "A's verified install stands")
+        self.assertEqual(self.events, [], "no stop, start or install")
+        self.assertEqual(self.inventory(), before, "A's verified install stands, unchanged")
+        self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal, "B stays unsettled")
+        self.assertIn("this attempt predates the environment record, and 0.6.0 was verified there", err.getvalue())
+        self.assertIn("--force-reinstall --no-deps ag2-sparrow==0.6.0 for the version this environment "
+                      "should run, then ag2-sparrow-hatch install", err.getvalue())
+        self.assertIn("left unverified files", self_upgrade.recovery_blocked(self.state))
+        self.assertEqual(self.held_for(cfg_a)[0], "env-held", "the hold is kept for every other install")
+        # The owner's path: the files verify (here A's 0.6.0 as installed), then install settles it.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(self_upgrade.release_hold(self.state))
+        self.assertIn("settled: the upgrade to 0.6.0, of unknown order, as superseded", out.getvalue())
+        self.assertEqual(self.inventory(), before, "nothing restored")
         state = self_upgrade.load_state(self.state)
         self.assertEqual((state["attempted"]["0.6.0"]["outcome"], state["attempted"]["0.6.0"]["phase"]),
                          ("superseded", "superseded"))
-        self.assertIsNone(self_upgrade.recovery_blocked(self.state))
+        self.assertNotIn("inflight", self_upgrade.load_env_record())
+        self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started")
+
+    def test_an_order_unknown_attempt_stays_held_while_the_files_do_not_verify(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().unlink()
+        self.verified_elsewhere("0.6.0")
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:order-unknown")
+        stray = self.site.site / "ag2_sparrow" / "new_in_target.py"
+        stray.write_text("x = 1\n")
+        held = self_upgrade.release_hold(self.state)
+        self.assertIn(f"do not verify (unrecorded {stray}", held)
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["phase"], "installing")
+        stray.unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(self_upgrade.release_hold(self.state))
+
+    def test_an_attempt_another_install_provably_verified_after_is_superseded(self):
+        self.crash_at_install(self.cfg)  # own in-flight entry at generation 1
+        self.verified_elsewhere("0.6.0", at=0.0)  # generation 2: an earlier clock is not read
+        with mock.patch.object(self_upgrade, "restore") as restore:
+            self.assertEqual(self.settle(time.time() + 1), "0.6.0:superseded")
+        restore.assert_not_called()
         self.assertNotIn("inflight", self_upgrade.load_env_record())
 
     def _run_for(self, cfg):
@@ -2890,7 +2930,6 @@ class Upgrade(Base):
         for text in ("not json", "[]", '{"inflight": 1}'):
             path.write_text(text)
             self.assertIn("cannot be read", self_upgrade.env_hold(self.state))
-            self.assertIsNone(self_upgrade._superseded_by(self.state, {"at": 1.0}, "0.5.4"))
             self_upgrade._env_settled(self.state, "0.6.0", "0.6.0")
             self.assertEqual(path.read_text(), text, "left for the owner, untouched")
 
@@ -2938,17 +2977,70 @@ class Upgrade(Base):
         self.assertNotIn("inflight", self_upgrade.load_env_record(), "the crash settles its entry")
         self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started")
 
-    def test_only_a_newer_version_verified_after_the_attempt_began_supersedes_it(self):
-        for version, later in (("0.9.0", False), ("0.5.4", True)):
-            with self.subTest(version=version, verified_after=later):
+    def test_restore_order_is_decided_by_generation_and_unknown_order_changes_nothing(self):
+        far = time.time() + 10 ** 6
+        cases = (  # (label, this attempt's generation, the sibling's verified one, its clock, expected)
+            ("verified before the attempt began, its clock later", 5, 3, far, "rolled-back"),
+            ("verified after the attempt began, its clock earlier", 5, 7, 0.0, "superseded"),
+            ("the same generation", 5, 5, 1.0, "order-unknown"),
+            ("no generation on the verified version", 5, None, far, "order-unknown"),
+            ("no generation on the attempt", None, 7, 1.0, "order-unknown"),
+            ("neither has one", None, None, 1.0, "order-unknown"))
+        for label, mine, theirs, at, want in cases:
+            with self.subTest(label):
                 shutil.rmtree(self.state, ignore_errors=True)
                 self.site.install("0.5.4")
                 self_upgrade.env_record_path().unlink(missing_ok=True)
                 self.crash_at_install(self.cfg)
-                began = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["at"]
-                self.verified_elsewhere(version, began + 1 if later else began - 1)
-                self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
-                self.assertEqual(self.site.version(), "0.5.4")
+                record = self_upgrade.load_env_record()
+                record["inflight"].pop("generation")
+                if mine is not None:
+                    record["inflight"]["generation"] = mine
+                record["verified"] = {"version": "0.4.0", "at": at, "state_dir": str(self.home / "other")}
+                if theirs is not None:
+                    record["verified"]["generation"] = theirs
+                self_upgrade.env_record_path().write_text(json.dumps(record))
+                before, journal = self.inventory(), self_upgrade.state_path(self.state).read_text()
+                self.events.clear()
+                self.assertEqual(self.settle(time.time() + 1), f"0.6.0:{want}")
+                if want == "rolled-back":
+                    self.assertEqual(self.site.version(), "0.5.4")
+                    continue
+                self.assertEqual(self.inventory(), before, "no file changed")
+                self.assertEqual(self.events, [], "nothing stopped or started")
+                if want == "order-unknown":
+                    self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal)
+                    self.assertEqual(self_upgrade.load_env_record()["inflight"]["order"], "unknown")
+                    self.assertIn("left unverified files", self_upgrade.recovery_blocked(self.state))
+
+    def test_a_legacy_attempt_on_a_host_with_another_install_is_order_unknown(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().unlink()  # a journal from before the record
+        other = self.home / ".config" / "ag2-sparrow-hatch.dev" / "config"
+        other.parent.mkdir(parents=True)
+        other.write_text("AGENT_MXID=@dev:dev.ag2.space\n")
+        before = self.inventory()
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:order-unknown")
+        self.assertEqual(self.inventory(), before)
+        other.unlink()
+        self.assertEqual(self.settle(time.time() + 2), "0.6.0:order-unknown",
+                         "the hold it left is of unknown order too")
+
+    def test_order_unknown_bookkeeping_edges(self):
+        path = self_upgrade.env_record_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        theirs = {"inflight": {"state_dir": str(self.home / "other"), "target": "0.7.0"}}
+        path.write_text(json.dumps(theirs))
+        self_upgrade._hold_order_unknown(self.state, "0.6.0", "0.5.4")
+        self.assertEqual(json.loads(path.read_text()), theirs, "another install's entry is never replaced")
+        path.write_text("not json")
+        self.assertFalse(self_upgrade.order_unknown(self.state))
+
+    def test_a_legacy_attempt_on_a_primary_only_host_restores_as_before(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().unlink()  # a journal from before the record, no other install
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
+        self.assertEqual(self.site.version(), "0.5.4")
 
     def test_uninstall_keeps_the_hold_until_the_files_verify_then_releases_it(self):
         self.crash_at_install(self.cfg)
@@ -3670,7 +3762,8 @@ class Upgrade(Base):
                 if drift:
                     (self.site.site / "ag2_sparrow" / "__init__.py").write_text("drifted = 1\n")
                 if superseded:
-                    self.verified_elsewhere("0.9.0", clock.time() + 1)
+                    self_upgrade._env_inflight(self.state, target, self.site.distribution().version)
+                    self.verified_elsewhere("0.9.0")
                 failing = mock.patch.object(self_upgrade, "restore", side_effect=OSError("disk"))
                 with mock.patch.object(self_upgrade, "_run", self.fake()), \
                         (contextlib.nullcontext() if restore_ok else failing):
@@ -3757,12 +3850,21 @@ class Upgrade(Base):
                     ending()
         return saved
 
-    def verified_elsewhere(self, version, at):
-        """Another install on this environment verified `version` at `at`."""
+    MISSING = object()
+
+    def verified_elsewhere(self, version, at=1.0, generation=None):
+        """Another install on this environment verified `version`: by default the next generation
+        after the record's, so after every attempt it holds; MISSING leaves the generation out."""
         path = self_upgrade.env_record_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"verified": {"version": version, "at": at,
-                                                 "state_dir": str(self.home / "other-state")}}))
+        record = json.loads(path.read_text()) if path.exists() else {}
+        if generation is None:
+            generation = record.get("generation", 0) + 1
+        verified = {"version": version, "at": at, "state_dir": str(self.home / "other-state")}
+        if generation is not self.MISSING:
+            verified["generation"] = record["generation"] = generation
+        record["verified"] = verified
+        path.write_text(json.dumps(record))
 
     def spawn_fails(self, now):
         with mock.patch.object(self_upgrade, "_spawn", return_value=False):

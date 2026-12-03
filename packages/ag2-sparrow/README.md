@@ -915,8 +915,15 @@ them upgrades, rolls back or restarts at a time; each keeps its own journal in i
 dir. Beside that lock, the environment's record (`<same name>.json`) holds the attempt now
 changing its files (which install, its target and its snapshot) and the last version verified
 there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
-attempt is unsettled, and a crashed attempt is never restored over a newer version another
-install verified after it began: it is settled as `superseded`, nothing restored.
+attempt is unsettled. The record orders attempts and verified versions by a generation counter
+it raises under the lock, never by clock. A crashed attempt is restored only when no newer
+verified install provably exists. When another install verified at a later generation it is
+settled as `superseded`, nothing restored. When the order cannot be established (no generation,
+equal ones, or a crash from before the record on a host where another install exists or verified)
+it is `order-unknown`: no file changes, the other installs stay held, and the log says how to
+clear it: `pip install --force-reinstall --no-deps ag2-sparrow==<version>` for the version the
+environment should run, then `ag2-sparrow-hatch [--instance NAME] install`, which settles the
+attempt once the installed files verify.
 While another install's attempt is unsettled, keepawake settles nothing of its own (settling can
 restart or roll back) and restarts no listener (`reason=upgrade-held`), and `install` starts none. `uninstall --keepalive` removes the keepawake that settles an install's
 attempt, so it clears that install's in-flight entry from the record, restoring nothing, but only

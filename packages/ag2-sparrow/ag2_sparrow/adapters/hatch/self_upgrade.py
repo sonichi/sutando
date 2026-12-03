@@ -41,10 +41,13 @@ hook: line) is never applied: the hook wakes the agent once with it.
 
 Every install on one Python environment (--instance) shares its record (env_record_path,
 under the same lock): the attempt changing its files, with its snapshot, and the last version
-verified there. No upgrade starts while another install's attempt is unsettled (env-held), and
-a dead attempt is never restored over a newer version another install verified after it began:
-it is settled as superseded instead. With the hold in place that arises only from a record an
-install left before this rule (no in-flight entry held the other). Uninstalling the keepawake
+verified there, each stamped with the record's generation, a counter raised under the lock (no
+clock decides order). No upgrade starts while another install's attempt is unsettled (env-held).
+A dead attempt is restored only when no newer verified install provably exists; it is superseded
+when another install verified at a later generation, and otherwise (no generation on either side,
+equal ones, or a journal from before the record on a host where another install exists or
+verified) it is order-unknown: nothing changes, the hold stays, and the owner's install settles
+it once the installed files verify. Uninstalling the keepawake
 of an install clears its own in-flight entry (release_inflight), restoring nothing."""
 from __future__ import annotations
 
@@ -400,11 +403,23 @@ def load_env_record() -> dict:
     return record
 
 
+def _generation(value) -> "int | None":
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _next_generation(record: dict) -> int:
+    """The environment's change counter, raised under its lock: it orders attempts and verified
+    versions without any clock."""
+    record["generation"] = (_generation(record.get("generation")) or 0) + 1
+    return record["generation"]
+
+
 def _env_inflight(state_dir: Path, target: str, previous: str) -> None:
     """Record, before any file changes, which install's attempt changes the environment now."""
     record = load_env_record()
+    generation = _next_generation(record)
     record["inflight"] = {"state_dir": str(Path(state_dir).resolve()), "target": target,
-                          "from": previous, "at": time.time(),
+                          "from": previous, "at": time.time(), "generation": generation,
                           "snapshot": str(Path(state_dir).resolve() / ROLLBACK_DIR / previous)}
     _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
 
@@ -421,7 +436,8 @@ def _env_settled(state_dir: Path, target: str, verified: "str | None" = None) ->
     if inflight.get("state_dir") == own and inflight.get("target") == target:
         record.pop("inflight")
     if verified:
-        record["verified"] = {"version": verified, "at": time.time(), "state_dir": own}
+        record["verified"] = {"version": verified, "at": time.time(), "state_dir": own,
+                              "generation": _next_generation(record)}
     if record or env_record_path().exists():
         _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
 
@@ -446,6 +462,12 @@ def env_hold(state_dir: Path) -> "str | None":
         return (f"the upgrade to {target} by the install in {other} is not settled "
                 f"({blocked or tried.get('phase') or 'started'}); it settles on that install's keepawake")
     return None
+
+
+def _reinstall_command(version: "str | None" = None) -> str:
+    version = _metadata_version() if version is None else version
+    return shlex.join([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps",
+                       f"{PACKAGE}=={version}" if version else PACKAGE])
 
 
 def release_inflight(state_dir: Path) -> "tuple[int, str]":
@@ -479,8 +501,7 @@ def release_inflight(state_dir: Path) -> "tuple[int, str]":
         if problems:
             version = _metadata_version()
             again = _cli.command_line(_cli.REPLY_COMMAND, "uninstall", "--keepalive")
-            reinstall = shlex.join([sys.executable, "-m", "pip", "install", "--force-reinstall",
-                                    "--no-deps", f"{PACKAGE}=={version}" if version else PACKAGE])
+            reinstall = _reinstall_command(version)
             return 1, (f"kept: this install's in-flight upgrade to {target} ({phase}) still holds the "
                        f"other installs on {env_record_path()}, because the installed files do not "
                        f"verify ({'; '.join(problems[:3])}{' ...' if len(problems) > 3 else ''}). "
@@ -494,20 +515,62 @@ def release_inflight(state_dir: Path) -> "tuple[int, str]":
                f"journal is kept in {state_path(state_dir)}")
 
 
-def _superseded_by(state_dir: Path, tried: dict, previous: str) -> "dict | None":
-    """Another install's verified version, newer than `previous` and verified after this attempt
-    began: restoring `previous` would undo it. None otherwise, or when that cannot be read."""
+def _restore_order(state_dir: Path, target: str) -> "tuple[str, str, dict]":
+    """Whether restoring this install's snapshot for its dead attempt on `target` provably undoes
+    no newer verified install: ("restore", ...), ("superseded", why, verified) when another install
+    verified after the attempt began, else ("order-unknown", why, {}). Generations decide, never
+    clocks; an attempt with none (a journal from before the record) restores only on a host where
+    no other install exists or verified anything."""
+    record = load_env_record()
+    own = str(Path(state_dir).resolve())
+    inflight, verified = record.get("inflight") or {}, record.get("verified") or {}
+    other = bool(verified) and verified.get("state_dir") != own
+    mine = _generation(inflight.get("generation")) \
+        if inflight.get("state_dir") == own and inflight.get("target") == target else None
+    if mine is None and inflight.get("state_dir") == own and inflight.get("order") == "unknown":
+        return "order-unknown", "it was found of unknown order before; only the owner settles it", {}
+    if mine is not None:
+        if not other:
+            return "restore", "", {}
+        theirs = _generation(verified.get("generation"))
+        if theirs is None or theirs == mine:
+            return "order-unknown", (f"{verified.get('version')} verified by the install in "
+                                     f"{verified.get('state_dir')} carries no generation after this "
+                                     "attempt's"), {}
+        if theirs > mine:
+            return "superseded", "", verified
+        return "restore", "", {}
+    if other:
+        return "order-unknown", (f"this attempt predates the environment record, and "
+                                 f"{verified.get('version')} was verified there by the install in "
+                                 f"{verified.get('state_dir')}"), {}
+    others = _cli._other_configs()
+    if others:
+        return "order-unknown", (f"this attempt predates the environment record, and another install "
+                                 f"shares this host ({others[0].parent}) with no record of what it "
+                                 "verified"), {}
+    return "restore", "", {}
+
+
+def _hold_order_unknown(state_dir: Path, target: str, previous: str) -> None:
+    """Keep the other installs held by this unsettled attempt, marked as of unknown order."""
+    record = load_env_record()
+    own = str(Path(state_dir).resolve())
+    inflight = record.get("inflight") or {}
+    if inflight.get("state_dir") not in (None, own):
+        return
+    record["inflight"] = dict(inflight, state_dir=own, target=target, order="unknown",
+                              **{"from": inflight.get("from", previous)})
+    _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
+
+
+def order_unknown(state_dir: Path) -> bool:
+    """Whether this install's dead attempt was left unsettled because its order is unknown."""
     try:
-        verified = load_env_record().get("verified") or {}
+        inflight = load_env_record().get("inflight") or {}
     except JournalError:
-        return None
-    newer, base = parse_version(verified.get("version")), parse_version(previous)
-    at = verified.get("at")
-    if (verified.get("state_dir") in (None, str(Path(state_dir).resolve())) or newer is None
-            or base is None or not newer > base or not isinstance(at, (int, float))
-            or not at > tried.get("at", 0)):
-        return None
-    return verified
+        return False
+    return inflight.get("state_dir") == str(Path(state_dir).resolve()) and inflight.get("order") == "unknown"
 
 
 @contextlib.contextmanager
@@ -944,13 +1007,21 @@ def _release_own_hold(state_dir: Path) -> "str | None":
         if held is None:
             return None
         attempted = load_state(state_dir)["attempted"] if "cannot be read" not in held else {}
-        if not any(t.get("phase") == "restore-failed" for t in attempted.values()):
+        unknown = [k for k, t in attempted.items()
+                   if t.get("outcome") == "started" and t.get("phase") in MUTATING_PHASES] \
+            if order_unknown(state_dir) else []
+        if not unknown and not any(t.get("phase") == "restore-failed" for t in attempted.values()):
             return held
         problems = verify_installed(_distribution())
         if problems:
             return (f"{held}, and the installed files do not verify ({'; '.join(problems[:3])}"
                     f"{' ...' if len(problems) > 3 else ''}); reinstall ag2-sparrow with pip "
                     "--force-reinstall, then run install again")
+        for target in unknown:
+            # The owner reinstalled a version that verifies: nothing is restored over it.
+            _finish(state_dir, target, "superseded")
+            print(f"settled: the upgrade to {target}, of unknown order, as superseded (the installed "
+                  "files verify against their RECORD; nothing was restored)")
         if clear_blocked(state_dir):
             print("cleared: a failed self-upgrade's hold on restarting Sparrow (the installed "
                   "files verify against their RECORD)")
@@ -1097,9 +1168,18 @@ def settle_attempt(cfg: dict, state_dir: Path, now: float) -> "str | None":
             # Whether another install verified a newer version is unknown: restore nothing yet.
             print(f"upgrade: {target}: not settled: {e}", file=sys.stderr)
             return f"{target}:env-unknown"
-        newer = _superseded_by(state_dir, tried, previous)
-        if newer:
-            # Another install verified a newer version since: its snapshot of `previous` is stale.
+        order, unknown, newer = _restore_order(state_dir, target)
+        if order == "order-unknown":
+            # A restore might replace a newer verified install: change no file, keep the hold.
+            _hold_order_unknown(state_dir, target, previous)
+            print(f"upgrade: {target}: order-unknown, nothing restored: {unknown}. Other installs "
+                  f"stay held. To clear it, run {_reinstall_command()} for the version this "
+                  "environment should run, then ag2-sparrow-hatch install (with this install's "
+                  "--instance): once the installed files verify, it settles this attempt",
+                  file=sys.stderr)
+            return f"{target}:order-unknown"
+        if order == "superseded":
+            # Another install verified after this attempt began: its snapshot of `previous` is stale.
             tried.update(outcome="superseded", phase="superseded")
             save_state(state_dir, state)
             _env_settled(state_dir, target)
