@@ -417,7 +417,7 @@ through while the seat still shows its limit. Claude Code's usage-limit menu tak
 line: within `SWITCH_FRESH_S` of a switch it gets at most one Escape per switch (no option chosen;
 the switch is the owner's answer to that limit). The pane is read just before the send, and the
 Escape goes through the fenced key sender: the tmux server sends it only while each row of that menu,
-its heading and its key hint are still drawn on their screen lines (`#{C/r:…}`), no turn-in-flight line is drawn, and the pane's process, cursor and history size are as
+its heading and its key hint are still drawn on their screen lines (`#{C/r:…}`; a heading or hint no longer drawn when the fence is built sends none, as does a menu read with neither), no turn-in-flight line is drawn, and the pane's process, cursor and history size are as
 read, checked in the same server command as the key, so a screen redrawn in place gets none. Only an exit that means no key was sent (the fence refused, the
 sender was busy or could not start) gives the claim back; a sent or uncertain Escape keeps it,
 whatever the screen shows next, and no second Escape follows. `continue` is sent, on that pass or a

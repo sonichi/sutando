@@ -1228,6 +1228,28 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "menu")
         self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
 
+    def test_a_heading_or_hint_redrawn_between_the_read_and_the_fence_is_never_dispatched(self):
+        # The choices stay drawn; the heading or key hint read is gone when the fence would be built.
+        for name, after in (("heading", MENU.replace("What do you want to do?", "Allow this command to run?")),
+                            ("key hint", MENU.replace("Enter to confirm · Esc to cancel", "Enter to confirm"))):
+            with self.subTest(case=name):
+                self.setUp()
+                self.assertEqual(pam.menu_rows(after), pam.menu_rows(MENU), "the choices are as they were")
+                self.panes[self.session(W1)] = MENU
+                self.sign_in("B")
+                self.before_screen = lambda: self.panes.__setitem__(self.session(W1), after)
+                self.assertEqual(self.go()["result"], "menu")
+                self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
+                self.assertEqual(pam.continued_for(self.ws, W1), {})
+
+    def test_a_menu_read_with_no_heading_or_hint_beside_it_gets_no_key(self):
+        bare = "\n".join(pam.menu_rows(MENU)) + "\n"
+        self.assertEqual((pam.stopped_at_limit(bare), pam.menu_context(bare)), ("menu", []))
+        self.panes[self.session(W1)] = bare
+        self.sign_in("B")
+        self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
+
     def test_only_a_live_numbered_menu_has_rows_to_fence(self):
         self.assertEqual(pam.menu_rows(""), [])
         self.assertEqual(pam.menu_rows(IDLE), [])

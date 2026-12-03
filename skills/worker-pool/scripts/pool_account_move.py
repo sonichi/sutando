@@ -250,9 +250,11 @@ def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
     import tmux_pane_keys
     text = capture(socket, session, runner)
     rows = menu_rows(text) if stopped_at_limit(text) == "menu" else []
-    searches = [*map(_row_search, rows + menu_context(text)), _WORKING_ROW]
-    seen = _screen(socket, session, runner, searches) if rows else []
-    if not seen or "0" in seen[5:5 + len(rows)] or seen[-1] != "0":
+    around = menu_context(text) if rows else []
+    searches = [*map(_row_search, rows + around), _WORKING_ROW]
+    seen = _screen(socket, session, runner, searches) if around else []
+    # Every row read (choices, heading, key hint) must be drawn now: an absent one is never a condition.
+    if not seen or "0" in seen[5:-1] or seen[-1] != "0":
         return "not-sent"
     pane = seen[0]
     terms = ["#{==:#{%s},%s}" % pair for pair in zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), seen[1:5])]
