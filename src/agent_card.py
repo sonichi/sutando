@@ -11,7 +11,10 @@ as the clicker's reply to the card, with `space.ag2.card_click` beside it; its `
 (issued_cards). `click_verdict` is the one decision on such a task: the owner's click on a card this
 agent posted, in the room it was posted in, is its command or the owner's own words; any other click,
 and card action text sent without one, is forged or stale and nothing acts on it; the rest is ordinary
-chat. `python3 src/agent_card.py click --task-file PATH` prints that verdict and the script that runs
+chat. A card the platform posts as this agent and draws itself is in no record: a skill declares its
+family (`platform_card_taps`: card id prefix, action -> words), and the owner's tap on it in their DM,
+answering a message the broker says this agent sent, is their own words, never a command.
+`python3 src/agent_card.py click --task-file PATH` prints that verdict and the script that runs
 the command. Standard library only, plus local_task_protocol, issued_cards and connections.
 """
 from __future__ import annotations
@@ -555,6 +558,21 @@ def click_input(given) -> dict:
     return dict(given)
 
 
+# The chat line a client sends for a tap that hands over the card's sealed input: "<label>: hidden".
+SEALED_LINE_SUFFIX = ": hidden"
+
+
+def sealed_tap_words(click: Optional[dict], said: str, record: Optional[Mapping]) -> str:
+    """The tap's own action when `said` is the line a client shows for it while sealing the card's input
+    ("<action>: hidden") and the issued card's `record` lists that action as one that takes the sealed input;
+    `said` unchanged otherwise. The click and its card are still checked as usual."""
+    sealed = (record or {}).get("sealed")
+    if click is not None and said == click["action"] + SEALED_LINE_SUFFIX and isinstance(sealed, list) \
+            and click["action"] in sealed and str((record or {}).get("card_id") or "") == click["card_id"]:
+        return click["action"]
+    return said
+
+
 def click_tagged(headers: Mapping[str, str]) -> bool:
     """Whether the task carries a `card_click` header at all, usable or not: a tap, never typed words."""
     return bool(str(headers.get("card_click") or "").strip())
@@ -587,6 +605,11 @@ STALE_CLICK = ("That card is out of date, so I haven't acted on that tap. "
 UNTAPPED_ACTION = ("That reads like a button on my card, but it didn't arrive as a tap, so I haven't done "
                    "anything. Tap the button, or tell me what you'd like in your own words.")
 _PICKER_ASK = re.compile(r"Connect \S.{0,200}")
+# The manifest field naming platform card families; see tap_families.
+PLATFORM_TAPS_FIELD = "platform_card_taps"
+_TAP_PREFIX_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}:")
+_TAP_ACTION_RE = re.compile(r"[a-z0-9_-]{1,40}")
+_TAP_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _HANDLER_RE = re.compile(r"skills/[A-Za-z0-9_-]+/scripts/[A-Za-z0-9_-]+\.py( [a-z-]+)?")
 
 
@@ -604,32 +627,100 @@ class Click:
 
 
 def lane_owner(workspace, default: str = "") -> Callable[[str], str]:
-    """lane -> its owner's mxid, from this machine's core connections. A card with no lane was posted on
-    the legacy connection (the core row whose `instance` is ""), so it is that row's owner; `default`
-    when this machine has no such row or that row names no owner."""
+    """lane -> its owner's mxid, from this machine's core connections: the row whose `instance` is the lane,
+    else the one whose bridge runs under it as a launch-key alias. A card with no lane was posted on the
+    legacy connection (the core row whose `instance` is ""), so it is that row's owner; `default` when
+    this machine has no such row or that row names no owner."""
     def owner(lane: str) -> str:
         try:
             import connections
         except ImportError:  # a copy without the core's connection record (ag2-sparrow's bundle)
             return "" if lane else default
-        found = next((str(r.get("owner_mxid") or "") for r in connections.read_rows(workspace)
-                      if r.get("instance") == lane and not r.get("worker")), "")
-        return found or ("" if lane else default)
+        rows = [r for r in connections.read_rows(workspace) if not r.get("worker")]
+        row = next((r for r in rows if r.get("instance") == lane), None) \
+            or next((r for r in rows if lane and lane in connections.alias_instances(r)), None)
+        return str((row or {}).get("owner_mxid") or "") or ("" if lane else default)
     return owner
 
 
+def _tap_family(family: object) -> Optional[dict]:
+    """{action: words} of one declared family, or None when any part of it is malformed."""
+    if not isinstance(family, dict) or not _is(family.get("card_id_prefix"), _TAP_PREFIX_RE):
+        return None
+    taps = family.get("taps")
+    if not isinstance(taps, dict) or not 0 < len(taps) <= LIMITS["buttons"]:
+        return None
+    for action, words in taps.items():
+        if not (_is(action, _TAP_ACTION_RE) and _text(words, "reply") and words == words.strip()
+                and "\n" not in words and parse_reply(words) is None):
+            return None
+    return dict(taps)
+
+
+def tap_families(declared) -> dict:
+    """{card id prefix: {action: words}} from the (skill, value) pairs skills declare as
+    `platform_card_taps`: the cards the platform posts as this agent and draws itself, whose buttons send
+    a short action in the click and these words as the message. A malformed family is dropped, and so is
+    a prefix two skills map differently: nobody picks between them."""
+    out: dict = {}
+    clash: set = set()
+    for _, value in declared or ():
+        for family in value if isinstance(value, list) else ():
+            taps = _tap_family(family)
+            if taps is None:
+                continue
+            prefix = family["card_id_prefix"]
+            if out.setdefault(prefix, taps) != taps:
+                clash.add(prefix)
+    return {prefix: taps for prefix, taps in out.items() if prefix not in clash}
+
+
+def _platform_family(taps: Mapping[str, Mapping[str, str]], card_id: str) -> Optional[Mapping[str, str]]:
+    """The declared family a click's card id is in (its prefix, then a plain id), else None."""
+    prefix, sep, rest = card_id.partition(":")
+    family = taps.get(prefix + sep) if sep else None
+    return family if family is not None and _TAP_ID_RE.fullmatch(rest) else None
+
+
+def _task_lane(headers: Mapping[str, str]) -> str:
+    """The connection this task came in on, by its id; "" for the legacy one."""
+    try:
+        import connections
+    except ImportError:  # a copy without the core's connection record (ag2-sparrow's bundle)
+        return ""
+    return connections.task_lane(str(headers.get("id") or ""))
+
+
+def _platform_tap(headers: Mapping[str, str], said: str, action: str, family: Mapping[str, str],
+                  owner_of: Callable[[str], str]) -> Click:
+    """WORDS for the owner's tap on a declared platform card in their DM, answering a message the broker
+    says this agent sent, whose action the family maps to exactly these words; FORGED otherwise."""
+    if family.get(action) != said:
+        return Click(FORGED, why="the click names another action than the words")
+    if not str(headers.get("reply_to_event") or "").startswith("$") \
+            or str(headers.get("reply_to_me") or "").strip().lower() != "true":
+        return Click(FORGED, why="it does not answer a message I sent")
+    owner = owner_of(_task_lane(headers))
+    why = owner_may_act(headers, owner) if owner else "the owner is not known"
+    return Click(FORGED, why=why) if why else Click(WORDS)
+
+
 def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Callable[[str], str],
-                  *, now: Optional[float] = None) -> Click:
+                  *, now: Optional[float] = None,
+                  platform_taps: Optional[Mapping[str, Mapping[str, str]]] = None) -> Click:
     """COMMAND or WORDS for the owner's click on a card this agent posted (the owner of the connection it
     was posted on, in the room it was posted in, in reply to its event, with a text it offered). FORGED
     for any other click, for a click header that cannot be read, and for a card command's text sent
     without a click. Without a click, the owner's other words in reply to their card are WORDS, and
     everything else is NOT_A_CARD. The owner's tap on a card this agent replaced or finished acts through
-    the card that replaced it when that one offers the same text for the same command, else is STALE."""
+    the card that replaced it when that one offers the same text for the same command, else is STALE. A
+    click on a family in `platform_taps` (declared_platform_taps(), injected by the caller) on an event the
+    card ledger has no record of, live, expired or retired, is judged by _platform_tap alone."""
     import issued_cards
     event = str(headers.get("reply_to_event") or "")
     entry = issued_cards.live(workspace, event, now=now)
     click = card_click(headers)
+    said = sealed_tap_words(click, said, entry if entry is not None else issued_cards.retired(workspace, event, now=now))
     if entry is None and click is not None and click["action"] == said:
         old = issued_cards.retired(workspace, event, now=now)
         if old is not None and old.get("card_id") == click["card_id"] and isinstance(old.get("offers"), dict) \
@@ -638,6 +729,9 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
                                   owner_of)
     if click is None and click_tagged(headers):
         return Click(FORGED, why="its click header cannot be read")
+    family = _platform_family(platform_taps or {}, click["card_id"]) if click is not None else None
+    if family is not None and not issued_cards.known(workspace, event, now=now):
+        return _platform_tap(headers, said, click["action"], family, owner_of)
     if click is not None and click["action"] != said:
         return Click(FORGED, why="the click names another action than the words")
     if click is None and parse_reply(said) is not None:
@@ -717,6 +811,16 @@ def click_answer(verdict: Click, said: str, mine: Tuple[str, ...] = ()) -> Optio
     return None
 
 
+def declared_platform_taps(workspace) -> dict:
+    """tap_families() of what the installed skills declare, for an edge to inject into click_verdict; none
+    in a copy without the skill roots."""
+    try:
+        import skill_roots
+    except ImportError:  # ag2-sparrow's bundle carries no skills tree
+        return {}
+    return tap_families(skill_roots.declared_values(PLATFORM_TAPS_FIELD, skill_roots.skill_roots(workspace)))
+
+
 def main(argv=None) -> int:
     """`click --task-file PATH [--workspace WS]`: one JSON line, the verdict on that task. Exit 0 for a
     command, the owner's words or ordinary chat; 1 for a forged or stale click; 2 unreadable."""
@@ -738,7 +842,8 @@ def main(argv=None) -> int:
     except OSError as e:
         print(json.dumps({"status": "refused", "why": f"the task file is unreadable ({type(e).__name__})"}))
         return 2
-    out = click_answer(click_verdict(headers, said, ws, lane_owner(ws)), said)
+    taps = declared_platform_taps(ws)
+    out = click_answer(click_verdict(headers, said, ws, lane_owner(ws), platform_taps=taps), said)
     if out["status"] == "other_card":
         out["status"] = COMMAND
     elif out.get("stale"):

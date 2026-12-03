@@ -13,6 +13,10 @@
     "switch_options": {"$ref": "#/$defs/switch_options"},
     "plan": {"oneOf": [{"$ref": "#/$defs/plan"}, {"type": "null"}]},
     "identity": {"$ref": "#/$defs/identity"},
+    "shared_with_core": {
+      "description": "Present (true) only in a pool worker's own block when it signs in from the core's Claude folder: its plan, identity and usage are the core's. Absent otherwise.",
+      "const": true
+    },
     "workers": {
       "type": "array",
       "maxItems": 16,

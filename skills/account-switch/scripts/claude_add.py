@@ -54,8 +54,8 @@ CANCELLED = "Cancelled the sign-in. " + NOTHING
 STALE = "That sign-in is no longer the one waiting, so I took nothing. " + NOTHING
 UNSEALED = ("That code didn't come encrypted for this sign-in, so I dropped it unread and ended the sign-in. "
             + NOTHING + " Update the app and tap Add account… to start again.")
-NO_VALUE = ("This app didn't send the code encrypted, so I took nothing and ended the sign-in. " + NOTHING
-            + " Update the app and tap Add account… to start again.")
+NO_VALUE = ("This app can't send the sign-in code securely yet, so I took nothing and ended the sign-in. " + NOTHING
+            + " Finish on the computer that runs the core.")
 BAD = "That isn't the code the sign-in page shows, so I ended the sign-in. " + NOTHING + " Tap Add account… to start again."
 FAILED = "The sign-in didn't finish: %s. " + NOTHING + " Tap Add account… to try again."
 NOT_SUBSCRIPTION = ("That sign-in isn't a Claude subscription (claude.ai) account; only those can be added here. "
