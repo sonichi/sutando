@@ -1264,6 +1264,19 @@ class PhoneSignIn(Remote):
         self.assertNotIn("message", refused["text"])
         self.assertIn("update the app", refused["text"])
 
+    def test_without_cryptography_the_card_refuses_with_no_seal(self):
+        # `cryptography` is the `seal` extra, not a dependency: with it unimportable the real new_key fails
+        # and the card refuses, as with a stubbed ImportError above.
+        blocked = {k: None for k in list(sys.modules) if k == "cryptography" or k.startswith("cryptography.")}
+        blocked["cryptography"] = None
+        self.posted()
+        with mock.patch.dict(sys.modules, blocked):
+            rc, out = self.tap("task-nocrypto", ADD)
+        self.assertIn("(account-signin-refused)", out["refused"])
+        self.assertIn(ac.NO_SEAL, self.queued()[-1]["card"]["text"])
+        self.assertNotIn("input", self.queued()[-1]["card"])
+        self.assertFalse((self.sign_in_dir() / accounts.SEAL_FILE).exists())
+
     def test_a_refused_code_says_why_and_the_sign_in_is_over(self):
         self.started_card()
         self.give_answer = (False, "Couldn't log in: bad code")
@@ -1382,6 +1395,27 @@ class OneTimeStore(Remote):
             self.assertEqual(ci.sweep(self.bridge, now=time.time() + ci.TTL_S + 1), 0)
         with mock.patch.object(Path, "iterdir", side_effect=OSError("denied")):
             self.assertEqual(ci.sweep(self.bridge), 0)
+
+
+class NoCryptographyImport(unittest.TestCase):
+    """The listener and its card modules import with `cryptography` absent: it is the optional `seal` extra."""
+
+    def test_the_listener_imports_without_cryptography(self):
+        import subprocess
+        code = (
+            "import sys\n"
+            "class Block:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'cryptography' or name.startswith('cryptography.'):\n"
+            "            raise ImportError('blocked: ' + name)\n"
+            "sys.meta_path.insert(0, Block())\n"
+            "import ag2_sparrow.remote_gateway_bridge, ag2_sparrow.card_seal\n"
+            "import ag2_sparrow.adapters.claude_code.account_card\n"
+            "assert not any(m == 'cryptography' or m.startswith('cryptography.') for m in sys.modules)\n"
+            "print('ok')\n")
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr[-2000:])
 
 
 if __name__ == "__main__":

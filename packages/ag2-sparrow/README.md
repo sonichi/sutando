@@ -74,6 +74,10 @@ The boundaries the contract establishes (`outbox.py`, `outbox_adapter.py`,
 pipx install ag2-sparrow        # or: pip install ag2-sparrow
 ```
 
+The phone sign-in's encrypted code box (the Add-account card) needs the `seal`
+extra: `pip install "ag2-sparrow[seal]"`. Without it that card says it cannot
+encrypt a sign-in code and takes none; everything else works.
+
 ## Single-file download
 
 No pip or pipx? Each `sparrow-v<version>` GitHub Release also carries the
