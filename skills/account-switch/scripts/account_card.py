@@ -1364,6 +1364,12 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         if ok is None:
             release_tap(ws, tap)
             audit(ws, headers, audit_key, "already_using", t)
+            if words.startswith(signins.IN_USE_UNSAVED.split("{")[0]):
+                # A fresh card carries the "Replace saved sign-in" button the words point to.
+                posted = fresh_card(ws, room, words, f"account-card:local:{ac.send_key(room, tap, now)}:card",
+                                    reply_to=event, core=core or None, execute=execute, now=now, run=run)
+                return _emit({"status": "say", "say": words,
+                              **({"event_id": posted["event_id"]} if posted.get("event_id") else {})})
             return _emit({"status": "say", "say": already_on(names[key])})
         moved = moved if leaving else bool(ok)
         if ok and moved:

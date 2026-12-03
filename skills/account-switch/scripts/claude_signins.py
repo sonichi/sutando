@@ -72,6 +72,8 @@ REFRESH_TIMEOUT_S = 15
 FRESH_FOR_MS = 5 * 60 * 1000
 EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add account\" to sign "
            "{label} in again.")
+IN_USE_UNSAVED = ("You're already on {label}. Its saved copy has expired and the sign-in in use isn't saved yet: tap "
+                  "\"Replace saved sign-in\" to keep it as {label}'s.")
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
 
@@ -369,6 +371,9 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except Unchecked as e:
         return False, UNCHECKED.format(label=label, why=e)
     if fresh is None:
+        # The folder already holds a working sign-in for `key`: a dead saved copy is no reason to refuse.
+        if was["fp"] and was["current"] == key and current_key(cdir) == key:
+            return None, IN_USE_UNSAVED.format(label=label)
         return False, EXPIRED.format(label=label)
     if fresh is not want:
         try:
@@ -413,7 +418,10 @@ def _token_post(body: bytes) -> tuple:
         with urllib.request.urlopen(req, timeout=REFRESH_TIMEOUT_S) as r:
             return r.status, r.read(65536)
     except urllib.error.HTTPError as e:
-        return e.code, b""
+        try:
+            return e.code, e.read(65536)
+        except Exception:  # noqa: BLE001 — an unreadable refusal body reads as no body
+            return e.code, b""
 
 
 def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
@@ -429,7 +437,11 @@ def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
     except Exception as e:  # noqa: BLE001 — any failure to get an answer is "not known", never "works"
         raise Unchecked(f"no answer: {type(e).__name__}") from None
     if status in (400, 401, 403):
-        return None
+        # Only the endpoint's own verdict on the token is "expired"; a proxy or WAF refusal is not.
+        err = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text)
+        if isinstance(err, dict) and err.get("error") == "invalid_grant":
+            return None
+        raise Unchecked(f"HTTP {status}")
     if status != 200:
         raise Unchecked(f"HTTP {status}")
     data = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text)

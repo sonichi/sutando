@@ -2866,6 +2866,46 @@ class SelfRunClaudeHealth(SelfRunBase):
         self.assertEqual([p["refresh_token"] for p in self.token_posts], [SECRET_A + "-r"])
         self.unchanged()
 
+    def test_a_refusal_that_is_not_the_endpoints_verdict_on_the_token_is_not_called_expired(self):
+        for name, kw in (("waf 403", {"status": 403}), ("bare 400", {"status": 400}),
+                         ("other error", {"status": 401, "body": {"error": "invalid_client"}})):
+            with self.subTest(case=name), self.answer(**kw):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertFalse(ok)
+                self.assertTrue(words.startswith("I couldn't check that alice@example.com · Acme's saved sign-in "
+                                                 "still works (HTTP "), words)
+                self.unchanged()
+
+    def owner_logged_in_again_as_a(self):
+        """The owner signs the folder in to A from the terminal: a token no saved copy knows."""
+        self.sign_in(ACCT_A, dict(OAUTH_A, accessToken=SECRET_A + "-new", refreshToken=SECRET_A + "-new-r"))
+        self.before = (self.item(self.service), self.identity())
+
+    def test_use_of_the_account_the_folder_is_already_on_is_not_refused_for_a_dead_saved_copy(self):
+        self.owner_logged_in_again_as_a()
+        with self.answer(400, {"error": "invalid_grant"}):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertIsNone(ok)
+        self.assertEqual(words, "You're already on alice@example.com · Acme. Its saved copy has expired and the "
+                                "sign-in in use isn't saved yet: tap \"Replace saved sign-in\" to keep it as "
+                                "alice@example.com · Acme's.")
+        self.unchanged()
+
+    def test_a_tap_on_use_after_a_terminal_login_offers_replace_instead_of_looping_to_add(self):
+        self.owner_logged_in_again_as_a()
+        with self.answer(400, {"error": "invalid_grant"}):
+            rc, out = self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t9")
+        self.assertEqual((rc, out["status"]), (0, "say"), out)
+        self.assertTrue(out["say"].startswith("You're already on alice@example.com · Acme."), out)
+        self.assertNotIn("Add account", out["say"])
+        card = self.fake.cards()[-1]
+        self.assertEqual(card["text"].split(" ")[:4], ["You're", "already", "on", "alice@example.com"])
+        self.assertIn(acc.REPLACE_WORDS, [b.get("label") for b in card.get("buttons", [])])
+        self.unchanged()
+        rc, out = self.tap(acc.REPLACE_WORDS, event=f"$card{len(self.fake.calls)}", source_message_id="$t10")
+        self.assertEqual(out["status"], "done", out)
+        self.assertEqual(json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))["accessToken"], SECRET_A + "-new")
+
     def test_an_expired_sign_in_that_refreshes_is_switched_to_and_its_saved_copy_renewed(self):
         fresh = {"access_token": SECRET_A + "-fresh", "refresh_token": SECRET_A + "-fresh-r", "expires_in": 28800}
         with self.answer(200, fresh):
@@ -2961,6 +3001,13 @@ class SelfRunClaudeHealth(SelfRunBase):
         refused = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, None)
         with mock.patch.object(urllib.request, "urlopen", side_effect=refused):
             self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b""))
+        grant = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, io.BytesIO(b'{"error":"invalid_grant"}'))
+        with mock.patch.object(urllib.request, "urlopen", side_effect=grant):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b'{"error":"invalid_grant"}'))
+        unreadable = urllib.error.HTTPError(self.sg.TOKEN_URL, 403, "Forbidden", {}, None)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=unreadable), \
+                mock.patch.object(unreadable, "read", side_effect=OSError("reset")):
+            self.assertEqual(_REAL_TOKEN_POST(b"{}"), (403, b""))
 
 
 class Identity(unittest.TestCase):
