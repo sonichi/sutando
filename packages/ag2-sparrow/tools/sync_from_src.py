@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 53 of them, including outbox.py and its
+canonical for those modules — currently 54 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -60,6 +60,8 @@ MAP = {
     "src/policy/egress/result.py": "team_result_guard.py",
     # which digests a Team result may carry; the guard and the chat filter share it
     "src/policy/egress/public_digest.py": "public_digest.py",
+    # its config declaration; the helper reads it from beside itself
+    "src/policy/egress/public_digest.manifest.json": "public_digest.manifest.json",
     "src/policy/guardrail.py": "team_guardrail.py",
     "src/vault_set_grammar.py": "vault_set_grammar.py",
     "src/send_failure_policy.py": "send_failure_policy.py",

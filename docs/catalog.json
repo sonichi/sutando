@@ -401,7 +401,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace configuration and resolver APIs",
-   "last_verified": "2026-11-22"
+   "last_verified": "2026-12-03"
   },
   "docs/workspace-contract.md": {
    "title": "Workspace contract",

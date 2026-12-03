@@ -82,9 +82,11 @@ Sutando posts no macOS desktop notifications unless you opt in:
 
 Off by default. Only a JSON `true` turns them on; any other value, or a config that cannot be read, leaves them off. Every macOS sender asks the one reader: `resolve_macos_notifications()` in `src/sutando_config.py` (TypeScript: `resolveMacosNotifications()` in `src/sutando_config.ts`; shell: `bash scripts/sutando-config.sh macos-notifications`, used by `src/macos-notify.sh`). With it off, pending questions, bridge restarts, the agent shepherd and health alerts still reach you through your DM or the core's task queue; a banner that only acknowledged your own action (a context drop, a screen recording) is simply not shown.
 
-## Verified digests in Team results (`egress.verified_digest_sources`)
+## Verified digests in Team results (`SUTANDO_VERIFIED_DIGEST_SOURCES`)
 
-A Team result that carries a 64-hex digest (for example a review package's SHA-256) is held, because the secret filters cannot tell a digest from a hex credential. The result is released only when the digest's provenance is verified by the guard itself:
+A Team result that carries a 64-hex digest (for example a review package's SHA-256) is held, because the secret filters cannot tell a digest from a hex credential. The result is released only when the digest's provenance is verified by the guard itself, against an allowlist of GitHub check runs.
+
+The allowlist is the config key `SUTANDO_VERIFIED_DIGEST_SOURCES`, declared (empty) in `src/policy/egress/public_digest.manifest.json` per [`skills/MANIFEST.md`](../skills/MANIFEST.md). It is read env > that manifest's `config` > this file's `egress.verified_digest_sources`; the first one that is set decides:
 
 ```json
 { "egress": { "verified_digest_sources": [
@@ -92,7 +94,9 @@ A Team result that carries a 64-hex digest (for example a review package's SHA-2
 ] } }
 ```
 
-The result must cite the check run by URL (`https://github.com/owner/name/runs/<id>`). The guard fetches that run with the host's `gh` credentials and masks a digest only if the run is in a listed repository, has the listed name, was created by GitHub Actions, and its own output states ``Assessment digest: `<digest>` ``. Everything else in the body is still scanned. Empty (the default), an unreachable GitHub, or any mismatch clears nothing. The rule lives in `src/policy/egress/public_digest.py`.
+The env value is the same array as JSON text. The AG2 Sparrow gateway runs without this repository's config loader, so on that path only the env value applies (set it in the gateway's environment). Edits take effect when the reading process restarts.
+
+The result must cite the check run by URL (`https://github.com/owner/name/runs/<id>`). The guard fetches that run with the host's `gh` credentials and masks a digest only if the run is in a listed repository, has the listed name, was created by GitHub Actions, and its own output states ``Assessment digest: `<digest>` ``. Only a digest standing alone as a token is masked, and masking can only remove a hex-digest detection; everything else in the body is still scanned. Unset (the default), a value that does not parse, an unreachable GitHub, or any mismatch clears nothing. The rule lives in `src/policy/egress/public_digest.py`.
 
 ## Three common overrides
 

@@ -15,8 +15,11 @@ Run: python3 tests/egress-public-digest-provenance.test.py
 import hashlib
 import importlib
 import json
+import os
+import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,7 +31,7 @@ sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 import secret_scanner
 from chat_secret_filter import filter_chat_secrets
 from policy.egress import public_digest
-from policy.egress.result import TeamResultLeakError, scan_team_result
+from policy.egress.result import TeamResultLeakError, guard_result_for_tier, scan_team_result
 
 OWNER, NAME, CHECK = "example-org", "example-repo", "behavior-review-package"
 SOURCES = ((f"{OWNER}/{NAME}", CHECK),)
@@ -113,6 +116,17 @@ class PositiveControls(unittest.TestCase):
         self.assertIn("GitHub Token", reason)
         self.assertNotIn("Hex High Entropy String", reason)  # the digest itself was cleared
 
+    def test_verified_digest_inside_a_vendor_token(self):
+        self.assertIn("GitHub Token", self.assertHeld(review_body(extra=f"token: ghp_{DIGEST}\n")))
+
+    def test_masking_never_removes_a_non_hex_detection(self):
+        # ':' is a token boundary, so the digest is masked; the Telegram match it completed must stand.
+        body = review_body(extra=f"bot: 12345678:{DIGEST}\n")
+        self.assertIn("Telegram Bot Token", filter_chat_secrets(body).secret_types)
+        result = filter_chat_secrets(body, public_digests=frozenset({DIGEST}))
+        self.assertIn("Telegram Bot Token", result.secret_types)
+        self.assertIn("Telegram Bot Token", self.assertHeld(body))
+
     def test_unverified_64_hex(self):
         self.assertHeld(review_body(value=OTHER_HEX))
 
@@ -135,7 +149,7 @@ class PositiveControls(unittest.TestCase):
         self.assertEqual(fetch.calls, [])
 
     def test_empty_allowlist_is_the_default_and_clears_nothing(self):
-        self.assertEqual(public_digest.configured_sources(REPO), ())
+        self.assertEqual(public_digest.configured_sources(REPO, environ={}), ())
         with self.assertRaises(TeamResultLeakError):
             scan_team_result(review_body(), REPO, digest_fetch=Fetch())
 
@@ -160,6 +174,17 @@ class Masking(unittest.TestCase):
         body = f'{{"k": "{DIGEST}{OTHER_HEX}"}}'
         masked, _ = public_digest.mask_digests(body, {DIGEST})
         self.assertEqual(masked, body)
+
+    def test_digest_joined_to_other_token_characters_is_not_masked(self):
+        for body in (f"ghp_{DIGEST}", f"x{DIGEST}", f".{DIGEST}", f"{DIGEST}.x", f"{DIGEST}=",
+                     f"{DIGEST}_k", f"/{DIGEST}"):
+            with self.subTest(body=body):
+                self.assertEqual(public_digest.mask_digests(body, {DIGEST})[0], body)
+
+    def test_standalone_digest_is_masked(self):
+        for body in (f'"{DIGEST}"', f"`{DIGEST}`", f"sha256:{DIGEST}", f"{DIGEST}.", f"{DIGEST}\n"):
+            with self.subTest(body=body):
+                self.assertNotIn(DIGEST, public_digest.mask_digests(body, {DIGEST})[0])
 
     def test_preplanted_placeholder_disables_masking(self):
         body = f'{{"k": "{DIGEST}"}} verified-public-digest-0-end'
@@ -200,17 +225,63 @@ class HelperContract:
         unchanged, keep = self.mod.mask_digests(planted, {DIGEST})
         self.assertEqual((unchanged, keep("x")), (planted, "x"))
 
-    def test_configured_sources_reads_only_well_formed_entries(self):
-        listed = [{"repo": "Example-Org/Example-Repo", "check_name": CHECK},
-                  {"repo": "", "check_name": CHECK}, {"repo": "a/b"}, "not-a-dict"]
-        with mock.patch("sutando_config.load_config",
-                        return_value={"egress": {"verified_digest_sources": listed}}):
-            self.assertEqual(self.mod.configured_sources(REPO), SOURCES)
-        with mock.patch("sutando_config.load_config",
-                        return_value={"egress": {"verified_digest_sources": "x"}}):
-            self.assertEqual(self.mod.configured_sources(REPO), ())
-        with mock.patch("sutando_config.load_config", side_effect=ValueError("bad")):
-            self.assertEqual(self.mod.configured_sources(REPO), ())
+    def test_manifest_declares_the_key_empty(self):
+        manifest = json.loads(self.mod.MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["config"], {self.mod.CONFIG_KEY: ""})
+
+    def sources(self, env=None, manifest_value="", config=None, config_error=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "m.json"
+            manifest.write_text(json.dumps({"config": {self.mod.CONFIG_KEY: manifest_value}}))
+            loaded = mock.patch("sutando_config.load_config", side_effect=config_error,
+                                return_value={"egress": {"verified_digest_sources": config}}
+                                if config is not None else {})
+            with loaded:
+                return self.mod.configured_sources(REPO, environ=env or {}, manifest=manifest)
+
+    def test_each_tier_is_read(self):
+        entry = [{"repo": "Example-Org/Example-Repo", "check_name": CHECK}]
+        self.assertEqual(self.sources(env={self.mod.CONFIG_KEY: json.dumps(entry)}), SOURCES)
+        self.assertEqual(self.sources(manifest_value=entry), SOURCES)
+        self.assertEqual(self.sources(manifest_value=json.dumps(entry)), SOURCES)
+        self.assertEqual(self.sources(config=entry), SOURCES)
+        self.assertEqual(self.sources(), ())
+
+    def test_first_set_tier_wins(self):
+        other = [{"repo": "someone/else", "check_name": CHECK}]
+        mine = [{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}]
+        self.assertEqual(self.sources(env={self.mod.CONFIG_KEY: json.dumps(mine)},
+                                      manifest_value=other, config=other), SOURCES)
+        self.assertEqual(self.sources(manifest_value=mine, config=other), SOURCES)
+        self.assertEqual(self.sources(env={self.mod.CONFIG_KEY: "[]"}, config=mine), ())
+        self.assertEqual(self.sources(env={self.mod.CONFIG_KEY: "  "}, config=mine), SOURCES)
+
+    def test_invalid_config_fails_closed_without_falling_through(self):
+        good = [{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}]
+        for bad in ("not json", "{}", '"x"',
+                    json.dumps(good + [{"repo": "", "check_name": CHECK}]),
+                    json.dumps([{"repo": "a/b"}]),
+                    json.dumps([{"repo": "a/b", "check_name": CHECK, "extra": 1}]),
+                    json.dumps([{"repo": "../b", "check_name": CHECK}]),
+                    json.dumps([{"repo": "a/..", "check_name": CHECK}]),
+                    json.dumps([{"repo": "a/b/c", "check_name": CHECK}]),
+                    json.dumps([{"repo": "a/b", "check_name": " "}]),
+                    json.dumps(["a/b"])):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.sources(env={self.mod.CONFIG_KEY: bad}, config=good), ())
+        self.assertEqual(self.sources(config="x"), ())
+        self.assertEqual(self.sources(config_error=RuntimeError("bad json")), ())
+
+    def test_unreadable_manifest_fails_closed(self):
+        self.assertEqual(self.mod.configured_sources(
+            REPO, environ={}, manifest=Path(tempfile.gettempdir()) / "absent-manifest.json"), ())
+
+    def test_packaged_install_without_sutando_config_reads_env(self):
+        entry = json.dumps([{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}])
+        with mock.patch.dict(sys.modules, {"sutando_config": None}):
+            self.assertEqual(self.mod.configured_sources(None, environ={self.mod.CONFIG_KEY: entry}),
+                             SOURCES)
+            self.assertEqual(self.mod.configured_sources(REPO, environ={}), ())
 
     def test_gh_fetch_reads_the_api_path(self):
         done = subprocess.CompletedProcess([], 0, stdout='{"name": "x"}', stderr="")
@@ -225,6 +296,111 @@ class SrcHelper(HelperContract, unittest.TestCase):
 
 class VendoredHelper(HelperContract, unittest.TestCase):
     mod = importlib.import_module("ag2_sparrow.public_digest")
+
+
+FAKE_GH = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
+cat "$FAKE_GH_RECORD"
+"""
+
+
+class DeliveryPath:
+    """The guard entry the adapters call, with the real filter, real config read and real `gh` subprocess.
+
+    Only the `gh` binary is a stand-in: a script on PATH that prints the check run it was given.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(FAKE_GH)
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        self.log = Path(self.tmp.name) / "gh.log"
+        self.record = Path(self.tmp.name) / "run.json"
+        self.serve(run_record())
+        self.env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "FAKE_GH_LOG": str(self.log), "FAKE_GH_RECORD": str(self.record),
+                    public_digest.CONFIG_KEY: json.dumps(
+                        [{"repo": f"{OWNER}/{NAME}", "check_name": CHECK}])}
+
+    def serve(self, record):
+        self.record.write_text(json.dumps(record))
+
+    def fetches(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def deliver(self, body, **env):
+        merged = {k: v for k, v in {**self.env, **env}.items() if v is not None}
+        with mock.patch.dict(os.environ, merged):
+            if public_digest.CONFIG_KEY not in merged:
+                os.environ.pop(public_digest.CONFIG_KEY, None)
+            return self.classify(body)
+
+    def assertDelivered(self, body, **env):
+        self.assertEqual(self.deliver(body, **env), (body, None))
+
+    def assertWithheld(self, body, **env):
+        safe, reason = self.deliver(body, **env)
+        self.assertNotEqual(safe, body)
+        self.assertNotIn(DIGEST if DIGEST in body else body, safe)
+        return reason
+
+    def test_public_checksum_from_a_trusted_source_is_released(self):
+        self.assertDelivered(review_body())
+        self.assertEqual(self.fetches(), [f"api repos/{OWNER}/{NAME}/check-runs/{RUN_ID}"])
+
+    def test_same_checksum_from_an_untrusted_source_is_held(self):
+        untrusted = json.dumps([{"repo": "someone/else", "check_name": CHECK}])
+        self.assertIn("Hex High Entropy String",
+                      self.assertWithheld(review_body(), **{public_digest.CONFIG_KEY: untrusted}))
+        self.assertEqual(self.fetches(), [])
+
+    def test_same_checksum_with_no_configured_source_is_held(self):
+        self.assertWithheld(review_body(), **{public_digest.CONFIG_KEY: None})
+        self.assertEqual(self.fetches(), [])
+
+    def test_same_checksum_with_an_invalid_config_is_held(self):
+        self.assertWithheld(review_body(), **{public_digest.CONFIG_KEY: "owner/name"})
+
+    def test_same_checksum_when_the_run_is_not_the_trusted_check_is_held(self):
+        self.serve(run_record(name="anything-else"))
+        self.assertWithheld(review_body())
+
+    def test_real_secret_looking_value_is_held(self):
+        self.assertIn("GitHub Token", self.assertWithheld(
+            review_body(extra=f"token: {VENDOR_TOKEN}\n")))
+        self.assertWithheld(review_body(extra=json.dumps({"api_key": OTHER_HEX}) + "\n"))
+        self.assertWithheld(review_body(extra=f"token: ghp_{DIGEST}\n"))
+
+    def test_body_cannot_supply_its_own_provenance(self):
+        # The body claims the run published OTHER_HEX; the run itself says DIGEST.
+        claim = f"Assessment digest: `{OTHER_HEX}`\n"
+        self.assertWithheld(review_body(value=OTHER_HEX, extra=claim))
+        # A look-alike host is not GitHub, so nothing is fetched.
+        spoof = review_body().replace("https://github.com/", "https://github.com.example.net/")
+        self.assertWithheld(spoof)
+        # A run record pasted into the body is not read; the fetched one is.
+        self.serve(run_record(digest=OTHER_HEX))
+        self.assertWithheld(review_body(extra=json.dumps(run_record()) + "\n"))
+
+
+class SrcDeliveryPath(DeliveryPath, unittest.TestCase):
+    def classify(self, body):
+        return guard_result_for_tier(body, "team", REPO)
+
+
+class GatewayDeliveryPath(DeliveryPath, unittest.TestCase):
+    """The ag2-sparrow gateway's call: bundled guard and filter, no repository."""
+
+    def classify(self, body):
+        guard_mod = importlib.import_module("ag2_sparrow.team_result_guard")
+        packaged = importlib.import_module("ag2_sparrow.chat_secret_filter")
+        verdict = guard_mod.classify_result_for_tier(
+            body, "team", None, secret_filter=packaged.filter_chat_secrets)
+        return verdict.body, (verdict.reason if verdict.kind != guard_mod.VERDICT_DELIVER else None)
 
 
 class FilterWithoutTheHelper(unittest.TestCase):

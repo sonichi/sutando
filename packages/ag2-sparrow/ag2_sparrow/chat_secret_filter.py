@@ -140,17 +140,17 @@ def _warn_scanner_broken(exc) -> None:
         _SCANNER_BROKEN_WARNED = True
 
 
-def _digest_masker(public_digests):
+def _digest_helper(public_digests):
     if not public_digests:
         return None
     try:
-        from .public_digest import mask_digests  # packaged sibling (ag2-sparrow)
+        from .public_digest import CLEARABLE_TYPES, mask_digests  # packaged sibling (ag2-sparrow)
     except ImportError:
         try:
-            from policy.egress.public_digest import mask_digests
+            from policy.egress.public_digest import CLEARABLE_TYPES, mask_digests
         except ImportError:
             return None  # fail closed: nothing is masked
-    return mask_digests
+    return mask_digests, CLEARABLE_TYPES
 
 
 def filter_chat_secrets(text: str, public_digests=()) -> ChatSecretFilterResult:
@@ -161,13 +161,18 @@ def filter_chat_secrets(text: str, public_digests=()) -> ChatSecretFilterResult:
     """
     if not text:
         return ChatSecretFilterResult(text=text, secret_types=())
-    mask_digests = _digest_masker(public_digests)
-    if mask_digests is not None:
+    helper = _digest_helper(public_digests)
+    if helper is not None:
+        mask_digests, clearable = helper
         masked, restore = mask_digests(text, public_digests)
         if masked != text:
+            unmasked = filter_chat_secrets(text)
             result = filter_chat_secrets(masked)
-            return ChatSecretFilterResult(
-                text=restore(result.text), secret_types=result.secret_types)
+            # Masking may only remove a hex-digest detection; any other one the full text raised stands.
+            if set(unmasked.secret_types) - clearable <= set(result.secret_types):
+                return ChatSecretFilterResult(
+                    text=restore(result.text), secret_types=result.secret_types)
+            return unmasked
 
     redacted, found = _replace_patterns(text)
     try:
