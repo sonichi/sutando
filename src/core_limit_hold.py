@@ -1149,9 +1149,12 @@ def _still_open(left, now: float) -> dict:
     return {k: v for k, v in left.items() if isinstance(v, (int, float)) and v > now} if isinstance(left, dict) else {}
 
 
-def _same_windows(left: dict, resets: dict) -> bool:
-    """Whether a reading's `resets` are the kept windows' (`left`, not empty), within RESET_SLACK_S."""
-    return all(k in resets and abs(resets[k] - v) <= RESET_SLACK_S for k, v in left.items())
+def _other_windows(left: dict, resets: dict) -> Optional[bool]:
+    """Whether a reading's `resets` are another account's than the kept windows' (`left`): True when a
+    window both report differs by more than RESET_SLACK_S, False when none does, None when they share
+    no window. A window either side lacks says nothing."""
+    apart = [abs(resets[k] - v) > RESET_SLACK_S for k, v in left.items() if k in resets]
+    return any(apart) if apart else None
 
 
 def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
@@ -1182,7 +1185,7 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                          "own": seen.get("own") or {}}, spent
         left = _still_open(new.get("left"), now)
         if new["on"] == new["to"]:
-            if resets and not (left and _same_windows(left, resets)):
+            if resets and _other_windows(left, resets) is not False:
                 new["own"] = resets
         else:
             if spent is not None and spent != kept:
@@ -1190,7 +1193,7 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
             if not left:
                 new["left"] = resets
-            elif resets and not _same_windows(left, resets):
+            elif _other_windows(left, resets):
                 new.update(on=new["to"], moved_at=now, left=left, own=resets)
         if new != seen:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
@@ -1208,7 +1211,7 @@ def reading_of_account_left(workspace: Path, status, env=None, now: Optional[flo
         if seen.get("on") != seen.get("to") or not 0 <= now - float(seen.get("moved_at")) <= MOVE_SETTLE_S:
             return False
         left = _still_open(seen.get("left"), now)
-        return bool(left) and _same_windows(left, resets_from_statusline(status))
+        return _other_windows(left, resets_from_statusline(status)) is False
     except (OSError, ValueError, TypeError):
         return False
 

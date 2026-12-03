@@ -655,6 +655,49 @@ class MovedInPlace(_Launched):
         self.clh.observe_session_use(self.ws, drift, self.CORE_ENV, now=T0 + 60)
         self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
 
+    def partial(self, spent, five=0, seven=None, now=T0 + 60):
+        """A reading of A's five-hour window moved by `five` seconds, and its seven-day one by `seven` or absent."""
+        status = _reading(spent)
+        status["rate_limits"]["five_hour"]["resets_at"] += five
+        if seven is None:
+            del status["rate_limits"]["seven_day"]
+        else:
+            status["rate_limits"]["seven_day"]["resets_at"] += seven
+        self.clh.observe_session_use(self.ws, status, self.CORE_ENV, now=now)
+        return status
+
+    def test_a_window_missing_from_a_reading_is_no_proof(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.seen(self.CORE_ENV, 1)
+        self.switch(self.core)
+        status = self.partial(2)                                 # the same 5h reset, no 7d field
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+        with mock.patch.dict(os.environ, self.CORE_ENV):
+            self.assertFalse(qr.record_statusline(self.ws, status, now=T0 + 60, config_dir=self.core,
+                                                  core_dir=self.core))
+        self.clh.observe_session_use(self.ws, {"cost": {"total_api_duration_ms": 3}}, self.CORE_ENV, now=T0 + 60)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING), "no window at all is no proof either")
+
+    def test_a_window_in_both_readings_proves_the_move_only_when_its_reset_is_over_a_minute_off(self):
+        slack = int(self.clh.RESET_SLACK_S)
+        for seven, moved in ((slack + 1, True), (slack - 1, False), (-slack - 1, True), (-slack, False)):
+            with self.subTest(seven=seven):
+                self._login(Path(self.core), ORG_A)
+                self.clh.record_launch_account(self.ws, self.a, now=T0 + seven)   # each case its own run
+                self.seen(self.CORE_ENV, 1)
+                self.switch(self.core)
+                self.partial(2, seven=seven)
+                self.assertEqual(self.clh.account_in_use(self.ws), self.b if moved else self.a)
+
+    def test_a_late_partial_reading_of_the_account_left_is_not_filed(self):
+        self.moved_to_b()
+        partial = _reading(0)
+        del partial["rate_limits"]["seven_day"]
+        self.assertTrue(self.clh.reading_of_account_left(self.ws, partial, self.CORE_ENV, now=T0 + 60))
+        self.assertFalse(self.clh.reading_of_account_left(self.ws, {}, self.CORE_ENV, now=T0 + 60))
+
     def test_a_switch_away_and_back_starts_over(self):
         self.sl(self.core)
         self.launch(self.CORE_ENV)
