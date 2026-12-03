@@ -178,7 +178,7 @@ def main():
     gone = staged_then(4, lambda tid, e: (rgb._held_dir() / e["staged"]).unlink())
     check("a copy of an ack_first entry whose staged file is gone is queued", gone == (True, True), repr(gone))
     acks, real_post = [], rgb._post_task_ack
-    rgb._post_task_ack = lambda tid, durable, lease, dropped=None: acks.append(tid) or True
+    rgb._post_task_ack = lambda tid, durable, lease, dropped=None, **k: acks.append(tid) or True
     try:
         pair = [{"id": f"task-Z{n}", "task": "same moment", "source_message_id": "$moment", **room}
                 for n in (1, 2)]
