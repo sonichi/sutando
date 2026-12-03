@@ -848,7 +848,8 @@ raise RuntimeError("fatal enrollment=SECRET%0aBAD")
         self.assertNotIn("Traceback", r.stderr)
 
     def test_every_url_taking_call_in_the_package_runs_inside_gateway_call(self):
-        allowed = {"adapters/claude_routine/routine_adapter.py"}  # the routine endpoint, not the gateway
+        allowed = {"adapters/claude_routine/routine_adapter.py",  # the routine endpoint, not the gateway
+                   "public_digest.py"}  # a fixed api.github.com path; it never sees the gateway URL
         found, unwrapped = [], []
         for path in sorted((PKG_ROOT / "ag2_sparrow").rglob("*.py")):
             rel = str(path.relative_to(PKG_ROOT / "ag2_sparrow"))
