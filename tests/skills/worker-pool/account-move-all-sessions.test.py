@@ -1391,8 +1391,9 @@ class RealMenuFence(unittest.TestCase):
     # Draws $1 over the screen line by line and parks the cursor: no scroll, so no history.
     PANE = ("draw() { printf '\\033[H'; while IFS= read -r l; do printf '\\033[2K%s\\r\\n' \"$l\"; done < \"$1\";"
             " printf '\\033[12;1H'; }\n"
-            "stty raw -echo; draw {d}/menu; cat > {d}/bytes &\n"
-            "while [ ! -e {d}/swap ]; do sleep 0.05; done; draw {d}/other; touch {d}/swapped; wait\n")
+            "stty raw -echo; draw {d}/menu\n"
+            "( while [ ! -e {d}/swap ]; do sleep 0.05; done; draw {d}/other; touch {d}/swapped ) &\n"
+            "cat > {d}/bytes\n")
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="pk", dir="/tmp"))
