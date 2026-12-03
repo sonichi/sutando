@@ -373,6 +373,14 @@ def _of_account_left(workspace, status: Any, now: Optional[float]) -> bool:
         return False
 
 
+def _just_moved(workspace, now: float) -> bool:
+    try:
+        from core_limit_hold import just_moved
+        return just_moved(Path(workspace), now=now)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _core_running(workspace) -> Optional[str]:
     try:
         from core_limit_hold import account_in_use
@@ -399,10 +407,11 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written."""
+    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
+    while the session is between accounts, nor just after its move: the request may be the old account's."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    if _between_accounts(change):  # the limit is the old account's or the new one's: filed under neither
+    if _between_accounts(change) or _just_moved(workspace, at):
         return False
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(

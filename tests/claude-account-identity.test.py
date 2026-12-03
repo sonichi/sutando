@@ -756,9 +756,34 @@ class MovedInPlace(_Launched):
             self.assertFalse(qr.record_rate_limit(self.ws, now=T0 + 70, config_dir=self.core, core_dir=self.core))
             self.assertEqual(self.rec(), before, "the launch account is not marked rejected")
             self.seen(self.CORE_ENV, 2, "b")
-            self.assertTrue(qr.record_rate_limit(self.ws, now=T0 + 80, config_dir=self.core, core_dir=self.core))
+            later = T0 + 61 + self.clh.MOVE_SETTLE_S
+            self.assertTrue(qr.record_rate_limit(self.ws, now=later, config_dir=self.core, core_dir=self.core))
         self.assertEqual(self.rec()["account"], self.b)
         self.assertNotIn("rejected_by", self.rec()["accounts"][self.a])
+
+    def test_a_limit_just_after_the_move_is_filed_under_neither_account_and_later_under_the_one_in_use(self):
+        self.moved_to_b()                                        # proved at T0 + 60
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        before = self.rec()
+
+        def limit(now):
+            with mock.patch.dict(os.environ, self.CORE_ENV):
+                return qr.record_rate_limit(self.ws, now=now, config_dir=self.core, core_dir=self.core)
+
+        self.assertFalse(limit(T0 + 70), "it may answer a request sent on A")
+        self.assertFalse(limit(T0 + 60 + self.clh.MOVE_SETTLE_S))
+        self.assertEqual(self.rec(), before, "B's availability is unchanged, and A's")
+        self.assertTrue(qa.from_statusline(self.rec(), workspace=self.ws))
+        with mock.patch.object(self.clh, "just_moved", side_effect=OSError):
+            self.assertFalse(qr._just_moved(self.ws, T0 + 70), "unread is filed as before")
+        self.assertFalse(self.clh.just_moved(self.ws, {}, now=T0 + 70), "not a known session")
+        with mock.patch.object(self.clh, "_launch_record", side_effect=OSError):
+            self.assertFalse(self.clh.just_moved(self.ws, self.CORE_ENV, now=T0 + 70))
+            self.assertFalse(self.clh.reading_of_account_left(self.ws, _reading(0), self.CORE_ENV, now=T0 + 70))
+        self.assertTrue(limit(T0 + 61 + self.clh.MOVE_SETTLE_S))
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["rejected_by"]), (self.b, "stopfailure"))
+        self.assertNotIn("rejected_by", rec["accounts"][self.a])
 
     def test_each_switch_needs_its_own_proof(self):
         self.moved_to_b()                                        # A -> B, proved

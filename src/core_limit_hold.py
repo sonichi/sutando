@@ -1201,16 +1201,30 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         pass
 
 
+def _just_moved(workspace: Path, env, now: float) -> dict:
+    """What is kept for the session `env` describes when its move was proved within MOVE_SETTLE_S, else {}."""
+    known, seat = session_seat(env)
+    seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
+    at = seen.get("moved_at")
+    settled = seen.get("on") != seen.get("to") or not isinstance(at, (int, float)) or not 0 <= now - at <= MOVE_SETTLE_S
+    return {} if settled else seen
+
+
+def just_moved(workspace: Path, env=None, now: Optional[float] = None) -> bool:
+    """Whether the session `env` describes was proved on its folder's new account within MOVE_SETTLE_S:
+    a failure it reports now may answer a request sent on the account it left. Never raises."""
+    try:
+        return bool(_just_moved(workspace, env, time.time() if now is None else now))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
     """Whether `status` still shows the usage windows of the account the session `env` describes
     moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
     try:
-        known, seat = session_seat(env)
-        seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
         now = time.time() if now is None else now
-        if seen.get("on") != seen.get("to") or not 0 <= now - float(seen.get("moved_at")) <= MOVE_SETTLE_S:
-            return False
-        left = _still_open(seen.get("left"), now)
+        left = _still_open(_just_moved(workspace, env, now).get("left"), now)
         return _other_windows(left, resets_from_statusline(status)) is False
     except (OSError, ValueError, TypeError):
         return False
