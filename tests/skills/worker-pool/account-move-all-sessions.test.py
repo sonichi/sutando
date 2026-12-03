@@ -33,6 +33,8 @@ import importlib.util as u
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -128,6 +130,7 @@ class Pool(unittest.TestCase):
         # a pane change just before it runs; the seat's continue record as each key went out.
         self.escapes, self.after_escape, self.escape_code = [], AFTER_MENU, 0
         self.before_keys, self.at_dispatch = None, []
+        self.before_screen, self.fences = None, []
         settle = patch.object(pam, "MENU_SETTLE_S", 0.0)
         settle.start()
         self.addCleanup(settle.stop)
@@ -186,14 +189,16 @@ class Pool(unittest.TestCase):
                 self.before_keys()
             if isinstance(self.escape_code, BaseException):
                 raise self.escape_code
-            if argv[argv.index("--fence-keys") + 1] != self.fence(name):
+            if not self.fence_holds(name, argv[argv.index("--fence-keys") + 1]):
                 return subprocess.CompletedProcess(argv, 1, "", "")  # the screen moved: nothing sent
             self.escapes.append((name, tuple(argv[argv.index("--") + 1:])))
             if self.after_escape is not None and self.panes.get(name) == MENU:
                 self.panes[name] = self.after_escape
             return subprocess.CompletedProcess(argv, self.escape_code, "", "")
         if "display-message" in argv:
-            return subprocess.CompletedProcess(argv, 0, " ".join(self.screen(name)) + "\n", "")
+            if self.before_screen:
+                self.before_screen()
+            return subprocess.CompletedProcess(argv, 0, " ".join(self.screen(name, argv[-1])) + "\n", "")
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.panes.get(name, "") if name in self.alive else "", "")
         if "has-session" in argv:
@@ -212,15 +217,24 @@ class Pool(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected process operation: {argv}")
 
-    def screen(self, name):
-        """The fake pane's id, process, cursor and history: they change whenever its text does."""
-        text = self.panes.get(name, "")
-        return [f"%{name}", "4242", "0", str(len(text.splitlines())), str(len(text))]
+    # The fake pane's id, process, cursor and history size: the same whatever it draws.
+    SCREEN = ["4242", "0", "7", "0"]
 
-    def fence(self, name):
-        _, pid, x, y, hist = self.screen(name)
-        return ("#{&&:#{==:#{pane_pid},%s},#{&&:#{==:#{cursor_x},%s},#{&&:#{==:#{cursor_y},%s},"
-                "#{==:#{history_size},%s}}}}" % (pid, x, y, hist))
+    def drawn_on(self, name, search):
+        """tmux's `#{C/r:…}`: the first screen line the pattern matches (1-based), 0 for none."""
+        lines = sup.plain_text(self.panes.get(name, "")).splitlines()
+        return next((i for i, ln in enumerate(lines, 1) if re.search(search, ln)), 0)
+
+    def screen(self, name, fmt=""):
+        return [f"%{name}", *self.SCREEN, *(str(self.drawn_on(name, r)) for r in re.findall(r"#\{C/r:(.*?)\}", fmt))]
+
+    def fence_holds(self, name, fence):
+        """The server's reading of the fence: every metadata term and every menu-row term as it is now."""
+        rows = re.findall(r"#\{==:#\{C/r:(.*?)\},(\d+)\}", fence)
+        meta = dict(re.findall(r"#\{==:#\{(\w+)\},(\d+)\}", fence))
+        self.fences.append((meta, rows))
+        return meta == dict(zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), self.SCREEN)) and \
+            all(self.drawn_on(name, r) == int(at) for r, at in rows)
 
     def spawn(self, workspace, repo, **kw):
         w = next(w for w in self.WORKERS if "s-" + w[:4] == kw.get("resume"))
@@ -1161,6 +1175,57 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "not-stopped")
         self.assertEqual(len(self.at_dispatch), 1)
 
+    def test_a_screen_redrawn_in_place_before_dispatch_gets_no_key(self):
+        # Another dialog drawn over the menu: same process, cursor and history size, different rows.
+        other = MENU.replace("Stop and wait for limit to reset", "Yes, and don't ask again")
+        self.assertNotEqual(other, MENU)
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+
+        def redraws():
+            self.panes[self.session(W1)] = other
+        self.before_keys = redraws
+        self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual((self.escapes, self.typed), ([], []), "no key reaches the screen drawn over the menu")
+        meta, rows = self.fences[0]
+        self.assertEqual(len(meta), 4)
+        self.assertGreaterEqual(len(rows), 2, "the fence names the menu's own rows")
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "the fence refused: no key, so the claim goes back")
+
+    def test_a_menu_whose_caret_moved_before_dispatch_gets_no_key(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        moved = MENU.replace("❯ 1.", "  1.").replace("\n2.", "\n❯ 2.")
+        self.assertNotEqual(moved, MENU)
+        self.before_keys = lambda: self.panes.__setitem__(self.session(W1), moved)
+        self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual((self.escapes, pam.continued_for(self.ws, W1)), ([], {}))
+
+    def test_a_screen_redrawn_between_the_read_and_the_fence_is_never_dispatched(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        self.before_screen = lambda: self.panes.__setitem__(self.session(W1), WORKING)
+        self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
+
+    def test_only_a_live_numbered_menu_has_rows_to_fence(self):
+        self.assertEqual(pam.menu_rows(""), [])
+        self.assertEqual(pam.menu_rows(IDLE), [])
+        self.assertEqual(pam.menu_rows("What next?\n❯ 1. Stop and wait for limit to reset\n"), [], "one row")
+        self.assertEqual(pam.menu_rows("  1. Stop and wait\n  2. Add funds\n"), [], "no caret: not live")
+        rows = pam.menu_rows(MENU)
+        self.assertGreaterEqual(len(rows), 2)
+        for row in rows:
+            search = pam._row_search(row)
+            self.assertRegex(search, r"^#\{C/r:\^(?:[A-Za-z0-9 .]|\[\^ \]\+)* \*\$\}$", "no format or quoting syntax in a row")
+        self.assertEqual(pam._row_search("  2. a,b #{x} 'q'  "), "#{C/r:^  2. a.b ..x. .q. *$}")
+        self.assertEqual(pam._row_search("❯ 1. Stop"), "#{C/r:^[^ ]+ 1. Stop *$}")
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        with patch.object(pam, "menu_rows", return_value=[]):
+            self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual(self.at_dispatch, [])
+
     def test_a_menu_gone_at_the_send_time_read_is_never_dispatched(self):
         self.panes[self.session(W1)] = MENU
         self.sign_in("B")
@@ -1317,6 +1382,60 @@ class AdoptionEdges(Pool):
 
     def continues_typed(self):
         return [t for t in self.typed if t[1] == "continue"]
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class RealMenuFence(unittest.TestCase):
+    """send_menu_escape against a private tmux server: the fence is tmux's own reading of the screen."""
+    OTHER = MENU.replace("Stop and wait for limit to reset", "Yes, and don't ask again")
+    # Draws $1 over the screen line by line and parks the cursor: no scroll, so no history.
+    PANE = ("draw() { printf '\\033[H'; while IFS= read -r l; do printf '\\033[2K%s\\r\\n' \"$l\"; done < \"$1\";"
+            " printf '\\033[12;1H'; }\n"
+            "stty raw -echo; draw {d}/menu; cat > {d}/bytes &\n"
+            "while [ ! -e {d}/swap ]; do sleep 0.05; done; draw {d}/other; touch {d}/swapped; wait\n")
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="pk", dir="/tmp"))
+        self.sock = str(self.dir / "s")
+        (self.dir / "menu").write_text(MENU)
+        (self.dir / "other").write_text(self.OTHER)
+        (self.dir / "pane.sh").write_text(self.PANE.replace("{d}", str(self.dir)))
+        subprocess.run(["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
+                        "-y", "30", f"sh {self.dir}/pane.sh"], check=True, capture_output=True)
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(subprocess.run, ["tmux", "-S", self.sock, "kill-server"], capture_output=True)
+        self.wait(lambda: pam.stopped_at_limit(pam.capture(self.sock, "w", subprocess.run)) == "menu")
+
+    def wait(self, ready):
+        end = time.time() + 10
+        while not ready():
+            self.assertLess(time.time(), end, "the pane never got there")
+            time.sleep(0.05)
+
+    def got(self):
+        time.sleep(0.5)
+        return (self.dir / "bytes").read_bytes()
+
+    def test_escape_reaches_the_menu_still_drawn(self):
+        self.assertEqual(pam.send_menu_escape(self.sock, "w"), "sent")
+        self.wait(lambda: (self.dir / "bytes").read_bytes() == b"\x1b")
+
+    def test_a_screen_redrawn_in_place_with_the_same_metadata_gets_no_key(self):
+        seen = []
+
+        def runner(argv, **kw):
+            if argv[:1] == ["bash"]:  # the fenced sender: the screen changes just before it runs
+                seen.append(pam._screen(self.sock, "w", subprocess.run))
+                (self.dir / "swap").touch()
+                self.wait((self.dir / "swapped").exists)
+                self.wait(lambda: "ask again" in pam.capture(self.sock, "w", subprocess.run))
+                seen.append(pam._screen(self.sock, "w", subprocess.run))
+            return subprocess.run(argv, **kw)
+        self.assertEqual(pam.send_menu_escape(self.sock, "w", runner), "not-sent")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], seen[1], "process, cursor and history size did not change with the screen")
+        self.assertTrue(seen[0])
+        self.assertEqual(self.got(), b"", "no key reached the screen drawn over the menu")
 
 
 class CardWording(unittest.TestCase):

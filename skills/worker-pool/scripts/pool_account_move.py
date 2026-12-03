@@ -179,32 +179,62 @@ def continued_for(workspace, wid: str) -> dict:
 ESCAPE_NOT_SENT = (1, 2, 75)
 ESCAPED, ESCAPE_UNKNOWN = "escaped", "escape-unknown"
 _SCREEN = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{history_size}"
+_MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
+_MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
 
 
-def _screen(socket, session: str, runner) -> list:
-    """The pane's id, process, cursor and history size, [] when unread: the fence's view of the screen."""
+def _row_search(row: str) -> str:
+    """tmux's `#{C/r:…}` for one whole screen row reading exactly `row`: letters, digits and spaces
+    literal, any other character as `.` (a run of non-ASCII as `[^ ]+`), so no format syntax is needed."""
+    body = re.sub(r"[^\x00-\x7f]+", "\x00", row.rstrip())
+    body = "".join(c if c.isalnum() or c == " " else "[^ ]+" if c == "\x00" else "." for c in body)
+    return "#{C/r:^%s *$}" % body
+
+
+def menu_rows(text: str) -> list:
+    """The live menu's own rows on a capture: its last run of numbered rows, the caret on one;
+    [] when there is no such run of two or more."""
+    lines = sup.plain_text(text or "").splitlines()
+    end = max((i for i, ln in enumerate(lines) if _MENU_ROW.match(ln)), default=None)
+    if end is None:
+        return []
+    start = end
+    while start > 0 and _MENU_ROW.match(lines[start - 1]):
+        start -= 1
+    rows = lines[start:end + 1]
+    return rows if len(rows) > 1 and any(_MENU_CARET.match(r) for r in rows) else []
+
+
+def _screen(socket, session: str, runner, rows=()) -> list:
+    """The pane's id, process, cursor and history size, then the screen line each of `rows` is drawn
+    on (0: not there), as tmux reads them; [] when unread."""
     try:
-        done = runner(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0", _SCREEN],
-                      capture_output=True, text=True, timeout=10)
+        done = runner(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0",
+                       " ".join([_SCREEN, *map(_row_search, rows)])], capture_output=True, text=True, timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
     parts = (done.stdout or "").split() if done.returncode == 0 else []
-    return parts if len(parts) == 5 and parts[0].startswith("%") and all(x.isdigit() for x in parts[1:]) else []
+    return parts if len(parts) == 5 + len(rows) and parts[0].startswith("%") and \
+        all(x.isdigit() for x in parts[1:]) else []
 
 
 def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
     """One Escape (cancel: no option chosen) to a pane read on the usage-limit menu just before the send.
-    It goes through the fenced key sender, sent only while the pane's process, cursor and history size
-    are as read with that menu, so a screen that moved on gets no key. "sent", "not-sent" (no key left
-    this computer: the menu went or the fence refused) or "unknown" (it may have reached the pane)."""
+    It goes through the fenced key sender, and the tmux server sends it only while each row of that menu
+    is still drawn on its line and the pane's process, cursor and history size are as read, checked in
+    the same server command as the key. "sent", "not-sent" (no key left this computer) or "unknown"."""
     import tmux_pane_keys
-    seen = _screen(socket, session, runner)
-    if not seen or stopped_at_limit(capture(socket, session, runner)) != "menu" or \
-            _screen(socket, session, runner) != seen:
+    text = capture(socket, session, runner)
+    rows = menu_rows(text) if stopped_at_limit(text) == "menu" else []
+    seen = _screen(socket, session, runner, rows) if rows else []
+    if not seen or "0" in seen[5:]:
         return "not-sent"
-    pane, pid, x, y, hist = seen
-    fence = "#{&&:#{==:#{pane_pid},%s},#{&&:#{==:#{cursor_x},%s},#{&&:#{==:#{cursor_y},%s},#{==:#{history_size},%s}}}}" \
-        % (pid, x, y, hist)
+    pane = seen[0]
+    terms = ["#{==:#{%s},%s}" % pair for pair in zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), seen[1:5])]
+    terms += ["#{==:%s,%s}" % (_row_search(row), at) for row, at in zip(rows, seen[5:])]
+    fence = terms[-1]
+    for term in reversed(terms[:-1]):
+        fence = "#{&&:%s,%s}" % (term, fence)
     try:
         done = runner(tmux_pane_keys.fence_keys_argv(socket, pane, fence, "Escape"), capture_output=True,
                       text=True, timeout=tmux_pane_keys.TIMEOUT_S)
