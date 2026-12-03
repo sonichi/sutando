@@ -9424,6 +9424,9 @@ def _post_proactive() -> None:
                     **({"thread_root": thread_root} if thread_root else {}),
                     **({"task_id": about} if about else {}),
                     **({"attachments": attaches} if attaches else {})}
+        if _outbound_spent():
+            _hand_back(claim, f)            # the budget ran out while it was prepared: queued, unsent
+            break
         _send_proactive(claim, f, envelope, room_override is None, noticed, tier)
 
 
@@ -12140,7 +12143,7 @@ def _serve_once(budget_s: float) -> int:
     inflight: set[str] = _load_inflight()
     if _ATTEMPTS is not None and not _ATTEMPTS.take_ownership():
         _log("attempt ledger: ownership not taken — no attempt is recorded, served or settled until it is")
-    rc = 0
+    rc, polled = 0, "failed"
     _PASS.update(deadline=intake_end, media_deadline=intake_end - ONCE_ACK_RESERVE_S)
     try:
         _advance_held_tasks(inflight)
@@ -12153,6 +12156,12 @@ def _serve_once(budget_s: float) -> int:
             except (TimeoutError, socket.timeout):
                 # Held past the window: nothing was served, and it is no evidence the relay answers.
                 resp, answered = {"tasks": []}, False
+            except (http.client.RemoteDisconnected, urllib.error.URLError) as e:
+                # Closed with no answer (an upstream ends an empty hold so): nothing was served either.
+                if not isinstance(getattr(e, "reason", e), http.client.RemoteDisconnected):
+                    raise
+                _log("hook pass: the poll was closed with no answer — read as an empty poll")
+                resp, answered = {"tasks": []}, False
             tasks, fates = _receive_round(_poll_task_list(resp))
             dropped: list = []
             # The round's ack budget ends with the intake; what it cannot cover stays on the ledger.
@@ -12163,15 +12172,7 @@ def _serve_once(budget_s: float) -> int:
             _take_served_round(tasks, inflight, [], fates, dropped, received_at)
             _retry_dropped_acks(dropped, received_at, fates)
             _settle_round(fates)
-            if _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL and _post_heartbeat(inflight, force=True):
-                _touch(_PASS_HEARTBEAT_STAMP)
-            if _LAST_REQ_OK["at"] >= began:
-                _touch(_PASS_ANSWERED_STAMP)
-            if answered:
-                _emit_gateway_status(True, poll_ok_ts=time.time())
-            else:
-                fresh = _stamp_age(_PASS_ANSWERED_STAMP) < PASS_ANSWER_FRESH_S
-                _emit_gateway_status(fresh, error=None if fresh else _POLL_TIMED_OUT)
+            polled = "answered" if answered else "unanswered"
     except urllib.error.HTTPError as e:
         rc = 1
         _log(f"hook pass: poll HTTP {e.code}")
@@ -12187,6 +12188,7 @@ def _serve_once(budget_s: float) -> int:
         _log(f"hook pass: unexpected: {diagnostics.describe(e)}")
     finally:
         _PASS.update(deadline=None, media_deadline=None)
+    _pass_heartbeat(inflight, began, polled, start + budget_s - ONCE_SAVE_RESERVE_S)
     # Checkpointed first: a drain the hook's hard bound ends cannot cost the intake's state.
     _save_inflight(inflight)
     _PASS["outbound_deadline"] = start + budget_s - ONCE_SAVE_RESERVE_S
@@ -12196,6 +12198,27 @@ def _serve_once(budget_s: float) -> int:
         _PASS["outbound_deadline"] = None
     _save_inflight(inflight)
     return rc
+
+
+def _pass_heartbeat(inflight: "set[str]", began: float, polled: str, end: float) -> None:
+    """The heartbeat at the loop's cadence, whatever the poll did, then the status: a poll that was
+    not answered leaves last_ok_ts alone and reads as connected only on a recent answered request."""
+    _PASS["deadline"] = end
+    try:
+        if _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL and _post_heartbeat(inflight, force=True):
+            _touch(_PASS_HEARTBEAT_STAMP)
+            _touch(_PASS_ANSWERED_STAMP)
+    except Exception as e:  # noqa: BLE001 — a failed heartbeat is retried next pass
+        _log(f"hook pass: heartbeat failed ({diagnostics.describe(e)})")
+    finally:
+        _PASS["deadline"] = None
+    if _LAST_REQ_OK["at"] >= began:
+        _touch(_PASS_ANSWERED_STAMP)
+    if polled == "answered":
+        _emit_gateway_status(True, poll_ok_ts=time.time())
+    elif polled == "unanswered":
+        fresh = _stamp_age(_PASS_ANSWERED_STAMP) < PASS_ANSWER_FRESH_S
+        _emit_gateway_status(fresh, error=None if fresh else _POLL_TIMED_OUT)
 
 
 def _outbound_once(inflight: "set[str]") -> None:
