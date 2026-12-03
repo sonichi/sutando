@@ -35,17 +35,6 @@ def get(workspace, worker_id: str) -> str:
     return said if _MODEL.match(said) else ""
 
 
-def checked(workspace, worker_id: str) -> "str | None":
-    """The pick, '' only when there is verifiably none, None when it cannot be read or is not a model."""
-    try:
-        said = path(workspace, worker_id).read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return ""
-    except (OSError, ValueError):
-        return None
-    return said if _MODEL.match(said) else None
-
-
 def set(workspace, worker_id: str, model: str) -> str:  # noqa: A001 - the verb the command line names
     """Keep `model` as this worker's pick ('' drops it); returns what is now kept."""
     file, model = path(workspace, worker_id), str(model or "").strip()

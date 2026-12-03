@@ -38,14 +38,14 @@ import runtime_profile as rp
 CONTRACTS = REPO / "contracts" / "runtime_profile.v1"
 # The consumers (ag2-space/ag2space-backend, ag2-space/cinny-webclient) pin their own copies.
 CONTRACT_HASHES = {
-    "README.md": "b14635e48d5115176b817e3ce3e469e68bc3980ed43a620a3d3bfe7f6197db6e",
+    "README.md": "a7d23c53bad3936ab5a231f989ba0f312944ec5885bd241e7defa201f1e393eb",
     "heartbeat.claude.json": "d3b956b77bf0e0b92769d87b6ca82182072acacad133827fb4117f4055c1dce8",
     "heartbeat.codex.json": "f6d3adcda95fcd74ffa7acdd29910a83f3750833cf69afa8b8272fd46aaf806d",
     "heartbeat.limited.json": "22c78f0f95501624a8e4b3f7253fcbbdcbf901c0dc1c806c75789b998c5bdeb9",
     "response.claude.json": "97838535dbcf8ed3a9ff18cccfcda37c038e8b3dc67635661890c919f4af3060",
     "response.codex.json": "8142afabcc390e42dfd8b931f8550281d8ec830ada2f638e1d1893e38ef78866",
     "response.limited.json": "57cc952524e593d832a958825f37f09d8151843fbfef7d58b0df874083d15f60",
-    "schema.json": "22383f12a08c07bf5fae17945b858b5e086b15feb70dbb58913874f6500a7c60",
+    "schema.json": "c9f525fbb242b1121f576ada52c47f175af389280327ab704acbae1405a8b797",
 }
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 DIGEST = "3f9a2b" + "0" * 10  # core_limit_hold.account_fingerprint's shape: 16 hex
@@ -713,8 +713,7 @@ class PoolWorker(unittest.TestCase):
                                               seat=self.SEAT, config_dir=str(folder), run=run, model=model)
 
     def read(self):
-        """The lane's read, with the pool verifying the owner picked no model for the worker."""
-        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own, pick=lambda w: "")
+        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own)
 
     def test_a_worker_on_the_cores_folder_carries_the_cores_account_marked_shared(self):
         self.launched(self.cfg, "opus")
@@ -785,36 +784,33 @@ class PoolWorker(unittest.TestCase):
         self.assertIsNone(got["plan"])
         self.assertNotIn("identity", got)
 
-    def test_a_shared_worker_launched_before_models_were_recorded_carries_the_cores_block(self):
+    def test_a_legacy_shared_worker_carries_the_cores_plan_and_account_and_no_model(self):
         core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
         core = rp.read(self.ws, self.now)
         self.assertFalse((self.ws / "state" / f"core-launch-account.{self.SEAT}.json").exists())
         got = self.read()
-        self.assertEqual(got, dict(core, switch_options=[], workers=[], shared_with_core=True))
+        self.assertEqual(got, dict(core, model=None, switch_options=[], workers=[], shared_with_core=True))
         self.assertEqual((got["plan"]["name"], got["identity"]), ("Claude Max", {"email": "core@example.com"}))
         self.assertEqual(rp.coerce(got), got)
+        (self.ws / "state" / "workers" / "w1" / "model").write_text("claude-sonnet-5\n")
+        self.assertIsNone(self.read()["model"], "a pick it may or may not run never names a model either")
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertEqual(self.read(), got, "a record of this run on the core's folder with no model: the same")
-
-    def test_a_shared_worker_with_its_own_model_pick_and_no_record_sends_nothing(self):
-        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
-        read = lambda pick: rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False,  # noqa: E731
-                                           pick=lambda w: pick)
-        self.assertIsNone(read("claude-sonnet-5"), "it may run its pick, not the core's model: unknown")
-        self.assertEqual(read("")["model"]["id"], "claude-opus-5-5", "no pick: the core's")
         self.launched(self.cfg, "claude-sonnet-5")
-        self.assertEqual(read("claude-haiku-5")["model"]["id"], "claude-sonnet-5", "a recorded model wins")
+        self.assertEqual(self.read()["model"]["id"], "claude-sonnet-5", "a recorded model is named")
+        try:
+            import jsonschema
+        except ImportError:
+            return
+        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator.validate(got)
+        self.assertFalse(validator.is_valid({k: v for k, v in got.items() if k != "shared_with_core"}),
+                         "a null model only with the shared marker")
 
-    def test_a_pick_that_cannot_be_checked_never_lets_the_cores_model_stand_in(self):
-        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
-        self.assertIsNotNone(self.read(), "verified no pick: the core's")
-        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False),
-                          "no pick reader at all (no worker-pool skill)")
-        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False,
-                                         pick=lambda w: None), "the pool could not read the pick")
-        boom = mock.Mock(side_effect=OSError("unreadable"))
-        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False, pick=boom),
-                          "the pick reader failed")
+    def test_a_null_model_is_refused_unless_the_block_is_a_shared_workers(self):
+        good = block("heartbeat.claude.json")
+        self.assertIsNone(rp.coerce(dict(good, model=None)))
+        self.assertIsNotNone(rp.coerce(dict(good, model=None, shared_with_core=True)))
 
     def test_a_claude_worker_never_carries_a_codex_cores_block(self):
         (self.ws / "state" / "core-runtime.json").write_text(json.dumps(
