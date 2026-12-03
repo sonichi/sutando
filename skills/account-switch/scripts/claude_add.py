@@ -11,12 +11,13 @@ code box sealed to a key made for this one sign-in (card_seal); the gateway keep
 success `claude auth status --json` in that folder must name a claude.ai account; then its Keychain item
 becomes that account's saved sign-in (claude_signins.adopt, replacing a saved copy of the same account),
 and the folder's item and the folder are deleted. Any other end (a refused code, a value not sealed for
-this sign-in, Cancel, the 600 s wait, a crash) ends the sign-in by its recorded pid and start time,
-deletes the key, the folder's item and the folder. The core's own folder, its Keychain item, its
+this sign-in, Cancel, the 600 s wait, a crash, a newer Add account) ends the sign-in by its recorded pid and start
+time, deletes the key, the folder's item and the folder. The core's own folder, its Keychain item, its
 `.claude.json` and `.credentials.json` are never read or written here.
 
-One sign-in at a time (`claude-add.lock`, taken before the handoff's own lock), none while a switch
-holds the saved sign-ins' lock. Stdlib only, apart from `cryptography` for the sealed box.
+One sign-in at a time (`claude-add.lock`, taken before the handoff's own lock): a new Add account
+replaces one still waiting, whose card then takes nothing. None while a switch holds the saved
+sign-ins' lock. Stdlib only, apart from `cryptography` for the sealed box.
 """
 from __future__ import annotations
 
@@ -45,7 +46,6 @@ WATCH_GRACE_S, WATCH_POLL_S = 60.0, 2.0
 CODE_WORDS = r"[A-Za-z0-9_\-.~+/=]{8,700}#[A-Za-z0-9_\-.~+/=]{8,700}"
 
 NOTHING = "Nothing changed in the core."
-WAITING = "A sign-in to add an account is already waiting. Finish it on its card, or tap Cancel there."
 SWITCHING = "An account switch is under way. Tap Add account… again once it has finished."
 NO_SEAL = ("I can't encrypt a sign-in code on this computer (update Sutando), and I never take one unencrypted. "
            "Nothing changed.")
@@ -135,16 +135,17 @@ def sweep(ws: Path, cdir: Optional[Path], log=lambda *a: None) -> bool:
 
 
 def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lambda *a: None) -> dict:
-    """{link, nonce, seal}: Claude Code's sign-in waiting in a new folder of its own. Refused (nothing left
-    behind) while another add waits, while a switch runs, or when no sealed box can be made."""
+    """{link, nonce, seal}: Claude Code's sign-in waiting in a new folder of its own; one still waiting is
+    ended first. Refused (nothing left behind) while a switch runs, or when no sealed box can be made."""
     import secrets
     from ag2_sparrow import card_seal
     with _lock(ws):
         d, staging = paths(ws)
-        if handoff.waiting(d):
-            raise Refused(WAITING)
         if signins.busy(ws):
             raise Refused(SWITCHING)
+        # A closed card or an abandoned sign-in page leaves no Cancel tap: the owner's newer ask wins.
+        if handoff.waiting(d):
+            log("add: a sign-in still waiting was ended for a new one")
         handoff.end(d)
         _drop(ws, cdir, log)
         made = {}

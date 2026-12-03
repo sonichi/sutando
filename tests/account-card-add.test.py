@@ -326,15 +326,42 @@ class Add(AddBase):
         self.post()
         self.left_nothing()
 
-    def test_a_second_add_or_one_during_a_switch_is_refused(self):
+    def nonce(self):
+        return self.code_card()[0]["buttons"][1]["command"].rsplit(".", 1)[1]
+
+    def test_a_second_add_replaces_the_one_still_waiting(self):
         self.add()
-        first = self.pids()
+        first, old_nonce, old_event = self.pids(), self.nonce(), self.code_card()[1]
         rc, out = self.add(source_message_id="$again")
-        self.assertEqual((rc, out["say"]), (1, claude_add.WAITING))
-        self.assertEqual(self.pids(), first, "the waiting sign-in is untouched")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        self.assertTrue(self.gone(first["claude"]) and self.gone(first["supervisor"]), "the old sign-in is ended")
+        self.assertNotEqual(self.nonce(), old_nonce)
         self.assertTrue(handoff.waiting(self.signin_dir))
-        handoff.cancel(self.signin_dir)
-        self.post()
+        logins = len(self.logins())
+        rc, out = self.submit(event=old_event)
+        self.assertNotIn(out.get("status"), ("done", "started"), "the old card takes nothing")
+        self.assertEqual(len(self.logins()), logins)
+        self.assertTrue(handoff.waiting(self.signin_dir), "and leaves the new sign-in waiting")
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.left_nothing()
+
+    def test_an_add_after_a_cancel_or_an_expiry_starts_again(self):
+        self.add()
+        self.tap(acc.CANCEL_WORDS, event=self.code_card()[1], card_id=acc.ADD_CARD_ID, source_message_id="$cancel")
+        self.left_nothing()
+        rc, out = self.add(source_message_id="$after-cancel")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        clock = iter(range(0, 10 ** 6, 400)).__next__
+        self.assertEqual(self.watch(self.nonce(), clock)["status"], "expired")
+        self.left_nothing()
+        rc, out = self.add(source_message_id="$after-expiry")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.left_nothing()
+
+    def test_an_add_during_a_switch_is_refused(self):
         from file_lock import locked_file
         with locked_file(self.ws.joinpath(*signins.LOCK), create_mode=0o600):
             rc, out = self.add(source_message_id="$during")
