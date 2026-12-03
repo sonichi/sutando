@@ -84,9 +84,11 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   the account in use. Tap "Add account" to sign <label> in again." No answer, another status, a refusal
   without `invalid_grant` (a proxy's 403), or an
   answer without a token and an expiry more than 5 minutes away is "I couldn't check …", never taken as working. Either way the folder is untouched.
-  When the folder is already on <label> with a sign-in no saved copy knows (a terminal `/login`) and the
-  saved copy is refused, "Use <label>" answers "You're already on <label>…" with a fresh card whose
-  "Replace saved sign-in" keeps the one in use; it never sends the owner to "Add account".
+  When the folder is already on <label> with a sign-in no saved copy knows (a terminal `/login`),
+  "Use <label>" changes nothing, whatever the saved copy's state: it answers "You're already on <label>…"
+  with a fresh card whose "Replace saved sign-in" is the only way to keep the one in use; it never writes
+  the saved copy over it or sends the owner to "Add account". If that card can't be posted, the answer
+  says nothing changed and to open the account card again.
   When the sign-in being left was not saved, the answer names that account, not the one switched to.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So

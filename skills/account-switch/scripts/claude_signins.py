@@ -72,8 +72,8 @@ REFRESH_TIMEOUT_S = 15
 FRESH_FOR_MS = 5 * 60 * 1000
 EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add account\" to sign "
            "{label} in again.")
-IN_USE_UNSAVED = ("You're already on {label}. Its saved copy has expired and the sign-in in use isn't saved yet: tap "
-                  "\"Replace saved sign-in\" to keep it as {label}'s.")
+IN_USE_UNSAVED = ("You're already on {label}. The sign-in in use isn't saved yet: tap \"Replace saved sign-in\" "
+                  "to keep it as {label}'s.")
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
 
@@ -364,14 +364,14 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
     if was["kept"] and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
+    # The folder already holds a sign-in for `key` that no saved copy knows: only Replace may save it.
+    if was["fp"] and was["current"] == key and current_key(cdir) == key:
+        return None, IN_USE_UNSAVED.format(label=label)
     try:
         fresh = _healthy(want, int(time.time() * 1000))
     except Unchecked as e:
         return False, UNCHECKED.format(label=label, why=e)
     if fresh is None:
-        # The folder already holds a working sign-in for `key`: a dead saved copy is no reason to refuse.
-        if was["fp"] and was["current"] == key and current_key(cdir) == key:
-            return None, IN_USE_UNSAVED.format(label=label)
         return False, EXPIRED.format(label=label)
     if fresh is not want:
         try:
