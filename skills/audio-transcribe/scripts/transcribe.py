@@ -305,8 +305,8 @@ def transcribe_local(file_path: str) -> str:
             raise LocalUnavailable(f"local Whisper is not installed and setup could not start: {e}")
         if state == "backoff":
             raise LocalUnavailable(
-                f"local Whisper setup failed within the last hour (see logs/audio-transcribe-setup.log "
-                f"in the workspace); not retrying until then. Run `transcribe.py --setup` to retry now"
+                "local Whisper setup failed within the last hour (see logs/audio-transcribe-setup.log "
+                "in the workspace); not retrying until then. Run `transcribe.py --setup` to retry now"
             )
         raise LocalUnavailable(
             f"local Whisper ({engine}) is not installed yet; installing in the background "
