@@ -880,7 +880,13 @@ run, before it lists the task dir, starts one bounded Sparrow pass when no Sparr
 writes and acks what is served exactly as the long-running bridge does, drains outbound once
 (replies queued by `reply` included), and exits. The pass is killed at 8 s, inside the 12 s the
 hook gives that step and the hook's 30 s `script_timeout_secs`; a relay that is slow or down ends
-the pass quietly. The hook script itself does not change.
+the pass quietly. Every relay request, held-task ack, media download and intake wait before the
+outbound drain ends by the pass's intake deadline (a media download leaves its task's ack 1 s of
+it): a download that cannot finish leaves the marker in the task, which is still written and acked,
+never re-served. The outbound drain runs inline, so nothing outlives the pass's save and lock
+release. A timed-out poll is not a successful poll. A pass polls only once it has proved it holds
+both locks. The keepawake rules below apply only with `HOOK_FETCH=1`. The hook script itself does
+not change.
 
 A bridge counts as serving only while its own status file shows a successful poll in the last
 90 s. The pass takes the same poller and identity locks a bridge takes and stands down (exit 75)

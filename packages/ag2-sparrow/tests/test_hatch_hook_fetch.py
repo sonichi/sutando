@@ -5,6 +5,7 @@ holds and the race with a bridge starting mid-pass, the time bounds against a sl
 and that with the flag off nothing changes. Run:
     python3 packages/ag2-sparrow/tests/test_hatch_hook_fetch.py
 """
+import contextlib
 import importlib
 import json
 import os
@@ -31,7 +32,7 @@ sys.path.insert(0, str(PKG_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hatch_adapter as ha  # noqa: E402
 from ag2_sparrow import workspace_lock
-from ag2_sparrow.adapters.hatch import cli as hatch_cli, hook_fetch, keepalive, task_fields
+from ag2_sparrow.adapters.hatch import cli as hatch_cli, hook_fetch, keepalive, liveness, task_fields
 
 TID = "task-1784700000001"
 # The hook script as shipped before hook fetch: the flag changes no byte of it. A deliberate
@@ -48,19 +49,19 @@ def served(tid=TID):
             "user_id": "@bob:x"}
 
 
-def bridge_env(base: Path, once: str = "5") -> dict:
+def bridge_env(base: Path, once: str = "5", url: str = "https://gw.example/relay") -> dict:
     env = dict(AGENT_CONNECT_TASK_DIR=str(base / "tasks"), AGENT_CONNECT_RESULT_DIR=str(base / "results"),
-               AGENT_CONNECT_STATE_DIR=str(base / "state"), REMOTE_TASK_URL="https://gw.example/relay",
+               AGENT_CONNECT_STATE_DIR=str(base / "state"), REMOTE_TASK_URL=url,
                REMOTE_TASK_TOKEN="dummy-secret")
     if once:
         env["REMOTE_TASK_ONCE_S"] = once
     return env
 
 
-def load_bridge(base: Path, once: str = "5"):
+def load_bridge(base: Path, once: str = "5", url: str = "https://gw.example/relay"):
     for k in ("REMOTE_TASK_ONCE_S",):
         os.environ.pop(k, None)
-    os.environ.update(bridge_env(base, once))
+    os.environ.update(bridge_env(base, once, url))
     mod = importlib.import_module("ag2_sparrow.remote_gateway_bridge")
     return importlib.reload(mod)
 
@@ -232,17 +233,22 @@ class HookEndToEnd(HookHarness):
         self.assertLess(took, hook_fetch.FETCH_HARD_S + 3)
         self.assertLess(took, HOOK_TIMEOUT_S)
         self.assertNotIn("WAKE", self.events_list())
-        self.assertIs(self.pass_status()["connected"], True, "the held poll was the pass's own")
+        status = self.pass_status()
+        if status is not None:            # without an identity key on this host the pass stands down
+            self.assertIsNone(status.get("last_ok_ts"), "a held poll is no successful poll")
+            self.assertIs(status["connected"], False)
 
     def pass_status(self):
-        return json.loads((self.sparrow_state / "gateway-status.json").read_text())
+        path = self.sparrow_state / "gateway-status.json"
+        return json.loads(path.read_text()) if path.exists() else None
 
     def test_a_relay_that_is_down_leaves_the_hook_quiet_and_quick(self):
         r, took = self.run_with_relay(accept=False)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(took, hook_fetch.FETCH_HARD_S)
         self.assertNotIn("WAKE", self.events_list())
-        self.assertIs(self.pass_status()["connected"], False)
+        status = self.pass_status()
+        self.assertTrue(status is None or status["connected"] is False)
 
 
 class Locks(unittest.TestCase):
@@ -345,9 +351,8 @@ def req(method, path, body=None, **k):
 m._req = req
 print("waiting", flush=True)
 t = time.monotonic()
-m._await_hook_pass(20)
+assert m._take_locks(20), "the bridge could not take the locks after the pass"
 took = time.monotonic() - t
-assert m._acquire_singleton(), "the bridge could not take the lock after the pass"
 inflight = sorted(m._load_inflight())
 resp = m._req("GET", "/v1/tasks?wait=1")
 tasks, fates = m._receive_round(m._poll_task_list(resp))
@@ -468,8 +473,9 @@ class FlagOff(HookHarness):
         self.assertEqual(m.ONCE_BUDGET_S, 0.0)
         self.assertEqual(m._hook_pass_declares(), {})
         self.assertNotIn(m.HOOK_PASS_DECLARE, m._lock_declares())
+        self.addCleanup(m._release_singleton)
         start = time.monotonic()
-        m._await_hook_pass()                  # no pass holds anything: returns at once
+        self.assertTrue(m._take_locks())      # no pass holds anything: taken at once
         self.assertLess(time.monotonic() - start, 1)
 
 
@@ -482,6 +488,7 @@ assert m._acquire_singleton()
 
 def term(*_):
     time.sleep(linger)                    # still alive, still holding, for a while after SIGTERM
+    open(os.environ["HOLDER_EXITING"], "w").close()
     os._exit(0)
 
 
@@ -520,7 +527,8 @@ class Wedged(ha.Base):
         self.addCleanup(stop.stop)
 
     def holder(self, linger=0.0, error="network: connection reset", age=keepalive.WEDGED_AFTER_S + 60):
-        env = dict(ha.py_env(self.base), **bridge_env(self.base, once=""))
+        self.exiting = self.base / f"exiting-{time.monotonic_ns()}"
+        env = dict(ha.py_env(self.base), **bridge_env(self.base, once=""), HOLDER_EXITING=str(self.exiting))
         proc = subprocess.Popen([sys.executable, "-c", WEDGED_HOLDER, str(linger), error, TID, str(age)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(lambda: proc.returncode is None and proc.kill())
@@ -548,7 +556,7 @@ class Wedged(ha.Base):
         stopper.start()
         overlaps, got = [], False
         while stopper.is_alive():
-            alive = proc.returncode is None
+            alive = not self.exiting.exists()     # written by the holder only as it exits
             state = hook_fetch.bridge_state(self.cfg)
             got = m._acquire_singleton()
             if alive and (got or state == hook_fetch.NONE):
@@ -580,14 +588,46 @@ class Wedged(ha.Base):
         self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["answered while wedged"])
         self.assertEqual(list((self.base / "tasks").glob("task-*.txt")), [], "archived, never queued again")
 
-    def test_without_hook_fetch_a_wedged_holder_is_replaced(self):
+    def test_flag_off_keepawake_is_unchanged(self):
+        """Through keepawake's entry point: a wedged-looking holder is not stopped and reads as
+        before, and a down listener whose token was refused is restarted as before."""
         self.cfg["HOOK_FETCH"] = "0"
+        log = self.base / "keepalive.log"
         proc = self.holder()
+        with mock.patch.object(keepalive, "restart_listener", return_value=(True, "started")) as restart, \
+                mock.patch.object(keepalive, "stop_proven") as stop:
+            rc = keepalive.keepawake(self.cfg, log)
+        stop.assert_not_called()
+        restart.assert_not_called()
+        self.assertIsNone(proc.returncode)
+        line = log.read_text().splitlines()[-1]
+        self.assertIn("listener=up-not-connected", line)
+        self.assertNotIn("wedged", line)
+        proc.kill()
+        proc.wait()
+        status = self.state / "gateway-status.json"
+        status.write_text(json.dumps({"pid": proc.pid, "connected": False, "ts": int(time.time()) - 600,
+                                      "error": "auth rejected HTTP 401", "auth_rejected": True}))
         with mock.patch.object(keepalive, "restart_listener", return_value=(True, "started")) as restart:
-            _, restarted, rc, reason = keepalive._keep_listener(self.cfg, time.time())
-        self.assertIsNotNone(proc.returncode)
+            keepalive.keepawake(self.cfg, log)
         restart.assert_called_once()
-        self.assertEqual((restarted, rc, reason), (1, 0, keepalive.LISTENER_WEDGED))
+        line = log.read_text().splitlines()[-1]
+        self.assertIn("listener=down restarted=1", line)
+        self.assertNotIn("token-rejected", line)
+        self.assertIn(rc, (0, 1))
+
+    def test_a_healthy_successor_between_the_decision_and_the_stop_is_left_alone(self):
+        wedged_one = self.holder()
+        now = time.time()
+        judged = liveness.snapshot(self.cfg)
+        self.assertTrue(liveness.wedged(judged, now))
+        wedged_one.kill()
+        time.sleep(0.3)
+        successor = self.holder(age=0)            # a fresh generation took the lock and polls
+        with mock.patch.object(keepalive, "stop_proven") as stop:
+            self.assertEqual(keepalive._stop_wedged(self.cfg, judged, now), (0, 0, keepalive.LISTENER_WEDGED))
+        stop.assert_not_called()
+        self.assertIsNone(successor.returncode)
 
 
 class TokenRejected(Wedged):
@@ -653,7 +693,8 @@ class TokenRejected(Wedged):
     test_a_slow_holder_inside_the_window_is_left_alone = None
     test_the_holder_is_gone_before_any_pass_can_take_the_lock = None
     test_after_the_stop_the_next_pass_answers_the_in_flight_task_exactly_once = None
-    test_without_hook_fetch_a_wedged_holder_is_replaced = None
+    test_flag_off_keepawake_is_unchanged = None
+    test_a_healthy_successor_between_the_decision_and_the_stop_is_left_alone = None
 
 
 class Edges(unittest.TestCase):
@@ -686,10 +727,13 @@ class Edges(unittest.TestCase):
             self.m._outbound_worker(set())
         self.assertEqual(ran, [1])
 
-    def test_outbound_still_sending_at_the_deadline_is_left_to_the_next_pass(self):
-        with mock.patch.object(self.m, "_outbound_cycle", lambda *a: time.sleep(0.5)):
-            self.m._outbound_once(set(), time.monotonic() + 0.05)
-        self.assertTrue(any("next pass resumes it" in line for line in self.logs), self.logs)
+    def test_the_outbound_drain_runs_inline_before_the_save(self):
+        order = []
+        with mock.patch.object(self.m, "_outbound_cycle", lambda *a: order.append("outbound")), \
+                mock.patch.object(self.m, "_save_inflight", lambda inflight: order.append("save") or True):
+            self.m._req = FakeRelay()
+            self.m._serve_once(4)
+        self.assertEqual(order[-2:], ["outbound", "save"])
 
     def test_an_unexpected_error_ends_the_pass_with_1_and_an_ack_first_task_is_taken(self):
         self.m._req = FakeRelay([dict(served(), ack_first=True)])
@@ -706,13 +750,56 @@ class Edges(unittest.TestCase):
             self.m._serve_once(4)
         self.assertTrue(any("ownership not taken" in line for line in self.logs), self.logs)
 
-    def test_main_in_once_mode_runs_one_pass_after_taking_the_locks(self):
+    def owned_identity(self):
+        """A per-install key and an identity in temp dirs, so the identity lock can really be held."""
+        key = self.base / "cfg" / "binding.key"
+        patch = mock.patch.object(self.m.gateway_instance, "binding_key_path", lambda: key)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.m.gateway_instance._binding_key(create=True)
+        env = mock.patch.dict(os.environ, {"AGENT_MXID": ha.AGENT})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(lambda: self.m.identity_lock.release(self.m._IDENTITY_LOCK["name"]))
+        self.addCleanup(self.m._IDENTITY_LOCK.update, name="")
+
+    def test_main_in_once_mode_runs_one_pass_once_it_holds_both_locks(self):
+        self.owned_identity()
         self.m._req = FakeRelay([served()])
         self.addCleanup(self.m._release_singleton)
         self.assertIsNone(self.m.main())
+        self.assertTrue(self.m._IDENTITY_LOCK["name"])
         self.assertTrue((self.base / "tasks" / f"{TID}.txt").is_file())
 
-    def test_a_starting_bridge_waits_for_a_live_pass_then_goes_on(self):
+    def test_a_pass_without_both_locks_proven_stands_down_and_never_polls(self):
+        relay = FakeRelay([served()])
+        self.m._req = relay
+        self.addCleanup(self.m._release_singleton)
+        for why in ("no identity", "lock error", "kill switch"):
+            with self.subTest(why), contextlib.ExitStack() as stack:
+                if why == "lock error":
+                    self.owned_identity()
+                    stack.enter_context(mock.patch.object(self.m.identity_lock, "take",
+                                                          side_effect=RuntimeError("x")))
+                if why == "kill switch":
+                    stack.enter_context(mock.patch.dict(os.environ, {"SUTANDO_BRIDGE_LOCK": "0"}))
+                with self.assertRaises(SystemExit) as cm:
+                    self.m.main()
+                self.assertEqual(cm.exception.code, self.m.STAND_DOWN_EXIT_CODE)
+                self.m._release_singleton()
+        self.assertEqual([c for c in relay.calls if c[1].startswith("/v1/tasks")], [], "it never polled")
+        self.assertFalse((self.base / "tasks" / f"{TID}.txt").exists())
+
+    def test_the_identity_lock_is_released_before_the_poller_lock(self):
+        order = []
+        self.m._IDENTITY_LOCK["name"] = "bridge-identity.x"
+        self.addCleanup(self.m._IDENTITY_LOCK.update, name="")
+        with mock.patch.object(self.m.identity_lock, "release", lambda name: order.append("identity")), \
+                mock.patch.object(self.m, "_ws_release", lambda *a: order.append("poller")):
+            self.m._release_singleton()
+        self.assertEqual(order, ["identity", "poller"])
+
+    def test_a_starting_bridge_waits_for_a_live_pass_on_either_lock_then_takes_both(self):
         loop = load_bridge(self.base, once="")
         loop._log = self.logs.append
         holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -726,16 +813,21 @@ class Edges(unittest.TestCase):
              "workspace": str(self.base), "acquired_at": now, "heartbeat_at": now,
              "schema_version": workspace_lock.SCHEMA_VERSION, loop.HOOK_PASS_DECLARE: True}))
         self.assertTrue(loop._hook_pass_holds())
+        reaper = threading.Timer(0.6, lambda: (holder.kill(), holder.wait()))
+        reaper.start()
+        self.addCleanup(reaper.cancel)
+        self.addCleanup(loop._release_singleton)
         start = time.monotonic()
-        loop._await_hook_pass(0.5)
+        self.assertTrue(loop._take_locks(5))
         self.assertGreaterEqual(time.monotonic() - start, 0.5)
         self.assertTrue(any("waiting for it" in line for line in self.logs))
         with mock.patch.object(workspace_lock, "read_holder", side_effect=OSError("unreadable")):
             self.assertFalse(loop._hook_pass_holds())
         once = load_bridge(self.base)
-        start = time.monotonic()
-        once._await_hook_pass(5)                 # a pass never waits on another
-        self.assertLess(time.monotonic() - start, 0.5)
+        with mock.patch.object(once, "_acquire_singleton", return_value=False):
+            start = time.monotonic()
+            self.assertFalse(once._take_locks(5))       # a pass never waits on another
+            self.assertLess(time.monotonic() - start, 0.5)
 
     def test_the_hooks_fetch_reports_a_missing_or_unrunnable_sparrow_and_never_raises(self):
         cfg = {"HOOK_FETCH": "1", "STATE_DIR": str(self.base / "state"), "AGENT_MXID": ha.AGENT}
@@ -764,11 +856,8 @@ class Edges(unittest.TestCase):
         self.assertEqual(keepalive.listener_label(cfg, time.time(), False), "down")
         with mock.patch.object(hatch_cli, "_find_console_script", return_value=""):
             self.assertFalse(keepalive._spawn_sparrow(cfg)[0])
-        with mock.patch.object(keepalive, "quiesce_sparrow", return_value=(False, "refused", None)):
-            self.assertEqual(keepalive._stop_wedged(cfg, 4242), (0, 1, keepalive.LISTENER_WEDGED))
-        with mock.patch.object(keepalive, "quiesce_sparrow", return_value=(True, "stopped", "detached")), \
-                mock.patch.object(keepalive, "restart_listener", return_value=(False, "no exe")):
-            self.assertEqual(keepalive._stop_wedged(dict(cfg, HOOK_FETCH="0"), 4242),
+        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"):
+            self.assertEqual(keepalive._stop_wedged(cfg, {"pid": 4242, "record": {}}, time.time()),
                              (0, 1, keepalive.LISTENER_WEDGED))
         cron = Path(cfg["CRON_DIR"])
         cron.mkdir(parents=True)
@@ -776,6 +865,319 @@ class Edges(unittest.TestCase):
         with mock.patch.object(keepalive, "wedged_holder", return_value=4242):
             row = keepalive.health_row(cfg, self.base / "log", time.time())
         self.assertEqual(row["reason"], keepalive.LISTENER_WEDGED)
+
+
+def hung_relay(test) -> str:
+    """A local relay that accepts every connection and never answers; its base URL."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    held = []
+
+    def accept():
+        try:
+            while True:
+                held.append(srv.accept()[0])
+        except OSError:
+            pass
+    threading.Thread(target=accept, daemon=True).start()
+    test.addCleanup(lambda: [c.close() for c in held + [srv]])
+    return f"http://127.0.0.1:{srv.getsockname()[1]}/relay"
+
+
+def load_bridge_at(base: Path, url: str, once: str = "5"):
+    m = load_bridge(base, once, url)
+    os.environ["REMOTE_TASK_URL"] = "https://gw.example/relay"
+    return m
+
+
+class Budget(unittest.TestCase):
+    """Every step before the outbound drain ends by the pass's intake deadline."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def test_a_held_ack_first_task_against_a_hung_relay_cannot_hold_the_pass(self):
+        url = hung_relay(self)
+        m = load_bridge_at(self.base, url)
+        self.assertEqual(m.URL, url)
+        real_req = m._req
+
+        def ack_hangs(method, path, body=None, **k):
+            if method == "GET" and path.startswith("/v1/tasks?"):
+                return {"tasks": [dict(served(), ack_first=True)]}
+            raise TimeoutError("ack read timed out")
+        m._req = ack_hangs
+        m._serve_once(4)
+        self.assertIn(TID, m._load_held() or {}, "staged until its ack is accepted")
+        m._req = real_req                          # the real client, against the hung relay
+        saved = []
+        real_save = m._save_inflight
+        m._save_inflight = lambda inflight: saved.append(set(inflight)) or real_save(inflight)
+        with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
+            start = time.monotonic()
+            m._serve_once(4)
+            took = time.monotonic() - start
+        self.assertLess(took, 4 - m.ONCE_DRAIN_RESERVE_S + 1.0, "the held ack and the poll end with the intake")
+        self.assertTrue(saved, "the pass reached its save")
+
+    def test_a_slow_media_download_ends_with_the_intake_and_the_task_is_written_and_acked_once(self):
+        url = hung_relay(self)
+        m = load_bridge_at(self.base, url)
+        fetched = []
+        real_download = m._download_bytes
+        m._download_bytes = lambda *a, **k: fetched.append(a[0]) or real_download(*a, **k)
+        media = f"[{m.MEDIA_MARKER_TAG}:{url}/v1/media/example.org/abc123]"
+        relay = FakeRelay([dict(served(), task=f"look {media}")])
+        m._req = relay
+        with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
+            start = time.monotonic()
+            self.assertEqual(m._serve_once(4), 0)
+            took = time.monotonic() - start
+        self.assertLess(took, 4 - m.ONCE_DRAIN_RESERVE_S + 1.0)
+        task = self.base / "tasks" / f"{TID}.txt"
+        self.assertTrue(task.is_file(), "written with its marker left, never dropped")
+        self.assertIn(media, task.read_text())
+        self.assertEqual(len(fetched), 1, "the download was really tried, against the hung relay")
+        self.assertEqual([b["id"] for b in relay.posts("/ack")], [TID])
+        m._serve_once(4)
+        self.assertEqual(len(relay.posts("/ack")), 1, "acked, so the broker does not serve it again")
+
+    def test_a_timed_out_poll_keeps_the_last_good_poll_and_an_answer_advances_it(self):
+        m = load_bridge(self.base)
+
+        def timed_out(method, path, body=None, **k):
+            if path.startswith("/v1/tasks?"):
+                raise TimeoutError("held")
+            return {"ok": True}
+        status = lambda: json.loads(m.GATEWAY_STATUS_FILE.read_text())  # noqa: E731
+        m._req = timed_out
+        m._serve_once(4)
+        self.assertEqual((status()["connected"], status()["last_ok_ts"]), (False, None))
+        m._req = FakeRelay()                       # an actual empty answer
+        m._serve_once(4)
+        answered = status()["last_ok_ts"]
+        self.assertIsNotNone(answered)
+        self.assertIs(status()["connected"], True)
+        m._req = timed_out
+        m._touch(m._PASS_ANSWERED_STAMP)           # another request was answered just now
+        m._serve_once(4)
+        self.assertEqual((status()["connected"], status()["last_ok_ts"]), (True, answered))
+        os.utime(m._PASS_ANSWERED_STAMP, (1, 1))
+        m._serve_once(4)
+        self.assertEqual((status()["connected"], status()["last_ok_ts"]), (False, answered))
+
+    def test_a_refused_token_is_a_status_field(self):
+        m = load_bridge(self.base)
+        m._emit_gateway_status(False, error=f"{m.AUTH_REJECTED} HTTP 403")
+        self.assertIs(json.loads(m.GATEWAY_STATUS_FILE.read_text())["auth_rejected"], True)
+        m._emit_gateway_status(False, error="network: reset")
+        self.assertIs(json.loads(m.GATEWAY_STATUS_FILE.read_text())["auth_rejected"], False)
+
+
+BLOCKED_OUTBOUND_SUCCESSOR = """
+import json, sys, time
+from ag2_sparrow import remote_gateway_bridge as m
+print("waiting", flush=True)
+t = time.monotonic()
+assert m._take_locks(20)
+print(json.dumps({"waited": time.monotonic() - t, "inflight": sorted(m._load_inflight())}), flush=True)
+m._release_singleton()
+"""
+
+
+class OutboundOwnership(unittest.TestCase):
+    """A send blocked in the pass's outbound drain keeps the pass's ownership: a successor that
+    starts meanwhile gets the locks only after the drain ended and the pass saved."""
+
+    def test_a_blocked_outbound_send_holds_off_a_successor_until_the_pass_saved(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        self.assertTrue(m._acquire_singleton())
+        relay = FakeRelay([served()])
+        m._req = relay
+        m._serve_once(5)
+        (base / "results").mkdir(exist_ok=True)
+        (base / "results" / f"{TID}.txt").write_text("hello back")
+        env = dict(ha.py_env(base), **bridge_env(base, once=""))
+        succ = {}
+
+        def blocked(method, path, body=None, **k):
+            if path == "/v1/results":
+                succ["proc"] = subprocess.Popen([sys.executable, "-c", BLOCKED_OUTBOUND_SUCCESSOR], env=env,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                self.assertTrue(read_until(succ["proc"].stdout, "waiting"))
+                time.sleep(1.5)                    # the send is stuck; the successor is trying the locks
+                succ["early"] = succ["proc"].poll()
+            return relay(method, path, body, **k)
+        m._req = blocked
+        m._serve_once(5)
+        m._release_singleton()
+        out, _ = succ["proc"].communicate(timeout=30)
+        report = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+        self.assertIsNone(succ["early"], "the successor did not get the locks during the send")
+        self.assertGreaterEqual(report["waited"], 1.4)
+        self.assertEqual(report["inflight"], [], "it starts from the set the pass saved after delivering")
+        self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["hello back"])
+
+
+class Liveness(unittest.TestCase):
+    def test_the_shared_rule(self):
+        now = 10_000.0
+        live = {"pid": 7, "record": {"acquired_at": now - 5000}, "status": {"pid": 7, "connected": True,
+                                                                          "last_ok_ts": now - 30}}
+        self.assertEqual(liveness.holder_state(live, now), liveness.SERVING)
+        self.assertFalse(liveness.wedged(live, now))
+        stale = dict(live, status={"pid": 7, "connected": False, "last_ok_ts": now - liveness.WEDGED_AFTER_S})
+        self.assertEqual(liveness.holder_state(stale, now), liveness.WEDGED)
+        self.assertTrue(liveness.wedged(stale, now))
+        refused = dict(stale, status=dict(stale["status"], auth_rejected=True))
+        self.assertFalse(liveness.wedged(refused, now))
+        self.assertTrue(liveness.auth_refused({"connected": False, "error": "auth rejected HTTP 401"}))
+        self.assertFalse(liveness.auth_refused({"connected": False, "auth_rejected": False,
+                                                "error": "auth rejected HTTP 401"}))
+        self.assertEqual(liveness.holder_state({"pid": None}, now), liveness.NONE)
+        self.assertEqual(liveness.generation(live), (7, None, now - 5000))
+        self.assertLess(liveness.SERVING_FRESH_S, liveness.WEDGED_AFTER_S)
+
+    def test_the_hook_lists_tasks_when_the_pass_stands_down(self):
+        harness = HookHarness("hook_setup")
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        with open(harness.config, "a") as fh:
+            fh.write("HOOK_FETCH=1\n")
+        (harness.sparrow_state / "gateway-status.json").unlink()
+        harness.add_task(TID, "$e")
+        with mock.patch.object(hatch_cli, "_find_console_script", return_value="/x/ag2-sparrow"), \
+                mock.patch.object(hook_fetch.subprocess, "run",
+                                  side_effect=lambda argv, **k: subprocess.CompletedProcess(argv, 75)) as run:
+            r = run_main_task_fields(harness, ["--agent", ha.AGENT])
+        run.assert_called_once()
+        self.assertEqual([i["task_id"] for i in json.loads(r.stdout)], [TID])
+
+
+class MoreEdges(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.m = load_bridge(self.base)
+        self.logs = []
+        self.m._log = self.logs.append
+
+    def test_the_pass_bounds(self):
+        m = self.m
+        self.assertEqual(m._pass_timeout(30), 30)
+        m._PASS.update(deadline=time.monotonic() - 1)
+        self.addCleanup(m._PASS.update, deadline=None)
+        with self.assertRaises(TimeoutError):
+            m._pass_timeout(30)
+        self.assertEqual(m._pass_bound(None), m._PASS["deadline"])
+        self.assertEqual(m._pass_bound(m._PASS["deadline"] - 5), m._PASS["deadline"] - 5)
+
+    def test_an_intake_wait_ends_with_the_pass(self):
+        m = self.m
+        m._req = FakeRelay()
+        seen = []
+        real_take = m._take_served_task
+
+        def take(task, inflight, pending_ack, fates=None, deferred=None):
+            if deferred is not None and not seen:
+                deferred.append(task)
+                seen.append("deferred")
+                return False
+            return real_take(task, inflight, pending_ack, fates, deferred)
+        real_queue = m._queue_served
+
+        def queue(task, *a, **k):
+            seen.append(m._INTAKE_MODE["deadline"])
+            return real_queue(task, *a, **k)
+        end = time.monotonic() + 1.0
+        m._PASS.update(deadline=end)
+        self.addCleanup(m._PASS.update, deadline=None)
+        with mock.patch.object(m, "_take_served_task", take), mock.patch.object(m, "_queue_served", queue):
+            m._take_served_round([served()], set(), [], {TID: None}, [])
+        self.assertEqual(seen[0], "deferred")
+        self.assertLessEqual(seen[1], end)
+
+    def test_lock_and_stamp_failures_are_quiet(self):
+        m = self.m
+        m._IDENTITY_LOCK["name"] = "bridge-identity.x"
+        self.addCleanup(m._IDENTITY_LOCK.update, name="")
+        with mock.patch.object(m.identity_lock, "release", side_effect=OSError("gone")), \
+                mock.patch.object(m, "_ws_release", side_effect=OSError("gone")):
+            m._release_singleton()
+        with mock.patch.object(workspace_lock, "read_holder", side_effect=OSError("unreadable")):
+            self.assertFalse(m._owns_both_locks())
+        blocker = self.base / "file"
+        blocker.write_text("")
+        m._touch(blocker / "under-a-file")       # its parent is a file: nothing written, nothing raised
+        self.assertEqual(m._stamp_age(self.base / "never"), float("inf"))
+
+    def test_a_pass_on_the_identity_lock_is_waited_for(self):
+        m = load_bridge(self.base, once="")
+        place = self.base / "ids"
+        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        (place / "state" / "locks").mkdir(parents=True)
+        now = int(time.time())
+        (place / "state" / "locks" / "bridge-identity.t.lock").write_text(json.dumps(
+            {"role": "bridge-identity.t", "pid": holder.pid, "host": workspace_lock._host_label(),
+             "workspace": str(place), "acquired_at": now, "heartbeat_at": now,
+             "schema_version": workspace_lock.SCHEMA_VERSION, m.HOOK_PASS_DECLARE: True}))
+        with mock.patch.object(m.identity_lock, "role", return_value="bridge-identity.t"), \
+                mock.patch.object(m.identity_lock, "place", return_value=place):
+            self.assertTrue(m._hook_pass_holds())
+
+    def test_an_answered_request_in_a_pass_whose_poll_timed_out_counts_as_connected(self):
+        m = self.m
+
+        def timed_out(method, path, body=None, **k):
+            if path.startswith("/v1/tasks?"):
+                raise TimeoutError("held")
+            m._LAST_REQ_OK["at"] = time.time()
+            return {"ok": True}
+        m._req = timed_out
+        with mock.patch.object(m, "_post_heartbeat", lambda inflight, force=False: bool(m._req("POST", "/v1/hb"))):
+            m._serve_once(4)
+        status = json.loads(m.GATEWAY_STATUS_FILE.read_text())
+        self.assertEqual((status["connected"], status["last_ok_ts"]), (True, None))
+        self.assertLess(m._stamp_age(m._PASS_HEARTBEAT_STAMP), 60)
+
+    def test_keepawake_stop_paths(self):
+        cfg = {"STATE_DIR": str(self.base / "state"), "GATEWAY_INSTANCE": "", "AGENT_MXID": ha.AGENT,
+               "HOOK_FETCH": "1", "CRON_DIR": str(self.base / "cron")}
+        judged = {"pid": 4242, "record": {"proc_start": "s", "acquired_at": 1}, "status": {}}
+        with mock.patch.object(keepalive, "_unit_owner", return_value=None), \
+                mock.patch.object(liveness, "wedged", return_value=True):
+            with mock.patch.object(liveness, "snapshot", return_value=judged), \
+                    mock.patch.object(keepalive, "stop_proven", return_value=(False, "not proven")):
+                self.assertEqual(keepalive._stop_wedged(cfg, judged, 0), (0, 1, keepalive.LISTENER_WEDGED))
+            with mock.patch.object(liveness, "snapshot", side_effect=[judged, dict(judged, pid=5151)]), \
+                    mock.patch.object(keepalive, "stop_proven", return_value=(True, None)):
+                self.assertEqual(keepalive._stop_wedged(cfg, judged, 0), (0, 1, keepalive.LISTENER_WEDGED))
+        exe = self.base / "ag2-sparrow"
+        exe.write_text("#!/bin/sh\nexit 75\n")
+        exe.chmod(0o755)
+        with mock.patch.object(hatch_cli, "_find_console_script", return_value=str(exe)):
+            ok, how = keepalive._spawn_sparrow(cfg)
+        self.assertFalse(ok)
+        self.assertIn("another Sparrow holds the lock", how)
+        (self.base / "cron").mkdir()
+        (self.base / "cron" / f"{keepalive.TASK}.md").write_text("x")
+        state = self.base / "state"
+        state.mkdir(exist_ok=True)
+        (state / "gateway-status.json").write_text(json.dumps(
+            {"pid": 1, "connected": False, "ts": int(time.time()), "error": "network: reset"}))
+        with mock.patch.object(keepalive, "disconnected_since", return_value=time.time() - 10_000):
+            row = keepalive.health_row(cfg, self.base / "log", time.time())
+        self.assertEqual(row["reason"], keepalive.LISTENER_NOT_CONNECTED)
+        with mock.patch.object(hatch_cli, "device_env_path", return_value=self.base / "missing.env"):
+            (state / "gateway-status.json").write_text(json.dumps(
+                {"pid": 1, "connected": False, "ts": int(time.time()), "auth_rejected": True}))
+            self.assertFalse(liveness.token_retry_due(cfg, time.time()))
 
 
 def read_until(stream, marker, lines=50):

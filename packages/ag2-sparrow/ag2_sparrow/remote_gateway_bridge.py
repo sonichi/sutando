@@ -2359,6 +2359,25 @@ STOP_INTERRUPT = False
 INTAKE_DEFER = "\0intake-defer"
 _INTAKE_MODE: dict = {"defer": False, "deadline": None}
 _INTAKE_ROUND_WAIT_S = 6.0
+# A one-pass bridge's intake deadline (monotonic): every relay request, media download and intake
+# wait it makes ends by then. None in a long-running bridge.
+_PASS: dict = {"deadline": None, "media_deadline": None}
+
+
+def _pass_bound(deadline: "float | None") -> "float | None":
+    end = _PASS["deadline"]
+    return deadline if end is None else end if deadline is None else min(deadline, end)
+
+
+def _pass_timeout(timeout: float, key: str = "deadline") -> float:
+    """`timeout`, cut to what is left of a one-pass bridge's intake; TimeoutError once none is."""
+    end = _PASS[key]
+    if end is None:
+        return timeout
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the pass's intake deadline has passed")
+    return min(timeout, left)
 
 
 class _IntakeDeferred(Exception):
@@ -3399,6 +3418,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
     `deadline` (time.monotonic()), the whole request must finish by then. `operation_id` is a
     claimed effect's idempotency key, the same on every retry of it."""
     task_attempts.assert_unlocked(f"{method} {path}")
+    deadline = _pass_bound(deadline)
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
@@ -3649,7 +3669,7 @@ def _recover_auth(code: int) -> bool:
                     + (f" {refused['error']})" if refused["error"] else ")"))
         else:
             wait = "waiting for re-connect"
-        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — {wait}")
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {code} — {wait}")
         time.sleep(AUTH_RECHECK_INTERVAL)
         if not _heartbeat_singleton():
             sys.exit("FATAL: lost poller singleton while waiting for token rotation")
@@ -3748,7 +3768,7 @@ def _wait_after_deletion(code: int) -> bool:
                 return True
             if check == "refused" and code == 401:
                 deleted["retired"] = _retire_deleted_binding(agent_id)
-        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — agent deleted by its owner")
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {code} — agent deleted by its owner")
         time.sleep(AUTH_RECHECK_INTERVAL)
         if not _heartbeat_singleton():
             sys.exit("FATAL: lost poller singleton while waiting after the agent's deletion")
@@ -6213,6 +6233,8 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             "proc_start": _own_proc_start(),
             "written_at": written_at,
             "last_ok_ts": last_ok,
+            # Read by an adapter's health: a refused token is told from a lost connection by this.
+            "auth_rejected": bool(error) and str(error).startswith(AUTH_REJECTED),
             "backoff_s": int(backoff_s),
             "error": _one_line(gateway_credentials.redact_text(error, URL)) if error else None,
             "gateway": _redact_url(URL),
@@ -6388,7 +6410,8 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **kw):  # noqa: D401
                 return None
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as resp:
+        timeout = _pass_timeout(30, "media_deadline")  # leaves the task's ack its share of the intake
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if 300 <= status < 400:
                 raise ValueError(f"authenticated media fetch got a redirect ({status})")
@@ -8353,7 +8376,7 @@ def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fat
     finally:
         _INTAKE_MODE["defer"] = False
     if deferred:
-        _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
+        _INTAKE_MODE["deadline"] = _pass_bound(time.monotonic() + _INTAKE_ROUND_WAIT_S)
         committed = []
         try:
             for task in deferred:
@@ -11385,16 +11408,18 @@ def _release_singleton() -> None:
         except Exception as e:
             _log(f"singleton: retain failed ({diagnostics.describe(e)}) — the held lock can be reaped once this pid exits")
         return
-    try:
-        _ws_release(_LOCK_ROLE, _LOCK_WS)
-    except Exception:
-        pass
+    # Identity first: a successor that takes the freed poller lock then finds the identity free too.
     try:
         identity_lock.release(_IDENTITY_LOCK["name"])
     except Exception:  # noqa: BLE001 — a dead pid's lock is reaped by the next bridge
         pass
+    try:
+        _ws_release(_LOCK_ROLE, _LOCK_WS)
+    except Exception:
+        pass
 
 
+AUTH_REJECTED = "auth rejected"
 _IDENTITY_LOCK = {"name": ""}    # the host-wide lock of the agent this bridge polls as, once held
 # A live bridge for this agent, found once the agent was known: stand down, as at the start, not restart.
 _IDENTITY_TAKEN = threading.Event()
@@ -11938,11 +11963,17 @@ def _once_budget(raw: "str | None") -> float:
 # A host that reaps long-running processes (Hatch) runs one pass from its frequent hook instead.
 ONCE_BUDGET_MAX_S = 20.0
 ONCE_BUDGET_S = _once_budget(os.environ.get("REMOTE_TASK_ONCE_S"))
-# Kept back from the poll so the outbound drain still runs inside the budget.
-ONCE_DRAIN_RESERVE_S = 2.0
+# The pass's tail kept for the outbound drain; the poll leaves ONCE_ACK_RESERVE_S of intake for acks.
+ONCE_DRAIN_RESERVE_S = 1.5
+ONCE_ACK_RESERVE_S = 1.0
 HOOK_PASS_DECLARE = "hook_fetch"
 # How long a starting bridge waits for a hook pass to let go of the locks before standing down.
 HOOK_PASS_WAIT_S = 15.0
+# A pass's heartbeat is sent at the loop's cadence, its time kept across passes in this stamp.
+_PASS_HEARTBEAT_STAMP = _STATE / f"hook-pass-heartbeat{_INST_SUFFIX}"
+# A pass whose poll timed out counts as connected while the relay answered a request this recently.
+_PASS_ANSWERED_STAMP = _STATE / f"hook-pass-answered{_INST_SUFFIX}"
+PASS_ANSWER_FRESH_S = 2 * HEARTBEAT_INTERVAL + 30
 
 
 def _hook_pass_declares() -> dict:
@@ -11950,63 +11981,114 @@ def _hook_pass_declares() -> dict:
 
 
 def _hook_pass_holds() -> bool:
-    """A live one-pass fetch of this install holds its workspace poller lock."""
+    """A live one-pass fetch holds this install's poller lock or this agent's identity lock."""
+    def live_pass(h) -> bool:
+        return bool(h and h.get(HOOK_PASS_DECLARE) is True and workspace_lock.lease_is_live(h, _LOCK_STALE_S)
+                    and not workspace_lock._holder_is_dead(h, workspace_lock._host_label()))
     try:
-        h = workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)
+        if live_pass(workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)):
+            return True
+        name = identity_lock.role(_reenroll_identity(), URL)
+        return bool(name) and live_pass(workspace_lock.read_holder(name, identity_lock.place()))
     except Exception:  # noqa: BLE001 — unreadable: decided by the acquire, as before
         return False
-    return bool(h and h.get(HOOK_PASS_DECLARE) is True and workspace_lock.lease_is_live(h, _LOCK_STALE_S)
-                and not workspace_lock._holder_is_dead(h, workspace_lock._host_label()))
 
 
-def _await_hook_pass(wait_s: float = HOOK_PASS_WAIT_S) -> None:
-    """A bridge starting while a hook pass holds the locks waits for it rather than standing down."""
-    if ONCE_BUDGET_S or not _lock_on():
-        return
+def _take_locks(wait_s: float = HOOK_PASS_WAIT_S) -> bool:
+    """Both locks, as main takes them. A long-running bridge that finds a hook pass holding either
+    waits for it and tries both again, within `wait_s`; anything else stands down as before."""
     end = time.monotonic() + wait_s
-    if _hook_pass_holds():
-        _log("a hook pass holds the poller lock — waiting for it to finish")
-        while time.monotonic() < end and _hook_pass_holds():
-            time.sleep(0.25)
+    said = False
+    while True:
+        if _acquire_singleton() and _acquire_identity():
+            return True
+        if ONCE_BUDGET_S or not _lock_on() or time.monotonic() >= end or not _hook_pass_holds():
+            return False
+        if not said:
+            _log("a hook pass holds the poller or identity lock — waiting for it to finish")
+            said = True
+        time.sleep(0.25)
+
+
+def _owns_both_locks() -> bool:
+    """This process really holds the poller lock and the identity lock: no lock error, no unknown
+    identity, no kill switch. A one-pass bridge polls only then."""
+    try:
+        if not _lock_on() or not _IDENTITY_LOCK["name"]:
+            return False
+        return (workspace_lock._is_mine(workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS))
+                and workspace_lock._is_mine(workspace_lock.read_holder(_IDENTITY_LOCK["name"],
+                                                                       identity_lock.place())))
+    except Exception:  # noqa: BLE001 — unprovable ownership is no ownership here
+        return False
+
+
+def _stamp_age(path: Path) -> float:
+    try:
+        return time.time() - path.stat().st_mtime
+    except OSError:
+        return math.inf
+
+
+def _touch(path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except OSError:
+        pass
 
 
 def _serve_once(budget_s: float) -> int:
     """One bounded pass, for a host hook that runs every few seconds where no long-running bridge
-    survives: poll once, write and ack what is served, drain outbound once. The caller holds both
-    locks; startup sweeps, the event channel, cards and watchers stay with a long-running bridge."""
-    deadline = time.monotonic() + budget_s
+    survives: poll once, write and ack what is served, drain outbound once. The caller has proved it
+    holds both locks; startup sweeps, the event channel, cards and watchers stay with a long-running
+    bridge. Every relay request, media download and intake wait before the outbound drain ends by the
+    intake deadline; the drain runs inline, so nothing outlives the pass's save."""
+    began, start = time.time(), time.monotonic()
+    intake_end = start + budget_s - ONCE_DRAIN_RESERVE_S
     _lane_identity()                       # reply reads the drain's lane while this pass runs
     atexit.register(_retract_own_lane)
     inflight: set[str] = _load_inflight()
     if _ATTEMPTS is not None and not _ATTEMPTS.take_ownership():
         _log("attempt ledger: ownership not taken — no attempt is recorded, served or settled until it is")
     rc = 0
+    _PASS.update(deadline=intake_end, media_deadline=intake_end - ONCE_ACK_RESERVE_S)
     try:
         _advance_held_tasks(inflight)
-        left = deadline - time.monotonic() - ONCE_DRAIN_RESERVE_S
+        left = intake_end - ONCE_ACK_RESERVE_S - time.monotonic()
         if left >= 1:
             try:
                 resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_POLL_PROOF}",
                             timeout=POLL_READ_TIMEOUT_S, deadline=time.monotonic() + left)
+                answered = True
             except (TimeoutError, socket.timeout):
-                # Read timeout: the relay took the request and is holding it, so nothing was served.
-                resp = {"tasks": []}
-            _emit_gateway_status(True, poll_ok_ts=time.time())
+                # Held past the window: nothing was served, and it is no evidence the relay answers.
+                resp, answered = {"tasks": []}, False
             tasks, fates = _receive_round(_poll_task_list(resp))
             dropped: list = []
-            # The round's ack budget ends at the pass's deadline; what it cannot cover stays on the ledger.
-            received_at = deadline - ACK_RETRY_BUDGET_S
+            # The round's ack budget ends with the intake; what it cannot cover stays on the ledger.
+            received_at = intake_end - ACK_RETRY_BUDGET_S
             for task in tasks:
                 if task.get("ack_first") is True:
                     _isolated(task, _take_ack_first, task, inflight, fates, dropped, fates=fates)
             _take_served_round(tasks, inflight, [], fates, dropped, received_at)
             _retry_dropped_acks(dropped, received_at, fates)
             _settle_round(fates)
+            if _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL and _post_heartbeat(inflight, force=True):
+                _touch(_PASS_HEARTBEAT_STAMP)
+            if _LAST_REQ_OK["at"] >= began:
+                _touch(_PASS_ANSWERED_STAMP)
+            if answered:
+                _emit_gateway_status(True, poll_ok_ts=time.time())
+            else:
+                fresh = _stamp_age(_PASS_ANSWERED_STAMP) < PASS_ANSWER_FRESH_S
+                _emit_gateway_status(fresh, error=None if fresh else _POLL_TIMED_OUT)
     except urllib.error.HTTPError as e:
         rc = 1
         _log(f"hook pass: poll HTTP {e.code}")
         # The loop's wording, so Hatch's health reads a refused token, not a network failure.
-        _emit_gateway_status(False, error=f"auth rejected HTTP {e.code}" if e.code in (401, 403) else f"HTTP {e.code}")
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {e.code}" if e.code in (401, 403)
+                             else f"HTTP {e.code}")
     except (_PollAnomaly, *_NETWORK_ERRORS) as e:
         rc = 1
         _log(f"hook pass: poll failed ({diagnostics.describe(e)})")
@@ -12014,19 +12096,17 @@ def _serve_once(budget_s: float) -> int:
     except Exception as e:  # noqa: BLE001 — the next pass starts clean
         rc = 1
         _log(f"hook pass: unexpected: {diagnostics.describe(e)}")
-    _outbound_once(inflight, deadline)
+    finally:
+        _PASS.update(deadline=None, media_deadline=None)
+    _outbound_once(inflight)
     _save_inflight(inflight)
     return rc
 
 
-def _outbound_once(inflight: "set[str]", deadline: float) -> None:
-    """One outbound cycle, given what is left of the budget. A send still in flight at the deadline
-    is left to the next pass: a result POST is idempotent and a proactive send parks."""
-    worker = threading.Thread(target=_outbound_cycle, args=(inflight, {}), name="outbound-once", daemon=True)
-    worker.start()
-    worker.join(max(0.0, deadline - time.monotonic()))
-    if worker.is_alive():
-        _log("hook pass: outbound still sending at the deadline — the next pass resumes it")
+def _outbound_once(inflight: "set[str]") -> None:
+    """One outbound cycle, inline: it ends before the pass saves and lets go of its locks. A send
+    that overruns is ended with the process by the hook's hard bound; the next pass recovers its claim."""
+    _outbound_cycle(inflight, {})
 
 
 def main() -> int | None:
@@ -12061,12 +12141,14 @@ def main() -> int | None:
         sys.exit("FATAL: no gateway URL — set REMOTE_TASK_URL, or use the combined "
                  f"'https://<gateway>|<secret>' onboarding token{_hint}.")
     _resolve_host_label()
-    _await_hook_pass()
-    if not _acquire_singleton() or not _acquire_identity():
+    if not _take_locks():
         # A live bridge already polls this workspace, or polls as this agent from another: stand
         # down. 75 tells a supervising wrapper not to relaunch; a plain exit would loop it.
         sys.exit(STAND_DOWN_EXIT_CODE)
     if ONCE_BUDGET_S:
+        if not _owns_both_locks():
+            _log("hook pass: both locks are not provably held — standing down without polling")
+            sys.exit(STAND_DOWN_EXIT_CODE)
         return _serve_once(ONCE_BUDGET_S) or None
     # Heartbeat first: the settle can wait on the connections record lock past the stale window.
     _start_lock_heartbeat()
@@ -12219,7 +12301,7 @@ def main() -> int | None:
                     # fresh anchor a newly started bridge gets.
                     stall_anchor = time.monotonic()
                     continue
-                _emit_gateway_status(False, error=f"auth rejected HTTP {e.code}", poll_ok_ts=last_poll_ok)
+                _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {e.code}", poll_ok_ts=last_poll_ok)
                 sys.exit(f"FATAL: gateway auth rejected (HTTP {e.code}) — check REMOTE_TASK_TOKEN.")
             _log(f"poll HTTP {e.code} — backing off {backoff}s")
             _emit_gateway_status(polled_ok, error=f"HTTP {e.code}", backoff_s=backoff, poll_ok_ts=last_poll_ok)

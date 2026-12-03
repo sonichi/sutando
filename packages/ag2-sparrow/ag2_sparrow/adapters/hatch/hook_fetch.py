@@ -19,8 +19,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from ... import _dirs
-from ...persisted_number import bounded_number
+from . import liveness
 
 HOOK_FETCH_KEY = "HOOK_FETCH"
 # The pass's own budget: poll, acks and the outbound drain end inside it.
@@ -28,9 +27,8 @@ FETCH_BUDGET_S = 5.0
 # Killed past this. The hook gives task_fields 12 s (`timeout -k 1 12`); the listing keeps the rest.
 FETCH_HARD_S = 8.0
 STAND_DOWN_EXIT = 75
-# A healthy bridge's long poll is answered every ~35 s; two missed answers is not serving.
-POLL_FRESH_S = 90.0
-NONE, SERVING, WEDGED = "none", "serving", "wedged"
+POLL_FRESH_S = liveness.SERVING_FRESH_S
+NONE, SERVING, WEDGED = liveness.NONE, liveness.SERVING, liveness.WEDGED
 OFF, RAN, STOOD_DOWN, TIMED_OUT, FAILED, MISSING, TOKEN_REJECTED = (
     "off", "ran", "stood_down", "timed_out", "failed", "missing", "token_rejected")
 
@@ -39,28 +37,13 @@ def enabled(cfg: dict) -> bool:
     return (cfg.get(HOOK_FETCH_KEY) or "").strip() == "1"
 
 
-def _instance(cfg: dict) -> str:
-    from . import keepalive
-    return keepalive._instance(cfg)
-
-
 def bridge_state(cfg: dict, now: "float | None" = None) -> str:
-    """NONE: no live process holds the poller lock. SERVING: the holder's own status says it
-    polled successfully within POLL_FRESH_S. WEDGED: a live holder without that."""
-    from . import cli, keepalive
-    state, instance = Path(cfg.get("STATE_DIR") or _dirs.state_dir()), _instance(cfg)
-    pid = cli.live_lock_holder(cli._lock_record(state, instance))
-    if pid is None:
-        return NONE
-    status = keepalive._status_snapshot(state, instance) or {}
-    last_ok = bounded_number(status.get("last_ok_ts"), 0, 1e11)
-    now = time.time() if now is None else now
-    fresh = last_ok is not None and -POLL_FRESH_S <= now - last_ok <= POLL_FRESH_S
-    return SERVING if status.get("pid") == pid and status.get("connected") is True and fresh else WEDGED
+    """liveness.holder_state of this install's lock holder: NONE, SERVING or WEDGED."""
+    return liveness.holder_state(liveness.snapshot(cfg), time.time() if now is None else now)
 
 
 def fetch(cfg: dict, budget_s: float = FETCH_BUDGET_S, hard_s: float = FETCH_HARD_S,
-          run=subprocess.run) -> str:
+          run=None) -> str:
     """One pass when enabled and no live Sparrow holds the lock; what happened, as one word."""
     if not enabled(cfg):
         return OFF
@@ -68,12 +51,13 @@ def fetch(cfg: dict, budget_s: float = FETCH_BUDGET_S, hard_s: float = FETCH_HAR
     if holder != NONE:
         return holder
     from . import cli, keepalive
-    if not keepalive.token_retry_due(cfg, time.time()):
+    if not liveness.token_retry_due(cfg, time.time()):
         return TOKEN_REJECTED
     exe = cli._find_console_script(cli.SPARROW_COMMAND)
     if not exe:
         return MISSING
     env = dict(keepalive.sparrow_environ(cfg), REMOTE_TASK_ONCE_S=f"{budget_s:g}")
+    run = run or subprocess.run
     # Same process group as the hook's `timeout`, so its kill reaches this child too.
     try:
         r = run([exe], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

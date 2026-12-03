@@ -33,7 +33,7 @@ from pathlib import Path
 
 from ... import _dirs, agent_identity, delivery_destination, diagnostics, task_hold, workspace_lock
 from ...persisted_number import bounded_number
-from . import cli as _cli, task_fields
+from . import cli as _cli, liveness, task_fields
 
 TASK, INTERVAL_MIN = "sparrow-keepawake", 15
 # Tasks an earlier install wrote; re-running install removes them.
@@ -47,11 +47,7 @@ LISTENER_NOT_CONNECTED = "listener-not-connected"
 # Its gateway refused the relay token: a restart does not fix that, a new token does.
 TOKEN_REJECTED = "token-rejected"
 LISTENER_WEDGED = "listener-wedged"
-# No good poll for this long while holding the lock is wedged, not slow: an empty poll is answered
-# in 31-35 s, read timeouts pass as empty polls for 180 s and backoff caps at 60 s.
-WEDGED_AFTER_S = 600
-# A rejected token is tried again this often, and at once when the token file changes.
-TOKEN_RETRY_S = 3600
+WEDGED_AFTER_S, TOKEN_RETRY_S = liveness.WEDGED_AFTER_S, liveness.TOKEN_RETRY_S
 # A healthy row's reason while a task waits on a deliberate hold, never a problem.
 TASK_HELD = "task-held-for-owner"
 # A hold whose room line the drain has not delivered this long is reported, never acted on: the
@@ -78,8 +74,8 @@ REASON_HINTS = {
                     "task reaches this agent and restarting Sparrow does not help: put a valid relay "
                     "token in REMOTE_TASK_TOKEN (the .env file AG2_DEVICE_ENV names); Sparrow tries "
                     "again as soon as that file changes",
-    LISTENER_WEDGED: f"Sparrow held its lock with no successful poll for over {WEDGED_AFTER_S // 60} "
-                     "minutes; keepawake stopped it",
+    LISTENER_WEDGED: f"Sparrow held its lock with no successful poll for over "
+                     f"{liveness.WEDGED_AFTER_S // 60} minutes; keepawake stopped it",
     TASK_HELD: "a worker parked an s.space task for your go (ag2-sparrow-hatch hold)",
     TASK_HELD_UNDELIVERED: f"a task was held over {HELD_LINE_DELIVER_S // 60} minutes ago and its "
                            "room notice is still queued, being sent, was parked after failed "
@@ -189,51 +185,34 @@ def listener_not_connected(cfg: dict, now: float) -> bool:
 
 
 def listener_label(cfg: dict, now: float, up: bool) -> str:
-    """The `listener=` value for a listener_up result, judged by the last successful poll."""
-    if token_rejected(cfg):
+    """The `listener=` value for a listener_up result; with HOOK_FETCH=1, judged by the last good poll."""
+    if _hook_fetch_on(cfg) and token_rejected(cfg):
         return TOKEN_REJECTED
     if not up:
         return "down"
-    if wedged_holder(cfg, now) is not None:
+    if _hook_fetch_on(cfg) and wedged_holder(cfg, now) is not None:
         return "wedged"
     return "up-not-connected" if listener_not_connected(cfg, now) else "up"
 
 
-def _auth_refused(status: "dict | None") -> bool:
-    error = (status or {}).get("error")
-    return (status or {}).get("connected") is not True and isinstance(error, str) \
-        and error.startswith("auth rejected")
+def _hook_fetch_on(cfg: dict) -> bool:
+    from . import hook_fetch
+    return hook_fetch.enabled(cfg)
 
 
 def token_rejected(cfg: dict) -> bool:
     """Sparrow's last status says the gateway refused the relay token."""
-    return _auth_refused(_status_snapshot(_state_dir(cfg), _instance(cfg)))
+    return liveness.auth_refused(liveness.read_status(_state_dir(cfg), _instance(cfg)))
 
 
 def token_retry_due(cfg: dict, now: float) -> bool:
-    """Whether to talk to the gateway with the relay token now: always unless it was refused, then
-    once the token file is newer than that refusal or TOKEN_RETRY_S after it."""
-    status = _status_snapshot(_state_dir(cfg), _instance(cfg))
-    if not _auth_refused(status):
-        return True
-    refused = bounded_number(status.get("ts"), 0, 1e11) or 0
-    changed = _mtime(_cli.device_env_path())
-    return (changed is not None and changed > refused) or now - refused >= TOKEN_RETRY_S
+    return liveness.token_retry_due(cfg, now)
 
 
 def wedged_holder(cfg: dict, now: float) -> "int | None":
-    """The live lock holder when it has had no successful poll for WEDGED_AFTER_S since the later of
-    its last good poll and taking the lock; never one whose token was refused (token_rejected)."""
-    state, instance = _state_dir(cfg), _instance(cfg)
-    record = _cli._lock_record(state, instance)
-    _, holder, _ = resolve_sparrow(cfg)
-    status = _status_snapshot(state, instance)
-    if holder is None or _auth_refused(status):
-        return None
-    last_ok = bounded_number((status or {}).get("last_ok_ts"), 0, 1e11)
-    began = bounded_number((record or {}).get("acquired_at"), 0, 1e11)
-    since = max([t for t in (last_ok, began) if t is not None], default=None)
-    return holder if since is not None and now - since >= WEDGED_AFTER_S else None
+    """The live lock holder liveness.wedged names, else None."""
+    snap = liveness.snapshot(cfg)
+    return snap["pid"] if liveness.wedged(snap, now) else None
 
 
 def disconnected_since(cfg: dict) -> "float | None":
@@ -905,11 +884,7 @@ def _await_connected(state: Path, instance: str, since: "float | None") -> int:
 
 def _status_snapshot(state: Path, instance: str) -> "dict | None":
     """Sparrow's status file, read once; None when it cannot be read as an object."""
-    try:
-        status = json.loads(_cli.sparrow_status_path(state, instance).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return status if isinstance(status, dict) else None
+    return liveness.read_status(state, instance)
 
 
 def _successor(cfg: dict, old: "tuple[int, str | None]", since: float) -> "tuple[int | None, str]":
@@ -1041,10 +1016,10 @@ def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
     (listener label as found, restarted, rc, reason)."""
     up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
     label = listener_label(cfg, now, up)
-    wedged = wedged_holder(cfg, now) if up else None
-    if wedged is not None:
-        return label, *_stop_wedged(cfg, wedged)
-    if not up and not token_retry_due(cfg, now):
+    snap = liveness.snapshot(cfg) if up and _hook_fetch_on(cfg) else None
+    if snap is not None and liveness.wedged(snap, now):
+        return label, *_stop_wedged(cfg, snap, now)
+    if not up and _hook_fetch_on(cfg) and not token_retry_due(cfg, now):
         print("listener is down: the gateway rejected the relay token; not restarted until the "
               "token file changes", file=sys.stderr)
         return label, 0, 1, TOKEN_REJECTED
@@ -1076,21 +1051,30 @@ def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
     return label, restarted, rc, reason
 
 
-def _stop_wedged(cfg: dict, pid: int) -> "tuple[int, int, str]":
-    """Stop a wedged holder and prove it gone (quiesce_sparrow) before anything may poll; with
-    HOOK_FETCH=1 the hook's passes take over, else a fresh Sparrow starts: (restarted, rc, reason)."""
-    from . import hook_fetch
-    quiet, how, _ = quiesce_sparrow(cfg)
-    if not quiet:
-        print(f"listener is wedged (pid {pid}) and was not stopped: {how}", file=sys.stderr)
+def _stop_wedged(cfg: dict, judged: dict, now: float) -> "tuple[int, int, str]":
+    """Stop the holder `judged` found wedged, only while the lock still names that generation (pid,
+    process start, lock taken at) and it is still wedged, and prove it gone before anything may poll;
+    the hook's passes then take over: (restarted, rc, reason). A unit-run Sparrow is left to its unit."""
+    pid = judged["pid"]
+    if _unit_owner() is not None:
+        print(f"listener is wedged (pid {pid}); a user service runs Sparrow, so keepawake leaves it to "
+              "that service", file=sys.stderr)
         return 0, 1, LISTENER_WEDGED
-    print(f"listener was wedged: {how}")
-    if hook_fetch.enabled(cfg):
-        print("left stopped: the hook fetches tasks itself (HOOK_FETCH=1)")
+    again = liveness.snapshot(cfg)
+    if liveness.generation(again) != liveness.generation(judged) or not liveness.wedged(again, now):
+        print(f"not stopped: the lock no longer names the wedged Sparrow (pid {pid}) or it polled since")
         return 0, 0, LISTENER_WEDGED
-    ok, how = restart_listener(cfg)
-    print(f"restarted: {how}" if ok else f"the restart failed: {how}", file=sys.stderr if not ok else sys.stdout)
-    return (1, 0, LISTENER_WEDGED) if ok else (0, 1, LISTENER_WEDGED)
+    stopped, unproven = stop_proven(again["record"], pid)
+    if unproven or not stopped:
+        print(f"listener is wedged (pid {pid}) and was not stopped: {unproven or 'it did not exit'}",
+              file=sys.stderr)
+        return 0, 1, LISTENER_WEDGED
+    left = liveness.snapshot(cfg)["pid"]
+    if left is not None:
+        print(f"stopped the wedged Sparrow (pid {pid}), but pid {left} holds the lock now", file=sys.stderr)
+        return 0, 1, LISTENER_WEDGED
+    print(f"listener was wedged: stopped Sparrow (pid {pid}); the hook fetches tasks itself (HOOK_FETCH=1)")
+    return 0, 0, LISTENER_WEDGED
 
 
 def _settle_upgrade(cfg: dict, now: float) -> "tuple[str | None, str | None]":
@@ -1213,10 +1197,10 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     if hook is not None and not _within(now, hook, hook_stale_s):
         problems.append((HOOK_NOT_RUNNING, hook + hook_stale_s))
     # Before TASK_NOT_PICKED_UP: a lost connection is why a task waits, so it is the reason sent.
-    if token_rejected(cfg):
-        refused = bounded_number((_status_snapshot(_state_dir(cfg), _instance(cfg)) or {}).get("ts"), 0, 1e11)
+    if _hook_fetch_on(cfg) and token_rejected(cfg):
+        refused = bounded_number((liveness.read_status(_state_dir(cfg), _instance(cfg)) or {}).get("ts"), 0, 1e11)
         problems.append((TOKEN_REJECTED, refused))
-    elif wedged_holder(cfg, now) is not None:
+    elif _hook_fetch_on(cfg) and wedged_holder(cfg, now) is not None:
         problems.append((LISTENER_WEDGED, disconnected_since(cfg)))
     elif listener_not_connected(cfg, now):
         down_s = tune["listener_disconnect_age_s"]

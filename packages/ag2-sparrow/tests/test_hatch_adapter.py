@@ -3533,11 +3533,11 @@ class StartSparrow(Base):
                              ("another schema", {"schema_version": 2}),
                              ("the same record in another file", {})):
             with self.subTest(case):
-                real_read, changed, succ = keepalive._status_snapshot, [], []
+                real_read, changed = keepalive._status_snapshot, []
 
                 def read(state, instance, change=change):
                     status = real_read(state, instance)
-                    if succ and not changed:     # the successor's read, not the health checks before it
+                    if not changed:
                         lock = json.loads(self.lock_path().read_text())
                         fresh = self.lock_path().with_name("fresh.lock")
                         fresh.write_text(json.dumps({**lock, **change}))
@@ -3545,8 +3545,7 @@ class StartSparrow(Base):
                         changed.append(True)
                     return status
                 with mock.patch.object(keepalive, "_status_snapshot", side_effect=read):
-                    r, line = self.keepawake_successor(
-                        lambda fake, _t0: succ.append(self.current_generation(fake)))
+                    r, line = self.keepawake_successor(lambda fake, _t0: self.current_generation(fake))
                 (self.home / "keepalive-probe.log").unlink()
                 self.assertTrue(changed)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
