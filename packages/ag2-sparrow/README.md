@@ -450,7 +450,7 @@ hook run (`FAIL` while the hook has never run, has not run in the last 2
 minutes, or runs a script other than this ag2-sparrow's; see
 [Upgrading the hook](#upgrading-the-hook)), the
 reply command (the absolute path `install` recorded, still executable; `install`
-refuses to run when it finds none beside its Python or on `PATH`), the tools the script needs (`jq`, `flock`, `timeout`) and the heartbeat, a `NOTE keepalive:`
+refuses to run when it finds none beside its Python or on `PATH`), the tools the script needs (`jq`, `flock`, `timeout`; macOS ships neither of the last two, and the hook itself logs `ag2-sparrow-hatch missing tools` and wakes no one while one is missing) and the heartbeat, a `NOTE keepalive:`
 line with the keepalive state and the health row Sparrow reports (a `FAIL keepalive:` line,
 counted, once the row is abnormal, naming the command to register), plus a `service`
 line: `PASS` when `ag2-sparrow.service` is installed and enabled, `FAIL` when it
