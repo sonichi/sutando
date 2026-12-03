@@ -713,7 +713,8 @@ class PoolWorker(unittest.TestCase):
                                               seat=self.SEAT, config_dir=str(folder), run=run, model=model)
 
     def read(self):
-        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own)
+        """The lane's read, with the pool verifying the owner picked no model for the worker."""
+        return rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: self.has_own, pick=lambda w: "")
 
     def test_a_worker_on_the_cores_folder_carries_the_cores_account_marked_shared(self):
         self.launched(self.cfg, "opus")
@@ -803,6 +804,17 @@ class PoolWorker(unittest.TestCase):
         self.assertEqual(read("")["model"]["id"], "claude-opus-5-5", "no pick: the core's")
         self.launched(self.cfg, "claude-sonnet-5")
         self.assertEqual(read("claude-haiku-5")["model"]["id"], "claude-sonnet-5", "a recorded model wins")
+
+    def test_a_pick_that_cannot_be_checked_never_lets_the_cores_model_stand_in(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.assertIsNotNone(self.read(), "verified no pick: the core's")
+        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False),
+                          "no pick reader at all (no worker-pool skill)")
+        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False,
+                                         pick=lambda w: None), "the pool could not read the pick")
+        boom = mock.Mock(side_effect=OSError("unreadable"))
+        self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False, pick=boom),
+                          "the pick reader failed")
 
     def test_a_claude_worker_never_carries_a_codex_cores_block(self):
         (self.ws / "state" / "core-runtime.json").write_text(json.dumps(

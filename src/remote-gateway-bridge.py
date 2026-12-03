@@ -160,7 +160,8 @@ _WORKER_MODEL_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_mo
 
 
 def _sutando_worker_model_pick(worker):
-    """The owner's model pick for `worker` ('' for none); None without the worker-pool skill."""
+    """The owner's model pick for `worker`: '' only when verifiably none; None when unknown
+    (no worker-pool skill, or its record cannot be read)."""
     import importlib.util
     if not _WORKER_MODEL_SCRIPT.is_file():
         return None
@@ -170,7 +171,7 @@ def _sutando_worker_model_pick(worker):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         _WORKER_FOLDER_MODULE["model"] = mod
-    return mod.get(WS, worker)
+    return mod.checked(WS, worker)
 
 
 def _sutando_worker_quota_status(worker):
