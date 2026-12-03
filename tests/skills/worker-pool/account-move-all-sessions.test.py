@@ -1090,6 +1090,32 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "sent")
         self.assertEqual(len(self.escapes), 2)
 
+    def test_an_escape_that_cannot_run_and_records_that_cannot_be_kept(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+
+        def no_keys(argv, **kw):
+            if argv[:1] == ["bash"] and argv[1].endswith("tmux-pane-keys.sh"):
+                raise OSError("no bash")
+            return self.runner(argv, **kw)
+        self.assertEqual(pam.continue_parked(self.ws, REPO, W1, self.digest(), runner=no_keys)["result"], "menu")
+        self.assertEqual(self.typed, [])
+        record = self.ws / "state" / f"account-move-continue.{self.session(W1)}.json"
+        write, calls = clh.write_status, []
+
+        def claim_only(*a, **kw):
+            calls.append(a)
+            if len(calls) > 1:
+                raise OSError("read-only")
+            return write(*a, **kw)
+        for after, want in ((None, "menu"), (IDLE, "unknown")):
+            self.panes[self.session(W1)], self.after_escape = MENU, after
+            record.unlink(missing_ok=True)
+            calls.clear()
+            with patch.object(clh, "write_status", side_effect=claim_only):
+                self.assertEqual(self.go()["result"], want)
+        self.assertEqual(self.typed, [])
+
     def test_a_menu_that_closes_onto_no_limit_is_never_typed_into(self):
         self.panes[self.session(W1)] = MENU
         self.sign_in("B")
