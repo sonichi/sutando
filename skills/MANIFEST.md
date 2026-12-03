@@ -115,8 +115,10 @@ Precedent: `skills/wire-monitor/manifest.json` (`WIRE_REPORT_CHANNEL`) and `skil
 How a **pipeline script** (a Python/bash stage that runs *outside* the voice-agent process, so it doesn't inherit the loader's `process.env`) reads a declared value, most specific first:
 
 ```
-CLI arg  >  env override  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
+CLI arg  >  env override  >  the host's .env  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
 ```
+
+`src/skill_config.py` (`dotenv_value`, and `skill_config.py dotenv KEY` for shell) owns the `.env` tier, so a host can override a manifest default without editing the checkout, which an update replaces.
 
 Read the manifest directly when needed — e.g. `publish-wire-episode.py:manifest_config()` reads `skills/wire-newsroom/manifest.json` `config[key]`; `wire-monitor` uses `${ENV:-$(cat state/wire-report-channel)}`. Never wire a bare invented `os.environ[...]` as the *primary* source.
 

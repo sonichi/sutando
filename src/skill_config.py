@@ -1,4 +1,5 @@
-"""A skill's config value, read CLI > env > the skill's manifest `config` block (skills/MANIFEST.md).
+"""A skill's config value, read CLI > env > the host's `.env` > the skill's manifest `config` block
+(skills/MANIFEST.md). The `.env` counts as env: launchers and hooks do not source it themselves.
 
 Dependency-light, so a caller can ask whether an optional feature is on before importing any of
 its code. The caller names the manifest; this module names no skill. `enabled()` never raises:
@@ -24,14 +25,40 @@ def manifest_config(manifest: Path) -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
+def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
+    """The last non-empty `KEY=value` line of the host's `.env`, or "" (never raises)."""
+    try:
+        from sutando_config import resolve_dotenv
+        lines = resolve_dotenv(repo_root).read_text(encoding="utf-8").splitlines()
+    except Exception:  # noqa: BLE001 - an unreadable .env is an absent one
+        return ""
+    found = ""
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, sep, val = line.partition("=")
+        if not sep or name.strip() != key:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        found = val.strip() or found
+    return found
+
+
 def config_value(key: str, manifest: Optional[Path] = None, cli=None,
                  environ: Optional[Mapping[str, str]] = None, manifest_cfg: Optional[Mapping] = None) -> str:
-    """CLI > env > manifest config; an empty value counts as unset."""
+    """CLI > env > host .env > manifest config; an empty value counts as unset."""
     if cli is not None and str(cli).strip():
         return str(cli).strip()
     env = os.environ if environ is None else environ
     if str(env.get(key) or "").strip():
         return str(env[key]).strip()
+    if environ is None and (host := dotenv_value(key)):
+        return host
     cfg = (manifest_config(manifest) if manifest is not None else {}) if manifest_cfg is None else manifest_cfg
     return str(cfg.get(key) or "").strip()
 
@@ -42,3 +69,10 @@ def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = Non
         return config_value(key, manifest, environ=environ).lower() in TRUE
     except Exception:  # noqa: BLE001 - an unreadable switch is an off switch
         return False
+
+
+if __name__ == "__main__":  # `skill_config.py dotenv KEY [REPO]`: the shell launchers' lookup
+    import sys
+    if len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.stdout.write(dotenv_value(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None))
