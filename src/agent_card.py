@@ -558,6 +558,18 @@ def click_input(given) -> dict:
     return dict(given)
 
 
+# The chat line a client sends for a tap that hands over the card's sealed input: "<label>: hidden".
+SEALED_LINE_SUFFIX = ": hidden"
+
+
+def sealed_tap_words(click: Optional[dict], said: str) -> str:
+    """The tap's own action when `said` is the line a client shows for it while sealing the card's input
+    ("<action>: hidden"); `said` unchanged otherwise. The click and its card are still checked as usual."""
+    if click is not None and said == click["action"] + SEALED_LINE_SUFFIX:
+        return click["action"]
+    return said
+
+
 def click_tagged(headers: Mapping[str, str]) -> bool:
     """Whether the task carries a `card_click` header at all, usable or not: a tap, never typed words."""
     return bool(str(headers.get("card_click") or "").strip())
@@ -705,6 +717,7 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
     event = str(headers.get("reply_to_event") or "")
     entry = issued_cards.live(workspace, event, now=now)
     click = card_click(headers)
+    said = sealed_tap_words(click, said)
     if entry is None and click is not None and click["action"] == said:
         old = issued_cards.retired(workspace, event, now=now)
         if old is not None and old.get("card_id") == click["card_id"] and isinstance(old.get("offers"), dict) \

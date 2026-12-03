@@ -521,6 +521,16 @@ class Issued(unittest.TestCase):
         self.assertEqual(ac.click_answer(got, self.TEXT, ("workers",)),
                          {"status": "other_card", "card": "worker-approval", "run": self.HANDLER})
 
+    def test_a_tap_that_seals_the_card_s_input_shows_its_label_as_hidden_and_is_still_its_command(self):
+        click = {"card_id": self.card["id"], "action": self.TEXT}
+        sealed_line = self.TEXT + ac.SEALED_LINE_SUFFIX
+        self.assertEqual(self.ask(sealed_line, click=click), self.ask(), "the line both clients send for a sealed tap")
+        self.assertEqual(self.ask(sealed_line, click=dict(click, input_ref="0" * 32)).verdict, ac.COMMAND)
+        self.assertEqual(self.ask(sealed_line, click={}), ac.Click(ac.WORDS), "typed, it runs nothing")
+        self.assertIn("another action", self.forged("Retire Pylon: hidden", click=click))
+        self.assertIn("another action", self.forged(self.TEXT + ": shown", click=click))
+        self.forged(sealed_line, click=click, user_id="@member:s.space")
+
     def test_a_click_on_plain_words_or_a_picker_s_ask_is_the_owner_s_own_words(self):
         for said in ("Add Pylon to a room", "Connect acme crm"):
             got = self.ask(said)

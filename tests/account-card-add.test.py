@@ -234,6 +234,8 @@ class Add(AddBase):
         self.assertEqual(self.fake.cards()[-1]["state"], "error")
 
     def test_a_missing_or_unsealed_value_is_dropped_unread_and_ends_the_sign_in(self):
+        self.assertIn("can't send the sign-in code securely yet", claude_add.NO_VALUE)
+        self.assertIn("or use the web app", claude_add.NO_VALUE)
         for name, kw, words in (("no value", {"kept": False}, claude_add.NO_VALUE),
                                 ("plain text", {"sealed": False}, claude_add.UNSEALED),
                                 ("another card's binding", {"binding": card_seal.binding("x", "y")}, claude_add.UNSEALED)):
