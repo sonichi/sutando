@@ -45,10 +45,19 @@ Voices: `af_heart`, `af_bella`, `am_michael`, `am_fenrir`, `bf_emma`, `bm_george
 ## First run
 
 The model runs in its own venv, never under the core's python and never in the engine tree. The
-first call creates `<workspace>/venvs/tts` (with `uv` when present, else Python 3.10–3.13 `venv`)
-and installs pinned `mlx-audio`, `misaki[en]` and spaCy's `en_core_web_sm`, about 1.3 GB; the
-Kokoro weights (about 350 MB) download to the Hugging Face cache on first synthesis. Later calls
-take a few seconds. Concurrent first calls wait on one install.
+install creates `<workspace>/venvs/tts` (with `uv` when present, else Python 3.10–3.13 `venv`),
+installs pinned `mlx-audio`, `misaki[en]` and spaCy's `en_core_web_sm` (about 1.3 GB) and renders
+one short clip so the Kokoro weights (about 350 MB) are in the Hugging Face cache.
+
+A synthesis call never runs that install itself. When the venv is not ready it starts the install
+in the background (progress in `<workspace>/logs/local-tts-setup.log`), prints
+`local-tts: not installed yet; …` and exits 1 at once, so a caller with a short timeout falls back
+instead of killing the install. Later calls take a few seconds. After a failed install, calls do
+not start another for an hour. To install up front, blocking, run:
+
+```bash
+python3 "$SKILL_DIR/scripts/local_tts.py" --setup
+```
 
 Apple Silicon only. On any other host the skill exits 1 and names the cloud skills to choose
 instead; it never falls back to a cloud provider by itself.

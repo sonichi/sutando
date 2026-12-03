@@ -6,6 +6,10 @@ workspace (`<workspace>/venvs/tts` unless LOCAL_TTS_VENV names another), created
 so the engine tree never holds it and an app update does not delete it.
 
 Usage: local_tts.py [--voice V] [--out PATH] [--model ID] [--speed X] [--lang L] -- "text"
+       local_tts.py --setup      install the venv and fetch the weights, blocking
+
+A synthesis call never installs inline: when the venv is not ready it starts `--setup` detached
+and exits 1 at once, so a caller under a short timeout falls back instead of killing the install.
 Config (CLI > env > manifest.json `config`): LOCAL_TTS_MODEL, LOCAL_TTS_VOICE, LOCAL_TTS_LANG,
 LOCAL_TTS_SPEED, LOCAL_TTS_VENV.
 """
@@ -39,6 +43,7 @@ REQUIREMENTS = [
 ]
 READY_MARKER = ".sutando-local-tts.json"
 VENV_PYTHONS = ("python3.12", "python3.13", "python3.11", "python3.10")
+SETUP_RETRY_BACKOFF_S = 3600
 
 
 class LocalTTSError(RuntimeError):
@@ -117,6 +122,64 @@ def install_lock(venv: Path):
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+def _lock_path(venv: Path) -> Path:
+    return Path(str(venv) + ".lock")
+
+
+def _failed_stamp(venv: Path) -> Path:
+    return Path(str(venv) + ".setup-failed")
+
+
+def install_running(venv: Path) -> bool:
+    """True while a setup holds the install lock; flock is released when its holder dies."""
+    import fcntl
+    lock = _lock_path(venv)
+    if not lock.exists():
+        return False
+    with open(lock, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    return False
+
+
+def start_background_setup(venv: Path) -> str:
+    """Detach `--setup`; "running" if one holds the lock, "backoff" within an hour of a failure."""
+    if install_running(venv):
+        return "running"
+    try:
+        if time.time() - _failed_stamp(venv).stat().st_mtime < SETUP_RETRY_BACKOFF_S:
+            return "backoff"
+    except OSError:
+        pass
+    log = workspace_dir() / "logs" / "local-tts-setup.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as out:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--setup"],
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                         start_new_session=True)
+    return "started"
+
+
+def setup(venv: Path) -> int:
+    """Blocking install plus one short render, so the weights are cached before first use."""
+    try:
+        python = ensure_venv(venv)
+        with tempfile.TemporaryDirectory(prefix="local-tts-setup-") as tmp:
+            render_wav(python, "Ready.", Path(tmp) / "warm.wav", model=cfg("LOCAL_TTS_MODEL"),
+                       voice=cfg("LOCAL_TTS_VOICE"), lang=cfg("LOCAL_TTS_LANG"), speed="1.0")
+    except LocalTTSError as e:
+        _failed_stamp(venv).parent.mkdir(parents=True, exist_ok=True)
+        _failed_stamp(venv).write_text(f"{int(time.time())}\n", encoding="utf-8")
+        print(f"local-tts: setup failed: {e}", file=sys.stderr)
+        return 1
+    _failed_stamp(venv).unlink(missing_ok=True)
+    print(f"local-tts: ready ({venv})", file=sys.stderr)
+    return 0
+
+
 def ensure_venv(venv: Path) -> Path:
     if not venv_ready(venv):
         with install_lock(venv):
@@ -172,21 +235,37 @@ def parse(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--model")
     p.add_argument("--lang")
     p.add_argument("--speed")
+    p.add_argument("--setup", action="store_true")
     p.add_argument("text", nargs="*")
     return p.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse(argv)
+    if args.setup:
+        return setup(venv_dir())
     text = " ".join(args.text).strip()
     if not text:
         print('Usage: synthesize.sh [--voice <name>] [--out <path>] [--model <id>] -- "text"',
               file=sys.stderr)
         return 2
+    venv = venv_dir()
+    if not venv_ready(venv):
+        if not supported_platform():
+            print("local-tts: needs an Apple Silicon Mac (mlx-audio); choose a cloud provider "
+                  "explicitly, e.g. skills/openai-tts or skills/gemini-tts", file=sys.stderr)
+            return 1
+        state = start_background_setup(venv)
+        why = {"backoff": "its last install failed within the hour (see logs/local-tts-setup.log); "
+                          "run `local_tts.py --setup` to retry now",
+               "running": "the install is running in the background",
+               "started": "started the install in the background (about 1.3 GB, a few minutes)"}
+        print(f"local-tts: not installed yet; {why[state]}", file=sys.stderr)
+        return 1
     out = Path(args.out).expanduser() if args.out else default_out()
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
-        python = ensure_venv(venv_dir())
+        python = ensure_venv(venv)
         with tempfile.TemporaryDirectory(prefix="local-tts-") as tmp:
             wav = Path(tmp) / "speech.wav"
             render_wav(python, text, wav, model=cfg("LOCAL_TTS_MODEL", args.model),

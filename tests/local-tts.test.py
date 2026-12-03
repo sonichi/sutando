@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -257,6 +258,7 @@ class LocalTTSMainInProcess(unittest.TestCase):
             mock.patch.object(self.lt, "ensure_venv", return_value=Path("/fake/venv/bin/python")),
             mock.patch.object(self.lt, "render_wav", side_effect=self._render),
             mock.patch.object(self.lt, "workspace_dir", return_value=self.tmp / "ws"),
+            mock.patch.object(self.lt, "venv_ready", return_value=True),
             mock.patch("sys.stdout", new_callable=io.StringIO),
         ]
         for p in self.patches:
@@ -487,6 +489,100 @@ class LocalTTSHelpers(unittest.TestCase):
             (user_bin / "ffmpeg").write_text("")
             (user_bin / "ffmpeg").chmod(0o755)
             self.assertEqual(self.lt.find_ffmpeg(), str(user_bin / "ffmpeg"))
+
+class FirstRunNeverInstallsInline(unittest.TestCase):
+    """A synthesis call on an unready venv starts a detached setup and returns at once."""
+
+    def setUp(self):
+        self.lt = load(SKILL / "scripts" / "local_tts.py", "local_tts_firstrun")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.venv = self.tmp / "ws" / "venvs" / "tts"
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("LOCAL_TTS_")}
+        self.err = io.StringIO()
+        self.patches = [
+            mock.patch.dict(os.environ, clean, clear=True),
+            mock.patch.object(self.lt, "workspace_dir", return_value=self.tmp / "ws"),
+            mock.patch.object(self.lt, "supported_platform", return_value=True),
+            mock.patch.object(self.lt, "ensure_venv", side_effect=AssertionError("installed inline")),
+            mock.patch.object(self.lt, "render_wav", side_effect=AssertionError("rendered")),
+            mock.patch("sys.stderr", self.err),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def _synth(self):
+        with mock.patch.object(self.lt.subprocess, "Popen") as popen:
+            rc = self.lt.main(["--out", str(self.tmp / "a.mp3"), "--", "hello"])
+        return rc, popen
+
+    def test_unready_venv_starts_a_detached_setup_and_exits_1(self):
+        rc, popen = self._synth()
+        self.assertEqual(rc, 1)
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0][-1], "--setup")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertIn("not installed yet; started the install", self.err.getvalue())
+        self.assertTrue((self.tmp / "ws" / "logs").is_dir())
+        self.assertFalse((self.tmp / "a.mp3").exists())
+
+    def test_a_running_install_is_not_started_twice(self):
+        import fcntl
+        lock = self.lt._lock_path(self.venv)
+        lock.parent.mkdir(parents=True)
+        self.assertFalse(self.lt.install_running(self.venv))
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertTrue(self.lt.install_running(self.venv))
+            rc, popen = self._synth()
+        self.assertEqual(rc, 1)
+        popen.assert_not_called()
+        self.assertIn("install is running", self.err.getvalue())
+        self.assertFalse(self.lt.install_running(self.venv))  # released when its holder lets go
+
+    def test_a_recent_failure_backs_off_for_an_hour(self):
+        stamp = self.lt._failed_stamp(self.venv)
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text("1\n")
+        rc, popen = self._synth()
+        self.assertEqual(rc, 1)
+        popen.assert_not_called()
+        self.assertIn("--setup", self.err.getvalue())
+        old = time.time() - self.lt.SETUP_RETRY_BACKOFF_S - 60
+        os.utime(stamp, (old, old))
+        _, popen = self._synth()
+        popen.assert_called_once()
+
+    def test_unsupported_host_refuses_without_starting_setup(self):
+        with mock.patch.object(self.lt, "supported_platform", return_value=False):
+            rc, popen = self._synth()
+        self.assertEqual(rc, 1)
+        popen.assert_not_called()
+        self.assertIn("Apple Silicon", self.err.getvalue())
+
+    def test_setup_flag_installs_blocking_and_warms_the_weights(self):
+        stamp = self.lt._failed_stamp(self.venv)
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text("1\n")
+        rendered = []
+        with mock.patch.object(self.lt, "ensure_venv", return_value=Path("/fake/python")), \
+                mock.patch.object(self.lt, "render_wav",
+                                  side_effect=lambda py, text, wav, **kw: rendered.append(text)):
+            self.assertEqual(self.lt.main(["--setup"]), 0)
+        self.assertEqual(rendered, ["Ready."])
+        self.assertFalse(stamp.exists())
+
+    def test_failed_setup_leaves_the_backoff_stamp(self):
+        with mock.patch.object(self.lt, "ensure_venv",
+                               side_effect=self.lt.LocalTTSError("pip failed")):
+            self.assertEqual(self.lt.main(["--setup"]), 1)
+        self.assertTrue(self.lt._failed_stamp(self.venv).exists())
+        self.assertIn("setup failed: pip failed", self.err.getvalue())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
