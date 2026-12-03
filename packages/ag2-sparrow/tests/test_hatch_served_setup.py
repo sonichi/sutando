@@ -3036,6 +3036,49 @@ class Upgrade(Base):
         path.write_text("not json")
         self.assertFalse(self_upgrade.order_unknown(self.state))
 
+    def keepawake_now(self):
+        with mock.patch.object(keepalive, "listener_up", return_value=False), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
+                mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
+                mock.patch.object(self_upgrade, "_run", self.fake()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = keepalive.keepawake(self.cfg, self.home / "log", now=time.time() + 3600)
+        return rc, restart.call_count, err.getvalue()
+
+    def test_a_quiesced_order_unknown_attempt_restarts_nothing_until_a_verified_reinstall(self):
+        self.start(self.setup(), now=1000.0)
+        self.snap()
+        self_upgrade._phase(self.state, "0.6.0", "snapshot", **{"from": "0.5.4"})
+        self_upgrade._phase(self.state, "0.6.0", "quiesced", manager="detached")  # dies here
+        self_upgrade.env_record_path().unlink()  # a journal from before the record
+
+        self.site.install("0.6.0")  # another install changed the shared files and verified them
+        self.verified_elsewhere("0.6.0")
+        stray = self.site.site / "ag2_sparrow" / "half_written.py"
+        stray.write_text("x = 1\n")  # and they no longer verify
+        before = self.inventory()
+        self.events.clear()
+        rc, restarts, err = self.keepawake_now()
+        self.assertEqual((rc, restarts), (1, 0), err)
+        self.assertIn("0.6.0:order-unknown", (self.home / "log").read_text())
+        self.assertEqual(self.events, [], "no stop, start or install")
+        self.assertEqual(self.inventory(), before)
+        rc, restarts, err = self.keepawake_now()
+        self.assertEqual((rc, restarts), (1, 0), "the recorded hold keeps blocking restarts")
+        self.assertIn("is of unknown order and the installed files no longer match its snapshot", err)
+        held = self_upgrade.release_hold(self.state)
+        self.assertIn("do not verify", held, "install starts nothing while the files do not verify")
+        self.assertIn("--force-reinstall, then run install again", held)
+        stray.unlink()  # the documented force-reinstall leaves files that verify
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(self_upgrade.release_hold(self.state))
+        self.assertIn("settled: the upgrade to 0.6.0, of unknown order, as superseded", out.getvalue())
+        tried = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]
+        self.assertEqual((tried["outcome"], tried["phase"]), ("superseded", "superseded"))
+        self.assertEqual(self.site.version(), "0.6.0", "nothing restored")
+        rc, restarts, _ = self.keepawake_now()
+        self.assertEqual((rc, restarts), (0, 1), "the restart happens once it is cleared")
+
     def test_a_legacy_attempt_on_a_primary_only_host_restores_as_before(self):
         self.crash_at_install(self.cfg)
         self_upgrade.env_record_path().unlink()  # a journal from before the record, no other install

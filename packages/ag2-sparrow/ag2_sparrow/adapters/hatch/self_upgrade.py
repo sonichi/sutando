@@ -564,13 +564,15 @@ def _hold_order_unknown(state_dir: Path, target: str, previous: str) -> None:
     _cli._write(env_record_path(), json.dumps(record, sort_keys=True, indent=1) + "\n", 0o600)
 
 
-def order_unknown(state_dir: Path) -> bool:
-    """Whether this install's dead attempt was left unsettled because its order is unknown."""
+def order_unknown(state_dir: Path) -> "str | None":
+    """The target of this install's dead attempt left unsettled because its order is unknown,
+    whatever phase it died in; None when there is none."""
     try:
         inflight = load_env_record().get("inflight") or {}
     except JournalError:
-        return False
-    return inflight.get("state_dir") == str(Path(state_dir).resolve()) and inflight.get("order") == "unknown"
+        return None
+    own = inflight.get("state_dir") == str(Path(state_dir).resolve())
+    return inflight.get("target") if own and inflight.get("order") == "unknown" else None
 
 
 @contextlib.contextmanager
@@ -1007,9 +1009,8 @@ def _release_own_hold(state_dir: Path) -> "str | None":
         if held is None:
             return None
         attempted = load_state(state_dir)["attempted"] if "cannot be read" not in held else {}
-        unknown = [k for k, t in attempted.items()
-                   if t.get("outcome") == "started" and t.get("phase") in MUTATING_PHASES] \
-            if order_unknown(state_dir) else []
+        unknown = [k for k in [order_unknown(state_dir)]
+                   if k and (attempted.get(k) or {}).get("outcome") == "started"]
         if not unknown and not any(t.get("phase") == "restore-failed" for t in attempted.values()):
             return held
         problems = verify_installed(_distribution())
@@ -1257,6 +1258,11 @@ def recovery_blocked(state_dir: Path) -> "str | None":
             phase = "restore-failed"
         if phase in MUTATING_PHASES or phase == "restore-failed":
             return f"the upgrade to {target} left unverified files ({phase})"
+    unknown = order_unknown(state_dir)
+    if unknown and (attempted.get(unknown) or {}).get("outcome") == "started":
+        # Recorded by settlement in any phase: the shared files no longer match its snapshot.
+        return (f"the upgrade to {unknown} is of unknown order and the installed files no longer "
+                "match its snapshot")
     return None
 
 
