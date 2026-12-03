@@ -919,7 +919,8 @@ class Budget(unittest.TestCase):
             start = time.monotonic()
             m._serve_once(4)
             took = time.monotonic() - start
-        self.assertLess(took, 4 - m.ONCE_DRAIN_RESERVE_S + 1.0, "the held ack and the poll end with the intake")
+        self.assertLess(took, 4 - m.ONCE_SAVE_RESERVE_S + 0.5,
+                        "the held ack and the poll end with the intake, the heartbeat before the save reserve")
         self.assertTrue(saved, "the pass reached its save")
 
     def test_a_slow_media_download_ends_with_the_intake_and_the_task_is_written_and_acked_once(self):
@@ -973,9 +974,7 @@ class Budget(unittest.TestCase):
         m = load_bridge(self.base)
 
         def timed_out(method, path, body=None, **k):
-            if path.startswith("/v1/tasks?"):
-                raise TimeoutError("held")
-            return {"ok": True}
+            raise TimeoutError("held")                # nothing answers, the heartbeat neither
         status = lambda: json.loads(m.GATEWAY_STATUS_FILE.read_text())  # noqa: E731
         m._req = timed_out
         m._serve_once(4)
@@ -1173,6 +1172,43 @@ class OutboundDeadline(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (base / "results").glob("proactive-*.txt")),
                          ["proactive-1.txt", "proactive-2.txt", "proactive-3.txt"], "the rest stays for the next pass")
 
+    def test_a_proactive_file_whose_preparation_outlasts_the_budget_is_not_sent(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        (base / "results").mkdir(exist_ok=True)
+        f = base / "results" / "proactive-1.txt"
+        f.write_text("[channel: !room:example.org]\nnudge\n")
+        clock = [1000.0]
+        m._PASS["outbound_deadline"] = 1005.0
+        self.addCleanup(m._PASS.update, outbound_deadline=None)
+        sent = []
+
+        def prepare(*a, **k):
+            clock[0] = 1010.0                     # its preparation runs past the budget
+            return "!room:example.org"
+        with mock.patch.object(m.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(m, "_lane_identity", lambda: ""), \
+                mock.patch.object(m, "_room_is_deliverable_here", lambda room: True), \
+                mock.patch.object(m, "_own_homeserver", lambda: "example.org"), \
+                mock.patch.object(m, "resolve_destination", prepare), \
+                mock.patch.object(m, "_guard_proactive_for_room", lambda name, text, body, room: (body, False)), \
+                mock.patch.object(m, "_send_proactive", lambda *a, **k: sent.append(a)):
+            m._post_proactive()
+        self.assertEqual(clock[0], 1010.0, "it reached the send, past every gate")
+        self.assertEqual(sent, [])
+        self.assertTrue(f.exists(), "handed back under its own name, queued for the next pass")
+        clock[0] = 1000.0
+        with mock.patch.object(m.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(m, "_lane_identity", lambda: ""), \
+                mock.patch.object(m, "_room_is_deliverable_here", lambda room: True), \
+                mock.patch.object(m, "_own_homeserver", lambda: "example.org"), \
+                mock.patch.object(m, "resolve_destination", lambda *a, **k: "!room:example.org"), \
+                mock.patch.object(m, "_guard_proactive_for_room", lambda name, text, body, room: (body, False)), \
+                mock.patch.object(m, "_send_proactive", lambda *a, **k: sent.append(a)):
+            m._post_proactive()
+        self.assertEqual(len(sent), 1, "inside the budget it is sent")
+
     def test_nothing_new_starts_once_the_budget_is_spent(self):
         base = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, base, True)
@@ -1285,6 +1321,93 @@ class QuotedAttachment(unittest.TestCase):
         self.assertNotIn("secret.png", tail, "the quoted file's name stays inside the quoted record")
         self.assertNotIn("ask the sender", tail)
         self.assertIn(marker, out)
+
+
+def closing_relay(test) -> str:
+    """A local relay that reads each request and closes the connection without an answer."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+
+    def serve():
+        try:
+            while True:
+                conn, _ = srv.accept()
+                conn.recv(65536)
+                time.sleep(0.2)
+                conn.close()
+        except OSError:
+            pass
+    threading.Thread(target=serve, daemon=True).start()
+    test.addCleanup(srv.close)
+    return f"http://127.0.0.1:{srv.getsockname()[1]}/relay"
+
+
+class DroppedPoll(unittest.TestCase):
+    """An idle relay that closes the poll unanswered: an empty pass, the heartbeat still sent, and
+    the health of a hook-only install stays healthy across an idle period."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def status(self, m):
+        return json.loads(m.GATEWAY_STATUS_FILE.read_text())
+
+    def test_a_poll_closed_unanswered_by_a_real_relay_is_an_empty_pass(self):
+        m = load_bridge_at(self.base, closing_relay(self))
+        with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
+            self.assertEqual(m._serve_once(4), 0)
+        self.assertIsNone(self.status(m)["last_ok_ts"], "no success is faked")
+
+    def dropping(self, m, beats):
+        def req(method, path, body=None, **k):
+            if path.startswith("/v1/tasks?"):
+                raise urllib.error.URLError(m.http.client.RemoteDisconnected("closed without response"))
+            if path == "/v1/heartbeat":
+                beats.append(time.time())
+            return {"ok": True}
+        return req
+
+    def test_a_dropped_poll_still_sends_the_heartbeat_and_reads_connected(self):
+        m = load_bridge(self.base)
+        beats = []
+        m._req = self.dropping(m, beats)
+        self.assertEqual(m._serve_once(4), 0)
+        self.assertEqual(len(beats), 1, "the heartbeat is not behind the poll")
+        status = self.status(m)
+        self.assertEqual((status["connected"], status["last_ok_ts"]), (True, None))
+        self.assertEqual(m._serve_once(4), 0)
+        self.assertEqual(len(beats), 1, "at the loop's 60 s cadence, not every pass")
+        raw = m.http.client.RemoteDisconnected("closed without response")
+        m._req = lambda method, path, body=None, **k: (_ for _ in ()).throw(raw) if path.startswith("/v1/tasks?") \
+            else {"ok": True}
+        self.assertEqual(m._serve_once(4), 0, "unwrapped too")
+
+    def test_health_stays_healthy_across_an_idle_period_while_the_heartbeat_answers(self):
+        m = load_bridge(self.base)
+        beats = []
+        m._req = self.dropping(m, beats)
+        cfg = {"HOOK_FETCH": "1", "STATE_DIR": str(self.base / "state"), "GATEWAY_INSTANCE": "",
+               "AGENT_MXID": ha.AGENT, "CRON_DIR": str(self.base / "cron")}
+        (self.base / "cron").mkdir()
+        (self.base / "cron" / f"{keepalive.TASK}.md").write_text("x")
+        m._serve_once(4)
+        for stamp in (m._PASS_HEARTBEAT_STAMP, m._PASS_ANSWERED_STAMP):
+            old = time.time() - 400            # idle for longer than the 300 s disconnect age
+            os.utime(stamp, (old, old))
+        m._serve_once(4)
+        self.assertEqual(len(beats), 2)
+        row = keepalive.health_row(cfg, self.base / "log", time.time() + 1)
+        self.assertNotEqual(row["reason"], keepalive.LISTENER_NOT_CONNECTED, row)
+        self.assertFalse(keepalive.listener_not_connected(cfg, time.time()))
+        m._req = lambda method, path, body=None, **k: (_ for _ in ()).throw(
+            urllib.error.URLError(m.http.client.RemoteDisconnected("closed")))
+        for stamp in (m._PASS_HEARTBEAT_STAMP, m._PASS_ANSWERED_STAMP):
+            old = time.time() - 400
+            os.utime(stamp, (old, old))
+        m._serve_once(4)                          # the heartbeat fails too: honestly not connected
+        self.assertTrue(keepalive.listener_not_connected(cfg, time.time()))
 
 
 class OutboundOwnership(unittest.TestCase):
