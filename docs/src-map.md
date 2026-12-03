@@ -43,6 +43,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`browser-tools.ts`** — Browser & screen tools — Chrome tab control, scrolling, screenshots, and vision descriptions.
 - **`browser.mjs`** — Sutando browser automation — lightweight Playwright wrapper.
 - **`call-stats.py`** — Call statistics — summarize phone call activity over a time window.
+- **`card_tap_outcome.py`** — A card tap the task watcher ran in the core's place, recorded so it never runs twice.
 - **`card_words.py`** — What anyone but the owner is told about this agent's account and model, and the words that ask: one policy for the core (switch_card_intercept) and every connector (ag2_sparrow.card_desk, a sync_from_src copy).
 - **`cartesia-stt-provider.ts`** — Cartesia ink-whisper STT provider — drop-in replacement for GeminiBatchSTTProvider.
 - **`cartesia-tts.ts`** — Cartesia sonic-3 TTS — generates WAV audio files from text.
@@ -92,6 +93,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core_gate_notice.py`** — Tell each task waiting behind a blocked core why it is on hold.
 - **`core_heartbeat.py`** — Per-host heartbeat for sutando-core sessions.
 - **`core_held_inbox.py`** — The core's inbox while a provider limit keeps the core from launching at all.
+- **`core_input_hold.py`** — The hold file a host sets around a core re-launch, and the lock that makes it exact.
 - **`core_limit_hold.py`** — Hold the core's relaunch while its provider refuses it for a limit.
 - **`core_lineage.py`** — Which conversation this host's core is having, and which it had before.
 - **`core_quota_notice.py`** — The core's quota notice: the account card, unasked, in the owner's DM once the core is out of usage.
@@ -247,7 +249,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`runtime-health.py`** — runtime-health.py — derive this Sutando core's live health as one JSON object.
 - **`runtime_models.py`** — The models the core's runtime itself offers, read from its own model picker, by exact name.
 - **`runtime_observation.py`** — Runtime observations: one leased record per seat, written by whatever observes that seat's CLI.
-- **`runtime_profile.py`** — The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name.
+- **`runtime_profile.py`** — The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name and the account it is signed in to.
 - **`safe_number.py`** — One reader for a number from untrusted JSON (a ledger, a record, a payload).
 - **`scan-call-logs.py`** — Proactive call log scanner — detects issues and classifies by actionability.
 - **`schedule-crons-session-hint.sh`** — SessionStart hook — reminds the core agent to run /startup at the start of every session (including post-compaction restarts).
@@ -409,6 +411,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 - **`build-core-settings.mjs`** — Build the Claude Code `--settings` JSON for the Sutando core session.
 - **`project-has-stop-hook.mjs`** — Exit 0 when a settings file's hooks.Stop runs `bash <script>` for the same file as <script>, else 1.
+- **`seed_claude_config.py`** — Answer, in a scoped CLAUDE_CONFIG_DIR, the Claude Code first-run questions a detached session cannot: onboarding, folder trust for each dir it is given, and (on request) the bypass-permissions acknowledgement.
 - **`session-launch.sh`** — src/agent/claude/cli/session-launch.sh — shared claude-CLI session launch mechanics, sourced by the core's own launcher and by a pool worker's own launcher (a separate script, outside core/src/).
 - **`start-cli.sh`** — src/agent/claude/cli/start-cli.sh — canonical launch script for the sutando-core tmux session.
 - **`sutando-shell-setup.sh`** — sutando-shell-setup — configure the `claude-sutando` shell alias.

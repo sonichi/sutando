@@ -36,6 +36,7 @@ limit, the owner's DM carries one card per hold with those buttons.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -45,7 +46,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, ContextManager, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hitl import recovery  # noqa: E402
@@ -913,9 +914,11 @@ def _mine(manager, data: Dict, target: Target) -> bool:
 
 
 def run_pending(manager, target: Target, *, runner: Optional[Runner] = None,
-                now: Optional[float] = None, follow_ups: Optional[List[tuple]] = None) -> List[Dict]:
+                now: Optional[float] = None, follow_ups: Optional[List[tuple]] = None,
+                admit: Optional[Callable[[], ContextManager[bool]]] = None) -> List[Dict]:
     """Run every accepted recovery click for `target` once; returns the receipts written.
-    Keys owed once the pane is idle (a refused turn's `continue`) are appended to `follow_ups`."""
+    Keys owed once the pane is idle (a refused turn's `continue`) are appended to `follow_ups`.
+    `admit` guards the claim alone: entered around it, and a False leaves the click pending."""
     if manager is None:
         return []
     run = runner or subprocess.run
@@ -933,10 +936,14 @@ def run_pending(manager, target: Target, *, runner: Optional[Runner] = None,
         if not _mine(manager, data, target):
             continue
         claimed = path.with_name(path.stem + CLAIM_SUFFIX)
-        try:
-            os.replace(path, claimed)
-        except OSError:
-            continue  # another monitor claimed it first
+        # Left before the handler runs: a handler may wait on a child that wants what admit holds.
+        with (admit() if admit else contextlib.nullcontext(True)) as may:
+            if not may:
+                continue
+            try:
+                os.replace(path, claimed)
+            except OSError:
+                continue  # another monitor claimed it first
         if not isinstance(data, dict):
             _unlink(claimed)
             continue

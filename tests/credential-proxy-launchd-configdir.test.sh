@@ -51,7 +51,7 @@ check $? "wrapper under plist env resolves the installer-validated path"
 prefix_resolved="$(env -i HOME="$TMP/home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
     SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER=1 \
     bash "$WRAPPER" --resolve-only 2>/dev/null)"
-[ "$prefix_resolved" != "$EXPECTED" ] && echo "$prefix_resolved" | grep -q "/.claude/"
+[ "$prefix_resolved" != "$EXPECTED" ] && grep -q <<<"$prefix_resolved" "/.claude/"
 check $? "without the pin, resolution falls back to ~/.claude (the bug class)"
 
 # A loaded-but-old plist must read as drift. SUTANDO_NODE alone cannot see it:

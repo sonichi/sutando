@@ -87,12 +87,14 @@ export interface TickerControl {
  * `_nowFn` is injectable for deterministic tests.
  */
 export function startVoiceTicker(
-	opts: { sessionId: string; model: string; provider?: string; toolCallsGetter?: () => number },
+	opts: { sessionId: string; model: string; provider?: string; toolCallsGetter?: () => number; billMs?: (elapsedMs: number) => number },
 	intervalMs = USAGE_TICK_MS,
 	_nowFn: () => number = Date.now,
 ): TickerControl {
 	const t = startTicker<void>(
-		(durationMs, bucketStartMs) =>
+		(elapsedMs, bucketStartMs) => {
+			const durationMs = opts.billMs ? opts.billMs(elapsedMs) : elapsedMs;
+			if (durationMs <= 0) return;
 			sendRealtimeUsage({
 				kind: 'voice.session',
 				sessionId: opts.sessionId,
@@ -101,7 +103,8 @@ export function startVoiceTicker(
 				toolCalls: opts.toolCallsGetter?.(),
 				durationMs,
 				bucketStartMs,
-			}),
+			});
+		},
 		intervalMs,
 		_nowFn,
 	);

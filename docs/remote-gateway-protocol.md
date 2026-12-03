@@ -264,7 +264,12 @@ Claim/acknowledge a task so the server stops redelivering it.
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
 
-The client acks each task as it is accepted. A server with at-least-once
+The client acks each task as it is accepted. In a served batch, the tasks with no media and no
+media task ahead of them in their own conversation (`channel_id`) are written first and then
+acked; the rest are then written and acked one at a time in their served order. A media download
+therefore holds no other conversation, while a conversation's own messages keep their order. Acks are posted within 10 s of the poll's answer, intake-gated tasks included (they are all written first, then acked under the same deadline); one that raises, or would
+start later, never stops a write: it is logged as deferred and stays on the pending-ack ledger
+for its retry. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
 will not re-queue a task it already claimed or archived.
 
@@ -437,12 +442,23 @@ heartbeat at once. A broker that answers `400` or `422` to a beat carrying the b
 same beat again without it at once, and beats without it for the next hour.
 
 On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
-`runtime_profile.v1` capability: the core's model, the models it can switch to and its plan's
-name (schema and literal bodies in `contracts/runtime_profile.v1/`). It carries no usage and no
+`runtime_profile.v1` capability: the core's model, the models it can switch to, its plan's
+name and, as `identity`, the email and organisation of the account it is signed in to (a Claude
+core only: a Codex core's sign-in file is a cache that can outlive a refused session, so it sends
+none; the key is absent when neither is known; the broker serves it only to the
+agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
-CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
-worker's lane send none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow sends none. A
+pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
+model and folder its current run was launched on (the seat's launch record, which the pool writes
+at each start), no switch options, and the plan and `identity` of that folder while it is still
+signed in to the account the worker's quota is read for; on the core's folder those are the core's
+and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+core's model list and session; one on its own account sends the alias by its family alone
+(`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
+model (started before models were recorded) sends the core's plan and identity, marked shared,
+with `model: null`, unless the core runs another runtime; one on its own account sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
 workers report their own model, and a core whose model is unknown sends no block at all. A
 Codex core's model counts only when its picker was read during the launch `core-runtime.json`
 records. A model alias with no row in the runtime's list is given its version by the quota

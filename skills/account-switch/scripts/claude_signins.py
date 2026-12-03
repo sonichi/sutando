@@ -26,12 +26,17 @@ Secrets: the live item is read only by `_live_blob` (from `save_current` and `sw
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
 `security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
+
+A saved sign-in is switched to only once it is known to work (`_healthy`): unexpired, or refreshed at
+Claude Code's token endpoint (the refresh token travels only in that HTTPS request's body; the answer's
+tokens go only into the Keychain). Refused, unanswered or unreadable leaves the folder as it was.
 """
 from __future__ import annotations
 
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -56,10 +61,21 @@ TIMEOUT_S = 20
 # `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
 LINE_MAX = 4000
 _SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
-ADOPT = "Sessions move on their next request, within about a minute."
+ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
 CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, which stops its sessions from picking "
                      "up a switch, so I can't switch it here. Switch the account in Settings instead.")
+# Claude Code's own token endpoint and client id (as skills/quota-tracker/scripts/credential-proxy.ts).
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+REFRESH_TIMEOUT_S = 15
+FRESH_FOR_MS = 5 * 60 * 1000
+EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add account\" to sign "
+           "{label} in again.")
+IN_USE_UNSAVED = ("You're already on {label}. The sign-in in use isn't saved yet: tap \"Replace saved sign-in\" "
+                  "to keep it as {label}'s.")
+UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
+             "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
 
 
 class KeychainError(Exception):
@@ -122,7 +138,8 @@ def _index(ws: Path) -> dict:
     except (OSError, ValueError):
         return {}
     accounts = data.get("accounts") if isinstance(data, dict) else None
-    return {k: v for k, v in accounts.items()
+    # The label is re-read from the identity kept, so an entry saved before a label change reads as new ones do.
+    return {k: dict(v, label=label_of(v["account"])) for k, v in accounts.items()
             if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
             and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
 
@@ -145,9 +162,11 @@ def _locked(ws: Path):
 
 
 def label_of(acct: dict) -> str:
-    """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)."""
+    """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)
+    or with the personal one Anthropic names after the email."""
     ident = account_identity(acct) or {}
-    parts = [ident.get("email", ""), ident.get("organization", "")]
+    email, org = ident.get("email", ""), ident.get("organization", "")
+    parts = [email, "" if org == f"{email}'s Organization" else org]
     return SEP.join(p for p in parts if p) or "Claude account"
 
 
@@ -241,10 +260,8 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
     return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
 
 
-def unsaved_note(label: str) -> str:
-    return (f"The sign-in in use isn't saved: it is new to me, so I can't tell it is {label}'s and kept "
-            f"{label}'s saved copy as it was. Switching away leaves it unsaved. If you signed in to {label} "
-            "again yourself, or it was refreshed, tap \"Replace saved sign-in\" to keep it.")
+def unsaved_note() -> str:
+    return "This sign-in isn't saved yet. Tap \"Replace saved sign-in\" to keep it; otherwise switching away loses it."
 
 
 def save_current(ws: Path, cdir: Optional[Path]) -> dict:
@@ -268,7 +285,7 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
         return out
     out["current"] = got["current"]
     if not got["kept"] and got["current"] in _index(ws):
-        out.update(note=" ".join(w for w in (out["note"], unsaved_note(got["label"])) if w), replace=got["current"],
+        out.update(note=" ".join(w for w in (out["note"], unsaved_note()) if w), replace=got["current"],
                    seen=got["fp"])
     return out
 
@@ -331,7 +348,8 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except KeychainError:
         want = None
     if want is None:
-        return False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed."
+        return _in_use(ws, cdir, key, entry) or (
+            False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed.")
     try:
         before = _live_blob(cdir)
         if before is None:
@@ -347,8 +365,23 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
     if was["kept"] and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
-    left = "" if was["kept"] else (f" The sign-in you left wasn't saved, so going back to {was['label'] or 'it'} "
-                                   "may need a new sign-in.")
+    # The folder already holds a sign-in for `key` that no saved copy knows: only Replace may save it.
+    if was["fp"] and was["current"] == key and current_key(cdir) == key:
+        return None, IN_USE_UNSAVED.format(label=label)
+    try:
+        fresh = _healthy(want, int(time.time() * 1000))
+    except Unchecked as e:
+        return False, UNCHECKED.format(label=label, why=e)
+    if fresh is None:
+        return False, EXPIRED.format(label=label)
+    if fresh is not want:
+        try:
+            _keep(ws, _index(ws), key, entry["account"], fresh)
+        except (KeychainError, OSError):
+            pass  # the switch still carries it; the next card offers to save it
+        want = fresh
+    left = "" if was["kept"] else (f" The sign-in you left wasn't saved, so going back to "
+                                   f"{_left_label(ws, was, key)} may need a new sign-in.")
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
     try:
         _write(service, account, after)
@@ -363,10 +396,93 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
     try:
-        _write_index(ws, {**_index(ws), key: dict(entry, at=int(time.time()))})
+        accounts = _index(ws)
+        _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+def _in_use(ws: Path, cdir: Path, key: str, entry: dict) -> Optional[tuple]:
+    """The no-change answer when the folder's sign-in is `key`'s own, read without `key`'s saved copy; else
+    None. A sign-in the index knows as `key`'s is saved again when it can be."""
+    try:
+        oauth = _oauth_of(_live_blob(cdir))
+    except KeychainError:
+        return None
+    owner = _owner(_index(ws), _fp(oauth)) if oauth else None
+    if oauth is None or current_key(cdir) != key or owner not in (None, key):
+        return None
+    if owner is None:
+        return None, IN_USE_UNSAVED.format(label=entry["label"])
+    try:
+        _keep(ws, _index(ws), key, entry["account"], oauth)
+    except (KeychainError, OSError):
+        pass  # still the account in use; the copy is saved again on a later card
+    return None, f"Already using {entry['label']} — nothing to change."
+
+
+class Unchecked(Exception):
+    """Whether a saved sign-in works could not be told; the words name no secret."""
+
+
+def _token_post(body: bytes) -> tuple:
+    """(HTTP status, body) from the token endpoint; raises on no answer."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(TOKEN_URL, data=body, method="POST",
+                                 headers={"content-type": "application/json", "accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=REFRESH_TIMEOUT_S) as r:
+            return r.status, r.read(65536)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read(65536)
+        except Exception:  # noqa: BLE001 — an unreadable refusal body reads as no body
+            return e.code, b""
+
+
+def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
+    """`oauth` while it is unexpired, a refreshed copy when its refresh token still works, None when the
+    endpoint refuses it; Unchecked when it cannot be told (never taken as working)."""
+    exp = oauth.get("expiresAt")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > now_ms + FRESH_FOR_MS:
+        return oauth
+    body = json.dumps({"grant_type": "refresh_token", "refresh_token": oauth["refreshToken"],
+                       "client_id": CLIENT_ID}).encode("utf-8")
+    try:
+        status, text = _token_post(body)
+    except Exception as e:  # noqa: BLE001 — any failure to get an answer is "not known", never "works"
+        raise Unchecked(f"no answer: {type(e).__name__}") from None
+    if status in (400, 401, 403):
+        # Only the endpoint's own verdict on the token is "expired"; a proxy or WAF refusal is not.
+        err = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text)
+        if isinstance(err, dict) and err.get("error") == "invalid_grant":
+            return None
+        raise Unchecked(f"HTTP {status}")
+    if status != 200:
+        raise Unchecked(f"HTTP {status}")
+    data = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text)
+    access = data.get("access_token") if isinstance(data, dict) else None
+    if not isinstance(access, str) or not access:
+        raise Unchecked("an answer I couldn't read")
+    secs = data.get("expires_in")
+    ok = isinstance(secs, (int, float)) and not isinstance(secs, bool) and math.isfinite(secs)
+    expires = now_ms + int(secs * 1000) if ok else 0
+    if expires <= now_ms + FRESH_FOR_MS:
+        raise Unchecked("an answer with no expiry")
+    renewed = data.get("refresh_token")
+    return dict(oauth, accessToken=access, refreshToken=renewed if isinstance(renewed, str) and renewed
+                else oauth["refreshToken"], expiresAt=expires)
+
+
+def _left_label(ws: Path, was: dict, key: str) -> str:
+    """The account being left: the folder's own when it is not the target, else the one last switched to."""
+    if was["current"] and was["current"] != key and was["label"]:
+        return was["label"]
+    others = [v for k, v in _index(ws).items() if k != key]
+    last = max(others, key=lambda v: v.get("at") if isinstance(v.get("at"), int) else 0, default=None)
+    return last["label"] if last else "it"
 
 
 def _holds(service: str, oauth: Optional[dict]) -> bool:

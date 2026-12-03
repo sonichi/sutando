@@ -57,16 +57,27 @@ STATUSLINE_SOURCE = "statusline"
 _CURRENT = object()
 
 
+def core_on_api_key() -> bool:
+    """Whether the core's config dir runs on an API key: no 5-hour or 7-day window speaks for it."""
+    try:
+        from claude_account import core_uses_api_key
+        return core_uses_api_key()
+    except Exception:  # noqa: BLE001 -- unreadable settings: the sign-in decides, as before
+        return False
+
+
 def core_current_account(workspace: Any = None) -> Optional[str]:
-    """The digest of the account the core runs on: the account it was launched with (recorded in
-    `workspace`), else the one its config dir is signed in to now. Digests only."""
+    """The digest of the account the core runs on (core_limit_hold.account_in_use, from `workspace`),
+    else the one its config dir is signed in to now; None on an API key. Digests only."""
+    if core_on_api_key():
+        return None
     if workspace is not None:
         try:
-            from core_limit_hold import running_account
-            launched = running_account(Path(workspace))
+            from core_limit_hold import account_in_use
+            launched = account_in_use(Path(workspace))
         except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
             launched = None
-        if launched:  # the core keeps its launch account until it restarts
+        if launched:  # its launch account, until it restarts or moves in place
             return launched
     from claude_account import core_account
     return core_account()
@@ -85,8 +96,8 @@ def from_statusline(record: Any, account: Any = _CURRENT, workspace: Any = None)
 
 def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) -> Optional[dict]:
     """The record a decision may use: a proxy record as before; a status line record only
-    when it is the core's current login's (`from_statusline`); else None."""
-    if not isinstance(record, dict):
+    when it is the core's current login's (`from_statusline`); else None. None for the core on an API key."""
+    if not isinstance(record, dict) or (account is _CURRENT and core_on_api_key()):
         return None
     if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account, workspace):
         return None
@@ -187,8 +198,9 @@ def account_rows(payload: Any, current: Any = None) -> list:
 
 def record_for_account(payload: Any, digest: Any, workspace: Any = None) -> Optional[dict]:
     """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
-    with that account. With the account unknown, only an unlabeled record, as before labels existed."""
-    if not isinstance(payload, dict):
+    with that account. With the account unknown, only an unlabeled record, as before labels existed.
+    None while the core runs on an API key."""
+    if not isinstance(payload, dict) or core_on_api_key():
         return None
     if payload.get("source") == STATUSLINE_SOURCE:  # bound to the core's login by its own rule
         return trusted_record(payload, workspace=workspace)

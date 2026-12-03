@@ -7,6 +7,10 @@ its limit. So the core's task watcher (watch-tasks-stream.sh) asks this module f
 announces a task: a request it recognises gets its card posted here and a `[no-send]` result, and
 the core never sees it. Anything else, or any failure, goes to the core as before.
 
+While the core cannot answer (out of usage, signed out, or under a limit hold), the owner's tap on the account
+card is acted on here too (`tap`): its handler runs, or a click that answers no card of this agent's is refused
+in the card's fixed words. The card's Retry is plain words, which the limit hold acts on.
+
 Recognised only when the whole message is the request: an owner-tier DM whose words, after
 greetings and "please" / "can you" are dropped, are one of the phrases below, or a short question
 in the owner's own words about which account / model / core is in use ("你在用什么模型", "现在用的什么
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -306,15 +311,215 @@ def answer(results_dir: Path, filename: str, kind: str) -> bool:
     return True
 
 
+def core_waits(workspace: Path, now=time.time) -> bool:
+    """Whether the core cannot answer now: out of usage or signed out, as its quota card's record says, or
+    under a limit hold."""
+    import core_quota_notice
+    if _limit(workspace, now):
+        return True
+    try:
+        rec = json.loads(Path(workspace).joinpath(*core_quota_notice.FILE).read_text(encoding="utf-8"))
+        if isinstance(rec, dict) and rec.get("since") and rec.get("why") == core_quota_notice.SIGNED_OUT:
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        import core_limit_hold
+        return bool(core_limit_hold.active_hold(Path(workspace), now()))
+    except Exception:  # noqa: BLE001 - no hold readable: the core takes its taps
+        return False
+
+
+# The card handlers a tap runs here while the core cannot: the account card's (which hands a "Runs on" pick
+# to the runtime card's). Any other card's tap waits for the core.
+TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
+TAP_TIMEOUT_S = 120
+
+
+def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Path = _REPO,
+        run=subprocess.run, log=None) -> str:
+    """The owner's tap on a card, acted on in code while the core cannot answer: a forged or stale click is
+    refused in the card's fixed words, and an account card's command runs its handler once, under a claim
+    (card_tap_outcome). ANSWERED; HELD when its answer or its outcome record was not written (never the
+    core's: the watcher's retry answers it from the record); '' when the core takes it (not a tap, the core
+    can answer, plain words, another card's command, or a handler that never started)."""
+    import agent_card
+    import card_tap_outcome as outcome
+    log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
+    headers, said = agent_card.reply_words(text)
+    if not agent_card.click_tagged(headers):
+        return ""
+    name, task = Path(task_file).name, Path(task_file).stem
+
+    def reply(line: str) -> str:
+        what, line = outcome.settle_reply(workspace, task, line)
+        if what == "done":
+            return ANSWERED
+        if what != "publish":
+            return HELD
+        out = result_out(workspace, results_dir, task)
+        if out is None:
+            outcome.unlease(workspace, task)
+            return HELD
+        if out:
+            outcome.published(workspace, task)      # written before its receipt was: never again
+            return ANSWERED
+        if not say_in_room(results_dir, name, line):
+            outcome.unlease(workspace, task)
+            return HELD
+        outcome.published(workspace, task)
+        return ANSWERED
+
+    rec = outcome.read(workspace, task)
+    if rec:
+        if outcome.live(rec):
+            log(f"{name}: a tap another run is still acting on; held until it can answer")
+            return HELD
+        log(f"{name}: a tap already run here; answered from its record")
+        return reply(outcome.answer(rec))
+    if not core_waits(workspace):
+        return ""
+    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
+                                       platform_taps=agent_card.declared_platform_taps(workspace))
+    if verdict.verdict == agent_card.FORGED:
+        log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
+        return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD
+    if verdict.verdict != agent_card.COMMAND or verdict.handler not in TAP_HANDLERS:
+        return ""
+    nonce = outcome.claim(workspace, task, limit_s=TAP_TIMEOUT_S)
+    if nonce is None:
+        if outcome.read(workspace, task):
+            return HELD     # another run claimed it first: its outcome is told on the retry
+        log(f"{name}: the tap's claim was not written; nothing ran, the core takes it")
+        return ""
+    script, verb = verdict.handler.split(" ")
+    argv = [sys.executable, str(Path(repo) / script), "--workspace", str(workspace), verb, "--task-file",
+            str(task_file)]
+    try:
+        done = run(argv, capture_output=True, text=True, timeout=TAP_TIMEOUT_S, stdin=subprocess.DEVNULL,
+                   cwd=str(repo), env={**os.environ, outcome.CLAIM_ENV: nonce})
+    except OSError as exc:      # the handler never started: nothing ran
+        outcome.release(workspace, task, nonce)
+        log(f"{name}: the tap's handler did not start ({type(exc).__name__}); the core takes it")
+        return ""
+    except subprocess.SubprocessError as exc:
+        log(f"{name}: the tap's handler gave no outcome ({type(exc).__name__}); told as unconfirmed, never re-run")
+        line = outcome.UNCONFIRMED
+    else:
+        line = _answer_of(done.stdout)
+        if not line:
+            log(f"{name}: the tap's handler gave no answer it could read; told as unconfirmed, never re-run")
+            line = outcome.UNCONFIRMED
+    if not outcome.finish(workspace, task, nonce, line):
+        log(f"{name}: the tap's outcome was not recorded; held, its retry tells it as unconfirmed")
+        return HELD
+    log(f"{name}: a tap on the {verdict.command.kind} card acted on while the core waits")
+    return reply(line)
+
+
+def result_out(workspace: Path, results_dir: Path, task: str) -> Optional[bool]:
+    """Whether the task's result was published already: a ready result, live or archived (as
+    task_disposition reads it), or an outbox that delivered it; None when that cannot be read."""
+    try:
+        import outbox
+        import task_disposition
+        if task_disposition.task_disposition(workspace, task) == task_disposition.ANSWERED:
+            return True
+        roots = [p for p in Path(results_dir).iterdir() if p.is_dir() and p.name.startswith(".outbox")]
+    except FileNotFoundError:
+        return False
+    except Exception:  # noqa: BLE001 - cannot tell: held, never published a second time
+        return None
+    seen = [_outbox_says(outbox, root, task) for root in roots]
+    return True if True in seen else None if None in seen else False
+
+
+def _outbox_says(outbox, root: Path, task: str) -> Optional[bool]:
+    """False: this outbox positively has no item for the task. True: it holds one that was delivered or
+    is on its way. None: unreadable, parked, or a send in doubt."""
+    try:
+        item = outbox.read_item(root, task)
+    except Exception:  # noqa: BLE001
+        return None
+    if item is None:
+        return False
+    if item.get("status") == "DELIVERED" and not item.get("unreadable"):
+        return True
+    if item.get("unreadable") or item.get("status") == "PARKED" or outbox.dispatch_unsettled(item):
+        return None
+    return True
+
+
+def _answer_of(stdout) -> str:
+    """The line a card handler's last JSON line gives to say; "[no-send]" when it posted its own answer."""
+    try:
+        out = json.loads((stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return ""
+    if not isinstance(out, dict):
+        return ""
+    line = str(out.get("say") or out.get("why") or "").strip()
+    return line or ("[no-send]" if out.get("event_id") or out.get("status") in ("posted", "asked") else "")
+
+
+def _claimed(workspace: Path, task: str) -> bool:
+    try:
+        import card_tap_outcome
+        return bool(card_tap_outcome.read(workspace, task))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# While a recognised task is being answered here, the core's Stop hook must not hand it to the core too
+# (task_delegation is its one "held" predicate). The result's publish clears the mark.
+HOLD_TTL_S = 300
+
+
+def _hold(task_file: Path, workspace: Path, held: list) -> Optional[str]:
+    """'' once this run holds the task; HELD while another holder's live marker stands (the watcher
+    retries); None when no hold could be taken, so nothing is posted and the core takes the task."""
+    try:
+        import task_delegation
+        token = task_delegation.acquire(workspace, Path(task_file).stem, HOLD_TTL_S, task_file=task_file)
+    except (OSError, ValueError, ImportError):
+        return None
+    if token is None:
+        return HELD
+    held.append(token)
+    return ""
+
+
+def _release(task_file: Path, workspace: Path, token: float) -> None:
+    try:
+        import task_delegation
+        task_delegation.release(workspace, Path(task_file).stem, token)
+    except (OSError, ValueError, ImportError):
+        pass
+
+
 def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = _REPO,
               run=subprocess.run, log=None) -> str:
-    """ANSWERED, HELD (recognised, its line not written: never the core's, the watcher holds and retries it),
-    or '' (not ours, or not done: the core takes it)."""
+    """ANSWERED, HELD (recognised, its line not written or another holder has it: never the core's, the
+    watcher holds and retries it), or '' (not ours, or not done: the core takes it)."""
+    held = []
+    verdict = _intercept(task_file, workspace, results_dir, repo, run, log, held)
+    if held and verdict != ANSWERED:
+        _release(task_file, workspace, held[0])     # not answered: a held retry must find no hold of ours
+    return verdict
+
+
+def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log)
+        if tapped:
+            return tapped
         req = request(text, workspace)
     except Exception as exc:  # noqa: BLE001 - never stand between a task and the core
+        if _claimed(workspace, Path(task_file).stem):
+            log(f"{Path(task_file).name}: a claimed tap failed here ({type(exc).__name__}); held, never the core's")
+            return HELD
         log(f"{Path(task_file).name}: not read ({type(exc).__name__}); the core takes it")
         return ""
     if req is None:
@@ -325,12 +530,20 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
             return ""
         if asked is None:
             return ""
+        hold = _hold(task_file, workspace, held)
+        if hold is None or hold:
+            log(f"{Path(task_file).name}: {'another holder has it' if hold else 'no hold taken'}; not answered here")
+            return hold or ""
         line = not_owner_line(asked, workspace, repo, run)
         if not any(say_in_room(results_dir, Path(task_file).name, line) for _ in range(SAY_TRIES)):
             log(f"{Path(task_file).name}: the line to a {asked['tier']} sender was not written; held from the core")
             return HELD
         log(f"{Path(task_file).name}: a {asked['tier']} sender asked about the account or model; answered in one line")
         return ANSWERED
+    hold = _hold(task_file, workspace, held)
+    if hold is None or hold:
+        log(f"{Path(task_file).name}: {'another holder has it' if hold else 'no hold taken'}; no card posted here")
+        return hold or ""
     line = in_room(text, workspace)
     if line:
         line = limit_in_room(workspace) or line     # out of usage: the limit is the answer in a room too

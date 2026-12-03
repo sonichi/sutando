@@ -22,6 +22,9 @@ case " $* " in *" list-windows "*) echo 0; exit 0;; esac
 case " $* " in *" capture-pane "*) n=$(( $(cat "$TMUX_LOG.caps" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$TMUX_LOG.caps"; [ "${TMUX_FAIL_CAPTURE_N:-0}" = "$n" ] && exit 1;; esac
 case " $* " in *" capture-pane "*)
   [ -n "${TMUX_CAP_DELAY:-}" ] && sleep "$TMUX_CAP_DELAY"
+  # A host's hold arriving while the switch runs: at the first pane read, or once /model is in.
+  [ -z "${TMUX_HOLD_AT_CAPTURE:-}" ] || : > "$TMUX_HOLD_AT_CAPTURE"
+  [ -z "${TMUX_HOLD_AFTER_MODEL:-}" ] || ! grep -q -- " Enter$" "$TMUX_LOG" || : > "$TMUX_HOLD_AFTER_MODEL"
   # State-driven pane: one acceptance line per /model sent; in TMUX_DIALOG mode the
   # newest send shows the confirm dialog until a SECOND Enter lands.
   M=$(grep -c -- "-l /model" "$TMUX_LOG"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
@@ -275,5 +278,17 @@ rc=$(TMUX_NO_SIZE=1 "$HERE/scripts/switch-model.sh" 'sonnet[1m]' --accept-timeou
 printf '{"model":"sonnet[1m]"}\n' > "$T/cfg1m/settings.json"; : > "$TMUX_LOG"; rm -f "$TMUX_LOG.caps"
 rc=$(TMUX_NO_SIZE=1 "$HERE/scripts/switch-model.sh" 'sonnet[1m]' --accept-timeout 2 --state-dir "$T/state" --brain "$T/cfg1m" > "$T/out" 2> "$T/err"; echo $?)
 [ "$rc" = 8 ] && ok "67 the pick saved BEFORE the send and not saved again confirms nothing (rc=8)" || fail "67" "rc=$rc $(cat "$T/err")"
+# --- a host's input hold (SUTANDO_CORE_INPUT_HOLD) set after the switch started stops its keys
+printf '%s\n' "$SETTINGS_BEFORE" > "$T/cfg/settings.json"; rm -f "$T/state/model-switch.json" "$T/hold"
+rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" TMUX_HOLD_AT_CAPTURE="$T/hold" run opus --confirm)
+[ "$rc" != 0 ] && ! grep -q send-keys "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] \
+  && ok "68 a hold set after the switch started, before its send: no /model, no Enter, exit $rc, no record" || fail "68" "rc=$rc $(grep send-keys "$TMUX_LOG") $(cat "$T/err")"
+rm -f "$T/hold" "$T/state/model-switch.json"
+rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" TMUX_HOLD_AFTER_MODEL="$T/hold" TMUX_DIALOG=1 run opus --confirm)
+[ "$rc" != 0 ] && [ "$(grep -c -- ' Enter$' "$TMUX_LOG")" = 1 ] && [ ! -e "$T/state/model-switch.json" ] \
+  && ok "69 a hold set once /model was typed: the confirming Enter is never sent, exit $rc, no record" || fail "69" "rc=$rc enters=$(grep -c -- ' Enter$' "$TMUX_LOG") $(cat "$T/err")"
+rm -f "$T/hold" "$T/state/model-switch.json"
+rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" run opus); [ "$rc" = 0 ] && grep -q -- "-l /model opus" "$TMUX_LOG" \
+  && ok "70 with the hold named but not set the switch runs as before" || fail "70" "rc=$rc $(cat "$T/err")"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 67 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+echo; [ $fails -eq 0 ] && echo "switch-model: all 70 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

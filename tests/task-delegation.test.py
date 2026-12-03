@@ -133,6 +133,87 @@ class Marker(unittest.TestCase):
         with self.assertRaises(PermissionError):
             m.holder(self.ws, TID, worker_holder=unreadable)
 
+    def test_acquire_never_overwrites_a_live_marker_and_release_takes_back_only_its_own(self):
+        ws = self.task_file("task-x") and self.ws
+        token = m.acquire(ws, "task-x", 60)
+        self.assertIsNotNone(token)
+        self.assertIsNone(m.acquire(ws, "task-x", 60), "a live marker is someone's hold")
+        m.mark(ws, "task-x", 60, now=token + 1)          # another holder's marker replaced it
+        self.assertFalse(m.release(ws, "task-x", token))
+        self.assertTrue(m.is_delegated(ws, "task-x", now=token + 2))
+        self.assertTrue(m.release(ws, "task-x", token + 1))
+        self.assertFalse(m.release(ws, "task-x", token + 1), "nothing left to release")
+        m.marker_path(ws, "task-x").write_text("not json")
+        self.assertFalse(m.release(ws, "task-x", token))
+
+    def test_acquire_refuses_a_bad_ttl_and_release_without_a_store_is_false(self):
+        with self.assertRaises(ValueError):
+            m.acquire(self.ws, "task-x", 0)
+        self.assertFalse((self.ws / "state" / "task-delegations").exists())
+        self.assertFalse(m.release(self.ws, "task-x", 1.0))
+        self.assertFalse(m.clear(self.ws, "task-x"))
+        self.assertFalse((self.ws / "state").exists(), "releasing nothing creates no store")
+
+    def test_without_flock_the_writers_still_work(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("task_delegation_noflock", REPO / "src" / "task_delegation.py")
+        bare = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"fcntl": None}):
+            spec.loader.exec_module(bare)
+        self.assertIsNone(bare.fcntl)
+        self.task_file("task-x")
+        token = bare.acquire(self.ws, "task-x", 60)
+        self.assertIsNone(bare.acquire(self.ws, "task-x", 60))
+        self.assertTrue(bare.release(self.ws, "task-x", token))
+
+    def test_two_acquirers_racing_on_one_task_get_one_token(self):
+        # A pauses right after its "is anyone holding it" check; B must not get past its own check meanwhile.
+        import threading
+        from unittest import mock
+        self.task_file("task-x")
+        real, in_check, go, b_checked = m.is_delegated, threading.Event(), threading.Event(), threading.Event()
+
+        def check(*a, **kw):
+            seen = real(*a, **kw)
+            if threading.current_thread().name == "A":
+                in_check.set()
+                go.wait(5)
+            else:
+                b_checked.set()
+            return seen
+        tokens = {}
+        run = lambda name: tokens.__setitem__(name, m.acquire(self.ws, "task-x", 60))
+        with mock.patch.object(m, "is_delegated", side_effect=check):
+            a = threading.Thread(target=run, args=("A",), name="A")
+            a.start()
+            self.assertTrue(in_check.wait(5))
+            b = threading.Thread(target=run, args=("B",), name="B")
+            b.start()
+            b_checked.wait(0.5)         # set at once without the lock; with it, B waits for A
+            go.set()
+            a.join(5)
+            b.join(5)
+        self.assertEqual(sorted(k for k, v in tokens.items() if v is not None), ["A"])
+
+    def test_a_mark_landing_while_release_compares_is_never_deleted(self):
+        import threading
+        from unittest import mock
+        self.task_file("task-x")
+        token = m.acquire(self.ws, "task-x", 60)
+        real, done, newer = m._read_marker, threading.Event(), token + 1
+
+        def read(path):
+            seen = real(path)
+            t = threading.Thread(target=lambda: (m.mark(self.ws, "task-x", 60, now=newer), done.set()))
+            t.start()
+            done.wait(0.5)              # lands at once without the lock; with it, after release
+            return seen
+        with mock.patch.object(m, "_read_marker", side_effect=read):
+            self.assertTrue(m.release(self.ws, "task-x", token))
+        self.assertTrue(done.wait(5))
+        self.assertTrue(m.marker_path(self.ws, "task-x").exists(), "the newer holder's mark was deleted")
+        self.assertEqual(json.loads(m.marker_path(self.ws, "task-x").read_text())["delegated_at"], newer)
+
     def test_clear_removes_it(self):
         m.mark(self.ws, TID, 600)
         self.assertTrue(m.clear(self.ws, TID))
