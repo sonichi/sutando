@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,6 +24,7 @@ REPO = Path(__file__).resolve().parent.parent
 SKILL = REPO / "skills" / "local-tts"
 SCRIPT = SKILL / "scripts" / "synthesize.sh"
 RENDER_PY = REPO / "skills" / "make-viral-video" / "scripts" / "render.py"
+HARNESS_AUDIO = REPO / "skills" / "voice-agent-test-harness" / "scripts" / "audio.py"
 
 FAKE_RENDER = r'''
 import json, sys, wave
@@ -239,6 +242,251 @@ class ViralVideoDefault(unittest.TestCase):
         self.assertEqual(self._scripts(calls), ["gemini-tts"])
         self.assertEqual(used, "GEMINI:Aoede")
 
+
+class LocalTTSMainInProcess(unittest.TestCase):
+    """main() in-process, with the venv and the Kokoro render stubbed."""
+
+    def setUp(self):
+        self.lt = load(SKILL / "scripts" / "local_tts.py", "local_tts_main")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.renders = []
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("LOCAL_TTS_")}
+        self.patches = [
+            mock.patch.dict(os.environ, clean, clear=True),
+            mock.patch.object(self.lt, "ensure_venv", return_value=Path("/fake/venv/bin/python")),
+            mock.patch.object(self.lt, "render_wav", side_effect=self._render),
+            mock.patch.object(self.lt, "workspace_dir", return_value=self.tmp / "ws"),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def _render(self, python, text, wav, **opts):
+        self.renders.append({"text": text, **opts})
+        wav.write_bytes(b"RIFF-fake")
+
+    def _fake_ffmpeg(self, cmd, **kw):
+        Path(cmd[-1]).write_bytes(b"ID3-fake")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def test_mp3_is_encoded_and_its_path_printed(self):
+        out = self.tmp / "o" / "a.mp3"
+        with mock.patch.object(self.lt, "find_ffmpeg", return_value="/fake/ffmpeg"), \
+                mock.patch.object(self.lt.subprocess, "run", side_effect=self._fake_ffmpeg) as run, \
+                mock.patch("sys.stdout") as stdout:
+            rc = self.lt.main(["--out", str(out), "--", "Hello", "there"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.exists())
+        self.assertIn("libmp3lame", run.call_args[0][0])
+        stdout.write.assert_any_call(str(out))
+        [r] = self.renders
+        self.assertEqual(r["text"], "Hello there")
+        self.assertEqual((r["model"], r["voice"], r["lang"], r["speed"]),
+                         ("mlx-community/Kokoro-82M-bf16", "af_heart", "a", "1.0"))
+
+    def test_cli_beats_env_beats_manifest(self):
+        out = str(self.tmp / "b.wav")
+        with mock.patch.dict(os.environ, {"LOCAL_TTS_VOICE": "bf_emma", "LOCAL_TTS_SPEED": "1.2"}):
+            self.assertEqual(self.lt.main(["--out", out, "--", "x"]), 0)
+            self.assertEqual(self.lt.main(["--voice", "am_michael", "--lang", "b", "--out", out,
+                                           "--", "y"]), 0)
+        env_call, cli_call = self.renders
+        self.assertEqual((env_call["voice"], env_call["speed"]), ("bf_emma", "1.2"))
+        self.assertEqual((cli_call["voice"], cli_call["lang"]), ("am_michael", "b"))
+
+    def test_default_out_is_an_mp3_under_workspace_results(self):
+        with mock.patch.object(self.lt, "find_ffmpeg", return_value="/fake/ffmpeg"), \
+                mock.patch.object(self.lt.subprocess, "run", side_effect=self._fake_ffmpeg):
+            self.assertEqual(self.lt.main(["--", "default path"]), 0)
+        [written] = list((self.tmp / "ws" / "results").glob("local-tts-*.mp3"))
+        self.assertTrue(written.exists())
+
+    def test_no_text_returns_2_and_renders_nothing(self):
+        self.assertEqual(self.lt.main(["--voice", "af_heart"]), 2)
+        self.assertEqual(self.renders, [])
+
+    def test_ffmpeg_failure_returns_1(self):
+        failed = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1)
+        with mock.patch.object(self.lt, "find_ffmpeg", return_value="/fake/ffmpeg"), \
+                mock.patch.object(self.lt.subprocess, "run", side_effect=failed):
+            self.assertEqual(self.lt.main(["--out", str(self.tmp / "c.mp3"), "--", "x"]), 1)
+
+    def test_install_failure_returns_1(self):
+        with mock.patch.object(self.lt, "ensure_venv",
+                               side_effect=self.lt.LocalTTSError("no host")):
+            self.assertEqual(self.lt.main(["--out", str(self.tmp / "d.mp3"), "--", "x"]), 1)
+        self.assertEqual(self.renders, [])
+
+
+class ViralVideoMain(unittest.TestCase):
+    def test_tts_provider_local_is_accepted_and_parsing_reaches_the_workdir(self):
+        render = load(RENDER_PY, "viral_render_main")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sys, "argv", ["render.py", "--workdir", tmp,
+                                                "--tts-provider", "LOCAL", "--local-voice", "am_michael"]):
+            # Parsing succeeds; the empty workdir then has no script to read.
+            with self.assertRaises(FileNotFoundError):
+                render.main()
+
+    def test_unknown_tts_provider_is_refused(self):
+        render = load(RENDER_PY, "viral_render_bad")
+        with mock.patch.object(sys, "argv", ["render.py", "--workdir", "/nonexistent",
+                                             "--tts-provider", "ELEVEN"]), \
+                mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                render.main()
+
+
+def load_harness_audio():
+    """audio.py imports numpy at module level; a stub stands in where numpy is absent."""
+    stub = {} if importlib.util.find_spec("numpy") else {"numpy": types.ModuleType("numpy")}
+    with mock.patch.dict(sys.modules, stub):
+        spec = importlib.util.spec_from_file_location("harness_audio", HARNESS_AUDIO)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["harness_audio"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+class HarnessUsesTheWrittenFile(unittest.TestCase):
+    def setUp(self):
+        self.audio = load_harness_audio()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.requested = []
+        self.played = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _tts_writes_elsewhere(self, cmd, **kw):
+        req = Path(cmd[cmd.index("--out") + 1])
+        self.requested.append(req)
+        written = req.with_name(req.stem + "-actual.wav")
+        written.write_bytes(b"RIFF")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"some log\n{written}\n", stderr="")
+
+    def test_speak_requests_wav_and_plays_the_path_the_helper_printed(self):
+        with mock.patch.object(self.audio, "WORKDIR", self.tmp), \
+                mock.patch.object(self.audio.subprocess, "run", side_effect=self._tts_writes_elsewhere), \
+                mock.patch.object(self.audio, "_afplay", side_effect=self.played.append):
+            self.audio.speak("hello")
+        [req] = self.requested
+        self.assertEqual(req.suffix, ".wav")
+        self.assertEqual(self.played, [str(req.with_name(req.stem + "-actual.wav"))])
+
+    def test_speak_falls_back_to_say_when_the_printed_file_is_missing(self):
+        missing = lambda cmd, **kw: (subprocess.CompletedProcess(cmd, 0, stdout="/nope/x.wav\n")
+                                     if cmd[0] != "say" else self.played.append("say"))
+        with mock.patch.object(self.audio, "WORKDIR", self.tmp), \
+                mock.patch.object(self.audio.subprocess, "run", side_effect=missing), \
+                mock.patch.object(self.audio, "_afplay", side_effect=self.played.append):
+            self.audio.speak("hello")
+        self.assertEqual(self.played, ["say"])
+
+    def test_prompt_and_listen_measures_and_plays_the_path_the_helper_printed(self):
+        durations = []
+        a = self.audio
+        with mock.patch.object(a, "WORKDIR", self.tmp), \
+                mock.patch.object(a.subprocess, "run", side_effect=self._tts_writes_elsewhere), \
+                mock.patch.object(a.subprocess, "Popen") as popen, \
+                mock.patch.object(a.time, "sleep"), \
+                mock.patch.object(a, "_afplay", side_effect=self.played.append), \
+                mock.patch.object(a, "_audio_dur", side_effect=lambda p: durations.append(p) or 1.0), \
+                mock.patch.object(a, "_frames", return_value=[0] * 10), \
+                mock.patch.object(a, "_onset", return_value=(-1, -1, 0.0)), \
+                mock.patch.object(a, "_write_wav"):
+            _, reply = a.prompt_and_listen("hello", timeout_s=1.0)
+        [req] = self.requested
+        actual = str(req.with_name(req.stem + "-actual.wav"))
+        self.assertEqual(req.suffix, ".wav")
+        self.assertEqual(self.played, [actual])
+        self.assertEqual(durations, [actual])
+        self.assertIsNone(reply.onset_at)
+        popen.return_value.wait.assert_called_once()
+
+
+
+class LocalTTSHelpers(unittest.TestCase):
+    def setUp(self):
+        self.lt = load(SKILL / "scripts" / "local_tts.py", "local_tts_helpers")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_default_venv_lives_under_the_workspace(self):
+        with mock.patch.dict(os.environ, {k: v for k, v in os.environ.items()
+                                          if k != "LOCAL_TTS_VENV"}, clear=True):
+            venv = self.lt.venv_dir()
+        self.assertEqual(venv, self.lt.workspace_dir() / "venvs" / "tts")
+
+    def test_only_apple_silicon_is_supported(self):
+        with mock.patch.object(self.lt.sys, "platform", "darwin"), \
+                mock.patch.object(self.lt.platform, "machine", return_value="arm64"):
+            self.assertTrue(self.lt.supported_platform())
+        with mock.patch.object(self.lt.sys, "platform", "linux"):
+            self.assertFalse(self.lt.supported_platform())
+
+    def test_run_raises_on_a_failed_step(self):
+        self.lt._run([sys.executable, "-c", "pass"])
+        with self.assertRaisesRegex(self.lt.LocalTTSError, "install step failed"):
+            self.lt._run([sys.executable, "-c", "raise SystemExit(3)"])
+
+    def _fake_sys(self, version):
+        return types.SimpleNamespace(version_info=version, executable="/usr/fake/python3",
+                                     stderr=sys.stderr)
+
+    def test_pip_path_uses_own_python_when_its_version_fits(self):
+        venv = self.tmp / "venvs" / "tts"
+        venv.mkdir(parents=True)  # `python -m venv` would; _run is stubbed
+        ran = []
+        with mock.patch.object(self.lt, "supported_platform", return_value=True), \
+                mock.patch.object(self.lt.shutil, "which", return_value=None), \
+                mock.patch.object(self.lt, "sys", self._fake_sys((3, 12, 0))), \
+                mock.patch.object(self.lt, "_run", side_effect=ran.append):
+            self.lt.install_venv(venv)
+        self.assertEqual(ran[0], ["/usr/fake/python3", "-m", "venv", str(venv)])
+        self.assertEqual(ran[1][:4], [str(venv / "bin" / "python"), "-m", "pip", "install"])
+        self.assertTrue((venv / self.lt.READY_MARKER).exists())
+
+    def test_pip_path_without_a_usable_python_refuses(self):
+        with mock.patch.object(self.lt, "supported_platform", return_value=True), \
+                mock.patch.object(self.lt.shutil, "which", return_value=None), \
+                mock.patch.object(self.lt, "sys", self._fake_sys((3, 14, 0))), \
+                mock.patch.object(self.lt, "_run", side_effect=AssertionError("ran")):
+            with self.assertRaisesRegex(self.lt.LocalTTSError, "no python 3.10-3.13"):
+                self.lt.install_venv(self.tmp / "venv")
+
+    def test_render_wav_runs_the_venv_python_and_checks_the_file(self):
+        fx = Fixture(self.tmp)
+        python = fx.venv / "bin" / "python"
+        wav = self.tmp / "s.wav"
+        self.lt.render_wav(python, "hi", wav, model="m", voice="v", lang="a", speed="1.0")
+        self.assertGreater(wav.stat().st_size, 0)
+        self.assertEqual(fx.calls()[0]["opts"]["voice"], "v")
+        with mock.patch("sys.stderr"), self.assertRaisesRegex(self.lt.LocalTTSError, "render failed"):
+            self.lt.render_wav(python, "FAIL", self.tmp / "t.wav", model="m", voice="v",
+                               lang="a", speed="1.0")
+
+    def test_find_ffmpeg_prefers_path_then_user_bin(self):
+        with mock.patch.object(self.lt.shutil, "which", return_value="/opt/bin/ffmpeg"):
+            self.assertEqual(self.lt.find_ffmpeg(), "/opt/bin/ffmpeg")
+        user_bin = self.tmp / ".local" / "bin"
+        user_bin.mkdir(parents=True)
+        with mock.patch.object(self.lt.shutil, "which", return_value=None), \
+                mock.patch.object(self.lt.Path, "home", return_value=self.tmp):
+            self.assertIsNone(self.lt.find_ffmpeg())
+            (user_bin / "ffmpeg").write_text("")
+            (user_bin / "ffmpeg").chmod(0o755)
+            self.assertEqual(self.lt.find_ffmpeg(), str(user_bin / "ffmpeg"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

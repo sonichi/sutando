@@ -1,7 +1,7 @@
 """Audio transport for the voice-agent test harness (prober side) — v1, macOS.
 
 The ONLY transport-coupled module. Same-room speaker->mic:
-  speak()     -> local-tts (Kokoro mp3) played via afplay; `say` fallback.
+  speak()     -> local-tts (Kokoro wav) played via afplay; `say` fallback.
   listen()    -> sox `rec` (CoreAudio) mic capture to wav + RMS voice-onset.
   calibrate() -> 1s ambient capture; confirms the mic produces usable signal.
 
@@ -52,16 +52,25 @@ def _afplay(path: str) -> None:
     subprocess.run(["afplay", path], check=True)
 
 
+def _synthesize(text: str, out: Path) -> str:
+    """Render `text` with local-tts; return the file it wrote (the path it prints last)."""
+    proc = subprocess.run(["bash", str(TTS), "--out", str(out), "--", text],
+                          check=True, capture_output=True, text=True, timeout=120)
+    lines = proc.stdout.strip().splitlines()
+    written = lines[-1].strip() if lines else str(out)
+    if not Path(written).is_file():
+        raise FileNotFoundError(written)
+    return written
+
+
 def speak(text: str) -> SpokenPrompt:
     """Synthesize `text` and play it through the speaker; block until done so
     `ended_at` is the true end-of-audio (the latency origin)."""
     WORKDIR.mkdir(parents=True, exist_ok=True)
-    out = WORKDIR / f"prompt-{int(time.time()*1000)}.mp3"
+    out = WORKDIR / f"prompt-{int(time.time()*1000)}.wav"
     started = time.time()
     try:
-        subprocess.run(["bash", str(TTS), "--out", str(out), "--", text],
-                       check=True, capture_output=True, timeout=120)
-        _afplay(str(out))
+        _afplay(_synthesize(text, out))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         # offline fallback: macOS `say`
         subprocess.run(["say", text], check=True)
@@ -193,15 +202,13 @@ def prompt_and_listen(text: str, timeout_s: float, onset_rms: float = 0.010,
     latency is now honest (onset relative to true end-of-playback)."""
     WORKDIR.mkdir(parents=True, exist_ok=True)
     ms = int(time.time() * 1000)
-    out = WORKDIR / f"prompt-{ms}.mp3"
     started = time.time()
-    used_tts = True
+    used_tts, out = True, ""
     try:
-        subprocess.run(["bash", str(TTS), "--out", str(out), "--", text],
-                       check=True, capture_output=True, timeout=120)
+        out = _synthesize(text, WORKDIR / f"prompt-{ms}.wav")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         used_tts = False
-    tts_dur = _audio_dur(str(out)) if used_tts else 6.0
+    tts_dur = _audio_dur(out) if used_tts else 6.0
     raw = str(WORKDIR / f"_raw-{ms}.wav")
     total = warmup_s + tts_dur + float(timeout_s) + 0.5
     rec_start = time.time()
@@ -212,7 +219,7 @@ def prompt_and_listen(text: str, timeout_s: float, onset_rms: float = 0.010,
     )
     time.sleep(warmup_s)              # let CoreAudio actually open before playback
     if used_tts:
-        _afplay(str(out))            # blocks for the prompt's duration
+        _afplay(out)                 # blocks for the prompt's duration
     else:
         subprocess.run(["say", text], check=True)
     play_end = time.time()
