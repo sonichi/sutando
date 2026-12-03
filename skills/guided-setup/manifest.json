@@ -5,6 +5,9 @@
   "license": "Apache-2.0",
   "stability": "experimental",
   "playbook": true,
+  "platform_card_taps": [
+    {"card_id_prefix": "onboarding-agents:", "taps": {"continue": "Continue", "later": "I'll do the rest later"}}
+  ],
   "description": "Playbook for the onboarding.welcome and onboarding.step AgentTriggers: as the owner's lead agent, walk them once from their onboarding answers through their agents, their apps and a task room, then introduce everyone there. SKILL.md is vendored verbatim from its canonical copy; change it there, then copy it here.",
   "provenance": {
     "source_repo": "https://github.com/ag2-space/ag2space-backend",
