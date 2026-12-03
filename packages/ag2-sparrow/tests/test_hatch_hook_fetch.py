@@ -1012,6 +1012,257 @@ m._release_singleton()
 """
 
 
+def trickle_server(test, every_s: float = 0.1, piece: bytes = b"x" * 50) -> str:
+    """A local server that answers any GET with a 10 MB Content-Length and then `piece` every
+    `every_s`: each read finishes well inside any socket timeout, the whole download never does."""
+    import http.server
+
+    class Trickle(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", str(10 * 1024 * 1024))
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(piece)
+                    self.wfile.flush()
+                    time.sleep(every_s)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    test.addCleanup(srv.server_close)
+    test.addCleanup(srv.shutdown)
+    return f"http://127.0.0.1:{srv.server_address[1]}/relay"
+
+
+class WholeDownload(unittest.TestCase):
+    """The pass's deadline bounds the whole media download, not each read."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def test_a_trickling_download_is_cut_at_the_deadline_and_the_task_still_goes_through(self):
+        url = trickle_server(self)
+        m = load_bridge_at(self.base, url)
+        media = f"[{m.MEDIA_MARKER_TAG}:{url}/v1/media/example.org/abc123 name=clip.mp4]"
+        relay = FakeRelay([dict(served(), task=f"see {media}")])
+        m._req = relay
+        with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
+            start = time.monotonic()
+            self.assertEqual(m._serve_once(4), 0)
+            took = time.monotonic() - start
+        self.assertLess(took, 4 - m.ONCE_DRAIN_RESERVE_S + 0.75, "cut at the media deadline, not at the 30 s timeout")
+        line = next(ln for ln in (self.base / "tasks" / f"{TID}.txt").read_text().splitlines()
+                    if ln.startswith("task:"))
+        self.assertIn(media, line)
+        self.assertIn("Note: an attachment (clip.mp4) couldn't be downloaded in time", line)
+        self.assertEqual([b["id"] for b in relay.posts("/ack")], [TID])
+
+    def test_the_shared_body_reader_takes_a_size_limit(self):
+        m = load_bridge(self.base)
+
+        class Slow:
+            def read1(self, n):
+                time.sleep(0.1)
+                return b"y" * 10
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            m._read_by(Slow(), time.monotonic() + 0.35, limit=10_000_000)
+        self.assertLess(time.monotonic() - start, 0.6)
+        self.assertEqual(len(m._read_by(Slow(), time.monotonic() + 5, limit=25)), 30, "stops once past the cap")
+
+
+class DownloadBy(unittest.TestCase):
+    def test_a_redirect_or_a_refused_connection_is_a_failure_not_a_cut(self):
+        import http.server
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+
+        class Moved(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", "http://elsewhere.invalid/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Moved)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **kw):
+                return None
+        end = time.monotonic() + 5
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/m", method="GET")
+        with self.assertRaises((ValueError, urllib.error.HTTPError)):
+            m._download_by(req, NoRedirect, 5, end, 100)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        with self.assertRaises(urllib.error.URLError) as cm:
+            m._download_by(urllib.request.Request(f"http://127.0.0.1:{port}/m"), NoRedirect, 5, end, 100)
+        self.assertNotIsInstance(cm.exception, TimeoutError)
+
+
+class OutboundDeadline(unittest.TestCase):
+    """Past the pass's budget the drain starts no new send; the rest waits for the next pass."""
+
+    def test_a_reply_not_started_by_the_deadline_waits_for_the_next_pass(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        tids = [f"task-178470000000{n}" for n in range(1, 5)]
+        relay = FakeRelay([served(t) for t in tids])
+        m._req = relay
+        m._serve_once(5)
+        (base / "results").mkdir(exist_ok=True)
+        for tid in tids:
+            (base / "results" / f"{tid}.txt").write_text(f"reply {tid[-1]}")
+        starts = []
+
+        def slow(method, path, body=None, **k):
+            if path == "/v1/results":
+                starts.append(time.monotonic())
+                time.sleep(1.0)
+            return relay(method, path, body, **k)
+        m._req = slow
+        begin = time.monotonic()
+        m._serve_once(2.6)
+        took = time.monotonic() - begin
+        self.assertTrue(starts and all(t - begin < 2.6 for t in starts), "every send started inside the budget")
+        self.assertLess(len(starts), len(tids), "the rest stayed queued")
+        self.assertLess(took, 2.6 + 1.0 + 0.5, "at most the send in progress runs past the budget")
+        self.assertEqual([t.name for t in threading.enumerate() if t.name.startswith("result-")], [],
+                         "no delivery of the pass outlives it")
+        m._req = relay
+        for _ in range(3):
+            m._serve_once(5)
+        self.assertEqual(sorted(b["body"] for b in relay.posts("/v1/results")),
+                         [f"reply {n}" for n in range(1, 5)], "each reply once")
+
+    def test_nothing_new_starts_once_the_budget_is_spent(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        calls = []
+        m._PASS["outbound_deadline"] = time.monotonic() - 1
+        self.addCleanup(m._PASS.update, outbound_deadline=None)
+        with mock.patch.multiple(m, _post_proactive=lambda: calls.append("p"),
+                                 _project_hitl=lambda **k: calls.append("h"),
+                                 _retry_pending_acks=lambda inflight: calls.append("a")):
+            m._outbound_cycle({"task-1784700000001"}, {})
+        self.assertEqual(calls, [])
+        released = []
+        with mock.patch.object(m, "_release_unsent", released.extend), \
+                mock.patch.object(m, "_delivery_worker", lambda *a: None):
+            th = m._start_delivery([("task-a", None, "", None), ("task-b", None, "", None)], set())
+            th.join(5)
+        self.assertEqual([i[0] for i in released], ["task-b"])
+
+
+KILLED_IN_OUTBOUND = """
+import json, sys, time
+from pathlib import Path
+from ag2_sparrow import remote_gateway_bridge as m
+tid = sys.argv[1]
+results = Path(sys.argv[2])
+task = {"id": tid, "task": "hi", "access_tier": "owner", "source": "ag2space", "channel_id": "!r:x",
+        "source_room_id": "!r:x", "source_message_id": "$e", "user_id": "@bob:x"}
+served = [task]
+
+
+def req(method, path, body=None, **k):
+    if method == "GET" and path.startswith("/v1/tasks?"):
+        out, served[:] = list(served), []
+        return {"tasks": out}
+    if path == "/v1/results":
+        print("blocked", flush=True)
+        time.sleep(120)                 # the send never ends; the hook's hard bound ends the process
+    return {"ok": True}
+
+
+m._req = req
+assert m._acquire_singleton()
+real_poll = m._receive_round
+
+
+def receive(tasks):
+    out = real_poll(tasks)
+    if tasks:                           # the task arrives in the very pass whose drain then blocks
+        results.mkdir(parents=True, exist_ok=True)
+        (results / (tid + ".txt")).write_text("hello back")
+    return out
+
+
+m._receive_round = receive
+m._serve_once(5)
+"""
+
+
+class HardStopInOutbound(unittest.TestCase):
+    """A pass killed in its outbound drain before its final save: the next pass recovers from the
+    checkpoint taken before the drain and delivers the reply once."""
+
+    def test_a_pass_killed_mid_send_is_recovered_by_the_next(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        env = dict(ha.py_env(base), **bridge_env(base))
+        proc = subprocess.Popen([sys.executable, "-c", KILLED_IN_OUTBOUND, TID, str(base / "results")], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.assertTrue(read_until(proc.stdout, "blocked"))
+        proc.kill()                              # as subprocess.run's timeout does at FETCH_HARD_S
+        proc.wait()
+        m = load_bridge(base)
+        self.assertIn(TID, m._load_inflight(), "the checkpoint before the drain kept the served task")
+        self.addCleanup(m._release_singleton)
+        self.assertTrue(m._acquire_singleton(), "a dead pass's lock is reaped")
+        relay = FakeRelay()
+        m._req = relay
+        m._serve_once(5)
+        self.assertEqual(relay.posts("/v1/results"), [], "the dead pass's claim waits out the reclaim window")
+        later = time.time() + 301                # the outbox's dead-owner reclaim window, 300 s
+        from ag2_sparrow import outbox
+        with mock.patch.object(outbox.time, "time", lambda: later):
+            for _ in range(2):
+                m._serve_once(5)
+        self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["hello back"])
+        self.assertNotIn(TID, m._load_inflight())
+
+
+class QuotedAttachment(unittest.TestCase):
+    def test_a_cut_quoted_attachment_gets_a_neutral_note_and_its_name_stays_quoted(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base)
+        marker = f"[{m.MEDIA_MARKER_TAG}:https://gw.example/relay/v1/media/example.org/abc123 name=secret.png]"
+        body = ha.broker_reply_body("@carol:ag2.space", f"see {marker}", "what is in this?",
+                                    label=ha.NEW_LABEL)
+
+        def slow(*a, **k):
+            raise TimeoutError("read timed out")
+        m._PASS.update(media_deadline=time.monotonic() + 5)
+        self.addCleanup(m._PASS.update, media_deadline=None)
+        with mock.patch.object(m, "_download_bytes", slow):
+            out = m._maybe_fetch_media(body)
+        self.assertTrue(out.endswith("what is in this?\n\n" + m.QUOTED_CUT_MEDIA_NOTE), out)
+        tail = out[out.rindex("what is in this?"):]
+        self.assertNotIn("secret.png", tail, "the quoted file's name stays inside the quoted record")
+        self.assertNotIn("ask the sender", tail)
+        self.assertIn(marker, out)
+
+
 class OutboundOwnership(unittest.TestCase):
     """A send blocked in the pass's outbound drain keeps the pass's ownership: a successor that
     starts meanwhile gets the locks only after the drain ended and the pass saved."""

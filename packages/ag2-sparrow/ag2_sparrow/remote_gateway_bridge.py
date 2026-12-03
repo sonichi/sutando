@@ -2361,7 +2361,14 @@ _INTAKE_MODE: dict = {"defer": False, "deadline": None}
 _INTAKE_ROUND_WAIT_S = 6.0
 # A one-pass bridge's intake deadline (monotonic): every relay request, media download and intake
 # wait it makes ends by then. None in a long-running bridge.
-_PASS: dict = {"deadline": None, "media_deadline": None}
+_PASS: dict = {"deadline": None, "media_deadline": None, "outbound_deadline": None}
+
+
+def _outbound_spent() -> bool:
+    """A one-pass bridge past its outbound deadline starts no new send; what is left waits in the
+    outbox for the next pass. A send already started is never cut (a cut send spends an attempt)."""
+    end = _PASS["outbound_deadline"]
+    return end is not None and time.monotonic() >= end
 
 
 def _pass_bound(deadline: "float | None") -> "float | None":
@@ -2614,15 +2621,18 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
     except Exception as e:  # noqa: BLE001 — failure isolation per cycle
         _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
     try:
-        _post_proactive()
+        if not _outbound_spent():
+            _post_proactive()
     except Exception as e:  # noqa: BLE001
         _log(f"outbound worker: proactive drain error (isolated): {diagnostics.describe(e)}")
     try:
-        _project_hitl(log=_log)
+        if not _outbound_spent():
+            _project_hitl(log=_log)
     except Exception as e:  # noqa: BLE001
         _log(f"outbound worker: hitl projection error (isolated): {diagnostics.describe(e)}")
     try:
-        _retry_pending_acks(inflight)
+        if not _outbound_spent():
+            _retry_pending_acks(inflight)
     except Exception as e:  # noqa: BLE001
         _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
     for tid in [t for t in first_seen if t not in inflight]:
@@ -3386,11 +3396,12 @@ def _gateway_call():
 _RESP_META = threading.local()
 
 
-def _read_by(resp, deadline: float) -> bytes:
+def _read_by(resp, deadline: float, limit: "int | None" = None) -> bytes:
     """The body, read in chunks against a wall-clock deadline: urllib's timeout bounds each
-    socket operation, so a body that drips in could otherwise run on past it."""
-    chunks = []
-    while True:
+    socket operation, so a body that drips in could otherwise run on past it. With `limit`, it
+    returns once that many bytes are in (a caller's size cap reads cap + 1)."""
+    chunks, size = [], 0
+    while limit is None or size < limit:
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("response body still arriving at its deadline")
@@ -3410,6 +3421,8 @@ def _read_by(resp, deadline: float) -> bytes:
                 raise http.client.IncompleteRead(b"".join(chunks), resp.length)
             return b"".join(chunks)
         chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 def _req(method: str, path: str, payload: dict | None = None, timeout: int = _REQ_TIMEOUT_S,
@@ -3442,36 +3455,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         # Every phase shares the deadline: each step gets the budget left, and a timer shuts
         # every socket made (the wrapped TLS one included) to end a blocked read.
         socks: "list[socket.socket]" = []
-
-        def recorded(base):
-            class Recorded(base):
-                def __init__(self, *a, **k):
-                    super().__init__(*a, **k)
-                    self._create_connection = lambda addr, tmo=None, src=None: _connect_by(
-                        addr, deadline, tmo, src, socks)
-
-                def connect(self):
-                    http.client.HTTPConnection.connect(self)
-                    ctx = getattr(self, "_context", None)
-                    if ctx is None:
-                        return
-                    # The wrapped socket replaces the raw one, so it is recorded for the timer and
-                    # its handshake, which the timer must be able to cut, runs after that.
-                    wrapped = ctx.wrap_socket(self.sock, do_handshake_on_connect=False,
-                                              server_hostname=self._tunnel_host or self.host)
-                    self.sock = wrapped
-                    socks.append(wrapped)
-                    wrapped.settimeout(_left(deadline, timeout))
-                    wrapped.do_handshake()
-            return Recorded
-
-        class Http(urllib.request.HTTPHandler):
-            def http_open(self, r):
-                return self.do_open(recorded(http.client.HTTPConnection), r)
-
-        class Https(urllib.request.HTTPSHandler):
-            def https_open(self, r):
-                return self.do_open(recorded(http.client.HTTPSConnection), r, context=self._context)
+        Http, Https = _deadline_handlers(deadline, timeout, socks)
         cut = threading.Timer(max(0.0, deadline - time.monotonic()), _shut_sockets, (socks,))
         cut.daemon = True
         cut.start()
@@ -3495,6 +3479,41 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             raise
         finally:
             cut.cancel()
+
+
+def _deadline_handlers(deadline: float, timeout: float, socks: list) -> tuple:
+    """urllib handlers whose connections share `deadline`: each step gets the time left, and every
+    socket made (the wrapped TLS one included) is recorded in `socks` for a timer to shut."""
+    def recorded(base):
+        class Recorded(base):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self._create_connection = lambda addr, tmo=None, src=None: _connect_by(
+                    addr, deadline, tmo, src, socks)
+
+            def connect(self):
+                http.client.HTTPConnection.connect(self)
+                ctx = getattr(self, "_context", None)
+                if ctx is None:
+                    return
+                # The wrapped socket replaces the raw one, so it is recorded for the timer and
+                # its handshake, which the timer must be able to cut, runs after that.
+                wrapped = ctx.wrap_socket(self.sock, do_handshake_on_connect=False,
+                                          server_hostname=self._tunnel_host or self.host)
+                self.sock = wrapped
+                socks.append(wrapped)
+                wrapped.settimeout(_left(deadline, timeout))
+                wrapped.do_handshake()
+        return Recorded
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, r):
+            return self.do_open(recorded(http.client.HTTPConnection), r)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, r):
+            return self.do_open(recorded(http.client.HTTPSConnection), r, context=self._context)
+    return Http, Https
 
 
 def _shut_sockets(socks) -> None:
@@ -6411,18 +6430,46 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
             def redirect_request(self, *a, **kw):  # noqa: D401
                 return None
         timeout = _pass_timeout(30, "media_deadline")  # leaves the task's ack its share of the intake
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            if 300 <= status < 400:
-                raise ValueError(f"authenticated media fetch got a redirect ({status})")
-            data = resp.read(cap + 1)
+        end = _PASS["media_deadline"]
+        if end is None:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if 300 <= status < 400:
+                    raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                data = resp.read(cap + 1)
+        else:
+            data = _download_by(req, _NoRedirect, timeout, end, cap + 1)
     if len(data) > cap:
         raise ValueError(f"media exceeds {cap}-byte cap")
     return data
 
 
-# Attachments a one-pass bridge's deadline cut off while it resolved a task's markers (their names).
+def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> bytes:
+    """A one-pass bridge's download, the whole of it (connect, TLS, headers, body) ending by `end`
+    as `_req` does: a timer shuts its sockets, and the body is read against the deadline."""
+    socks: list = []
+    Http, Https = _deadline_handlers(end, timeout, socks)
+    cut = threading.Timer(max(0.0, end - time.monotonic()), _shut_sockets, (socks,))
+    cut.daemon = True
+    cut.start()
+    try:
+        with urllib.request.build_opener(no_redirect, Http, Https).open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if 300 <= status < 400:
+                raise ValueError(f"authenticated media fetch got a redirect ({status})")
+            return _read_by(resp, end, limit=limit)
+    except (OSError, http.client.HTTPException) as e:
+        if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
+            raise TimeoutError("the pass's deadline cut the download") from None
+        raise
+    finally:
+        cut.cancel()
+
+
+# Attachments a one-pass bridge's deadline cut off while it resolved a task's markers: the name of
+# each in the message itself, None for each in its quoted reply.
 _PASS_CUT_MEDIA: list = []
+QUOTED_CUT_MEDIA_NOTE = ("Note: an attachment in the quoted message couldn't be downloaded in time.")
 
 
 def _is_timeout(e: BaseException) -> bool:
@@ -6522,8 +6569,11 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             if budget[0] <= 0:
                 return m.group(0)
             budget[0] -= 1
+            cut_before = len(_PASS_CUT_MEDIA)
             got = _fetch_media_marker(m.group(1))
             if got is None:
+                if quoted and len(_PASS_CUT_MEDIA) > cut_before:
+                    _PASS_CUT_MEDIA[-1] = None      # its name stays inside the quoted record
                 return m.group(0)
             label, path, ref = got
             refs.append(ref)
@@ -6546,8 +6596,11 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
     if _refs_out is not None:
         _refs_out.extend(own_refs + replied_refs)
     if _PASS_CUT_MEDIA:
-        # In the message text, where the worker reads it; each marker stays as it was.
-        tail += "".join("\n\n" + _cut_media_note(n) for n in _PASS_CUT_MEDIA)
+        # In the message text, where the worker reads it; each marker stays as it was. A quoted
+        # attachment gets one neutral line: its sender is not the asker, its name is quoted data.
+        own = [n for n in _PASS_CUT_MEDIA if n is not None]
+        notes = [_cut_media_note(n) for n in own] + ([QUOTED_CUT_MEDIA_NOTE] if None in _PASS_CUT_MEDIA else [])
+        tail += "".join("\n\n" + note for note in notes)
         del _PASS_CUT_MEDIA[:]
     return head + tail
 
@@ -10698,6 +10751,9 @@ def _start_delivery(items: list, inflight: "set[str]", room: "str | None" = None
     def run():
         try:
             for n, (tid, rfile, raw, generation) in enumerate(items):
+                if n and _outbound_spent():
+                    _release_unsent(items[n:])
+                    break
                 _delivery_worker(tid, rfile, raw, generation, inflight)
                 if room and _holds_room(tid, rfile, inflight):
                     _release_unsent(items[n + 1:])
@@ -10798,9 +10854,10 @@ def _delivery_worker(tid: str, rfile: Path, raw: str, generation, inflight: "set
 
 def _await_deliveries(started: "list[threading.Thread]") -> None:
     """Wait for this pass's deliveries up to DELIVERY_PASS_WAIT_S; one still sending goes on alone."""
-    deadline = time.monotonic() + DELIVERY_PASS_WAIT_S
+    # A one-pass bridge waits them out: nothing of its own may run past its save and lock release.
+    deadline = math.inf if _PASS["outbound_deadline"] is not None else time.monotonic() + DELIVERY_PASS_WAIT_S
     for th in started:
-        th.join(max(0.0, deadline - time.monotonic()))
+        th.join(None if deadline == math.inf else max(0.0, deadline - time.monotonic()))
 
 
 def _post_ready_results(inflight: set[str]) -> None:
@@ -10812,6 +10869,8 @@ def _post_ready_results(inflight: set[str]) -> None:
     queued: "dict[str, list]" = {}
     held: "set[str]" = set()                    # rooms with an earlier reply still unsent
     for tid in _intake_ordered(list(inflight), rooms):
+        if _outbound_spent():
+            break
         if not _valid_local_tid(tid):  # defense-in-depth: never read an unsafe path (local ids may carry the instance encoding)
             inflight.discard(tid); changed = True
             continue
@@ -11988,6 +12047,8 @@ ONCE_BUDGET_S = _once_budget(os.environ.get("REMOTE_TASK_ONCE_S"))
 # The pass's tail kept for the outbound drain; the poll leaves ONCE_ACK_RESERVE_S of intake for acks.
 ONCE_DRAIN_RESERVE_S = 1.5
 ONCE_ACK_RESERVE_S = 1.0
+# The end of the budget kept for the final save: the drain starts no send in it.
+ONCE_SAVE_RESERVE_S = 0.5
 HOOK_PASS_DECLARE = "hook_fetch"
 # How long a starting bridge waits for a hook pass to let go of the locks before standing down.
 HOOK_PASS_WAIT_S = 15.0
@@ -12120,14 +12181,21 @@ def _serve_once(budget_s: float) -> int:
         _log(f"hook pass: unexpected: {diagnostics.describe(e)}")
     finally:
         _PASS.update(deadline=None, media_deadline=None)
-    _outbound_once(inflight)
+    # Checkpointed first: a drain the hook's hard bound ends cannot cost the intake's state.
+    _save_inflight(inflight)
+    _PASS["outbound_deadline"] = start + budget_s - ONCE_SAVE_RESERVE_S
+    try:
+        _outbound_once(inflight)
+    finally:
+        _PASS["outbound_deadline"] = None
     _save_inflight(inflight)
     return rc
 
 
 def _outbound_once(inflight: "set[str]") -> None:
-    """One outbound cycle, inline: it ends before the pass saves and lets go of its locks. A send
-    that overruns is ended with the process by the hook's hard bound; the next pass recovers its claim."""
+    """One outbound cycle, inline, its deliveries waited out: it ends before the pass saves and lets
+    go of its locks. Past the pass's budget no new send starts (the rest stays queued); a send that
+    overruns is ended with the process by the hook's hard bound, and the next pass recovers its claim."""
     _outbound_cycle(inflight, {})
 
 
