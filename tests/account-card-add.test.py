@@ -141,8 +141,9 @@ class AddBase(suite.SelfRunBase):
             value = card_seal.seal(card["input"]["seal"]["key"], code,
                                    binding or card_seal.binding(acc.ADD_CARD_ID, acc.SUBMIT_WORDS)) if sealed else code
             click["input_ref"] = card_input.put(self.ws / "state", {"code": value}, click)
-        return self.tap(acc.SUBMIT_WORDS, event=event or eid, card_id=acc.ADD_CARD_ID, card_click=json.dumps(click),
-                        source_message_id="$submit")
+        # The line both s.space clients send for a tap that hands over a sealed value.
+        return self.tap(acc.SUBMIT_WORDS + ": hidden", event=event or eid, card_id=acc.ADD_CARD_ID,
+                        card_click=json.dumps(click), source_message_id="$submit")
 
     def logins(self):
         lines = self.claude_log.read_text().splitlines() if self.claude_log.exists() else []
@@ -233,7 +234,28 @@ class Add(AddBase):
         self.left_nothing()
         self.assertEqual(self.fake.cards()[-1]["state"], "error")
 
+    def test_a_real_length_sealed_code_is_opened_and_a_dummy_is_refused_cleanly(self):
+        dummy = "d" * 56 + "#" + "s" * 64            # a sign-in code's length: sealed, about 291 characters
+        self.add()
+        card, _ = self.code_card()
+        sealed = card_seal.seal(card["input"]["seal"]["key"], dummy,
+                                card_seal.binding(acc.ADD_CARD_ID, acc.SUBMIT_WORDS))
+        self.assertEqual(len(sealed), 291)
+        claude = self.pids()["claude"]
+        rc, out = self.submit(dummy)
+        self.assertEqual((rc, out["status"]), (1, "refused"))
+        self.assertIn(claude_add.REASONS[handoff.REFUSED_CODE], out["say"], "opened and handed to the sign-in")
+        self.assertTrue(self.gone(claude))
+        self.assertIsNone(self.item(signins.SAVED_SERVICE, signins.account_digest(ACCT_C)))
+        self.left_nothing()
+        seen = "".join(self.outputs) + json.dumps([c[1] for c in self.fake.calls])
+        seen += "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file() and p.name != "code")
+        self.assertNotIn(dummy, seen, "the code reached no output, card or file")
+
     def test_a_missing_or_unsealed_value_is_dropped_unread_and_ends_the_sign_in(self):
+        self.assertIn("can't send the sign-in code securely yet", claude_add.NO_VALUE)
+        self.assertIn("Finish on the computer that runs the core", claude_add.NO_VALUE)
+        self.assertNotIn("web app", claude_add.NO_VALUE)
         for name, kw, words in (("no value", {"kept": False}, claude_add.NO_VALUE),
                                 ("plain text", {"sealed": False}, claude_add.UNSEALED),
                                 ("another card's binding", {"binding": card_seal.binding("x", "y")}, claude_add.UNSEALED)):
