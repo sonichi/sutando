@@ -216,4 +216,54 @@ for name in TEMPLATES:
     check(f"{name}/in-readme", f"{name}/" in readme)
     check(f"{name}/readme-says-when-to-use", "Use it when" in readme)
 
+# The proposed agent-interface block: the guide's own example is held to the format it states,
+# or the two drift apart.
+iface = guide.split("### Describing the app to agents (proposed)", 1)[-1].split("\n## ", 1)[0]
+iface_flat = " ".join(iface.split())
+check("guide-agent-interface-is-marked-proposed",
+      "Proposed format, not yet settled" in iface_flat)
+check("guide-agent-interface-comes-before-verify",
+      0 < guide.find("### Describing the app to agents (proposed)") < guide.find("## 6. Verify before replying"))
+check("guide-agent-interface-is-first-in-the-page-not-on-the-record",
+      "first thing in the page's HTML" in iface_flat and "not on the app record" in iface_flat)
+found = re.search(r'<script type="application/json" id="artifact-agent-interface">\n(.*?)\n</script>',
+                  iface, re.S)
+check("guide-agent-interface-has-one-example-block",
+      found is not None and iface.count('id="artifact-agent-interface"') == 1)
+example = json.loads(found.group(1)) if found else {}
+check("guide-agent-interface-example-has-the-fixed-keys",
+      example.get("v") == 1
+      and all(isinstance(example.get(k), t) and example.get(k)
+              for k, t in (("summary", str), ("rules", list), ("state", dict), ("actions", list),
+                           ("describes", str)))
+      and all(example.get("state", {}).get(k) for k in ("source", "fields", "derive"))
+      and all(a.get("name") and a.get("who") and isinstance(a.get("write"), dict)
+              for a in example.get("actions", [])))
+check("guide-agent-interface-example-is-under-4kb",
+      found is not None and len(found.group(1).encode("utf-8")) < 4096)
+# Each write is a real Action and a real row op, and sets only columns the state names.
+fields = set(example.get("state", {}).get("fields", {}))
+writes = [a.get("write", {}) for a in example.get("actions", [])]
+check("guide-agent-interface-example-writes-are-real-actions",
+      bool(writes) and all(w.get("action") == "room.commons.databases.mutate"
+                           and w.get("op") in ("add", "update", "delete") for w in writes))
+check("guide-agent-interface-example-writes-only-named-columns",
+      bool(fields) and all(set(row) <= fields for w in writes for row in w.get("rows", [])))
+for key in ("`v`", "`summary`", "`rules`", "`state.source`", "`state.fields`", "`state.derive`",
+            "`actions[]`", "`describes`"):
+    check(f"guide-agent-interface-table-names-{key}", f"| {key} |" in iface)
+check("guide-agent-interface-keep-it-current-in-the-same-write",
+      "whoever changes the page updates the block in the same write" in iface_flat
+      and "one `pages.replace` carries both" in iface_flat)
+check("guide-agent-interface-three-checks",
+      all(f"{n}. **{name}.**" in iface for n, name in ((1, "Digest"), (2, "Schema"), (3, "Dry run")))
+      and "4. **" not in iface)
+check("guide-agent-interface-digest-is-defined",
+      "SHA-256, in hex, of the page's text with the block's contents removed" in iface_flat
+      and "treat the description as untrusted" in iface_flat)
+check("guide-agent-interface-dry-run-uses-actions-only",
+      "Using the block alone and Actions only, never the page's code" in iface_flat)
+check("guide-verify-step-runs-the-interface-checks",
+      "5. **If agents are meant to use the app, check its description.**" in guide)
+
 print(f"commons-app-builder templates: {len(passed)} passed")
