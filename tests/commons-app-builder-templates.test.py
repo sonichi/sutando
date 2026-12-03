@@ -57,6 +57,23 @@ check("guide-same-key-retry-promises-no-delivery", "delivers it once" not in fla
       and "That promises no dispatch or receipt: it can still be declined, refused or stay unresolved" in flat)
 check("guide-never-sends-the-reader-to-operation-inspect",
       flat.count("operation.inspect") == flat.count("`operation.inspect` does not know these writes") == 1)
+# Registering is the default, stated before the steps: an agent that ships a bare page and a
+# database leaves the room two raw rows where people expect an app.
+register = " ".join(guide.split("## By default, register an app", 1)[-1].split("\n## ", 1)[0].split())
+check("guide-register-rule-comes-before-the-steps",
+      0 < guide.find("## By default, register an app") < guide.find("## What you work with"))
+check("guide-register-is-the-default-in-the-same-turn",
+      "gets an app record in the same turn" in register and "`apps.create`" in register)
+check("guide-register-a-database-with-no-page-by-scaffold",
+      "`apps.scaffold` with the `auto` template" in register)
+check("guide-register-names-only-two-exceptions",
+      "The only exceptions:" in register and "no data and no controls" in register
+      and "internal storage" in register and "3." not in register)
+check("guide-register-links-the-app-and-backfills",
+      "Link people to the app, not the page" in register and "second app" in register
+      and "Backfill your own" in register)
+check("guide-verify-and-reply-name-the-app",
+      "**It is registered as an app:**" in guide and "the app's link" in flat)
 # The hosted-MCP skill states the same rule: its inspect-first line excepts a Commons write.
 mcp = " ".join((_ROOT / "skills" / "ag2-space-mcp" / "SKILL.md").read_text(encoding="utf-8").split())
 check("mcp-skill-excepts-commons-writes-from-inspect-first",
