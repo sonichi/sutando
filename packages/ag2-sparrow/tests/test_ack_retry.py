@@ -318,13 +318,15 @@ def _served(tid, text="hello"):
 
 
 def test_tasks_with_no_media_are_acked_before_a_siblings_media_is_fetched():
-    """The batch's tasks with no media are written and acked first; a task with media is then
-    written and acked on its own, so its download holds no sibling that needs none."""
+    """Tasks of other conversations with no media are written and acked first; a task with media
+    is then written and acked on its own, so its download holds no other conversation."""
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
         events = _round_events(m)
         media = f"[{m.MEDIA_MARKER_TAG}:mxc://example.org/slow]"
-        batch = [_served("task-a1"), _served("task-a2", f"look {media}"), _served("task-a3")]
+        batch = [dict(_served("task-a1"), channel_id="!n:x"),
+                 dict(_served("task-a2", f"look {media}"), channel_id="!m:x"),
+                 dict(_served("task-a3"), channel_id="!n:x")]
         fates = {m._served_key(t): None for t in batch}
         m._take_served_round(batch, set(), [], fates, [])
         assert events == [("ack", "task-a1"), ("ack", "task-a3"),
@@ -364,6 +366,74 @@ def test_a_task_whose_inflight_set_does_not_commit_is_not_acked():
         m._take_served_round(batch, set(), [], fates, [])
         assert [tid for kind, tid in events if kind == "ack"] == ["task-c1"], events
         print("PASS test_a_task_whose_inflight_set_does_not_commit_is_not_acked")
+
+
+def _written_order(m, batch):
+    """The order the batch's task files reach the local queue."""
+    order, real_write = [], m._write_task
+
+    def write(task, *a, **k):
+        out = real_write(task, *a, **k)
+        order.append(task["id"])
+        return out
+
+    m._write_task = write
+    m._take_served_round(batch, set(), [], {m._served_key(t): None for t in batch}, [])
+    return order
+
+
+def test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation():
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        _round_events(m)
+        photo = f"photo [{m.MEDIA_MARKER_TAG}:mxc://example.org/p]"
+        batch = [dict(_served("task-o1", photo), channel_id="!r:x"),
+                 dict(_served("task-o2", "what is in it?"), channel_id="!r:x"),
+                 dict(_served("task-o3", "hi"), channel_id="!q:x")]
+        assert _written_order(m, batch) == ["task-o3", "task-o1", "task-o2"]
+        print("PASS test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation")
+
+
+def test_a_task_in_another_conversation_still_queues_before_the_photo():
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        _round_events(m)
+        photo = f"photo [{m.MEDIA_MARKER_TAG}:mxc://example.org/p]"
+        batch = [dict(_served("task-x1", photo), channel_id="!r:x"),
+                 dict(_served("task-x2", "hello"), channel_id="!q:x")]
+        assert _written_order(m, batch) == ["task-x2", "task-x1"]
+        print("PASS test_a_task_in_another_conversation_still_queues_before_the_photo")
+
+
+def test_a_refused_ack_never_stops_an_intake_gated_task_being_written():
+    """A task whose intake gate deferred it is still written after a sibling's ack is refused,
+    and its ack is deferred to the ledger too; the refusal is raised only after it."""
+    with tempfile.TemporaryDirectory() as d:
+        base = pathlib.Path(d)
+        m = _load(base)
+        real_take = m._take_served_task
+
+        def take(task, inflight, pending_ack, fates=None, deferred=None):
+            if task["id"] == "task-g2":
+                deferred.append(task)
+                return False
+            return real_take(task, inflight, pending_ack, fates, deferred)
+
+        m._take_served_task = take
+        m._req = lambda *a, **k: (_ for _ in ()).throw(
+            urllib.error.HTTPError("https://gw/relay", 403, "forbidden", {}, None))
+        batch = [_served("task-g1"), _served("task-g2")]
+        fates = {m._served_key(t): None for t in batch}
+        raised = None
+        try:
+            m._take_served_round(batch, set(), [], fates, [])
+        except urllib.error.HTTPError as e:
+            raised = e
+        assert raised is not None and raised.code == 403, raised
+        assert (base / "tasks" / "task-g2.txt").exists()
+        assert set(m._load_pending_acks()) == {"task-g1", "task-g2"}
+        assert fates == {"task-g1": "deferred", "task-g2": "deferred"}, fates
+        print("PASS test_a_refused_ack_never_stops_an_intake_gated_task_being_written")
 
 
 def _round_with_raising_ack(m, error):
@@ -523,4 +593,7 @@ if __name__ == "__main__":
     test_slow_acks_do_not_hold_later_tasks_out_of_the_queue()
     test_acks_past_the_round_budget_are_logged_as_deferred_not_sent()
     test_an_ack_being_posted_is_never_posted_again_by_another_thread()
+    test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation()
+    test_a_task_in_another_conversation_still_queues_before_the_photo()
+    test_a_refused_ack_never_stops_an_intake_gated_task_being_written()
     print("ALL PASS test_ack_retry")

@@ -8313,17 +8313,26 @@ def _needs_media(task: dict) -> bool:
 
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
                        dropped: list, received_at: "float | None" = None) -> bool:
-    """Take every non-`ack_first` task. Those with no media are written and then acked together;
-    each with media is then written and acked on its own, so no download holds a sibling with
-    none. Acks run within ACK_RETRY_BUDGET_S of the poll's answer and never stop a write. One
-    whose intake gate would wait on another lane is taken after every sibling's ack."""
+    """Take every non-`ack_first` task. Those with no media and no media task ahead of them in
+    their channel are written and then acked together; the rest are then written and acked one at
+    a time, in order, so a download holds no other conversation. Acks run within
+    ACK_RETRY_BUDGET_S of the poll's answer and never stop a write. One whose intake gate would
+    wait on another lane is taken after every sibling's ack."""
     added = False
     deferred: list = []
     round_end = (time.monotonic() if received_at is None else received_at) + ACK_RETRY_BUDGET_S
     refused: list = []
-    taken = [t for t in tasks if t.get("ack_first") is not True]
-    quick = [t for t in taken if not _needs_media(t)]
-    groups = [quick] + [[t] for t in taken if _needs_media(t)]
+    quick: list = []
+    rest: list = []
+    waiting: set = set()                  # channels with a media task ahead in this batch
+    for task in (t for t in tasks if t.get("ack_first") is not True):
+        channel = str(task.get("channel_id") or "")
+        if _needs_media(task) or channel in waiting:
+            waiting.add(channel)
+            rest.append(task)
+        else:
+            quick.append(task)
+    groups = [quick] + [[t] for t in rest]
     _INTAKE_MODE["defer"] = True
     try:
         for group in groups:
@@ -8337,17 +8346,21 @@ def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fat
             _post_round_acks(committed, round_end, dropped, fates, refused)
     finally:
         _INTAKE_MODE["defer"] = False
-    if refused:
-        raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     if deferred:
         _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
         try:
             for task in deferred:
                 late_ack: list = []
                 added |= _isolated(task, _queue_served, task, inflight, late_ack, fates, fates=fates)
-                _commit_round_acks(late_ack, inflight, dropped, fates)
+                committed = []
+                _commit_round_acks(late_ack, inflight, dropped, fates, held=committed)
+                # Its own budget: the intake wait may have spent the round's.
+                _post_round_acks(committed, time.monotonic() + ACK_RETRY_BUDGET_S, dropped, fates,
+                                 refused)
         finally:
             _INTAKE_MODE["deadline"] = None
+    if refused:
+        raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     return added
 
 
