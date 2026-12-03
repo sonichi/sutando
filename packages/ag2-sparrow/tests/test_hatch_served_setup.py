@@ -279,6 +279,40 @@ def url_primitive_uses(source):
     return out
 
 
+PUBLIC_GITHUB_API = "https://api.github.com/"
+PUBLIC_FETCH_HEADERS = {"Accept", "User-Agent"}
+
+
+def anonymous_github_fetch_lines(source):
+    """Lines of the one uncredentialed GitHub API read in public_digest.py, or {} if its shape moved.
+
+    Exempt only: `Request(GITHUB_API + api_path, headers={Accept, User-Agent})` then
+    `urlopen(request, ...)`, both in `anonymous_fetch`, with GITHUB_API the fixed public API root."""
+    import ast
+    tree = ast.parse(source)
+    base = [n.value.value for n in tree.body if isinstance(n, ast.Assign)
+            and [ast.unparse(t) for t in n.targets] == ["GITHUB_API"] and isinstance(n.value, ast.Constant)]
+    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "anonymous_fetch"]
+    if base != [PUBLIC_GITHUB_API] or len(funcs) != 1:
+        return set()
+    calls = [n for n in ast.walk(funcs[0]) if isinstance(n, ast.Call)
+             and ast.unparse(n.func) in {"urllib.request.Request", "urllib.request.urlopen"}]
+    request = [c for c in calls if ast.unparse(c.func) == "urllib.request.Request"]
+    opened = [c for c in calls if ast.unparse(c.func) == "urllib.request.urlopen"]
+    if len(request) != 1 or len(opened) != 1 or len(calls) != 2:
+        return set()
+    req = request[0]
+    headers = [k.value for k in req.keywords if k.arg == "headers"]
+    if (len(req.args) != 1 or ast.unparse(req.args[0]) != "GITHUB_API + api_path"
+            or [k.arg for k in req.keywords] != ["headers"] or len(headers) != 1
+            or not isinstance(headers[0], ast.Dict)
+            or {ast.literal_eval(k) for k in headers[0].keys} != PUBLIC_FETCH_HEADERS):
+        return set()
+    if not opened[0].args or ast.unparse(opened[0].args[0]) != "request":
+        return set()
+    return {req.lineno, opened[0].lineno}
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
@@ -847,18 +881,42 @@ raise RuntimeError("fatal enrollment=SECRET%0aBAD")
         self.assertNotIn("SECRET", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def unwrapped_url_calls(self, rel, source):
+        allowed = {"adapters/claude_routine/routine_adapter.py"}  # the routine endpoint, not the gateway
+        exempt = anonymous_github_fetch_lines(source) if rel == "public_digest.py" else set()
+        return [f"{rel}:{line} {what}" for line, what, wrapped in url_primitive_uses(source)
+                if not wrapped and rel not in allowed and line not in exempt]
+
     def test_every_url_taking_call_in_the_package_runs_inside_gateway_call(self):
-        allowed = {"adapters/claude_routine/routine_adapter.py",  # the routine endpoint, not the gateway
-                   "public_digest.py"}  # a fixed api.github.com path; it never sees the gateway URL
         found, unwrapped = [], []
         for path in sorted((PKG_ROOT / "ag2_sparrow").rglob("*.py")):
             rel = str(path.relative_to(PKG_ROOT / "ag2_sparrow"))
-            for line, what, wrapped in url_primitive_uses(path.read_text(encoding="utf-8")):
-                found.append((rel, what))
-                if not wrapped and rel not in allowed:
-                    unwrapped.append(f"{rel}:{line} {what}")
+            source = path.read_text(encoding="utf-8")
+            found += [(rel, what) for _, what, _ in url_primitive_uses(source)]
+            unwrapped += self.unwrapped_url_calls(rel, source)
         self.assertGreaterEqual(len(found), 10, found)
         self.assertEqual(unwrapped, [], "a use of a URL-taking primitive is not inside gateway_call")
+
+    def test_public_digest_exemption_covers_only_its_anonymous_github_read(self):
+        source = (PKG_ROOT / "ag2_sparrow" / "public_digest.py").read_text(encoding="utf-8")
+        self.assertEqual(len(anonymous_github_fetch_lines(source)), 2)
+        self.assertEqual(self.unwrapped_url_calls("public_digest.py", source), [])
+        changed = {
+            "another call": source + "\n\ndef other(u):\n    return urllib.request.urlopen(u)\n",
+            "another host": source.replace('GITHUB_API = "https://api.github.com/"',
+                                           'GITHUB_API = "https://gw.example/"'),
+            "a credential": source.replace('"User-Agent": "sutando-egress-guard"}',
+                                           '"User-Agent": "sutando-egress-guard", "Authorization": t}'),
+            "a free URL": source.replace("Request(GITHUB_API + api_path,", "Request(api_path,"),
+            "a second read in the fetch": source.replace(
+                "        return json.loads(response.read(MAX_RESPONSE_BYTES))",
+                "        urllib.request.urlopen(api_path)\n"
+                "        return json.loads(response.read(MAX_RESPONSE_BYTES))"),
+        }
+        for name, mutated in changed.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(mutated, source, "the control did not change the source")
+                self.assertTrue(self.unwrapped_url_calls("public_digest.py", mutated))
 
     def test_the_guard_sees_aliases_openers_and_bare_references(self):
         cases = {
