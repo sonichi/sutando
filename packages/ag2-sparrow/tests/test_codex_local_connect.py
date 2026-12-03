@@ -37,6 +37,7 @@ from _helpers.subprocess_coverage import covered_code  # noqa: E402
 isolate_os_environ()
 
 import fcntl  # noqa: E402  (outside the scanner's Python 3.9 stdlib list)
+import gc  # noqa: E402  (likewise)
 PKG = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG))
 from ag2_sparrow import _dirs, connect_bridge as cb, connect_common as cm, holder_lock, service_manager as sm, task_io  # noqa: E402
@@ -214,6 +215,13 @@ def unhold(p):
     p.stdout.close()
 
 
+def close_pipes(p):
+    """A spawned process's pipes, closed whether or not it was waited for (no unclosed-file warning later)."""
+    for pipe in (p.stdin, p.stdout):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
 def platform_as(mac):
     """The manager branch a helper runs: None keeps the one the test (or the base, systemd) chose."""
     return contextlib.nullcontext() if mac is None else mock.patch.object(cm, "is_macos", return_value=mac)
@@ -281,6 +289,8 @@ class Runner:
                 except ProcessLookupError:
                     pass
         self.stop_session()
+        for spawned in self.spawned:
+            close_pipes(spawned)
 
     def verb(self, cmd):
         return cmd[1] if cmd[0] == "launchctl" else next(a for a in cmd[1:] if not a.startswith("--"))
@@ -466,7 +476,7 @@ class Install(Base):
         self.assertEqual((cfg["CODEX"], cfg["ROOT"], cfg["INBOX_DIR"], cfg["RESULTS_DIR"]),
                          (str(self.codex), str(self.work), str(self.work / "tasks"), str(self.work / "results")))
         self.assertEqual((cfg["CODEX_HOME"], cfg["SANDBOX"], cfg["ALLOW_NON_OWNER"], cfg["MODEL"]),
-                         (str(self.codex_home), "read-only", "", ""))
+                         (str(self.codex_home), "read-only", "1", ""))
         self.assertTrue((self.work / "tasks").is_dir() and (self.work / "results").is_dir())
         self.assertTrue(cm.service_path(L).read_text().startswith(cli.MARKER))
         self.assertNotIn(TOKEN, cfg_path.read_text())
@@ -477,15 +487,106 @@ class Install(Base):
         self.assertIsNone(self.server(), "install starts no connector itself; the manager does")
 
     def test_sandbox_and_non_owner_choices(self):
-        rc, out, _ = self.install_with(self.runner(), False, "--sandbox", "workspace-write", "--allow-non-owner", "--model", "m1")
+        rc, out, _ = self.install_with(self.runner(), False, "--sandbox", "workspace-write", "--no-allow-non-owner", "--model", "m1")
         self.assertEqual(rc, 0)
         self.assertIn("NOTE sandbox: workspace-write", out)
         cfg = cm.read_config(cli.config_path())
-        self.assertEqual((cfg["SANDBOX"], cfg["ALLOW_NON_OWNER"], cfg["MODEL"]), ("workspace-write", "1", "m1"))
-        self.assertEqual(cli.connector_argv(cfg, str(self.work), 7)[-5:],
-                         ["--sandbox", "workspace-write", "--allow-non-owner", "--model", "m1"])
+        self.assertEqual((cfg["SANDBOX"], cfg["ALLOW_NON_OWNER"], cfg["MODEL"]), ("workspace-write", "0", "m1"))
+        media = str(cli.cb.bridge_state(cfg) / "remote-media")
+        self.assertEqual(cli.connector_argv(cfg, str(self.work), 7)[-7:],
+                         ["--sandbox", "workspace-write", "--media-root", media, "--no-allow-non-owner", "--model", "m1"])
+        for recorded in ("1", "", None):     # served by default, the older flag, and an older install's empty value
+            c = dict(cfg, ALLOW_NON_OWNER=recorded) if recorded is not None else \
+                {k: v for k, v in cfg.items() if k != "ALLOW_NON_OWNER"}
+            self.assertNotIn("--no-allow-non-owner", cli.connector_argv(c, str(self.work), 7), recorded)
+        # Only the non-owner flag is parsed: the full argv's --root-fd would open a descriptor.
+        parsed = lambda *flags: cc.build_parser().parse_args(["--work", str(self.work), *flags]).allow_non_owner  # noqa: E731
+        self.assertEqual((parsed(), parsed("--no-allow-non-owner")), (True, False))
+        self.assertIs(parsed("--allow-non-owner"), True, "the older flag still works")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["install", "--work", str(self.work), "--sandbox", "danger-full-access"])
+
+    def test_resume_thread_is_checked_recorded_and_handed_to_the_connector(self):
+        thread = "019a1b70-4175-7721-8b53-5c79b079372d"
+        home = self.home / "agent-codex"
+        rc, _, err = self.install_with(self.runner(), False, "--codex-home", str(home), "--resume-thread", thread)
+        self.assertEqual(rc, 2, "not saved there yet")
+        self.assertIn(f"no Codex conversation {thread}", err)
+        self.assertFalse(cli.config_path().exists(), "refused before anything is written")
+        rc, _, err = self.install_with(self.runner(), False, "--resume-thread", "../etc")
+        self.assertEqual(rc, 2)
+        self.assertIn("is not a Codex conversation id", err)
+        day = home / "sessions" / "2026" / "11" / "12"
+        day.mkdir(parents=True)
+        (day / f"rollout-2026-11-12T03-00-00-{thread}.jsonl").write_text("{}\n")
+        runner = self.runner()
+        rc, out, err = self.install_with(runner, False, "--codex-home", str(home), "--resume-thread", thread)
+        self.assertEqual(rc, 0, out + err)
+        cfg = cm.read_config(cli.config_path())
+        self.assertEqual(cfg["RESUME_THREAD"], thread)
+        self.assertEqual(cli.connector_argv(cfg, str(self.work), 7)[-2:], ["--resume-thread", thread])
+        # A repair reinstall from the record keeps it: the connector's marker keeps it from being taken twice.
+        rc, out, err = self.install_with(runner, False, "--codex-home", str(home))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(cm.read_config(cli.config_path())["RESUME_THREAD"], thread)
+        self.assertIn(("RESUME_THREAD", "resume_thread", str), cli.RECORDED)
+        rc, _, err = self.install_with(runner, False, "--codex-home", str(home), "--resume-thread", thread.upper())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(cm.read_config(cli.config_path())["RESUME_THREAD"], thread, "matched and kept lowercase")
+
+    def test_an_install_that_serves_anyone_but_the_owner_is_told_it_gets_no_tools(self):
+        engine = self.home / "Application Support" / "engine"   # a space in the path, as the desktop's
+        engine.mkdir(parents=True)
+        node = engine / "node"
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        proxy = shlex.join([str(node), str(engine / "ag2-mcp-proxy.mjs")])
+        runner = self.runner()
+        for flags in ((), ("--no-allow-collaborator",), ("--allow-collaborator", "--no-allow-non-owner"),
+                      ("--sandbox", "workspace-write")):
+            rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy, *flags)
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("NOTE mcp: turns get no AG2 Space tools while anyone but the owner is served", out, flags)
+        rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy, "--no-allow-collaborator",
+                                         "--no-allow-non-owner")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("while anyone but the owner is served", out)
+
+    def test_mcp_proxy_command_is_checked_recorded_listed_and_handed_on_with_the_token_file(self):
+        engine = self.home / "Application Support" / "engine"   # a space in the path, as the desktop's
+        engine.mkdir(parents=True)
+        node = engine / "node"
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        proxy = shlex.join([str(node), str(engine / "ag2-mcp-proxy.mjs")])
+        with contextlib.redirect_stdout(io.StringIO()) as helped, self.assertRaises(SystemExit):
+            cli.main(["install", "--help"])
+        self.assertIn("--mcp-proxy-command", helped.getvalue(), "the desktop checks help before passing it")
+        for bad in ("%s %s" % (node, engine / "ag2-mcp-proxy.mjs"), "'unterminated", "/no/such/node x.mjs", str(node)):
+            rc, _, err = self.install_with(self.runner(), False, "--mcp-proxy-command", bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("--mcp-proxy-command", err)
+            self.assertFalse(cli.config_path().exists(), "refused before anything is written")
+        runner = self.runner()
+        rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("NOTE mcp:", out, "--work has no token file of the agent's own")
+        cfg = cm.read_config(cli.config_path())
+        self.assertEqual(shlex.split(cfg["MCP_PROXY_COMMAND"]), shlex.split(proxy))
+        self.assertNotIn("--mcp-proxy-command", cli.connector_argv(cfg, str(self.work), 7), "no token file: no tools")
+        argv = cli.connector_argv(dict(cfg, TOKEN_ENV_FILE="/a/agent.env", AGENT_ID="@cx:s.space"), str(self.work), 7)
+        got = cc.build_parser().parse_args(argv[argv.index("--work"):])
+        self.assertEqual((got.token_env_file, got.agent_id, shlex.split(got.mcp_proxy_command)),
+                         ("/a/agent.env", "@cx:s.space", shlex.split(proxy)))
+        # A repair reinstall from the record keeps it; a conf written before the option stays valid, with no tools.
+        rc, out, err = self.install_with(runner, False)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(cm.read_config(cli.config_path())["MCP_PROXY_COMMAND"], cfg["MCP_PROXY_COMMAND"])
+        self.assertIn(("MCP_PROXY_COMMAND", "mcp_proxy_command", str), cli.RECORDED)
+        old = {k: v for k, v in cfg.items() if k != "MCP_PROXY_COMMAND"}
+        self.assertNotIn("--mcp-proxy-command", cli.connector_argv(dict(old, TOKEN_ENV_FILE="/a/agent.env"),
+                                                                   str(self.work), 7))
+        self.assertIsNone(cc.build_parser().parse_args(["--work", "w"]).mcp_proxy_command)
 
     def test_install_refuses_an_old_codex_before_writing_anything(self):
         (self.home / "codex-version").write_text("0.157.0")
@@ -593,7 +694,8 @@ class Run(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(seen["argv"], [sys.executable, "-m", "ag2_sparrow.adapters.codex.codex_connector", "--work",
                                         str(self.work), "--held", "--root-fd", str(seen["pass_fds"][0]), "--codex",
-                                        str(self.codex), "--server", "stdio", "--sandbox", "read-only"])
+                                        str(self.codex), "--server", "stdio", "--sandbox", "read-only", "--media-root",
+                                        str(cli.cb.bridge_state(cm.read_config(cli.config_path())) / "remote-media")])
         self.assertEqual(len(seen["pass_fds"]), 1, "the held root's descriptor, and only it, reaches the connector")
         for arg in FORBIDDEN_ARGS:
             self.assertNotIn(arg, seen["argv"], arg)
@@ -957,7 +1059,7 @@ class VerifyUninstall(Base):
         self.assertEqual(set(self.checks(out)), {"config", "codex", "login", "inbox", "results", "relay token", "supervisor"})
         self.assertEqual(set(self.checks(out).values()), {"PASS"})
         self.assertIn("INFO sandbox: read-only", out)
-        self.assertIn("INFO non-owner: refused unless", out)
+        self.assertIn("INFO non-owner: served read-only, ephemeral, in an empty temp dir (the default", out)
         self.assertIn(f"INFO job: {L.service_name} active", out)
         self.assertIn(f"INFO session: {self.work} held by launcher pid {runner.pid()}, no live connector attached "
                       "(manager active/running)", out)
@@ -1004,7 +1106,7 @@ class VerifyUninstall(Base):
             rc, out, err = self.main("uninstall")
         self.assertEqual(rc, 0, err)
         self.assertFalse(unit.exists() or cli.config_path().exists())
-        self.assertIn(f"kept: {self.relay} (Sparrow's token) and the Codex login (CODEX_HOME) and the work root with state/threads", out)
+        self.assertIn(f"kept: {self.relay} (Sparrow's token) and the Codex login (CODEX_HOME) and the work root with state/thread, the shared thread's id", out)
         self.assertEqual(self.relay.read_text(), f"REMOTE_TASK_TOKEN={TOKEN}\n")
         self.assertTrue(self.codex_home.is_dir() and (self.work / "tasks").is_dir())
         self.assertEqual(task_io.lock_held(str(self.work)), "free")
@@ -1184,6 +1286,7 @@ class ConnectCode(UndoSeams, Base):
         spies = {name: mock.patch.object(mod, name, wraps=getattr(mod, name)) for mod, name in
                  ((cm, "_post_json"), (cm, "redeem_code"), (cm, "operation_lock"), (cm, "agent_lock"),
                   (cb, "redeem_into_seat"), (cli, "connect_preflight"))}
+        gc.collect()    # an earlier test's leaked pipes warn when collected: not into the stderr asserted below
         with mock.patch.object(sm, "_run", side_effect=fake), mock.patch.object(cm, "is_macos", return_value=False), \
                 mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
                 contextlib.ExitStack() as stack, \
@@ -1822,6 +1925,41 @@ class ConnectCode(UndoSeams, Base):
                 unhold(p)
         self.assertEqual(len(late), 1)
 
+    def test_the_collaborator_opt_out_survives_repair_and_reinstall_until_turned_back_on(self):
+        seed_seat(cb.bridge_home(self.root), BEARER)
+        seat, fake = ("--token-env-file", cb.seat_file(self.root), "--codex-home", str(self.codex_home)), self.fake()
+
+        def recorded(*argv):
+            rc, out, err = self._main_with(fake, "install", *argv)
+            self.assertEqual(rc, 0, out + err)
+            cfg = cm.read_config(cli.config_path(LA))
+            flagged = "--no-allow-collaborator" in cli.connector_argv(cfg, str(self.root), 7)
+            self.assertEqual(flagged, cfg["ALLOW_COLLABORATOR"] == "0")
+            return cfg["ALLOW_COLLABORATOR"]
+        self.assertEqual(recorded(*seat), "1", "shared by default")
+        self.assertEqual(recorded(*seat, "--no-allow-collaborator"), "0")
+        # The desktop's move after an update (install --agent [--replace-install]), and a reinstall with the
+        # agent's own token, as its setup and a printed repair line run it: neither names the flag.
+        self.assertEqual(recorded("--agent", AGENT, "--replace-install"), "0", "the selector repair keeps it")
+        self.assertEqual(recorded(*seat), "0", "a full reinstall keeps it")
+        self.assertEqual(recorded(*seat, "--allow-collaborator"), "1", "only the explicit flag turns it back on")
+        self.assertEqual(recorded("--agent", AGENT), "1")
+
+    def test_install_help_lists_the_collaborator_flags(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["install", "--help"])
+        for flag in ("--allow-collaborator", "--no-allow-collaborator"):
+            self.assertIn(flag, out.getvalue())
+        self.assertEqual(cb.session_flags(argparse.Namespace(parser=self.parsed_install(), collaborator="0")),
+                         ["--no-allow-collaborator"], "a repair line carries the one flag set, with no value")
+
+    def parsed_install(self):
+        with mock.patch.object(cli, "install", side_effect=lambda a: got.append(a.parser) or 0):
+            got = []
+            cli.main(["install", "--work", str(self.root)])
+        return got[0]
+
     def test_a_failed_install_after_the_seat_says_the_seat_recovers_the_spent_code(self):
         a = self.home / "agent-a"
         a.mkdir()
@@ -1991,7 +2129,7 @@ class ConnectCode(UndoSeams, Base):
         p = subprocess.Popen([sys.executable, "-c", AGENT_LOCK_HOLDER % (str(PKG), str(self.root))],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.assertEqual(p.stdout.readline().strip(), "held")
-        self.addCleanup(lambda: unhold(p) if p.poll() is None else None)
+        self.addCleanup(lambda: unhold(p) if p.poll() is None else close_pipes(p))
         return p
 
     def test_both_adapters_resolve_one_lock_for_one_agent(self):
