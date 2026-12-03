@@ -220,21 +220,22 @@ class Pool(unittest.TestCase):
     # The fake pane's id, process, cursor and history size: the same whatever it draws.
     SCREEN = ["4242", "0", "7", "0"]
 
-    def drawn_on(self, name, search):
-        """tmux's `#{C/r:…}`: the first screen line the pattern matches (1-based), 0 for none."""
+    def drawn_on(self, name, search, nocase=""):
+        """tmux's `#{C/r:…}` (`ri`: any case): the first screen line the pattern matches (1-based), 0 for none."""
         lines = sup.plain_text(self.panes.get(name, "")).splitlines()
-        return next((i for i, ln in enumerate(lines, 1) if re.search(search, ln)), 0)
+        return next((i for i, ln in enumerate(lines, 1) if re.search(search, ln, re.I if nocase else 0)), 0)
 
     def screen(self, name, fmt=""):
-        return [f"%{name}", *self.SCREEN, *(str(self.drawn_on(name, r)) for r in re.findall(r"#\{C/r:(.*?)\}", fmt))]
+        return [f"%{name}", *self.SCREEN,
+                *(str(self.drawn_on(name, r, i)) for i, r in re.findall(r"#\{C/r(i?):(.*?)\}", fmt))]
 
     def fence_holds(self, name, fence):
         """The server's reading of the fence: every metadata term and every menu-row term as it is now."""
-        rows = re.findall(r"#\{==:#\{C/r:(.*?)\},(\d+)\}", fence)
+        rows = re.findall(r"#\{==:#\{C/r(i?):(.*?)\},(\d+)\}", fence)
         meta = dict(re.findall(r"#\{==:#\{(\w+)\},(\d+)\}", fence))
         self.fences.append((meta, rows))
         return meta == dict(zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), self.SCREEN)) and \
-            all(self.drawn_on(name, r) == int(at) for r, at in rows)
+            all(self.drawn_on(name, r, i) == int(at) for i, r, at in rows)
 
     def spawn(self, workspace, repo, **kw):
         w = next(w for w in self.WORKERS if "s-" + w[:4] == kw.get("resume"))
@@ -1201,6 +1202,25 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "menu")
         self.assertEqual((self.escapes, pam.continued_for(self.ws, W1)), ([], {}))
 
+    def test_a_menu_whose_heading_or_working_state_changed_before_dispatch_gets_no_key(self):
+        # The numbered choices stay drawn where they were; only what surrounds them changes.
+        heading = MENU.replace("What do you want to do?", "Allow this command to run?")
+        hint = MENU.replace("Enter to confirm · Esc to cancel", "Enter to confirm · Esc to go back")
+        working = MENU + "\n✳ Thinking… (2s · Esc to interrupt)\n"
+        self.assertEqual(pam.menu_context(MENU), ["❯ /rate-limit-options", "What do you want to do?",
+                                                  "Enter to confirm · Esc to cancel"])
+        self.assertEqual(pam.menu_context(IDLE), [])
+        for name, after in (("heading", heading), ("key hint", hint), ("turn in flight", working)):
+            with self.subTest(case=name):
+                self.setUp()
+                self.assertNotEqual(after, MENU)
+                self.assertEqual(pam.menu_rows(after), pam.menu_rows(MENU), "the choices are as they were")
+                self.panes[self.session(W1)] = MENU
+                self.sign_in("B")
+                self.before_keys = lambda: self.panes.__setitem__(self.session(W1), after)
+                self.assertEqual(self.go()["result"], "menu")
+                self.assertEqual((self.escapes, self.typed, pam.continued_for(self.ws, W1)), ([], [], {}))
+
     def test_a_screen_redrawn_between_the_read_and_the_fence_is_never_dispatched(self):
         self.panes[self.session(W1)] = MENU
         self.sign_in("B")
@@ -1422,6 +1442,17 @@ class RealMenuFence(unittest.TestCase):
         self.wait(lambda: (self.dir / "bytes").read_bytes() == b"\x1b")
 
     def test_a_screen_redrawn_in_place_with_the_same_metadata_gets_no_key(self):
+        self.redrawn_before_the_send("ask again")
+
+    def test_a_heading_redrawn_over_the_same_choices_gets_no_key(self):
+        (self.dir / "other").write_text(MENU.replace("What do you want to do?", "Allow this command to run?"))
+        self.redrawn_before_the_send("Allow this command")
+
+    def test_a_turn_in_flight_drawn_beside_the_same_choices_gets_no_key(self):
+        (self.dir / "other").write_text(MENU + "\n(2s · Esc to interrupt)\n")
+        self.redrawn_before_the_send("to interrupt")
+
+    def redrawn_before_the_send(self, shows):
         seen = []
 
         def runner(argv, **kw):
@@ -1429,7 +1460,7 @@ class RealMenuFence(unittest.TestCase):
                 seen.append(pam._screen(self.sock, "w", subprocess.run))
                 (self.dir / "swap").touch()
                 self.wait((self.dir / "swapped").exists)
-                self.wait(lambda: "ask again" in pam.capture(self.sock, "w", subprocess.run))
+                self.wait(lambda: shows in pam.capture(self.sock, "w", subprocess.run))
                 seen.append(pam._screen(self.sock, "w", subprocess.run))
             return subprocess.run(argv, **kw)
         self.assertEqual(pam.send_menu_escape(self.sock, "w", runner), "not-sent")

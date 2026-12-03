@@ -181,6 +181,8 @@ ESCAPED, ESCAPE_UNKNOWN = "escaped", "escape-unknown"
 _SCREEN = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{history_size}"
 _MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
 _MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
+# tmux's search for the CLI's turn-in-flight line (cli_wedge.WORKING) anywhere on the screen.
+_WORKING_ROW = "#{C/ri:esc to interrupt}"
 
 
 def _row_search(row: str) -> str:
@@ -191,47 +193,70 @@ def _row_search(row: str) -> str:
     return "#{C/r:^%s *$}" % body
 
 
-def menu_rows(text: str) -> list:
-    """The live menu's own rows on a capture: its last run of numbered rows, the caret on one;
-    [] when there is no such run of two or more."""
-    lines = sup.plain_text(text or "").splitlines()
+def _menu_span(lines: list):
+    """(first, last) index of the live menu's rows in `lines`, None when there is no such menu."""
     end = max((i for i, ln in enumerate(lines) if _MENU_ROW.match(ln)), default=None)
     if end is None:
-        return []
+        return None
     start = end
     while start > 0 and _MENU_ROW.match(lines[start - 1]):
         start -= 1
     rows = lines[start:end + 1]
-    return rows if len(rows) > 1 and any(_MENU_CARET.match(r) for r in rows) else []
+    return (start, end) if len(rows) > 1 and any(_MENU_CARET.match(r) for r in rows) else None
 
 
-def _screen(socket, session: str, runner, rows=()) -> list:
-    """The pane's id, process, cursor and history size, then the screen line each of `rows` is drawn
-    on (0: not there), as tmux reads them; [] when unread."""
+def menu_rows(text: str) -> list:
+    """The live menu's own rows on a capture: its last run of numbered rows, the caret on one;
+    [] when there is no such run of two or more."""
+    lines = sup.plain_text(text or "").splitlines()
+    span = _menu_span(lines)
+    return lines[span[0]:span[1] + 1] if span else []
+
+
+def menu_context(text: str) -> list:
+    """The lines drawn against the live menu, above and below it up to a blank one: its heading and
+    its key hint. [] when there is no live menu."""
+    lines = sup.plain_text(text or "").splitlines()
+    span = _menu_span(lines)
+    if not span:
+        return []
+    first, last = span
+    while first > 0 and lines[first - 1].strip():
+        first -= 1
+    while last + 1 < len(lines) and lines[last + 1].strip():
+        last += 1
+    return lines[first:span[0]] + lines[span[1] + 1:last + 1]
+
+
+def _screen(socket, session: str, runner, searches=()) -> list:
+    """The pane's id, process, cursor and history size, then the screen line each of `searches` (tmux
+    `#{C…}` terms) first matches (0: none), as tmux reads them; [] when unread."""
     try:
         done = runner(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0",
-                       " ".join([_SCREEN, *map(_row_search, rows)])], capture_output=True, text=True, timeout=10)
+                       " ".join([_SCREEN, *searches])], capture_output=True, text=True, timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
     parts = (done.stdout or "").split() if done.returncode == 0 else []
-    return parts if len(parts) == 5 + len(rows) and parts[0].startswith("%") and \
+    return parts if len(parts) == 5 + len(searches) and parts[0].startswith("%") and \
         all(x.isdigit() for x in parts[1:]) else []
 
 
 def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
     """One Escape (cancel: no option chosen) to a pane read on the usage-limit menu just before the send.
-    It goes through the fenced key sender, and the tmux server sends it only while each row of that menu
-    is still drawn on its line and the pane's process, cursor and history size are as read, checked in
-    the same server command as the key. "sent", "not-sent" (no key left this computer) or "unknown"."""
+    It goes through the fenced key sender, and the tmux server sends it only while each row of that menu,
+    its heading and its key hint are still drawn on their lines, no turn-in-flight line is drawn, and the
+    pane's process, cursor and history size are as read, checked in the same server command as the key.
+    "sent", "not-sent" (no key left this computer) or "unknown"."""
     import tmux_pane_keys
     text = capture(socket, session, runner)
     rows = menu_rows(text) if stopped_at_limit(text) == "menu" else []
-    seen = _screen(socket, session, runner, rows) if rows else []
-    if not seen or "0" in seen[5:]:
+    searches = [*map(_row_search, rows + menu_context(text)), _WORKING_ROW]
+    seen = _screen(socket, session, runner, searches) if rows else []
+    if not seen or "0" in seen[5:5 + len(rows)] or seen[-1] != "0":
         return "not-sent"
     pane = seen[0]
     terms = ["#{==:#{%s},%s}" % pair for pair in zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), seen[1:5])]
-    terms += ["#{==:%s,%s}" % (_row_search(row), at) for row, at in zip(rows, seen[5:])]
+    terms += ["#{==:%s,%s}" % pair for pair in zip(searches, seen[5:])]
     fence = terms[-1]
     for term in reversed(terms[:-1]):
         fence = "#{&&:%s,%s}" % (term, fence)
