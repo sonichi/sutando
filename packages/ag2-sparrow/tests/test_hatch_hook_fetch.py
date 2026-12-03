@@ -928,7 +928,7 @@ class Budget(unittest.TestCase):
         fetched = []
         real_download = m._download_bytes
         m._download_bytes = lambda *a, **k: fetched.append(a[0]) or real_download(*a, **k)
-        media = f"[{m.MEDIA_MARKER_TAG}:{url}/v1/media/example.org/abc123]"
+        media = f"[{m.MEDIA_MARKER_TAG}:{url}/v1/media/example.org/abc123 name=photo.png]"
         relay = FakeRelay([dict(served(), task=f"look {media}")])
         m._req = relay
         with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
@@ -940,9 +940,34 @@ class Budget(unittest.TestCase):
         self.assertTrue(task.is_file(), "written with its marker left, never dropped")
         self.assertIn(media, task.read_text())
         self.assertEqual(len(fetched), 1, "the download was really tried, against the hung relay")
+        line = next(ln for ln in task.read_text().splitlines() if ln.startswith("task:"))
+        self.assertIn(media, line)
+        self.assertIn("Note: an attachment (photo.png) couldn't be downloaded in time; ask the sender to "
+                      "resend it if you need it.", line, "in the task text the worker reads")
         self.assertEqual([b["id"] for b in relay.posts("/ack")], [TID])
         m._serve_once(4)
         self.assertEqual(len(relay.posts("/ack")), 1, "acked, so the broker does not serve it again")
+
+    def test_the_cut_attachment_note(self):
+        m = load_bridge(self.base)
+        self.assertEqual(m._cut_media_note(""), "Note: an attachment couldn't be downloaded in time; "
+                                                "ask the sender to resend it if you need it.")
+        marker = f"[{m.MEDIA_MARKER_TAG}:https://gw.example/relay/v1/media/example.org/abc123]"
+
+        def slow(*a, **k):
+            raise TimeoutError("read timed out")
+        with mock.patch.object(m, "_download_bytes", slow):
+            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}",
+                             "a long-running bridge's failed fetch adds nothing")
+            m._PASS.update(media_deadline=time.monotonic() + 5)
+            self.addCleanup(m._PASS.update, media_deadline=None)
+            out = m._maybe_fetch_media(f"look {marker}")
+        self.assertTrue(out.startswith(f"look {marker}"))
+        self.assertTrue(out.endswith(m._cut_media_note("")))
+        with mock.patch.object(m, "_download_bytes",
+                               side_effect=urllib.error.URLError(ConnectionRefusedError(61, "refused"))):
+            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}",
+                             "only a cut-off download gets the note")
 
     def test_a_timed_out_poll_keeps_the_last_good_poll_and_an_answer_advances_it(self):
         m = load_bridge(self.base)

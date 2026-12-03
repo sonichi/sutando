@@ -6421,6 +6421,21 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
     return data
 
 
+# Attachments a one-pass bridge's deadline cut off while it resolved a task's markers (their names).
+_PASS_CUT_MEDIA: list = []
+
+
+def _is_timeout(e: BaseException) -> bool:
+    reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else e
+    return isinstance(reason, (TimeoutError, socket.timeout))
+
+
+def _cut_media_note(name: str) -> str:
+    """What the worker reads beside the task when a pass ran out of time for an attachment."""
+    what = f"an attachment ({_one_line(name)[:120]})" if name.strip() else "an attachment"
+    return f"Note: {what} couldn't be downloaded in time; ask the sender to resend it if you need it."
+
+
 def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     """Download the attachment one marker's inner text names; (label, local path,
     AttachmentRef) on success, None on any failure (the caller leaves the marker)."""
@@ -6453,6 +6468,8 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
         data = _download_bytes(url, headers, MAX_MEDIA_BYTES)
     except Exception as e:  # noqa: BLE001 — drop-in safe
         _log(f"media fetch failed ({diagnostics.describe(e)}) — leaving marker as-is")
+        if _PASS["media_deadline"] is not None and _is_timeout(e):
+            _PASS_CUT_MEDIA.append(name)
         return None
     try:
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -6517,6 +6534,7 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
 
     own_refs: list = []
     replied_refs: list = []
+    del _PASS_CUT_MEDIA[:]
     tail = resolve(body[tail_at:], False, own_refs)    # the message's own first
     head = body[:tail_at]
     if reply is not None:
@@ -6527,6 +6545,10 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             head = body[:start] + json.dumps(record, ensure_ascii=False) + body[end:tail_at]
     if _refs_out is not None:
         _refs_out.extend(own_refs + replied_refs)
+    if _PASS_CUT_MEDIA:
+        # In the message text, where the worker reads it; each marker stays as it was.
+        tail += "".join("\n\n" + _cut_media_note(n) for n in _PASS_CUT_MEDIA)
+        del _PASS_CUT_MEDIA[:]
     return head + tail
 
 
