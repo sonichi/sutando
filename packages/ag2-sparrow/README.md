@@ -885,8 +885,10 @@ the pass quietly. The hook script itself does not change.
 A bridge counts as serving only while its own status file shows a successful poll in the last
 90 s. The pass takes the same poller and identity locks a bridge takes and stands down (exit 75)
 when one is held; a bridge that starts while a pass runs waits up to 15 s for it instead of
-standing down. A live lock holder with no recent good poll is left alone (the hook does not
-preempt a lock whose holder may be mid-poll); the keepawake still owns restarting it. Any engine
+standing down. The hook never takes a live holder's lock; the keepawake stops a holder with no
+successful poll for 600 s (`listener=wedged`), proves it gone, and then the hook takes over. A
+gateway that refuses the relay token is reported as `token-rejected` (keepalive line, status and
+health row) and is not retried, by keepawake or hook, until the token file changes (or hourly). Any engine
 behind the Hatch hook sees the same task files and the same `reply` command; only how often
 tasks arrive changes. `REMOTE_TASK_ONCE_S` on a bridge outside Hatch runs that one pass the same way.
 
