@@ -869,6 +869,27 @@ upgraded. A changed hook definition is not applied: the hook wakes the agent onc
 with install's `REQUIRED hook:` line. `AUTO_UPGRADE=0` in the install config turns
 self-upgrade off; install keeps it.
 
+### Hook-driven fetch (prototype, off by default)
+
+Hatch reaps every process a tool run started some minutes after the run ends, the Sparrow the
+keepawake starts included, so between keepawake runs no listener is up and a message waits up to
+15 minutes. `ag2-sparrow-hatch install --hook-fetch` writes `HOOK_FETCH=1` to the install config
+(`--no-hook-fetch` writes `0`; without either, install keeps what the config says). Then each hook
+run, before it lists the task dir, starts one bounded Sparrow pass when no Sparrow is serving:
+`ag2-sparrow` with `REMOTE_TASK_ONCE_S=5` and the keepawake's own environment polls the relay once,
+writes and acks what is served exactly as the long-running bridge does, drains outbound once
+(replies queued by `reply` included), and exits. The pass is killed at 8 s, inside the 12 s the
+hook gives that step and the hook's 30 s `script_timeout_secs`; a relay that is slow or down ends
+the pass quietly. The hook script itself does not change.
+
+A bridge counts as serving only while its own status file shows a successful poll in the last
+90 s. The pass takes the same poller and identity locks a bridge takes and stands down (exit 75)
+when one is held; a bridge that starts while a pass runs waits up to 15 s for it instead of
+standing down. A live lock holder with no recent good poll is left alone (the hook does not
+preempt a lock whose holder may be mid-poll); the keepawake still owns restarting it. Any engine
+behind the Hatch hook sees the same task files and the same `reply` command; only how often
+tasks arrive changes. `REMOTE_TASK_ONCE_S` on a bridge outside Hatch runs that one pass the same way.
+
 ### Not from the single-file downloads
 
 Install the adapter with pip: the zipapp and the Linux binary

@@ -369,6 +369,7 @@ from .send_allowlist import is_path_sendable
 from .workspace_lock import acquire as _ws_acquire, heartbeat as _ws_heartbeat, release as _ws_release
 from .workspace_lock import DEFAULT_STALE_SECONDS as _WS_STALE_SECONDS
 from .workspace_lock import retain as _ws_retain
+from . import workspace_lock
 from . import identity_lock
 from .workspace_lock import _host_label as _stable_host_label
 from .workspace_lock import proc_start as _ws_proc_start
@@ -2581,6 +2582,35 @@ def wake_outbound() -> None:
     _OUTBOUND_WAKE.set()
 
 
+def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> None:
+    """One outbound pass: results, proactive, HITL projection, pending acks; each isolated."""
+    # tuple(): kept distinct from the drain's test anchor — redundant once
+    # the anchor is line-bounded, load-bearing until then.
+    for tid in tuple(inflight):
+        rfile = RESULTS_DIR / f"{tid}.txt"
+        if tid not in first_seen and rfile.exists():
+            first_seen[tid] = time.monotonic()
+    try:
+        _post_ready_results(inflight)
+    except Exception as e:  # noqa: BLE001 — failure isolation per cycle
+        _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
+    try:
+        _post_proactive()
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: proactive drain error (isolated): {diagnostics.describe(e)}")
+    try:
+        _project_hitl(log=_log)
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: hitl projection error (isolated): {diagnostics.describe(e)}")
+    try:
+        _retry_pending_acks(inflight)
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
+    for tid in [t for t in first_seen if t not in inflight]:
+        ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
+        _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
+
+
 def _outbound_worker(inflight: "set[str]") -> None:
     first_seen: "dict[str, float]" = {}
     while not _OUTBOUND_STOP.is_set():
@@ -2588,31 +2618,7 @@ def _outbound_worker(inflight: "set[str]") -> None:
         _OUTBOUND_WAKE.clear()
         if _OUTBOUND_STOP.is_set():
             break                        # graceful: stop taking new items
-        # tuple(): kept distinct from the drain's test anchor — redundant once
-        # the anchor is line-bounded, load-bearing until then.
-        for tid in tuple(inflight):
-            rfile = RESULTS_DIR / f"{tid}.txt"
-            if tid not in first_seen and rfile.exists():
-                first_seen[tid] = time.monotonic()
-        try:
-            _post_ready_results(inflight)
-        except Exception as e:  # noqa: BLE001 — failure isolation per cycle
-            _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
-        try:
-            _post_proactive()
-        except Exception as e:  # noqa: BLE001
-            _log(f"outbound worker: proactive drain error (isolated): {diagnostics.describe(e)}")
-        try:
-            _project_hitl(log=_log)
-        except Exception as e:  # noqa: BLE001
-            _log(f"outbound worker: hitl projection error (isolated): {diagnostics.describe(e)}")
-        try:
-            _retry_pending_acks(inflight)
-        except Exception as e:  # noqa: BLE001
-            _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
-        for tid in [t for t in first_seen if t not in inflight]:
-            ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
-            _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
+        _outbound_cycle(inflight, first_seen)
 
 
 def _start_outbound_worker(inflight: "set[str]") -> threading.Thread:
@@ -11402,7 +11408,7 @@ def _acquire_identity() -> bool:
         return True
     try:
         verdict, name, holder = identity_lock.take(_reenroll_identity(), URL, stale_seconds=_LOCK_STALE_S,
-                                                   declares={"serving": str(_LOCK_WS)})
+                                                   declares={"serving": str(_LOCK_WS), **_hook_pass_declares()})
     except Exception as e:  # noqa: BLE001 — fail-open, as the workspace lock is
         _log(f"identity lock: acquire error ({diagnostics.describe(e)}) — proceeding without it")
         return True
@@ -11520,7 +11526,7 @@ def _lock_declares() -> dict:
     """What this drain states in its lock as it takes it: the proactive send-lock protocol it
     honours and its process start, so a reader judges the holder by its lock alone."""
     return {"send_lock": _delivery_destination.SEND_LOCK_PROTOCOL,
-            "start": agent_identity.own_start()}
+            "start": agent_identity.own_start(), **_hook_pass_declares()}
 
 
 def _acquire_singleton() -> bool:
@@ -11920,6 +11926,112 @@ def _abort_if_poll_stalled(anchor: float,
     return True
 
 
+def _once_budget(raw: "str | None") -> float:
+    """REMOTE_TASK_ONCE_S: seconds for one bounded pass instead of the loop; 0 (unset, bad) is the loop."""
+    try:
+        value = float(raw or 0)
+    except ValueError:
+        return 0.0
+    return min(value, ONCE_BUDGET_MAX_S) if math.isfinite(value) and value > 0 else 0.0
+
+
+# A host that reaps long-running processes (Hatch) runs one pass from its frequent hook instead.
+ONCE_BUDGET_MAX_S = 20.0
+ONCE_BUDGET_S = _once_budget(os.environ.get("REMOTE_TASK_ONCE_S"))
+# Kept back from the poll so the outbound drain still runs inside the budget.
+ONCE_DRAIN_RESERVE_S = 2.0
+HOOK_PASS_DECLARE = "hook_fetch"
+# How long a starting bridge waits for a hook pass to let go of the locks before standing down.
+HOOK_PASS_WAIT_S = 15.0
+
+
+def _hook_pass_declares() -> dict:
+    return {HOOK_PASS_DECLARE: True} if ONCE_BUDGET_S else {}
+
+
+def _hook_pass_holds() -> bool:
+    """A live one-pass fetch holds this workspace's poller lock or this agent's identity lock."""
+    try:
+        holders = [workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)]
+        name = identity_lock.role(_reenroll_identity(), URL)
+        if name:
+            holders.append(workspace_lock.read_holder(name, identity_lock.place()))
+    except Exception:  # noqa: BLE001 — unreadable: decided by the acquire, as before
+        return False
+    return any(h and h.get(HOOK_PASS_DECLARE) is True and workspace_lock.lease_is_live(h, _LOCK_STALE_S)
+               and not workspace_lock._holder_is_dead(h, workspace_lock._host_label())
+               for h in holders)
+
+
+def _await_hook_pass(wait_s: float = HOOK_PASS_WAIT_S) -> None:
+    """A bridge starting while a hook pass holds the locks waits for it rather than standing down."""
+    if ONCE_BUDGET_S or not _lock_on():
+        return
+    end = time.monotonic() + wait_s
+    if _hook_pass_holds():
+        _log("a hook pass holds the poller lock — waiting for it to finish")
+        while time.monotonic() < end and _hook_pass_holds():
+            time.sleep(0.25)
+
+
+def _serve_once(budget_s: float) -> int:
+    """One bounded pass, for a host hook that runs every few seconds where no long-running bridge
+    survives: poll once, write and ack what is served, drain outbound once. The caller holds both
+    locks; startup sweeps, the event channel, cards and watchers stay with a long-running bridge."""
+    deadline = time.monotonic() + budget_s
+    _lane_identity()                       # reply reads the drain's lane while this pass runs
+    atexit.register(_retract_own_lane)
+    inflight: set[str] = _load_inflight()
+    if _ATTEMPTS is not None and not _ATTEMPTS.take_ownership():
+        _log("attempt ledger: ownership not taken — no attempt is recorded, served or settled until it is")
+    rc = 0
+    try:
+        _advance_held_tasks(inflight)
+        left = deadline - time.monotonic() - ONCE_DRAIN_RESERVE_S
+        if left >= 1:
+            try:
+                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_POLL_PROOF}",
+                            timeout=POLL_READ_TIMEOUT_S, deadline=time.monotonic() + left)
+            except (TimeoutError, socket.timeout):
+                # Read timeout: the relay took the request and is holding it, so nothing was served.
+                resp = {"tasks": []}
+            _emit_gateway_status(True, poll_ok_ts=time.time())
+            tasks, fates = _receive_round(_poll_task_list(resp))
+            dropped: list = []
+            # The round's ack budget ends at the pass's deadline; what it cannot cover stays on the ledger.
+            received_at = deadline - ACK_RETRY_BUDGET_S
+            for task in tasks:
+                if task.get("ack_first") is True:
+                    _isolated(task, _take_ack_first, task, inflight, fates, dropped, fates=fates)
+            _take_served_round(tasks, inflight, [], fates, dropped, received_at)
+            _retry_dropped_acks(dropped, received_at, fates)
+            _settle_round(fates)
+    except urllib.error.HTTPError as e:
+        rc = 1
+        _log(f"hook pass: poll HTTP {e.code}")
+        _emit_gateway_status(False, error=f"HTTP {e.code}")
+    except (_PollAnomaly, *_NETWORK_ERRORS) as e:
+        rc = 1
+        _log(f"hook pass: poll failed ({diagnostics.describe(e)})")
+        _emit_gateway_status(False, error=f"network: {diagnostics.describe(e)}")
+    except Exception as e:  # noqa: BLE001 — the next pass starts clean
+        rc = 1
+        _log(f"hook pass: unexpected: {diagnostics.describe(e)}")
+    _outbound_once(inflight, deadline)
+    _save_inflight(inflight)
+    return rc
+
+
+def _outbound_once(inflight: "set[str]", deadline: float) -> None:
+    """One outbound cycle, given what is left of the budget. A send still in flight at the deadline
+    is left to the next pass: a result POST is idempotent and a proactive send parks."""
+    worker = threading.Thread(target=_outbound_cycle, args=(inflight, {}), name="outbound-once", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        _log("hook pass: outbound still sending at the deadline — the next pass resumes it")
+
+
 def main() -> int | None:
     """Serve until the process must end; a returned code is one a supervisor should restart on."""
     # This process holds the gateway URL: nothing uncaught, in any thread, prints it raw.
@@ -11952,10 +12064,13 @@ def main() -> int | None:
         sys.exit("FATAL: no gateway URL — set REMOTE_TASK_URL, or use the combined "
                  f"'https://<gateway>|<secret>' onboarding token{_hint}.")
     _resolve_host_label()
+    _await_hook_pass()
     if not _acquire_singleton() or not _acquire_identity():
         # A live bridge already polls this workspace, or polls as this agent from another: stand
         # down. 75 tells a supervising wrapper not to relaunch; a plain exit would loop it.
         sys.exit(STAND_DOWN_EXIT_CODE)
+    if ONCE_BUDGET_S:
+        return _serve_once(ONCE_BUDGET_S) or None
     # Heartbeat first: the settle can wait on the connections record lock past the stale window.
     _start_lock_heartbeat()
     card_input.sweep(_STATE)        # a card value a crash or a stop left behind goes at start, too

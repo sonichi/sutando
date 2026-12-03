@@ -260,10 +260,9 @@ def uninstall_tasks(cfg: dict) -> int:
     return rc
 
 
-def _spawn_sparrow(cfg: dict) -> "tuple[bool, str]":
-    exe = _cli._find_console_script(_cli.SPARROW_COMMAND)
-    if not exe:
-        return False, f"{_cli.SPARROW_COMMAND} not found beside {sys.executable} or on PATH"
+def sparrow_environ(cfg: dict) -> dict:
+    """The environment a Sparrow started for this install runs with: its pinned identity, the
+    device credential file, its dirs and instance."""
     mxid = _cli.saved_mxid(cfg.get("AGENT_MXID"))
     if not mxid:
         print(_cli.NO_SAVED_MXID, file=sys.stderr)
@@ -276,6 +275,14 @@ def _spawn_sparrow(cfg: dict) -> "tuple[bool, str]":
             env[var] = cfg[key]
     if _instance(cfg):
         env["GATEWAY_INSTANCE"] = _instance(cfg)
+    return env
+
+
+def _spawn_sparrow(cfg: dict) -> "tuple[bool, str]":
+    exe = _cli._find_console_script(_cli.SPARROW_COMMAND)
+    if not exe:
+        return False, f"{_cli.SPARROW_COMMAND} not found beside {sys.executable} or on PATH"
+    env = sparrow_environ(cfg)
     out = _state_dir(cfg) / "hatch-keepalive-sparrow.log"
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
