@@ -438,11 +438,11 @@ def test_a_refused_ack_never_stops_an_intake_gated_task_being_written():
 
 def test_intake_gated_tasks_are_all_written_before_their_acks():
     """Gated tasks are written one after another and acked together afterwards, so a slow ack
-    never holds a later gated task out of the queue."""
+    never holds a later gated task out of the queue (judged by order, not wall clock)."""
     import time
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
-        written, posts = {}, []
+        written, posts, started = {}, [], []
 
         def take(task, inflight, pending_ack, fates=None, deferred=None):
             deferred.append(task)
@@ -450,6 +450,7 @@ def test_intake_gated_tasks_are_all_written_before_their_acks():
 
         def slow_ack(method, path, body=None, **k):
             posts.append(body["id"])
+            started.append(time.monotonic())
             time.sleep(0.3)
             return {"ok": True}
 
@@ -464,7 +465,7 @@ def test_intake_gated_tasks_are_all_written_before_their_acks():
         batch = [_served(f"task-k{n}") for n in (1, 2, 3, 4)]
         fates = {m._served_key(t): None for t in batch}
         m._take_served_round(batch, set(), [], fates, [])
-        assert written["task-k4"] - written["task-k1"] < 0.2, written
+        assert max(written.values()) <= started[0], (written, started)
         assert posts == ["task-k1", "task-k2", "task-k3", "task-k4"], posts
         assert set(fates.values()) == {"acked"}, fates
         print("PASS test_intake_gated_tasks_are_all_written_before_their_acks")
@@ -551,7 +552,8 @@ def test_an_ack_answered_with_a_non_json_200_never_stops_the_batch():
 
 def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
     """Twelve tasks with no media, each ack taking 0.4 s: every task reaches the local queue
-    before the first ack is posted, all on the calling thread, and nothing posts after the round."""
+    before the first ack is posted, all on the calling thread, and nothing posts after the round.
+    Judged by order, not wall-clock bounds a loaded runner can overrun."""
     import threading
     import time
     with tempfile.TemporaryDirectory() as d:
@@ -561,7 +563,7 @@ def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
         caller = threading.get_ident()
 
         def slow_ack(method, path, body=None, **k):
-            posts.append((body["id"], threading.get_ident()))
+            posts.append((body["id"], threading.get_ident(), time.monotonic() - t0))
             time.sleep(0.4)
             return {"ok": True}
 
@@ -578,8 +580,8 @@ def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
         m._take_served_round(batch, set(), [], fates, [])
         after = len(posts)
         time.sleep(0.5)
-        assert written["task-s12"] < 0.2, written
-        assert {ident for _tid, ident in posts} == {caller}, "acks and fates stay on the poll thread"
+        assert max(written.values()) <= posts[0][2], (written, posts[0])
+        assert {ident for _tid, ident, _at in posts} == {caller}, "acks and fates stay on the poll thread"
         assert len(posts) == after == 12, posts
         assert set(fates.values()) == {"acked"}, fates
         print("PASS test_slow_acks_do_not_hold_later_tasks_out_of_the_queue")
