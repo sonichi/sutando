@@ -101,7 +101,7 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   `.claude.json` names that has no saved copy yet. It never overwrites a saved copy: a late refresh
   write-back of the previous account, a refresh that rotated the token (Claude Code stores the refresh
   token a refresh answers with) and a sign-in made elsewhere look the same, and no non-secret fact tells
-  them apart. The card then says "The sign-in in use isn't saved: …" and offers **Replace saved
+  them apart. The card then says "This sign-in isn't saved yet. …" and offers **Replace saved
   sign-in** with a confirm ("Keep this as the saved sign-in for <label>? I can't tell whose it is: choose
   this only if you signed in to <label> again or it was refreshed, not if you just switched away from
   another account."). The tap acts only

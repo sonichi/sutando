@@ -260,10 +260,8 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
     return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
 
 
-def unsaved_note(label: str) -> str:
-    return (f"The sign-in in use isn't saved: it is new to me, so I can't tell it is {label}'s and kept "
-            f"{label}'s saved copy as it was. Switching away leaves it unsaved. If you signed in to {label} "
-            "again yourself, or it was refreshed, tap \"Replace saved sign-in\" to keep it.")
+def unsaved_note() -> str:
+    return "This sign-in isn't saved yet. Tap \"Replace saved sign-in\" to keep it; otherwise switching away loses it."
 
 
 def save_current(ws: Path, cdir: Optional[Path]) -> dict:
@@ -287,7 +285,7 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
         return out
     out["current"] = got["current"]
     if not got["kept"] and got["current"] in _index(ws):
-        out.update(note=" ".join(w for w in (out["note"], unsaved_note(got["label"])) if w), replace=got["current"],
+        out.update(note=" ".join(w for w in (out["note"], unsaved_note()) if w), replace=got["current"],
                    seen=got["fp"])
     return out
 

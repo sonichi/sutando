@@ -2557,7 +2557,7 @@ class SelfRunClaudeProof(SelfRunBase):
         for days in (0, 1):                                                # however long it stays
             with mock.patch.object(self.sg.time, "time", return_value=time.time() + 601 + days * 86400):
                 card = self.card()
-            self.assertIn("The sign-in in use isn't saved", card["text"])
+            self.assertIn("This sign-in isn't saved yet", card["text"])
             self.assertEqual(self.saved_token(self.ka), SECRET_A)
         self.assertIn(acc.REPLACE_WORDS, [b["label"] for b in card["buttons"]])
         rc, out = self.use("Use bob@work.io", "$t2")                       # switching away is never refused
@@ -2599,7 +2599,7 @@ class SelfRunClaudeProof(SelfRunBase):
         fresh = dict(OAUTH_B, accessToken=SECRET_B + "-new", refreshToken=SECRET_B + "-new-r")
         self.put_token(fresh)                                              # /login again as B
         card = self.card()
-        self.assertIn("If you signed in to bob@work.io again yourself", card["text"])
+        self.assertIn("This sign-in isn't saved yet. Tap \"Replace saved sign-in\" to keep it", card["text"])
         self.assertEqual(self.saved_token(self.kb), SECRET_B)              # never automatic
         replace = next(b for b in card["buttons"] if b["label"] == acc.REPLACE_WORDS)
         self.assertIn("choose this only if you signed in to bob@work.io again or it was refreshed", replace["confirm"])
@@ -2782,7 +2782,7 @@ class SelfRunClaudeRefresh(SelfRunBase):
         self.put_token(self.rotated(OAUTH_B, SECRET_B + "-late", 99))     # B's session writes back, later expiry
         with mock.patch.object(self.sg.time, "time", return_value=time.time() + 601):
             self.post()
-        self.assertIn("The sign-in in use isn't saved", self.fake.cards()[-1]["text"])
+        self.assertIn("This sign-in isn't saved yet", self.fake.cards()[-1]["text"])
         self.assertEqual(self.saved_token(self.ka), SECRET_A)
         self.put_token(OAUTH_A)                                           # A's own copy back in place
         self.post()
