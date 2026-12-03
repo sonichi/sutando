@@ -8,6 +8,10 @@ Run: python3 tests/image-generation-room-agent.test.py
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 import contextlib
 import importlib.util
 import io

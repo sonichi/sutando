@@ -43,7 +43,7 @@ def find_room_ops(explicit: str = "", skill_dir: Optional[Path] = None) -> Optio
     """The configured path, else the agent-room-ops skill beside this one."""
     if explicit and Path(explicit).is_file():
         return Path(explicit)
-    base = skill_dir or Path(__file__).resolve().parent.parent
+    base = skill_dir or Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
     cand = base.parent / "agent-room-ops" / "room_ops.py"
     return cand if cand.is_file() else None
 
