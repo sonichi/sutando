@@ -1463,7 +1463,13 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
             posted = _post(ws, room, body, card, f"account-card:add:{ac.send_key(room, tap, now)}", reply_to=event,
                            core=core or None, execute=execute)
             return _emit({"status": "refused", "say": str(e), **_where(posted)}, 1)
-        nonce = got["nonce"]
+        nonce, old = got["nonce"], got.get("replaced") or {}
+        if old.get("event"):
+            body, card = add_card("expired", "Replaced", claude_add.REPLACED)
+            gone = _post(ws, room, body, card, f"account-card:add-outcome:{old['nonce']}", reply_to=old["event"],
+                         core=core or None, execute=execute)
+            if gone.get("why"):
+                log(f"add: the replaced card was not updated ({gone['why']})")
         try:
             body, card = code_card(got["link"], nonce, got["seal"], t + claude_add.handoff.LOGIN_WAIT_S)
             posted = _post(ws, room, body, card, f"account-card:add:{nonce}", reply_to=event, core=core or None,
@@ -1474,6 +1480,7 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
             claude_add.end(ws, cdir, nonce, log)
             audit(ws, headers, "-", "failed", t, action="add_account")
             return _emit({"status": "failed", "say": NOT_SHOWN, "why": posted.get("why", "")}, 1)
+        claude_add.remember_card(ws, nonce, posted["event_id"])
         try:
             start_add_watch(ws, room, nonce, posted["event_id"], popen)
         except OSError as e:

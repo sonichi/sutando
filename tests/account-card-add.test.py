@@ -337,6 +337,15 @@ class Add(AddBase):
         self.assertTrue(self.gone(first["claude"]) and self.gone(first["supervisor"]), "the old sign-in is ended")
         self.assertNotEqual(self.nonce(), old_nonce)
         self.assertTrue(handoff.waiting(self.signin_dir))
+        # The old card, updated in place: no box and no buttons, saying it was replaced.
+        shown = [(c, call[1]["reply_to"]) for c, call in zip(self.fake.cards(), self.fake.calls)
+                 if c["id"] == acc.ADD_CARD_ID and call[1]["reply_to"] == old_event]
+        self.assertEqual(len(shown), 1, shown)
+        old_card = shown[0][0]
+        self.assertEqual((old_card["state"], old_card["header"]["status"]["label"], old_card["text"]),
+                         ("expired", "Replaced", claude_add.REPLACED))
+        self.assertFalse(old_card.get("buttons") or old_card.get("input"), "nothing on it to tap or type in")
+        self.assertIsNone(ac.problem(old_card))
         logins = len(self.logins())
         rc, out = self.submit(event=old_event)
         self.assertNotIn(out.get("status"), ("done", "started"), "the old card takes nothing")

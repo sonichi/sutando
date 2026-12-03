@@ -39,6 +39,7 @@ import claude_signins as signins  # noqa: E402
 HOME = ("state", "claude-add")
 LOCK = ("state", "claude-add.lock")
 NONCE_FILE = "card"
+CARD_FILE = "card.json"     # {nonce, event} of the code card shown for the sign-in waiting, for its replacement
 CODE_INPUT = "code"
 STATUS_WAIT_S = 30.0
 WATCH_GRACE_S, WATCH_POLL_S = 60.0, 2.0
@@ -64,6 +65,7 @@ NOT_SUBSCRIPTION = ("That sign-in isn't a Claude subscription (claude.ai) accoun
 IN_USE = "That's the account the core is already on, so there's nothing to add. " + NOTHING
 EXPIRED = ("The sign-in wasn't finished within 10 minutes, so I ended it. " + NOTHING
            + " Tap Add account… to start again.")
+REPLACED = "Replaced by a newer Add account. This card takes no code; use the newer one."
 ENDED = "The sign-in ended before a code arrived, so I cleaned it up. " + NOTHING + " Tap Add account… to start again."
 
 
@@ -144,8 +146,13 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
         if signins.busy(ws):
             raise Refused(SWITCHING)
         # A closed card or an abandoned sign-in page leaves no Cancel tap: the owner's newer ask wins.
+        replaced = {}
         if handoff.waiting(d):
             log("add: a sign-in still waiting was ended for a new one")
+            shown = handoff.read_json(staging.parent / CARD_FILE)
+            if shown.get("event") and shown.get("nonce") == waiting_nonce(d):
+                replaced = {"nonce": str(shown["nonce"]), "event": str(shown["event"])}
+        _forget_card(ws)
         handoff.end(d)
         _drop(ws, cdir, log)
         made = {}
@@ -176,7 +183,28 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
         except (Refused, handoff.Refused, OSError) as e:
             _drop(ws, cdir, log)
             raise e if isinstance(e, Refused) else Refused(NOT_STARTED % (str(e) or type(e).__name__))
-        return {"link": link, "nonce": made["nonce"], "seal": made["seal"]}
+        return {"link": link, "nonce": made["nonce"], "seal": made["seal"], "replaced": replaced}
+
+
+def _forget_card(ws: Path) -> None:
+    try:
+        os.unlink(str(paths(ws)[1].parent / CARD_FILE))
+    except OSError:
+        pass
+
+
+def remember_card(ws: Path, nonce: str, event: str) -> bool:
+    """Note the event of sign-in `nonce`'s code card, so a newer add can mark that card replaced; only
+    while `nonce` is still the one waiting. Whether it was noted."""
+    with _lock(ws):
+        d, staging = paths(ws)
+        if not nonce or waiting_nonce(d) != nonce:
+            return False
+        try:
+            handoff.detached_login.write_private(staging.parent / CARD_FILE, {"nonce": nonce, "event": event})
+        except OSError:
+            return False
+        return True
 
 
 def end(ws: Path, cdir: Optional[Path], nonce: str, log=lambda *a: None) -> bool:
