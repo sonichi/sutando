@@ -175,18 +175,44 @@ def continued_for(workspace, wid: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def close_limit_menu(socket, session: str, runner=subprocess.run, sleep=time.sleep) -> str:
-    """Send Escape to a pane on Claude Code's usage-limit menu (cancel: no option chosen) and read the
-    pane again: its stopped_at_limit afterwards. Escape is sent only while the menu shows, never to a
-    prompt, where a second one opens the CLI's rewind menu."""
-    import tmux_pane_keys
+# The fenced key sender's exits that mean no key was sent (sent: 0; any other exit may have sent it).
+ESCAPE_NOT_SENT = (1, 2, 75)
+ESCAPED, ESCAPE_UNKNOWN = "escaped", "escape-unknown"
+_SCREEN = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{history_size}"
+
+
+def _screen(socket, session: str, runner) -> list:
+    """The pane's id, process, cursor and history size, [] when unread: the fence's view of the screen."""
     try:
-        runner(tmux_pane_keys.argv(socket, f"={session}:0", "Escape"), capture_output=True, text=True,
-               timeout=tmux_pane_keys.TIMEOUT_S)
+        done = runner(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0", _SCREEN],
+                      capture_output=True, text=True, timeout=10)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass  # the pane read below says whether it landed
-    sleep(MENU_SETTLE_S)
-    return stopped_at_limit(capture(socket, session, runner))
+        return []
+    parts = (done.stdout or "").split() if done.returncode == 0 else []
+    return parts if len(parts) == 5 and parts[0].startswith("%") and all(x.isdigit() for x in parts[1:]) else []
+
+
+def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
+    """One Escape (cancel: no option chosen) to a pane read on the usage-limit menu just before the send.
+    It goes through the fenced key sender, sent only while the pane's process, cursor and history size
+    are as read with that menu, so a screen that moved on gets no key. "sent", "not-sent" (no key left
+    this computer: the menu went or the fence refused) or "unknown" (it may have reached the pane)."""
+    import tmux_pane_keys
+    seen = _screen(socket, session, runner)
+    if not seen or stopped_at_limit(capture(socket, session, runner)) != "menu" or \
+            _screen(socket, session, runner) != seen:
+        return "not-sent"
+    pane, pid, x, y, hist = seen
+    fence = "#{&&:#{==:#{pane_pid},%s},#{&&:#{==:#{cursor_x},%s},#{&&:#{==:#{cursor_y},%s},#{==:#{history_size},%s}}}}" \
+        % (pid, x, y, hist)
+    try:
+        done = runner(tmux_pane_keys.fence_keys_argv(socket, pane, fence, "Escape"), capture_output=True,
+                      text=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except (OSError, ValueError):
+        return "not-sent"
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    return "sent" if done.returncode == 0 else "not-sent" if done.returncode in ESCAPE_NOT_SENT else "unknown"
 
 
 def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.run, now=None,
@@ -195,7 +221,8 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
     (core_limit_hold.observe_switch), through the pool's guarded sender (refused on a typed draft; on the
     wait banner, also once the pane no longer waits on the limit). A banner alone counts only while the
     switch is `fresh`; the CLI's stopped-continue line always. The limit menu takes no typed line: while
-    the switch is `fresh` it is closed with Escape first (close_limit_menu), else left ("menu").
+    the switch is `fresh` it gets at most one Escape for the switch (send_menu_escape), and continue
+    follows only once the pane shows the limit at its prompt; else it is left ("menu").
     {"result": sent|unknown|already|menu|not-stopped|refused}: "unknown" (keys may have reached the pane)
     keeps its claim and is never typed again."""
     import core_limit_hold as clh
@@ -204,7 +231,8 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
     name = clh._seat_file(CONTINUE_FILE, wi.tmux_session_name(wid))
     with _seat_lock(workspace, name):
         record = continued_for(workspace, wid)
-        if record.get("key") == key:
+        escaped = record.get("key") == key and record.get("state") in (ESCAPED, ESCAPE_UNKNOWN)
+        if record.get("key") == key and not escaped:
             return {"result": "already", "state": record.get("state") or "sent"}
         if rem.suspension(workspace) or sup.is_paused(workspace, wid):
             return {"result": "refused", "why": "the pool is suspended or the worker is stopped"}
@@ -212,7 +240,9 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         if not socket:
             return {"result": "refused", "why": "it has no open run"}
         how = stopped_at_limit(capture(socket, session, runner))
-        if not how or (how == "limit" and not fresh):
+        if escaped and how not in ("limit", "login"):  # its one Escape is spent: never another key here
+            return {"result": "menu"} if how == "menu" else {"result": "already", "state": record["state"]}
+        if not escaped and (not how or (how == "limit" and not fresh)):
             return {"result": "not-stopped"}
         if how == "menu" and not fresh:
             return {"result": "menu"}
@@ -223,20 +253,23 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
         if how == "menu":
-            how = close_limit_menu(socket, session, runner, sleep)
-            if how == "menu":  # Escape did not land: nothing was typed, so the next pass may try again
+            sent = send_menu_escape(socket, session, runner)
+            if sent == "not-sent":  # no key left this computer: the claim goes back
                 try:
                     clh.write_status(name, before, workspace=Path(workspace))
                 except (OSError, ValueError):
                     pass
                 return {"result": "menu"}
-            if not how:  # the menu closed but the pane is not stopped at its limit: never typed into
-                try:
-                    clh.write_status(name, {**continued_for(workspace, wid), "state": "unknown"},
-                                     workspace=Path(workspace))
-                except (OSError, ValueError):
-                    pass
-                return {"result": "unknown", "why": "the usage-limit menu closed but its limit did not show"}
+            before = {**continued_for(workspace, wid), "state": ESCAPED if sent == "sent" else ESCAPE_UNKNOWN}
+            try:  # the Escape is spent whatever the screen shows next: a slow redraw is not a lost key
+                clh.write_status(name, before, workspace=Path(workspace))
+            except (OSError, ValueError):
+                pass
+            sleep(MENU_SETTLE_S)
+            how = stopped_at_limit(capture(socket, session, runner))
+            if how not in ("limit", "login"):
+                return {"result": "menu"} if how == "menu" else \
+                    {"result": "unknown", "why": "the usage-limit menu closed but its limit did not show"}
         gate = sup.pane_gate
         try:
             sent = gate.deliver(CONTINUE_LINE, session, "claude", socket_path=str(socket), refuse_if_pending=True,
@@ -253,7 +286,7 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
             except (OSError, ValueError):
                 pass
             return {"result": verdict, **({"why": why} if verdict == "unknown" else {})}
-        try:
+        try:  # refused: back to the record before this pass (a spent Escape stays spent)
             clh.write_status(name, before, workspace=Path(workspace))
         except (OSError, ValueError):
             pass

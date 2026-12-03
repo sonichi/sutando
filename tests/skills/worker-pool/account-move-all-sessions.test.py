@@ -124,8 +124,10 @@ class Pool(unittest.TestCase):
         self.socket = str(self.ws / "tmux.sock")
         self.alive, self.panes, self.kills, self.spawned, self.dispatched = set(), {}, [], [], []
         self.sent, self.printed, self.typed, self.send_code = [], "", [], None
-        # Escapes sent to a pane, and what an Escape on the limit menu leaves there (None: it did not land).
-        self.escapes, self.after_escape = [], AFTER_MENU
+        # Escapes that reached a pane; what one leaves on the menu (None: no redraw yet); the sender's exit;
+        # a pane change just before it runs; the seat's continue record as each key went out.
+        self.escapes, self.after_escape, self.escape_code = [], AFTER_MENU, 0
+        self.before_keys, self.at_dispatch = None, []
         settle = patch.object(pam, "MENU_SETTLE_S", 0.0)
         settle.start()
         self.addCleanup(settle.stop)
@@ -176,10 +178,22 @@ class Pool(unittest.TestCase):
             return subprocess.CompletedProcess(argv, code, "", "")
         name = argv[argv.index("-t") + 1].lstrip("=").split(":")[0] if "-t" in argv else ""
         if argv[:1] == ["bash"] and argv[1].endswith("tmux-pane-keys.sh"):
+            self.assertIn("--fence-keys", argv, "Escape only through the fenced sender")
+            name = name.lstrip("%")
+            self.at_dispatch.append(pam.continued_for(self.ws, next(w for w in self.WORKERS
+                                                                    if self.session(w) == name)))
+            if self.before_keys:
+                self.before_keys()
+            if isinstance(self.escape_code, BaseException):
+                raise self.escape_code
+            if argv[argv.index("--fence-keys") + 1] != self.fence(name):
+                return subprocess.CompletedProcess(argv, 1, "", "")  # the screen moved: nothing sent
             self.escapes.append((name, tuple(argv[argv.index("--") + 1:])))
             if self.after_escape is not None and self.panes.get(name) == MENU:
                 self.panes[name] = self.after_escape
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, self.escape_code, "", "")
+        if "display-message" in argv:
+            return subprocess.CompletedProcess(argv, 0, " ".join(self.screen(name)) + "\n", "")
         if "capture-pane" in argv:
             return subprocess.CompletedProcess(argv, 0, self.panes.get(name, "") if name in self.alive else "", "")
         if "has-session" in argv:
@@ -197,6 +211,16 @@ class Pool(unittest.TestCase):
             self.alive.discard(name)
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected process operation: {argv}")
+
+    def screen(self, name):
+        """The fake pane's id, process, cursor and history: they change whenever its text does."""
+        text = self.panes.get(name, "")
+        return [f"%{name}", "4242", "0", str(len(text.splitlines())), str(len(text))]
+
+    def fence(self, name):
+        _, pid, x, y, hist = self.screen(name)
+        return ("#{&&:#{==:#{pane_pid},%s},#{&&:#{==:#{cursor_x},%s},#{&&:#{==:#{cursor_y},%s},"
+                "#{==:#{history_size},%s}}}}" % (pid, x, y, hist))
 
     def spawn(self, workspace, repo, **kw):
         w = next(w for w in self.WORKERS if "s-" + w[:4] == kw.get("resume"))
@@ -1079,16 +1103,113 @@ class AdoptionEdges(Pool):
         self.assertIn("usage-limit menu, which takes no typed continue",
                       pam.line("Mars", pam.MENU))
 
-    def test_an_escape_that_does_not_land_types_nothing_and_is_tried_again(self):
+    def test_a_delivered_escape_with_a_late_redraw_is_never_sent_again(self):
         self.panes[self.session(W1)] = MENU
         self.sign_in("B")
-        self.after_escape = None
+        self.after_escape = None  # the key landed; the menu is still drawn when the pane is read
         self.assertEqual(self.go()["result"], "menu")
-        self.assertEqual(self.typed, [])
-        self.assertEqual(pam.continued_for(self.ws, W1), {}, "nothing was typed: the claim is given back")
-        self.after_escape = AFTER_MENU
+        self.assertEqual(pam.continued_for(self.ws, W1)["state"], pam.ESCAPED, "a visible menu is not a lost key")
+        self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual((len(self.escapes), self.typed), (1, []), "one Escape per switch")
+        self.panes[self.session(W1)] = AFTER_MENU  # the redraw arrives
         self.assertEqual(self.go()["result"], "sent")
-        self.assertEqual(len(self.escapes), 2)
+        self.assertEqual((len(self.escapes), [t[1] for t in self.typed]), (1, ["continue"]))
+        self.assertEqual(self.go()["result"], "already")
+
+    def test_an_uncertain_escape_keeps_its_claim_and_is_never_sent_again(self):
+        for outcome in (125, 124, 42, subprocess.TimeoutExpired("tmux-pane-keys.sh", 22)):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.panes[self.session(W1)] = MENU
+                self.sign_in("B")
+                self.escape_code, self.after_escape = outcome, None
+                self.assertEqual(self.go()["result"], "menu")
+                self.assertEqual(pam.continued_for(self.ws, W1)["state"], pam.ESCAPE_UNKNOWN)
+                self.escape_code = 0
+                self.assertEqual(self.go()["result"], "menu")
+                self.assertEqual(len(self.at_dispatch), 1, "never dispatched a second time")
+                self.assertEqual(self.typed, [])
+
+    def test_a_refused_continue_after_the_escape_keeps_the_escape_spent(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        with patch.object(sup.pane_gate, "deliver", side_effect=OSError):
+            self.assertEqual(self.go()["why"], "the sender could not be run")
+        self.assertEqual(pam.continued_for(self.ws, W1)["state"], pam.ESCAPED)
+        write = clh.write_status
+
+        def claim_only(n, data, **kw):
+            if data.get("state") != "claimed":
+                raise OSError("read-only")
+            return write(n, data, **kw)
+        with patch.object(sup.pane_gate, "deliver", side_effect=OSError), \
+                patch.object(clh, "write_status", side_effect=claim_only):
+            self.assertEqual(self.go()["result"], "refused")
+        self.assertEqual(len(self.escapes), 1, "one Escape for the switch")
+
+    def test_a_menu_closed_before_dispatch_gets_no_key(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+
+        def resumes():
+            self.panes[self.session(W1)] = WORKING
+        self.before_keys = resumes
+        self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual((self.escapes, self.typed), ([], []), "no key reaches the working screen")
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "the fence refused: no key, so the claim goes back")
+        self.before_keys = None
+        self.assertEqual(self.go()["result"], "not-stopped")
+        self.assertEqual(len(self.at_dispatch), 1)
+
+    def test_a_menu_gone_at_the_send_time_read_is_never_dispatched(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        reads = []
+        real = self.runner
+
+        def closes_on_second_read(argv, **kw):
+            if "capture-pane" in argv:
+                reads.append(argv)
+                if len(reads) == 2:
+                    self.panes[self.session(W1)] = WORKING
+            return real(argv, **kw)
+        self.assertEqual(pam.continue_parked(self.ws, REPO, W1, self.digest(), runner=closes_on_second_read)["result"],
+                         "menu")
+        self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
+
+    def test_a_busy_sender_or_one_that_cannot_start_sends_no_key_and_gives_the_claim_back(self):
+        for outcome in (75, 2, OSError("no bash")):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.panes[self.session(W1)] = MENU
+                self.sign_in("B")
+                self.escape_code = outcome
+                self.assertEqual(self.go()["result"], "menu")
+                self.assertEqual(pam.continued_for(self.ws, W1), {})
+
+    def test_the_claim_is_written_before_the_escape_and_a_failed_claim_sends_none(self):
+        self.panes[self.session(W1)] = MENU
+        self.sign_in("B")
+        with patch.object(clh, "write_status", side_effect=OSError("read-only")):
+            self.assertEqual(self.go()["why"], "its record could not be written")
+        self.assertEqual((self.at_dispatch, self.escapes), ([], []))
+        self.assertEqual(self.go()["result"], "sent")
+        self.assertEqual(self.at_dispatch[0]["state"], "claimed", "claimed before the key went out")
+        self.assertEqual(self.at_dispatch[0]["key"], self.digest())
+
+    def test_an_unread_screen_sends_no_key(self):
+        session = self.session(W1)
+
+        def broken(argv, **kw):
+            raise OSError("no tmux")
+        self.assertEqual(pam._screen(self.socket, session, broken), [])
+        self.assertEqual(pam._screen(self.socket, session, lambda a, **k: subprocess.CompletedProcess(a, 0, "x y", "")),
+                         [])
+        self.panes[session] = MENU
+        self.sign_in("B")
+        with patch.object(pam, "_screen", return_value=[]):
+            self.assertEqual(self.go()["result"], "menu")
+        self.assertEqual(self.at_dispatch, [])
 
     def test_an_escape_that_cannot_run_and_records_that_cannot_be_kept(self):
         self.panes[self.session(W1)] = MENU
@@ -1108,8 +1229,8 @@ class AdoptionEdges(Pool):
             if len(calls) > 1:
                 raise OSError("read-only")
             return write(*a, **kw)
-        for after, want in ((None, "menu"), (IDLE, "unknown")):
-            self.panes[self.session(W1)], self.after_escape = MENU, after
+        for after, code, want in ((None, 0, "menu"), (IDLE, 0, "unknown"), (AFTER_MENU, 75, "menu")):
+            self.panes[self.session(W1)], self.after_escape, self.escape_code = MENU, after, code
             record.unlink(missing_ok=True)
             calls.clear()
             with patch.object(clh, "write_status", side_effect=claim_only):
