@@ -216,9 +216,8 @@ for name in TEMPLATES:
     check(f"{name}/in-readme", f"{name}/" in readme)
     check(f"{name}/readme-says-when-to-use", "Use it when" in readme)
 
-# The agent-interface block (proposed): one JSON description at the top of the app's page, so an
-# agent can use the app through Actions without reading the page's code. The guide's own example
-# is held to the format it states, or the two drift apart.
+# The proposed agent-interface block: the guide's own example is held to the format it states,
+# or the two drift apart.
 iface = guide.split("### Describing the app to agents (proposed)", 1)[-1].split("\n## ", 1)[0]
 iface_flat = " ".join(iface.split())
 check("guide-agent-interface-is-marked-proposed",
