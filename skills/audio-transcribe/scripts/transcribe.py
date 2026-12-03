@@ -22,6 +22,7 @@ first use in the background; the voice note that triggers the install gets no tr
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import platform
@@ -49,6 +50,7 @@ READY_MARKER = ".sutando-stt-ready"
 # Under the bridges' 25 s subprocess cap, so this process reports the failure itself.
 LOCAL_TIMEOUT_S = 20
 SETUP_LOCK_STALE_S = 3600
+SETUP_RETRY_BACKOFF_S = 3600
 
 
 class LocalUnavailable(Exception):
@@ -186,14 +188,50 @@ def _setup_lock(venv: Path) -> Path:
     return venv.parent / "stt-setup.lock"
 
 
-def _take_setup_lock(lock: Path) -> bool:
-    """True when this process now owns the setup lock; a lock older than an hour is stale."""
-    lock.parent.mkdir(parents=True, exist_ok=True)
+def _setup_failed_stamp(venv: Path) -> Path:
+    return venv.parent / "stt-setup.failed"
+
+
+def _lock_is_stale(lock: Path) -> bool:
+    """A lock older than an hour, or one naming a process that no longer exists."""
     try:
         if time.time() - lock.stat().st_mtime > SETUP_LOCK_STALE_S:
-            lock.unlink()
+            return True
+        pid = int(lock.read_text().strip() or 0)
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
     except OSError:
-        pass
+        return False
+    return False
+
+
+def _clear_stale_lock(lock: Path) -> None:
+    try:
+        before = lock.read_text()
+    except OSError:
+        return
+    if not _lock_is_stale(lock):
+        return
+    aside = lock.with_name(f"{lock.name}.stale-{os.getpid()}")
+    with contextlib.suppress(OSError):
+        os.rename(lock, aside)
+        if aside.read_text() != before:
+            # A live installer took the lock between the check and the move: put its lock back.
+            with contextlib.suppress(OSError):
+                os.link(aside, lock)
+        aside.unlink()
+
+
+def _take_setup_lock(lock: Path) -> bool:
+    """True when this process now owns the setup lock; a stale lock is cleared first."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    _clear_stale_lock(lock)
     try:
         fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -222,20 +260,29 @@ def setup_local(engine: str, model: str, venv: Optional[Path] = None) -> bool:
             print(f"[audio-transcribe] setup: {' '.join(argv[-3:])}", file=sys.stderr, flush=True)
             if subprocess.run(argv).returncode != 0:
                 print(f"[audio-transcribe] setup failed at: {' '.join(argv)}", file=sys.stderr)
+                _setup_failed_stamp(venv).write_text(f"{int(time.time())}\n", encoding="utf-8")
                 return False
         (venv / READY_MARKER).write_text(_ready_tag(engine, model) + "\n", encoding="utf-8")
+        _setup_failed_stamp(venv).unlink(missing_ok=True)
         return True
     finally:
-        try:
+        with contextlib.suppress(OSError):
             lock.unlink()
-        except OSError:
-            pass
 
 
-def _start_background_setup(venv: Path) -> None:
-    """Detach `--setup` so the install outlives the bridge's short subprocess cap."""
-    if _setup_lock(venv).exists():
-        return
+def _start_background_setup(venv: Path) -> str:
+    """Detach `--setup` so the install outlives the bridge's short subprocess cap.
+
+    Returns "running" (a live install holds the lock), "backoff" (setup failed within the
+    hour; only `--setup` retries sooner) or "started"."""
+    lock = _setup_lock(venv)
+    if lock.exists() and not _lock_is_stale(lock):
+        return "running"
+    try:
+        if time.time() - _setup_failed_stamp(venv).stat().st_mtime < SETUP_RETRY_BACKOFF_S:
+            return "backoff"
+    except OSError:
+        pass
     log = resolve_workspace() / "logs" / "audio-transcribe-setup.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "ab") as out:
@@ -243,6 +290,7 @@ def _start_background_setup(venv: Path) -> None:
             [sys.executable, str(Path(__file__).resolve()), "--setup"],
             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
         )
+    return "started"
 
 
 def transcribe_local(file_path: str) -> str:
@@ -252,9 +300,14 @@ def transcribe_local(file_path: str) -> str:
     venv = stt_venv()
     if not local_ready(engine, model, venv):
         try:
-            _start_background_setup(venv)
+            state = _start_background_setup(venv)
         except OSError as e:
             raise LocalUnavailable(f"local Whisper is not installed and setup could not start: {e}")
+        if state == "backoff":
+            raise LocalUnavailable(
+                f"local Whisper setup failed within the last hour (see logs/audio-transcribe-setup.log "
+                f"in the workspace); not retrying until then. Run `transcribe.py --setup` to retry now"
+            )
         raise LocalUnavailable(
             f"local Whisper ({engine}) is not installed yet; installing in the background "
             f"into {venv} (run `transcribe.py --setup` to do it in the foreground)"

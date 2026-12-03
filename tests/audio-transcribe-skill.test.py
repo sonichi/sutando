@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -228,6 +229,111 @@ class TestLocalDefault(unittest.TestCase):
             self.assertIsNone(self.mod.transcribe(_audio_file(self)))
         popen.assert_not_called()
 
+    def _dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        return proc.pid
+
+    def test_stale_lock_from_a_dead_installer_does_not_block_setup(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(str(self._dead_pid()))
+        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+        popen.assert_called_once()
+        # The detached installer clears the dead lock and takes it for itself.
+        self.assertTrue(self.mod._take_setup_lock(lock))
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+
+    def test_lock_older_than_the_limit_is_stale_even_with_a_live_pid(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        self.assertTrue(self.mod._take_setup_lock(lock))
+        self.assertFalse(self.mod._lock_is_stale(lock))
+        old = time.time() - self.mod.SETUP_LOCK_STALE_S - 60
+        os.utime(lock, (old, old))
+        self.assertTrue(self.mod._lock_is_stale(lock))
+        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+            self.mod.transcribe(_audio_file(self))
+        popen.assert_called_once()
+
+    def test_a_fresh_lock_still_being_written_is_not_stale(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        self.assertFalse(self.mod._lock_is_stale(lock))
+        self.assertFalse(self.mod._take_setup_lock(lock))
+        self.assertFalse(self.mod._lock_is_stale(lock.with_name("absent.lock")))
+
+    def test_a_lock_retaken_during_cleanup_is_put_back(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(str(self._dead_pid()))
+        real_rename = os.rename
+
+        def racing_rename(src, dst):
+            Path(src).write_text(str(os.getpid()))  # a live installer wins the race
+            real_rename(src, dst)
+
+        with patch.object(self.mod.os, "rename", side_effect=racing_rename):
+            self.assertFalse(self.mod._take_setup_lock(lock))
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+        self.assertEqual(sorted(p.name for p in lock.parent.glob("*.stale-*")), [])
+
+    def test_a_lock_whose_pid_cannot_be_signalled_is_live(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("1")
+        with patch.object(self.mod.os, "kill", side_effect=PermissionError):
+            self.assertFalse(self.mod._lock_is_stale(lock))
+
+    def test_setup_refuses_while_another_holds_the_lock(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        engine = self.mod.local_engine()
+        self.assertTrue(self.mod._take_setup_lock(self.mod._setup_lock(fake.venv)))
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "run") as run, redirect_stderr(err):
+            self.assertFalse(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
+        run.assert_not_called()
+        self.assertIn("setup already running", err.getvalue())
+
+    def test_failed_setup_backs_off_background_retries_for_an_hour(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        engine = self.mod.local_engine()
+        failed = MagicMock(returncode=1)
+        with patch.object(self.mod.subprocess, "run", return_value=failed), redirect_stderr(io.StringIO()):
+            self.assertFalse(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
+        stamp = self.mod._setup_failed_stamp(fake.venv)
+        self.assertTrue(stamp.exists())
+        self.assertFalse(self.mod._setup_lock(fake.venv).exists())
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(err):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+        popen.assert_not_called()
+        self.assertIn("failed within the last hour", err.getvalue())
+        old = time.time() - self.mod.SETUP_RETRY_BACKOFF_S - 60
+        os.utime(stamp, (old, old))
+        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+            self.mod.transcribe(_audio_file(self))
+        popen.assert_called_once()
+
+    def test_successful_setup_clears_the_failure_stamp(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        engine = self.mod.local_engine()
+        stamp = self.mod._setup_failed_stamp(fake.venv)
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text("1\n")
+        fake.venv.mkdir(parents=True, exist_ok=True)
+        ok = MagicMock(returncode=0)
+        with patch.object(self.mod.subprocess, "run", return_value=ok), redirect_stderr(io.StringIO()):
+            self.assertTrue(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
+        self.assertFalse(stamp.exists())
+        self.assertTrue((fake.venv / self.mod.READY_MARKER).exists())
+
     def test_ready_marker_for_another_model_is_not_ready(self):
         fake = _FakeVenv(self, self.mod)
         engine = self.mod.local_engine()
@@ -302,6 +408,66 @@ class TestLocalWorker(unittest.TestCase):
             self.assertEqual(self.worker.main(["w"]), 1)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("unknown engine", err.getvalue())
+
+
+class TestLocalWorkerDecodeAndWarm(unittest.TestCase):
+    """load_audio() and warm() against fake PyAV / numpy / engine modules."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("local_whisper_decode", WORKER_SCRIPT)
+        self.worker = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(self.worker)  # type: ignore[union-attr]
+        self.np = types.ModuleType("numpy")
+        self.np.float32 = "float32"
+        self.np.zeros = MagicMock(return_value="SILENCE")
+        joined = MagicMock()
+        joined.astype.return_value = "JOINED"
+        self.np.concatenate = MagicMock(return_value=joined)
+
+    def _fake_av(self, frames):
+        av = types.ModuleType("av")
+        chunk = MagicMock()
+        chunk.to_ndarray.return_value.reshape.return_value = "CHUNK"
+        resampler = MagicMock()
+        resampler.resample.side_effect = lambda f: [chunk] if f is not None or frames else []
+        av.AudioResampler = MagicMock(return_value=resampler)
+        container = MagicMock()
+        container.__enter__.return_value.decode.return_value = frames
+        av.open = MagicMock(return_value=container)
+        return av
+
+    def test_load_audio_resamples_every_frame_to_16k_mono(self):
+        av = self._fake_av(["f1", "f2"])
+        with patch.dict(sys.modules, {"av": av, "numpy": self.np}):
+            self.assertEqual(self.worker.load_audio("x.ogg"), "JOINED")
+        av.AudioResampler.assert_called_once_with(format="flt", layout="mono", rate=16000)
+        self.np.concatenate.assert_called_once_with(["CHUNK", "CHUNK", "CHUNK"])  # 2 frames + flush
+
+    def test_load_audio_with_no_frames_raises(self):
+        with patch.dict(sys.modules, {"av": self._fake_av([]), "numpy": self.np}):
+            with self.assertRaisesRegex(ValueError, "no audio samples"):
+                self.worker.load_audio("x.ogg")
+
+    def test_warm_runs_each_engine_once_on_silence(self):
+        mlx = types.ModuleType("mlx_whisper")
+        mlx.transcribe = MagicMock()
+        fw = types.ModuleType("faster_whisper")
+        model = MagicMock()
+        model.transcribe.return_value = (iter([]), None)
+        fw.WhisperModel = MagicMock(return_value=model)
+        with patch.dict(sys.modules, {"numpy": self.np, "mlx_whisper": mlx, "faster_whisper": fw}):
+            self.assertEqual(self.worker.main(["w", "warm", "mlx", "repo/m"]), 0)
+            self.worker.warm("faster-whisper", "small")
+            with self.assertRaisesRegex(ValueError, "unknown engine"):
+                self.worker.warm("nope", "m")
+        mlx.transcribe.assert_called_once_with("SILENCE", path_or_hf_repo="repo/m", verbose=None)
+        model.transcribe.assert_called_once_with("SILENCE")
+
+    def test_main_prints_a_transcript(self):
+        out = io.StringIO()
+        with patch.object(self.worker, "transcribe", return_value="hello"), redirect_stdout(out):
+            self.assertEqual(self.worker.main(["w", "transcribe", "mlx", "m", "x.ogg"]), 0)
+        self.assertEqual(out.getvalue(), "hello\n")
 
 
 class TestSkillCLI(unittest.TestCase):
