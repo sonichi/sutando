@@ -3455,7 +3455,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         # Every phase shares the deadline: each step gets the budget left, and a timer shuts
         # every socket made (the wrapped TLS one included) to end a blocked read.
         socks: "list[socket.socket]" = []
-        Http, Https = _deadline_handlers(deadline, timeout, socks)
+        Http, Https = _deadline_handlers(deadline, timeout, socks, http.client.HTTPConnection,
+                                         http.client.HTTPSConnection)
         cut = threading.Timer(max(0.0, deadline - time.monotonic()), _shut_sockets, (socks,))
         cut.daemon = True
         cut.start()
@@ -3481,9 +3482,10 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             cut.cancel()
 
 
-def _deadline_handlers(deadline: float, timeout: float, socks: list) -> tuple:
+def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
     """urllib handlers whose connections share `deadline`: each step gets the time left, and every
-    socket made (the wrapped TLS one included) is recorded in `socks` for a timer to shut."""
+    socket made (the wrapped TLS one included) is recorded in `socks` for a timer to shut. The
+    caller passes the connection classes from inside its gateway_call."""
     def recorded(base):
         class Recorded(base):
             def __init__(self, *a, **k):
@@ -3492,7 +3494,7 @@ def _deadline_handlers(deadline: float, timeout: float, socks: list) -> tuple:
                     addr, deadline, tmo, src, socks)
 
             def connect(self):
-                http.client.HTTPConnection.connect(self)
+                plain.connect(self)
                 ctx = getattr(self, "_context", None)
                 if ctx is None:
                     return
@@ -3508,11 +3510,11 @@ def _deadline_handlers(deadline: float, timeout: float, socks: list) -> tuple:
 
     class Http(urllib.request.HTTPHandler):
         def http_open(self, r):
-            return self.do_open(recorded(http.client.HTTPConnection), r)
+            return self.do_open(recorded(plain), r)
 
     class Https(urllib.request.HTTPSHandler):
         def https_open(self, r):
-            return self.do_open(recorded(http.client.HTTPSConnection), r, context=self._context)
+            return self.do_open(recorded(tls), r, context=self._context)
     return Http, Https
 
 
@@ -6448,22 +6450,24 @@ def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> by
     """A one-pass bridge's download, the whole of it (connect, TLS, headers, body) ending by `end`
     as `_req` does: a timer shuts its sockets, and the body is read against the deadline."""
     socks: list = []
-    Http, Https = _deadline_handlers(end, timeout, socks)
-    cut = threading.Timer(max(0.0, end - time.monotonic()), _shut_sockets, (socks,))
-    cut.daemon = True
-    cut.start()
-    try:
-        with urllib.request.build_opener(no_redirect, Http, Https).open(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            if 300 <= status < 400:
-                raise ValueError(f"authenticated media fetch got a redirect ({status})")
-            return _read_by(resp, end, limit=limit)
-    except (OSError, http.client.HTTPException) as e:
-        if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
-            raise TimeoutError("the pass's deadline cut the download") from None
-        raise
-    finally:
-        cut.cancel()
+    with gateway_instance.gateway_call(req.full_url):
+        Http, Https = _deadline_handlers(end, timeout, socks, http.client.HTTPConnection,
+                                         http.client.HTTPSConnection)
+        cut = threading.Timer(max(0.0, end - time.monotonic()), _shut_sockets, (socks,))
+        cut.daemon = True
+        cut.start()
+        try:
+            with urllib.request.build_opener(no_redirect, Http, Https).open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if 300 <= status < 400:
+                    raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                return _read_by(resp, end, limit=limit)
+        except (OSError, http.client.HTTPException) as e:
+            if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
+                raise TimeoutError("the pass's deadline cut the download") from None
+            raise
+        finally:
+            cut.cancel()
 
 
 # Attachments a one-pass bridge's deadline cut off while it resolved a task's markers: the name of
@@ -10751,7 +10755,7 @@ def _start_delivery(items: list, inflight: "set[str]", room: "str | None" = None
     def run():
         try:
             for n, (tid, rfile, raw, generation) in enumerate(items):
-                if n and _outbound_spent():
+                if _outbound_spent():          # checked before every send, the first included
                     _release_unsent(items[n:])
                     break
                 _delivery_worker(tid, rfile, raw, generation, inflight)

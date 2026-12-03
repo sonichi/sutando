@@ -1164,11 +1164,13 @@ class OutboundDeadline(unittest.TestCase):
             m._outbound_cycle({"task-1784700000001"}, {})
         self.assertEqual(calls, [])
         released = []
+        sent = []
         with mock.patch.object(m, "_release_unsent", released.extend), \
-                mock.patch.object(m, "_delivery_worker", lambda *a: None):
+                mock.patch.object(m, "_delivery_worker", lambda *a: sent.append(a[0])):
             th = m._start_delivery([("task-a", None, "", None), ("task-b", None, "", None)], set())
             th.join(5)
-        self.assertEqual([i[0] for i in released], ["task-b"])
+        self.assertEqual([i[0] for i in released], ["task-a", "task-b"], "nothing starts once spent")
+        self.assertEqual(sent, [])
 
 
 KILLED_IN_OUTBOUND = """
