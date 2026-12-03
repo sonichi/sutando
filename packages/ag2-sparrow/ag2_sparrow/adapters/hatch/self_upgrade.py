@@ -1143,6 +1143,14 @@ def settle_attempt(cfg: dict, state_dir: Path, now: float) -> "str | None":
                  and (phase is not None or now - at > STALE_START_S))
         if not stale:
             continue
+        if order_unknown(state_dir) == target:
+            # A recorded hold outlives the snapshot: only the owner's verified install settles it.
+            print(f"upgrade: {target}: still order-unknown, nothing settled or started. Other "
+                  f"installs stay held. To clear it, run {_reinstall_command()} for the version "
+                  "this environment should run, then ag2-sparrow-hatch install (with this "
+                  "install's --instance): once the installed files verify, it settles this attempt",
+                  file=sys.stderr)
+            return f"{target}:order-unknown"
         previous, dist = str(tried.get("from") or ""), _distribution()
         current = dist.version if dist is not None else ""
         drift = namespace_drift(state_dir, previous) if previous else None

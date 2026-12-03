@@ -3036,13 +3036,14 @@ class Upgrade(Base):
         path.write_text("not json")
         self.assertFalse(self_upgrade.order_unknown(self.state))
 
-    def keepawake_now(self):
+    def keepawake_now(self, now=None):
         with mock.patch.object(keepalive, "listener_up", return_value=False), \
                 mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
                 mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
                 mock.patch.object(self_upgrade, "_run", self.fake()), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            rc = keepalive.keepawake(self.cfg, self.home / "log", now=time.time() + 3600)
+            rc = keepalive.keepawake(self.cfg, self.home / "log",
+                                     now=time.time() + 3600 if now is None else now)
         return rc, restart.call_count, err.getvalue()
 
     def test_a_quiesced_order_unknown_attempt_restarts_nothing_until_a_verified_reinstall(self):
@@ -3078,6 +3079,36 @@ class Upgrade(Base):
         self.assertEqual(self.site.version(), "0.6.0", "nothing restored")
         rc, restarts, _ = self.keepawake_now()
         self.assertEqual((rc, restarts), (0, 1), "the restart happens once it is cleared")
+
+    def test_a_recorded_order_unknown_hold_survives_a_lost_or_matching_snapshot(self):
+        for label in ("snapshot removed", "files match the snapshot again"):
+            with self.subTest(label):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.site.install("0.5.4")
+                self.start(self.setup(), now=1000.0)
+                self.snap()
+                self_upgrade._phase(self.state, "0.6.0", "snapshot", **{"from": "0.5.4"})
+                self_upgrade._phase(self.state, "0.6.0", "quiesced", manager="detached")
+                self_upgrade.env_record_path().unlink()
+                self.site.install("0.6.0")
+                self.verified_elsewhere("0.6.0")
+                stray = self.site.site / "ag2_sparrow" / "half_written.py"
+                stray.write_text("x = 1\n")
+                self.events.clear()
+                self.assertEqual(self.keepawake_now()[:2], (1, 0))
+                self.assertEqual(self_upgrade.order_unknown(self.state), "0.6.0")
+                if label == "snapshot removed":
+                    shutil.rmtree(self.state / self_upgrade.ROLLBACK_DIR / "0.5.4")
+                else:
+                    self.site.install("0.5.4")
+                    self.assertEqual(self_upgrade.namespace_drift(self.state, "0.5.4"), [])
+                journal = self_upgrade.state_path(self.state).read_text()
+                rc, restarts, err = self.keepawake_now(now=time.time())
+                self.assertEqual((rc, restarts), (1, 0), err)
+                self.assertEqual(self.events, [], "no stop, start or install")
+                self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal)
+                self.assertEqual(self_upgrade.order_unknown(self.state), "0.6.0", "the hold is kept")
+                self.assertEqual(self_upgrade.load_env_record()["inflight"]["order"], "unknown")
 
     def test_a_legacy_attempt_on_a_primary_only_host_restores_as_before(self):
         self.crash_at_install(self.cfg)
