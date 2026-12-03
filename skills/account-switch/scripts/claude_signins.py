@@ -348,7 +348,8 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except KeychainError:
         want = None
     if want is None:
-        return False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed."
+        return _in_use(ws, cdir, key, entry) or (
+            False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed.")
     try:
         before = _live_blob(cdir)
         if before is None:
@@ -400,6 +401,25 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+def _in_use(ws: Path, cdir: Path, key: str, entry: dict) -> Optional[tuple]:
+    """The no-change answer when the folder's sign-in is `key`'s own, read without `key`'s saved copy; else
+    None. A sign-in the index knows as `key`'s is saved again when it can be."""
+    try:
+        oauth = _oauth_of(_live_blob(cdir))
+    except KeychainError:
+        return None
+    owner = _owner(_index(ws), _fp(oauth)) if oauth else None
+    if oauth is None or current_key(cdir) != key or owner not in (None, key):
+        return None
+    if owner is None:
+        return None, IN_USE_UNSAVED.format(label=entry["label"])
+    try:
+        _keep(ws, _index(ws), key, entry["account"], oauth)
+    except (KeychainError, OSError):
+        pass  # still the account in use; the copy is saved again on a later card
+    return None, f"Already using {entry['label']} — nothing to change."
 
 
 class Unchecked(Exception):

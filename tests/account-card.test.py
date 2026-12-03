@@ -2907,6 +2907,60 @@ class SelfRunClaudeHealth(SelfRunBase):
                 self.assertEqual(self.item(self.sg.SAVED_SERVICE, self.ka), saved)   # only Replace saves it
                 self.assertEqual(self.token_posts, [])
 
+    def saved_copy_shapes(self):
+        """(name, a patch making A's saved copy that shape): gone, not a sign-in, or not readable at all."""
+        real = self.sg._read
+
+        def shaped(value):
+            def read(service, account=""):
+                if (service, account) != (self.sg.SAVED_SERVICE, self.ka):
+                    return real(service, account)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return mock.patch.object(self.sg, "_read", read)
+        return (("missing", shaped(None)), ("malformed", shaped("{not json")),
+                ("unreadable", shaped(self.sg.KeychainError("security exited 51"))))
+
+    def test_use_of_the_account_already_on_needs_no_readable_saved_copy_when_its_sign_in_is_unsaved(self):
+        self.owner_logged_in_again_as_a()
+        for name, patch in self.saved_copy_shapes():
+            with self.subTest(case=name), patch:
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertIsNone(ok, words)
+                self.assertEqual(words, self.sg.IN_USE_UNSAVED.format(label="alice@example.com · Acme"))
+                self.unchanged()
+                self.assertEqual(self.token_posts, [])
+
+    def test_use_of_the_account_already_on_needs_no_readable_saved_copy_when_the_index_knows_its_sign_in(self):
+        self.sign_in(ACCT_A, OAUTH_A)                                      # on A, by the sign-in A was saved with
+        self.before = (self.item(self.service), self.identity())
+        for name, patch in self.saved_copy_shapes():
+            with self.subTest(case=name), patch, mock.patch.object(self.sg, "_write") as write:
+                if name == "missing":
+                    write.side_effect = self.sg.KeychainError("it did not read back")
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertEqual((ok, words), (None, "Already using alice@example.com · Acme — nothing to change."))
+                self.unchanged()
+                self.assertEqual(write.call_count, 0 if name == "unreadable" else 1)   # saved again when it can be
+
+    def test_a_dead_saved_copy_still_fails_use_of_another_account_or_an_unreadable_sign_in_in_use(self):
+        real = self.sg._read
+        for name, patch in self.saved_copy_shapes():                       # on B: A's copy is needed
+            with self.subTest(case=name), patch:
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
+                                                      "sign-in could not be read. Nothing changed."))
+                self.unchanged()
+        self.sign_in(ACCT_A, OAUTH_A)
+
+        def nothing_readable(service, account=""):
+            if service == self.sg.SAVED_SERVICE or service == self.service:
+                raise self.sg.KeychainError("x")
+            return real(service, account)
+        with mock.patch.object(self.sg, "_read", nothing_readable):
+            self.assertFalse(self.sg.switch(self.ws, self.cdir, self.ka)[0])
+
     def test_a_folder_record_without_a_sign_in_still_answers_expired_for_a_refused_saved_copy(self):
         self.sign_in(ACCT_A, OAUTH_A)                                      # on A by its settings...
         items = [dict(i, p=json.dumps(MCP)) if i["s"] == self.service else i for i in self.items()]
