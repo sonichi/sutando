@@ -12102,17 +12102,31 @@ def _take_locks(wait_s: float = HOOK_PASS_WAIT_S) -> bool:
         time.sleep(0.25)
 
 
-def _owns_both_locks() -> bool:
-    """This process really holds the poller lock and the identity lock: no lock error, no unknown
-    identity, no kill switch. A one-pass bridge polls only then."""
+def _ownership_problem() -> str:
+    """'' when this process really holds the poller lock and the identity lock; else why not (a lock
+    error, an unknown identity or no per-install key, the kill switch). A one-pass bridge polls only on ''."""
+    def holder_words(h) -> str:
+        return f"pid {h.get('pid')} on {h.get('host')}" if isinstance(h, dict) else "no holder"
     try:
-        if not _lock_on() or not _IDENTITY_LOCK["name"]:
-            return False
-        return (workspace_lock._is_mine(workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS))
-                and workspace_lock._is_mine(workspace_lock.read_holder(_IDENTITY_LOCK["name"],
-                                                                       identity_lock.place())))
-    except Exception:  # noqa: BLE001 — unprovable ownership is no ownership here
-        return False
+        if not _lock_on():
+            return "the bridge locks are switched off (SUTANDO_BRIDGE_LOCK=0)"
+        poller = workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)
+        if not workspace_lock._is_mine(poller):
+            return f"the poller lock is not this pass's ({holder_words(poller)})"
+        if not _IDENTITY_LOCK["name"]:
+            known = bool(_reenroll_identity())
+            return ("no identity lock: no per-install key to name it by" if known
+                    else "no identity lock: this agent's identity is unknown")
+        held = workspace_lock.read_holder(_IDENTITY_LOCK["name"], identity_lock.place())
+        if not workspace_lock._is_mine(held):
+            return f"the identity lock is not this pass's ({holder_words(held)})"
+        return ""
+    except Exception as e:  # noqa: BLE001 — unprovable ownership is no ownership here
+        return f"the locks could not be read ({diagnostics.describe(e)})"
+
+
+def _owns_both_locks() -> bool:
+    return not _ownership_problem()
 
 
 def _stamp_age(path: Path) -> float:
@@ -12265,8 +12279,10 @@ def main() -> int | None:
         # down. 75 tells a supervising wrapper not to relaunch; a plain exit would loop it.
         sys.exit(STAND_DOWN_EXIT_CODE)
     if ONCE_BUDGET_S:
-        if not _owns_both_locks():
-            _log("hook pass: both locks are not provably held — standing down without polling")
+        problem = _ownership_problem()
+        if problem:
+            _log(f"hook pass: both locks are not provably held ({problem}) — standing down without polling")
+            _emit_gateway_status(False, error=f"hook pass stood down: {problem}")
             sys.exit(STAND_DOWN_EXIT_CODE)
         return _serve_once(ONCE_BUDGET_S) or None
     # Heartbeat first: the settle can wait on the connections record lock past the stale window.
