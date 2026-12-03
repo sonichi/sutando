@@ -60,8 +60,10 @@ def _account_label() -> str:
         change = core_limit_hold.session_account_change(ws)
         if not change:
             return label
-        launched, to, use = change
-        old = quota_record.recorded_label(ws, launched)
+        on, to, use = change
+        if use == core_limit_hold.LIKELY:
+            return label
+        old = quota_record.recorded_label(ws, on)
         new = label if label and label != old and account_digest(acct) == to else ""
         if use == core_limit_hold.PENDING:
             return " · ".join(p for p in (old or PREVIOUS, f"{NEXT_REQUEST} {new}" if new else "") if p)

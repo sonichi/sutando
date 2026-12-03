@@ -13,7 +13,7 @@ top level is the core's account only, so readers see the core's numbers; every a
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
 A session still on its launch account after its folder signs in to another files under the launch account;
-one that uses the new sign-in from its next request files nothing until that request has finished.
+one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
 """
@@ -349,8 +349,8 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
 
 
 def _account_change(workspace) -> Optional[tuple]:
-    """(launched, now_on, held or pending) when this session's folder has signed in to another account
-    than it launched on and the session does not use it yet; else None, unread included. Digests only."""
+    """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
+    than the one the session is known to use; else None, unread included. Digests only."""
     try:
         from core_limit_hold import session_account_change
         return session_account_change(Path(workspace))
@@ -359,10 +359,18 @@ def _account_change(workspace) -> Optional[tuple]:
 
 
 def _between_accounts(change: Optional[tuple]) -> bool:
-    """Whether this session takes its folder's new sign-in from its next request, with none finished
-    since: the numbers it shows cannot be filed under either account for certain."""
-    from core_limit_hold import PENDING
-    return bool(change) and change[2] == PENDING
+    """Whether this session takes its folder's new sign-in from its next request and no reading has
+    proved it there yet: what it reports cannot be filed under either account for certain."""
+    from core_limit_hold import HELD
+    return bool(change) and change[2] != HELD
+
+
+def _of_account_left(workspace, status: Any, now: Optional[float]) -> bool:
+    try:
+        from core_limit_hold import reading_of_account_left
+        return reading_of_account_left(Path(workspace), status, now=now)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _core_running(workspace) -> Optional[str]:
@@ -380,6 +388,8 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     change = _account_change(workspace)
     if windows_from_statusline(status) is None or _between_accounts(change):
         return False
+    if _of_account_left(workspace, status, now):  # a late answer to a request sent before the move
+        return False
     seen = observed_at(status, now)
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
@@ -391,6 +401,9 @@ def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
     """Record one StopFailure `rate_limit` under the session's account; True when written."""
     at = time.time() if now is None else now
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, _account_change(workspace))
+    change = _account_change(workspace)
+    if _between_accounts(change):  # the limit is the old account's or the new one's: filed under neither
+        return False
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)

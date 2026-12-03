@@ -1055,17 +1055,14 @@ def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
     return folder if isinstance(folder, str) and folder else None
 
 
-def _record_change(record: dict, seat: Optional[str]) -> Optional[tuple]:
+def _account_change(workspace: Path, seat: Optional[str]) -> Optional[tuple]:
+    # One read of the launch record: a launch replacing it mid-check cannot pair two runs' accounts.
+    record = _launch_record(workspace, seat)
     launched, folder = _record_account(record), _record_folder(record, seat)
     if not launched or not folder:
         return None
     now_on = account_fingerprint(folder)
     return (launched, now_on) if now_on and now_on != launched else None
-
-
-def _account_change(workspace: Path, seat: Optional[str]) -> Optional[tuple]:
-    # One read of the launch record: a launch replacing it mid-check cannot pair two runs' accounts.
-    return _record_change(_launch_record(workspace, seat), seat)
 
 
 def launch_account_change(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
@@ -1088,9 +1085,11 @@ def session_seat(env=None) -> tuple:
 
 
 # After its folder signs in to another account a session is HELD on its launch account (a stored
-# sign-in file), MOVED to the folder's (a request finished since), or PENDING (its next request moves it).
-HELD, PENDING, MOVED = "held", "pending", "moved"
+# sign-in file), else PENDING, then LIKELY on the folder's once two requests have finished since.
+HELD, PENDING, LIKELY = "held", "pending", "likely"
 SIGNIN_USE_FILE = "session-signin-use.json"
+# A reading of the account just left may still arrive this long after the move (a request sent before it).
+MOVE_SETTLE_S = 15 * 60.0
 
 
 def requests_from_statusline(status) -> Optional[float]:
@@ -1101,71 +1100,122 @@ def requests_from_statusline(status) -> Optional[float]:
     return float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) else None
 
 
-def _signin_use(workspace: Path, seat: Optional[str]) -> Optional[tuple]:
-    """(launched, now_on, HELD|PENDING|MOVED) for the core (or worker `seat`) whose folder is signed
-    in to another account than it launched on; else None, unread included. Digests only."""
-    record = _launch_record(workspace, seat)
-    change = _record_change(record, seat)
-    if not change:
-        return None
-    if stored_signin(_record_folder(record, seat)):
-        return (*change, HELD)
-    seen = _seen_use(workspace, seat, record, change[1])
-    return (*change, MOVED if seen.get("moved") is True else PENDING)
+def resets_from_statusline(status) -> dict:
+    """{window: resets_at} for each usage window the status line input reports: numbers that belong
+    to one account, so a different one is another account's reading. {} when it carries none."""
+    limits = status.get("rate_limits") if isinstance(status, dict) else None
+    out = {}
+    for name, win in (limits.items() if isinstance(limits, dict) else ()):
+        reset = win.get("resets_at") if isinstance(win, dict) else None
+        if isinstance(reset, (int, float)) and not isinstance(reset, bool):
+            out[str(name)] = float(reset)
+    return out
 
 
-def _seen_use(workspace: Path, seat: Optional[str], record: dict, to: str) -> dict:
-    """What observe_session_use kept for this launch and this account, {} when nothing."""
+def _seen_use(workspace: Path, seat: Optional[str], record: dict) -> dict:
+    """What observe_session_use kept for this launch, {} when nothing."""
     try:
         seen = json.loads(status_read_path(_seat_file(SIGNIN_USE_FILE, seat),
                                            Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    same = isinstance(seen, dict) and seen.get("launched_at") == record.get("at") and seen.get("to") == to
-    return seen if same else {}
+    same = isinstance(seen, dict) and seen.get("launched_at") == record.get("at") and isinstance(seen.get("on"), str)
+    return seen if same and seen["on"] else {}
 
 
-def observe_session_use(workspace: Path, status, env=None) -> None:
-    """Called with each status line input of the session `env` describes. Once its folder is signed
-    in to another account and holds no stored sign-in file, the first sight keeps the request total;
-    a later, larger total is a request finished since, so the session is MOVED. Never raises."""
+def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
+    """(on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it makes
+    its requests on, the one its folder is signed in to, and how they differ (None: they do not, or
+    unread). `on` is the launch account until a reading proved a move (observe_session_use)."""
+    record = _launch_record(workspace, seat)
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    now_on = account_fingerprint(folder) if launched and folder else None
+    if not now_on:
+        return launched, None, None
+    if stored_signin(folder):
+        return launched, now_on, HELD if now_on != launched else None
+    seen = _seen_use(workspace, seat, record)
+    on = seen.get("on") or launched
+    if on == now_on:
+        return on, now_on, None
+    likely = seen.get("to") == now_on and int(seen.get("grown") or 0) >= 2
+    return on, now_on, LIKELY if likely else PENDING
+
+
+def _still_open(left, now: float) -> dict:
+    """The kept window resets that have not passed: only those tell two accounts' readings apart."""
+    return {k: v for k, v in left.items() if isinstance(v, (int, float)) and v > now} if isinstance(left, dict) else {}
+
+
+def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
+    """Called with each status line input of the session `env` describes, whose folder holds no stored
+    sign-in file. Each switch of the folder's sign-in (observe_switch) starts over: the usage windows'
+    resets first seen are the account's it is leaving, and only a reading whose still-open window
+    resets differ proves the session is on the folder's account. Finished requests alone (the request
+    total grew twice) only make it LIKELY. Never raises."""
     try:
         known, seat = session_seat(env)
-        spent = requests_from_statusline(status)
-        if not known or spent is None:
+        record = _launch_record(workspace, seat) if known else {}
+        launched, folder = _record_account(record), _record_folder(record, seat)
+        if not launched or not folder or stored_signin(folder):
             return
-        record = _launch_record(workspace, seat)
-        change = _record_change(record, seat)
-        if not change or stored_signin(_record_folder(record, seat)):
+        now = time.time() if now is None else now
+        switch = observe_session_switch(workspace, seat, now)
+        if not switch:
             return
-        seen = _seen_use(workspace, seat, record, change[1])
-        if not seen:
-            seen = {"launched_at": record.get("at"), "to": change[1], "requests_ms": spent, "moved": False}
-        elif seen.get("moved") is not True and spent > float(seen.get("requests_ms")):
-            seen = {**seen, "moved": True}
+        spent, resets = requests_from_statusline(status), resets_from_statusline(status)
+        seen = _seen_use(workspace, seat, record)
+        if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
+            new = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
+                   "to": switch["account"], "requests_ms": spent, "grown": 0, "left": resets}
+        elif seen["on"] == seen["to"]:
+            return
         else:
-            return
-        write_status(_seat_file(SIGNIN_USE_FILE, seat), seen, workspace=Path(workspace))
+            new, kept, left = dict(seen), seen.get("requests_ms"), _still_open(seen.get("left"), now)
+            if spent is not None and spent != kept:
+                # A smaller total is a new conversation's: counted from there, never as a request.
+                new.update(requests_ms=spent, grown=int(seen.get("grown") or 0) + (kept is not None and spent > kept))
+            if not left:
+                new["left"] = resets
+            elif any(k in resets and resets[k] != v for k, v in left.items()):
+                new.update(on=seen["to"], moved_at=now, left=left)
+        if new != seen:
+            write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
 
 
+def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
+    """Whether `status` still shows the usage windows of the account the session `env` describes
+    moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
+    try:
+        known, seat = session_seat(env)
+        seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
+        now = time.time() if now is None else now
+        if seen.get("on") != seen.get("to") or not 0 <= now - float(seen.get("moved_at")) <= MOVE_SETTLE_S:
+            return False
+        left, resets = _still_open(seen.get("left"), now), resets_from_statusline(status)
+        return bool(left) and all(resets.get(k) == v for k, v in left.items())
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
-    """The account the running core (or worker `seat`) makes its requests on: its folder's once it
-    has MOVED there, else the one it was launched with (running_account). Digests only."""
-    use = _signin_use(workspace, seat)
-    return use[1] if use and use[2] == MOVED else running_account(workspace, seat)
+    """The account the running core (or worker `seat`) makes its requests on: the one it was launched
+    with (running_account) until a reading proved it moved to its folder's. Digests only."""
+    launched = running_account(workspace, seat)
+    return _signin_use(workspace, seat)[0] or launched
 
 
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
-    """(launched, now_on, HELD|PENDING) when the session `env` describes (session_seat) was launched
-    on one account and its folder is signed in to another it does not use yet; None once it has
-    MOVED there, and for anything unread. Digests only."""
+    """(on, now_on, HELD|PENDING|LIKELY) when the session `env` describes (session_seat) makes its
+    requests on one account and its folder is signed in to another; None once a reading proved it
+    moved there, and for anything unread. Digests only."""
     known, seat = session_seat(env)
     if not known:
         return None
     use = _signin_use(workspace, seat)
-    return use if use and use[2] != MOVED else None
+    return use if use[2] else None
 
 
 def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],

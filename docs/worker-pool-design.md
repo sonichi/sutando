@@ -533,8 +533,9 @@ no desktop account store can only move onto whatever account the folder is signe
 to now; nothing here stores or copies a sign-in. With a stored sign-in file, until it
 has moved the worker's status line names the account it launched on and "restart to use
 <new>" (or "previous account · restart to switch"), never the folder's new account. With
-none, it reads "next request uses <new>" until a request has finished since the change,
-then names the new account. The adoption relies on Claude Code's
+none, it reads "next request uses <new>" until two requests have finished since the change,
+then names the new account; its usage is filed under the new account only once a reading
+shows that account's own usage windows. The adoption relies on Claude Code's
 behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
 otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
 next task.
