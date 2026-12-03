@@ -167,6 +167,7 @@ CONTROLS = "account_controls"  # the desktop draws the core's account controls i
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
 GONE = "That account is no longer on my list. Ask me for the account card again."
 STALE_LEAD = "That card was out of date, so I didn't act on that tap. This is the current one."
+NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you can do with its sign-in."
 
 
 def already_on(label: str) -> str:
@@ -1364,6 +1365,14 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         if ok is None:
             release_tap(ws, tap)
             audit(ws, headers, audit_key, "already_using", t)
+            if words.startswith(signins.IN_USE_UNSAVED.split("{")[0]):
+                # A fresh card carries the "Replace saved sign-in" button the words point to.
+                posted = fresh_card(ws, room, words, f"account-card:local:{ac.send_key(room, tap, now)}:card",
+                                    reply_to=event, core=core or None, execute=execute, now=now, run=run)
+                if posted.get("event_id"):
+                    return _emit({"status": "say", "say": words, "event_id": posted["event_id"]})
+                return _emit({"status": "say", "say": f"{already_on(names[key])} {NO_FRESH_CARD}",
+                              "card_why": posted.get("why", "")})
             return _emit({"status": "say", "say": already_on(names[key])})
         moved = moved if leaving else bool(ok)
         if ok and moved:

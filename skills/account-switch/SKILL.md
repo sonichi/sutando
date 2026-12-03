@@ -80,9 +80,15 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions follow on their next request." Running sessions re-read the item within about 30 s; the core is not restarted.
 - **Only a working sign-in is switched to.** Before the write, a saved sign-in expiring within 5 minutes
   is refreshed with its refresh token at Claude Code's token endpoint; the renewed one is saved back to
-  its item and used. Refused by the endpoint (400/401/403): "<label>'s saved sign-in has expired, so I kept
-  the account in use. Tap "Add account" to sign <label> in again." No answer, another status, or an
+  its item and used. Refused by the endpoint with `invalid_grant` (400/401/403): "<label>'s saved sign-in has expired, so I kept
+  the account in use. Tap "Add account" to sign <label> in again." No answer, another status, a refusal
+  without `invalid_grant` (a proxy's 403), or an
   answer without a token and an expiry more than 5 minutes away is "I couldn't check …", never taken as working. Either way the folder is untouched.
+  When the folder is already on <label> with a sign-in no saved copy knows (a terminal `/login`),
+  "Use <label>" changes nothing, whatever the saved copy's state: it answers "You're already on <label>…"
+  with a fresh card whose "Replace saved sign-in" is the only way to keep the one in use; it never writes
+  the saved copy over it or sends the owner to "Add account". If that card can't be posted, the answer
+  says nothing changed and to open the account card again.
   When the sign-in being left was not saved, the answer names that account, not the one switched to.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
@@ -97,7 +103,7 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   `.claude.json` names that has no saved copy yet. It never overwrites a saved copy: a late refresh
   write-back of the previous account, a refresh that rotated the token (Claude Code stores the refresh
   token a refresh answers with) and a sign-in made elsewhere look the same, and no non-secret fact tells
-  them apart. The card then says "The sign-in in use isn't saved: …" and offers **Replace saved
+  them apart. The card then says "This sign-in isn't saved yet. …" and offers **Replace saved
   sign-in** with a confirm ("Keep this as the saved sign-in for <label>? I can't tell whose it is: choose
   this only if you signed in to <label> again or it was refreshed, not if you just switched away from
   another account."). The tap acts only
