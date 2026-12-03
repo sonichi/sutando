@@ -562,10 +562,13 @@ def click_input(given) -> dict:
 SEALED_LINE_SUFFIX = ": hidden"
 
 
-def sealed_tap_words(click: Optional[dict], said: str) -> str:
+def sealed_tap_words(click: Optional[dict], said: str, record: Optional[Mapping]) -> str:
     """The tap's own action when `said` is the line a client shows for it while sealing the card's input
-    ("<action>: hidden"); `said` unchanged otherwise. The click and its card are still checked as usual."""
-    if click is not None and said == click["action"] + SEALED_LINE_SUFFIX:
+    ("<action>: hidden") and the issued card's `record` lists that action as one that takes the sealed input;
+    `said` unchanged otherwise. The click and its card are still checked as usual."""
+    sealed = (record or {}).get("sealed")
+    if click is not None and said == click["action"] + SEALED_LINE_SUFFIX and isinstance(sealed, list) \
+            and click["action"] in sealed and str((record or {}).get("card_id") or "") == click["card_id"]:
         return click["action"]
     return said
 
@@ -717,7 +720,7 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
     event = str(headers.get("reply_to_event") or "")
     entry = issued_cards.live(workspace, event, now=now)
     click = card_click(headers)
-    said = sealed_tap_words(click, said)
+    said = sealed_tap_words(click, said, entry if entry is not None else issued_cards.retired(workspace, event, now=now))
     if entry is None and click is not None and click["action"] == said:
         old = issued_cards.retired(workspace, event, now=now)
         if old is not None and old.get("card_id") == click["card_id"] and isinstance(old.get("offers"), dict) \
