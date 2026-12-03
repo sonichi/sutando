@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -31,14 +30,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "src" / "agent" / "claude" / "cli" / "session-launch.sh"
+SEED = SCRIPT.parent / "seed_claude_config.py"
 
 
 def _seed_program() -> str:
-    """Extract the embedded `python3 - <<'PY' … PY` seed program verbatim."""
-    txt = SCRIPT.read_text()
-    m = re.search(r"<<'PY'.*?\n(.*?)\nPY\b", txt, re.S)
-    assert m, "seed PY heredoc not found in session-launch.sh — did the seed block move?"
-    prog = m.group(1)
+    """The seed file session-launch.sh runs (source-tied: the launcher must still name it)."""
+    assert SEED.name in SCRIPT.read_text(), "session-launch.sh no longer runs the seed file"
+    prog = SEED.read_text()
     assert "skipDangerousModePermissionPrompt" in prog, \
         "extracted seed program no longer references skipDangerousModePermissionPrompt"
     return prog
@@ -47,11 +45,10 @@ def _seed_program() -> str:
 def _run(program: str, ccd: Path, accept_bypass: bool, home: Path):
     """Run the seed program with controlled env; return the parsed settings.json or None."""
     env = dict(os.environ)
-    env["_ccd"] = str(ccd)
-    env["_cwd"] = ""  # no trust-seed dir — isolate the dangerous-mode path
-    env["_accept_bypass"] = "1" if accept_bypass else ""
     env["HOME"] = str(home)  # so the ~/.claude.json read is hermetic (absent)
-    r = subprocess.run([sys.executable, "-c", program],
+    # No --trust-dir: isolate the dangerous-mode path.
+    r = subprocess.run([sys.executable, "-c", program, "--config-dir", str(ccd),
+                        *(["--accept-bypass"] if accept_bypass else [])],
                        env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, f"seed program errored: {r.stderr}"
     sp = ccd / "settings.json"

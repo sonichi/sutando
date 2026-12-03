@@ -9,16 +9,18 @@ daemon, or the stub in this directory. Each `tasks/task-*.txt` becomes one
 which delivers into a thread owned by a running interactive TUI. Stdlib only.
 
 Tier policy is task_io.turn_policy's, from the attested headers only; this module maps its
-capabilities. A durable turn (the owner, and an attested collaborator) runs on the thread kept
-per channel_id (state/threads/<key>) in the configured cwd and sandbox; a restricted turn (any
-other non-owner, unless --no-allow-non-owner) runs on its own ephemeral thread, read-only, in an
-empty temp dir. Every non-owner turn carries the shared NON_OWNER_NOTE; only the owner continues
-the owner's own conversation (--resume-thread, --push); a collaborator joins a channel's kept thread only
-when its file says it is shared, else it gets the channel's separate shared thread. A refused turn gets
-NON_OWNER_REFUSED.
+capabilities. A durable turn (the owner, and an attested collaborator) runs on the agent's ONE shared
+thread, whatever room it came from (state/thread, 0600, resumed after an app-server restart), in the
+configured cwd and sandbox, as local Claude Code keeps one session and the Codex core's seat one thread;
+every such prompt opens with its room, its sender and that the reply goes back to that room
+(shared_thread_lead). A restricted turn (any other non-owner, unless --no-allow-non-owner; an attested
+collaborator too under --no-allow-collaborator, served_policy) runs on its own ephemeral thread,
+read-only, in an empty temp dir. Every non-owner turn carries the shared
+NON_OWNER_NOTE. The owner's own conversation (--resume-thread) goes to an owner-only thread
+(state/owner-thread) that only the owner's DM turns continue, never the shared thread; only the owner
+reaches a TUI thread (--push). A refused turn gets NON_OWNER_REFUSED.
 """
 import argparse
-import hashlib
 import json
 import os
 import queue
@@ -31,15 +33,19 @@ import threading
 import time
 import uuid
 
-from ... import account_switch, card_desk, connector_cards, held_start, live_view, model_switch, quota_notice, signin_watch
+from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
+                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch)
 from ...acp_host import quoted
+from ...bounded_file_read import read_regular
 from ...collaborator_turn import TIER_BLOCK_END, TIER_BLOCK_HEADER, TIER_REWRITES, stage_own_attachments, with_staged_paths
 from ...relay_loop import count_arg
-from ...task_io import (AUDIENCE_RULE, DONE_KEEP, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, OWNER_CAPABILITIES,  # noqa: F401
+from ...task_io import (ALLOW_COLLABORATOR_FLAG, AUDIENCE_RULE,
+                        DONE_KEEP, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, OWNER_CAPABILITIES,  # noqa: F401
                         LockRefused, acquire_lock, attested_headers, exit_on_sigterm, holder_consumer, load_done,
                         make_dirs, non_owner_note, parse_task, pid_alive, exit_code, record_done, refusal_body,
-                        release_lock,
+                        release_lock, COLLABORATOR,
                         root_path, start_time, stop_requested, turn_policy, write_atomic)
+from . import device_login
 
 CLIENT = {"name": "ag2-sparrow-codex", "version": "0.1.0"}
 APPROVAL_REQUESTS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
@@ -53,6 +59,12 @@ MODEL_ALLOWLIST = ("gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt
 NO_INTEGRATIONS = {"web_search": "disabled",
                    "features": dict.fromkeys(("apps", "plugins", "hooks", "memories", "browser_use",
                                               "browser_use_external", "computer_use", "in_app_browser"), False)}
+
+
+# The tools the ag2-space server's shim grants the owner's DM thread, the one thread no collaborator runs on:
+# Codex keeps a thread's MCP servers for its life, so this grant must be the same for every turn on it.
+ROOM_TOOLS = mcp_auth.OWNER_TOOLS
+ROOM_TOOLS_STARTUP_S = 30       # the proxy discovers and mints before it lists; Codex's default (10 s) is tight
 
 
 class IntegrationsUnknown(RuntimeError):
@@ -180,6 +192,7 @@ HELD_WAIT_S = held_start.WAIT_S
 # one refused because its login no longer works. Only these are read: an error's words never decide either.
 USAGE_LIMIT_INFO, UNAUTHORIZED_INFO = "usagelimitexceeded", "unauthorized"
 LIMITED_NO_SEND = "[no-send] Codex is at its usage limit; the owner was sent the account card\n"
+LIMITED_FOR_OTHERS = "Codex has reached its usage limit, so I can't answer right now. Its owner has been told."
 # Still refused after the app-server was restarted on the login on disk: the owner is shown the account card.
 SIGNED_OUT = account_switch.LAPSED
 SIGNED_OUT_ELSEWHERE = ("Codex's sign-in on this computer no longer works. My owner can sign in again by sending "
@@ -212,6 +225,7 @@ def unauthorized(error) -> bool:
 MODEL_REFUSED_INFO = "modelnotfound"
 _MODEL_REFUSED = re.compile(r"\bmodel\b.{0,80}\bis not supported\b", re.IGNORECASE)
 PICKED = ("model-picked", "model-pending", "model-same")
+CARD_RETRY_S = 5.0   # a card line to someone other than the owner that could not be written is tried again
 HOLD_S = 600.0       # a message waiting for a model pick is answered in words after this long
 RELEASED_KEEP = 20   # tasks remembered as having waited once, until each is answered
 
@@ -243,9 +257,45 @@ def limit_reset(snapshot, now=None) -> "float | None":
         if isinstance(used, (int, float)) and used >= 100 and isinstance(at, (int, float)) and at > now:
             found.append(float(at))
     return max(found) if found else None
-OWNER_ONLY, SHARED = "owner-only", "shared"   # third line of a thread file; absent: an older file, unknown
-SHARED_SUFFIX = ".shared"               # a collaborator's thread where the kept thread is not known to be shared
+
+
+# "Switch account" from the owner's phone: the device-code sign-in (link and one-time code on the card), which
+# finishes on any device; the browser sign-in only finishes on this computer (owner 11-27).
+SWITCH_ANYWHERE = True
+USAGE_READ_S = 10.0     # `account/rateLimits/read`: a usage read before a card ask waits no longer than this
+NOT_SAVED = "That account is no longer saved on this computer. Send /account for a new card."
+SWITCH_BUSY = "A switch is already waiting for the app on this computer. Send /account again in a minute."
+SWITCH_ASKED = ("Switching to %s… The app on this computer makes the switch; I move to the new account as soon "
+                "as it does. Send /account to see which account I'm on.")
+SWITCH_FILE = "codex-switch.json"      # under state/: the pick waiting for the app's answer (one at a time)
+SWITCH_UNCLAIMED_S, SWITCH_GIVE_UP_S = 90.0, 600.0
+NOW_USING = "Now using %s."
+SWITCHED_UNVERIFIED = "Switched to %s on this computer; not yet confirmed. The next message runs on it."
+SWITCH_REFUSED = "Could not switch to %s: %s."
+SWITCH_RESTARTED = "The app restarted during the switch. Send /account to see which account I'm on."
+SWITCH_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
+                    "switch Codex accounts from the phone yet. Nothing was changed.")
+SWITCH_UNTOLD = ("The app on this computer has not said how the switch to %s ended. Send /account to see which "
+                 "account I'm on.")
+
+
+def usage_state(answer, now=None) -> "dict | None":
+    """From an `account/rateLimits/read` answer: the snapshot when it says the account is out of usage now (a
+    window used up, a limit it names as reached, or ordinary usage not allowed); {} when every window it gives
+    has usage left; None when it does not say (no window with a number, or an answer of another shape)."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("rateLimits"), dict):
+        return None
+    snapshot = answer["rateLimits"]
+    if (limit_reset(snapshot, now) is not None or snapshot.get("rateLimitReachedType")
+            or answer.get("ordinaryUsageAllowed") is False):
+        return snapshot
+    used = [w.get("usedPercent") for w in (snapshot.get(n) for n in ("primary", "secondary")) if isinstance(w, dict)]
+    used = [u for u in used if isinstance(u, (int, float)) and not isinstance(u, bool)]
+    return {} if used and all(u < 100 for u in used) else None
+SHARED_THREAD = "thread"     # under state/: the one shared thread's id (0600), as the Codex core's seat keeps its own
 RESUME_MARKER = "resume-thread-taken"   # under state/: the --resume-thread id already carried over
+OWNER_THREAD = "owner-thread"   # under state/: the owner-only conversation (0600) only the owner's DM turns resume
+LEGACY_OWNER_ONLY = "owner-only"   # third line of an earlier version's state/threads/<key> file
 
 
 def log(*a):
@@ -259,29 +309,60 @@ def child_env():
     return env
 
 
-def channel_key(channel_id):
-    """File name for a channel's thread: a digest, so no id can escape the directory or
-    collide with another; the readable id is kept inside the file."""
-    return hashlib.sha256(channel_id.encode("utf-8")).hexdigest() if channel_id else "default"
-
-
-def bound_thread_id(spec, channel_id):
-    """`--thread-id CHANNEL_ID=THREAD` names the one channel that may resume THREAD."""
-    if not spec or "=" not in spec:
+def thread_seed(spec):
+    """`--thread-id THREAD`: the thread the shared thread resumes when none is saved yet. The older
+    `CHANNEL_ID=THREAD` named one owner channel's own thread; it never seeds the thread every room shares."""
+    if not spec:
         return None
-    channel, thread = spec.split("=", 1)
-    return thread if channel == (channel_id or "") else None
+    if "=" in spec:
+        log("--thread-id %s names one channel's thread (the older form); the shared thread does not resume it"
+            % spec.split("=", 1)[0][:80])
+        return None
+    return spec.strip() or None
 
 
-def saved_thread(path):
-    """(thread id or None, its class: OWNER_ONLY, SHARED, or None when unknown) from a channel's thread file."""
+def saved_shared_thread(path):
+    """The shared thread's id from its file (the first line), or None when there is none."""
     try:
         with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            return f.readline().strip() or None
     except FileNotFoundError:
-        return None, None
-    cls = lines[2] if len(lines) > 2 and lines[2] in (OWNER_ONLY, SHARED) else None
-    return (lines[0].strip() or None) if lines else None, cls
+        return None
+
+
+def keep_thread(path, thread_id):
+    """Save the shared thread's id, readable by its owner only, through a sibling temp file and a rename."""
+    tmp = os.path.join(os.path.dirname(path), ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(thread_id + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)     # an existing temp file keeps its mode under O_CREAT
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _one_line(value):
+    return " ".join(str(value).split())[:200]
+
+
+def shared_thread_lead(headers, task_id, kind):
+    """The first paragraph of every prompt on the shared thread: which room the turn is from, who sent it and that
+    its reply goes back to that room, from the attested headers and turn_policy's `kind` for them only. The thread
+    also holds other rooms' turns."""
+    room = _one_line(headers.get("channel_id") or headers.get("source_room_id") or "task:%s" % task_id)
+    sender = headers.get("user_id") or headers.get("sender_name") or (
+        "your owner" if kind == OWNER else "an unknown sender")
+    return ("[shared thread] This turn is from room %s, sent by %s (access_tier=%s, collaborator=%s), as Sparrow's "
+            "attested task headers say. Your reply to this turn goes back to room %s, and only there. This one "
+            "thread also carries earlier turns from your owner and collaborators in other rooms: answer this "
+            "sender, in this room, and never repeat what was said in another room to a sender who is not your owner."
+            % (room, _one_line(sender), _one_line(headers.get("access_tier") or "guest"),
+               "true" if kind == COLLABORATOR else "false", room))
 
 
 class Rpc:
@@ -354,6 +435,15 @@ class Rpc:
             self.p.wait()
         self.p.stdout.close()
         self.err.close()
+
+
+def served_policy(headers, allow_non_owner=True, allow_collaborator=True):
+    """turn_policy, with a collaborator the install withholds (--no-allow-collaborator) served exactly as any
+    other non-owner: restricted under allow_non_owner, else refused; never the shared thread."""
+    policy = turn_policy(headers, allow_non_owner, allow_collaborator)
+    if policy.unlock == ALLOW_COLLABORATOR_FLAG:
+        policy = turn_policy(dict(headers, collaborator="false"), allow_non_owner)
+    return policy
 
 
 def capabilities(headers):
@@ -436,8 +526,9 @@ class SigninUnknown(SigninNotReady):
 
 
 class Connector:
-    def __init__(self, rpc_factory, args, note=None):
+    def __init__(self, rpc_factory, args, note=None, proxy_entry=None):
         self.rpc_factory = rpc_factory
+        self.proxy_entry = proxy_entry or mcp_stdio.stdio_entry
         # The sign-in each server starts with is read before it is spawned (a fingerprint; None when
         # auth.json could not be read): a change it may not have seen is then never taken for its own.
         home = signin_watch.codex_home()
@@ -454,8 +545,9 @@ class Connector:
         self.note = note if note is not None else non_owner_note()
         self.thread_id = None
         self.last_thread = None   # the thread the current task ran on, for its metrics row
-        self.live = {}            # channel key -> owner thread id open on the current server
-        self.owner_only_keys = set()
+        self.shared_open = None   # the shared thread's id once it is open on the current server
+        self.owner_open = None    # the owner-only thread's id once it is open on the current server
+        self.launches = {}        # thread id -> its ag2-space server's launch id, which a turn's grant must name
         self.scratch_cwd = None
         self.declined = []
         self.turn_id = None       # the turn now running, once turn/start has named it
@@ -465,6 +557,7 @@ class Connector:
         state = getattr(args, "state", None)
         self.view = live_view.Writer(live_view.path_of(os.path.dirname(state))) if state else None
         self.rerouted = ""        # the model Codex moved the current turn to, when it said so
+        self.card_retry_at = {}   # task id -> when a card line that could not be written is tried again
         self._models = self._accounts = self._quota = None
         self.rate_limits = {}
         # The current turn's error when it said the account is out of usage, or its login no longer works.
@@ -495,8 +588,132 @@ class Connector:
                 self.args.state, getattr(self.args, "bridge_state", None), "Codex", self.card_answer, quoted, log,
                 read=self.account_label, begin=self.begin_login,
                 cancel=lambda login: self.rpc.request("account/login/cancel", {"loginId": login}),
-                opener=lambda url: open_page(url), runtime="codex", lapsed=self.login_refused)
+                opener=lambda url: open_page(url), runtime="codex", lapsed=self.login_refused,
+                limit=lambda: self.quota.says())
+            # "Add account" from the owner's phone: Codex's device-code sign-in, run by its own CLI here.
+            self._accounts.remote = device_login.Remote(self._accounts, self.args.state, self.root,
+                                                        getattr(self.args, "codex", "codex"), child_env(), log)
+            self._accounts.switch_anywhere = SWITCH_ANYWHERE
+            if getattr(self.args, "agent_id", None):
+                # The desktop's dropdown on the phone: the accounts the app saved for this agent, a pick switched by it.
+                self._accounts.saved, self._accounts.pick = self.saved_accounts, self.pick_saved
         return self._accounts
+
+    def saved_accounts(self):
+        """{key: address} of the Codex accounts the desktop app saved for this agent; none when this agent's
+        Codex home is not its own (a switch there would change another login). None, and so no dropdown, until
+        the app says it takes Codex requests in this home (its consumer marker)."""
+        home = os.environ.get("CODEX_HOME") or ""
+        if not home or not account_request.consumer_takes(home, "codex"):
+            return None
+        try:
+            home = device_login.own_home(child_env(), device_login.installed_homes())
+        except device_login.Refused:
+            return {}
+        return desktop_accounts.codex_saved(self.args.agent_id, home)
+
+    def pick_saved(self, key, sent, result_file) -> str:
+        """The owner picked saved account `key` on a card that offered it: ask the desktop app to switch to it
+        (account_request's request in CODEX_HOME), shown in place of the card; signin_settle then restarts Codex."""
+        accounts, agent_card = self.accounts, connector_cards._core()[0]
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if agent_card.owner_may_act(sent) is not None or card_desk.in_room(sent) \
+                or not account_switch.offered_on(self.root, tapped, key):
+            accounts.publish(result_file, quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        try:
+            home = device_login.own_home(child_env(), device_login.installed_homes())
+        except device_login.Refused as e:
+            accounts.say(room, accounts.card("error", "Could not switch: %s" % e), result_file, tapped)
+            return "account-refused"
+        email = desktop_accounts.codex_saved(self.args.agent_id, home).get(key)
+        if not account_request.consumer_takes(home, "codex"):
+            email = ""
+        if not email:
+            accounts.say(room, accounts.card("error", NOT_SAVED), result_file, tapped)
+            return "account-not-saved"
+        # The request file of Claude Code's phone switch (account_request, v2), in CODEX_HOME: one at a time.
+        account_request.retire_claims(home, SWITCH_GIVE_UP_S)
+        if account_request.request_nonce(home) is not None or account_request.claimed_any(home):
+            accounts.say(room, accounts.card("info", SWITCH_BUSY), result_file, tapped)
+            return "account-busy"
+        nonce = str(uuid.uuid4())
+        try:
+            account_request.write_request(home, key, nonce, time.time())
+        except OSError as e:
+            log("switch request not written:", "%s: %s" % (type(e).__name__, str(e)[:200]))
+            accounts.say(room, accounts.card("error", "Could not switch: the request for the app could not be "
+                                                            "written."), result_file, tapped)
+            return "account-not-asked"
+        self.keep_switch({"nonce": nonce, "email": email, "room": room, "edit": tapped, "home": home,
+                          "at": time.time()})
+        accounts.say(room, accounts.card("pending", SWITCH_ASKED % email), result_file, tapped)
+        return "account-switching"
+
+    def keep_switch(self, rec) -> None:
+        path = os.path.join(self.args.state, SWITCH_FILE)
+        if rec:
+            write_atomic(path, json.dumps(rec))
+        else:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+    def switch_waiting(self) -> dict:
+        try:
+            with open(os.path.join(self.args.state, SWITCH_FILE), encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return rec if isinstance(rec, dict) and account_request.NONCE_RE.fullmatch(str(rec.get("nonce") or "")) else {}
+
+    def switch_tick(self, now=None) -> str:
+        """The pick waiting for the app: its answer (account_request's v2 receipt in CODEX_HOME), shown in place of the
+        "Switching to …" card; what was told, '' while it still waits. Only that receipt says how it ended: the app
+        installs the login before its own check, which may still roll it back, so auth.json on the account picked
+        never says "Now using" by itself."""
+        rec = self.switch_waiting()
+        if not rec:
+            return ""
+        now = time.time() if now is None else now
+        home, nonce, email = str(rec.get("home") or ""), rec["nonce"], str(rec.get("email") or "")
+        receipt = os.path.join(home, account_request.RESULT % nonce)
+        text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
+        said = None
+        if text is not None:
+            data = account_request._parsed(text, nonce)
+            if data.get("unknown") is True or data.get("unreadable"):
+                said = ("info", SWITCH_RESTARTED)
+            elif data.get("ok"):
+                name = account_switch.shown(desktop_accounts.email_only(data["label"])) or email
+                verified = data.get("verified") is True
+                said = ("done", NOW_USING % name) if verified else ("info", SWITCHED_UNVERIFIED % name)
+            else:
+                why = account_request.one_line(data.get("error") or "the app refused")
+                said = ("error", SWITCH_REFUSED % (email, why.rstrip(".")))
+        elif account_request.request_nonce(home) == nonce and now - float(rec.get("at") or 0) >= SWITCH_UNCLAIMED_S:
+            if account_request.withdraw(home, nonce):
+                said = ("error", SWITCH_UNCLAIMED)
+        elif now - float(rec.get("at") or 0) >= SWITCH_GIVE_UP_S:
+            try:        # this pick's claim, never answered: it no longer holds later picks back
+                os.unlink(os.path.join(home, account_request.CLAIMED % nonce))
+            except OSError:
+                pass
+            said = ("info", SWITCH_UNTOLD % email)
+        if said is None:
+            return ""
+        if not self.accounts.post(rec.get("room"), self.accounts.card(*said), key="codex-switch:" + nonce,
+                                  edit=str(rec.get("edit") or "")):
+            return ""       # told on a later look
+        if text is not None:
+            try:
+                os.unlink(receipt)
+            except OSError:
+                pass
+        self.keep_switch({})
+        log("account switch ->", said[0])
+        return said[1]
 
     @property
     def quota(self):
@@ -504,7 +721,8 @@ class Connector:
         if self._quota is None:
             self._quota = quota_notice.QuotaNotice(
                 self.args.state, getattr(self.args, "bridge_state", None), "Codex",
-                lambda text: self.accounts.card("pending", text, ask=True), self.accounts.using, log)
+                lambda text: self.accounts.card("pending", text, ask=True), self.accounts.using, log,
+                note=lambda text: self.accounts.card("pending", text), account=lambda: self.signin_account or "")
         return self._quota
 
     def saw_rate_limits(self, params, tell=True) -> str:
@@ -516,13 +734,14 @@ class Connector:
         self.rate_limits = snap
         return self.quota_hit() if tell and limit_reset(snap) is not None else ""
 
-    def quota_hit(self, error=None) -> str:
-        """Codex is out of usage: tell the owner once (quota_notice), with the reset time when it said one."""
+    def quota_hit(self, error=None, task: str = "", task_text: str = "") -> str:
+        """Codex is out of usage: tell the owner (quota_notice), with the reset time when it said one: once
+        for the limit, and once more for each message of theirs (`task`) it refuses after that."""
         at = limit_reset(self.rate_limits)
         reset = quota_notice.reset_from_epoch(at) if at else \
             quota_notice.reset_from_text((error or {}).get("message") if isinstance(error, dict) else "")
         try:
-            done = self.quota.hit(reset, at)
+            done = self.quota.hit(reset, at, task=task, task_text=task_text)
         except Exception as e:  # noqa: BLE001 - a notice that cannot be sent never stops task service
             done = "quota-failed (%s: %s)" % (type(e).__name__, str(e)[:120])
         if done:
@@ -531,7 +750,46 @@ class Connector:
 
     @property
     def desk(self):
-        return card_desk.Desk(self.root, self.card_answer, quoted, [self.models, self.accounts])
+        return card_desk.Desk(self.root, self.card_answer, quoted, [self.models, self.accounts], self.limit_first,
+                              lambda: self.quota.says_in_room(), bridge_state=getattr(self.args, "bridge_state", None))
+
+    def limit_first(self, sent, result_file) -> str:
+        """Out of usage, the owner's ask for a card is answered by the limit's card (the account card, which says it).
+        With no limit on record (none was refused yet since a restart), the server is asked first."""
+        if not self.quota.says():
+            snapshot = self.usage_now()
+            if not snapshot:
+                return ""
+            self.rate_limits = snapshot
+            at = limit_reset(snapshot)
+            self.quota.asked_limit(quota_notice.reset_from_epoch(at) if at else "", at)
+            if not self.quota.says():
+                return ""
+        self.accounts.offer(sent, result_file)
+        self.quota.shown()
+        return "quota-card-asked"
+
+    def usage_now(self) -> "dict | None":
+        """The account's usage as the server reads it now (usage_state); None when it cannot be read."""
+        try:
+            return usage_state(self.rpc.request("account/rateLimits/read", {}, timeout=USAGE_READ_S))
+        except Exception as e:  # noqa: BLE001 - advisory: the card asked for is shown as before
+            log("usage not read:", "%s: %s" % (type(e).__name__, str(e)[:120]))
+            return None
+
+    def usage_at_start(self) -> str:
+        """Before the first task: a limit the account is at already is known (and told, once per limit) without
+        waiting for a turn to be refused, and one kept from before that the server says is over is cleared."""
+        snapshot = self.usage_now()
+        if snapshot:
+            self.rate_limits = snapshot
+            return self.quota_hit()
+        if snapshot == {}:
+            done = self.quota.cleared()
+            if done:
+                log("quota:", done, "(the server says the account has usage)")
+            return done
+        return ""
 
     def card_answer(self, result_file, body):
         """A card matter's answer, led by a model outcome this turn could only say in words."""
@@ -698,10 +956,112 @@ class Connector:
                                          else "missing" if "mcp_servers" not in config else type(servers).__name__))
         return dict(NO_INTEGRATIONS, mcp_servers={name: {"enabled": False} for name in servers})
 
-    def start_thread(self, caps, ephemeral):
+    def room_tools(self, caps, cwd):
+        """The thread config that adds the AG2 Space MCP server as this agent (`mcp_servers.ag2-space`, a stdio
+        entry running the desktop's proxy under the shim, which lists and forwards only ROOM_TOOLS), or {}: for a
+        turn without integrations, without --mcp-proxy-command or the agent's own token file, when the token
+        exchange fails, or when the effective config already names a server `ag2-space` (an override would merge
+        into it, never replace it). The relay token is in none of it: the proxy reads a 0600 descriptor."""
+        if not caps.integrations:
+            return {}
+        proxy, token_file = getattr(self.args, "mcp_proxy_command", None), getattr(self.args, "token_env_file", None)
+        if not proxy:
+            return {}
+        open_to = self.grant_state_open_to()
+        if open_to:
+            log("ag2-space MCP tools not offered: %s could read the agent's credentials or write the grant, "
+                "launcher and thread files under state/ (needs both --no-allow-collaborator and --no-allow-non-owner)"
+                % open_to)
+            return {}
+        if not token_file:
+            log("ag2-space MCP tools not offered: no --token-env-file (the agent's own token file)")
+            return {}
+        try:
+            res = self.rpc.request("config/read", {"cwd": cwd})
+        except RuntimeError as e:
+            if "server pipe closed" in str(e):
+                raise
+            log("ag2-space MCP tools not offered: config/read failed (%s)" % str(e)[:200])
+            return {}
+        config = res.get("config") if isinstance(res, dict) else None
+        servers = config.get("mcp_servers") if isinstance(config, dict) else None
+        if not isinstance(servers, dict):
+            log("ag2-space MCP tools not offered: config/read did not give config.mcp_servers as a mapping")
+            return {}
+        if mcp_auth.SERVER_NAME in servers:
+            log("ag2-space MCP tools not offered: Codex's config already has an mcp_servers.%s entry"
+                % mcp_auth.SERVER_NAME)
+            return {}
+        entry, why = self.proxy_entry(proxy, token_file, getattr(self.args, "agent_id", None) or "", self.args.state,
+                                      turn=uuid.uuid4().hex, tools=ROOM_TOOLS)
+        if entry is None:
+            log("ag2-space MCP tools not offered:", why)
+            return {}
+        log("ag2-space MCP tools offered on this thread (%d tools granted)" % len(ROOM_TOOLS))
+        env = {e["name"]: e["value"] for e in entry["env"]}
+        # The shim forwards a call only while a live per-turn grant names this launch (grant_room_tools).
+        env.update(mcp_stdio.grant_env(self.args.state, uuid.uuid4().hex))
+        return {"mcp_servers": {entry["name"]: {"command": entry["command"], "args": list(entry["args"]), "env": env,
+                                                "startup_timeout_sec": ROOM_TOOLS_STARTUP_S}}}
+
+    def grant_state_open_to(self):
+        """Who besides the owner is served a turn at all, or "": nobody. A collaborator's turn runs commands in
+        the owner's folder, where no sandbox stops reads; a restricted turn's confinement is known only by the
+        profile name Codex reports. So the tools need both kept out (--no-allow-collaborator and
+        --no-allow-non-owner), each read as exactly False: a setting that is missing or anything else is open."""
+        if getattr(self.args, "allow_collaborator", None) is not False:
+            return "a collaborator's turn"
+        if getattr(self.args, "allow_non_owner", None) is not False:
+            return "a non-owner's turn"
+        return ""
+
+    def bind_launch(self, tools):
+        """Remember which ag2-space launch the thread now open runs with (none when it runs without the tools)."""
+        launch = mcp_stdio.launch_of(tools)
+        if launch:
+            self.launches[self.thread_id] = launch
+        else:
+            self.launches.pop(self.thread_id, None)
+
+    def grant_room_tools(self, caps, tier):
+        """This turn's grant, written before turn/start when its thread runs with the tools and the turn has
+        integrations and is the owner's; else any grant is retired. True when written. A collaborator's turn gets
+        none until the room tools enforce its rooms and actions downstream (review on #6915)."""
+        state = getattr(self.args, "state", None)
+        launch = self.launches.get(self.thread_id) if caps.integrations and tier == "owner" and state else None
+        if not launch:
+            if state:
+                mcp_stdio.retire_grant(state)
+            return False
+        mcp_stdio.write_grant(state, launch, tier, ROOM_TOOLS, self.args.turn_timeout + self.args.interrupt_grace + 60)
+        return True
+
+    def resume_thread(self, caps, wanted, tools):
+        """(thread/resume's answer, the room tools it runs with). One refused or timed out with the tools is
+        resumed again without them, so the conversation is kept; raises as thread/resume does when that fails too."""
+        params = dict(self.thread_params(caps), threadId=wanted)
+        if tools:
+            try:
+                return self.rpc.request("thread/resume", dict(params, config=tools),
+                                        timeout=self.args.turn_timeout), tools
+            except (RuntimeError, TimeoutError) as e:
+                if "server pipe closed" in str(e):
+                    raise
+                log("thread/resume with the ag2-space MCP tools %s (%s); resuming the same thread without them"
+                    % ("timed out" if isinstance(e, TimeoutError) else "refused", str(e)[:200]))
+        return self.rpc.request("thread/resume", params, timeout=self.args.turn_timeout), {}
+
+    def start_thread(self, caps, ephemeral, tools=None):
+        """`tools`: room_tools' answer for the owner's DM thread (open_owner_thread), else none. A thread/start
+        refused with the room tools is started again without them: they never cost the turn its thread."""
         params = dict(self.thread_params(caps), ephemeral=ephemeral)
         if not caps.integrations:
             params["config"] = self.no_integrations(params["cwd"])
+            tools = {}
+        else:
+            tools = tools or {}
+            if tools:
+                params["config"] = tools
         if self.args.developer_instructions:
             params["developerInstructions"] = self.args.developer_instructions
         confined = caps.workspace == "isolated"
@@ -715,6 +1075,9 @@ class Connector:
         try:
             res = self.rpc.request("thread/start", params)
         except RuntimeError as e:
+            if tools and "server pipe closed" not in str(e):
+                log("thread/start with the ag2-space MCP tools refused (%s); starting it without them" % str(e)[:200])
+                return self.start_thread(caps, ephemeral, {})
             if not confined or "server pipe closed" in str(e):
                 raise
             raise Unconfined(str(e)[:200])
@@ -722,76 +1085,107 @@ class Connector:
         if confined and active != CONFINED_PROFILE:
             raise Unconfined("thread/start answered with permission profile %r" % (active,))
         self.thread_id = res["thread"]["id"]
+        self.bind_launch(tools)
         log("started thread", self.thread_id, caps.workspace, "ephemeral" if ephemeral else "durable")
 
-    def carried_thread(self, kind):
-        """The owner's conversation `--resume-thread` names, for the owner's DM, until it has been taken
-        once (the marker holds the id taken, so a new id given at a reinstall is taken again)."""
-        if not self.args.resume_thread or kind != "dm" or self.args.ephemeral:
+    def carried_thread(self, caps):
+        """The owner's conversation `--resume-thread` names, carried into the owner-only slot by an owner turn
+        (never a collaborator's), until it has been taken once (the marker holds the id taken, so a new id given
+        at a reinstall is taken again)."""
+        if not self.args.resume_thread or not caps.owner_dm or self.args.ephemeral:
             return None
         return None if self.taken_resume() == self.args.resume_thread else self.args.resume_thread
 
     def taken_resume(self):
         """The --resume-thread id already carried over."""
+        return saved_shared_thread(os.path.join(self.args.state, RESUME_MARKER)) or ""
+
+    def owner_slot(self):
+        """The owner-only thread's id: state/owner-thread, else the id an earlier version carried over (the marker)."""
+        return saved_shared_thread(os.path.join(self.args.state, OWNER_THREAD)) or self.taken_resume() or None
+
+    def owner_only_ids(self):
+        """Every id known to hold an owner-only conversation; none of them is ever the shared thread."""
+        ids = {self.args.resume_thread, self.taken_resume(), self.owner_slot()}
+        legacy = os.path.join(self.args.state, "threads")
+        for name in os.listdir(legacy) if os.path.isdir(legacy) else ():
+            try:
+                with open(os.path.join(legacy, name), encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            if len(lines) > 2 and lines[2] == LEGACY_OWNER_ONLY:
+                ids.add(lines[0].strip())
+        return {i for i in ids if i}
+
+    def owner_slot_turn(self, headers, caps):
+        """An owner turn in the owner's DM, when there is an owner-only conversation to continue there."""
+        if not caps.owner_dm or self.args.ephemeral or (headers.get("channel_kind") or "").strip().lower() != "dm":
+            return False
+        return bool(self.carried_thread(caps) or self.owner_slot())
+
+    def resume_or_start(self, wanted, caps, what, tools=None):
+        """Resume `wanted`, else start a new `what`. `tools`: room_tools' answer, for the owner-only thread alone;
+        the shared thread is always resumed and started without them."""
         try:
-            with open(os.path.join(self.args.state, RESUME_MARKER), encoding="utf-8") as f:
-                return f.readline().strip()
-        except FileNotFoundError:
-            return ""
+            res, tools = self.resume_thread(caps, wanted, tools or {})
+            self.thread_id = res["thread"]["id"]
+            self.bind_launch(tools)
+            log("resumed the %s" % what, self.thread_id, *(("with the ag2-space MCP tools",) if tools else ()))
+        except (RuntimeError, TimeoutError) as e:
+            log("thread/resume failed for the %s %s; starting a new %s:" % (what, wanted, what), str(e)[:200])
+            self.start_thread(caps, False, tools or {})
 
-    def not_shared(self, key, path, channel_id):
-        """A channel whose kept thread a collaborator may not join: the owner's own conversation (carried over,
-        or bound by --thread-id), or a thread whose file does not say it is shared."""
-        if key in self.owner_only_keys or bound_thread_id(self.args.thread_id, channel_id):
-            return True
-        return os.path.exists(path) and saved_thread(path)[1] != SHARED
-
-    def open_owner_thread(self, channel_id, kind="", caps=OWNER_CAPABILITIES):
-        """The channel's durable thread: in the owner's DM (an owner turn only), the conversation carried over
-        the first time; else resume the saved id when it is still known, else start one. A collaborator never
-        joins a thread that is the owner's own conversation; it gets the channel's shared thread instead."""
-        key = channel_key(channel_id)
-        path = os.path.join(self.args.state, "threads", key)
-        if not caps.owner_dm and self.not_shared(key, path, channel_id):
-            key += SHARED_SUFFIX
-            path = os.path.join(self.args.state, "threads", key)
-        carried = self.carried_thread(kind) if caps.owner_dm else None
-        if key in self.live and not carried:
-            self.thread_id = self.live[key]
+    def open_owner_thread(self, caps=OWNER_CAPABILITIES):
+        """The owner-only thread, for the owner's DM turns alone (as before the shared thread): the conversation
+        --resume-thread names, carried over once, then the one kept in state/owner-thread. Collaborators and room
+        turns never run on it, and it never becomes the shared thread. It alone is opened with the room tools
+        (room_tools): no other sender's turn can reach it."""
+        carried = self.carried_thread(caps)
+        if self.owner_open and not carried:
+            self.thread_id = self.owner_open
             return
-        wanted, cls = saved_thread(path)
-        bound = bound_thread_id(self.args.thread_id, channel_id) if caps.owner_dm else None
-        if carried or (bound and not wanted):
-            cls = OWNER_ONLY
-        elif not wanted:
-            cls = SHARED
-        wanted = carried or wanted or bound
         if carried:
             # Taken once whatever the resume answers: a failed one is not retried on every task.
             write_atomic(os.path.join(self.args.state, RESUME_MARKER), carried + "\n")
+            log("carrying the owner's conversation %s over into the owner-only thread" % carried)
+        # The thread's MCP servers start when it is started or resumed on this server, with this config.
+        tools = self.room_tools(caps, self.turn_cwd(caps))
+        self.resume_or_start(carried or self.owner_slot(), caps, "owner-only thread", tools)
+        self.owner_open = self.thread_id
+        keep_thread(os.path.join(self.args.state, OWNER_THREAD), self.thread_id)
+
+    def open_shared_thread(self, caps=OWNER_CAPABILITIES):
+        """The agent's one durable thread, for the owner's and attested collaborators' turns from every room:
+        the one open on this server; else the saved one (state/thread) resumed; else started. `--thread-id` seeds
+        it when none is saved. It never resumes an owner-only conversation (--resume-thread, state/owner-thread,
+        an earlier version's owner-only thread): a saved id that is one is replaced by a fresh shared thread. A
+        resume that fails starts a new shared thread, and says so. The per-room thread files of earlier versions
+        (state/threads/) are left as they were, unused."""
+        path = os.path.join(self.args.state, SHARED_THREAD)
+        if self.shared_open:
+            self.thread_id = self.shared_open
+            return
+        wanted = saved_shared_thread(path) or thread_seed(self.args.thread_id)
+        if wanted and wanted in self.owner_only_ids():
+            log("the shared thread %s is an owner-only conversation; starting a fresh shared thread" % wanted)
+            wanted = None
         if wanted and not self.args.ephemeral:
-            try:
-                res = self.rpc.request("thread/resume", dict(self.thread_params(caps), threadId=wanted),
-                                       timeout=self.args.turn_timeout)
-                self.thread_id = res["thread"]["id"]
-                log("resumed thread", self.thread_id, "for", key)
-            except (RuntimeError, TimeoutError) as e:
-                log("thread/resume failed, starting a new thread:", str(e)[:200])
-                self.start_thread(caps, self.args.ephemeral)
-                cls = cls if cls == OWNER_ONLY else SHARED
+            self.resume_or_start(wanted, caps, "shared thread")
         else:
             self.start_thread(caps, self.args.ephemeral)
-        self.live[key] = self.thread_id
-        if cls == OWNER_ONLY:
-            self.owner_only_keys.add(key)
-        write_atomic(path, "%s\n%s\n%s" % (self.thread_id, (channel_id or "")[:80], cls + "\n" if cls else ""))
+        self.shared_open = self.thread_id
+        if not self.args.ephemeral:      # an ephemeral thread cannot be resumed after a restart
+            keep_thread(path, self.thread_id)
 
     def open_for(self, headers, caps=None):
-        """A durable turn: the channel's kept thread. An ephemeral one: a fresh read-only thread in an
-        empty temp dir, so no room's tasks or results are in its cwd."""
+        """A durable turn: the owner-only thread for the owner's DM when there is one, else the shared thread. An
+        ephemeral one: a fresh read-only thread in an empty temp dir, so no room's tasks or results are in its cwd."""
         caps = caps or capabilities(headers)
-        if caps.session == "durable":
-            self.open_owner_thread(headers.get("channel_id"), (headers.get("channel_kind") or "").strip().lower(), caps)
+        if caps.session == "durable" and self.owner_slot_turn(headers, caps):
+            self.open_owner_thread(caps)
+        elif caps.session == "durable":
+            self.open_shared_thread(caps)
         else:
             self.drop_scratch()
             self.scratch_cwd = tempfile.mkdtemp(prefix="codex-nonowner-")
@@ -826,12 +1220,13 @@ class Connector:
         return True
 
     def restart_server(self):
-        """Replace the app-server process; owner threads are re-resumed on next use."""
+        """Replace the app-server process; the shared thread is resumed on next use."""
         log("restarting app-server; old pid", self.rpc.p.pid)
         self.rpc.close()
         started = self.signin_mark()         # read before the spawn: what the new server can at least see
         self.rpc = self.rpc_factory()
-        self.live = {}
+        self.shared_open = self.owner_open = None
+        self.launches = {}
         self.thread_id = None
         self.signin_started, self.signin_account = started
         self.handshake()
@@ -855,7 +1250,8 @@ class Connector:
             except Exception:  # noqa: BLE001 - it never served; the failure that matters is raised below
                 pass
             raise
-        self.live = {}
+        self.shared_open = self.owner_open = None
+        self.launches = {}
         self.thread_id = None
         self.signin_started, self.signin_account = started
         try:
@@ -1069,7 +1465,12 @@ class Connector:
                     self.drop_scratch()
                 return (WAITING if isinstance(e, SigninUnknown) else NOT_READY), "", str(e)
             self.turn_ran_on = turn[1]      # the model this turn is sent with, as open_turn read it
-            status, text, err = self.run_turn(*turn)     # nothing is read from disk between the check and the send
+            self.grant_room_tools(caps, "owner" if caps.framing == "owner" else "collaborator")
+            try:
+                status, text, err = self.run_turn(*turn)     # nothing is read from disk between the check and the send
+            finally:
+                if getattr(self.args, "state", None):
+                    mcp_stdio.retire_grant(self.args.state)     # the turn is over: no call is forwarded until the next
             if status == "server-exited":
                 self.restart_server()
                 if durable and attempt == 1:
@@ -1133,6 +1534,8 @@ class Connector:
             self.open_for(headers, caps)
             self.last_thread = self.thread_id
             turn_prompt = prompt
+            if self.launches.get(self.thread_id):        # told of the tools only on a thread that has them
+                turn_prompt += "\n\n" + mcp_stdio.ROOM_TOOLS_HINT
             if caps.workspace == "isolated":
                 # The turn reads its own folder only: this task's own attachments are copied into it.
                 staged = stage_own_attachments(headers, self.scratch_cwd, getattr(self.args, "media_root", None))
@@ -1264,6 +1667,7 @@ class Connector:
         waiting = self.held().get("task", "")
         names = [n for n in os.listdir(self.args.inbox)
                  if n.startswith("task-") and n.endswith(".txt") and n[:-4] not in seen and n[:-4] != waiting
+                 and self.card_retry_at.get(n[:-4], 0) <= time.time()
                  and not os.path.exists(os.path.join(self.args.results, n))]
         names.sort(key=lambda n: (os.stat(os.path.join(self.args.inbox, n)).st_mtime, n))
         return names
@@ -1275,10 +1679,15 @@ class Connector:
         idle_since = time.time()
         metrics_path = os.path.join(self.args.state, "metrics.jsonl")
         held = {}       # task id -> (since when, its file's name, its tier): waiting for the selected account
+        if getattr(self.args, "state", None):
+            mcp_stdio.retire_grant(self.args.state)     # one left by a run that died mid-turn grants nothing
+            self.usage_at_start()       # a restart on an account out of usage: its first ask gets the limit's card
         while not stop_requested():
             try:    # a card's ledger entry, or a sign-in given up, never stops task service
                 connector_cards.absorb(self.args.bridge_state, self.root)
                 self.accounts.expire()
+                self.accounts.remote.tick()
+                self.switch_tick()
                 self.quota.tick()
                 self.expire_held(done_path)
             except Exception as e:  # noqa: BLE001
@@ -1324,7 +1733,7 @@ class Connector:
             # Read now: the bridge may archive the task file while the turn runs.
             task_text = card_desk.read_task(path)
             self.quota.remember(task_text)     # the owner's DM, where a quota notice goes
-            policy = turn_policy(headers, self.args.allow_non_owner)
+            policy = served_policy(headers, self.args.allow_non_owner, self.args.allow_collaborator)
             if not policy.served:
                 log("refused (non-owner, %s not set) ->" % policy.unlock, task_id, headers["access_tier"])
                 write_atomic(os.path.join(self.args.results, name),
@@ -1334,7 +1743,14 @@ class Connector:
                 idle_since = time.time()
                 continue
             result_path = os.path.join(self.args.results, name)
-            carded = self.card_task(task_id, headers, path, result_path)
+            try:
+                carded = self.card_task(task_id, headers, path, result_path)
+            except card_desk.Undelivered as e:
+                # Never Codex's, never done: served again after CARD_RETRY_S.
+                seen.discard(task_id)
+                self.card_retry_at[task_id] = time.time() + CARD_RETRY_S
+                log("card line not written, retrying in %ss ->" % CARD_RETRY_S, task_id, str(e))
+                continue
             if carded:
                 # The owner picked in the DM the waiting message came in: it is answered next, on the pick.
                 if carded["card"] in PICKED and headers.get("channel_id") == self.held().get("room"):
@@ -1351,6 +1767,9 @@ class Connector:
                 seen.discard(task_id)
                 continue
             prompt = wrap_untrusted(task_id, headers, message, operator_lines, self.note, caps=policy.capabilities)
+            if policy.capabilities.session == "durable" and not self.owner_slot_turn(headers, policy.capabilities):
+                # One thread holds every room's durable turns: each says where it is from and where it goes.
+                prompt = shared_thread_lead(headers, task_id, policy.kind) + "\n\n" + prompt
             if headers["access_tier"] == "owner" and self.desk.hint():
                 prompt += "\n\n" + self.desk.hint()
             log("turn ->", task_id, headers["access_tier"], repr(message[:60]))
@@ -1359,13 +1778,14 @@ class Connector:
             t_sent = time.time()
             status, text, err = self.run_task(headers, prompt, policy.capabilities)
             t_done = time.time()
-            # Out of usage: the owner is told once, by the account card; the card is the notice, so the room
+            # Out of usage: the owner is told by the account card, on each message; the card is the notice, so the room
             # gets no error line while it is out (or the limit's own words when no card could be sent).
             limit = self.turn_limit if status != "completed" else None
             signed_out = status != "completed" and self.turn_unauth is not None
             if signed_out or status == "completed":
                 self.note_login_refused(signed_out)
-            quota = self.quota_hit(limit) if limit is not None else (self.quota.cleared() if status == "completed" else "")
+            quota = self.quota_hit(limit, task_id, task_text) if limit is not None else (
+                self.quota.cleared() if status == "completed" else "")
             if self.view:
                 self.view.done(status)
             if status == WAITING or (status == NOT_READY and self.signin_told):
@@ -1379,8 +1799,10 @@ class Connector:
                 self.signin_told = True
             out = self.result_body(status, text, err)
             if limit is not None:
-                out = LIMITED_NO_SEND if self.quota.limited() else quoted(quota_notice.words(
+                out = LIMITED_NO_SEND if self.quota.limited() or self.quota.answered(task_id) else quoted(quota_notice.words(
                     "Codex", quota_notice.reset_from_text(limit.get("message") if isinstance(limit, dict) else ""), ""))
+                if policy.kind != OWNER and out == LIMITED_NO_SEND:
+                    out = quoted(LIMITED_FOR_OTHERS) + "\n"      # anyone else who asked is told why there is no answer
             elif signed_out and self.turn_worked:
                 out = out.rstrip("\n") + "\n\n" + quoted(SIGNED_OUT_ELSEWHERE).strip()
             # The account's refusal is not the model's failure: no pick is called failed over it.
@@ -1499,12 +1921,28 @@ def build_parser():
                          "room's kept thread with --cwd and --sandbox, framed by the non-owner note.")
     no.add_argument("--no-allow-non-owner", dest="allow_non_owner", action="store_false",
                     help="refuse those senders with a plain line instead")
-    ap.add_argument("--thread-id", default=None, metavar="CHANNEL_ID=THREAD",
-                    help="resume THREAD for exactly this owner channel when it has no saved thread yet")
+    co = ap.add_mutually_exclusive_group()
+    co.add_argument("--allow-collaborator", dest="allow_collaborator", action="store_true", default=True,
+                    help="serve attested collaborators on the shared thread, as the owner (the default)")
+    co.add_argument("--no-allow-collaborator", dest="allow_collaborator", action="store_false",
+                    help="serve attested collaborators as any other non-owner instead: their own ephemeral "
+                         "read-only thread with integrations off, or refused under --no-allow-non-owner")
+    ap.add_argument("--thread-id", default=None, metavar="THREAD",
+                    help="resume THREAD as the shared thread when none is saved yet (the older CHANNEL_ID=THREAD, "
+                         "one owner channel's thread, is accepted and not resumed)")
     ap.add_argument("--resume-thread", default=None, metavar="THREAD",
-                    help="the owner's own Codex conversation to continue in the owner's DM (taken once)")
+                    help="the owner's own Codex conversation to continue in the owner's DM only (taken once), "
+                         "on an owner-only thread; it never becomes the shared thread collaborators use")
     ap.add_argument("--ephemeral", action="store_true", help="owner threads too: do not persist to the Codex home")
     ap.add_argument("--developer-instructions", default=None)
+    ap.add_argument("--token-env-file", default=None,
+                    help="the agent's own token .env (its bridge's): with --mcp-proxy-command, the owner's DM thread "
+                         "(owner-only) gets the ag2-space MCP tools as this agent")
+    ap.add_argument("--agent-id", default=None, help="the agent's Matrix ID, which its token file must name and by "
+                                                     "which the desktop app keeps the accounts it saved for it")
+    ap.add_argument("--mcp-proxy-command", default=None,
+                    help="the stdio ag2-mcp-proxy command line (node and the desktop app's ag2-mcp-proxy.mjs) "
+                         "(default: none, no AG2 Space tools)")
     ap.add_argument("--once", type=count_arg, default=0, help="exit after N tasks")
     ap.add_argument("--idle-exit", type=float, default=0, help="exit after S idle seconds")
     ap.add_argument("--poll", type=float, default=0.2)

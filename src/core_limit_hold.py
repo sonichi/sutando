@@ -46,6 +46,7 @@ it holds nothing unless its text names a usage limit or a time to retry. The CLI
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -208,7 +209,10 @@ def _record_reset(headers: dict, now: float) -> Optional[float]:
 def record_evidence(payload, now: float, account: Optional[str] = None) -> Optional[Limit]:
     """A recent 429 in the proxy's record, unless the provider served since then.
     With the seat's `account` digest known, only a record labeled with it is evidence."""
-    payload = qa.record_for_account(payload, account)
+    if account and isinstance(payload, dict) and payload.get("source") == qa.STATUSLINE_SOURCE:
+        payload = payload if qa.from_statusline(payload, account) else None
+    else:
+        payload = qa.record_for_account(payload, account)
     if payload is None:
         return None
     newest = None
@@ -312,13 +316,18 @@ def _served_turn(entry: dict) -> Optional[str]:
 
 # ---- the hold record ----------------------------------------------------------
 
-def _hold_file(seat: Optional[str] = None) -> str:
-    """The core's record, or a worker seat's own, named by its tmux session."""
+def _seat_file(base: str, seat: Optional[str] = None) -> str:
+    """`base` for the core, or a worker seat's own copy of it, named by its tmux session."""
     if not seat:
-        return HOLD_FILE
+        return base
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", seat):
         raise ValueError(f"not a seat session name: {seat!r}")
-    return f"core-limit-hold.{seat}.json"
+    return f"{base[:-len('.json')]}.{seat}.json"
+
+
+def _hold_file(seat: Optional[str] = None) -> str:
+    """The core's record, or a worker seat's own, named by its tmux session."""
+    return _seat_file(HOLD_FILE, seat)
 
 
 def read_hold(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
@@ -439,6 +448,11 @@ def _launch_config_dir() -> Optional[str]:
         return None
 
 
+def launch_config_dir() -> Optional[str]:
+    """The config dir the core launches in, for a pool that derives its seats' folders from it."""
+    return _launch_config_dir()
+
+
 def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
     """(model, account) the next launch would run as, read the way the gate reads them."""
     config_dir = _launch_config_dir() if config_dir is None else config_dir
@@ -454,25 +468,64 @@ def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
 LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 
-def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None) -> None:
-    """Keep the account the core is being launched with; nothing when it cannot be read. Never raises."""
-    if not account:
-        return
+def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
+                          seat: Optional[str] = None, config_dir: Optional[str] = None,
+                          run: Optional[str] = None, model: Optional[str] = None) -> None:
+    """Keep the account the core (or worker `seat`) is being launched with. Never raises.
+    Rewritten at every launch, so an account that cannot be read never leaves the last run's in
+    place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
+    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
+    record = {"account": account or None, "at": time.time() if now is None else now}
+    if seat:
+        record["config_dir"] = str(config_dir) if config_dir else None
+        if run:
+            record["run"] = str(run)
+        if isinstance(model, str) and model.strip():
+            record["model"] = model.strip()
     try:
-        write_status(LAUNCH_ACCOUNT_FILE, {"account": account, "at": time.time() if now is None else now},
-                     workspace=Path(workspace))
-    except OSError:
+        write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
+    except (OSError, ValueError):
         pass
 
 
-def running_account(workspace: Path) -> Optional[str]:
-    """The account the running core was launched with (record_launch_account), else None."""
+def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
     try:
-        data = json.loads(status_read_path(LAUNCH_ACCOUNT_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        data = json.loads(status_read_path(_seat_file(LAUNCH_ACCOUNT_FILE, seat),
+                                           Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    account = data.get("account") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _record_account(record: dict) -> Optional[str]:
+    account = record.get("account")
     return account if isinstance(account, str) and account else None
+
+
+def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the running core (or worker `seat`) was launched with (record_launch_account),
+    else None."""
+    return _record_account(_launch_record(workspace, seat))
+
+
+def seat_launch(workspace: Path, seat: str, run: str) -> tuple:
+    """(account, folder) worker `seat`'s launch record names, from one read, only when it was written
+    for worker run `run`; (None, None) for another run's, an unnamed run's or none."""
+    record = _launch_record(workspace, seat)
+    if not run or record.get("run") != run:
+        return None, None
+    return _record_account(record), _record_folder(record, seat)
+
+
+def seat_launch_run(workspace: Path, seat: str, run: str) -> tuple:
+    """(account, folder, model) worker `seat`'s launch record names, from one read, only when it was
+    written for worker run `run`; (None, None, None) otherwise. `model` is None when unrecorded."""
+    record = _launch_record(workspace, seat)
+    if not run or record.get("run") != run:
+        return None, None, None
+    model = record.get("model")
+    model = model if isinstance(model, str) and 0 < len(model) <= 64 else None
+    return _record_account(record), _record_folder(record, seat), model
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,
@@ -629,7 +682,9 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     if quota is None and not seat:
         rec = qa.read_quota_record(workspace, now)
         quota = rec.payload if rec else None
-    own = () if seat else (record_evidence(qa.trusted_record(quota), now, launch_account),
+    # Judged by the account this launch signs in as: the next one when known, else the folder's.
+    mine = quota if launch_account else qa.trusted_record(quota)
+    own = () if seat else (record_evidence(mine, now, launch_account),
                            transcript_evidence(projects_dir, now))
     found = [lim for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
     limit = max(found, key=lambda lim: lim.at) if found else None
@@ -740,14 +795,27 @@ def hold_while_wedged(workspace: Path, text: Optional[str], now: Optional[float]
     if hold.get("status") != "held" and isinstance(released, (int, float)) and 0 <= now - released < REARM_GRACE_S:
         return None
     model, account = (None, None) if seat else launch_identity(workspace)
-    # The screen is the running core's: its limit is the account it was launched with, not the one the
-    # config may name since (a switch not yet restarted on). Unknown: the config's, as before.
-    account = (running_account(workspace) or account) if not seat else account
+    # A limit is the account its session launched on (a seat's: unknown stays unknown), not one named since.
+    # A core launched unread takes the folder's, unless the folder was seen switching after that launch.
+    record = {} if seat else _launch_record(workspace)
+    account = running_account(workspace, seat) if seat else (_record_account(record) or account)
+    if not seat and "account" in record and not _record_account(record) and _switched_since(workspace, record, now):
+        account = None
     # The caller has judged the screen a limit; text that names none is still this core's limit.
     limit = classify_text(text or "", now, model, PANE_SOURCE) or Limit("usage-limit", now, None, model, PANE_SOURCE)
     decide(workspace, now, evidence=(limit,), launch_model=limit.model or model, launch_account=account,
            seat=seat, seat_label=seat_label, card_surface=card_surface, account_card=account_card)
     return active_hold(workspace, now, seat)
+
+
+def _switched_since(workspace: Path, record: dict, now: float) -> bool:
+    """Whether the core's folder now reads another account than the first one read after the launch
+    `record` was written. A token refresh keeps the account, a return to it is no switch, and a switch
+    before that first reading cannot be placed after the launch: each keeps the hold."""
+    at = record.get("at")
+    switch = observe_session_switch(workspace, None, now) or {}
+    return isinstance(at, (int, float)) and switch.get("base_launch_at") == at \
+        and bool(switch.get("base_account")) and switch.get("account") != switch["base_account"]
 
 
 def release_on_account_change(workspace: Path, now: Optional[float] = None, account: Optional[str] = None,
@@ -767,6 +835,306 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
     if not held or not now_on or held == now_on:
         return None
     return clear(workspace, now, by="account-change", seat=seat)
+
+
+# A sign-in file Claude Code keeps in plain text: while it is there, a running session does not pick
+# up another session's new sign-in by itself.
+STORED_SIGNIN = ".credentials.json"
+ACCOUNT_CONTINUE_FILE = "core-account-continue.json"
+CONTINUE_UNCONFIRMED = ("I couldn't confirm that the core received \"continue\" after the account switch. If it "
+                        "still shows its usage limit, send it a message to resume it.")
+
+
+def stored_signin(folder) -> bool:
+    """Whether `folder` holds a stored sign-in file. Existence only: the file is never opened."""
+    return bool(folder) and os.path.lexists(os.path.join(str(folder), STORED_SIGNIN))
+
+
+# Each change of a folder's sign-in is one switch, numbered per folder; a session stopped at its limit
+# is sent one continue per switch, judged by the switch and never by the account it launched on.
+SWITCH_FILE = "core-signin-switches.json"
+# A limit banner alone counts as stopped by a switch this long after it; the CLI's stopped line always.
+SWITCH_FRESH_S = 30 * 60.0
+
+
+@contextlib.contextmanager
+def _state_lock(workspace: Path, name: str):
+    """Exclusive lock for a read-then-write of state record `name` across processes."""
+    import fcntl
+    lock = Path(workspace) / "state" / f".{name}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def _folder_key(folder) -> str:
+    import hashlib
+    return hashlib.sha256(os.path.realpath(str(folder)).encode()).hexdigest()[:16]
+
+
+def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
+                   now: Optional[float] = None, core_launch_at: Optional[float] = None) -> Optional[dict]:
+    """The latest switch of `folder`'s sign-in, as {"key", "gen", "since", "account"}, recorded when
+    the account read now differs from the last one seen. A folder seen for the first time counts as
+    switched when `launched` (the session's launch account) differs from it. None when unread.
+    Given `core_launch_at` (the core's own launch record time; never a seat's), the first account
+    read after that launch is kept once as the core's baseline (CORE_BASELINE_FILE), returned as
+    `base_account`/`base_launch_at`: the account the core is known to have had at or after it started."""
+    if not folder:
+        return None
+    now = time.time() if now is None else now
+    fk = _folder_key(folder)
+    try:
+        with _state_lock(workspace, SWITCH_FILE):
+            # Read under the lock: an account read before it could record a switch back that never was.
+            account = account_fingerprint(str(folder))
+            if not account:
+                return None
+            try:
+                data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            seen = data.get(fk) if isinstance(data.get(fk), dict) else None
+            if seen is None:
+                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
+            elif seen.get("account") != account:
+                seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now}
+            if data.get(fk) != seen:
+                data[fk] = seen
+                write_status(SWITCH_FILE, data, workspace=Path(workspace))
+            base = _core_baseline(workspace, core_launch_at, account) if core_launch_at is not None else {}
+    except (OSError, ValueError, TypeError):
+        return None
+    return {**seen, **base, "key": f"{fk}:{seen['gen']}"}
+
+
+# The first account the core's folder read after the core's launch, set once per core launch.
+CORE_BASELINE_FILE = "core-launch-baseline.json"
+
+
+def _core_baseline(workspace: Path, launch_at, account: str) -> dict:
+    """The core's baseline for its launch at `launch_at`, set to `account` when none is kept for that
+    launch. Called under the switch record's lock. Seats never set or move it."""
+    try:
+        kept = json.loads(status_read_path(CORE_BASELINE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        kept = {}
+    if not isinstance(kept, dict) or kept.get("launch_at") != launch_at or not kept.get("account"):
+        kept = {"launch_at": launch_at, "account": account}
+        write_status(CORE_BASELINE_FILE, kept, workspace=Path(workspace))
+    return {"base_launch_at": kept["launch_at"], "base_account": kept["account"]}
+
+
+def switch_due(switch: Optional[dict], now: Optional[float] = None, stopped_line: bool = False) -> bool:
+    """Whether a session stopped at its limit now is owed a continue for `switch`: a switch was seen,
+    and the CLI says it stopped for it (`stopped_line`) or it is recent."""
+    if not switch or int(switch.get("gen") or 0) < 1:
+        return False
+    now = time.time() if now is None else now
+    return stopped_line or now - float(switch.get("since") or 0) <= SWITCH_FRESH_S
+
+
+def observe_session_switch(workspace: Path, seat: Optional[str] = None,
+                           now: Optional[float] = None) -> Optional[dict]:
+    """observe_switch for the folder the core (or worker `seat`) signs in from. Never raises."""
+    try:
+        record = _launch_record(workspace, seat)
+        at = record.get("at") if not seat and isinstance(record.get("at"), (int, float)) else None
+        return observe_switch(workspace, launch_folder(workspace, seat), _record_account(record), now, at)
+    except Exception:  # noqa: BLE001 - a reading only; the monitor goes on
+        return None
+
+
+def claim_account_continue(workspace: Path, now: Optional[float] = None,
+                           stopped_line: bool = False) -> Optional[str]:
+    """The switch key to send the core's one "continue" for, claimed, else None: its folder's sign-in
+    switched (switch_due), the folder holds no stored sign-in file, and no continue was claimed for
+    that switch yet. A claim that cannot be recorded is None."""
+    switch = observe_session_switch(workspace, None, now)
+    if not switch_due(switch, now, stopped_line) or stored_signin(_launch_config_dir()):
+        return None
+    key = switch["key"]
+    try:
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            try:
+                done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                done = {}
+            if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
+                return None
+            # The switch lock is held through the claim write, so no switch is recorded between them.
+            with _state_lock(workspace, SWITCH_FILE):
+                if not _current_switch(workspace, key):
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
+                                                     "state": "claimed"}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        return None
+    return key
+
+
+def _current_switch(workspace: Path, key: str) -> bool:
+    """Whether `key` ("<folder>:<gen>") is still its folder's latest recorded switch (the caller holds
+    the switch record's lock): an observation older than a switch recorded since claims nothing."""
+    try:
+        fk, gen = key.rsplit(":", 1)
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        return int((data.get(fk) or {}).get("gen")) == int(gen)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _newer_switch(held, key: str) -> bool:
+    """Whether claim key `held` names a later switch of the same folder than `key` ("<folder>:<gen>"):
+    an observation made before another monitor's newer claim never replaces it."""
+    try:
+        hf, hg = str(held).rsplit(":", 1)
+        kf, kg = key.rsplit(":", 1)
+        return hf == kf and int(hg) > int(kg)
+    except (TypeError, ValueError):
+        return False
+
+
+def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
+    """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
+    "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
+    next pass may try. The owner is told of an unknown one once per switch. Never raises."""
+    try:
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            if isinstance(done, dict) and done.get("key") == key:
+                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
+                             workspace=Path(workspace))
+                if verdict == "unknown" and done.get("state") != "unknown":
+                    _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+    except (OSError, ValueError):
+        pass
+
+
+# A seat held on one account while its folder is signed in to another is restarted, at most this
+# many times per new account, each try this much later than the last (doubling).
+SEAT_RESTART_FILE = "core-seat-account-restart.json"
+SEAT_RESTART_MAX = 3
+SEAT_RESTART_RETRY_S = 300.0
+# Tries the pool skipped are given back, but only this many: a seat always skipped is let be.
+SEAT_RESTART_MAX_SKIPS = 12
+
+
+def seat_account_change(workspace: Path, seat: str, now: Optional[float] = None) -> Optional[str]:
+    """The account a held worker `seat` would restart on, else None. Its hold's account must be the
+    one its running process was launched with, and the one its folder is signed in to now must be
+    read and differ. Anything unread is None: nothing restarts. Read-only; digests only."""
+    hold = active_hold(workspace, now, seat) if seat else None
+    held = (hold or {}).get("account")
+    if not held or held != running_account(workspace, seat):
+        return None
+    return launch_account_change(workspace, seat)
+
+
+def seat_switch_due(workspace: Path, seat: str, now: Optional[float] = None) -> Optional[str]:
+    """The switch key a held worker `seat` is owed a continue for (switch_due), when its folder holds
+    no stored sign-in file, else None. Read-only but for the switch record."""
+    if not active_hold(workspace, now, seat) or stored_signin(launch_folder(workspace, seat)):
+        return None
+    switch = observe_session_switch(workspace, seat, now)
+    return switch["key"] if switch_due(switch, now) else None
+
+
+def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
+    folder it launches in. None when not recorded."""
+    return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
+
+
+def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
+    if not seat:
+        return _launch_config_dir()
+    folder = record.get("config_dir")
+    return folder if isinstance(folder, str) and folder else None
+
+
+def _account_change(workspace: Path, seat: Optional[str]) -> Optional[tuple]:
+    # One read of the launch record: a launch replacing it mid-check cannot pair two runs' accounts.
+    record = _launch_record(workspace, seat)
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    if not launched or not folder:
+        return None
+    now_on = account_fingerprint(folder)
+    return (launched, now_on) if now_on and now_on != launched else None
+
+
+def launch_account_change(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the folder of the core (or worker `seat`) is signed in to now, when it differs
+    from the one that session was launched with; else None. Anything unread is None. Digests only."""
+    change = _account_change(workspace, seat)
+    return change[1] if change else None
+
+
+def session_seat(env=None) -> tuple:
+    """(is the core or a pool worker, its seat) for the Claude session whose environment is `env`:
+    the core by its launcher's mark (seat None), a worker by its tmux session. (False, None) else."""
+    env = os.environ if env is None else env
+    if env.get("SUTANDO_WORKER_ID"):
+        seat = env.get("SUTANDO_TMUX_SESSION") or ""
+        return (True, seat) if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", seat) else (False, None)
+    if env.get("SUTANDO_CORE_SESSION") == "1" and not env.get("SUTANDO_INSTANCE_ID"):
+        return True, None
+    return False, None
+
+
+def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
+    """(launched, now_on) when the session `env` describes (session_seat) was launched on one account
+    and its folder is signed in to another now; else None. Anything unread is None. Digests only."""
+    known, seat = session_seat(env)
+    if not known:
+        return None
+    return _account_change(workspace, seat)
+
+
+def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],
+                                   now: Optional[float] = None, spawn=None) -> bool:
+    """Start `command` (the restart the seat's pool injected) when seat_switch_due() names a switch or
+    seat_account_change() an account, and a try is due. The try is recorded first: one that cannot be counted is not started,
+    so a failing restart is bounded. True when a restart was started."""
+    now = time.time() if now is None else now
+    workspace = Path(workspace)
+    to = (seat_switch_due(workspace, seat, now) or seat_account_change(workspace, seat, now)) if command else None
+    if not to:
+        return False
+    launched = _launch_record(workspace, seat).get("at")
+    name = _seat_file(SEAT_RESTART_FILE, seat)
+    try:
+        tried = json.loads(status_read_path(name, workspace).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        tried = {}
+    # Counted per launch and per new account: a restarted seat, or a third account, starts afresh.
+    if not isinstance(tried, dict) or tried.get("to") != to or tried.get("launched") != launched:
+        tried = {}
+    tries, next_at = int(tried.get("tries") or 0), tried.get("next_at")
+    if tries >= SEAT_RESTART_MAX or (isinstance(next_at, (int, float)) and now < next_at):
+        return False
+    try:
+        write_status(name, {**tried, "to": to, "launched": launched, "tries": tries + 1,
+                            "next_at": now + SEAT_RESTART_RETRY_S * 2 ** tries}, workspace=workspace)
+    except OSError:
+        return False
+    return bool((spawn or _spawn_relaunch)(workspace, {"command": list(command)}, None))
+
+
+def refund_seat_restart(workspace: Path, seat: str) -> None:
+    """A try the seat's pool skipped before touching anything is not spent; its wait still stands,
+    so the next one is no sooner. Never raises."""
+    try:
+        name = _seat_file(SEAT_RESTART_FILE, seat)
+        tried = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+        skips = int(tried.get("skips") or 0) if isinstance(tried, dict) else SEAT_RESTART_MAX_SKIPS
+        if skips < SEAT_RESTART_MAX_SKIPS and int(tried.get("tries") or 0) > 0:
+            write_status(name, dict(tried, tries=int(tried["tries"]) - 1, skips=skips + 1),
+                         workspace=Path(workspace))
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def release_pane_hold(workspace: Path, now: Optional[float] = None,
@@ -803,6 +1171,22 @@ def _quotes_seat(reply: dict, hold: dict, agent: Optional[str]) -> bool:
     return seat in str(reply.get("body") or "")
 
 
+def _taps_own_card(text: str, workspace: Path, hold: dict) -> bool:
+    """Whether, under the core's own hold, the message is the owner's tap on a live card this agent posted,
+    in its room, on words that card offered (the quota card's Retry): that card has no notice line to quote."""
+    if hold.get("seat"):
+        return False
+    try:
+        import agent_card
+        headers, said = agent_card.reply_words(text)
+        if not agent_card.click_tagged(headers):
+            return False
+        verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace))
+    except Exception:  # noqa: BLE001 - an unreadable tap never acts
+        return False
+    return verdict.verdict == agent_card.WORDS
+
+
 def _owner_action(path: Path, workspace: Path, hold: Optional[dict] = None,
                   sole: bool = True) -> Optional[tuple]:
     """("switch", model) or ("retry", None) for an owner's bare reply, else None.
@@ -828,7 +1212,8 @@ def _owner_action(path: Path, workspace: Path, hold: Optional[dict] = None,
         agent = parsed.headers.get("receiving_instance")
         if reply is None and not sole:
             return None
-        if reply is not None and not (_quotes_notice(reply, hold, agent) or _quotes_seat(reply, hold, agent)):
+        if reply is not None and not (_quotes_notice(reply, hold, agent) or _quotes_seat(reply, hold, agent)
+                                      or _taps_own_card(text, workspace, hold)):
             return None
     body = reply_action_text(words)
     m = _SWITCH.match(body)
@@ -1054,11 +1439,11 @@ def _relaunch(workspace: Path, launcher: Optional[str], model: Optional[str], sw
     return ok
 
 
-def _tell_owner(workspace: Path, text: str) -> None:
+def _tell_owner(workspace: Path, text: str, name: str = "core-limit-relaunch") -> None:
     from local_record import write_text_whole
     from proactive_routing import proactive_filename
     try:
-        write_text_whole(Path(workspace) / "results" / proactive_filename(f"core-limit-relaunch-{int(time.time() * 1000)}"),
+        write_text_whole(Path(workspace) / "results" / proactive_filename(f"{name}-{int(time.time() * 1000)}"),
                          "[dm-only]\n" + text + "\n")
     except OSError:
         pass

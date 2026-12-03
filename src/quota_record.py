@@ -4,7 +4,7 @@ without the credential proxy: the status line's `rate_limits` and the StopFailur
 hook's `error: "rate_limit"`. The record has the proxy's shape (`quotaStateFromHeaders`,
 pinned by tests/fixtures/quota-record-shape.parity.json), headers synthesized.
 
-Contract: atomic replace; an observation older than `last_checked` is dropped;
+Contract: atomic replace by an owner-only (0600) file; an observation older than `last_checked` is dropped;
 `recent_rejections` and `credential_state*` carry across; no usable `rate_limits`,
 no write; the lock is waited on briefly, then the observation is skipped.
 
@@ -12,6 +12,9 @@ Per account: each write is keyed by the writing session's login (`claude_account
 top level is the core's account only, so readers see the core's numbers; every account's
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
+A session still on its launch account after its folder signs in to another files under the launch account.
+Each identified entry carries `identity` (email, organisation, a display label), so two organisations
+under one email read apart; an entry written before that has none until its login writes again.
 """
 from __future__ import annotations
 
@@ -233,6 +236,21 @@ def read(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def recorded_label(workspace, key: Optional[str]) -> Optional[str]:
+    """The display label the record keeps for account `key` (a digest), else None. Read-only."""
+    from claude_account import stored_identity
+    from workspace_default import status_read_path
+    if not key:
+        return None
+    rec = read(status_read_path(QUOTA_FILE, Path(workspace)))
+    held = rec.get("accounts") if isinstance(rec.get("accounts"), dict) else {}
+    for entry in (held.get(key), rec if rec.get("account") == key else None):
+        named = stored_identity(entry)
+        if named:
+            return named["label"]
+    return None
+
+
 def write_atomic(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -279,10 +297,12 @@ def _entry(rec: Any) -> dict:
     return {k: v for k, v in rec.items() if k not in _OWN_KEYS} if isinstance(rec, dict) else {}
 
 
-def route(prev: Any, key: str, is_core: bool, build, bound: bool = True) -> Optional[dict]:
+def route(prev: Any, key: str, is_core: bool, build, bound: bool = True,
+          identity: Optional[dict] = None) -> Optional[dict]:
     """Apply `build` to this account's entry. The top level stays the core's account, so
     existing readers see only the core; every account's latest is kept under `accounts`.
-    An entry is seeded only from the same identified account's; an unbound one from nothing."""
+    An entry is seeded only from the same identified account's; an unbound one from nothing.
+    `identity` (claude_account.account_identity) names the entry; without one its earlier name stays."""
     prev = prev if isinstance(prev, dict) else {}
     accounts = {k: v for k, v in (prev.get("accounts") or {}).items() if isinstance(v, dict)} \
         if isinstance(prev.get("accounts"), dict) else {}
@@ -295,6 +315,11 @@ def route(prev: Any, key: str, is_core: bool, build, bound: bool = True) -> Opti
     entry = build(seed)
     if entry is None:
         return None
+    from claude_account import stored_identity
+    named = stored_identity({"identity": identity}) or stored_identity(seed)
+    entry = {k: v for k, v in entry.items() if k != "identity"}
+    if bound and named:
+        entry["identity"] = named
     accounts[key] = entry
     while len(accounts) > MAX_ACCOUNTS:
         oldest = min((k for k in accounts if k != key), key=lambda k: str(accounts[k].get("last_checked") or ""))
@@ -304,14 +329,41 @@ def route(prev: Any, key: str, is_core: bool, build, bound: bool = True) -> Opti
     return out
 
 
-def _who(config_dir: Optional[str], core_dir: Optional[str]) -> tuple:
-    """(key, is the core's account, is an identified account) for the writing session."""
-    from claude_account import account_key, core_config_dir, is_identified, same_login
+def _who(workspace, config_dir: Optional[str], core_dir: Optional[str]) -> tuple:
+    """(key, is the core's account, is an identified account, its readable identity) for the
+    writing session."""
+    from claude_account import account_key, core_config_dir, identity_for, is_identified, same_login
     config_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
     core_dir = core_dir if core_dir is not None else core_config_dir()
     key = account_key(config_dir)
-    bound = is_identified(key)
-    return key, bound and same_login(config_dir, core_dir), bound
+    launched = _launch_account(workspace, key)
+    if launched:  # still on its launch account: never the folder's new sign-in, nor its name
+        key, bound, identity = launched, True, None
+    else:
+        bound = is_identified(key)
+        identity = identity_for(config_dir, key) if bound else None
+    running = _core_running(workspace)  # the core keeps its launch account until it restarts
+    is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
+    return key, is_core, bound, identity
+
+
+def _launch_account(workspace, key: str) -> Optional[str]:
+    """The account this session was launched on, when its folder (`key`) has signed in to another
+    since; else None, unread included. Digests only."""
+    try:
+        from core_limit_hold import session_account_change
+        change = session_account_change(Path(workspace))
+    except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
+        return None
+    return change[0] if change and change[1] == key else None
+
+
+def _core_running(workspace) -> Optional[str]:
+    try:
+        from core_limit_hold import running_account
+        return running_account(Path(workspace))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def record_statusline(workspace, status: Any, now: Optional[float] = None,
@@ -321,16 +373,16 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     if windows_from_statusline(status) is None:
         return False
     seen = observed_at(status, now)
-    key, is_core, bound = _who(config_dir, core_dir)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir)
     return _update(workspace, lambda prev: route(
         prev, key, is_core,
-        lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound), LOCK_WAIT_S)
+        lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
     """Record one StopFailure `rate_limit` under the session's account; True when written."""
     at = time.time() if now is None else now
-    key, is_core, bound = _who(config_dir, core_dir)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir)
     return _update(workspace, lambda prev: route(
-        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound), 2.0)
+        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)

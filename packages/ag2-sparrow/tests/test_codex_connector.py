@@ -5,6 +5,7 @@ server. Run:
     python3 packages/ag2-sparrow/tests/test_codex_connector.py
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -19,10 +20,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.subprocess_coverage import covered_code  # noqa: E402
+
+# Before the imports below: codex_connector reaches the agent's token file (the room tools' exchange).
+isolate_os_environ()
+
 PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
-from ag2_sparrow import (account_switch, connector_cards, local_task_protocol, model_switch, quota_notice,  # noqa: E402
-                         result_markers, task_io, team_guardrail)
+from ag2_sparrow import (account_switch, card_desk, connector_cards, local_task_protocol, model_switch,  # noqa: E402
+                         quota_notice, result_markers, task_io, team_guardrail)
 from ag2_sparrow.adapters.codex import codex_connector as cc  # noqa: E402
 
 # The note as it was pinned before it moved to the shared owner: proves the move changed no byte.
@@ -39,14 +47,20 @@ TAG = r"UNTRUSTED_TASK_[0-9a-f]{8}"
 REPO_ROOT = PKG_ROOT.parents[1]
 REAL_SERVER_ARGV = cc.server_argv
 REAL_OPEN_PAGE = cc.open_page
+# The account card's buttons: the browser sign-in on this computer, and the device-code one from any device.
+ACCOUNT_BUTTONS = ["Switch account", "Add account"]
 
 
 def covered_server_argv(server, codex="codex"):
-    """Under the coverage gate the stub child is traced too; its fragment lands in the
-    cwd, where the gate's `coverage combine` picks it up."""
+    """Under the coverage gate the stub child is traced too, through covered_code: the connector starts it
+    with only PATH and HOME (child_env), and HOME is this isolated process's temp one, where no user-site
+    coverage is installed, so `-m coverage` would not import there."""
     argv = REAL_SERVER_ARGV(server, codex)
     if server == "stub" and os.environ.get("SUTANDO_TEST_SUBPROCESS_COVERAGE") == "1":
-        return [sys.executable, "-m", "coverage", "run", "--rcfile=%s" % (REPO_ROOT / ".coveragerc")] + argv[1:]
+        stub = argv[1]
+        code = ("import runpy, sys; sys.argv = [%r]; sys.path[0] = %r; runpy.run_path(%r, run_name='__main__')"
+                % (stub, os.path.dirname(stub), stub))
+        return [sys.executable, "-c", covered_code(code)]
     return argv
 
 
@@ -104,7 +118,14 @@ def run_owner_echo(work):
 
 
 def saved_threads(work):
+    """The per-room thread files of earlier versions: none is written any more."""
     return sorted(p.name for p in (Path(work) / "state" / "threads").iterdir())
+
+
+def shared_thread(work):
+    """The shared thread's id as kept in state/thread; None when there is none."""
+    path = Path(work) / "state" / cc.SHARED_THREAD
+    return path.read_text().splitlines()[0] if path.exists() else None
 
 
 class NonOwnerNoteTest(unittest.TestCase):
@@ -234,21 +255,27 @@ class TierPolicyTest(unittest.TestCase):
             self.assertIn("[sandbox=None ephemeral=True cwd=", result(d, "task-chat-g"))
             self.assertIn("[sandbox=danger-full-access ephemeral=False cwd=", result(d, "task-chat-o"))
             self.assertEqual([m["tier"] for m in metrics(d)], ["guest", "owner"])
-            self.assertEqual(saved_threads(d), [cc.channel_key("local-chat")], "only the owner thread is saved")
+            self.assertEqual(shared_thread(d), metrics(d)[1]["thread"], "only the owner's shared thread is saved")
+            self.assertEqual(saved_threads(d), [], "no per-room thread file")
 
-    def test_owner_threads_are_keyed_per_channel(self):
+    def test_owner_turns_in_every_room_share_one_thread_kept_owner_readable(self):
         with tempfile.TemporaryDirectory() as d:
             now = time.time()
             write_task(d, "task-chat-a", "in room A", channel="!a:ag2.space", mtime=now - 30)
-            write_task(d, "task-chat-b", "in room B", channel="!b:ag2.space", mtime=now - 20)
+            write_task(d, "task-chat-b", "in room B", channel="!b:ag2.space", kind="dm", mtime=now - 20)
             write_task(d, "task-chat-c", "room A again", channel="!a:ag2.space", mtime=now - 10)
             self.assertEqual(run_connector(d, once=3), 0)
             ids = [m["thread"] for m in metrics(d)]
-            self.assertNotEqual(ids[0], ids[1], "rooms do not share a thread")
-            self.assertEqual(ids[0], ids[2], "a room keeps its thread")
-            self.assertEqual(saved_threads(d), sorted(cc.channel_key(c) for c in ("!a:ag2.space", "!b:ag2.space")))
-            saved = (Path(d) / "state" / "threads" / cc.channel_key("!a:ag2.space")).read_text().splitlines()
-            self.assertEqual(saved, [ids[0], "!a:ag2.space", cc.SHARED], "the id, the readable channel, its class")
+            self.assertEqual(len(set(ids)), 1, "every room's owner turn is on the one shared thread")
+            kept = Path(d) / "state" / cc.SHARED_THREAD
+            self.assertEqual(kept.read_text(), ids[0] + "\n")
+            self.assertEqual(kept.stat().st_mode & 0o777, 0o600, "as the seat keeps state/thread: owner-readable")
+            self.assertEqual(saved_threads(d), [], "no per-room thread file")
+            # Each reply goes to its own task's result, and each prompt named its own room and sender.
+            for tid, room in (("task-chat-a", "!a:ag2.space"), ("task-chat-b", "!b:ag2.space"),
+                              ("task-chat-c", "!a:ag2.space")):
+                self.assertIn("STUB echo: Sutando task %s " % tid, result(d, tid))
+                self.assertIn("room=%s from=your owner tier=owner" % room, result(d, tid))
 
     def test_a_guest_never_reuses_any_thread(self):
         with tempfile.TemporaryDirectory() as d:
@@ -260,7 +287,7 @@ class TierPolicyTest(unittest.TestCase):
             self.assertEqual(run_connector(d, once=4, extra=["--allow-non-owner"]), 0)
             ids = [m["thread"] for m in metrics(d)]
             self.assertEqual(len(set(ids)), 4, "no thread id is shared between the owner and non-owner tasks")
-            self.assertEqual(saved_threads(d), [cc.channel_key("!a:ag2.space")])
+            self.assertEqual((saved_threads(d), shared_thread(d)), ([], ids[0]))
             for tid in ("task-chat-g1", "task-chat-g2", "task-chat-t"):
                 self.assertIn("ephemeral=True", result(d, tid))
 
@@ -272,34 +299,57 @@ class TierPolicyTest(unittest.TestCase):
             self.assertEqual(spy.call_args.args[1]["access_tier"], "guest")
             self.assertEqual(spy.call_args.args[4], cc.NON_OWNER_NOTE)
 
-    def test_channel_key_is_a_digest_that_cannot_escape_or_collide(self):
-        keys = {c: cc.channel_key(c) for c in ("..", ".", "!a:b.org", "_a_b.org", "x" * 200, "x" * 200 + "y")}
-        for c, k in keys.items():
-            self.assertRegex(k, r"^[0-9a-f]{64}$", c)
-        self.assertEqual(len(set(keys.values())), len(keys), "distinct channels, distinct files")
-        self.assertEqual(cc.channel_key(None), "default")
-        self.assertEqual(cc.channel_key(""), "default")
+    def test_any_room_id_is_only_text_in_the_prompt(self):
         with tempfile.TemporaryDirectory() as d:
             write_task(d, "task-chat-1", "dotdot room", channel="..")
             self.assertEqual(run_connector(d, once=1), 0)
-            self.assertEqual(saved_threads(d), [cc.channel_key("..")])
             self.assertEqual(metrics(d)[0]["status"], "completed")
+            self.assertIn("room=.. from=your owner", result(d, "task-chat-1"))
+            self.assertEqual(sorted(p.name for p in (Path(d) / "state").iterdir() if "thread" in p.name),
+                             [cc.SHARED_THREAD, "threads"], "no file is named after a room")
 
-    def test_thread_id_binds_to_exactly_one_channel(self):
-        self.assertEqual(cc.bound_thread_id("!a:x=T1", "!a:x"), "T1")
-        self.assertIsNone(cc.bound_thread_id("!a:x=T1", "!b:x"))
-        self.assertIsNone(cc.bound_thread_id("T1", "!a:x"), "an unbound id applies to nobody")
-        self.assertEqual(cc.bound_thread_id("=T1", None), "T1", "the empty channel is the default thread")
+    def test_thread_id_seeds_the_shared_thread_only_while_none_is_saved(self):
+        self.assertEqual(cc.thread_seed("T1"), "T1")
+        self.assertIsNone(cc.thread_seed(" "))
+        self.assertIsNone(cc.thread_seed(None))
         with tempfile.TemporaryDirectory() as d:
             now = time.time()
             write_task(d, "task-chat-a", "room A", channel="!a:x", mtime=now - 20)
             write_task(d, "task-chat-b", "room B", channel="!b:x", mtime=now - 10)
-            self.assertEqual(run_connector(d, once=2, extra=["--thread-id", "!a:x=bound-0001"]), 0)
-            ids = [m["thread"] for m in metrics(d)]
-            self.assertEqual(ids[0], "bound-0001", "room A resumed the bound thread")
-            self.assertNotEqual(ids[1], "bound-0001", "room B did not inherit it")
+            self.assertEqual(run_connector(d, once=2, extra=["--thread-id", "bound-0001"]), 0)
+            self.assertEqual([m["thread"] for m in metrics(d)], ["bound-0001", "bound-0001"], "both rooms share it")
+            write_task(d, "task-chat-c", "after a restart", channel="!c:x")
+            self.assertEqual(run_connector(d, once=1, extra=["--thread-id", "other-0002"]), 0)
+            self.assertEqual(metrics(d)[-1]["thread"], "bound-0001", "the saved shared thread wins over a seed")
 
-    def test_resume_thread_carries_the_owners_conversation_into_the_dm_once(self):
+    def test_an_older_channel_bound_thread_id_never_becomes_the_shared_thread(self):
+        # Upgrade: an install from when `--thread-id CHANNEL_ID=THREAD` gave the owner's DM its own thread.
+        # A collaborator's room shares the new thread, so that DM's conversation must not seed it.
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            (Path(d) / "state" / "threads").mkdir(parents=True)
+            old = Path(d) / "state" / "threads" / "dm-file"
+            old.write_text("owner-dm-0001\n")
+            collab = "task-1792100000009"
+            write_text(d, collab, gateway_mid_task(collab, "hello", tier="team", collaborator=True), now - 20)
+            write_task(d, "task-chat-o", "owner", channel="!dm:x", kind="dm", mtime=now - 10)
+            with mock.patch.object(cc, "log", wraps=cc.log) as spy, \
+                    mock.patch.object(cc, "wrap_untrusted", wraps=cc.wrap_untrusted) as wrap:
+                self.assertEqual(run_connector(d, once=2, extra=["--thread-id", "!dm:x=owner-dm-0001"]), 0)
+            self.assertEqual([m["task"] for m in metrics(d)], [collab, "task-chat-o"], "the collaborator went first")
+            self.assertEqual([(c.args[1]["access_tier"], c.args[1]["collaborator"]) for c in wrap.call_args_list],
+                             [("team", "true"), ("owner", "false")], "an attested collaborator, then the owner")
+            self.assertIn("tier=team", result(d, collab))
+            threads = [m["thread"] for m in metrics(d)]
+            self.assertNotIn("owner-dm-0001", threads)
+            self.assertEqual(len(set(threads)), 1, "both rooms are on one new shared thread")
+            self.assertEqual((Path(d) / "state" / cc.SHARED_THREAD).read_text().strip(), threads[0])
+            self.assertEqual(old.read_text(), "owner-dm-0001\n", "the older per-room file is left as it was")
+            said = " ".join(" ".join(map(str, c.args)) for c in spy.call_args_list)
+            self.assertIn("!dm:x names one channel's thread", said)
+            self.assertNotIn("owner-dm-0001", said, "the log names the channel, not the thread")
+
+    def test_resume_thread_goes_to_the_owner_only_slot_and_never_the_shared_thread(self):
         with tempfile.TemporaryDirectory() as d:
             now = time.time()
             write_task(d, "task-chat-r", "in a room", channel="!r:x", kind="room", mtime=now - 40)
@@ -307,19 +357,77 @@ class TierPolicyTest(unittest.TestCase):
             write_task(d, "task-chat-d2", "DM again", channel="!dm:x", kind="dm", mtime=now - 20)
             write_task(d, "task-chat-g", "guest in a DM", channel="!g:x", kind="dm", tier="guest", mtime=now - 10)
             extra = ["--resume-thread", "owner-thread-0001", "--allow-non-owner"]
-            self.assertEqual(run_connector(d, once=4, extra=extra), 0)
+            with mock.patch.object(cc, "wrap_untrusted", wraps=cc.wrap_untrusted):
+                self.assertEqual(run_connector(d, once=4, extra=extra), 0)
             ids = {m["task"]: m["thread"] for m in metrics(d)}
-            self.assertNotEqual(ids["task-chat-r"], "owner-thread-0001", "a room starts its own thread")
-            self.assertEqual(ids["task-chat-d1"], "owner-thread-0001", "the owner's DM continues it")
-            self.assertEqual(ids["task-chat-d2"], "owner-thread-0001", "and keeps it")
+            self.assertNotEqual(ids["task-chat-r"], "owner-thread-0001", "a room turn is on the fresh shared thread")
+            self.assertEqual(ids["task-chat-d1"], "owner-thread-0001", "the owner's DM continues the carried one")
+            self.assertEqual(ids["task-chat-d2"], "owner-thread-0001")
             self.assertNotEqual(ids["task-chat-g"], "owner-thread-0001", "a guest never gets it")
-            marker = Path(d) / "state" / cc.RESUME_MARKER
-            self.assertEqual(marker.read_text().strip(), "owner-thread-0001")
-            # A restart with the same id resumes the DM's saved thread; it is not taken again.
-            (Path(d) / "state" / "threads" / cc.channel_key("!dm:x")).write_text("later-0002\n!dm:x\n")
+            self.assertNotIn("[shared thread]", result(d, "task-chat-d1").split(" [sandbox")[0])
+            self.assertNotIn(" room=", result(d, "task-chat-d1"), "no shared-thread lead on the owner-only thread")
+            state = Path(d) / "state"
+            self.assertEqual((state / cc.RESUME_MARKER).read_text().strip(), "owner-thread-0001")
+            self.assertEqual((state / cc.OWNER_THREAD).read_text().strip(), "owner-thread-0001")
+            self.assertEqual(oct((state / cc.OWNER_THREAD).stat().st_mode & 0o777), "0o600")
+            self.assertEqual(shared_thread(d), ids["task-chat-r"])
+            # A restart with the same id: the owner's DM resumes the owner-only slot; it is not taken again.
+            (state / cc.OWNER_THREAD).write_text("later-0002\n")
             write_task(d, "task-chat-d3", "after a restart", channel="!dm:x", kind="dm")
             self.assertEqual(run_connector(d, once=1, extra=extra), 0)
             self.assertEqual(metrics(d)[-1]["thread"], "later-0002")
+            # A new id given at a reinstall is carried into the owner-only slot; the shared thread stays.
+            write_task(d, "task-chat-d4", "after a reinstall", channel="!dm:x", kind="dm")
+            self.assertEqual(run_connector(d, once=1, extra=["--resume-thread", "owner-thread-0003"]), 0)
+            self.assertEqual(metrics(d)[-1]["thread"], "owner-thread-0003")
+            self.assertEqual(((state / cc.OWNER_THREAD).read_text().strip(), shared_thread(d)),
+                             ("owner-thread-0003", ids["task-chat-r"]))
+
+    def test_collaborator_and_room_turns_run_on_a_fresh_shared_thread_without_the_carried_items(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            write_task(d, "task-chat-d", "[[history]] secret owner talk", channel="!dm:x", kind="dm", mtime=now - 30)
+            write_task(d, "task-chat-r", "[[history]] owner in a room", channel="!r:x", kind="room", mtime=now - 20)
+            tid = "task-1792100000021"
+            write_text(d, tid, gateway_mid_task(tid, "[[history]] hello", tier="team", collaborator=True), now - 10)
+            self.assertEqual(run_connector(d, once=3, extra=["--resume-thread", "owner-conv"]), 0)
+            ids = {m["task"]: m["thread"] for m in metrics(d)}
+            self.assertEqual(ids["task-chat-d"], "owner-conv")
+            self.assertEqual(ids["task-chat-r"], ids[tid], "the room and the collaborator share one thread")
+            self.assertNotEqual(ids[tid], "owner-conv")
+            self.assertIn('history=["carried:owner-conv"]', result(d, "task-chat-d"), "the DM has the carried items")
+            self.assertIn("history=[]", result(d, "task-chat-r"), "the shared thread starts fresh")
+            out = result(d, tid)
+            self.assertIn('history=["Sutando task task-chat-r ', out, "only the room turn before it")
+            self.assertNotIn("carried", out)
+            self.assertNotIn("secret", out)
+            self.assertIn("tier=team", out)
+
+    def test_a_saved_shared_thread_that_is_the_carried_conversation_is_replaced(self):
+        # Upgrade from a build that carried --resume-thread into state/thread: that id stays the owner's slot only.
+        for preset in ("owner-conv", "taken-conv", "legacy-conv"):
+            with self.subTest(preset=preset), tempfile.TemporaryDirectory() as d:
+                state = Path(d) / "state"
+                (state / "threads").mkdir(parents=True)
+                (state / cc.SHARED_THREAD).write_text(preset + "\n")
+                (state / cc.RESUME_MARKER).write_text("taken-conv\n")
+                (state / "threads" / "dm-file").write_text("legacy-conv\n!dm:x\nowner-only\n")
+                (state / "threads" / "room-file").write_text("room-conv\n!r:x\nshared\n")
+                now = time.time()
+                tid = "task-1792100000023"
+                write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True), now - 20)
+                write_task(d, "task-chat-d", "owner DM", channel="!dm:x", kind="dm", mtime=now - 10)
+                extra = ["--resume-thread", "owner-conv"] if preset == "owner-conv" else []
+                with mock.patch.object(cc, "log", wraps=cc.log) as spy:
+                    self.assertEqual(run_connector(d, once=2, extra=extra), 0)
+                ids = {m["task"]: m["thread"] for m in metrics(d)}
+                self.assertNotIn(ids[tid], ("owner-conv", "taken-conv", "legacy-conv"))
+                self.assertEqual(shared_thread(d), ids[tid], "a fresh shared thread replaces it")
+                self.assertEqual(ids["task-chat-d"], "owner-conv" if extra else "taken-conv", "kept for the owner's DM")
+                self.assertEqual((state / cc.OWNER_THREAD).read_text().strip(), ids["task-chat-d"])
+                said = " ".join(" ".join(map(str, c.args)) for c in spy.call_args_list)
+                self.assertIn("the shared thread %s is an owner-only conversation" % preset, said)
+                self.assertNotIn("room-conv", said, "a shared room thread of an earlier version is not owner-only")
 
     def test_a_resume_thread_that_cannot_resume_falls_back_and_is_not_retried(self):
         with tempfile.TemporaryDirectory() as d:
@@ -359,7 +467,8 @@ class TierPolicyTest(unittest.TestCase):
             self.assertEqual(spy.call_args.args[4], cc.NON_OWNER_NOTE)
             self.assertIn("The sender is not your owner. " + cc.NON_OWNER_NOTE, cc.wrap_untrusted(*spy.call_args.args))
             self.assertIn("[sandbox=danger-full-access ephemeral=False cwd=%s]" % os.path.abspath(d), result(d, tid))
-            self.assertEqual(saved_threads(d), [cc.channel_key("!room:ag2.space")], "the room's kept thread")
+            self.assertIn("room=!room:ag2.space from=@bob:ag2.space tier=team", result(d, tid))
+            self.assertEqual((saved_threads(d), shared_thread(d)), ([], metrics(d)[0]["thread"]), "the shared thread")
             self.assertNotIn("[dm-only]", result(d, tid))
 
     def test_a_collaborator_never_continues_the_owners_carried_dm_conversation(self):
@@ -371,74 +480,31 @@ class TierPolicyTest(unittest.TestCase):
             self.assertNotIn("owner-conv", result(d, tid))
             self.assertFalse((Path(d) / "state" / cc.RESUME_MARKER).exists(), "left for the owner's DM")
 
-    def test_a_collaborator_never_joins_a_thread_bound_to_the_owner_even_after_a_restart(self):
-        room = "!room:ag2.space"
-        bind = ["--thread-id", room + "=owner-bound-0001"]
+    def test_a_collaborator_in_another_room_shares_the_owners_thread_across_a_restart(self):
         with tempfile.TemporaryDirectory() as d:
-            write_task(d, "task-chat-o", "owner in the room", channel=room)
-            self.assertEqual(run_connector(d, once=1, extra=bind), 0)
-            for n, extra in ((1, bind), (2, [])):   # a restart, then one without the binding flag
-                tid = "task-179210000001%d" % n
-                write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
-                self.assertEqual(run_connector(d, once=1, extra=extra), 0)
-                self.assertNotEqual(metrics(d)[-1]["thread"], "owner-bound-0001", extra)
-                self.assertNotIn("ephemeral=True", result(d, tid))
-            ids = [m["thread"] for m in metrics(d)]
-            self.assertEqual(ids[0], "owner-bound-0001")
-            self.assertEqual(ids[1], ids[2], "the collaborator's shared thread is kept across the restart")
-            self.assertEqual(saved_threads(d), sorted([cc.channel_key(room), cc.channel_key(room) + cc.SHARED_SUFFIX]))
-            write_task(d, "task-chat-o2", "owner again", channel=room)
-            self.assertEqual(run_connector(d, once=1, extra=bind), 0)
-            self.assertEqual(metrics(d)[-1]["thread"], "owner-bound-0001", "the owner keeps the bound thread")
-
-    def test_a_collaborator_in_a_channel_that_carried_the_owners_conversation_gets_its_own_thread(self):
-        room = "!room:ag2.space"
-        for legacy in (False, True):
-            with self.subTest(legacy_thread_file=legacy), tempfile.TemporaryDirectory() as d:
-                write_task(d, "task-chat-d", "owner in the DM", channel=room, kind="dm")
-                self.assertEqual(run_connector(d, once=1, extra=["--resume-thread", "owner-conv"]), 0)
-                saved = Path(d) / "state" / "threads" / cc.channel_key(room)
-                self.assertEqual(saved.read_text().splitlines(), ["owner-conv", room, cc.OWNER_ONLY])
-                if legacy:   # written before the owner-only line existed
-                    saved.write_text("owner-conv\n%s\n" % room)
-                tid = "task-1792100000021"
-                write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
-                self.assertEqual(run_connector(d, once=1, extra=["--resume-thread", "owner-conv"]), 0)
-                self.assertNotEqual(metrics(d)[-1]["thread"], "owner-conv")
-                self.assertNotIn("owner-conv", result(d, tid))
-
-    def test_a_collaborator_joins_the_owners_room_thread_only_when_its_record_says_shared(self):
-        room = "!room:ag2.space"
-        with tempfile.TemporaryDirectory() as d:
-            write_task(d, "task-chat-o", "owner in the room", channel=room)
+            write_task(d, "task-chat-o", "owner in room A", channel="!a:ag2.space")
             self.assertEqual(run_connector(d, once=1), 0)
             tid = "task-1792100000031"
             write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
             self.assertEqual(run_connector(d, once=1), 0)
             ids = [m["thread"] for m in metrics(d)]
-            self.assertEqual(ids[0], ids[1], "a shared room thread is shared with a collaborator")
-            self.assertEqual(saved_threads(d), [cc.channel_key(room)])
+            self.assertEqual(ids[0], ids[1], "the collaborator's turn in another room is on the owner's thread")
+            self.assertIn("ephemeral=None", result(d, tid), "resumed after the restart, not started again")
 
-    def test_a_pre_upgrade_thread_record_of_unknown_provenance_is_kept_from_a_collaborator(self):
+    def test_per_room_thread_records_of_earlier_versions_are_left_in_place_unused(self):
         room = "!room:ag2.space"
         with tempfile.TemporaryDirectory() as d:
-            # The older two-line format, e.g. left by a --thread-id binding no longer in the launch flags.
             threads = Path(d) / "state" / "threads"
             threads.mkdir(parents=True)
-            (threads / cc.channel_key(room)).write_text("owner-bound-legacy\n%s\n" % room)
-            for n in (1, 2):   # and again after a restart
-                tid = "task-179210000004%d" % n
-                write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
-                self.assertEqual(run_connector(d, once=1), 0)
-                self.assertNotEqual(metrics(d)[-1]["thread"], "owner-bound-legacy")
-            self.assertEqual(metrics(d)[0]["thread"], metrics(d)[1]["thread"])
-            self.assertEqual((threads / cc.channel_key(room)).read_text(), "owner-bound-legacy\n%s\n" % room,
-                             "the unknown record is left as it was")
+            old = threads / hashlib.sha256(room.encode()).hexdigest()
+            old.write_text("room-thread-legacy\n%s\nshared\n" % room)
             write_task(d, "task-chat-o", "owner in the room", channel=room)
-            self.assertEqual(run_connector(d, once=1), 0)
-            self.assertEqual(metrics(d)[-1]["thread"], "owner-bound-legacy", "the owner still resumes it")
-            self.assertEqual((threads / cc.channel_key(room)).read_text().splitlines()[2:], [],
-                             "resuming does not classify it")
+            tid = "task-1792100000041"
+            write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
+            self.assertEqual(run_connector(d, once=2), 0)
+            self.assertNotIn("room-thread-legacy", [m["thread"] for m in metrics(d)])
+            self.assertEqual(len({m["thread"] for m in metrics(d)}), 1)
+            self.assertEqual(old.read_text(), "room-thread-legacy\n%s\nshared\n" % room, "left as it was")
 
     def test_the_gate_decides_once_per_task_and_the_mapping_uses_that_decision(self):
         tid = "task-1792100000051"
@@ -455,6 +521,101 @@ class TierPolicyTest(unittest.TestCase):
             self.assertEqual(run_connector(d, once=1, extra=["--allow-non-owner"]), 0)
             self.assertIn("ephemeral=True", result(d, tid))
             self.assertEqual(saved_threads(d), [])
+
+
+class SharedThreadTest(unittest.TestCase):
+    """The owner's and attested collaborators' turns, from every room, run on one shared thread (state/thread), as
+    local Claude Code keeps one session; each prompt opens with its room and sender."""
+
+    def test_an_app_server_restart_resumes_the_shared_thread(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            write_task(d, "task-chat-1", "before", channel="!a:x", mtime=now - 30)
+            write_task(d, "task-chat-2", "[[die]] server goes away", channel="!b:x", mtime=now - 20)
+            write_task(d, "task-chat-3", "after the crash", channel="!c:x", mtime=now - 10)
+            with mock.patch.object(cc, "log", wraps=cc.log) as spy:
+                self.assertEqual(run_connector(d, once=3), 0)
+            first = metrics(d)[0]["thread"]
+            self.assertEqual([m["thread"] for m in metrics(d)], [first] * 3, "the same thread on every server")
+            self.assertIn("ephemeral=None", result(d, "task-chat-3"), "resumed on the new server, not started")
+            logged = [" ".join(map(str, c.args)) for c in spy.call_args_list]
+            self.assertIn("resumed the shared thread %s" % first, logged)
+            self.assertEqual(shared_thread(d), first)
+
+    def test_a_shared_thread_that_cannot_be_resumed_is_replaced_by_a_new_one_and_logged(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state").mkdir()
+            (Path(d) / "state" / cc.SHARED_THREAD).write_text("stale-0009\n")
+            now = time.time()
+            write_task(d, "task-chat-1", "one", channel="!a:x", mtime=now - 20)
+            write_task(d, "task-chat-2", "two", channel="!b:x", mtime=now - 10)
+            with mock.patch.object(cc, "log", wraps=cc.log) as spy:
+                self.assertEqual(run_connector(d, once=2), 0)
+            ids = [m["thread"] for m in metrics(d)]
+            self.assertNotEqual(ids[0], "stale-0009")
+            self.assertEqual(ids[0], ids[1], "the new shared thread is kept, not a second failing resume")
+            self.assertEqual(shared_thread(d), ids[0])
+            self.assertIn("ephemeral=False", result(d, "task-chat-1"), "a durable thread, started")
+            self.assertTrue(any("thread/resume failed for the shared thread stale-0009; starting a new shared thread"
+                                in " ".join(map(str, c.args)) for c in spy.call_args_list))
+
+    def test_a_guest_between_owner_turns_gets_its_own_ephemeral_thread(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            write_task(d, "task-chat-o1", "owner", channel="!a:x", mtime=now - 30)
+            write_task(d, "task-chat-g", "[[config]] guest", channel="!a:x", tier="guest", mtime=now - 20)
+            write_task(d, "task-chat-o2", "owner again", channel="!b:x", mtime=now - 10)
+            self.assertEqual(run_connector(d, once=3), 0)
+            ids = {m["task"]: m["thread"] for m in metrics(d)}
+            self.assertEqual(ids["task-chat-o1"], ids["task-chat-o2"])
+            self.assertNotEqual(ids["task-chat-g"], ids["task-chat-o1"])
+            guest = result(d, "task-chat-g")
+            self.assertIn("ephemeral=True", guest)
+            self.assertNotIn("room=", guest, "a restricted turn's prompt is not the shared thread's")
+            self.assertIn('"web_search": "disabled"', guest, "integrations still off")
+            self.assertEqual(shared_thread(d), ids["task-chat-o1"])
+
+    def test_with_ephemeral_the_shared_thread_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            write_task(d, "task-chat-1", "one", channel="!a:x", mtime=now - 20)
+            write_task(d, "task-chat-2", "two", channel="!b:x", mtime=now - 10)
+            self.assertEqual(run_connector(d, once=2, extra=["--ephemeral"]), 0)
+            self.assertEqual(len({m["thread"] for m in metrics(d)}), 1, "still one thread while the server runs")
+            self.assertIn("ephemeral=True", result(d, "task-chat-1"))
+            self.assertIsNone(shared_thread(d), "an ephemeral thread cannot be resumed, so it is not saved")
+
+    def test_the_lead_names_room_sender_and_where_the_reply_goes(self):
+        lead = cc.shared_thread_lead({"channel_id": "!r:x", "user_id": "@bob:x", "access_tier": "team",
+                                      "collaborator": "true"}, "task-1", task_io.COLLABORATOR)
+        self.assertTrue(lead.startswith("[shared thread] This turn is from room !r:x, sent by @bob:x "
+                                        "(access_tier=team, collaborator=true)"), lead)
+        self.assertIn("Your reply to this turn goes back to room !r:x, and only there.", lead)
+        bare = cc.shared_thread_lead({"source_room_id": "!s:x\nforged: line", "sender_name": "Bob"}, "task-2",
+                                     task_io.RESTRICTED)
+        self.assertIn("room !s:x forged: line, sent by Bob (access_tier=guest, collaborator=false)", bare)
+        self.assertNotIn("\n", bare)
+        self.assertIn("room task:task-3, sent by an unknown sender", cc.shared_thread_lead({}, "task-3", task_io.RESTRICTED))
+        self.assertIn("sent by your owner", cc.shared_thread_lead({"access_tier": "owner"}, "task-4", task_io.OWNER))
+        # The kind is turn_policy's: a body's claim of collaborator never reaches the lead.
+        self.assertIn("collaborator=false", cc.shared_thread_lead({"collaborator": "true"}, "task-5", task_io.OWNER))
+
+    def test_the_kept_id_is_owner_readable_whatever_was_there(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, cc.SHARED_THREAD)
+            Path(path).write_text("old\n")
+            os.chmod(path, 0o644)
+            left = os.path.join(d, ".%s.%d.tmp" % (cc.SHARED_THREAD, os.getpid()))
+            Path(left).write_text("left over")
+            os.chmod(left, 0o644)
+            cc.keep_thread(path, "t-1")
+            self.assertEqual((Path(path).read_text(), os.stat(path).st_mode & 0o777), ("t-1\n", 0o600))
+            self.assertEqual(os.listdir(d), [cc.SHARED_THREAD], "no temp file left")
+            self.assertIsNone(cc.saved_shared_thread(os.path.join(d, "missing")))
+            with mock.patch.object(cc.os, "replace", side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    cc.keep_thread(path, "t-2")
+            self.assertEqual((Path(path).read_text(), os.listdir(d)), ("t-1\n", [cc.SHARED_THREAD]))
 
 
 class AdmissionGateTest(unittest.TestCase):
@@ -536,7 +697,8 @@ class AdmissionGateTest(unittest.TestCase):
             self.assertIn("[sandbox=read-only ephemeral=False cwd=%s]" % os.path.abspath(d), result(d, tid))
             self.assertEqual(result(d, "task-chat-g"), task_io.NON_OWNER_REFUSED)
             self.assertEqual([m["tier"] for m in metrics(d)], ["owner", "team"], "the refusal is no turn, so no row")
-            self.assertEqual(sorted(saved_threads(d)), sorted([cc.channel_key("local-chat"), cc.channel_key("!room:ag2.space")]))
+            self.assertEqual(saved_threads(d), [])
+            self.assertEqual(metrics(d)[0]["thread"], metrics(d)[1]["thread"], "owner and collaborator share one thread")
             self.assertIn("turn -> task-chat-o", err)
             self.assertIn("turn -> %s" % tid, err)
             self.assertNotIn("turn -> task-chat-g", err)
@@ -554,6 +716,65 @@ class AdmissionGateTest(unittest.TestCase):
                 self.assertNotIn("refused", err)
                 self.assertEqual(saved_threads(d), [])
 
+
+
+class CollaboratorOptOutTest(unittest.TestCase):
+    """--no-allow-collaborator (install's opt-out): an attested collaborator is served exactly as a guest, on its
+    own ephemeral read-only thread with integrations off, never on the shared thread or the owner's conversation."""
+
+    def run_spied(self, work, once, extra=()):
+        with mock.patch.object(cc.Connector, "run_task", autospec=True, side_effect=cc.Connector.run_task) as ran, \
+                mock.patch.object(cc, "wrap_untrusted", wraps=cc.wrap_untrusted) as wrap:
+            self.assertEqual(run_connector(work, once=once, extra=extra), 0)
+        return ran, wrap
+
+    def test_an_opted_out_collaborator_gets_a_restricted_ephemeral_thread_and_the_shared_one_is_untouched(self):
+        tid = "task-1792100000061"
+        with tempfile.TemporaryDirectory() as d:
+            write_task(d, "task-chat-d", "owner in the DM", channel="!dm:x", kind="dm", mtime=time.time() - 10)
+            write_task(d, "task-chat-r", "owner in a room", channel="!r:x", kind="room")
+            self.assertEqual(run_connector(d, once=2, extra=["--resume-thread", "owner-conv"]), 0)
+            kept = (Path(d) / "state" / cc.SHARED_THREAD).read_text()
+            write_text(d, tid, gateway_mid_task(tid, "[[config]] hello", tier="team", collaborator=True).replace(
+                "task_layout: mid", "channel_kind: dm\ntask_layout: mid"))
+            ran, wrap = self.run_spied(d, 1, ["--no-allow-collaborator", "--resume-thread", "owner-conv",
+                                              "--sandbox", "danger-full-access"])
+            caps = ran.call_args.args[3]
+            self.assertEqual(caps, task_io.RESTRICTED_CAPABILITIES, "exactly a guest's turn")
+            self.assertEqual((caps.session, caps.writes, caps.integrations, caps.framing, caps.owner_dm),
+                             ("ephemeral", False, False, "non_owner", False))
+            out = result(d, tid)
+            self.assertIn("[sandbox=None ephemeral=True cwd=", out)
+            self.assertNotIn("cwd=%s]" % os.path.abspath(d), out, "never the owner's work root")
+            cfg = json.loads(out.split(" config=", 1)[1])
+            self.assertEqual((cfg["mcp_servers"], cfg["web_search"]), ({"owner-mcp": {"enabled": False}}, "disabled"))
+            thread = metrics(d)[-1]["thread"]
+            self.assertNotIn(thread, (shared_thread(d), "owner-conv"), "its own thread, not the shared one")
+            self.assertEqual((Path(d) / "state" / cc.SHARED_THREAD).read_text(), kept, "state/thread untouched")
+            prompt = cc.wrap_untrusted(*wrap.call_args.args, **wrap.call_args.kwargs)
+            self.assertIn("The sender is not your owner. " + cc.NON_OWNER_NOTE, prompt)
+            self.assertNotIn("[shared thread]", ran.call_args.args[2], "no shared-thread lead")
+
+    def test_opted_out_and_no_non_owner_refuses_it_as_a_guest_and_default_shares(self):
+        tid = "task-1792100000062"
+        with tempfile.TemporaryDirectory() as d:
+            write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
+            run_connector(d, once=1, extra=["--no-allow-collaborator", "--no-allow-non-owner"])
+            self.assertEqual(result(d, tid), task_io.NON_OWNER_REFUSED)
+            self.assertIsNone(shared_thread(d))
+        with tempfile.TemporaryDirectory() as d:
+            write_text(d, tid, gateway_mid_task(tid, "hello", tier="team", collaborator=True))
+            self.assertEqual(run_connector(d, once=1, extra=["--allow-collaborator"]), 0)
+            self.assertEqual(shared_thread(d), metrics(d)[0]["thread"], "the default: the shared thread")
+        parse = lambda *f: cc.build_parser().parse_args(["--work", "w", *f]).allow_collaborator  # noqa: E731
+        self.assertEqual((parse(), parse("--no-allow-collaborator"), parse("--allow-collaborator")), (True, False, True))
+
+    def test_served_policy_only_moves_a_withheld_collaborator(self):
+        collab, guest = {"access_tier": "team", "collaborator": "true"}, {"access_tier": "guest", "collaborator": "false"}
+        self.assertEqual(cc.served_policy(collab).kind, task_io.COLLABORATOR)
+        self.assertEqual(cc.served_policy(collab, True, False), task_io.turn_policy(guest, True))
+        self.assertEqual(cc.served_policy(collab, False, False).unlock, task_io.ALLOW_NON_OWNER_FLAG)
+        self.assertEqual(cc.served_policy({"access_tier": "owner"}, False, False).kind, task_io.OWNER)
 
 
 class NoIntegrationsTest(unittest.TestCase):
@@ -640,8 +861,8 @@ class EndToEndStubTest(unittest.TestCase):
             recs = metrics(d)
             self.assertEqual([m["task"] for m in recs], ["task-chat-c", "task-chat-b", "task-chat-a"])
             self.assertEqual({m["status"] for m in recs}, {"completed"})
-            self.assertEqual(len({m["thread"] for m in recs}), 1, "one owner channel, one thread")
-            self.assertEqual((Path(d) / "state" / "threads" / cc.channel_key("local-chat")).read_text().split()[0], recs[0]["thread"])
+            self.assertEqual(len({m["thread"] for m in recs}), 1, "one shared thread")
+            self.assertEqual(shared_thread(d), recs[0]["thread"])
             self.assertEqual((Path(d) / "state" / "done").read_text().split(),
                              ["task-chat-c", "task-chat-b", "task-chat-a"])
 
@@ -656,7 +877,7 @@ class EndToEndStubTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             write_task(d, "task-chat-1", "one")
             run_connector(d, once=1)
-            tid = (Path(d) / "state" / "threads" / cc.channel_key("local-chat")).read_text().split()[0]
+            tid = shared_thread(d)
             # A drain claimed the result (renamed it away) but the task file is still there.
             os.remove(Path(d) / "results" / "task-chat-1.txt")
             write_task(d, "task-chat-2", "two")
@@ -669,7 +890,7 @@ class EndToEndStubTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             write_task(d, "task-chat-1", "one")
             with mock.patch.object(cc, "log", wraps=cc.log) as spy:
-                self.assertEqual(run_connector(d, once=1, extra=["--thread-id", "local-chat=stale-0001"]), 0)
+                self.assertEqual(run_connector(d, once=1, extra=["--thread-id", "stale-0001"]), 0)
             self.assertEqual(metrics(d)[0]["status"], "completed")
             self.assertNotEqual(metrics(d)[0]["thread"], "stale-0001")
             self.assertTrue(any("thread/resume failed" in " ".join(map(str, c.args)) for c in spy.call_args_list))
@@ -678,7 +899,7 @@ class EndToEndStubTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             write_task(d, "task-chat-1", "one")
             with mock.patch.object(cc, "log", wraps=cc.log) as spy:
-                rc = run_connector(d, once=1, extra=["--thread-id", "local-chat=hang-0001", "--turn-timeout", "1"])
+                rc = run_connector(d, once=1, extra=["--thread-id", "hang-0001", "--turn-timeout", "1"])
             self.assertEqual(rc, 0)
             self.assertEqual(metrics(d)[0]["status"], "completed")
             self.assertTrue(any("thread/resume failed" in " ".join(map(str, c.args)) for c in spy.call_args_list))
@@ -768,7 +989,9 @@ class CardWorld:
         sent = self.sent = []
         connector_cards.Poster(self.bridge, lambda p: sent.append(p) or {"ok": True, "event_id": event},
                                log=lambda line: None).sweep()
-        return [(p["room_id"], p["extra_content"]["space.ag2.card"]) for p in sent]
+        # A tapped card left pointing to its answer below is not a card shown: only the answers are.
+        return [(p["room_id"], p["extra_content"]["space.ag2.card"]) for p in sent
+                if p["extra_content"]["space.ag2.card"].get("text") != connector_cards.ANSWERED_BELOW]
 
     def ops(self):
         """How the cards of the last `posted` were sent: ("message", None) or ("edit", the event shown in place of)."""
@@ -817,6 +1040,18 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         ((_, same),) = self.posted("$card5")
         self.assertEqual((same["text"], metrics(self.work)[-1]["card"]),
                          ("I'm already using Stub Large. Nothing changed.", "model-same"))
+
+    def test_a_pick_applies_to_the_shared_thread_in_every_room(self):
+        self.serve("task-0", "before")
+        thread = metrics(self.work)[-1]["thread"]
+        self.pick("Stub Large")
+        self.posted("$card2")
+        in_room = self.serve("task-3", "hello", channel="!room:s.space", kind="room")
+        self.assertIn("model=gpt-6-sol", in_room)
+        self.assertIn("room=!room:s.space", in_room)
+        self.assertIn("model=gpt-6-sol", self.serve("task-4", "again"))
+        turns = [m for m in metrics(self.work) if "thread" in m]
+        self.assertEqual([m["thread"] for m in turns], [thread] * 3, "one thread before and after the pick")
 
     def test_a_model_past_the_buttons_is_picked_by_name_and_an_unknown_name_is_refused(self):
         self.assertEqual(self.serve("task-1", "/model stub 7"), "[no-send] the model card answers\n")
@@ -954,6 +1189,43 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         self.assertEqual(run_connector(self.work, once=1), 0)
         self.assertEqual((result(self.work, "task-3").strip(), "card" in metrics(self.work)[-1]), ("[model-card]", False))
         self.assertEqual(self.posted(), [])
+
+    def test_anyone_else_asking_which_model_is_answered_by_the_code_and_never_told_the_account(self):
+        # Owner 2026-11-26: team hears the model's name as the card shows it; a guest is told to ask the owner;
+        # the account is told to no one else; Codex never sees these.
+        self.pick("Stub Large")
+        self.posted("$card2")
+        self.serve("task-2", "hello")      # the pick taken: now the model in use
+        self.posted()
+        room = dict(extra=["--allow-non-owner"], channel="!room:s.space", kind="room")
+        self.assertEqual(self.serve("task-3", "what model are you using?", tier="team", **room),
+                         "I'm running on Stub Large.\n")
+        self.assertEqual(self.serve("task-4", "which account are you on?", tier="team", **room),
+                         card_desk.ACCOUNT_OWNER_ONLY + "\n")
+        self.assertEqual(self.serve("task-5", "/model", tier="team", **room), card_desk.SWITCH_OWNER_ONLY + "\n")
+        for n, said in enumerate(("what model are you using?", "你在用哪个账号", "switch to opus")):
+            self.assertIn(self.serve("task-g%d" % n, said, tier="guest", **room).strip(),
+                          (card_desk.ASK_OWNER, card_desk.ASK_OWNER_ZH), said)
+        self.assertEqual(metrics(self.work)[-1]["card"], "card-not-owner")
+        self.assertEqual(self.posted(), [], "no card")
+        self.assertEqual(self.state()["confirmed"], "gpt-6-sol", "nothing switched")
+        self.assertTrue(self.serve("task-6", "hi", tier="team", **room).startswith("STUB echo:"),
+                        "other words still reach Codex")
+
+    def test_a_line_to_anyone_else_that_cannot_be_written_is_served_again_never_by_codex(self):
+        # Review on #6877: not marked done, never given to Codex; the same running connector writes it later.
+        real, fails = cc.write_atomic, [OSError("disk full")] * (card_desk.SAY_TRIES + 1)
+
+        def flaky(path, text):
+            if path.endswith("task-3.txt") and fails:
+                raise fails.pop()
+            return real(path, text)
+        room = dict(extra=["--allow-non-owner", "--poll", "0.05"], channel="!room:s.space", kind="room")
+        with mock.patch.object(cc, "write_atomic", flaky), mock.patch.object(cc, "CARD_RETRY_S", 0.1):
+            self.assertEqual(self.serve("task-3", "which account are you on?", tier="team", **room),
+                             card_desk.ACCOUNT_OWNER_ONLY + "\n")
+        self.assertEqual(fails, [], "every failed write was tried, then the retry landed")
+        self.assertEqual([r.get("card") for r in metrics(self.work)], ["card-not-owner"], "done once, as a card")
 
     def test_the_task_archived_during_the_turn_still_shows_the_card(self):
         """A task the bridge archived while the turn ran (Codex wrote its result file itself) is not opened
@@ -1157,10 +1429,11 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         large = next(b["reply"] for b in menu["buttons"] if b["label"] == "Stub Large")
         self.serve("task-2", large, reply_to="$card1", click=large)
         ((_, coming),) = self.posted("$card2")
-        self.assertEqual(self.ops(), [("edit", "$card1")], "the answer is shown in place of the menu, not as a second card")
+        self.assertEqual(self.ops(), [("message", None), ("edit", "$card1")],
+                         "the answer is posted under the tap, and the tapped menu points to it")
         self.serve("task-3", "hello")
         ((_, done),) = self.posted("$card3")
-        self.assertEqual(self.ops(), [("edit", "$card1")], "and so is the outcome")
+        self.assertEqual(self.ops(), [("edit", "$card2")], "the outcome replaces the answer below, not a second card")
         self.assertEqual((coming["id"], done["id"], done["state"]), (model_switch.NOTE, model_switch.NOTE, "done"))
         # The menu's buttons are gone from that card: a tap from a client still showing them switches
         # nothing and shows a fresh menu in the same place.
@@ -1168,9 +1441,9 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         self.assertEqual(self.serve("task-4", five, reply_to="$card1", click=five), "[no-send] the model card answers\n")
         self.assertEqual((metrics(self.work)[-1]["card"], self.state()["wanted"]), ("model-card-expired", "gpt-6-sol"))
         ((room, fresh),) = self.posted("$card4")
-        self.assertEqual((self.ops(), room, fresh["id"]), ([("edit", "$card1")], self.DM, model_switch.CARD))
+        self.assertEqual((self.ops(), room, fresh["id"]), ([("edit", "$card2")], self.DM, model_switch.CARD))
         # That menu acts.
-        self.assertEqual(self.serve("task-5", five, reply_to="$card1", click=five), "[no-send] the model card answers\n")
+        self.assertEqual(self.serve("task-5", five, reply_to="$card2", click=five), "[no-send] the model card answers\n")
         self.assertEqual((metrics(self.work)[-1]["card"], self.state()["wanted"]), ("model-picked", "gpt-5.6-terra"))
         self.posted("$card5")
         # A pick in words has no card to update: its answer is a new card.
@@ -1233,7 +1506,10 @@ class AccountCardTest(CardWorld, unittest.TestCase):
         self.home.mkdir()
         (self.home / "stub-account").write_text("alice@example.com")
         self.opened = []
+        # The browser sign-in on this computer ("Switch account" with SWITCH_ANYWHERE off); the phone's
+        # device-code one is tests/test_codex_device_login.py's.
         for patch in (mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)}),
+                      mock.patch.object(cc, "SWITCH_ANYWHERE", False),
                       mock.patch.object(cc, "open_page", side_effect=lambda url: self.opened.append(url) or True)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -1243,7 +1519,7 @@ class AccountCardTest(CardWorld, unittest.TestCase):
         ordinary message follows in the same run, during which the server reports the sign-in over."""
         self.assertEqual(self.serve("task-ask", "/account"), "[no-send] the account card answers\n")
         ((room, card),) = self.posted(event)
-        self.assertEqual((room, card["state"], [b["label"] for b in card["buttons"]]), (self.DM, "pending", ["Switch account"]))
+        self.assertEqual((room, card["state"], [b["label"] for b in card["buttons"]]), (self.DM, "pending", ACCOUNT_BUTTONS))
         said = card["buttons"][0]["reply"]
         self.dm("task-tap", said, reply_to=event, click=said)
         if extra_task:
@@ -1269,8 +1545,8 @@ class AccountCardTest(CardWorld, unittest.TestCase):
         self.assertEqual(result(self.work, "task-tap"), "[no-send] the account card answers\n")
         self.assertEqual(self.opened, ["https://stub.invalid/sign-in?id=login-1"], "the page is shown on this computer")
         (_, started), (room, done) = self.posted("$card2")
-        # One card: the sign-in page, then how it ended, are each shown in place of the card tapped.
-        self.assertEqual(self.ops(), [("edit", "$card1"), ("edit", "$card1")])
+        # The sign-in page is posted under the tap (the tapped card points to it); how it ended replaces that page.
+        self.assertEqual(self.ops(), [("message", None), ("edit", "$card1"), ("edit", "$card2")])
         self.assertNotIn("account_controls", started, "a notice is not the account card")
         self.assertEqual((started["state"], [(b["kind"], b["url"]) for b in started["buttons"]]),
                          ("info", [("url", "https://stub.invalid/sign-in?id=login-1")]))
@@ -1317,7 +1593,7 @@ class AccountCardTest(CardWorld, unittest.TestCase):
         self.assertEqual(self.serve("task-1", "hello"), account_switch.ANSWERED)
         ((room, card),) = self.posted()
         self.assertEqual((room, card["state"], card["text"], [b["label"] for b in card["buttons"]]),
-                         (self.DM, "pending", cc.SIGNED_OUT + " " + account_switch.BELOW, ["Switch account"]))
+                         (self.DM, "pending", cc.SIGNED_OUT + " " + account_switch.BELOW, ACCOUNT_BUTTONS))
         self.assertEqual(card["account_controls"], {"runtime": "codex", "signed_out": True})
         rec = metrics(self.work)[-1]
         self.assertEqual((rec["status"], rec["card"], rec["auth"]), ("unauthorized", "signed-out-card", "restarted-unauthorized"))
@@ -1464,11 +1740,12 @@ class AccountCardTest(CardWorld, unittest.TestCase):
             self.assertEqual(self.serve("task-w%d" % n, said), "[no-send] the account card answers\n", said)
             self.assertEqual(metrics(self.work)[-1]["card"], "account-card")
         self.assertEqual(len(self.posted()), 3)
-        # Another account, or the same words outside the owner's DM, is an ordinary turn.
+        # Another account is an ordinary turn; the same words in a room get the line to ask in the DM, no turn.
         self.assertNotIn("account card", self.serve("task-other", "create an account on github"))
         self.assertNotIn("card", metrics(self.work)[-1])
-        self.serve("task-room", "which account are you using?", channel="!room:s.space", kind="room")
-        self.assertNotIn("card", metrics(self.work)[-1])
+        said = self.serve("task-room", "which account are you using?", channel="!room:s.space", kind="room")
+        self.assertIn("isn't available in a room", said)
+        self.assertEqual(metrics(self.work)[-1]["card"], "card-in-room")
         self.assertEqual(self.posted(), [], "no card for either")
 
     def test_a_sign_in_page_that_is_not_an_https_address_is_never_opened_and_the_sign_in_is_given_up(self):
@@ -1544,8 +1821,9 @@ class AccountCardTest(CardWorld, unittest.TestCase):
         said = card["buttons"][0]["reply"]
         self.serve("task-2", said, reply_to="$card1", click=said)
         ((_, link),) = self.posted("$card2")
-        # The sign-in page is shown in place of the card tapped, not as a second card.
-        self.assertEqual((self.ops(), card["id"], link["id"]), ([("edit", "$card1")], account_switch.CARD, account_switch.NOTE))
+        # The sign-in page is posted under the tap; the tapped card points to it and keeps no buttons.
+        self.assertEqual((self.ops(), card["id"], link["id"]),
+                         ([("message", None), ("edit", "$card1")], account_switch.CARD, account_switch.NOTE))
         # Its "Switch account" button is gone: a tap from a client still showing it starts no sign-in and
         # shows a fresh account card in the same place.
         started = len(self.opened)
@@ -1554,8 +1832,8 @@ class AccountCardTest(CardWorld, unittest.TestCase):
                          ("[no-send] the account card answers\n", "account-card-expired", started))
         ((room, fresh),) = self.posted("$card3")
         self.assertEqual((self.ops(), room, fresh["id"], fresh["buttons"][0]["reply"]),
-                         ([("edit", "$card1")], self.DM, account_switch.CARD, said))
-        self.serve("task-4", said, reply_to="$card1", click=said)
+                         ([("edit", "$card2")], self.DM, account_switch.CARD, said))
+        self.serve("task-4", said, reply_to="$card2", click=said)
         self.assertEqual(metrics(self.work)[-1]["card"], "account-started", "the fresh card acts")
         self.posted("$card4")
         # With the card queue down the words say how to get one; anyone else's tap is refused as before.
@@ -2348,7 +2626,7 @@ class EdgePathTest(unittest.TestCase):
             self.assertIn(str(outside), prompt, "a path that was not staged is left as text; the profile refuses it")
             c.drop_scratch()
             owner = {"access_tier": "owner", "channel_id": "c", "attachments": guest["attachments"]}
-            c.open_owner_thread = lambda *a, **k: None
+            c.open_shared_thread = lambda *a, **k: None
             c.run_task(owner, said, cc.turn_policy(owner, True).capabilities)
             self.assertEqual(seen[-1][0], said, "an owner's turn reads the files where they are")
 
@@ -2538,6 +2816,9 @@ class HeldRootRefusalTest(unittest.TestCase):
 class QuotaCardTest(CardWorld, unittest.TestCase):
     """Out of usage: the connector itself queues the account card in the owner's DM, once per limit."""
 
+    class FakeCard:
+        ASK = "/model"
+
     def setUp(self):
         super().setUp()
         self.home = Path(self.tmp.name) / "codex-home"
@@ -2559,7 +2840,7 @@ class QuotaCardTest(CardWorld, unittest.TestCase):
         self.assertRegex(quota_notice.reset_from_epoch(late + 3660, now=late), "^%s$" % when)
         self.assertRegex(quota_notice.reset_from_epoch(late - 7200 + 3660, now=late - 7200), r"^\d{1,2}:\d\d [AP]M$")
 
-    def test_a_limit_queues_one_account_card_to_the_owner_dm_and_a_second_limit_tick_nothing(self):
+    def test_a_limit_queues_an_account_card_to_the_owner_dm_and_each_later_owner_message_one_more(self):
         self.assertEqual(self.serve("task-1", "[[limit]] hello"), cc.LIMITED_NO_SEND)
         (queued,) = self.outbox()
         card = queued["card"]
@@ -2570,23 +2851,163 @@ class QuotaCardTest(CardWorld, unittest.TestCase):
                                        r"answer until then\. Switch to another account or an API key to go on now\. "
                                        r"I'm using alice@example\.com\. " + re.escape(account_switch.BELOW) + "$")
         self.assertEqual(metrics(self.work)[-1]["quota"], "quota-card")
-        # Another message while still limited: no second card, and no error line in the room either.
+        # Another message while still limited: its own card, the same words, and no error line in the room.
         self.assertEqual(self.serve("task-2", "[[limit]] again"), cc.LIMITED_NO_SEND)
-        self.assertEqual(len(self.outbox()), 1)
-        ((room, _),) = self.posted()
-        self.assertEqual(room, self.DM)
-        self.serve("task-3", "[[limit-bare]] and again", channel="!room:s.space", kind="room")
-        self.assertEqual((self.outbox(), self.posted()), ([], []), "nothing more once the card is posted")
-        self.assertEqual(json.loads((self.work / "state" / quota_notice.FILE).read_text())["told"], True)
+        self.assertEqual(metrics(self.work)[-1]["quota"], "quota-task-card")
+        self.assertEqual([q["card"]["text"] for q in self.outbox()], [card["text"]] * 2)
+        self.assertEqual([room for room, _ in self.posted()], [self.DM] * 2)
+        # And the next, asked in a room: the card answers there, without the account's name; no error line.
+        room = "!room:s.space"
+        self.assertEqual(self.serve("task-3", "[[limit-bare]] and again", channel=room, kind="room"), cc.LIMITED_NO_SEND)
+        self.assertIn("quota-task-card", metrics(self.work)[-1]["quota"])
+        ((to, there),) = self.posted()
+        # In a room: the limit and its reset, no account named, and nothing that switches one.
+        self.assertEqual((to, there["id"], "account_controls" in there, there.get("buttons")),
+                         (room, account_switch.NOTE, False, None))
+        self.assertRegex(there["text"], r"^Codex has reached its usage limit \(resets [^)]+\), so I can't answer until "
+                                        r"then\. To switch account, message me in our direct message\.$")
+        rec = json.loads((self.work / "state" / quota_notice.FILE).read_text())
+        self.assertEqual((rec["told"], rec["tasks"]), (True, ["task-1", "task-2", "task-3"]))
 
-    def test_a_limit_hit_in_a_room_is_told_only_in_the_owners_dm_and_nothing_is_posted_in_the_room(self):
-        # Owner, 2026-11-25: usage limits and account switching belong to her DM; a room gets nothing about them.
+    def test_an_account_card_asked_for_while_out_of_usage_says_the_limit_too(self):
+        self.serve("task-0", "what account are you using")
+        plain = self.outbox()[-1]["card"]
+        self.assertEqual(plain["text"], "I'm using alice@example.com. " + account_switch.BELOW)
+        self.assertEqual(plain["account_controls"], {"runtime": "codex"})
+        self.serve("task-1", "[[limit]] hello")
+        self.serve("task-2", "what account are you using")
+        limit, asked = [q["card"] for q in self.outbox()[-2:]]
+        self.assertEqual((asked["text"], asked["account_controls"]), (limit["text"], limit["account_controls"]))
+        # Any card asked for while out is answered by the limit's card first: the model card too.
+        for n, ask in enumerate(("/model", "/account", "which model are you using")):
+            self.serve("task-m%d" % n, ask)
+            shown = self.outbox()[-1]["card"]
+            self.assertEqual((shown["id"], shown["text"]), (account_switch.CARD, limit["text"]), ask)
+        self.assertEqual(metrics(self.work)[-1]["card"], "quota-card-asked")
+        # Asked in a room: the limit in the room's words, not "ask in the DM", and no card there.
+        before = len(self.outbox())
+        said = self.serve("task-room-ask", "/model", channel="!room:s.space", kind="room")
+        self.assertRegex(said.strip(), r"^Codex has reached its usage limit \(resets [^)]+\), so I can't answer until then\. "
+                                       r"To switch account, message me in our direct message\.$")
+        self.assertEqual((metrics(self.work)[-1]["card"], len(self.outbox())), ("quota-in-room", before))
+        failing = cc.card_desk.Desk(self.work, lambda f, b: None, lambda t: t, [self.FakeCard()], room_limit=lambda: 1 / 0)
+        self.assertEqual(failing.in_room("/model", "/model", "r"), "card-in-room")
+        # A limit that cannot be read leaves the desk as it was: the card asked for is shown.
+        self.assertEqual(cc.card_desk.Desk(self.work, None, None, [], limit=lambda *a: 1 / 0).limited({}, ""), "")
+        # A limit whose words cannot be read never costs the owner the card they asked for.
+        notice = quota_notice.QuotaNotice(self.work / "state", self.bridge, "Codex", None, None, None)
+        self.assertTrue(notice.says().startswith("Codex has reached its usage limit"))
+        notice.now = lambda: time.time() + 10 ** 9
+        self.assertEqual(notice.says(), "", "past its reset: not said")
+        # The refusal is the limit even when no card of it could be queued anywhere (review of #6859).
+        bare = quota_notice.QuotaNotice(self.work / "bare-state", None, "Codex", None, None, lambda *a: None)
+        (self.work / "bare-state").mkdir()
+        self.assertEqual(bare.hit("3:05 PM"), "quota-no-room")
+        self.assertIn("(resets 3:05 PM)", bare.says())
+        self.assertEqual(bare.says_in_room(), quota_notice.room_words("Codex", "3:05 PM"))
+        # A limit that named no reset time ends by itself: a card ask runs no turn that could clear it.
+        notice.now = time.time
+        rec = notice.load()
+        notice.save({k: v for k, v in rec.items() if k != "reset_at"})
+        self.assertTrue(notice.says())
+        notice.now = lambda: time.time() + quota_notice.NO_RESET_S + 1
+        self.assertEqual(notice.says(), "")
+        # The one wording for a shared room, whatever the runtime.
+        self.assertEqual(quota_notice.room_words("Codex", "3:05 PM"),
+                         "Codex has reached its usage limit (resets 3:05 PM), so I can't answer until then. "
+                         "To switch account, message me in our direct message.")
+        self.assertEqual(quota_notice.room_words("Codex", ""),
+                         "Codex has reached its usage limit (it does not say when that resets), so I can't answer "
+                         "until then. To switch account, message me in our direct message.")
+        said = []
+        switch = account_switch.AccountSwitch(str(self.work / "state"), str(self.bridge), "Codex", None, None,
+                                              lambda *a: said.append(a[0]), lambda: "alice@example.com", None, None,
+                                              None, runtime="codex", limit=lambda: 1 / 0)
+        self.assertEqual(switch.asked()[1]["text"], plain["text"])
+        self.assertEqual(said, ["limit not read:"])
+
+    def test_someone_else_who_asks_while_out_of_usage_is_told_why_there_is_no_answer(self):
+        self.serve("task-1", "[[limit]] hello")
+        said = self.serve("task-c", "[[limit]] a collaborator asks", tier="team", channel="!room:s.space", kind="room",
+                          extra=["--allow-non-owner"])
+        self.assertEqual(said.strip(), cc.LIMITED_FOR_OTHERS)
+        self.assertEqual(len(self.outbox()), 1, "and no card of their own")
+
+    def test_a_message_served_twice_or_not_the_owners_gets_no_card_of_its_own(self):
+        self.serve("task-1", "[[limit]] hello")
+        notice = quota_notice.QuotaNotice(self.work / "state", self.bridge, "Codex",
+                                          lambda text: ("limit", {"id": "x"}), lambda: "", lambda *a: None)
+        self.assertEqual(notice._tell_task("task-1", "", ""), "", "told already: once per task id")
+        self.assertTrue(notice.answered("task-1"))
+        self.assertFalse(notice.answered("task-9"))
+        self.assertEqual(notice._tell_task("task-9", "access_tier: team\nuser_id: @b:s.space\ntask: hi\n", ""), "")
+        self.assertEqual(len(self.outbox()), 1)
+
+    def test_a_card_that_could_not_be_queued_for_a_later_message_is_owed_and_queued_once_on_a_later_tick(self):
+        self.serve("task-1", "[[limit]] hello")
+        (first,) = self.outbox()
+        self.assertEqual(len(self.posted()), 1)
+        clock = [time.time()]
+        notice = quota_notice.QuotaNotice(self.work / "state", self.bridge, "Codex",
+                                          lambda text: (first["body"], first["card"]), lambda: "", lambda *a: None,
+                                          now=lambda: clock[0])
+        mine = "id: task-2\nchannel_id: !room:s.space\nuser_id: @alice:s.space\naccess_tier: owner\ntask: again\n"
+        with mock.patch.object(connector_cards, "queue", side_effect=OSError("disk full")):
+            self.assertEqual(notice.hit(task="task-2", task_text=mine), "quota-card-posted quota-not-posted")
+            self.assertEqual((notice.owed(), notice.answered("task-2")), (["task-2"], False))
+            self.assertEqual(notice.hit(task="task-2", task_text=mine), "", "owed already: not a second entry")
+        self.assertEqual(notice.tick(), "", "too soon to try again")
+        clock[0] += quota_notice.RETRY_S + 1
+        self.assertEqual(notice.tick(), "quota-task-card")
+        self.assertEqual((notice.owed(), notice.answered("task-2")), ([], True))
+        clock[0] += quota_notice.RETRY_S + 1
+        self.assertEqual(notice.tick(), "")
+        self.assertEqual([room for room, _ in self.posted()], ["!room:s.space"], "one card, where it was asked")
+
+    def test_a_later_messages_card_says_why_it_is_not_queued_and_never_stops_the_limits_own(self):
+        self.serve("task-1", "[[limit]] hello")
+        (first,) = self.outbox()
+        self.assertEqual(len(self.posted()), 1)
+        said, clock = [], [time.time()]
+
+        def using():
+            raise RuntimeError("no account file")
+
+        notice = quota_notice.QuotaNotice(self.work / "state", self.bridge, "Codex",
+                                          lambda text: (first["body"], first["card"]), using,
+                                          lambda *a: said.append(" ".join(map(str, a))), now=lambda: clock[0])
+
+        def mine(tid):
+            return "id: %s\nchannel_id: %s\nuser_id: @alice:s.space\naccess_tier: owner\ntask: again\n" % (tid, self.DM)
+
+        # The record cannot be kept: nothing is owed, and it is said.
+        with mock.patch.object(notice, "save", return_value=False):
+            self.assertEqual(notice._tell_task("task-2", mine("task-2"), ""), "quota-not-posted")
+        # A failure reading the message never undoes what the limit's own card did.
+        with mock.patch.object(notice, "_tell_task", side_effect=RuntimeError("unreadable")):
+            self.assertEqual(notice.hit(task="task-2", task_text=mine("task-2")), "quota-card-posted")
+        self.assertIn("quota card for the message not queued: RuntimeError: unreadable", said)
+        # No DM room known: owed, and queued once one is; the account that cannot be read is left out.
+        with mock.patch.object(notice, "room", return_value=""):
+            self.assertEqual(notice._owed(clock[0], now_too=True), "")
+            rec = notice.load()
+            notice.save(dict(rec, owed={"task-2": {"key": "quota-task:task-2:k", "at": 1}}))
+            self.assertEqual(notice._owed(clock[0], now_too=True), "quota-no-room")
+        clock[0] += quota_notice.RETRY_S + 1
+        self.assertEqual(notice.tick(), "quota-task-card")
+        self.assertIn("account not read: RuntimeError: no account file", said)
+        self.assertEqual(len(self.posted()), 1)
+
+    def test_a_limit_hit_in_a_room_is_told_in_that_room_too_without_the_accounts_name(self):
+        # Owner, 2026-11-26: out of usage, whatever is sent is answered by the limit's card where it was sent.
         self.assertIn("STUB echo", self.serve("task-0", "hello"))
         room = "!room:s.space"
         self.assertEqual(self.serve("task-r", "[[limit]] in a room", channel=room, kind="room"), cc.LIMITED_NO_SEND)
-        (queued,) = self.outbox()
-        self.assertEqual((queued["room"], queued["card"]["account_controls"].get("limit")), (self.DM, True))
-        self.assertNotIn(room, [r for r, _ in self.posted()], "no card, no notice in the room")
+        cards = {q["room"]: q["card"] for q in self.outbox()}
+        self.assertEqual(sorted(cards), sorted([self.DM, room]), "the limit's own card in the DM, this message's here")
+        self.assertIn("alice@example.com", cards[self.DM]["text"])
+        self.assertNotIn("alice@example.com", cards[room]["text"])
+        self.assertNotIn("account_controls", cards[room])
 
     def test_a_turn_that_answers_clears_the_limit_and_a_later_limit_is_a_new_card(self):
         self.serve("task-1", "[[limit-bare]] hello")
@@ -2596,6 +3017,170 @@ class QuotaCardTest(CardWorld, unittest.TestCase):
         self.assertEqual(metrics(self.work)[-1]["quota"], "quota-cleared")
         self.serve("task-3", "[[limit-bare]] hello")
         self.assertEqual(len(self.posted("$card2")), 1, "the limit came back: a second card")
+
+    def sign_in(self, account_id):
+        """The login on disk, as the account switch leaves it: the account's id only (no token is needed here)."""
+        (self.home / "auth.json").write_text(json.dumps({"tokens": {"account_id": account_id}}))
+
+    def test_after_a_restart_on_an_account_out_of_usage_the_first_ask_gets_only_the_limits_card(self):
+        # RC6 acceptance: out of usage, the first ask after a restart got the plain card. Each serve is a new
+        # connector (a restart); the server, asked before any turn was refused, says the account is out.
+        self.sign_in("acct-a")
+        (self.home / "stub-limits").write_text("out")
+        for n, ask in enumerate(("account", "model", "/model")):
+            self.assertEqual(self.serve("task-first%d" % n, ask), account_switch.ANSWERED, ask)
+            self.assertEqual(metrics(self.work)[-1]["card"], "quota-card-asked", ask)
+            shown = self.outbox()
+            self.assertEqual([(q["card"]["id"], q["card"]["account_controls"]) for q in shown],
+                             [(account_switch.CARD, {"runtime": "codex", "limit": True})], ask)
+            self.assertRegex(shown[0]["card"]["text"], r"^Codex has reached its usage limit \(resets [^)]+\)")
+            self.posted()
+        rec = json.loads((self.work / "state" / quota_notice.FILE).read_text())
+        self.assertTrue(rec["told"], "the card the ask got told the owner: no unasked one besides")
+        # A limit recorded by a refused turn, then a restart with a server that cannot say: the record answers.
+        (self.home / "stub-limits").unlink()
+        self.serve("task-l", "[[limit]] hello")
+        self.posted()
+        self.serve("task-after", "/model")
+        self.assertEqual([q["card"]["id"] for q in self.outbox()], [account_switch.CARD])
+        self.assertEqual(metrics(self.work)[-1]["card"], "quota-card-asked")
+
+    def test_after_switching_to_an_account_with_usage_the_old_limit_no_longer_answers(self):
+        self.sign_in("acct-a")
+        self.serve("task-1", "[[limit]] hello")
+        self.posted()
+        self.assertEqual(self.serve("task-2", "/model"), account_switch.ANSWERED)
+        self.assertEqual(metrics(self.work)[-1]["card"], "quota-card-asked")
+        self.posted()
+        # The owner switched (another account in auth.json) and the agent restarted: its own cards, its turns.
+        self.sign_in("acct-b")
+        self.assertEqual(self.serve("task-3", "/model"), model_switch.ANSWERED)
+        self.assertEqual(metrics(self.work)[-1]["card"], "model-card")
+        self.assertEqual([q["card"]["id"] for q in self.outbox()], [self.CARD])
+        self.assertFalse(json.loads((self.work / "state" / quota_notice.FILE).read_text()), "the old limit is dropped")
+        self.posted()
+        self.serve("task-4", "account")
+        self.assertEqual(self.outbox()[-1]["card"]["account_controls"], {"runtime": "codex"}, "the plain account card")
+        self.assertTrue(self.serve("task-5", "hello").startswith("STUB echo"))
+
+    def test_after_a_switch_nothing_of_the_old_accounts_limit_is_sent_or_sent_again(self):
+        # Review of #6879: the idle tick re-sent an owed or dropped notice of the account before the switch, with
+        # the old reset time beside the new account's name. Nothing of it may go out once another account is in use.
+        self.sign_in("acct-a")
+        self.serve("task-1", "[[limit]] hello")
+        (first,) = self.outbox()            # queued, not posted yet
+        state = self.work / "state"
+        kept = json.loads((state / quota_notice.FILE).read_text())
+        self.assertTrue(kept["account"], "kept with the account it was recorded on")
+        account, said = [kept["account"]], []
+        mine = "id: task-2\nchannel_id: %s\nuser_id: @alice:s.space\naccess_tier: owner\ntask: again\n" % self.DM
+
+        def notice():
+            return quota_notice.QuotaNotice(state, self.bridge, "Codex", lambda text: (first["body"], first["card"]),
+                                            lambda: "", lambda *a: said.append(" ".join(map(str, a))),
+                                            now=lambda: time.time() + quota_notice.RETRY_S + 1,
+                                            account=lambda: account[0])
+
+        # A message's card that could not be queued is owed; the incident's own card is still in the outbox.
+        with mock.patch.object(connector_cards, "queue", side_effect=OSError("disk full")):
+            notice().hit(task="task-2", task_text=mine)
+        self.assertEqual(notice().owed(), ["task-2"])
+        account[0] = "another account"      # the owner switched; no message comes after it
+        self.assertEqual(notice().tick(), "")
+        self.assertEqual(self.outbox(), [], "the queued card was taken back, the owed one never queued")
+        self.assertEqual(json.loads((state / quota_notice.FILE).read_text()), {})
+        self.assertIn("1 queued card(s) taken back", " ".join(said))
+        self.assertEqual(self.posted(), [])
+        # A notice owed for want of a DM room, then the room seen after the switch: not sent either.
+        account[0] = "acct-a"
+        (state / quota_notice.ROOM_FILE).unlink()
+        self.assertEqual(notice().hit("3:05 PM"), "quota-no-room")
+        (state / quota_notice.ROOM_FILE).write_text(json.dumps({"room": self.DM}))
+        account[0] = "another account"
+        self.assertEqual(notice().tick(), "")
+        self.assertEqual(self.outbox(), [])
+        # One the bridge dropped is not queued again for an account no longer in use.
+        account[0] = "acct-a"
+        self.assertEqual(notice().hit("3:05 PM"), "quota-card")
+        (sent,) = self.outbox()
+        for p in (self.bridge / "agent-cards" / "outbox").iterdir():
+            p.unlink()                      # gone from the outbox with no record: past its deadline, dropped
+        rec = json.loads((state / quota_notice.FILE).read_text())
+        (state / quota_notice.FILE).write_text(json.dumps(dict(rec, queued=0)))
+        account[0] = "another account"
+        self.assertEqual(notice().tick(), "")
+        self.assertEqual(self.outbox(), [])
+        # A card whose send was already tried stands: it is not taken back.
+        account[0] = "acct-a"
+        notice().hit("3:05 PM")
+        (entry,) = (self.bridge / "agent-cards" / "outbox").iterdir()
+        entry.write_text(json.dumps(dict(json.loads(entry.read_text()), attempted=True)))
+        self.assertFalse(connector_cards.withdraw(self.bridge, entry.stem))
+        self.assertFalse(connector_cards.withdraw(self.bridge, "not-a-queue-id"))
+
+    def test_a_follow_up_queued_after_the_limit_was_told_is_taken_back_on_a_switch_before_the_bridge_flushes(self):
+        # Second review of #6879: told incident, a message's follow-up queued but not posted, nothing owed.
+        self.sign_in("acct-a")
+        self.serve("task-1", "[[limit]] hello")
+        self.assertEqual(len(self.posted()), 1, "the incident's card is posted")
+        self.serve("task-2", "[[limit]] again")
+        state = self.work / "state"
+        rec = json.loads((state / quota_notice.FILE).read_text())
+        (follow_up,) = rec["queued_ids"]
+        self.assertEqual((rec["told"], rec.get("owed")), (True, {}), "told, and nothing owed")
+        self.assertEqual(len(self.outbox()), 1, "the follow-up waits in the outbox")
+        account = [rec["account"]]
+        notice = quota_notice.QuotaNotice(state, self.bridge, "Codex", None, lambda: "", lambda *a: None,
+                                          account=lambda: account[0])
+        self.assertEqual(notice.tick(), "", "same account: left queued")
+        self.assertEqual(len(self.outbox()), 1)
+        account[0] = "another account"      # the owner switched; no message comes after it
+        self.assertEqual(notice.tick(), "")
+        self.assertEqual((self.outbox(), connector_cards.outcome(self.bridge, follow_up)), ([], "dropped"))
+        self.assertEqual(self.posted(), [], "the bridge's next flush sends nothing of the old account")
+        # Once every card of a told incident has left the outbox, the idle tick stops looking and reads no account.
+        account[0] = rec["account"]
+        notice.save(dict(rec, queued_ids=[follow_up]))
+        notice.account = lambda: 1 / 0
+        self.assertEqual(notice.tick(), "")
+        self.assertNotIn("queued_ids", notice.load())
+
+    def test_a_limit_kept_for_another_account_is_not_this_ones(self):
+        self.sign_in("acct-b")
+        state = self.work / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / quota_notice.FILE).write_text(json.dumps({"since": time.time(), "last": time.time(), "told": True,
+                                                           "reset_at": time.time() + 3600, "account": "another"}))
+        self.serve("task-1", "/model")
+        self.assertEqual(metrics(self.work)[-1]["card"], "model-card")
+        # Kept for this very account, the same record answers.
+        notice = quota_notice.QuotaNotice(state, self.bridge, "Codex", None, None, lambda *a: None,
+                                          account=lambda: "mine")
+        notice.save({"since": time.time(), "told": True, "reset_at": time.time() + 3600, "account": "mine"})
+        self.assertTrue(notice.says())
+        # An account that cannot be read leaves the record as it is.
+        self.assertTrue(quota_notice.QuotaNotice(state, self.bridge, "Codex", None, None, lambda *a: None,
+                                                 account=lambda: 1 / 0).says())
+
+    def test_a_server_that_says_the_account_has_usage_clears_a_limit_kept_from_before_the_restart(self):
+        self.sign_in("acct-a")
+        self.serve("task-1", "[[limit-bare]] hello")
+        self.posted()
+        (self.home / "stub-limits").write_text("ok")
+        self.serve("task-2", "/model")
+        self.assertEqual(metrics(self.work)[-1]["card"], "model-card")
+
+    def test_what_a_usage_read_says(self):
+        later = time.time() + 3600
+        out = {"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": later}}}
+        self.assertEqual(cc.usage_state(out), out["rateLimits"])
+        self.assertTrue(cc.usage_state({"rateLimits": {"rateLimitReachedType": "plan"}}) is not None)
+        self.assertTrue(cc.usage_state({"rateLimits": {}, "ordinaryUsageAllowed": False}) is not None)
+        self.assertEqual(cc.usage_state({"rateLimits": {"primary": {"usedPercent": 40, "resetsAt": later},
+                                                        "secondary": {"usedPercent": 99}}}), {})
+        for unknown in (None, {}, {"turn": {}}, {"rateLimits": {}}, {"rateLimits": {"primary": {"usedPercent": "x"}}},
+                        {"rateLimits": {"primary": {"usedPercent": 100}}}):
+            self.assertIsNone(cc.usage_state(unknown), unknown)
 
     def test_another_error_queues_no_card(self):
         self.assertEqual(self.serve("task-1", "[[fail]] hello"), "Codex ended this task with status failed.\n")
@@ -2634,12 +3219,19 @@ class QuotaCardTest(CardWorld, unittest.TestCase):
         self.assertEqual([c.quota_hit(error) for _ in range(3)], ["quota-card-posted", "", ""])
         self.assertEqual(self.outbox(), [], "refusals after it queue no further card")
 
-    def test_with_no_owner_dm_seen_no_card_is_sent_and_the_room_gets_the_limit_in_words(self):
+    def test_with_no_owner_dm_seen_the_room_it_was_asked_in_still_gets_the_limits_card(self):
         said = self.serve("task-1", "[[limit-bare]] hi", channel="!room:s.space", kind="room")
-        self.assertEqual(self.outbox(), [])
-        self.assertIn("Codex has reached its usage limit", said)
-        self.assertNotIn("signed in", said)
-        self.assertEqual(metrics(self.work)[-1]["quota"], "quota-no-room")
+        (queued,) = self.outbox()
+        self.assertEqual(queued["room"], "!room:s.space")
+        self.assertIn("Codex has reached its usage limit", queued["card"]["text"])
+        self.assertEqual(said, cc.LIMITED_NO_SEND, "the card is the answer: no second line")
+        self.assertEqual(metrics(self.work)[-1]["quota"], "quota-no-room quota-task-card")
+        # Found on a really used-up account: the owner's next message, in their DM, gets the limit's card at
+        # once, and a card asked for after that is still answered by the limit's.
+        self.assertEqual(self.serve("task-2", "[[limit-bare]] hi"), cc.LIMITED_NO_SEND)
+        self.assertEqual(sorted(q["room"] for q in self.outbox()), [self.DM, "!room:s.space"])
+        self.serve("task-3", "/model")
+        self.assertEqual(metrics(self.work)[-1]["card"], "quota-card-asked")
 
     def test_a_dropped_card_is_queued_again_and_a_used_up_window_while_idle_is_a_limit(self):
         (self.work / "state").mkdir(parents=True)

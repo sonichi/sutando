@@ -6,12 +6,9 @@ No API key is involved anywhere here.
 
 A sign-in can be done in two steps, for a person who is not at that computer: `start` leaves Claude
 Code's sign-in waiting and returns its link, and `give_code` hands it the code the sign-in page showed
-them. The waiting sign-in belongs to a small detached process (`supervise`), which ends it after
-LOGIN_WAIT_S; the code goes to it through a FIFO only its owner can open, and this module writes it
-nowhere else (the message it arrived in is the room's to keep). Claude Code treats the code as
-single-use, by its own refusal text; that is not independently tested here. `start`,
-`give_code` and `cancel` take one lock, and a process is only ever ended when its pid AND its start
-time are the ones this sign-in recorded.
+them. Both are the shared `claude_signin_handoff` (the core's account card adds accounts through it too);
+this module only decides whose config dir may be signed in. Claude Code treats the code as single-use,
+by its own refusal text; that is not independently tested here.
 
 Three agents are not signed in again by this. One with no config dir of its own, or whose dir is the
 person's own (~/.claude), the Sutando core's or another agent's: a sign-in there would change a login
@@ -20,26 +17,21 @@ replaces the session's credential with its own, so its sign-in decides the accou
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import re
-import shutil
-import signal
 import subprocess
-import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
-LOGIN_WAIT_S = 600.0        # how long a sign-in in the browser may take
+from ... import claude_signin_handoff as handoff
+from ...claude_signin_handoff import (ANSI_RE, CODE_RE, CODE_WAIT_S, END, LINK_RE, LINK_WAIT_S, LOGIN_WAIT_S,
+                                      NOT_WAITING, REFUSED_CODE, SEAL_FILE, Refused, born, cancel, give_checked,
+                                      give_code, sweep, waiting)
+
+__all__ = ["ANSI_RE", "CODE_RE", "CODE_WAIT_S", "END", "LINK_RE", "LINK_WAIT_S", "LOGIN_WAIT_S", "NOT_WAITING",
+           "REFUSED_CODE", "SEAL_FILE", "Refused", "born", "cancel", "give_checked", "give_code", "sweep", "waiting"]
+
 STATUS_WAIT_S = 30.0
-LINK_WAIT_S = 20.0          # how long Claude Code may take to print its sign-in link
-CODE_WAIT_S = 90.0          # how long it may take to accept or refuse a code
-LINK_RE = re.compile(r"https://[^\s\x07\x1b]+/oauth/authorize\?[^\s\x07\x1b]+")
-CODE_RE = re.compile(r"[A-Za-z0-9_\-#.~+/=]{8,2048}")
-ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]")
-NOT_WAITING = "no sign-in is waiting for a code; start one first"
 PROXY_VAR = "ANTHROPIC_BASE_URL"
 SHARED = ("this agent has no Claude config dir of its own (install --claude-config-dir): signing in here would "
           "change your own Claude Code login, so nothing was done")
@@ -53,10 +45,6 @@ CORES = ("this agent's Claude config dir is the Sutando core's: signing in here 
 CORE_DIR_NAME = ".claude-sutando"       # the core's Claude dir in its workspace, whichever workspace that is
 PROXIED = ("this agent's requests go through the credential proxy on this computer, which uses its own sign-in "
            "for every session behind it: switch the account there (the core's), not here; nothing was done")
-
-
-class Refused(Exception):
-    """Nothing was changed; the message is the one line for the caller."""
 
 
 def masked(address: str) -> str:
@@ -124,8 +112,8 @@ def sign_in(cfg: dict, env: dict, console: bool = False, run=subprocess.run, wai
     if env.get(PROXY_VAR):
         raise Refused(PROXIED)
     if state_dir is not None:
-        with _locked(state_dir):
-            _end(Path(state_dir))
+        with handoff.locked(state_dir):
+            handoff.end(Path(state_dir))
             return sign_in(cfg, env, console, run, wait_s, others)
     argv = [cfg["CLAUDE"], "auth", "login"] + (["--console"] if console else [])
     try:
@@ -138,172 +126,21 @@ def sign_in(cfg: dict, env: dict, console: bool = False, run=subprocess.run, wai
     return (True, "") if r.returncode == 0 else (False, "claude auth login ended with exit code %d" % r.returncode)
 
 
-def born(pid) -> str:
-    """When the process started, as `ps` tells it; '' when there is none. With the pid, its identity."""
-    try:
-        r = subprocess.run(["/bin/ps", "-p", str(int(pid)), "-o", "lstart="], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-        return ""
-    return " ".join(r.stdout.split()) if r.returncode == 0 else ""
-
-
-def _ours(entry) -> int:
-    """The pid of a recorded [pid, born] process that is still that very process, else 0."""
-    try:
-        pid, was = int(entry[0]), str(entry[1])
-    except (TypeError, ValueError, IndexError, KeyError):
-        return 0
-    return pid if was and pid != os.getpid() and born(pid) == was else 0
-
-
-@contextmanager
-def _locked(state_dir):
-    """One at a time over a sign-in's state: a stable lock file beside the dir, never removed."""
-    d = Path(state_dir)
-    d.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(d.parent / (d.name + ".lock")), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
-def _read_json(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def waiting(state_dir) -> bool:
-    """Whether a started sign-in is still waiting for its code."""
-    d = Path(state_dir)
-    return not (d / "result.json").exists() and bool(_ours(_read_json(d / "pids.json").get("supervisor")))
-
-
-def _end(d: Path) -> bool:
-    """End what is left of a sign-in and forget it; whether there was one. Only a process that is still
-    the recorded one (pid and start time) is signalled: the sign-in first, so one whose supervisor has
-    died is ended too, and a pid since reused by something else is left alone."""
-    pids = _read_json(d / "pids.json")
-    for entry in (pids.get("claude"), pids.get("supervisor")):
-        pid = _ours(entry)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-    there = d.exists()
-    shutil.rmtree(d, ignore_errors=True)
-    return there
-
-
-def cancel(state_dir) -> bool:
-    """End a waiting sign-in and forget it; whether there was one."""
-    with _locked(state_dir):
-        return _end(Path(state_dir))
+def _login_args(console: bool) -> list:
+    return ["--console"] if console else []
 
 
 def start(cfg: dict, env: dict, state_dir, console: bool = False, popen=subprocess.Popen, wait_s: float = LINK_WAIT_S,
-          sleep=time.sleep, others=()) -> str:
+          sleep=time.sleep, others=(), ready=None) -> str:
     """Leave Claude Code's sign-in for the agent's config dir waiting for its code, and return the link
-    of its sign-in page. An earlier waiting sign-in is ended first. Refused as `sign_in` is."""
+    of its sign-in page (`claude_signin_handoff.start`). Refused as `sign_in` is."""
     own_dir(cfg, others)
     if env.get(PROXY_VAR):
         raise Refused(PROXIED)
-    with _locked(state_dir):
-        return _start(cfg, env, Path(state_dir), console, popen, wait_s, sleep)
-
-
-def _start(cfg, env, d, console, popen, wait_s, sleep) -> str:
-    _end(d)
-    d.mkdir(parents=True, mode=0o700)
-    os.mkfifo(str(d / "code"), 0o600)
-    (d / "out.log").touch(mode=0o600)
-    child = dict(env, PYTHONPATH=str(Path(__file__).resolve().parents[3]))
-    try:
-        popen([sys.executable, "-m", __name__, "supervise", str(d), cfg["CLAUDE"], "console" if console else "claudeai"],
-              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child,
-              start_new_session=True)
-    except (OSError, subprocess.SubprocessError) as e:
-        _end(d)
-        raise Refused("the sign-in could not be started (%s)" % type(e).__name__)
-    end = time.time() + wait_s
-    while True:
-        link = LINK_RE.search(ANSI_RE.sub("", (d / "out.log").read_text(encoding="utf-8", errors="replace")))
-        # Not before the sign-in's processes are on record: a cancel right after must find them to end them.
-        if link and _read_json(d / "pids.json"):
-            return link.group(0)
-        if (d / "result.json").exists() or time.time() >= end:
-            _end(d)
-            raise Refused("Claude Code's sign-in gave no link; nothing is waiting")
-        sleep(0.2)
-
-
-def give_code(state_dir, code: str, wait_s: float = CODE_WAIT_S, sleep=time.sleep) -> "tuple[bool, str]":
-    """Hand the waiting sign-in the code its page showed. (ok, why not); the sign-in is over either way."""
-    d = Path(state_dir)
-    code = (code or "").strip()
-    if not CODE_RE.fullmatch(code):
-        return False, "that does not look like a sign-in code; copy the whole code from the sign-in page"
-    with _locked(d):
-        return _give_code(d, code, wait_s, sleep)
-
-
-def _give_code(d, code, wait_s, sleep):
-    if not waiting(d):
-        _end(d)
-        return False, NOT_WAITING
-    try:
-        fd = os.open(str(d / "code"), os.O_WRONLY | os.O_NONBLOCK)
-    except OSError:
-        _end(d)
-        return False, NOT_WAITING
-    try:
-        os.write(fd, code.encode("ascii") + b"\n")
-    finally:
-        os.close(fd)
-    end = time.time() + wait_s
-    while not (d / "result.json").exists() and time.time() < end:
-        sleep(0.2)
-    result = _read_json(d / "result.json")
-    said = ANSI_RE.sub("", (d / "out.log").read_text(encoding="utf-8", errors="replace")) if (d / "out.log").exists() else ""
-    _end(d)
-    if result.get("exit") == 0:
-        return True, ""
-    refused = [ln[ln.index("Couldn't log in"):].strip() for ln in said.splitlines() if "Couldn't log in" in ln]
-    if refused:
-        return False, refused[-1][:300]
-    return False, ("the sign-in did not finish in time" if not result else
-                   "Claude Code's sign-in ended with exit code %s" % result.get("exit"))
+    return handoff.start(env, state_dir, cfg["CLAUDE"], _login_args(console), popen=popen, wait_s=wait_s, sleep=sleep,
+                         ready=ready)
 
 
 def supervise(state_dir: str, claude: str, how: str, wait_s: float = LOGIN_WAIT_S) -> int:
-    """The detached owner of one waiting sign-in: run it with the FIFO as its input, end it after
-    `wait_s`, and record how it ended."""
-    d = Path(state_dir)
-    fifo = os.open(str(d / "code"), os.O_RDWR)      # read-write: the FIFO never reports end of input
-    with open(d / "out.log", "ab") as log:
-        p = subprocess.Popen([claude, "auth", "login"] + (["--console"] if how == "console" else []), stdin=fifo,
-                             stdout=log, stderr=subprocess.STDOUT)
-        (d / "pids.json").write_text(json.dumps({"supervisor": [os.getpid(), born(os.getpid())],
-                                                 "claude": [p.pid, born(p.pid)]}))
-        try:
-            code = p.wait(timeout=wait_s)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = "timeout"
-    os.close(fifo)
-    if d.exists():
-        (d / "result.json.tmp").write_text(json.dumps({"exit": code}))
-        os.replace(str(d / "result.json.tmp"), str(d / "result.json"))
-    return 0
-
-
-if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "supervise":
-        sys.exit(supervise(sys.argv[2], sys.argv[3], sys.argv[4]))
-    sys.exit(2)
+    """The detached owner of one waiting sign-in (`claude_signin_handoff.supervise`)."""
+    return handoff.supervise(state_dir, claude, _login_args(how == "console"), wait_s)

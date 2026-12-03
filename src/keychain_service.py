@@ -15,20 +15,11 @@ future mechanism merged Keychain items across machines.
 """
 from __future__ import annotations
 
-import hashlib
 import subprocess
 from typing import Optional
 
-VANILLA_SERVICE = "Claude Code-credentials"
-
-
-def scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """The per-config-dir Keychain item name, or None for an empty config_dir."""
-    dir_ = (config_dir or "").strip()
-    if not dir_:
-        return None
-    digest = hashlib.sha256(dir_.encode()).hexdigest()[:8]
-    return f"{VANILLA_SERVICE}-{digest}"
+from claude_account import KEYCHAIN_SERVICE as VANILLA_SERVICE
+from claude_account import keychain_service as scoped_keychain_service  # noqa: F401
 
 
 def keychain_service_exists(service: str) -> bool:  # pragma: no cover - external I/O (security CLI)
