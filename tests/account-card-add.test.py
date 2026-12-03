@@ -348,15 +348,87 @@ class Add(AddBase):
         self.post()
         self.left_nothing()
 
-    def test_a_second_add_or_one_during_a_switch_is_refused(self):
+    def nonce(self):
+        return self.code_card()[0]["buttons"][1]["command"].rsplit(".", 1)[1]
+
+    def test_a_second_add_replaces_the_one_still_waiting(self):
         self.add()
-        first = self.pids()
+        first, old_nonce, old_event = self.pids(), self.nonce(), self.code_card()[1]
         rc, out = self.add(source_message_id="$again")
-        self.assertEqual((rc, out["say"]), (1, claude_add.WAITING))
-        self.assertEqual(self.pids(), first, "the waiting sign-in is untouched")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        self.assertTrue(self.gone(first["claude"]) and self.gone(first["supervisor"]), "the old sign-in is ended")
+        self.assertNotEqual(self.nonce(), old_nonce)
         self.assertTrue(handoff.waiting(self.signin_dir))
-        handoff.cancel(self.signin_dir)
-        self.post()
+        # The old card, updated in place: no box and no buttons, saying it was replaced.
+        shown = [(c, call[1]["reply_to"]) for c, call in zip(self.fake.cards(), self.fake.calls)
+                 if c["id"] == acc.ADD_CARD_ID and call[1]["reply_to"] == old_event]
+        self.assertEqual(len(shown), 1, shown)
+        old_card = shown[0][0]
+        self.assertEqual((old_card["state"], old_card["header"]["status"]["label"], old_card["text"]),
+                         ("expired", "Replaced", claude_add.REPLACED))
+        self.assertFalse(old_card.get("buttons") or old_card.get("input"), "nothing on it to tap or type in")
+        self.assertIsNone(ac.problem(old_card))
+        logins = len(self.logins())
+        rc, out = self.submit(event=old_event)
+        self.assertNotIn(out.get("status"), ("done", "started"), "the old card takes nothing")
+        self.assertEqual(len(self.logins()), logins)
+        self.assertTrue(handoff.waiting(self.signin_dir), "and leaves the new sign-in waiting")
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.left_nothing()
+
+    def test_a_replaced_card_that_cannot_be_updated_is_logged_and_the_new_add_goes_on(self):
+        self.add()
+        old_event, real = self.code_card()[1], acc._post
+
+        def post(*a, **k):
+            return {"status": "failed", "why": "no lane"} if k.get("reply_to") == old_event else real(*a, **k)
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.add(source_message_id="$again")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        self.assertIn("the replaced card was not updated (no lane)",
+                      (self.ws / "logs" / "account-card.log").read_text())
+
+    def test_a_replacement_whose_card_cannot_be_shown_points_at_no_card(self):
+        self.add()
+        old_event, real = self.code_card()[1], acc._post
+
+        def post(ws, room, body, card, *a, **k):
+            return {"status": "failed", "why": "no lane"} if card.get("input") else real(ws, room, body, card, *a, **k)
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.add(source_message_id="$again")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "failed", acc.NOT_SHOWN_AGAIN), out)
+        self.assertIn("Tap Add account… to start again", out["say"])
+        notice = [c for c, call in zip(self.fake.cards(), self.fake.calls)
+                  if call[1].get("reply_to") == old_event]
+        self.assertEqual([c["text"] for c in notice], [claude_add.REPLACED])
+        self.assertNotIn("newer one", notice[0]["text"], "no newer card exists to point at")
+        self.left_nothing()
+
+    def test_a_card_is_noted_only_for_the_sign_in_still_waiting(self):
+        self.add()
+        self.assertFalse(claude_add.remember_card(self.ws, "0" * 16, "$other"), "not the one waiting")
+        self.assertFalse(claude_add.remember_card(self.ws, "", "$other"))
+        with mock.patch.object(handoff.detached_login, "write_private", side_effect=OSError):
+            self.assertFalse(claude_add.remember_card(self.ws, self.nonce(), "$x"))
+        self.assertTrue(claude_add.remember_card(self.ws, self.nonce(), self.code_card()[1]))
+
+    def test_an_add_after_a_cancel_or_an_expiry_starts_again(self):
+        self.add()
+        self.tap(acc.CANCEL_WORDS, event=self.code_card()[1], card_id=acc.ADD_CARD_ID, source_message_id="$cancel")
+        self.left_nothing()
+        rc, out = self.add(source_message_id="$after-cancel")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        clock = iter(range(0, 10 ** 6, 400)).__next__
+        self.assertEqual(self.watch(self.nonce(), clock)["status"], "expired")
+        self.left_nothing()
+        rc, out = self.add(source_message_id="$after-expiry")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.left_nothing()
+
+    def test_an_add_during_a_switch_is_refused(self):
         from file_lock import locked_file
         with locked_file(self.ws.joinpath(*signins.LOCK), create_mode=0o600):
             rc, out = self.add(source_message_id="$during")
