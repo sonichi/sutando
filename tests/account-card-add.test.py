@@ -355,6 +355,26 @@ class Add(AddBase):
         self.assertEqual((rc, out["status"]), (0, "done"), out)
         self.left_nothing()
 
+    def test_a_replaced_card_that_cannot_be_updated_is_logged_and_the_new_add_goes_on(self):
+        self.add()
+        old_event, real = self.code_card()[1], acc._post
+
+        def post(*a, **k):
+            return {"status": "failed", "why": "no lane"} if k.get("reply_to") == old_event else real(*a, **k)
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.add(source_message_id="$again")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        self.assertIn("the replaced card was not updated (no lane)",
+                      (self.ws / "logs" / "account-card.log").read_text())
+
+    def test_a_card_is_noted_only_for_the_sign_in_still_waiting(self):
+        self.add()
+        self.assertFalse(claude_add.remember_card(self.ws, "0" * 16, "$other"), "not the one waiting")
+        self.assertFalse(claude_add.remember_card(self.ws, "", "$other"))
+        with mock.patch.object(handoff.detached_login, "write_private", side_effect=OSError):
+            self.assertFalse(claude_add.remember_card(self.ws, self.nonce(), "$x"))
+        self.assertTrue(claude_add.remember_card(self.ws, self.nonce(), self.code_card()[1]))
+
     def test_an_add_after_a_cancel_or_an_expiry_starts_again(self):
         self.add()
         self.tap(acc.CANCEL_WORDS, event=self.code_card()[1], card_id=acc.ADD_CARD_ID, source_message_id="$cancel")
