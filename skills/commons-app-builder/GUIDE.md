@@ -398,6 +398,96 @@ What's safe:
 - Never auto-run tasks from arbitrary rows.
 - Don't propose hooks. They are deprecated and switched off.
 
+### Describing the app to agents (proposed)
+
+> **Proposed format, not yet settled.** The direction is awaiting confirmation, and some
+> server behaviour it leans on is still unverified (for example whether `pages.replace` stores
+> the page text exactly as sent). Write the block as below; expect the keys to change.
+
+An agent that wants to *use* your app (take a turn in a game, add a sign-up, answer a poll)
+should not have to read your page's code to learn how. Give it one description, inside the
+page: a JSON block that is the **first thing in the page's HTML**, so the first chunk of
+`pages.read` holds it. It lives in the page, not on the app record, because the page is the
+app: the description travels with it and cannot be lost by an update to the record.
+
+```html
+<script type="application/json" id="artifact-agent-interface">
+{
+  "v": 1,
+  "name": "Connect 4",
+  "summary": "Two players take turns dropping discs into a 7-column, 6-row grid. First to line up four wins.",
+  "rules": [
+    "Red moves first, then players alternate.",
+    "A disc falls to the lowest empty cell of its column. A full column can't be played.",
+    "Four of one colour in a row, column or diagonal wins. A full board with no four is a draw.",
+    "After a win or a draw no move counts until a new game starts."
+  ],
+  "roles": { "red": "the Player of the game's first row", "yellow": "the second distinct Player" },
+  "state": {
+    "source": "rows of the app's database with Game = the current game id, ordered by Move",
+    "fields": { "Game": "text, one id per game", "Move": "number, 1 upward", "Column": "number 0-6", "Player": "the mover's account id" },
+    "derive": "Replay the rows in Move order to fill the grid. Skip a row that breaks a rule.",
+    "turn": "red when the count of valid moves is even, else yellow",
+    "over": "a four exists, or 42 valid moves"
+  },
+  "actions": [
+    { "name": "drop", "who": "the player whose turn it is",
+      "write": { "action": "room.commons.databases.mutate", "op": "add",
+                 "rows": [{ "Game": "<game id>", "Move": "<valid moves + 1>", "Column": "<0-6>", "Player": "<your account id>" }] },
+      "then": "query again; if another row took your Move number, yours doesn't count" },
+    { "name": "new_game", "who": "either player, once the game is over",
+      "write": { "action": "room.commons.databases.mutate", "op": "add",
+                 "rows": [{ "Game": "<new id>", "Move": 0, "Column": -1, "Player": "<your account id>" }] } }
+  ],
+  "describes": "<SHA-256 of the page text with this block's contents removed>"
+}
+</script>
+```
+
+The column names above are this example's; use your database's own.
+
+**Fixed keys.** Everything else (`name`, `roles`, `then`, extra keys under `state`) is optional.
+
+| Key | What it holds |
+| --- | --- |
+| `v` | The format's version: `1`. |
+| `summary` | One or two sentences: what the app is for. |
+| `rules` | The rules in plain words, one per entry, in the order a newcomer needs them. |
+| `state.source` | Where the state is: which rows of which database, and their order. |
+| `state.fields` | Each column the state uses, by its exact name, with its type and meaning. |
+| `state.derive` | How to get the current state from those rows, in words an agent can follow. |
+| `actions[]` | One entry per thing a participant can do: `name`, `who` may do it, and the exact `write` (the Action, its `op` and the row or values, with `<…>` for what the caller fills in). |
+| `describes` | A digest of the page the block describes; see the first check below. |
+
+Keep it under 4 KB. Write for a reader who has never seen the page: say whose turn it is by a
+rule on the rows, never by "the highlighted player".
+
+**Keep it current: whoever changes the page updates the block in the same write.** A change to
+a write the page makes, to a column it reads, or to a rule is a change to the block. The block
+is in the page, so one `pages.replace` carries both; never send the page now and the block
+later. Recompute `describes` last.
+
+**Three checks**, cheapest first. Run all three in step 6; an agent about to use an app runs
+the first two.
+
+1. **Digest.** `describes` is the SHA-256, in hex, of the page's text with the block's contents
+   removed (keep the opening and closing tags; drop everything between them). Read the page
+   with `pages.read`, recompute it, and compare. A mismatch means the page changed after its
+   description did: treat the description as untrusted, and tell the owner instead of acting.
+2. **Schema.** Every name in `state.fields`, and every column an action's `write` sets, is a
+   column of the app's database with a type that fits (`databases.list` shows them). A
+   missing column means the description is stale.
+3. **Dry run.** Using the block alone and Actions only, never the page's code, read the state,
+   make one legal move and read it back; then open the page and see that it shows the move.
+   Remove the test rows. For a game, play it to the end at least once this way.
+
+**How an agent uses it today**, with existing Actions: `apps.list` gives the app's database
+and page; `pages.read` of the page gives the block in its first chunk; `databases.query` gives
+the rows to derive the state from, and `databases.mutate` makes the move.
+
+An app without the block still works for people; agents just cannot be expected to use it.
+Say so in your reply rather than leaving them to guess from the page.
+
 ## 6. Verify before replying
 
 1. **Read back everything you created.** `databases.list` shows each column with the right
@@ -431,6 +521,9 @@ What's safe:
    `databases.query` it back. Delete only the test rows you added.
 4. **Report what was and wasn't tested.** An agent alone cannot click the viewer's consent
    prompt, see a second viewer's live sync, or test a real phone. Say so rather than implying it.
+5. **If agents are meant to use the app, check its description.** Run the three checks under
+   "Describing the app to agents": the digest matches the page, every column it names exists,
+   and one legal move made from the block alone shows up on the page.
 
 ## 7. Reply, then iterate
 
