@@ -172,6 +172,9 @@ def main(argv=None) -> int:
     if not args.task_dir.is_dir():
         print(f"task dir not found: {args.task_dir}", file=sys.stderr)
         return 2
+    if args.agent is not None:  # the hook's call: with HOOK_FETCH=1, one bounded relay pass first
+        from . import hook_fetch
+        hook_fetch.maybe_fetch(args.gateway_instance)
     items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
     if os.environ.get(HELD_AWARE_ENV) != "1":
         items = [item for item in items if not item.get("held")]

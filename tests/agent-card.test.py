@@ -521,6 +521,41 @@ class Issued(unittest.TestCase):
         self.assertEqual(ac.click_answer(got, self.TEXT, ("workers",)),
                          {"status": "other_card", "card": "worker-approval", "run": self.HANDLER})
 
+    def test_the_hidden_line_of_a_sealed_tap_is_never_an_ordinary_button_s_words(self):
+        click = {"card_id": self.card["id"], "action": self.TEXT}
+        self.assertIn("another action", self.forged(self.TEXT + ac.SEALED_LINE_SUFFIX, click=click))
+        self.assertIn("another action",
+                      self.forged(self.TEXT + ac.SEALED_LINE_SUFFIX, click=dict(click, input_ref="0" * 32)))
+
+    def test_a_tap_that_hands_over_a_sealed_input_shows_its_label_as_hidden_and_is_its_command(self):
+        submit, cancel = "Submit code", "Cancel"
+        seal = {"alg": ac.SEAL_ALG, "key": "B" + "A" * 86}
+        card = ac.build("core-account-add", "pending", title="Add account", body="Sign in.",
+                        input_={"name": "code", "label": "Sign-in code", "seal": seal},
+                        buttons=[ac.button(submit, "reply", reply=submit, uses_input=True,
+                                           command="card:account:core:code.0123456789abcdef"),
+                                 ac.button(cancel, "reply", reply=cancel,
+                                           command="card:account:core:cancel.0123456789abcdef")])[1]
+        self.assertEqual(issued_cards.sealed_offers(card), [submit])
+        self.assertTrue(issued_cards.record(self.ws, "$add", card, room=DM, lane="s_dspace", now=1000.0))
+        tap = {"card_id": "core-account-add", "action": submit}
+        hidden = submit + ac.SEALED_LINE_SUFFIX
+        for c in (tap, dict(tap, input_ref="0" * 32)):
+            got = self.ask(hidden, click=c, reply_to_event="$add")
+            self.assertEqual((got.verdict, got.command), (ac.COMMAND, ac.parse_reply("card:account:core:code.0123456789abcdef")))
+        self.assertEqual(self.ask(hidden, click={}, reply_to_event="$add"), ac.Click(ac.WORDS), "typed, it runs nothing")
+        self.assertIn("another action", self.forged(cancel + ac.SEALED_LINE_SUFFIX, reply_to_event="$add",
+                                                    click={"card_id": "core-account-add", "action": cancel}))
+        self.assertIn("another action", self.forged(submit + ": shown", reply_to_event="$add", click=tap))
+        self.forged(hidden, click=tap, reply_to_event="$add", user_id="@member:s.space")
+        self.forged(hidden, click={"card_id": self.card["id"], "action": submit}, reply_to_event="$add")
+        # A card whose box carries no seal hands nothing over: its line stays a mismatch.
+        plain = {**card, "id": "core-account-add-plain", "input": {"name": "code", "label": "Sign-in code"}}
+        self.assertEqual(issued_cards.sealed_offers(plain), [])
+        issued_cards.record(self.ws, "$plain", plain, room=DM, lane="s_dspace", now=1000.0)
+        self.assertIn("another action", self.forged(hidden, reply_to_event="$plain",
+                                                    click={"card_id": "core-account-add-plain", "action": submit}))
+
     def test_a_click_on_plain_words_or_a_picker_s_ask_is_the_owner_s_own_words(self):
         for said in ("Add Pylon to a room", "Connect acme crm"):
             got = self.ask(said)

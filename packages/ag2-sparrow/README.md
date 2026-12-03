@@ -931,6 +931,35 @@ A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE
 in its environment) keeps that name under the unsuffixed files: `--instance NAME`
 acts on it while no `ag2-sparrow-hatch.NAME` install exists.
 
+### Hook-driven fetch (prototype, off by default)
+
+Hatch reaps every process a tool run started some minutes after the run ends, the Sparrow the
+keepawake starts included, so between keepawake runs no listener is up and a message waits up to
+15 minutes. `ag2-sparrow-hatch install --hook-fetch` writes `HOOK_FETCH=1` to the install config
+(`--no-hook-fetch` writes `0`; without either, install keeps what the config says). Then each hook
+run, before it lists the task dir, starts one bounded Sparrow pass when no Sparrow is serving:
+`ag2-sparrow` with `REMOTE_TASK_ONCE_S=5` and the keepawake's own environment polls the relay once,
+writes and acks what is served exactly as the long-running bridge does, drains outbound once
+(replies queued by `reply` included), and exits. The pass is killed at 8 s, inside the 12 s the
+hook gives that step and the hook's 30 s `script_timeout_secs`; a relay that is slow or down ends
+the pass quietly. Every relay request, held-task ack, media download and intake wait before the
+outbound drain ends by the pass's intake deadline (a media download leaves its task's ack 1 s of
+it): a download that cannot finish leaves the marker in the task, which is still written and acked,
+never re-served. The outbound drain runs inline, so nothing outlives the pass's save and lock
+release. A timed-out poll is not a successful poll. A pass polls only once it has proved it holds
+both locks. The keepawake rules below apply only with `HOOK_FETCH=1`. The hook script itself does
+not change.
+
+A bridge counts as serving only while its own status file shows a successful poll in the last
+90 s. The pass takes the same poller and identity locks a bridge takes and stands down (exit 75)
+when one is held; a bridge that starts while a pass runs waits up to 15 s for it instead of
+standing down. The hook never takes a live holder's lock; the keepawake stops a holder with no
+successful poll for 600 s (`listener=wedged`), proves it gone, and then the hook takes over. A
+gateway that refuses the relay token is reported as `token-rejected` (keepalive line, status and
+health row) and is not retried, by keepawake or hook, until the token file changes (or hourly). Any engine
+behind the Hatch hook sees the same task files and the same `reply` command; only how often
+tasks arrive changes. `REMOTE_TASK_ONCE_S` on a bridge outside Hatch runs that one pass the same way.
+
 ### Not from the single-file downloads
 
 Install the adapter with pip: the zipapp and the Linux binary
