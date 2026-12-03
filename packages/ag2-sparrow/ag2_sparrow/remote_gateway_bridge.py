@@ -12219,6 +12219,9 @@ def _pass_heartbeat(inflight: "set[str]", began: float, polled: str, end: float)
     not answered leaves last_ok_ts alone and reads as connected only on a recent answered request."""
     _PASS["deadline"] = end
     try:
+        if _HEALTH_COMMAND and _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL:
+            # A fresh process has no cached row; read one inside the budget so the beat carries it.
+            _HEALTH_COMMAND.refresh(max(1.0, min(health_command.TIMEOUT_S, end - time.monotonic())))
         if _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL and _post_heartbeat(inflight, force=True):
             _touch(_PASS_HEARTBEAT_STAMP)
             _touch(_PASS_ANSWERED_STAMP)

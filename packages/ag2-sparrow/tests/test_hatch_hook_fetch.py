@@ -1468,6 +1468,24 @@ class DroppedPoll(unittest.TestCase):
             else {"ok": True}
         self.assertEqual(m._serve_once(4), 0, "unwrapped too")
 
+    def test_a_fresh_pass_heartbeat_carries_the_health_command_row(self):
+        m = load_bridge(self.base)
+        row = {"alive": True, "motion": "idle", "condition": "healthy", "reason": None, "since": None}
+        script = self.base / "row.py"
+        script.write_text(f"import json; print(json.dumps({row!r}))")
+        m._HEALTH_COMMAND = m.health_command.HealthCommand(f"{sys.executable} {script}", 60.0, lambda _m: None)
+        sent = []
+        def req(method, path, body=None, **k):
+            if path.startswith("/v1/tasks?"):
+                return {"tasks": []}
+            if path == "/v1/heartbeat":
+                sent.append(body)
+            return {"ok": True}
+        m._req = req
+        self.assertEqual(m._serve_once(8), 0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0].get("health") or {}).get("condition"), "healthy", sent[0])
+
     def test_health_stays_healthy_across_an_idle_period_while_the_heartbeat_answers(self):
         m = load_bridge(self.base)
         beats = []
