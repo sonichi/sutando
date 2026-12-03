@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,11 @@ class RoomImageError(RuntimeError):
     def __init__(self, kind: str, message: str):
         super().__init__(message)
         self.kind = kind
+
+
+def closed_server(text: str) -> bool:
+    """A room_ops failure from a retired server (HTTP 410, a closed realm), not from this room."""
+    return bool(re.search(r"\b410\b|realm_closed|\bis closed\b", text or "", re.IGNORECASE))
 
 
 def find_room_ops(explicit: str = "", skill_dir: Optional[Path] = None) -> Optional[Path]:

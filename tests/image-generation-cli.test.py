@@ -72,6 +72,7 @@ class Base(unittest.TestCase):
         self.backend.start()
         self.patches = [mock.patch.object(gen, "media_dir", lambda: self.ws / "results" / "media"),
                         mock.patch.object(gen, "load_env", lambda: None),
+                        mock.patch.object(gen, "convert_with_sips", lambda *a: False),
                         mock.patch.object(gen, "resolve_key", lambda: ("k-test", "managed"))]
         for p in self.patches:
             p.start()

@@ -24,6 +24,8 @@ import base64
 import json
 import mimetypes
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -49,6 +51,9 @@ EXIT = {"ok": 0, "refused": 1, "no_image": 1, "api_error": 1, "quota": 1, "no_re
         "no_key": 2, "not_configured": 2, "unsupported": 2, "sdk_missing": 2, "bad_input": 2}
 DEFAULT_DEADLINE_S = 600
 DEFAULT_PRIMARY_WAIT_S = 300
+CLOSED_SERVER_REMEDY = ("The room tool is pointed at a closed server (HTTP 410), not at this room's. Run the script "
+                        "with GATEWAY_URL and GATEWAY_TOKEN set to the connection of the identity that posts in "
+                        "IMAGE_WRITER_ROOM (the room's own server), then try again.")
 REMEDY = {
     "no_key": "Add a Gemini API key in Agent settings → Agent → Gemini API (the managed voice credential is a Live-only token and cannot generate images).",
     "quota": "Google returned a quota error for the image model. A free-tier Gemini key has 0 image requests per day: enable billing on the key's Google Cloud project.",
@@ -69,8 +74,8 @@ def emit(payload: dict) -> int:
     return EXIT["ok" if payload.get("ok") else payload["error"]]
 
 
-def fail(error: str, message: str) -> int:
-    return emit({"ok": False, "error": error, "message": message, "remedy": REMEDY[error]})
+def fail(error: str, message: str, remedy: str | None = None) -> int:
+    return emit({"ok": False, "error": error, "message": message, "remedy": remedy or REMEDY[error]})
 
 
 def log(msg: str) -> None:
@@ -245,30 +250,59 @@ def first_image(response: dict) -> tuple[bytes | None, str, str, str]:
     return None, "", text.strip(), reason
 
 
-def save_image(data: bytes, mime: str, out: Path, quality: int) -> Path:
-    """Write the bytes; convert to the requested extension only when Pillow can, else keep the
-    returned format under its own extension so the file is never mislabelled."""
-    wanted = out.suffix.lower()
-    returned = {"image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}.get(mime, ".png")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if wanted in (".jpg", ".jpeg", ".webp") and wanted != returned:
+FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".gif": "GIF"}
+
+
+def convert_with_pillow(data: bytes, out: Path, fmt: str, quality: int) -> bool:
+    try:
+        from PIL import Image  # noqa: PLC0415
+        import io  # noqa: PLC0415
+    except ImportError:
+        return False
+    try:
+        img = Image.open(io.BytesIO(data))
+        if fmt == "JPEG":
+            img = img.convert("RGB")
+        img.save(str(out), fmt, quality=quality)
+        return True
+    except (OSError, ValueError) as err:
+        log(f"Pillow could not convert to {fmt}: {err}")
+        return False
+
+
+def convert_with_sips(data: bytes, src_ext: str, out: Path, fmt: str) -> bool:
+    """macOS's built-in converter; False when it is absent or refuses the format."""
+    sips = shutil.which("sips")
+    if not sips:
+        return False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Path(tmpdir) / f"in{src_ext}"
+        src.write_bytes(data)
         try:
-            from PIL import Image  # noqa: PLC0415
-            import io  # noqa: PLC0415
-            img = Image.open(io.BytesIO(data))
-            fmt = "JPEG" if wanted in (".jpg", ".jpeg") else "WEBP"
-            if fmt == "JPEG":
-                img = img.convert("RGB")
-            img.save(str(out), fmt, quality=quality)
-            return out
-        except ImportError:
-            out = out.with_suffix(returned)
-            log(f"Pillow not installed: saved the returned {mime} as {out.name}")
-        except OSError as err:
-            out = out.with_suffix(returned)
-            log(f"Pillow could not convert the returned {mime} ({err}): saved it as {out.name}")
-    elif wanted not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+            done = subprocess.run([sips, "-s", "format", fmt.lower(), str(src), "--out", str(out)],
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    ok = done.returncode == 0 and out.is_file() and out.stat().st_size > 0
+    if not ok:
+        log(f"sips could not convert to {fmt}: {(done.stderr or done.stdout).strip()[-200:]}")
+    return ok
+
+
+def save_image(data: bytes, mime: str, out: Path, quality: int) -> Path:
+    """Write the bytes under the requested extension, converting (Pillow, else sips) when the returned
+    format differs; if neither can, keep the returned format under its own extension, never mislabelled."""
+    returned = {"image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}.get(mime, ".png")
+    wanted = out.suffix.lower()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if wanted not in FORMATS:
         out = out.with_suffix(returned)
+    elif FORMATS[wanted] != FORMATS[returned]:
+        fmt = FORMATS[wanted]
+        if convert_with_pillow(data, out, fmt, quality) or convert_with_sips(data, returned, out, fmt):
+            return out
+        out = out.with_suffix(returned)
+        log(f"Could not convert the returned {mime} to {fmt}: saved it as {out.name}")
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
     tmp.write_bytes(data)
     os.replace(tmp, out)
@@ -327,11 +361,14 @@ def generate_via_room(args, runner=None, clock=time.time, sleep=time.sleep) -> i
             deadline_s=seconds("IMAGE_DEADLINE_S", DEFAULT_DEADLINE_S),
             runner=runner, room_ops=room_ops, clock=clock, sleep=sleep, log=log)
     except room_agent.RoomImageError as err:
+        if room_agent.closed_server(str(err)):
+            return fail("room_error", str(err), CLOSED_SERVER_REMEDY)
         return fail(err.kind, str(err))
     try:
         data = room_agent.download(msg, room, runner=runner, room_ops=room_ops)
     except RuntimeError as err:
-        return fail("room_error", f"The agent posted an image but it could not be downloaded: {err}")
+        message = f"The agent posted an image but it could not be downloaded: {err}"
+        return fail("room_error", message, CLOSED_SERVER_REMEDY if room_agent.closed_server(str(err)) else None)
     mime = room_agent.sniff_mime(data, str(msg.get("mimetype") or ""))
     if not mime:
         return fail("no_image", "The agent's post is not a recognisable image file")

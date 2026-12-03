@@ -29,14 +29,15 @@ spec.loader.exec_module(gen)
 AGENT, FALLBACK, OTHER, ROOM = "@image-a:example.org", "@image-b:example.org", "@someone:example.org", "!imgroom:example.org"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 24
+WEBP = b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"\x00" * 16
 
 
 class FakeRoom:
     """A room_ops.py runner. `script(n_read, asks)` returns the newest-first messages read n sees;
     `asks` maps each posted event id to the mxid that opens its body."""
 
-    def __init__(self, script, tmp, say_ok=True, fetch_bytes=PNG, fetch_ok=True):
-        self.script, self.tmp, self.say_ok = script, tmp, say_ok
+    def __init__(self, script, tmp, say_ok=True, fetch_bytes=PNG, fetch_ok=True, reason="client gate denied"):
+        self.script, self.tmp, self.say_ok, self.reason = script, tmp, say_ok, reason
         self.fetch_bytes, self.fetch_ok = fetch_bytes, fetch_ok
         self.calls, self.bodies, self.asks, self.reads = [], [], {}, 0
 
@@ -47,7 +48,7 @@ class FakeRoom:
             body = Path(cmd[cmd.index("--body-file") + 1]).read_text(encoding="utf-8")
             self.bodies.append(body)
             if not self.say_ok:
-                return self._out({"ok": False, "reason": "client gate denied"})
+                return self._out({"ok": False, "reason": self.reason})
             ev = f"$ask{len(self.bodies)}"
             self.asks[ev] = body.split()[0]
             return self._out({"ok": True, "event_id": ev})
@@ -56,7 +57,7 @@ class FakeRoom:
             return self._out({"ok": True, "messages": self.script(self.reads, dict(self.asks))})
         if verb == "fetch":
             if not self.fetch_ok:
-                return self._out({"ok": False, "reason": "403 forbidden"})
+                return self._out({"ok": False, "reason": self.reason})
             path = Path(self.tmp) / "inbox.bin"
             path.write_bytes(self.fetch_bytes)
             return self._out({"ok": True, "path": str(path)})
@@ -222,6 +223,77 @@ class Fallback(Base):
         self.assertIn("client gate denied", line["message"])
 
 
+class ClosedServer(Base):
+    def test_a_410_from_a_closed_server_names_the_gateway_settings(self):
+        for reason in ("HTTP 410", "ag2.space is closed. Connect on another server", "realm_closed"):
+            room = FakeRoom(lambda n, asks: [], self.ws, say_ok=False, reason=reason)
+            rc, line = self.run_main(room)
+            self.assertEqual((rc, line["error"]), (1, "room_error"), reason)
+            self.assertIn("closed server", line["remedy"])
+            self.assertIn("GATEWAY_URL", line["remedy"])
+            self.assertIn("GATEWAY_TOKEN", line["remedy"])
+
+    def test_a_410_on_the_download_gets_the_same_remedy(self):
+        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1"), ask_msg("$ask1", AGENT)], self.ws,
+                        fetch_ok=False, reason="HTTP 410")
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["error"]), (1, "room_error"))
+        self.assertIn("GATEWAY_TOKEN", line["remedy"])
+
+    def test_other_room_failures_keep_the_plain_remedy(self):
+        room = FakeRoom(lambda n, asks: [], self.ws, say_ok=False, reason="denied (403)")
+        rc, line = self.run_main(room)
+        self.assertNotIn("GATEWAY_TOKEN", line["remedy"])
+        self.assertFalse(gen.room_agent.closed_server("no image within 410s"), "a number in a sentence is not a 410")
+
+
+class OutputExtension(Base):
+    def webp_room(self):
+        return FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1", mime="image/webp"), ask_msg("$ask1", AGENT)],
+                        self.ws, fetch_bytes=WEBP)
+
+    def test_a_mismatched_output_is_converted_to_the_requested_format(self):
+        seen = []
+
+        def pillow(data, out, fmt, quality):
+            seen.append(fmt)
+            out.write_bytes(b"CONVERTED-" + fmt.encode())
+            return True
+        out = self.ws / "pic.png"
+        with mock.patch.object(gen, "convert_with_pillow", pillow), \
+                mock.patch.object(gen, "convert_with_sips", side_effect=AssertionError("sips not needed")):
+            rc, line = self.run_main(self.webp_room(), "--output", str(out))
+        self.assertEqual((rc, line["path"], seen), (0, str(out.resolve()), ["PNG"]))
+        self.assertEqual(out.read_bytes(), b"CONVERTED-PNG")
+
+    def test_without_pillow_sips_converts(self):
+        seen = []
+
+        def sips(data, src_ext, out, fmt):
+            seen.append((src_ext, fmt))
+            out.write_bytes(b"SIPS")
+            return True
+        out = self.ws / "pic.png"
+        with mock.patch.object(gen, "convert_with_pillow", lambda *a: False), mock.patch.object(gen, "convert_with_sips", sips):
+            rc, line = self.run_main(self.webp_room(), "--output", str(out))
+        self.assertEqual((rc, line["path"], seen), (0, str(out.resolve()), [(".webp", "PNG")]))
+
+    def test_with_no_converter_the_extension_follows_the_bytes_and_the_json_says_so(self):
+        out = self.ws / "pic.png"
+        with mock.patch.object(gen, "convert_with_pillow", lambda *a: False), \
+                mock.patch.object(gen, "convert_with_sips", lambda *a: False):
+            rc, line = self.run_main(self.webp_room(), "--output", str(out))
+        self.assertEqual((rc, line["path"]), (0, str((self.ws / "pic.webp").resolve())))
+        self.assertEqual(Path(line["path"]).read_bytes(), WEBP)
+        self.assertFalse(out.exists(), "no webp bytes under a .png name")
+
+    def test_a_matching_extension_is_written_as_is(self):
+        out = self.ws / "pic.webp"
+        with mock.patch.object(gen, "convert_with_pillow", side_effect=AssertionError("no conversion")):
+            rc, line = self.run_main(self.webp_room(), "--output", str(out))
+        self.assertEqual((rc, Path(line["path"]).read_bytes()), (0, WEBP))
+
+
 class Config(Base):
     def test_unset_room_or_agent_is_a_clean_refusal_with_no_room_call(self):
         for env in ({"IMAGE_WRITER_ROOM": ""}, {"IMAGE_WRITER_AGENT": ""}):
@@ -240,7 +312,8 @@ class Config(Base):
             self.assertEqual((rc, line["error"], room.calls), (2, "unsupported", []))
 
     def test_a_download_failure_is_room_error(self):
-        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1"), ask_msg("$ask1", AGENT)], self.ws, fetch_ok=False)
+        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1"), ask_msg("$ask1", AGENT)], self.ws, fetch_ok=False,
+                        reason="403 forbidden")
         rc, line = self.run_main(room)
         self.assertEqual((rc, line["error"]), (1, "room_error"))
         self.assertIn("403", line["message"])

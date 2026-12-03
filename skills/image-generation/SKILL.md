@@ -39,6 +39,22 @@ shipped: the room and agents are empty until the owner sets them.
 The room path can take minutes: run it in the background (not a long foreground wait) and deliver
 when it returns.
 
+### Which identity posts the ask
+
+The ask and the reads go through `room_ops.py`, which takes its server and credential from
+`GATEWAY_URL` / `GATEWAY_TOKEN` (then `RELAY_*`, `REMOTE_TASK_TOKEN`). It does not read
+`AG2_REMOTE_TOKEN` from the environment. So a script that must post as a specific identity (an agent
+that is a member of `IMAGE_WRITER_ROOM`) passes that identity's connection explicitly:
+
+```bash
+GATEWAY_URL='<relay URL of that identity>' GATEWAY_TOKEN='<secret of that identity>' \
+  python3 "$G" --prompt "..."
+```
+
+Without them `room_ops` falls back to whatever credential it finds, which may point at a different
+or retired server. A retired server answers HTTP 410 ("realm closed"); the script then returns
+`room_error` whose remedy names `GATEWAY_URL` / `GATEWAY_TOKEN`.
+
 ## Run it
 
 ```bash
@@ -50,7 +66,9 @@ python3 "$G" --backend gemini --video --prompt "A city timelapse" [--aspect 9:16
 ```
 
 Output lands at `<workspace>/results/media/generated-<ts>.png` (the posted format's own extension
-when the agent sends a jpg/webp/gif; `.mp4` for video), which is inside
+when the agent sends a jpg/webp/gif; `.mp4` for video). With `--output`, a file whose extension differs
+from the received format is converted (Pillow if installed, else `sips` on macOS); if neither can,
+it is saved under the received format's extension and the JSON `path` says so., which is inside
 the attachment allowlist, so the file can be sent as-is. `--model` overrides `IMAGE_MODEL` /
 `VIDEO_MODEL` (env, then this skill's `manifest.json` `config`).
 
@@ -134,7 +152,8 @@ error that still has `posted: true` means the picture is already in the chat: do
 - `unsupported`: "Editing an image and making a video need the Gemini opt-in (IMAGE_BACKEND=gemini).
   I can make a new image from a description instead."
 - `no_reply`: "The image agent didn't post an image in time: <message>. I can try again later."
-- `room_error`: "I couldn't use the image room: <message>."
+- `room_error`: "I couldn't use the image room: <message>." When the remedy says the room tool is
+  pointed at a closed server, say that and the remedy; do not retry.
 - `no_key` (Gemini opt-in): "I can't generate images on this install yet: there is no Gemini key for image
   generation. Add one in Agent settings → Agent → Gemini API, or ask again once your plan
   includes the managed key."
