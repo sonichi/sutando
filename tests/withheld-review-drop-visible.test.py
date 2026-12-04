@@ -583,6 +583,90 @@ with tempfile.TemporaryDirectory() as td:
             check(got[0] == "[no-send]" and "held" in (got[1] or "") and "task-unverified" in listed
                   and not [b for _, b in sent if "task-unverified" in b or "unverified output" in b],
                   f"p) an unverified owner is held visibly and nothing is sent ({got[1]})")
+
+            # --- (q) a drop recorded with no notice entry (the process stopped, or the entry could not be
+            # written, between the two): the retry queues its notice once, to the recorded owner only
+            def pending_record(tid, owner=OWNER, agent=AGENT):
+                """A live pending review for `tid` as this bridge records one, then re-owned as asked."""
+                text = f"[channel: !elsewhere:ag2.space]\n{tid} output\n"
+                write_task(tid)
+                m._guarded_result_body(tid, text)
+                path = m.team_result_guard.withheld_review_artifact(m._STATE, tid, text)
+                record = {**json.loads(path.read_text()), "status": "pending_dm", "agent_id": agent}
+                record.pop("review_owner", None)
+                path.write_text(json.dumps({**record, **({"review_owner": owner} if owner else {})}))
+                return path
+
+            def retried(passes=2):
+                for _ in range(passes):
+                    m._retry_withheld_reviews()
+                    drain()
+
+            def told(tid):
+                return [r for r, b in sent if tid in b and "could not be delivered" in b]
+
+            sent.clear()
+            lane("", AGENT, OWNER, OWNER_DM)
+            lost = pending_record("task-entry-lost")
+            m.team_result_guard.mark_review_dropped(lost, "both rooms refused", now=1.0)  # then the process stopped
+            check(not m._drop_notice_ledger(lost.stem).exists(), "q) (the drop is recorded with no notice entry)")
+            m._report_dropped_review(lost, "both rooms refused", "task-entry-lost")  # the next attempt
+            retried()
+            check(told("task-entry-lost") == [OWNER_DM],
+                  f"q) a recorded drop with no notice entry is told once on the retry ({told('task-entry-lost')})")
+            retried()
+            check(told("task-entry-lost") == [OWNER_DM], "q) and never again on later passes")
+            unwritten = pending_record("task-entry-unwritten")
+            with mock.patch.object(m, "_write_if_absent", return_value=False):
+                m._report_dropped_review(unwritten, "both rooms refused", "task-entry-unwritten")
+            check(not m._drop_notice_ledger(unwritten.stem).exists() and not told("task-entry-unwritten"),
+                  "q) (the notice entry could not be written at the drop)")
+            retried()
+            check(told("task-entry-unwritten") == [OWNER_DM],
+                  f"q) an entry that could not be written is queued once on the retry ({told('task-entry-unwritten')})")
+            ownerless = pending_record("task-entry-ownerless", owner="")
+            m.team_result_guard.mark_review_dropped(ownerless, "both rooms refused", now=2.0)
+            theirs = pending_record("task-entry-theirs", agent=AGENT_B)
+            m.team_result_guard.mark_review_dropped(theirs, "both rooms refused", now=3.0)
+            relinked = pending_record("task-entry-relinked")
+            m.team_result_guard.mark_review_dropped(relinked, "both rooms refused", now=4.0)
+            lane("", AGENT, "@someone-else:ag2.space", OWNER_DM)
+            retried()
+            entry = json.loads(m._drop_notice_ledger(ownerless.stem).read_text())
+            check(not told("task-entry-ownerless") and entry.get("owner") == "" and not entry.get("queued"),
+                  f"q) an ownerless drop is entered held, never bound to the lane's owner ({entry.get('owner')!r})")
+            check(not told("task-entry-theirs") and not m._drop_notice_ledger(theirs.stem).exists(),
+                  "q) another agent's dropped record is left to its own bridge")
+            entry = json.loads(m._drop_notice_ledger(relinked.stem).read_text())
+            check(not told("task-entry-relinked") and entry.get("owner") == OWNER and not entry.get("queued"),
+                  f"q) after a relink the notice is held for the recorded owner, not sent ({entry})")
+            lane("", AGENT, OWNER, OWNER_DM)
+            retried()
+            check(told("task-entry-relinked") == [OWNER_DM] and not told("task-entry-ownerless"),
+                  f"q) and it is sent once when that owner verifies again ({told('task-entry-relinked')})")
+            gone = pending_record("task-entry-unreadable")
+            m.team_result_guard.mark_review_dropped(gone, "both rooms refused", now=5.0)
+            with mock.patch.object(m, "_read_review_json", return_value=None):
+                retried(1)
+            check(not m._drop_notice_ledger(gone.stem).exists(), "q) a record that cannot be read is left for a later pass")
+
+            # --- (r) the notice file is written but its entry's `queued` write fails: the retry writes the
+            # notice again under the same name and body, so the owner is still told exactly once
+            for delivered_first in (True, False):
+                tid = f"task-entry-requeued-{int(delivered_first)}"
+                sent.clear()
+                again = pending_record(tid)
+                real = m._durable_write
+                with mock.patch.object(m, "_durable_write",
+                                       lambda p, t: p.parent.name != "withheld-dropped-notices" and real(p, t)):
+                    m._report_dropped_review(again, "both rooms refused", tid)
+                entry = json.loads(m._drop_notice_ledger(again.stem).read_text())
+                check(not entry.get("queued"), f"r) (delivered first: {delivered_first}) the entry still reads unqueued")
+                if delivered_first:
+                    drain()
+                retried()
+                check(told(tid) == [OWNER_DM],
+                      f"r) (delivered first: {delivered_first}) the owner is told exactly once ({told(tid)})")
     finally:
         for n, v in saved.items():
             setattr(m, n, v)

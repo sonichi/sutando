@@ -1036,8 +1036,24 @@ def _release_drop_notice(ledger: Path, binding: dict) -> None:
         _log(f"withheld review {review_id}: the dropped notice for task {task} was not queued; retried")
 
 
+def _enter_unqueued_drops() -> None:
+    """This agent's dropped reviews that have no notice entry (the drop was recorded and the entry
+    never written): entered now, once each, for the owner on the record; held when it names none."""
+    agent = _reenroll_identity()
+    for dropped in team_result_guard.dropped_reviews(_STATE):
+        review_id = dropped["review_id"]
+        if os.path.lexists(_drop_notice_ledger(review_id)):
+            continue
+        record = _read_review_json(_STATE / team_result_guard.WITHHELD_RESULT_DIR / f"{review_id}.json")
+        if not agent or record is None or record.get("agent_id") != agent:
+            continue  # another agent's, or unreadable now
+        _queue_drop_notice(review_id, dropped["task_id"] or review_id, dropped["why"],
+                           str(record.get("review_owner") or ""))
+
+
 def _retry_held_drop_notices() -> None:
     """This lane's held drop notices: bound to its owner DM once verified, never to another owner."""
+    _enter_unqueued_drops()
     directory = _STATE / "withheld-dropped-notices"
     for ledger in sorted(directory.glob("*.json")) if directory.is_dir() else []:
         try:
