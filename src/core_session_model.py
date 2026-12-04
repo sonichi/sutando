@@ -76,28 +76,78 @@ def _read(workspace: Path) -> Optional[dict]:
     return {"id": mid, "at": float(at)}
 
 
+REPORT_LOCK = FILE + ".lock"
+#: The lock the core's own model switch holds while it writes its pick (switch-model.sh).
+SWITCH_LOCK = ".model-switch.lock"
+
+
+def _pending(workspace: Path) -> Optional[dict]:
+    """A model change the core's pick has not followed yet: {"to", "at", "since"}, else None."""
+    try:
+        data = json.loads(status_read_path(FILE, Path(workspace)).read_text(encoding="utf-8"))
+        p = data.get("pending")
+        return {"to": str(p["to"]), "at": float(p["at"]), "since": float(p["since"])} \
+            if isinstance(p, dict) and _ID.fullmatch(str(p.get("to"))) else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def record_statusline(workspace: Path, status: Any, env: Optional[Mapping[str, str]] = None,
                       now: Optional[float] = None) -> bool:
-    """Keep the model of one status line refresh; True when written. Only the core's session writes."""
+    """Keep the model of one status line refresh; True when written. Only the core's session writes.
+    Reports are applied in order, one at a time: one no newer than the last applied is dropped."""
+    from file_lock import locked_file
+    from workspace_default import status_path
     mid = status_model(status)
     if not mid or not is_core_session(env):
         return False
     at = time.time() if now is None else now
-    prev = _read(workspace)
-    before = observed(workspace)
-    # Throttled only while the saved report still counts: one from before this launch is replaced.
-    if prev and prev["id"] == mid and 0 <= at - prev["at"] < REWRITE_AFTER_S and before == mid:
+    with locked_file(status_path(REPORT_LOCK, Path(workspace))):
+        prev = _read(workspace)
+        if prev and at <= prev["at"]:
+            return False
+        before = observed(workspace)
+        pending = _pending(workspace)
+        if before and before != mid and prev:
+            pending = {"to": mid, "at": at, "since": prev["at"]}
+        # Throttled only while the saved report still counts: one from before this launch is replaced.
+        if not pending and prev and prev["id"] == mid and at - prev["at"] < REWRITE_AFTER_S and before == mid:
+            return False
+        if pending and pending["to"] == mid and _follow(workspace, pending):
+            pending = None
+        record = {"v": VERSION, "id": mid, "at": at}
+        write_status(FILE, {**record, "pending": pending} if pending else record, workspace=Path(workspace))
+        return True
+
+
+def _follow(workspace: Path, pending: dict) -> bool:
+    """Settle `pending` under the core's switch lock; False (try again on a later report) while a switch holds it."""
+    import os
+    from file_lock import try_lock_fd, unlock_fd
+    from workspace_default import status_path
+    path = status_path(SWITCH_LOCK, Path(workspace))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
         return False
-    write_status(FILE, {"v": VERSION, "id": mid, "at": at}, workspace=Path(workspace))
-    if before and before != mid and prev:
-        keep_pick(workspace, mid, prev["at"])
-    return True
+    try:
+        if not try_lock_fd(fd):
+            return False
+        try:
+            keep_pick(workspace, pending["to"], pending["since"], pending["at"])
+        finally:
+            unlock_fd(fd)
+        return True
+    finally:
+        os.close(fd)
 
 
-def keep_pick(workspace: Path, mid: str, since: float) -> bool:
-    """The core's session moved to `mid` during this launch (a /model typed in its pane, or the limit's own):
-    its launch pick follows, so a relaunch does not undo it. A pick that already names it stays as written,
-    and so does a `default` the core's own switch wrote since the last report: that report is what it resolved to."""
+def keep_pick(workspace: Path, mid: str, since: float, changed_at: Optional[float] = None) -> bool:
+    """The core's session moved to `mid` at `changed_at` (a /model typed in its pane, or the limit's own): its
+    launch pick follows, so a relaunch does not undo it. Read under the core's switch lock, it stays when it
+    already names `mid`, when the core's own switch wrote it at or after the change, or when it is a `default`
+    that switch wrote since the report before (`since`): that report is what `default` resolved to."""
     try:
         import calendar
         import core_model_pick
@@ -109,7 +159,10 @@ def keep_pick(workspace: Path, mid: str, since: float) -> bool:
             at = calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ"))
         except (OSError, ValueError, TypeError, AttributeError):
             rec, at = {}, None
-        if pick == "default" and rec.get("model") == pick and at is not None and at >= since - 1:
+        ours = pick and rec.get("model") == pick and at is not None
+        if ours and changed_at is not None and at >= int(changed_at):
+            return False
+        if ours and pick == "default" and at >= since - 1:
             return False
         core_model_pick.set(workspace, mid)
         return True

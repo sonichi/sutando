@@ -148,6 +148,58 @@ class FollowsTheSession(unittest.TestCase):
         with mock.patch.object(core_limit_hold, "_core_folder", lambda: None):
             self.assertEqual(core_limit_hold.launch_model(self.ws, None), "claude-haiku-4-5", "the relaunch uses it")
 
+    def test_a_delayed_older_report_never_replaces_a_newer_one(self):
+        """Opus at 100; an Opus report pauses right after reading, at 150; Sonnet at 200; the paused one resumes."""
+        import threading
+        self.report("claude-opus-5-5", 100.0)
+        paused, resume, real = threading.Event(), threading.Event(), csm._read
+        calls = []
+
+        def slow_read(ws):
+            got = real(ws)
+            if threading.current_thread().name == "older" and not calls:
+                calls.append(1)
+                paused.set()
+                resume.wait(10)
+            return got
+        with mock.patch.object(csm, "_read", slow_read):
+            older = threading.Thread(target=self.report, args=("claude-opus-5-5", 150.0), name="older")
+            older.start()
+            self.assertTrue(paused.wait(10))
+            newer = threading.Thread(target=self.report, args=("claude-sonnet-5-5", 200.0), name="newer")
+            newer.start()
+            resume.set()
+            older.join(10)
+            newer.join(10)
+        self.assertEqual((csm._read(self.ws)["id"], cmp.get(self.ws)), ("claude-sonnet-5-5", "claude-sonnet-5-5"))
+        self.assertFalse(self.report("claude-opus-5-5", 180.0), "a report older than the last applied is dropped")
+        self.assertEqual(cmp.get(self.ws), "claude-sonnet-5-5")
+
+    def test_a_card_pick_written_while_a_report_is_in_flight_is_not_overwritten(self):
+        import os
+        from file_lock import locked_file
+        self.report("claude-opus-5-5", 100.0)
+        lock = self.ws / "state" / csm.SWITCH_LOCK
+        with locked_file(lock):                     # the card's switch holds its lock ...
+            self.report("claude-haiku-4-5", 200.0)  # ... while Haiku is reported
+            self.assertEqual(cmp.get(self.ws), "opus", "not written under the card's lock")
+            cmp.set(self.ws, "sonnet")              # the card commits its newer pick
+            (self.ws / "state" / "model-switch.json").write_text(json.dumps(
+                {"model": "sonnet", "accepted": True, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(210.0))}))
+        self.report("claude-haiku-4-5", 300.0)      # the next report settles the change, under the lock
+        self.assertEqual(cmp.get(self.ws), "sonnet", "the card's newer pick stands")
+        self.assertIsNone(csm._pending(self.ws))
+        self.assertTrue(os.path.exists(lock))
+
+    def test_a_change_held_back_by_a_switch_is_followed_on_a_later_report(self):
+        from file_lock import locked_file
+        self.report("claude-opus-5-5", 100.0)
+        with locked_file(self.ws / "state" / csm.SWITCH_LOCK):
+            self.report("claude-haiku-4-5", 200.0)
+        self.assertEqual((cmp.get(self.ws), csm._pending(self.ws)["to"]), ("opus", "claude-haiku-4-5"))
+        self.report("claude-haiku-4-5", 230.0)
+        self.assertEqual((cmp.get(self.ws), csm._pending(self.ws)), ("claude-haiku-4-5", None))
+
     def test_a_workers_report_never_moves_the_cores_pick(self):
         self.report("claude-opus-5-5", 100.0)
         for env in ({"SUTANDO_CORE_SESSION": "1", "SUTANDO_WORKER_ID": "w"}, {"SUTANDO_INSTANCE_ID": "w"}, {}):
