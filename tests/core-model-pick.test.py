@@ -4,6 +4,8 @@
 - The pick is kept exactly as switched to (`sonnet[1m]`, a full id, `default`); a name that is no model
   is refused, and a damaged file reads as no pick.
 - `seed` keeps the folder's current default (or `default`) only when the core has no pick yet.
+- A /model typed into the core's pane (its session's report changes within one launch) becomes its pick, so a
+  relaunch keeps it; the core's own switch, a first report, or a worker's report never moves it.
 - The core's launch model is its pick, over what the Claude folder resolves (core_limit_hold.launch_model).
 - A worker launched with no pick of its own IN THE CORE'S FOLDER starts on the core's pick with --model and
   keeps it as its own; a worker with a folder of its own and no pick starts on that folder's default, as
@@ -15,11 +17,13 @@ Run: python3 tests/core-model-pick.test.py
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,8 +34,9 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
-import core_limit_hold  # noqa: E402
-import core_model_pick as cmp  # noqa: E402
+core_limit_hold = importlib.import_module("core_limit_hold")
+cmp = importlib.import_module("core_model_pick")
+csm = importlib.import_module("core_session_model")
 
 LAUNCHER = REPO / "skills" / "worker-pool" / "scripts" / "launch-worker-session.sh"
 
@@ -91,6 +96,59 @@ class Pick(unittest.TestCase):
         with mock.patch.dict(core_limit_hold.os.environ, {"CLAUDE_CONFIG_DIR": str(core)}), \
                 mock.patch("sutando_config.resolve_claude_sutando_config_dir", side_effect=RuntimeError("no")):
             self.assertEqual(core_limit_hold._core_folder(), str(core))
+
+
+CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
+
+
+def status(mid, shown=""):
+    return {"model": {"id": mid, "display_name": shown or mid}}
+
+
+class FollowsTheSession(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name)
+        cmp.set(self.ws, "opus")
+
+    def report(self, mid, at, env=CORE_ENV, shown=""):
+        return csm.record_statusline(self.ws, status(mid, shown), env=env, now=at)
+
+    def test_a_model_typed_into_the_core_is_kept_and_survives_a_relaunch(self):
+        self.report("claude-opus-5-5", 100.0)
+        self.assertEqual(cmp.get(self.ws), "opus", "a first report moves nothing")
+        self.report("claude-sonnet-5-5", 200.0, shown="Sonnet 5.5 (1M context)")
+        self.assertEqual(cmp.get(self.ws), "claude-sonnet-5-5[1m]", "the exact model, its 1M variant kept")
+        with mock.patch.object(core_limit_hold, "_core_folder", lambda: None):
+            self.assertEqual(core_limit_hold.launch_model(self.ws, None), "claude-sonnet-5-5[1m]", "the relaunch's model")
+        self.report("claude-sonnet-5-5", 300.0, shown="Sonnet 5.5 (1M context)")
+        self.assertEqual(cmp.get(self.ws), "claude-sonnet-5-5[1m]")
+
+    def test_a_pick_that_names_the_model_or_the_cores_own_switch_stays(self):
+        self.report("claude-sonnet-5-5", 100.0)
+        self.report("claude-opus-5-5", 200.0)
+        self.assertEqual(cmp.get(self.ws), "opus", "the alias already names it")
+        cmp.set(self.ws, "default")
+        rec = self.ws / "state" / "model-switch.json"
+        rec.write_text(json.dumps({"model": "default", "accepted": True,
+                                   "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(250.0))}))
+        self.report("claude-fable-5-1", 260.0)
+        self.assertEqual(cmp.get(self.ws), "default", "the core's own switch to default stands")
+        self.report("claude-haiku-4-5", 400.0)
+        self.assertEqual(cmp.get(self.ws), "claude-haiku-4-5", "a later hand switch is kept")
+
+    def test_a_workers_report_never_moves_the_cores_pick(self):
+        self.report("claude-opus-5-5", 100.0)
+        for env in ({"SUTANDO_CORE_SESSION": "1", "SUTANDO_WORKER_ID": "w"}, {"SUTANDO_INSTANCE_ID": "w"}, {}):
+            self.assertFalse(self.report("claude-haiku-4-5", 200.0, env=env))
+        self.assertEqual(cmp.get(self.ws), "opus")
+
+    def test_a_pick_that_cannot_be_kept_is_not_fatal(self):
+        self.report("claude-opus-5-5", 100.0)
+        with mock.patch.object(cmp, "set", side_effect=OSError("read-only")):
+            self.assertTrue(self.report("claude-haiku-4-5", 200.0))
+        self.assertEqual(cmp.get(self.ws), "opus")
 
 
 def launch_step() -> str:

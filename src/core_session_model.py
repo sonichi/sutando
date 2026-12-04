@@ -11,7 +11,8 @@ the model card and the recovery card read:
        state/model-switch.json: core_limit_hold.launch_model)
 
 Settings and the switch record say what was last chosen, by any session that shares the config
-dir; only the report says what this session runs. Unknown is None, never a guess.
+dir; only the report says what this session runs. Unknown is None, never a guess. A report that
+changes during one launch (a /model in the core's pane) becomes the core's launch pick (core_model_pick).
 
     core_session_model.py show     {"model", "source"} as the readers see it
 """
@@ -83,11 +84,37 @@ def record_statusline(workspace: Path, status: Any, env: Optional[Mapping[str, s
         return False
     at = time.time() if now is None else now
     prev = _read(workspace)
+    before = observed(workspace)
     # Throttled only while the saved report still counts: one from before this launch is replaced.
-    if prev and prev["id"] == mid and 0 <= at - prev["at"] < REWRITE_AFTER_S and observed(workspace) == mid:
+    if prev and prev["id"] == mid and 0 <= at - prev["at"] < REWRITE_AFTER_S and before == mid:
         return False
     write_status(FILE, {"v": VERSION, "id": mid, "at": at}, workspace=Path(workspace))
+    if before and before != mid and prev:
+        keep_pick(workspace, mid, prev["at"])
     return True
+
+
+def keep_pick(workspace: Path, mid: str, since: float) -> bool:
+    """The core's session moved to `mid` during this launch (a /model typed in its pane, or the limit's own):
+    its launch pick follows, so a relaunch does not undo it. A pick that already names it, or that the
+    core's own switch wrote since the last report (`default` included), stays as written."""
+    try:
+        import calendar
+        import core_model_pick
+        pick = core_model_pick.get(workspace)
+        if pick and pick != "default" and same(pick, mid) and tagged(pick) == tagged(mid):
+            return False
+        try:
+            rec = json.loads(status_read_path("model-switch.json", Path(workspace)).read_text(encoding="utf-8"))
+            at = calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            rec, at = {}, None
+        if pick and rec.get("model") == pick and at is not None and at >= since - 1:
+            return False
+        core_model_pick.set(workspace, mid)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def recorded_runtime(workspace: Path) -> Optional[str]:
