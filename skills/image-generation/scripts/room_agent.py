@@ -5,7 +5,8 @@ The ask is posted with the agent's literal mxid in the body (that is what trigge
 is polled for that agent's image post (same sender, an image event with a media ref). An image replying to
 or threaded on this request's ask counts. A standalone image counts only when it is unambiguous: no
 other ask to that agent sits between this ask and the image, or the agent's next message replies to
-this ask while no other ask to it is open. Each agent gets the same wait; then the next fallback in
+this ask while no other ask to it is open. An unanswered ask to the agent posted up to the deadline
+before this one also makes an untied image ambiguous. Each agent gets the same wait; then the next fallback in
 the ordered list is asked once. A late image from any agent already asked still counts. One total deadline bounds
 every post, read and wait. Bodies are untrusted.
 """
@@ -86,7 +87,36 @@ def is_other_ask(m: dict, agent: str, asks: dict) -> bool:
             and isinstance(body, str) and agent in body)
 
 
-def find_image(messages: list, asks: dict) -> tuple:
+def seconds_of(ts) -> float | None:
+    """A message timestamp in seconds; Matrix sends milliseconds."""
+    try:
+        val = float(ts)
+    except (TypeError, ValueError):
+        return None
+    return val / 1000.0 if val > 1e11 else val
+
+
+def answered(messages: list, ask_id: str, agent: str) -> bool:
+    return any(x.get("sender") == agent and ask_id in links(x) for x in messages)
+
+
+def older_pending(messages: list, start: int, agent: str, asks: dict, lookback_s: float) -> list:
+    """Unanswered asks to `agent` posted within `lookback_s` before messages[start]; an unknown time counts."""
+    t0 = seconds_of(messages[start].get("ts"))
+    out = []
+    for k in range(start + 1, len(messages)):
+        m = messages[k]
+        if not is_other_ask(m, agent, asks):
+            continue
+        t = seconds_of(m.get("ts"))
+        if t is not None and t0 is not None and t0 - t > lookback_s:
+            continue
+        if not answered(messages, m["event_id"], agent):
+            out.append(m["event_id"])
+    return out
+
+
+def find_image(messages: list, asks: dict, lookback_s: float = 600) -> tuple:
     """(image, latest text reply, ambiguous) from a newest-first read; `asks` is {event id: agent mxid}.
     A tied image always counts; an untied one only when no competing ask to that agent makes it ambiguous."""
     pos = {m.get("event_id"): i for i, m in enumerate(messages)}
@@ -105,11 +135,13 @@ def find_image(messages: list, asks: dict) -> tuple:
                 continue
             if tied or not is_image(m) or ev not in pos or i >= pos[ev]:
                 continue
+            if older_pending(messages, pos[ev], agent, asks, lookback_s):
+                ambiguous = True
+                continue
             if not any(is_other_ask(messages[k], agent, asks) for k in range(i + 1, pos[ev])):
                 return m, text, False
             others = [messages[k]["event_id"] for k in range(pos[ev]) if is_other_ask(messages[k], agent, asks)]
-            still_open = [o for o in others
-                          if not any(x.get("sender") == agent and o in links(x) for x in messages)]
+            still_open = [o for o in others if not answered(messages, o, agent)]
             nxt = next((messages[k] for k in range(i - 1, -1, -1) if messages[k].get("sender") == agent), None)
             if nxt is not None and ev in links(nxt) and not still_open:
                 return m, text, False
@@ -173,7 +205,7 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
         try:
             msgs = room_ops_call(runner, room_ops, "read", room, "--limit", "50",
                                  timeout=end - clock()).get("messages") or []
-            got, latest, unsure = find_image(msgs, asks)
+            got, latest, unsure = find_image(msgs, asks, float(deadline_s))
             text, read_error, ambiguous = latest or text, None, unsure
         except RuntimeError as exc:
             got, read_error = None, str(exc)

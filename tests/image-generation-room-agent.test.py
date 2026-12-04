@@ -290,6 +290,59 @@ class UntiedImages(Base):
         self.assertEqual(got["event_id"], "$mine")
 
 
+class OlderPendingAsk(Base):
+    """An earlier request to the same agent, still unanswered when ours is posted, may finish first."""
+
+    T = 1_790_000_000_000  # ms, the time our ask B is posted
+
+    def older(self, age_s, ev="$ask-a"):
+        return {"sender": OTHER, "event_id": ev, "body": f"{AGENT} draw me a boat", "ts": self.T - age_s * 1000}
+
+    def ours(self):
+        return dict(ask_msg("$ask-b", AGENT), ts=self.T)
+
+    def find(self, msgs, lookback=600):
+        return gen.room_agent.find_image(msgs, {"$ask-b": AGENT}, lookback)
+
+    def test_a_standalone_image_after_an_older_pending_ask_is_not_ours(self):
+        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), self.older(120)]
+        self.assertEqual(self.find(msgs)[::2], (None, True))
+        reply = dict(text(AGENT, "done", ev="$t"), in_reply_to="$ask-b", ts=self.T + 40_000)
+        self.assertEqual(self.find([reply] + msgs)[::2], (None, True), "a text reply cannot say which image")
+        live = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), dict(ask_msg("$ask1", AGENT), ts=self.T),
+                self.older(120)]
+        room = FakeRoom(lambda n, asks: live, self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
+        self.assertEqual((rc, line["error"]), (1, "no_image"))
+        self.assertNotIn("fetch", room.verbs())
+
+    def test_once_the_older_ask_is_answered_the_standalone_image_is_ours(self):
+        theirs = dict(image(AGENT, ev="$boat"), in_reply_to="$ask-a", ts=self.T + 10_000)
+        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), theirs, self.ours(), self.older(120)]
+        self.assertEqual(self.find(msgs)[0]["event_id"], "$img")
+
+    def test_a_mention_older_than_the_deadline_window_cannot_block(self):
+        chatter = {"sender": OTHER, "event_id": "$chat", "body": "lunch?", "ts": self.T - 5_000}
+        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), chatter, self.older(601)]
+        self.assertEqual(self.find(msgs, lookback=600)[0]["event_id"], "$img")
+        self.assertEqual(self.find(msgs, lookback=900)[::2], (None, True))
+
+    def test_an_older_ask_without_a_timestamp_counts_as_pending(self):
+        stale = self.older(10)
+        stale.pop("ts")
+        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), stale]
+        self.assertEqual(self.find(msgs)[::2], (None, True))
+
+    def test_a_tied_image_is_still_accepted_with_an_older_ask_pending(self):
+        mine = dict(image(AGENT, ev="$mine"), in_reply_to="$ask-b", ts=self.T + 30_000)
+        self.assertEqual(self.find([mine, self.ours(), self.older(60)])[0]["event_id"], "$mine")
+
+    def test_timestamps_in_seconds_or_milliseconds_read_the_same(self):
+        sec = gen.room_agent.seconds_of
+        self.assertEqual((sec(1_790_000_000_000), sec(1_790_000_000), sec(None), sec("x")),
+                         (1_790_000_000.0, 1_790_000_000.0, None, None))
+
+
 class Fallback(Base):
     def test_past_the_primary_wait_the_fallback_is_asked_once_and_its_image_used(self):
         def script(n, asks):
