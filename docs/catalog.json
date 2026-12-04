@@ -390,7 +390,7 @@
    ],
    "status": "active",
    "canonical_for": "voice-agent test framework",
-   "last_verified": null
+   "last_verified": "2026-12-02"
   },
   "docs/workspace-config.md": {
    "title": "Workspace configuration",
