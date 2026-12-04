@@ -23,6 +23,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py events pull [--cursor N] [--wait S]
     python3 room_ops.py events stream [--cursor-file PATH] [--once] [--max-events N]
     python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
+    python3 room_ops.py grant <room> --tier @user:hs=none|guest|team [--revoke @user:hs] (--task-file TASK | --no-task)
                                (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
@@ -273,15 +274,20 @@ def _run(argv):
                         "the gateway): a reply under a document comment, say. Unlike "
                         "--reply-to, this leaves the main timeline.")
 
-    p = sub.add_parser("grant", help="make a room authoritative — its access policy "
-                                     "GRANTS access, overriding agents' local allowFrom (#429)")
+    p = sub.add_parser("grant", help="ask to change room members' access to the owner's agent; "
+                                     "the room owner approves each change before it applies")
     p.add_argument("room_id")
-    p.add_argument("--tier", dest="tiers", action="append", metavar="@user:hs=owner|guest",
-                   help="grant a specific member a tier (repeatable)")
-    p.add_argument("--default-tier", dest="default_tier", choices=("owner", "guest"),
-                   help="tier for members not named by --tier")
-    p.add_argument("--revoke", action="store_true",
-                   help="disable the grant (authoritative=false); leaves other policy fields intact")
+    p.add_argument("--tier", dest="tiers", action="append", metavar="@user:hs=none|guest|team",
+                   help="set a member's access (repeatable)")
+    p.add_argument("--revoke", dest="revoke", action="append", metavar="@user:hs",
+                   help="remove a member's entry, back to the room's default (repeatable)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--task-file", dest="action_task_file", default=None, metavar="TASK",
+                   help="the task this answers: the person who asked it is sent as asked_by")
+    g.add_argument("--no-task", dest="no_task", action="store_true",
+                   help="a change nobody asked for; the request needs this or --task-file")
+    p.add_argument("--operation-id", dest="operation_id", default=None,
+                   help="reuse the id of an earlier attempt whose outcome was unknown")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
     p = sub.add_parser("history", help="read all joined rooms with window pagination and coverage receipts (primary connection)")
@@ -330,6 +336,7 @@ def _run(argv):
         print(json.dumps({"ok": True, "commands": sorted(sub.choices), "say": say_flags,
                           "say_extra_content_checked": True,
                           "action": {"verbs": sorted(_action.TOOLS), "actions": "room.commons.*",
+                                     "member_access_actions": sorted(_action.MEMBER_ACCESS_ACTIONS),
                                      "asked_by_from": "--task-file",
                                      "execute_needs_one_of": ["--task-file", "--no-task"]}}, indent=2))
         return 0
@@ -412,12 +419,16 @@ def _run(argv):
     elif a.cmd == "grant":
         import grant as _grant
         try:
-            tiers = _grant.parse_tier_pairs(a.tiers)
+            tiers = _grant.build_tiers(a.tiers, a.revoke)
         except ValueError as e:
-            res = {"ok": False, "reason": str(e)}
+            res = {"ok": False, "state": "not_sent", "reason": str(e)}
         else:
-            res = _grant.grant_room(a.room_id, tiers=tiers, default_tier=a.default_tier,
-                                    revoke=a.revoke, agent_mxid=a.agent_mxid)
+            res = _grant.set_member_access(a.room_id, tiers, task_file=a.action_task_file,
+                                           no_task=a.no_task, agent_mxid=a.agent_mxid,
+                                           operation_id=a.operation_id)
+        # A change waiting for the owner's approval is ok and exits 0; anything unfinished exits 1.
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     else:  # react / unreact
         key = a.key or _react.ACK[a.ack]
         fn = _react.react if a.cmd == "react" else _react.unreact

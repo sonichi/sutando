@@ -1,111 +1,121 @@
 #!/usr/bin/env python3
-# DEPRECATION NOTICE: room ops is being replaced by the AG2 Space MCP; use its room Actions.
-# Kept only as the fallback when the MCP is unreachable (see SKILL.md).
-"""grant — make a room's access policy authoritative (design-response-policy-v0.2).
+"""grant — ask to change which access room members have with the owner's agent.
 
-Writes the room's `space.ag2.policy` state event so its `authoritative`/`tiers`/
-`default_tier` GRANT access — the room admits (and tiers) senders an agent's local
-`allowFrom` would drop, per governance.py `resolve_policy`/`gate_inbound`. This is
-the client half of PR #429: the governance core already honors these keys; without
-a way to set them a room can never be made authoritative from the app.
+    room_ops.py grant <room> --tier @user:hs=none|guest|team [--revoke @user:hs]
+                             (--task-file TASK | --no-task)
 
-Read-modify-write via the gateway op envelope: `op:get_state` reads the current
-`space.ag2.policy`, we merge the grant fields (preserving other keys like
-`respond`), and `op:state` writes the whole event back. Synapse power levels still
-gate the actual write, so an under-privileged caller gets a clean error.
+Reads the room's member-access policy with the `room.member_access.read` Action, then sends the
+change with `room.member_access.set`, carrying the policy's `event_id` so a change made meanwhile
+is refused instead of overwritten. Both go through `action.run`, as this session's own agent.
+
+The server holds every agent-initiated change for the room owner's approval and writes it in the
+approver's name. A held change is reported as waiting (`state: held`, exit 0): never send it
+again and never write the policy another way. A deployment without these Actions is reported as
+such; there is no other write path.
 """
 from __future__ import annotations
 
 try:
-    from _gateway import gateway, http_json
+    import action as _action
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _gateway import gateway, http_json
+    import action as _action
 
-POLICY_TYPE = "space.ag2.policy"
-VALID_TIERS = ("owner", "guest")
-
-
-def current_policy(events: "list | None") -> dict:
-    """The `space.ag2.policy` (state_key "") content from an op:get_state reply.
-
-    op:get_state returns {"events":[{type,state_key,content},...]} filtered to
-    space.ag2.*; pick the room-level policy event, {} when absent."""
-    for ev in events or []:
-        if ev.get("type") == POLICY_TYPE and str(ev.get("state_key") or "") == "":
-            c = ev.get("content")
-            return dict(c) if isinstance(c, dict) else {}
-    return {}
-
-
-def build_grant_content(current: "dict | None", *, tiers: "dict | None" = None,
-                        default_tier: "str | None" = None,
-                        authoritative: bool = True, revoke: bool = False) -> dict:
-    """Pure: the next `space.ag2.policy` content for a room grant.
-
-    Starts from `current` so non-grant fields (respond, rate, read) survive the
-    write. `revoke` disables the grant (authoritative -> False) without touching
-    the room's other policy fields; a non-authoritative room keeps the historical
-    restrict-only meaning of `tiers`."""
-    out = dict(current or {})
-    if revoke:
-        out["authoritative"] = False
-        return out
-    out["authoritative"] = bool(authoritative)
-    if tiers:
-        merged = dict(out.get("tiers") or {})
-        merged.update(tiers)
-        out["tiers"] = merged
-    if default_tier is not None:
-        out["default_tier"] = default_tier
-    return out
-
-
-def grant_room(room_id: str, *, tiers: "dict | None" = None,
-               default_tier: "str | None" = None, authoritative: bool = True,
-               revoke: bool = False, agent_mxid: "str | None" = None) -> dict:
-    """Set (or revoke) the room's authoritative grant. Read-merge-write; returns
-    a normalized result dict (never raises on a gateway/HTTP fault)."""
-    base, headers = gateway(room_id)
-    if not base:
-        return {"ok": False, "reason": "no gateway configured"}
-    read_payload = {"op": "get_state", "room_id": room_id}
-    if agent_mxid:
-        read_payload["agent_mxid"] = agent_mxid
-    try:
-        _s, got = http_json("POST", f"{base}/v1/room", headers, read_payload)
-    except Exception as e:  # noqa: BLE001 - degrade, don't raise
-        return {"ok": False, "reason": f"read current policy failed: {e}"}
-    if isinstance(got, dict) and got.get("error"):
-        return {"ok": False, "reason": got["error"]}
-    cur = current_policy((got or {}).get("events"))
-    content = build_grant_content(cur, tiers=tiers, default_tier=default_tier,
-                                  authoritative=authoritative, revoke=revoke)
-    write_payload = {"op": "state", "room_id": room_id, "type": POLICY_TYPE,
-                     "state_key": "", "content": content}
-    if agent_mxid:
-        write_payload["agent_mxid"] = agent_mxid
-    try:
-        _s, res = http_json("POST", f"{base}/v1/room", headers, write_payload)
-    except Exception as e:  # noqa: BLE001 - degrade, don't raise
-        return {"ok": False, "reason": f"policy write failed: {e}"}
-    if isinstance(res, dict) and res.get("error"):
-        return {"ok": False, "reason": res["error"], "content": content}
-    return {"ok": True, "room_id": room_id, "content": content,
-            "event_id": (res or {}).get("event_id") if isinstance(res, dict) else None}
+READ_ACTION, SET_ACTION = "room.member_access.read", "room.member_access.set"
+VALID_TIERS = ("none", "guest", "team")
+# The server's words for an Action it does not have; its NOT_FOUND code alone also means a room.
+_ABSENT_TEXT = "action is not available in this context"
+IDENTITY_NOT_WHOLE = "identity_not_whole"
 
 
 def parse_tier_pairs(pairs: "list | None") -> dict:
-    """`@user:hs=owner` strings -> {mxid: tier}. Rejects unknown tiers."""
+    """`@user:hs=team` strings -> {user id: tier}. Rejects unknown tiers."""
     out: dict = {}
     for p in pairs or []:
-        if "=" not in p:
-            raise ValueError(f"--tier expects @user:hs=owner|guest, got {p!r}")
-        who, _, tier = p.partition("=")
+        who, sep, tier = str(p).partition("=")
         who, tier = who.strip(), tier.strip()
-        if not who or tier not in VALID_TIERS:
-            raise ValueError(f"--tier tier must be one of {VALID_TIERS}, got {p!r}")
+        if not sep or not who or tier not in VALID_TIERS:
+            raise ValueError(f"--tier expects @user:hs=<{'|'.join(VALID_TIERS)}>, got {p!r}")
         out[who] = tier
+    return out
+
+
+def build_tiers(pairs: "list | None", revoke: "list | None" = None) -> dict:
+    """The `tiers` argument of the set Action: a tier per named id, None for an id to remove."""
+    tiers = parse_tier_pairs(pairs)
+    for who in revoke or []:
+        who = str(who).strip()
+        if not who:
+            raise ValueError("--revoke expects a user id (@user:hs)")
+        if who in tiers:
+            raise ValueError(f"{who} is named by both --tier and --revoke")
+        tiers[who] = None
+    if not tiers:
+        raise ValueError("name at least one member: --tier @user:hs=<tier> or --revoke @user:hs")
+    return tiers
+
+
+def _absent(res: dict) -> bool:
+    """Whether the server answered that it has no such Action (an older deployment)."""
+    return _ABSENT_TEXT in str(res.get("reason") or "").lower()
+
+
+def _ids_to_add(res: dict) -> list:
+    """The other ids of a member that an `identity_not_whole` refusal says to name too."""
+    details = res.get("details") if isinstance(res.get("details"), dict) else {}
+    members = details.get("members") if res.get("code") == IDENTITY_NOT_WHOLE else None
+    return [m for m in members if isinstance(m, str)] if isinstance(members, list) else []
+
+
+def _failure(res: dict, step: str, out: dict) -> dict:
+    if _absent(res):
+        out.update(state="unavailable",
+                   reason=f"this deployment does not have the member-access Action yet ({step}); "
+                          "nothing was changed, and there is no other way to make this change from here")
+        if res.get("reason"):
+            out["platform_reason"] = res["reason"]
+        return out
+    out.update(state=res.get("state") or "failed", reason=res.get("reason") or "the server did not complete it")
+    for key in ("code", "details", "suggested_action", "operation_id"):
+        if res.get(key):
+            out[key] = res[key]
+    add = _ids_to_add(res)
+    if add:
+        out["add_ids"] = add
+    return out
+
+
+def set_member_access(room_id: str, tiers: dict, *, task_file=None, no_task: bool = False,
+                      agent_mxid: "str | None" = None, operation_id: "str | None" = None,
+                      run=None, **kw) -> dict:
+    """Read the policy, then ask for `tiers` on top of it. Returns {ok, state, ...}: `done`,
+    `held` (ok, waiting for the room owner's approval), `unavailable`, or the server's refusal."""
+    run = run or _action.run
+    out = {"ok": False, "state": "not_sent", "room_id": room_id, "tiers": tiers}
+    if (task_file is None) != bool(no_task):
+        out["reason"] = ("name who the change is for: --task-file <the task it answers>, or --no-task "
+                         "for a change nobody asked for (never both); nothing was sent")
+        return out
+    got = run("read", room_id, READ_ACTION, {}, agent_mxid=agent_mxid, **kw)
+    if not got.get("ok"):
+        return _failure(got, READ_ACTION, out)
+    policy = got.get("result") if isinstance(got.get("result"), dict) else {}
+    event_id = policy.get("event_id") or None
+    res = run("execute", room_id, SET_ACTION, {"expected_event_id": event_id, "tiers": tiers},
+              task_file=task_file, no_task=no_task, agent_mxid=agent_mxid, operation_id=operation_id, **kw)
+    for key in ("acting_as", "asked_by", "operation_id"):
+        if res.get(key):
+            out[key] = res[key]
+    if res.get("ok"):
+        out.update(ok=True, state="done", result=res.get("result"))
+    elif res.get("state") == "held":
+        out.update(ok=True, state="held", applied=False, waiting_for="owner_approval",
+                   reason="waiting for the room owner's approval; it applies once approved. "
+                          "Do NOT send it again and do not make the change another way")
+        if res.get("approval_id"):
+            out["approval_id"] = res["approval_id"]
+    else:
+        _failure(res, SET_ACTION, out)
     return out

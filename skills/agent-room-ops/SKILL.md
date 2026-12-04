@@ -32,6 +32,7 @@ The normative op→Action map is the backend contract
 | `fetch` | `room.action.execute` | `room.media.link` (an expiring viewer link, not a local file) |
 | `events emit` | `room.action.execute` | `room.event.send` |
 | state read / write | `room.action.read` / `room.action.execute` | `room.state.read` / `room.state.write` |
+| `grant` (members' access) | `room.action.read`, then `room.action.execute` | `room.member_access.read`, then `room.member_access.set` |
 
 **Gotchas**
 - **Mutations need an `operation_id`.** What to do on `ACTION_OUTCOME_UNKNOWN`
@@ -54,8 +55,7 @@ The normative op→Action map is the backend contract
 - The MCP is not connected or unreachable, or an Action returns a server error.
 - `events subscribe` / `unsubscribe` / `list` / `pull` / `stream`: MCP event
   resources and notifications are not shipped yet.
-- `fetch` when you need the bytes on local disk, and `grant`, which has no
-  confirmed Action.
+- `fetch` when you need the bytes on local disk.
 - `join` has no MCP Action by design: agents do not self-join.
 
 Everything below documents the `room_ops.py` fallback.
@@ -82,7 +82,7 @@ does the privileged Matrix ops + authoritative membership enforcement.
 | `react <room> <event>` | add an `m.reaction` (ack) | discord `add_reaction` (👀/✅) |
 | `unreact <room> <event>` | remove the agent's reaction | discord remove-on-reply |
 | `join <room>` | accept the agent's own pending invite | discord guild-join on invite |
-| `action describe\|read\|execute <room> room.commons.<x>` | run one Room Commons Action as this session's own agent, when no s.space MCP tool is at hand | — |
+| `action describe\|read\|execute <room> room.commons.<x>` | run one Room Commons Action as this session's own agent, when no s.space MCP tool is at hand (also sends `room.member_access.read` / `room.member_access.set`, which `grant` wraps) | — |
 
 On an install connected to several servers, a verb that names a room acts through the connection
 serving that room's server. `rooms`, `history`, `agents`, `resolve` and `events list|pull|stream`
@@ -168,7 +168,7 @@ python3 skills/agent-room-ops/room_ops.py say '!room:hs' 'yes, final' --thread-r
 #   rel_type m.thread relation from the id, so the post leaves the main timeline and
 #   shows under the root — how a reply under a document comment is made. Same id check.
 python3 skills/agent-room-ops/room_ops.py join   '!room:hs' --agent '@a:hs'
-python3 skills/agent-room-ops/room_ops.py grant '!room:hs' --tier '@u:hs=owner' --default-tier guest --agent '@a:hs'
+python3 skills/agent-room-ops/room_ops.py grant '!room:hs' --tier '@u:hs=team' --revoke '@v:hs' --task-file <task> --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py events emit '!room:hs' --type space.ag2.app.card --content '{"k":1}' --agent '@a:hs'
 #   -> one typed space.ag2.* TIMELINE event sent AS this agent. Same
 #   confirmed/unconfirmed receipt as `say`. Which type namespaces are accepted is the
@@ -176,14 +176,24 @@ python3 skills/agent-room-ops/room_ops.py events emit '!room:hs' --type space.ag
 #   Timeline needs no power-level grant; `op:state` (roomtype/widget) does.
 ```
 
-`grant` makes a room **authoritative** (design-response-policy-v0.2 / #429): it writes
-the room's `space.ag2.policy` state event so its `authoritative`/`tiers`/`default_tier`
-GRANT access — the room admits (and tiers) a sender an agent's local `allowFrom` would
-drop, so you set room permissions once instead of editing every agent's allowlist. It is
-read-modify-write (preserves other policy fields like `respond`); `--revoke` turns the
-grant off. Synapse power levels still gate the write, so an under-privileged caller gets a
-clean error. Governance honors these keys in `resolve_policy`/`gate_inbound`; this verb is
-the client that sets them.
+`grant` asks to change which access room members have with the owner's agent. It reads the
+room's member-access policy (`room.member_access.read`) and sends the change
+(`room.member_access.set`) with the policy's `event_id`: `--tier <user id>=none|guest|team`
+sets a member, `--revoke <user id>` removes their entry. Like an Action `execute`, it names who
+asked with `--task-file`, or `--no-task`. It never writes the room's policy state itself.
+
+- **Held is not a failure.** Every change an agent asks for waits for the room owner's approval
+  and is written in the approver's name. The output is `ok: true`, `state: "held"`,
+  `applied: false` (exit 0). Tell the owner it is waiting for approval; do not run it again and
+  do not make the change another way.
+- **A refusal** (exit 1) carries the server's `code` and `reason`, with `details`, and `add_ids`
+  when other ids of the same person must be named in the same call. The server refuses your own
+  and your owner's ids, a room whose policy only limits access, and a policy that changed since
+  the read (run it again).
+- **`state: "unavailable"`** (exit 1) means this deployment does not have the member-access
+  Actions yet. Say so; there is no other path.
+- Whether the room's policy grants access at all, and its default for unnamed members, are the
+  room owner's settings; this verb does not change them.
 
 `join` accepts the agent's **own** pending invite (owner-directed self-accept —
 the counterpart to the box-side invite-supervision auto-join, which only fires
