@@ -9,10 +9,15 @@ description: "Generate an image from a prompt by asking the owner's image-capabl
 stdout. Never run `pip` for this skill. It has two backends:
 
 - **room (default).** The ask is posted in `IMAGE_WRITER_ROOM` with `IMAGE_WRITER_AGENT`'s mxid in
-  the body (that is what triggers it), asking it to reply to that message. The script polls the
-  room for that agent's image post: same sender, a reply to or in the thread of this request's own
-  ask (any of its asks once fallbacks are asked), and an image event. An image tied to no ask, or to
-  another request's ask, never counts, so concurrent requests to one agent stay apart. It downloads the image
+  the body (that is what triggers it), asking it to answer as a reply to that message. The script
+  polls the room for that agent's image event. An image that replies to or is threaded on this
+  request's own ask (any of its asks once fallbacks are asked) always counts. Agents often upload
+  the image standalone and then reply to the ask in text; such an untied image counts only when it
+  is unambiguous: no other message mentioning that agent (from anyone) sits between this ask and
+  the image, or the agent's next message replies to this ask and no other ask to it is still
+  unanswered. An image tied to another request's ask never counts. While a concurrent ask to the
+  same agent is open, an untied image is not taken; if no tied one arrives by the deadline the
+  result is `no_image`, saying so. It downloads the image
   through `agent-room-ops` (`room_ops.py fetch`, as this agent) and saves it under `results/media`.
   If no image arrives within `IMAGE_PRIMARY_WAIT_S`, the next agent in `IMAGE_FALLBACK_AGENT` (a
   comma-separated, ordered list) is asked, once each, each with the same wait. A late image from any

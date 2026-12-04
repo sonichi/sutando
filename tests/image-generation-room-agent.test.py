@@ -166,8 +166,7 @@ class Default(Base):
     def test_only_the_asked_agents_image_answering_the_ask_counts(self):
         def script(n, asks):
             stale = image(AGENT, ev="$old")  # older than the ask: not an answer
-            unlinked = image(AGENT, ev="$loose")  # newer than the ask but tied to nothing: not an answer
-            noise = [unlinked, image(OTHER, ev="$x", thread="$ask1"), text(AGENT, "on it, drawing now", thread="$ask1"),
+            noise = [image(OTHER, ev="$x", thread="$ask1"), text(AGENT, "on it, drawing now", thread="$ask1"),
                      {"sender": AGENT, "event_id": "$f", "body": "notes.pdf", "media_ref": "mxc://e/f",
                       "msgtype": "m.file", "mimetype": "application/pdf"}]
             if n < 3:
@@ -177,7 +176,7 @@ class Default(Base):
         room = FakeRoom(script, self.ws)
         rc, line = self.run_main(room)
         self.assertEqual(rc, 0)
-        self.assertEqual(room.reads, 3, "an unlinked image, an older one, another sender's, a progress note and a pdf were skipped")
+        self.assertEqual(room.reads, 3, "an older image, another sender's, a progress note and a pdf were skipped")
         self.assertIn("reply to this message", room.bodies[0])
         self.assertEqual(len(room.bodies), 1)
 
@@ -190,9 +189,9 @@ class ConcurrentRequests(Base):
         mine = dict(image(AGENT, ev="$mine"), thread_root="$ask1")
         asks = {"$ask1": AGENT}
         # Newest first: the other request's image is newer than this ask, and must be ignored.
-        got, _ = gen.room_agent.find_image([other, ask_msg("$ask1", AGENT)], asks)
+        got, _, _ = gen.room_agent.find_image([other, ask_msg("$ask1", AGENT)], asks)
         self.assertIsNone(got)
-        got, _ = gen.room_agent.find_image([other, mine, ask_msg("$ask1", AGENT)], asks)
+        got, _, _ = gen.room_agent.find_image([other, mine, ask_msg("$ask1", AGENT)], asks)
         self.assertEqual(got["event_id"], "$mine")
 
     def test_two_requests_in_flight_each_get_their_own_file(self):
@@ -240,6 +239,55 @@ class ConcurrentRequests(Base):
         self.assertEqual(results["two"][0]["event_id"], "$img-2")
         self.assertEqual(RA.download(results["one"][0], ROOM, runner=runner, room_ops="/x"), PNG)
         self.assertEqual(RA.download(results["two"][0], ROOM, runner=runner, room_ops="/x"), JPEG)
+
+
+class UntiedImages(Base):
+    """Agents often upload the image standalone and then reply to the ask in text."""
+
+    FA = staticmethod(lambda msgs, asks: gen.room_agent.find_image(msgs, asks))
+
+    def test_the_exact_live_shape_is_accepted(self):
+        # ask, then a standalone m.image, then ~12 s later a text reply to the ask (newest first)
+        msgs = [dict(text(AGENT, "Here's the image you asked for.", ev="$t"), in_reply_to="$ask1"),
+                image(AGENT, ev="$img"), ask_msg("$ask1", AGENT)]
+        got, _, unsure = self.FA(msgs, {"$ask1": AGENT})
+        self.assertEqual((got["event_id"], unsure), ("$img", False))
+        room = FakeRoom(lambda n, asks: msgs, self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["model"]), (0, f"room-agent:{AGENT}"))
+
+    def test_a_standalone_image_with_no_competing_ask_is_accepted_before_any_text(self):
+        got, _, _ = self.FA([image(AGENT, ev="$img"), ask_msg("$ask1", AGENT)], {"$ask1": AGENT})
+        self.assertEqual(got["event_id"], "$img")
+
+    def test_a_standalone_image_while_a_second_ask_is_open_is_rejected(self):
+        other_ask = {"sender": OTHER, "event_id": "$ask-other", "body": f"{AGENT} draw me a boat"}
+        msgs = [image(AGENT, ev="$img"), other_ask, ask_msg("$ask1", AGENT)]
+        got, _, unsure = self.FA(msgs, {"$ask1": AGENT})
+        self.assertEqual((got, unsure), (None, True))
+        # Even a text reply to this ask does not settle it while the other ask is still open.
+        reply = dict(text(AGENT, "here you go", ev="$t"), in_reply_to="$ask1")
+        got, _, unsure = self.FA([reply] + msgs, {"$ask1": AGENT})
+        self.assertEqual((got, unsure), (None, True))
+        room = FakeRoom(lambda n, asks: msgs, self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
+        self.assertEqual((rc, line["error"]), (1, "no_image"))
+        self.assertIn("another request to the same agent was open", line["message"])
+        self.assertNotIn("fetch", room.verbs())
+
+    def test_a_standalone_image_plus_a_reply_is_accepted_once_the_other_ask_is_answered(self):
+        other_ask = {"sender": OTHER, "event_id": "$ask-other", "body": f"{AGENT} draw me a boat"}
+        answered = dict(image(AGENT, ev="$boat"), in_reply_to="$ask-other")
+        reply = dict(text(AGENT, "here you go", ev="$t"), in_reply_to="$ask1")
+        msgs = [reply, image(AGENT, ev="$img"), answered, other_ask, ask_msg("$ask1", AGENT)]
+        got, _, unsure = self.FA(msgs, {"$ask1": AGENT})
+        self.assertEqual((got["event_id"], unsure), ("$img", False))
+
+    def test_a_tied_image_still_wins_while_another_ask_is_open(self):
+        other_ask = {"sender": OTHER, "event_id": "$ask-other", "body": f"{AGENT} draw me a boat"}
+        mine = dict(image(AGENT, ev="$mine"), thread_root="$ask1")
+        got, _, _ = self.FA([mine, image(AGENT, ev="$loose"), other_ask, ask_msg("$ask1", AGENT)], {"$ask1": AGENT})
+        self.assertEqual(got["event_id"], "$mine")
 
 
 class Fallback(Base):
