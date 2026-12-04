@@ -92,7 +92,8 @@ def links(m: dict) -> set:
 
 def find_image(messages: list, asks: dict, code: str = "") -> tuple:
     """(image, latest text reply, untied image seen) from a newest-first read; `asks` is {event id: mxid}.
-    An image counts when it replies to or threads on one of the asks, or its caption carries `code`."""
+    An image counts when it replies to or threads on one of the asks, or, having no relation at all,
+    its caption carries `code`; an image related to some other message never counts by code."""
     text, untied = None, False
     agents = set(asks.values())
     for i in reversed(range(len(messages))):
@@ -101,7 +102,7 @@ def find_image(messages: list, asks: dict, code: str = "") -> tuple:
             continue
         tied = bool(links(m) & {ev for ev, who in asks.items() if who == m.get("sender")})
         if is_image(m):
-            if tied or carries_code(m, code):
+            if tied or (not links(m) and carries_code(m, code)):
                 return m, text, untied
             untied = untied or not links(m)
         elif tied and isinstance(m.get("body"), str) and m["body"].strip():

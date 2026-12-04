@@ -12,8 +12,9 @@ stdout. Never run `pip` for this skill. It has two backends:
   the body (that is what triggers it) and a fresh random request code (`img-xxxxxx`). The agent is
   asked to post the image either as a reply to that message or with the exact code in the image's
   caption. An image from the asked agent counts only if it replies to or is threaded on one of this
-  request's asks (any of its asks once fallbacks are asked), or its own caption carries this
-  request's code. Nothing else is accepted: a standalone image without the code is not taken even
+  request's asks (any of its asks once fallbacks are asked), or it has no reply or thread
+  relation at all and its own caption carries this request's code. An image related to another
+  message is never taken by its code. Nothing else is accepted: a standalone image without the code is not taken even
   if the agent later replies in text, and a concurrent or late request to the same agent cannot
   match, since its code differs. When only such untied images arrive, the result is `no_image`
   saying so. It downloads the image

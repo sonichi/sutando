@@ -299,6 +299,18 @@ class RequestCode(Base):
             self.assertIsNone(got, body)
         self.assertIsNone(self.FIND([self.coded("$i", "img-abc234")], {"$ask1": AGENT}, "")[0], "no code, no match")
 
+    def test_an_image_related_to_another_ask_is_rejected_even_with_our_code(self):
+        for rel in ("in_reply_to", "thread_root"):
+            other = dict(self.coded("$img", "img-abc234"), **{rel: "$ask-other"})
+            got, _, _ = self.FIND([other, ask_msg("$ask1", AGENT)], {"$ask1": AGENT}, "img-abc234")
+            self.assertIsNone(got, rel)
+
+    def test_an_unrelated_image_with_our_code_is_accepted(self):
+        loose = self.coded("$img", "img-abc234")
+        self.assertFalse(gen.room_agent.links(loose))
+        got, _, _ = self.FIND([loose, ask_msg("$ask1", AGENT)], {"$ask1": AGENT}, "img-abc234")
+        self.assertEqual(got["event_id"], "$img")
+
     def test_a_tied_image_is_accepted_without_a_code(self):
         tied = dict(image(AGENT, ev="$img"), thread_root="$ask1")
         self.assertEqual(self.FIND([tied], {"$ask1": AGENT}, "img-abc234")[0]["event_id"], "$img")
