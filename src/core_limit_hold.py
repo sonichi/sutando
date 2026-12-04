@@ -460,7 +460,24 @@ def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
 
 
 def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
-    return qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+    """The model a launch in `config_dir` passes: in the core's folder the core's own pick (core_model_pick,
+    its --model), else what the folder resolves; a worker's own folder is its own."""
+    import core_model_pick
+    pick = core_model_pick.get(workspace) if _is_core_folder(config_dir) else ""
+    return pick or qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+
+
+def _core_folder() -> Optional[str]:
+    try:
+        from sutando_config import resolve_claude_sutando_config_dir
+        return str(resolve_claude_sutando_config_dir())
+    except Exception:  # noqa: BLE001 - unresolved: only the launcher's own export says
+        return os.environ.get("CLAUDE_CONFIG_DIR") or None
+
+
+def _is_core_folder(config_dir: Optional[str]) -> bool:
+    core = _core_folder()
+    return config_dir is None or (core is not None and os.path.realpath(config_dir) == os.path.realpath(core))
 
 
 # The account the running core was launched with, recorded when the gate lets it launch: a limit its
@@ -526,6 +543,38 @@ def seat_launch_run(workspace: Path, seat: str, run: str) -> tuple:
     model = record.get("model")
     model = model if isinstance(model, str) and 0 < len(model) <= 64 else None
     return _record_account(record), _record_folder(record, seat), model
+
+
+def seat_launch_at(workspace: Path, seat: str, run: str) -> Optional[float]:
+    """When worker `seat`'s run `run` was launched, as its launch record says; None for another run's or none."""
+    record = _launch_record(workspace, seat)
+    at = record.get("at")
+    if not run or record.get("run") != run or not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    return float(at)
+
+
+def worker_model_in_use(workspace: Path, worker: str) -> tuple:
+    """(model, source, ts) pool worker `worker` runs now: its last accepted switch (the model-switch
+    record under state/workers/<id>/) when newer than its current run's launch, else the model that run
+    was launched on; (None, None, None) when neither says."""
+    import calendar
+    import quota_status
+    run = quota_status.worker_run(Path(workspace), worker) or {}
+    seat, rid = str(run.get("seat") or ""), str(run.get("id") or "")
+    if not seat or not rid:
+        return None, None, None
+    launched = seat_launch_at(workspace, seat, rid)
+    try:
+        rec = json.loads((Path(workspace) / "state" / "workers" / worker / "model-switch.json").read_text(encoding="utf-8"))
+        at = float(calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ")))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        rec, at = {}, None
+    if rec.get("accepted") and isinstance(rec.get("model"), str) and at is not None \
+            and launched is not None and at >= launched:
+        return rec["model"], "model-switch.json", rec.get("ts")
+    model = seat_launch_run(workspace, seat, rid)[2]
+    return model, ("launch" if model else None), None
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,

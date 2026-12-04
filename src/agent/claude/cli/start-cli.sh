@@ -191,8 +191,13 @@ resolve_claude_cwd_args
 resolve_claude_config_dir_and_seed
 apply_skill_session_config
 
-# NO --model flag: the core inherits the user's global model, so 1M stays the
-# default. An ambient env pin is indistinguishable from a deliberate choice.
+# The core starts on its own pick (src/core_model_pick.py), never an ambient env pin: the folder's
+# default is also the last /model of any worker in it. Nothing kept: no flag, the folder's default.
+CORE_PICK=""; _pick_re='^[A-Za-z0-9][][A-Za-z0-9._-]{0,79}$'
+if _pick_ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" && [ -f "$_pick_ws/state/core-model" ]; then
+  IFS= read -r CORE_PICK < "$_pick_ws/state/core-model" || true
+fi
+[[ "$CORE_PICK" =~ $_pick_re ]] && SESSION_ARGS+=(--model "$CORE_PICK")
 resolve_claude_settings_args
 apply_claude_obs_metering
 
