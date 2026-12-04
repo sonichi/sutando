@@ -470,16 +470,18 @@ LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
                           seat: Optional[str] = None, config_dir: Optional[str] = None,
-                          run: Optional[str] = None) -> None:
+                          run: Optional[str] = None, model: Optional[str] = None) -> None:
     """Keep the account the core (or worker `seat`) is being launched with. Never raises.
     Rewritten at every launch, so an account that cannot be read never leaves the last run's in
     place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
-    the worker run (incarnation id) it was written for (`run`)."""
+    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
         if run:
             record["run"] = str(run)
+        if isinstance(model, str) and model.strip():
+            record["model"] = model.strip()
     try:
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
@@ -513,6 +515,17 @@ def seat_launch(workspace: Path, seat: str, run: str) -> tuple:
     if not run or record.get("run") != run:
         return None, None
     return _record_account(record), _record_folder(record, seat)
+
+
+def seat_launch_run(workspace: Path, seat: str, run: str) -> tuple:
+    """(account, folder, model) worker `seat`'s launch record names, from one read, only when it was
+    written for worker run `run`; (None, None, None) otherwise. `model` is None when unrecorded."""
+    record = _launch_record(workspace, seat)
+    if not run or record.get("run") != run:
+        return None, None, None
+    model = record.get("model")
+    model = model if isinstance(model, str) and 0 < len(model) <= 64 else None
+    return _record_account(record), _record_folder(record, seat), model
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,
@@ -1071,13 +1084,168 @@ def session_seat(env=None) -> tuple:
     return False, None
 
 
+# After its folder signs in to another account a session is HELD on its launch account (a stored
+# sign-in file), else PENDING, then LIKELY on the folder's once two requests have finished since.
+HELD, PENDING, LIKELY = "held", "pending", "likely"
+SIGNIN_USE_FILE = "session-signin-use.json"
+# A reading of the account just left may still arrive this long after the move (a request sent before it).
+MOVE_SETTLE_S = 15 * 60.0
+# Two readings of one window may give its reset this far apart; another account's is hours away.
+RESET_SLACK_S = 60.0
+
+
+def requests_from_statusline(status) -> Optional[float]:
+    """Claude Code's running total of time spent in API requests (ms), which only a finished request
+    raises; None when the status line input carries none."""
+    cost = status.get("cost") if isinstance(status, dict) else None
+    spent = cost.get("total_api_duration_ms") if isinstance(cost, dict) else None
+    return float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) else None
+
+
+def resets_from_statusline(status) -> dict:
+    """{window: resets_at} for each usage window the status line input reports: numbers that belong
+    to one account, so a different one is another account's reading. {} when it carries none."""
+    limits = status.get("rate_limits") if isinstance(status, dict) else None
+    out = {}
+    for name, win in (limits.items() if isinstance(limits, dict) else ()):
+        reset = win.get("resets_at") if isinstance(win, dict) else None
+        if isinstance(reset, (int, float)) and not isinstance(reset, bool):
+            out[str(name)] = float(reset)
+    return out
+
+
+def _seen_use(workspace: Path, seat: Optional[str], record: dict) -> dict:
+    """What observe_session_use kept for this launch, {} when nothing."""
+    try:
+        seen = json.loads(status_read_path(_seat_file(SIGNIN_USE_FILE, seat),
+                                           Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    same = isinstance(seen, dict) and seen.get("launched_at") == record.get("at") and isinstance(seen.get("on"), str)
+    return seen if same and seen["on"] else {}
+
+
+def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
+    """(on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it makes
+    its requests on, the one its folder is signed in to, and how they differ (None: they do not, or
+    unread). `on` is the launch account until a reading proved a move (observe_session_use)."""
+    record = _launch_record(workspace, seat)
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    now_on = account_fingerprint(folder) if launched and folder else None
+    if not now_on:
+        return launched, None, None
+    if stored_signin(folder):
+        return launched, now_on, HELD if now_on != launched else None
+    seen = _seen_use(workspace, seat, record)
+    on = seen.get("on") or launched
+    if on == now_on:
+        return on, now_on, None
+    likely = seen.get("to") == now_on and int(seen.get("grown") or 0) >= 2
+    return on, now_on, LIKELY if likely else PENDING
+
+
+def _still_open(left, now: float) -> dict:
+    """The kept window resets that have not passed: only those tell two accounts' readings apart."""
+    return {k: v for k, v in left.items() if isinstance(v, (int, float)) and v > now} if isinstance(left, dict) else {}
+
+
+def _other_windows(left: dict, resets: dict) -> Optional[bool]:
+    """Whether a reading's `resets` are another account's than the kept windows' (`left`): True when a
+    window both report differs by more than RESET_SLACK_S, False when none does, None when they share
+    no window. A window either side lacks says nothing."""
+    apart = [abs(resets[k] - v) > RESET_SLACK_S for k, v in left.items() if k in resets]
+    return any(apart) if apart else None
+
+
+def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
+    """Called with each status line input of the session `env` describes, whose folder holds no stored
+    sign-in file. While it is on its folder's account the usage windows' resets it reports are kept as
+    that account's. Each switch of the folder's sign-in (observe_switch) starts over from them (from
+    the first reading after it when none is kept): only a reading whose still-open window resets
+    differ proves the session is on the folder's account. Finished requests alone (the request total
+    grew twice) only make it LIKELY. Never raises."""
+    try:
+        known, seat = session_seat(env)
+        record = _launch_record(workspace, seat) if known else {}
+        launched, folder = _record_account(record), _record_folder(record, seat)
+        if not launched or not folder or stored_signin(folder):
+            return
+        now = time.time() if now is None else now
+        switch = observe_session_switch(workspace, seat, now)
+        if not switch:
+            return
+        spent, resets = requests_from_statusline(status), resets_from_statusline(status)
+        seen = _seen_use(workspace, seat, record)
+        new, kept = dict(seen), seen.get("requests_ms")
+        if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
+            # The account being left: still the one an unproved switch was leaving, else its own readings.
+            was = seen.get("left") if seen and seen["on"] != seen.get("to") else seen.get("own")
+            new, kept = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
+                         "to": switch["account"], "requests_ms": spent, "grown": 0, "left": _still_open(was, now),
+                         "own": seen.get("own") or {}}, spent
+        left = _still_open(new.get("left"), now)
+        if new["on"] == new["to"]:
+            if resets and _other_windows(left, resets) is not False:
+                new["own"] = resets
+        else:
+            if spent is not None and spent != kept:
+                # A smaller total is a new conversation's: counted from there, never as a request.
+                new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
+            if not left:
+                new["left"] = resets
+            elif _other_windows(left, resets):
+                new.update(on=new["to"], moved_at=now, left=left, own=resets)
+        if new != seen:
+            write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _just_moved(workspace: Path, env, now: float) -> dict:
+    """What is kept for the session `env` describes when its move was proved within MOVE_SETTLE_S, else {}."""
+    known, seat = session_seat(env)
+    seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
+    at = seen.get("moved_at")
+    settled = seen.get("on") != seen.get("to") or not isinstance(at, (int, float)) or not 0 <= now - at <= MOVE_SETTLE_S
+    return {} if settled else seen
+
+
+def just_moved(workspace: Path, env=None, now: Optional[float] = None) -> bool:
+    """Whether the session `env` describes was proved on its folder's new account within MOVE_SETTLE_S:
+    a failure it reports now may answer a request sent on the account it left. Never raises."""
+    try:
+        return bool(_just_moved(workspace, env, time.time() if now is None else now))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
+    """Whether `status` still shows the usage windows of the account the session `env` describes
+    moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        left = _still_open(_just_moved(workspace, env, now).get("left"), now)
+        return _other_windows(left, resets_from_statusline(status)) is False
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the running core (or worker `seat`) makes its requests on: the one it was launched
+    with (running_account) until a reading proved it moved to its folder's. Digests only."""
+    launched = running_account(workspace, seat)
+    return _signin_use(workspace, seat)[0] or launched
+
+
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
-    """(launched, now_on) when the session `env` describes (session_seat) was launched on one account
-    and its folder is signed in to another now; else None. Anything unread is None. Digests only."""
+    """(on, now_on, HELD|PENDING|LIKELY) when the session `env` describes (session_seat) makes its
+    requests on one account and its folder is signed in to another; None once a reading proved it
+    moved there, and for anything unread. Digests only."""
     known, seat = session_seat(env)
     if not known:
         return None
-    return _account_change(workspace, seat)
+    use = _signin_use(workspace, seat)
+    return use if use[2] else None
 
 
 def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],

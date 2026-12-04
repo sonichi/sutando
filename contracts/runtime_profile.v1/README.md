@@ -7,6 +7,14 @@ neither is known; served only to the agent's owner). A heartbeat carries it as
 `runtime_profile` when its `capabilities` list `runtime_profile.v1`;
 `schema.json` describes that block.
 
+A pool worker's own agent sends its own block: its model, no switch options,
+and the plan and `identity` of the Claude folder it signs in from. A worker on
+the core's folder adds `shared_with_core: true`: its plan, identity and usage
+(its `health.quota`) are the core's, and a client says so. A shared worker
+started before its launch model was recorded sends `model: null` (a client
+shows the model as not reported). A block without the
+key reads exactly as before.
+
 The block carries no usage and no limit state. The heartbeat's `health.quota`
 (`quota_status.v1`, `contracts/quota_status.v1/`) is the one source of both.
 

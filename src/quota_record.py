@@ -12,7 +12,8 @@ Per account: each write is keyed by the writing session's login (`claude_account
 top level is the core's account only, so readers see the core's numbers; every account's
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
-A session still on its launch account after its folder signs in to another files under the launch account.
+A session still on its launch account after its folder signs in to another files under the launch account;
+one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
 """
@@ -329,39 +330,61 @@ def route(prev: Any, key: str, is_core: bool, build, bound: bool = True,
     return out
 
 
-def _who(workspace, config_dir: Optional[str], core_dir: Optional[str]) -> tuple:
+def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: Optional[tuple]) -> tuple:
     """(key, is the core's account, is an identified account, its readable identity) for the
-    writing session."""
+    writing session, whose folder's account `change` (_account_change) was read once."""
     from claude_account import account_key, core_config_dir, identity_for, is_identified, same_login
     config_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
     core_dir = core_dir if core_dir is not None else core_config_dir()
     key = account_key(config_dir)
-    launched = _launch_account(workspace, key)
+    launched = change[0] if change and change[1] == key else None
     if launched:  # still on its launch account: never the folder's new sign-in, nor its name
         key, bound, identity = launched, True, None
     else:
         bound = is_identified(key)
         identity = identity_for(config_dir, key) if bound else None
-    running = _core_running(workspace)  # the core keeps its launch account until it restarts
+    running = _core_running(workspace)  # its launch account, until it restarts or moves in place
     is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
     return key, is_core, bound, identity
 
 
-def _launch_account(workspace, key: str) -> Optional[str]:
-    """The account this session was launched on, when its folder (`key`) has signed in to another
-    since; else None, unread included. Digests only."""
+def _account_change(workspace) -> Optional[tuple]:
+    """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
+    than the one the session is known to use; else None, unread included. Digests only."""
     try:
         from core_limit_hold import session_account_change
-        change = session_account_change(Path(workspace))
+        return session_account_change(Path(workspace))
     except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
         return None
-    return change[0] if change and change[1] == key else None
+
+
+def _between_accounts(change: Optional[tuple]) -> bool:
+    """Whether this session takes its folder's new sign-in from its next request and no reading has
+    proved it there yet: what it reports cannot be filed under either account for certain."""
+    from core_limit_hold import HELD
+    return bool(change) and change[2] != HELD
+
+
+def _of_account_left(workspace, status: Any, now: Optional[float]) -> bool:
+    try:
+        from core_limit_hold import reading_of_account_left
+        return reading_of_account_left(Path(workspace), status, now=now)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _just_moved(workspace, now: float) -> bool:
+    try:
+        from core_limit_hold import just_moved
+        return just_moved(Path(workspace), now=now)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _core_running(workspace) -> Optional[str]:
     try:
-        from core_limit_hold import running_account
-        return running_account(Path(workspace))
+        from core_limit_hold import account_in_use
+        return account_in_use(Path(workspace))
     except Exception:  # noqa: BLE001
         return None
 
@@ -370,10 +393,13 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
     """Record one status line observation under the session's account; True when written.
     `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's."""
-    if windows_from_statusline(status) is None:
+    change = _account_change(workspace)
+    if windows_from_statusline(status) is None or _between_accounts(change):
+        return False
+    if _of_account_left(workspace, status, now):  # a late answer to a request sent before the move
         return False
     seen = observed_at(status, now)
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
         prev, key, is_core,
         lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
@@ -381,8 +407,12 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written."""
+    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
+    while the session is between accounts, nor just after its move: the request may be the old account's."""
     at = time.time() if now is None else now
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir)
+    change = _account_change(workspace)
+    if _between_accounts(change) or _just_moved(workspace, at):
+        return False
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)

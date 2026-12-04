@@ -393,9 +393,9 @@ with tempfile.TemporaryDirectory() as td:
             (m._reserve_dir() / f"{ref['id']}.json").unlink()
             t = Txn("task-rec")
             same = m._same_held_copy(t, {"run": run, "lease": lease, "reserve": ref}, lease, saved_task, NEW_OWNER)
-            stored = recorded_owner("task-rec", ref, run, lease)
-            check(not same or stored == OWNER,
-                  f"g) a lost copy is never rebuilt with a later owner ({same}, {stored!r})")
+            now_ref = (t.puts[-1].get("pending_serve") or {}).get("reserve") if t.puts else ref
+            stored = recorded_owner("task-rec", now_ref, run, lease)
+            check(stored != NEW_OWNER, f"g) a lost copy is never rebuilt with a later owner ({same}, {stored!r})")
             # R3: the stored owner is altered on disk: never read as the new owner
             run, lease = "task-rec.run-3", "lease-r3"
             ref = m._save_reserve("task-rec", run, lease, saved_task, intake_owner=OWNER)
@@ -440,6 +440,7 @@ with tempfile.TemporaryDirectory() as td:
             env_path = m._reserve_dir() / f"{ref['id']}.json"
             env = json.loads(env_path.read_text())
             env["format"] = 2  # as the writer before owner-aware envelopes wrote it, owner-looking field kept
+            env.pop("owner_verified", None)
             env_path.write_text(json.dumps(env, sort_keys=True))
             stored = recorded_owner("task-legacy-v2", ref, run, lease)
             check(stored == "", f"h) an envelope from before owner-aware saving reads as unknown ({stored!r})")
@@ -452,6 +453,119 @@ with tempfile.TemporaryDirectory() as td:
             got = guard_queued(run, path)
             check(not sent and not creates and "held" in (got[1] or ""),
                   f"h) and that generation is held, nothing sent or bound ({sent}, {got})")
+
+            # --- (i) a held serve whose saved copy is lost or damaged is acknowledged on redelivery, never
+            # stranded: rebuilt only when it reproduces its reference exactly, else rebuilt with no owner
+            def legacy_save(wire, run, lease):
+                """A copy as the writer before owner-aware saving made it: format 2, no owner."""
+                ref = m._save_reserve(wire, run, lease, saved_task)
+                env_path = m._reserve_dir() / f"{ref['id']}.json"
+                env = json.loads(env_path.read_text())
+                env.pop("owner_verified", None)
+                env["format"] = 2
+                env_path.write_text(json.dumps(env, sort_keys=True))
+                return ref, env_path
+
+            # T1: a pre-upgrade copy is lost; the serve is delivered again while the owner verifies fine
+            run, lease = "task-lost-legacy.run-1", "lease-t1"
+            ref, env_path = legacy_save("task-lost-legacy", run, lease)
+            env_path.unlink()
+            t = Txn("task-lost-legacy")
+            first = m._same_held_copy(t, {"run": run, "lease": lease, "reserve": ref}, lease, saved_task, OWNER)
+            again = m._same_held_copy(t, {"run": run, "lease": lease, "reserve": ref}, lease, saved_task, OWNER)
+            check(first and again, f"i) a lost pre-upgrade copy is rebuilt on redelivery, not left unacked ({first}, {again})")
+            check(recorded_owner("task-lost-legacy", ref, run, lease) == "",
+                  "i) and the rebuilt pre-upgrade copy keeps its owner unknown")
+            # T2: a copy saved under A is lost; delivered again after a relink to B: acknowledged, owner unknown
+            run, lease = "task-lost-owned.run-1", "lease-t2"
+            ref = m._save_reserve("task-lost-owned", run, lease, saved_task, intake_owner=OWNER)
+            (m._reserve_dir() / f"{ref['id']}.json").unlink()
+            t = Txn("task-lost-owned")
+            pend = {"run": run, "lease": lease, "reserve": ref}
+            acked = m._same_held_copy(t, pend, lease, saved_task, NEW_OWNER)
+            now_ref = (t.puts[-1].get("pending_serve") or {}).get("reserve") if t.puts else ref
+            owner_now = recorded_owner("task-lost-owned", now_ref, run, lease) if acked else "unread"
+            check(acked and owner_now == "",
+                  f"i) a lost copy that cannot be reproduced is rebuilt with no owner, not stranded ({acked}, {owner_now!r})")
+            # T2b: the same, damaged on disk instead of lost, delivered again under its own owner
+            run, lease = "task-damaged.run-1", "lease-t2b"
+            ref = m._save_reserve("task-damaged", run, lease, saved_task, intake_owner=OWNER)
+            (m._reserve_dir() / f"{ref['id']}.json").write_text("{")
+            t = Txn("task-damaged")
+            acked = m._same_held_copy(t, {"run": run, "lease": lease, "reserve": ref}, lease, saved_task, OWNER)
+            check(acked and not t.puts and recorded_owner("task-damaged", ref, run, lease) == OWNER,
+                  f"i) a damaged copy reproduced exactly keeps its reference and owner ({acked}, {t.puts})")
+            # T3: rollback: every saved copy stays readable by the previous reader (format 2)
+            run, lease = "task-rollback.run-1", "lease-t3"
+            ref = m._save_reserve("task-rollback", run, lease, saved_task, intake_owner=OWNER)
+            fmt = json.loads((m._reserve_dir() / f"{ref['id']}.json").read_text()).get("format")
+            check(fmt == 2, f"i) an owner-carrying copy is still written as format 2 ({fmt})")
+
+            # --- (j) what makes a stored owner authoritative is inside the hashed body: an envelope flag
+            # alone, which the hash does not cover, never promotes a copy to a verified owner
+            bit = getattr(m, "RESERVE_OWNER_VERIFIED", "reserve_owner_verified")
+
+            def write_copy(wire, run, lease, body, **envelope):
+                """A format-2 copy with exactly this hashed body and these extra envelope fields."""
+                digest = m._digest(body)
+                rid = m._reserve_id(wire, run, lease)
+                (m._reserve_dir() / f"{rid}.json").write_text(json.dumps(
+                    {"format": 2, "owner": {"task": wire, "candidate_run": run, "lease": lease},
+                     "sha256": digest, "cleaned": [], "task": body, **envelope}, sort_keys=True))
+                return {"id": rid, "run": run, "lease": lease, "sha256": digest}
+
+            # J1: a valid body that names an owner but carries no provenance, with the flag set outside it
+            run, lease = "task-flag-only.run-1", "lease-j1"
+            plain = {**m._reserve_body("task-flag-only", saved_task)[0], key: OWNER}
+            ref = write_copy("task-flag-only", run, lease, plain, owner_verified=True)
+            stored = recorded_owner("task-flag-only", ref, run, lease)
+            check(stored == "", f"j) an envelope flag outside the hash never makes an owner verified ({stored!r})")
+            start(run)
+            refusing.clear()
+            (tasks / f"{run}.txt").unlink()
+            sent.clear()
+            creates.clear()
+            done, path = publish_saved(run, stored)  # the current owner IS the field's value
+            got = guard_queued(run, path)
+            check(not sent and not creates and "held" in (got[1] or ""),
+                  f"j) and that generation is held, nothing sent or bound ({sent}, {got})")
+            # J2: the persisted format: the provenance is in the hashed body, under the reference's hash
+            run, lease = "task-bound.run-1", "lease-j2"
+            ref = m._save_reserve("task-bound", run, lease, saved_task, intake_owner=OWNER)
+            env_path = m._reserve_dir() / f"{ref['id']}.json"
+            env = json.loads(env_path.read_text())
+            check(env.get("format") == 2 and env["task"].get(key) == OWNER and env["task"].get(bit) is True
+                  and env.get("owner_verified") is True
+                  and m._digest(env["task"]) == env.get("sha256") == ref["sha256"],
+                  f"j) a verified copy's hashed body carries its owner and its provenance ({sorted(env)})")
+            read = m._read_reserve("task-bound", ref, run, lease)
+            check(read.get(key) == OWNER and bit not in read,
+                  f"j) it reads back as verified, the provenance never handed on ({sorted(read)})")
+            # J3: the two pieces of evidence disagree: unknown; the provenance altered: not this copy
+            env_path.write_text(json.dumps({k: v for k, v in env.items() if k != "owner_verified"}, sort_keys=True))
+            stored = recorded_owner("task-bound", ref, run, lease)
+            check(stored == "", f"j) hashed provenance without its envelope flag reads as unknown ({stored!r})")
+            env_path.write_text(json.dumps(
+                {**env, "task": {k: v for k, v in env["task"].items() if k != bit}}, sort_keys=True))
+            try:
+                m._read_reserve("task-bound", ref, run, lease)
+                lost = False
+            except m._ReserveLost:
+                lost = True
+            check(lost, "j) a copy whose provenance was removed from the body is not the one its reference names")
+            # J4: a copy saved with no owner carries neither, even when the served task supplied both
+            run, lease = "task-unbound.run-1", "lease-j4"
+            ref = m._save_reserve("task-unbound", run, lease, {**saved_task, key: OWNER, bit: True})
+            env = json.loads((m._reserve_dir() / f"{ref['id']}.json").read_text())
+            check(key not in env["task"] and bit not in env["task"] and "owner_verified" not in env
+                  and recorded_owner("task-unbound", ref, run, lease) == "",
+                  f"j) a served task cannot supply the owner or its provenance ({sorted(env['task'])})")
+            # J5: a task-wide legacy record carrying both fields still reads as unknown, neither handed on
+            m._reserve_path("task-wide-both").write_text(json.dumps(
+                {"id": "task-wide-both", "lease_id": "lease-j5", "task": "hello", key: OWNER, bit: True}))
+            read = m._read_reserve("task-wide-both", None, "task-wide-both.run-1", "lease-j5")
+            check(key not in read and bit not in read,
+                  f"j) a task-wide legacy record never supplies either field ({sorted(read)})")
 
             if hasattr(m, "_reserve_intake_owner") or hasattr(m, "RESERVE_INTAKE_OWNER"):
                 ref = m._save_reserve("task-saved-wire", "task-saved-wire.run-1", "lease-1",

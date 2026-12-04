@@ -536,8 +536,7 @@ class Hooks(unittest.TestCase):
             self.assertNotIn(s, saved, "the body, a typed marker-shaped bracket included")
         self.assertIn(marker, saved, "a media marker with nothing secret in it is kept as it was")
         env = json.loads(saved)
-        self.assertEqual((env["format"], len(env["cleaned"]), "vault-set command" in env["cleaned"]),
-                         (gw._RESERVE_OWNER_FORMAT, 2, True))
+        self.assertEqual((env["format"], len(env["cleaned"]), "vault-set command" in env["cleaned"]), (2, 2, True))
         self.assertNotIn(gw.RESERVE_CLEANED, env["task"], "the mark is the envelope's, never the task's")
         name = self.saved(tid).stem
         self.assertIsNone(re.fullmatch(r"v1-[0-9a-f]{32}", name),

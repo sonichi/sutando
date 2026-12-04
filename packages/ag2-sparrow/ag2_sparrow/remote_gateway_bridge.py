@@ -4243,9 +4243,28 @@ def _connection_dropped(e: BaseException) -> bool:
     return isinstance(reason, (ConnectionResetError, http.client.IncompleteRead))
 
 
-def _post_task_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
-                   dropped: "list | None" = None, deadline: "float | None" = None,
-                   retry_inline: bool = True) -> bool:
+# Tasks whose ack a thread is posting now: the poll's round and the outbound worker's
+# pending-ack retry both post acks, and one never posts a task the other holds.
+_ACKS_POSTING: "set[str]" = set()
+_ACKS_POSTING_LOCK = threading.Lock()
+
+
+def _post_task_ack(tid: str, *args, **kwargs) -> bool:
+    """`_post_one_ack`, unless another thread is posting this task's ack right now (False)."""
+    with _ACKS_POSTING_LOCK:
+        if tid in _ACKS_POSTING:
+            return False
+        _ACKS_POSTING.add(tid)
+    try:
+        return _post_one_ack(tid, *args, **kwargs)
+    finally:
+        with _ACKS_POSTING_LOCK:
+            _ACKS_POSTING.discard(tid)
+
+
+def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
+                  dropped: "list | None" = None, deadline: "float | None" = None,
+                  retry_inline: bool = True) -> bool:
     """Tell the gateway a task made it safely into the local queue. `durable`
     says the task file, its media sidecar and the in-flight set are all fsync'd,
     which is the only thing that lets the relay call the task accepted.
@@ -4996,8 +5015,8 @@ def _with_recovery(health: "dict | None") -> "dict | None":
     return {**(health or {"alive": None, "motion": "unknown"}), "recovery": rec}
 
 
-# The core's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
-# adapter's injected reader; a standalone sparrow and a pool worker's lane send none.
+# The agent's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
+# adapter's injected reader; a standalone sparrow sends none.
 _RUNTIME_PROFILE_READER = globals().get("_SUTANDO_RUNTIME_PROFILE_READER")
 RUNTIME_PROFILE_CAPABILITY = "runtime_profile.v1"
 RUNTIME_PROFILE_MAX_BYTES = 8192
@@ -7124,6 +7143,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
     task.pop(RESERVE_INTAKE_OWNER, None)        # handed over as `intake_owner`, never read from the task
+    task.pop(RESERVE_OWNER_VERIFIED, None)
     task.pop(QUESTION_REDACTED, None)
     # Before any durable writer (the reserve, the task file, the one-time store): a card's typed value
     # that did not come sealed for the agent is dropped here, where the task arrives.
@@ -7168,15 +7188,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         return tid, _repair_pending_task(tid, task)
     # Relay redelivery of already-handled work: on reconnect the gateway replays
     # its unacked pool, including tasks this node long since processed (the
-    _task_archive = TASKS_DIR / "archive"
-    task_archived = (
-        # legacy flat layout: tasks/archive/<taskId>.txt
-        (_task_archive / f"{tid}.txt").exists()
-        # active month-partitioned layout: tasks/archive/YYYY-MM/<taskId>.txt
-        # (see src/task-bridge.ts). Glob one level of month subdirs for this
-        or next(_task_archive.glob(f"*/{tid}.txt"), None) is not None
-    )
-    if not woken and (task_archived or _delivered_copy_exists(tid)):
+    if not woken and (_task_archived(tid) or _delivered_copy_exists(tid)):
         durable = _settle_as_handled(tid)
         _log(f"dedup: {tid} already handled — not re-queued")
         return tid, durable
@@ -7412,6 +7424,25 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     return tid, True
 
 
+def _task_archived(tid: str) -> bool:
+    """Flat `tasks/archive/<tid>.txt` or month-partitioned `tasks/archive/YYYY-MM/<tid>.txt`."""
+    archive = TASKS_DIR / "archive"
+    return (archive / f"{tid}.txt").exists() or next(archive.glob(f"*/{tid}.txt"), None) is not None
+
+
+def _staged_live(tid: str) -> bool:
+    """An `ack_first` entry that will still run: its staged file exists and it is neither refused nor ending."""
+    entry = (_load_held() or {}).get(tid)
+    return (_held_entry_ok(tid, entry) and entry.get("refused") is not True
+            and entry.get("ending") is not True and (_held_dir() / entry["staged"]).exists())
+
+
+def _task_held(tid: str) -> bool:
+    """Is this local task still held here: queued, claimed, staged, archived or answered?"""
+    return (_task_pending(tid) or _staged_live(tid) or _task_archived(tid)
+            or (RESULTS_DIR / f"{tid}.txt").exists() or _delivered_copy_exists(tid))
+
+
 def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool,
                    intake_owner: str = "") -> "tuple[str, str | None, bool] | None":
     """In the task's transition: the local run this serve publishes under, the wake episode it
@@ -7493,10 +7524,12 @@ _RESERVE_ID_RE = re.compile(r"v[12]-[0-9a-f]{32}")
 RESERVE_CLEANED = "reserve_cleaned"
 # Inside a saved serve's hashed body: the agent's owner verified when that serve was accepted.
 RESERVE_INTAKE_OWNER = "reserve_intake_owner"
+# Beside it in the hashed body, so the hash covers what makes that owner authoritative.
+RESERVE_OWNER_VERIFIED = "reserve_owner_verified"
 # 2: the copy is redacted, and the envelope's `cleaned` lists what was found.
 _RESERVE_FORMAT = 2
-# Written by the owner-aware saver: only an envelope of this format may carry a verified intake owner.
-_RESERVE_OWNER_FORMAT = 3
+# The envelope's copy of that mark; earlier readers ignore both, so a rollback still reads every copy.
+_RESERVE_OWNER_FLAG = "owner_verified"
 # What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
 QUESTION_REDACTED = "room_question_redacted"
 
@@ -7524,7 +7557,7 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     resend); its room question was redacted as the task came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
     out = {k: v for k, v in _sealed_click_only(task).items()
-           if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER)}
+           if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
@@ -7557,13 +7590,11 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
         path.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(path):
             return kept()
-        body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
-        if intake_owner:
-            body[RESERVE_INTAKE_OWNER] = intake_owner
+        body, cleaned = _reserve_body(wire_tid, task, intake_owner)
         digest = _digest(body)
-        text = json.dumps({"format": _RESERVE_OWNER_FORMAT, "owner": {"task": wire_tid, "candidate_run": run,
-                                                                     "lease": lease},
-                           "sha256": digest, "cleaned": cleaned, "task": body}, sort_keys=True)
+        text = json.dumps({"format": _RESERVE_FORMAT, "owner": {"task": wire_tid, "candidate_run": run, "lease": lease},
+                           "sha256": digest, "cleaned": cleaned, "task": body,
+                           **({_RESERVE_OWNER_FLAG: True} if intake_owner else {})}, sort_keys=True)
         if task_attempts.write_if_absent(path, text, mode=0o600) is None:
             return kept()
     except (OSError, ValueError, _ReserveLost) as e:
@@ -7571,6 +7602,15 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
                      f"({diagnostics.describe(e)})")
         return None
     return {"id": rid, "run": run, "lease": lease, "sha256": digest}
+
+
+def _reserve_body(wire_tid: str, task: dict, intake_owner: str = "") -> "tuple[dict, list]":
+    """The body a held serve's copy is saved with, and its redaction record; nothing is written."""
+    body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
+    if intake_owner:
+        body[RESERVE_INTAKE_OWNER] = intake_owner
+        body[RESERVE_OWNER_VERIFIED] = True
+    return body, cleaned
 
 
 def _digest(body: dict) -> str:
@@ -7591,7 +7631,8 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
             task = json.loads(_reserve_path(wire_tid).read_text())
             if not isinstance(task, dict) or task.get("id") != wire_tid or _lease_id_of(task) != lease:
                 raise _ReserveLost("the task-wide saved serve is not this serve's")
-            return {k: v for k, v in task.items() if k not in (RESERVE_CLEANED, RESERVE_INTAKE_OWNER)}
+            return {k: v for k, v in task.items()
+                    if k not in (RESERVE_CLEANED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
         if (not isinstance(ref, dict) or type(ref.get("id")) is not str or not _RESERVE_ID_RE.fullmatch(ref["id"])
                 or ref.get("run") != run or ref.get("lease") != lease):
             raise _ReserveLost("its reference is not this serve's")
@@ -7601,11 +7642,13 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
         if (not isinstance(body, dict) or env.get("owner") != owner or env.get("sha256") != ref.get("sha256")
                 or _digest(body) != ref.get("sha256")):
             raise _ReserveLost("the saved serve is not the one its reference names")
-        verified = ref["id"].startswith("v2-") and env.get("format") == _RESERVE_OWNER_FORMAT
-        body = {k: v for k, v in body.items()
-                if k != RESERVE_CLEANED and (verified or k != RESERVE_INTAKE_OWNER)}  # older: owner unknown
+        # Verified only when the hashed body and the envelope both say so; any other copy: owner unknown.
+        verified = (ref["id"].startswith("v2-") and env.get(_RESERVE_OWNER_FLAG) is True
+                    and body.get(RESERVE_OWNER_VERIFIED) is True)
+        body = {k: v for k, v in body.items() if k not in (RESERVE_CLEANED, RESERVE_OWNER_VERIFIED)
+                and (verified or k != RESERVE_INTAKE_OWNER)}
         if ref["id"].startswith("v2-"):
-            if env.get("format") not in (_RESERVE_FORMAT, _RESERVE_OWNER_FORMAT) or not isinstance(env.get("cleaned"), list):
+            if env.get("format") != _RESERVE_FORMAT or not isinstance(env.get("cleaned"), list):
                 raise _ReserveLost("a redacted serve's copy without its redaction record")
             body[RESERVE_CLEANED] = env["cleaned"]
         return body
@@ -7630,19 +7673,25 @@ def _drop_reserve(wire_tid: str, ref) -> None:
 
 
 def _same_held_copy(t, pending: dict, lease: "str | None", task: dict, intake_owner: str = "") -> bool:
-    """Whether the held serve's saved copy is this serve's, made again when it is gone. A v1- copy an
-    earlier bridge saved is kept while it reads as this serve's; a lost one is replaced redacted."""
+    """Whether the held serve's saved copy is this serve's, rebuilt when it is lost or damaged: under
+    its reference only when the rebuild reproduces it exactly, else re-pointed with no owner (held)."""
     ref, run = pending["reserve"], pending["run"]
-    if not (isinstance(ref, dict) and str(ref.get("id", "")).startswith("v1-")):
-        return _save_reserve(t.wire, run, lease, task, intake_owner=intake_owner) == ref
     try:
         _read_reserve(t.wire, ref, run, lease)
         return True
     except _ReserveLost:
-        new = _save_reserve(t.wire, run, lease, task)  # the original owner is unknown: held
-        return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
+        pass
     except OSError:
         return False
+    rid = _reserve_id(t.wire, run, lease)
+    if isinstance(ref, dict) and ref.get("id") == rid:
+        for owner in dict.fromkeys([intake_owner, ""]):  # the legacy copy recorded no owner
+            if _digest(_reserve_body(t.wire, task, owner)[0]) == ref.get("sha256"):
+                _unlink_reserve(_reserve_dir() / f"{rid}.json")  # a damaged copy under its name
+                return _save_reserve(t.wire, run, lease, task, intake_owner=owner) == ref
+    _unlink_reserve(_reserve_dir() / f"{rid}.json")
+    new = _save_reserve(t.wire, run, lease, task)  # the original owner cannot be shown: held
+    return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
 
 
 def _hold_reserve(t, first: str, task: dict, lease: "str | None",
@@ -8524,7 +8573,8 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 
 def _settle_round(fates: dict) -> None:
-    """Every served task ends the round acked, staged, consumed or dropped with a reason."""
+    """Every served task ends the round acked, deferred to the ledger retry, staged, consumed or
+    dropped with a reason."""
     for key, fate in fates.items():
         if fate is None:
             _log(f"served {key} was not acked, staged, consumed or dropped this round "
@@ -8587,44 +8637,100 @@ def _queue_served(task: dict, inflight: "set[str]", pending_ack: list, fates: "d
     return fresh
 
 
-def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict) -> None:
+def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict,
+                       held: "list | None" = None) -> None:
     """Ack only after task file, in-flight set and ack ledger are durable;
-    any failure withholds every ack in `pending_ack`, redeliveries included."""
+    any failure withholds every ack in `pending_ack`, redeliveries included. With `held`, the
+    committed acks are handed there instead of posted."""
     committed = _save_inflight(inflight) if pending_ack else True
     if pending_ack and committed:
         committed = _record_pending_acks(pending_ack)
     if pending_ack and not committed:
         _log(f"acks withheld for {len(pending_ack)} task(s): the in-flight set or "
              "ack ledger did not commit")
+    if held is not None:
+        held.extend(pending_ack if committed else ())
+        return
     for tid, durable, lease in pending_ack if committed else ():
         if _post_task_ack(tid, durable, lease, dropped=dropped):
             fates[_broker_tid(tid)] = "acked"
 
 
+def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
+                     refused: list) -> None:
+    """Post each committed ack within the round's budget. An ack that raises never stops the
+    round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
+    `refused` for the caller to raise once every sibling is written."""
+    for tid, durable, lease in acks:
+        if refused:
+            why = f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
+        elif time.monotonic() >= round_end:
+            why = f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
+        else:
+            try:
+                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
+                    fates[_broker_tid(tid)] = "acked"
+                continue
+            except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+                    refused.append(e)
+                why = diagnostics.describe(e)
+        fates[_broker_tid(tid)] = "deferred"
+        _log(f"ack for {tid} deferred to the pending-ack retry ({why})")
+
+
+def _needs_media(task: dict) -> bool:
+    return bool(MEDIA_MARKER_RE.search(str(task.get("task") or "")))
+
+
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
-                       dropped: list) -> bool:
-    """Take and ack every non-`ack_first` task. One whose intake gate would wait on another
-    lane is taken after every sibling's ack, so the wait delays no one else's lease."""
+                       dropped: list, received_at: "float | None" = None) -> bool:
+    """Take every non-`ack_first` task. Those with no media and no media task ahead of them in
+    their channel are written and then acked together; the rest are then written and acked one at
+    a time, in order, so a download holds no other conversation. Acks run within
+    ACK_RETRY_BUDGET_S of the poll's answer and never stop a write. One whose intake gate would
+    wait on another lane is taken after every sibling's ack."""
     added = False
     deferred: list = []
+    round_end = (time.monotonic() if received_at is None else received_at) + ACK_RETRY_BUDGET_S
+    refused: list = []
+    quick: list = []
+    rest: list = []
+    waiting: set = set()                  # channels with a media task ahead in this batch
+    for task in (t for t in tasks if t.get("ack_first") is not True):
+        channel = str(task.get("channel_id") or "")
+        if _needs_media(task) or channel in waiting:
+            waiting.add(channel)
+            rest.append(task)
+        else:
+            quick.append(task)
+    groups = [quick] + [[t] for t in rest]
     _INTAKE_MODE["defer"] = True
     try:
-        for task in tasks:
-            if task.get("ack_first") is not True:
-                added |= _isolated(task, _take_served_task, task, inflight, pending_ack,
+        for group in groups:
+            committed: list = []
+            for task in group:
+                own: list = []
+                added |= _isolated(task, _take_served_task, task, inflight, own,
                                    fates, deferred, fates=fates)
+                _commit_round_acks(own, inflight, dropped, fates, held=committed)
+                pending_ack.extend(own)
+            _post_round_acks(committed, round_end, dropped, fates, refused)
     finally:
         _INTAKE_MODE["defer"] = False
-    _commit_round_acks(pending_ack, inflight, dropped, fates)
     if deferred:
         _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
+        committed = []
         try:
             for task in deferred:
                 late_ack: list = []
                 added |= _isolated(task, _queue_served, task, inflight, late_ack, fates, fates=fates)
-                _commit_round_acks(late_ack, inflight, dropped, fates)
+                _commit_round_acks(late_ack, inflight, dropped, fates, held=committed)
         finally:
             _INTAKE_MODE["deadline"] = None
+        _post_round_acks(committed, round_end, dropped, fates, refused)
+    if refused:
+        raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     return added
 
 
@@ -12356,7 +12462,7 @@ def main() -> int | None:
                 if task.get("ack_first") is True:
                     added |= _isolated(task, _take_ack_first, task, inflight, fates, dropped,
                                        fates=fates)
-            added |= _take_served_round(tasks, inflight, pending_ack, fates, dropped)
+            added |= _take_served_round(tasks, inflight, pending_ack, fates, dropped, received_at)
             _retry_dropped_acks(dropped, received_at, fates)
             _settle_round(fates)
             if added:
