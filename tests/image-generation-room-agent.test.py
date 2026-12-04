@@ -32,6 +32,7 @@ assert spec and spec.loader
 spec.loader.exec_module(gen)
 
 AGENT, FALLBACK, OTHER, ROOM = "@image-a:example.org", "@image-b:example.org", "@someone:example.org", "!imgroom:example.org"
+THIRD, FOURTH = "@image-c:example.org", "@image-d:example.org"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 24
 WEBP = b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"\x00" * 16
@@ -297,6 +298,75 @@ class OutputExtension(Base):
         with mock.patch.object(gen, "convert_with_pillow", side_effect=AssertionError("no conversion")):
             rc, line = self.run_main(self.webp_room(), "--output", str(out))
         self.assertEqual((rc, Path(line["path"]).read_bytes()), (0, WEBP))
+
+
+class FallbackList(Base):
+    """IMAGE_FALLBACK_AGENT is an ordered comma-separated list, asked one at a time."""
+
+    @staticmethod
+    def asked(room):
+        return [b.split()[0] for b in room.bodies]
+
+    def silent(self):
+        return FakeRoom(lambda n, asks: [ask_msg(ev, who) for ev, who in reversed(list(asks.items()))], self.ws)
+
+    def test_the_list_is_parsed_in_order_without_blanks_duplicates_or_the_primary(self):
+        self.assertEqual(gen.room_agent.fallback_list(f" {FALLBACK}, ,{THIRD},{FALLBACK}"), [FALLBACK, THIRD])
+        self.assertEqual(gen.room_agent.fallback_list([THIRD, FALLBACK]), [THIRD, FALLBACK])
+        self.assertEqual(gen.room_agent.fallback_list(""), [])
+        room = self.silent()
+        self.run_main(room, env={"IMAGE_FALLBACK_AGENT": f"{AGENT},{FALLBACK}", "IMAGE_DEADLINE_S": "300"})
+        self.assertEqual(self.asked(room), [AGENT, FALLBACK], "the primary is never asked twice")
+
+    def test_each_fallback_is_asked_in_order_after_its_own_wait(self):
+        room = self.silent()
+        times = []
+        real_say = room.__call__
+
+        def timed(cmd, **kw):
+            if cmd[2] == "say":
+                times.append(self.clock_ref.t)
+            return real_say(cmd, **kw)
+        clock = self.clock_ref = Clock()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"IMAGE_FALLBACK_AGENT": f"{FALLBACK},{THIRD}", "IMAGE_DEADLINE_S": "300"}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = gen.main(["--prompt", "x"], runner=timed, clock=clock, sleep=clock.sleep)
+        line = json.loads(out.getvalue())
+        self.assertEqual((rc, line["error"]), (1, "no_reply"))
+        self.assertEqual(self.asked(room), [AGENT, FALLBACK, THIRD])
+        self.assertEqual(times, [0.0, 60.0, 120.0])
+        self.assertEqual(clock.t, 300.0)
+
+    def test_the_total_deadline_cuts_off_later_fallbacks(self):
+        room = self.silent()
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": f"{FALLBACK},{THIRD},{FOURTH}"})
+        self.assertEqual((rc, line["error"]), (1, "no_reply"))
+        self.assertEqual(self.asked(room), [AGENT, FALLBACK], "the deadline (120 s) ends before the third wait")
+        self.assertEqual(self.clock.t, 120.0)
+
+    def test_a_late_image_from_an_earlier_fallback_still_counts(self):
+        def script(n, asks):
+            msgs = [ask_msg(ev, who) for ev, who in reversed(list(asks.items()))]
+            if "$ask3" in asks:
+                return [image(FALLBACK, thread="$ask2")] + msgs
+            return msgs
+        room = FakeRoom(script, self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": f"{FALLBACK},{THIRD}", "IMAGE_DEADLINE_S": "300"})
+        self.assertEqual((rc, line["model"]), (0, f"room-agent:{FALLBACK}"))
+        self.assertEqual(self.asked(room), [AGENT, FALLBACK, THIRD])
+
+    def test_a_fallback_whose_post_fails_hands_over_to_the_next_at_once(self):
+        class OneFails(FakeRoom):
+            def __call__(self, cmd, **kw):
+                if cmd[2] == "say" and Path(cmd[cmd.index("--body-file") + 1]).read_text().startswith(FALLBACK):
+                    self.bodies.append(FALLBACK + " (failed)")
+                    return self._out({"ok": False, "reason": "client gate denied"})
+                return super().__call__(cmd, **kw)
+        room = OneFails(lambda n, asks: [ask_msg(ev, who) for ev, who in asks.items()], self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": f"{FALLBACK},{THIRD}", "IMAGE_DEADLINE_S": "300"})
+        self.assertEqual(self.asked(room), [AGENT, FALLBACK, THIRD])
+        self.assertEqual((rc, line["error"]), (1, "no_reply"))
 
 
 class Config(Base):

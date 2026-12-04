@@ -1,7 +1,7 @@
 # image-generation
 
-Generate images from a Sutando task by asking an image-capable chat agent in a room (with a fallback
-agent); editing images and Veo videos are available with the Gemini opt-in.
+Generate images from a Sutando task by asking an image-capable chat agent in a room (then an ordered list
+of fallback agents); editing images and Veo videos are available with the Gemini opt-in.
 
 ## Install
 

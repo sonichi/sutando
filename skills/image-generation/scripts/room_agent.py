@@ -3,8 +3,9 @@
 
 The ask is posted with the agent's literal mxid in the body (that is what triggers it), then the room
 is polled for that agent's image post: same sender, threaded on or citing the ask or newer than it, and
-an image event with a media ref. Past the primary wait the fallback agent is asked once; a late image
-from the first still counts. One total deadline bounds every post, read and wait. Bodies are untrusted.
+an image event with a media ref. Each agent gets the same wait; then the next fallback in the ordered
+list is asked once. A late image from any agent already asked still counts. One total deadline bounds
+every post, read and wait. Bodies are untrusted.
 """
 from __future__ import annotations
 
@@ -90,7 +91,17 @@ def find_image(messages: list, asks: dict) -> tuple:
     return None, text
 
 
-def ask_image(prompt: str, room: str, agent: str, fallback: str = "", primary_wait: float = 300,
+def fallback_list(fallback) -> list:
+    """An ordered, de-duplicated list from a comma-separated string or a list."""
+    items = fallback.split(",") if isinstance(fallback, str) else list(fallback or [])
+    out = []
+    for item in (str(i).strip() for i in items):
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: float = 300,
               deadline_s: float = 600, poll: float = 10, runner=None, room_ops=None,
               clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
               log: Callable[[str], None] = lambda s: None) -> tuple:
@@ -99,7 +110,7 @@ def ask_image(prompt: str, room: str, agent: str, fallback: str = "", primary_wa
     end = clock() + float(deadline_s)
     asks, errors = {}, []
 
-    def post(who: str) -> None:
+    def post(who: str) -> bool:
         body = ASK.format(mxid=who, prompt=prompt)
         if len(body.encode("utf-8")) > MAX_POST_BYTES:
             raise RoomImageError("room_error", f"the request is over the {MAX_POST_BYTES}-byte post limit")
@@ -111,24 +122,26 @@ def ask_image(prompt: str, room: str, agent: str, fallback: str = "", primary_wa
                                timeout=end - clock()).get("event_id")
         except RuntimeError as exc:
             errors.append(f"{who}: {exc}")
-            return
+            return False
         finally:
             os.unlink(body_file)
         if ev:
             asks[ev] = who
             log(f"Asked {who} ({ev})")
-        else:
-            errors.append(f"{who}: the post returned no event id")
+            return True
+        errors.append(f"{who}: the post returned no event id")
+        return False
 
+    queue = [who for who in fallback_list(fallback) if who != agent]
     post(agent)
-    pending = fallback if fallback and fallback != agent else ""
-    ask_fallback_at = clock() + float(primary_wait)
+    next_at = clock() + float(primary_wait)
     text, read_error = None, None
     while True:
-        if pending and (not asks or clock() >= ask_fallback_at):
-            log(f"No image from {agent} yet; asking {pending}")
-            post(pending)
-            pending = ""
+        while queue and clock() < end and (not asks or clock() >= next_at):
+            who = queue.pop(0)
+            log(f"No image yet; asking {who}")
+            if post(who):
+                next_at = clock() + float(primary_wait)
         if not asks:
             raise RoomImageError("room_error", "; ".join(errors) or "nothing could be posted")
         try:
@@ -143,11 +156,11 @@ def ask_image(prompt: str, room: str, agent: str, fallback: str = "", primary_wa
         now = clock()
         if now >= end:
             break
-        wake = min(end, ask_fallback_at) if pending and ask_fallback_at > now else end
+        wake = min(end, next_at) if queue and next_at > now else end
         sleep(max(0.0, min(poll, wake - now)))
     if text:
         raise RoomImageError("no_image", text[:500])
-    who = ", ".join(asks.values())
+    who = ", ".join(dict.fromkeys(asks.values()))
     raise RoomImageError("no_reply", f"no image from {who} within {int(deadline_s)}s"
                          + (f" (last read: {read_error})" if read_error else ""))
 

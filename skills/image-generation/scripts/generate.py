@@ -62,9 +62,9 @@ REMEDY = {
     "api_error": "Try again in a moment; if it keeps failing, check the key and the model name (IMAGE_MODEL).",
     "sdk_missing": "Run `pip3 install google-genai` on this machine, or ask for an image instead of a video.",
     "bad_input": "Check the input image path and format (png, jpg, webp, gif).",
-    "not_configured": "Set IMAGE_WRITER_ROOM (a room the image agent is in) and IMAGE_WRITER_AGENT (its mxid), optionally IMAGE_FALLBACK_AGENT; or opt in to Gemini with IMAGE_BACKEND=gemini.",
+    "not_configured": "Set IMAGE_WRITER_ROOM (a room the image agent is in) and IMAGE_WRITER_AGENT (its mxid), optionally IMAGE_FALLBACK_AGENT (comma-separated, in order); or opt in to Gemini with IMAGE_BACKEND=gemini.",
     "unsupported": "Editing an image and making a video need the Gemini backend: IMAGE_BACKEND=gemini (or --backend gemini) with a Gemini key.",
-    "no_reply": "The image agent did not answer in time; try again later, or set IMAGE_FALLBACK_AGENT to a second image-capable agent.",
+    "no_reply": "The image agent did not answer in time; try again later, or add image-capable agents to IMAGE_FALLBACK_AGENT (comma-separated, asked in order).",
     "room_error": "Check that this agent can post in and read IMAGE_WRITER_ROOM (agent-room-ops), then try again.",
 }
 
@@ -344,7 +344,7 @@ def generate_image(args, key: str, opener=None, source: str = "") -> int:
 
 
 def generate_via_room(args, runner=None, clock=time.time, sleep=time.sleep) -> int:
-    """Ask the configured chat agent (then the fallback) in the room, and save its image post."""
+    """Ask the configured chat agent (then each fallback in order) in the room, and save its image post."""
     if args.video or args.input:
         return fail("unsupported", "The room agent path makes new images from a prompt; editing and video use Gemini")
     room, agent = setting("IMAGE_WRITER_ROOM"), setting("IMAGE_WRITER_AGENT")

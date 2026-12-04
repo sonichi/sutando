@@ -1,6 +1,6 @@
 ---
 name: image-generation
-description: "Generate an image from a prompt by asking the owner's image-capable chat agent in a configured room (a fallback agent if it does not answer in time) and attach the file to the reply; with the Gemini opt-in, also edit an image or make a short Veo video. Use when the owner asks for a picture, logo, hero image, mockup, illustration, edited photo, or a short video clip."
+description: "Generate an image from a prompt by asking the owner's image-capable chat agent in a configured room (then an ordered list of fallback agents, one at a time, if it does not answer in time) and attach the file to the reply; with the Gemini opt-in, also edit an image or make a short Veo video. Use when the owner asks for a picture, logo, hero image, mockup, illustration, edited photo, or a short video clip."
 ---
 
 # Image and video generation
@@ -12,8 +12,10 @@ stdout. Never run `pip` for this skill. It has two backends:
   the body (that is what triggers it). The script polls the room for that agent's image post: same
   sender, threaded on or citing the ask or newer than it, and an image event. It downloads the image
   through `agent-room-ops` (`room_ops.py fetch`, as this agent) and saves it under `results/media`.
-  If no image arrives within `IMAGE_PRIMARY_WAIT_S`, `IMAGE_FALLBACK_AGENT` is asked once; a late
-  image from the first agent still counts. `IMAGE_DEADLINE_S` bounds the whole run. Text to image only.
+  If no image arrives within `IMAGE_PRIMARY_WAIT_S`, the next agent in `IMAGE_FALLBACK_AGENT` (a
+  comma-separated, ordered list) is asked, once each, each with the same wait. A late image from any
+  agent already asked still counts. `IMAGE_DEADLINE_S` bounds the whole run, so it can end before
+  the later fallbacks are reached. Text to image only.
 - **gemini (opt-in only).** `IMAGE_BACKEND=gemini` or `--backend gemini`: the Gemini REST API with
   the standard library, the key from the credential resolver (`gemini-image`: the managed key of a
   desktop install, else `GEMINI_API_KEY` / `GEMINI_VOICE_API_KEY`). Editing an image (`--input`)
@@ -30,8 +32,8 @@ shipped: the room and agents are empty until the owner sets them.
 | `IMAGE_BACKEND` | `room` | `room` or `gemini` |
 | `IMAGE_WRITER_ROOM` | empty | room id where the image agent takes asks; this agent must be able to post and read there |
 | `IMAGE_WRITER_AGENT` | empty | mxid of the image-capable agent asked first |
-| `IMAGE_FALLBACK_AGENT` | empty | mxid asked once if the first posts no image in time; empty for none |
-| `IMAGE_PRIMARY_WAIT_S` | `300` | seconds before the fallback is asked |
+| `IMAGE_FALLBACK_AGENT` | empty | comma-separated mxids, asked one at a time in this order, each once, when no image has arrived in time; empty for none |
+| `IMAGE_PRIMARY_WAIT_S` | `300` | seconds each agent gets before the next fallback is asked |
 | `IMAGE_DEADLINE_S` | `600` | total seconds for the whole run |
 | `IMAGE_ROOM_OPS` | empty | path to `room_ops.py` when it is not in the `agent-room-ops` skill beside this one |
 | `IMAGE_MODEL` / `VIDEO_MODEL` | see manifest | Gemini models (opt-in backend) |

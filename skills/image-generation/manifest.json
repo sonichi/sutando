@@ -6,7 +6,7 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "stable",
-  "description": "Generate an image from a prompt by asking an image-capable chat agent in a configured room (a fallback agent if the first does not answer in time) and downloading its image post, saved under <workspace>/results/media/ and attached to the reply. Gemini is an explicit opt-in (IMAGE_BACKEND=gemini): it also edits images and makes Veo videos, with any Gemini key the credential resolver finds.",
+  "description": "Generate an image from a prompt by asking an image-capable chat agent in a configured room (then an ordered list of fallback agents, each asked if the one before posts no image in time) and downloading its image post, saved under <workspace>/results/media/ and attached to the reply. Gemini is an explicit opt-in (IMAGE_BACKEND=gemini): it also edits images and makes Veo videos, with any Gemini key the credential resolver finds.",
   "documented_for_core": true,
   "core_description": "Generate an image from a text description (a logo, a hero image, a mascot, a mockup) or edit an existing image, and send it back as a file; generate a short video from a prompt or an image. Delegate through work; the result arrives as an attachment.",
   "permissions": {

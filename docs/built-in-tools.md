@@ -348,7 +348,7 @@ app is signed in with a new account.
 
 **Generate an image** — `skills/image-generation`: a picture, logo, hero image or mockup from a
 prompt. By default the owner's image-capable chat agent draws it: the ask is posted in the configured
-room (`IMAGE_WRITER_ROOM` / `IMAGE_WRITER_AGENT`, a fallback agent if it does not answer in time) and
+room (`IMAGE_WRITER_ROOM` / `IMAGE_WRITER_AGENT`, then an ordered fallback list, one at a time) and
 its image post is downloaded. Gemini is an explicit opt-in (`IMAGE_BACKEND=gemini`), which also edits
 photos (`--input`) and makes Veo videos (`--video`, needs the `google-genai` SDK). It can take
 minutes, so run it in the background:
