@@ -952,25 +952,30 @@ def _name_seat(req, session, seat):
 
 #: A limit episode's automatic-switch memo outlives a pane that stopped showing the limit this long.
 AUTO_SWITCH_KEEP_S = 120.0
+#: A pool worker's tmux session is this prefix and its worker id.
+WORKER_SESSION = "sutando-worker-"
 
 
 def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
                      enabled=True, step=None, send=None):
     """(what limit_auto_switch did this tick or None, memo to keep). Runs while the settled pane stands at a
-    usage limit the CLI offers no fallback of its own for (none in _AUTO_ANSWER), and on the tick after an
-    Escape it sent there; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
+    usage limit the CLI offers no fallback of its own for (none in _AUTO_ANSWER), and after an Escape it
+    sent there once this session is idle-ready; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
     at_limit = state in ("blocked-human", "blocked-known") and is_usage_limit(kind, prompt) \
         and auto_answer(kind) is None
+    resume = memo.get("escaped") and not memo.get("settled") and state == "idle-ready"
     if at_limit:
         memo = dict(memo, seen=now)
-    elif not (memo.get("escaped") and not memo.get("settled")):
+    elif not resume:
         return None, ({} if now - memo.get("seen", now) > AUTO_SWITCH_KEEP_S else memo)
     if not enabled or memo.get("settled"):
         return None, memo
     import limit_auto_switch
     from hitl import tui_gate
-    current = None
-    if not seat:
+    if seat:
+        worker = session[len(WORKER_SESSION):] if session.startswith(WORKER_SESSION) else ""
+        current = core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
+    else:
         import recovery_actions
         current = recovery_actions.current_model(workspace)
     env = dict(os.environ, SUTANDO_TMUX_SOCKET=socket, SUTANDO_TMUX_SESSION=session)

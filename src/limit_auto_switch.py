@@ -9,10 +9,12 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
 - At most one automatic switch per session per limit window (WINDOW_S, the provider's usage window),
   kept in `<workspace>/state/limit-auto-switch.json` before the switch starts, so a crash, a restart of
   the monitor or a fallback model that is limited too never switches again: the normal card follows.
-- The model is the first the runtime offers (runtime_models.offer) that is neither the one in use nor
-  the one that hit its limit. None: the card.
+- The model is the first the runtime offers (runtime_models.offer) that is neither the one in use (a
+  worker's own, core_limit_hold.worker_model_in_use) nor the one that hit its limit; it is chosen on the
+  limit screen and kept across that screen's Escape. None, or a limit naming no model on a session whose
+  model is unknown: the card.
 - A limit menu on screen gets one Escape first (a /model cannot be typed under it); the switch runs on a
-  later tick, once the composer is back.
+  later tick of the same session, once it is idle at its composer.
 - The core is switched with `switch-model.sh <model> --confirm`, a pool worker with `--target worker
   --shared-restore` (a worker in the core's Claude folder has the core's saved default put back). The
   owner is told in one line what happened and how to switch back; the refused turn gets `continue`.
@@ -131,11 +133,16 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if spent(workspace, session, now):
         memo["settled"] = True
         return SPENT
-    limited = capped(prompt)
-    choice = pick(workspace, runtime, current, limited)
-    if choice is None:
-        memo["settled"] = True
-        return NONE
+    if "choice" in memo:
+        limited, choice = memo["limited"], memo["choice"]   # decided on the limit screen, before its Escape
+    else:
+        limited = capped(prompt)
+        # A limited model nothing names is never guessed: no switch, the card.
+        choice = pick(workspace, runtime, current, limited) if (limited or current) else None
+        if choice is None:
+            memo["settled"] = True
+            return NONE
+        memo["limited"], memo["choice"] = limited, choice
     if menu:
         if memo.get("escaped"):
             return None         # the menu outlived its Escape: the card, once the caller's episode settles
@@ -144,7 +151,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         return ESCAPED
     memo["settled"] = True
     arg, name = choice["arg"], choice.get("label") or choice["arg"]
-    row = {"at": now, "from": limited, "to": arg, "seat": seat or "", "result": "started"}
+    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": "started"}
     try:
         _write(workspace, session, row, now)
     except OSError:

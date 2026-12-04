@@ -86,6 +86,38 @@ class Restore(unittest.TestCase):
         rc, said = self.cli("restore", "--settings", str(self.path), "--snapshot", "[]", "--switched", "fable")
         self.assertEqual(rc, 1)
 
+    def test_an_unrelated_edit_between_read_and_rename_is_kept_and_the_model_restored(self):
+        snap = sd.snapshot(self.path)
+        self.write({"model": "sonnet", "permissions": {"allow": ["Bash"]}})
+        real, calls = sd._read_bytes, []
+
+        def edited_after_first_read(path):
+            raw = real(path)
+            calls.append(raw)
+            if len(calls) == 1:     # another writer (Claude Code) saves a key of its own right now
+                self.write({"model": "sonnet", "permissions": {"allow": ["Bash"]}, "apiKeyHelper": "k"})
+            return raw
+        with unittest.mock.patch.object(sd, "_read_bytes", edited_after_first_read):
+            self.assertEqual(sd.restore(self.path, snap, "sonnet"), "RESTORED")
+        self.assertEqual(self.read(), {"model": "opus", "permissions": {"allow": ["Bash"]}, "apiKeyHelper": "k"})
+        self.assertEqual(len(calls), 4, "read, re-check (changed), fresh read, re-check")
+
+    def test_a_file_that_never_stops_changing_is_refused_not_overwritten(self):
+        snap = sd.snapshot(self.path)
+        self.write({"model": "sonnet"})
+        real, n = sd._read_bytes, [0]
+
+        def always_edited(path):
+            raw = real(path)
+            n[0] += 1
+            self.write({"model": "sonnet", "tick": n[0]})
+            return raw
+        with unittest.mock.patch.object(sd, "_read_bytes", always_edited):
+            with self.assertRaises(sd.Raced):
+                sd.restore(self.path, snap, "sonnet")
+        self.assertEqual(self.read()["model"], "sonnet")
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["settings.json"])
+
     def test_a_settings_file_that_is_no_object_or_cannot_be_written_fails_and_leaves_no_temp(self):
         self.path.write_text("[]")
         with self.assertRaises(ValueError):

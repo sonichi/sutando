@@ -537,6 +537,29 @@ def seat_launch_at(workspace: Path, seat: str, run: str) -> Optional[float]:
     return float(at)
 
 
+def worker_model_in_use(workspace: Path, worker: str) -> tuple:
+    """(model, source, ts) pool worker `worker` runs now: its last accepted switch (the model-switch
+    record under state/workers/<id>/) when newer than its current run's launch, else the model that run
+    was launched on; (None, None, None) when neither says."""
+    import calendar
+    import quota_status
+    run = quota_status.worker_run(Path(workspace), worker) or {}
+    seat, rid = str(run.get("seat") or ""), str(run.get("id") or "")
+    if not seat or not rid:
+        return None, None, None
+    launched = seat_launch_at(workspace, seat, rid)
+    try:
+        rec = json.loads((Path(workspace) / "state" / "workers" / worker / "model-switch.json").read_text(encoding="utf-8"))
+        at = float(calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ")))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        rec, at = {}, None
+    if rec.get("accepted") and isinstance(rec.get("model"), str) and at is not None \
+            and launched is not None and at >= launched:
+        return rec["model"], "model-switch.json", rec.get("ts")
+    model = seat_launch_run(workspace, seat, rid)[2]
+    return model, ("launch" if model else None), None
+
+
 def binding_hold(workspace: Path, now: Optional[float] = None,
                  identity: Optional[tuple] = None) -> Optional[dict]:
     """The hold in force that would stop the next launch, else None. Read-only.

@@ -5,6 +5,8 @@ Claude Code's `/model <x>` switches the session and saves <x> as the `model` of 
 settings.json, the default every session started from that folder gets. A worker that shares the
 core's folder is switched by switch-model.sh `--shared-restore`, under the core's own switch lock:
 it snapshots the `model` key before the send and puts it back right after, touching no other key.
+Claude Code does not take that lock: the file is compared again just before the rename and the edit is
+redone on fresh content when it changed, so only a write landing in that last instant can still be lost.
 
   shared_default.py snapshot --settings FILE
       prints one JSON line {"has": bool, "model": str|null}
@@ -24,11 +26,26 @@ from pathlib import Path
 ABSENT = object()
 
 
-def _read(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+RETRIES = 5
+
+
+class Raced(OSError):
+    """Another writer kept changing the file while the default was being put back."""
+
+
+def _read_bytes(path: Path) -> bytes:
+    return path.read_bytes()
+
+
+def _parse(raw: bytes) -> dict:
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("the settings file is not a JSON object")
     return data
+
+
+def _read(path: Path) -> dict:
+    return _parse(_read_bytes(path))
 
 
 def snapshot(path: Path) -> dict:
@@ -37,7 +54,7 @@ def snapshot(path: Path) -> dict:
     return {"has": "model" in data, "model": data.get("model")}
 
 
-def _write(path: Path, data: dict) -> None:
+def _stage(path: Path, data: dict) -> str:
     mode = path.stat().st_mode & 0o777
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".shared-default.")
     try:
@@ -45,27 +62,38 @@ def _write(path: Path, data: dict) -> None:
             json.dump(data, f, indent=2)
             f.write("\n")
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    return tmp
 
 
 def restore(path: Path, snap: dict, switched: str) -> str:
-    """Put the snapshotted default back when the key now names `switched`; never another writer's value."""
-    data = _read(path)
-    now = data.get("model", ABSENT)
+    """Put the snapshotted default back when the key now names `switched`; never another writer's value.
+    Only `model` changes. The file is read again right before the rename; if anything changed since the
+    read, the edit is redone on the fresh content, so a concurrent edit to another key is kept."""
     was = snap.get("model") if snap.get("has") else ABSENT
-    if now == was:
-        return "UNCHANGED"
-    if now != switched:
-        return f"OTHER {now if now is not ABSENT else '-'}"
-    if was is ABSENT:
-        data.pop("model", None)
-    else:
-        data["model"] = was
-    _write(path, data)
-    return "RESTORED"
+    for _ in range(RETRIES):
+        raw = _read_bytes(path)
+        data = _parse(raw)
+        now = data.get("model", ABSENT)
+        if now == was:
+            return "UNCHANGED"
+        if now != switched:
+            return f"OTHER {now if now is not ABSENT else '-'}"
+        if was is ABSENT:
+            data.pop("model", None)
+        else:
+            data["model"] = was
+        tmp = _stage(path, data)
+        try:
+            if _read_bytes(path) != raw:
+                continue        # another writer got in: redo from what it wrote
+            os.replace(tmp, path)
+            return "RESTORED"
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    raise Raced(f"the file kept changing; tried {RETRIES} times")
 
 
 def main(argv=None) -> int:

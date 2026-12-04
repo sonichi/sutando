@@ -231,5 +231,68 @@ class Monitor(Base):
         self.assertEqual((did, memo["settled"]), (None, True))
 
 
+class WorkerWatcher(unittest.TestCase):
+    """The watcher as a worker's monitor: no `current` handed in, the runtime's real offer, and the
+    worker's capped model FIRST in that list. The capped model is never the one switched to."""
+
+    WID = "b" * 32
+    SESSION = "sutando-worker-" + "b" * 32
+    ROWS = [{"key": "fable", "arg": "fable", "label": "Fable", "model": "Fable 5.1"},
+            {"key": "opus", "arg": "opus", "label": "Opus", "model": "Opus 5"},
+            {"key": "sonnet", "arg": "sonnet", "label": "Sonnet", "model": "Sonnet 5.5"}]
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name)
+        import core_limit_hold
+        import quota_status
+        core_limit_hold.record_launch_account(self.ws, None, 100.0, seat=self.SESSION, config_dir=None,
+                                              run="run-1", model="fable")
+        for target, name, value in ((runtime_models, "entries", lambda ws, rt: [dict(r) for r in self.ROWS]),
+                                    (quota_status, "worker_run",
+                                     lambda ws, w: {"id": "run-1", "seat": self.SESSION, "runtime": "claude"}
+                                     if w == self.WID else None)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.run_ = Runner()
+        self.keys = []
+
+    def tick(self, memo, state, kind, prompt, now):
+        step = lambda memo_, *a, **k: las.step(memo_, *a, run=self.run_, **k)  # noqa: E731
+        return M.auto_switch_step(memo, self.ws, "/s.sock", self.SESSION, "claude", "Worker one", state, kind,
+                                  prompt, now, True, step=step, send=self.keys.append)
+
+    def test_a_limit_menu_naming_no_model_escapes_then_switches_past_the_capped_model(self):
+        did, memo = self.tick({}, "blocked-human", "session-limit", MENU, 10.0)
+        self.assertEqual((did, self.keys, self.run_.switches), (las.ESCAPED, ["Escape"], []))
+        self.assertEqual(memo["choice"]["arg"], "opus", "chosen on the limit screen, the worker's fable excluded")
+        did, memo = self.tick(memo, "running", None, None, 11.0)
+        self.assertEqual((did, self.run_.switches), (None, []), "resumes only once idle at its composer")
+        with mock.patch.object(las, "pick", lambda *a: self.fail("the choice is not made again after the Escape")):
+            did, memo = self.tick(memo, "idle-ready", None, None, 12.0)
+        self.assertEqual(did, las.SWITCHED)
+        switch, = self.run_.switches
+        self.assertEqual(switch[2], "opus")
+        self.assertEqual(switch[-3:], ["--target", "worker", "--shared-restore"])
+        self.assertEqual(las.spent(self.ws, self.SESSION, 12.0)["from"], "fable")
+        # A second tick, and a second limit episode in the window, never pick the capped model.
+        self.assertEqual(self.tick(memo, "idle-ready", None, None, 13.0)[0], None)
+        self.assertEqual(self.tick({}, "blocked-human", "session-limit", MENU, 20.0)[0], las.SPENT)
+        self.assertEqual([s[2] for s in self.run_.switches], ["opus"])
+
+    def test_a_refused_turn_naming_no_model_switches_past_the_workers_capped_model(self):
+        did, _ = self.tick({}, "blocked-human", "turn-rejected", "You've hit your usage limit · resets 3am", 10.0)
+        self.assertEqual(did, las.SWITCHED)
+        self.assertEqual(self.run_.switches[0][2], "opus")
+
+    def test_a_worker_whose_model_is_unknown_and_a_limit_naming_none_gets_the_card(self):
+        import quota_status
+        with mock.patch.object(quota_status, "worker_run", lambda ws, w: None):
+            self.assertEqual(self.tick({}, "blocked-human", "session-limit", MENU, 10.0)[0], las.NONE)
+        self.assertEqual((self.keys, self.run_.switches), ([], []))
+
+
 if __name__ == "__main__":
     unittest.main()

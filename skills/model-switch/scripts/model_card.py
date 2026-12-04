@@ -54,7 +54,6 @@ Exit 0 done, 1 a negative answer, 2 refused.
 from __future__ import annotations
 
 import argparse
-import calendar
 import hashlib
 import json
 import re
@@ -347,33 +346,11 @@ def _claude_in_use(ws: Path, switched: Optional[str], source: Optional[str]) -> 
     return pick, seen["source"]
 
 
-def _iso_ts(value) -> Optional[float]:
-    try:
-        return float(calendar.timegm(time.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ")))
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
 def worker_model(ws: Path) -> dict:
-    """{model, name, source, ts} for the worker: its last accepted switch (switch-model.sh's record) when
-    newer than its current run's launch, else the model that run was launched on; none when unknown."""
+    """{model, name, source, ts} for the worker (core_limit_hold.worker_model_in_use)."""
     import core_limit_hold
-    import quota_status
-    run = quota_status.worker_run(ws, WORKER) or {}
-    seat, rid = str(run.get("seat") or ""), str(run.get("id") or "")
-    launched = core_limit_hold.seat_launch_at(ws, seat, rid) if seat and rid else None
-    try:
-        rec = json.loads((ws / "state" / "workers" / WORKER / "model-switch.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        rec = {}
-    rec = rec if isinstance(rec, dict) else {}
-    at = _iso_ts(rec.get("ts"))
-    if rec.get("accepted") and isinstance(rec.get("model"), str) and at is not None \
-            and launched is not None and at >= launched:
-        return {"model": rec["model"], "name": name_of(rec["model"]), "source": "model-switch.json",
-                "ts": rec.get("ts")}
-    model = core_limit_hold.seat_launch_run(ws, seat, rid)[2] if seat and rid else None
-    return {"model": model, "name": name_of(model), "source": "launch" if model else None, "ts": None}
+    model, source, ts = core_limit_hold.worker_model_in_use(ws, WORKER)
+    return {"model": model, "name": name_of(model), "source": source, "ts": ts}
 
 
 def still_using(ws: Path, alias: str) -> str:
