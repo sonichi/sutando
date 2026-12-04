@@ -1014,6 +1014,9 @@ def main() -> int:
     def _w1pct(beat):
         return (beat.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct")
 
+    def _w1prof(beat):
+        return beat.get("runtime_profile") if "runtime_profile.v1" in beat.get("capabilities", []) else None
+
     _w1run("i1")
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
         "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
@@ -1047,6 +1050,33 @@ def main() -> int:
         _hbw = _w1beat()
         check(_w1pct(_hbw) == 90.0 and "quota_status.v1" in _hbw.get("capabilities", []),
               "a worker on the core's Claude folder sends the core's quota, its own account unread")
+        check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
+              "a run whose launch record names no model sends no runtime_profile and no capability")
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir(),
+                                    run="i2", model="claude-sonnet-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-sonnet-5" and _w1p.get("shared_with_core") is True
+              and _w1p.get("switch_options") == [] and _w1p.get("workers") == [],
+              "a shared-folder worker's lane sends its launched model as runtime_profile, marked shared with the core")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: True
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2", model="claude-haiku-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and "shared_with_core" not in _w1p,
+              "an own-folder worker's profile is its own launched model, never marked shared")
+    _lane_worker = _conn.lane_worker
+    try:
+        _conn.lane_worker = lambda inst, ws=None: None
+        check(_w1rtc._sutando_runtime_profile_reader() is None, "a lane of an unknown pool worker reads no profile")
+        def _lane_boom(inst, ws=None):
+            raise OSError("connections unreadable")
+        _conn.lane_worker = _lane_boom
+        check(_w1rtc._sutando_runtime_profile_reader() is None,
+              "an unreadable connection record turns the worker's profile off, never the lane")
+    finally:
+        _conn.lane_worker = _lane_worker
     _w1rtc._sutando_worker_has_own_folder = _own_folder
     _cfg = Path(tmp, "claude-core")
     with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):

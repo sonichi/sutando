@@ -3225,6 +3225,28 @@ class CoreWindowRestartTests(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(self.panes(), before, "a second core must not be created")
 
+    def test_a_runtime_switch_restart_replaces_a_claude_core_started_under_the_routing_wrapper(self):
+        # Live 2026-12-01: the runtime card's switch to Codex left this window running (read as `sh`)
+        # and the launcher then refused to heal beside it, exit 3.
+        tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tools, True)
+        routing, claude = tools / "src" / "claude_routing.sh", tools / "claude"
+        routing.parent.mkdir()
+        routing.write_text("claude_unset_local_proxy() { :; }\n")
+        claude.write_text("#!/bin/bash\nexec sleep 300\n")
+        claude.chmod(0o755)
+        wrap = ["sh", "-c", '. "$1"; shift; claude_unset_local_proxy; exec "$@"', "sh", str(routing)]
+        self.session_with(("core", wrap + [str(claude), "--name", "sutando-core"]), ("gateway-x", ["sleep", "300"]))
+        self.tmux("set-environment", "-t", "=sutando-core", "SUTANDO_CORE_RUNTIME", "claude")
+        old, gateway = self.panes()[0], self.gateway()
+        result = self.case.run_launcher("--restart", "--runtime", "codex",
+                                        env_extra={"SUTANDO_TMUX_SOCKET": self.sock})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("not healing", result.stderr)
+        self.assertNotIn(old["wid"], [p["wid"] for p in self.panes()], "the Claude core was left running")
+        self.assertIn(gateway, self.panes())
+        self.core()
+
     def test_a_live_core_is_reused_not_healed(self):
         self.session_with(("core", [str(self.case.bin / "codex"), "-C", "live"]), ("gateway-x", ["sleep", "300"]))
         before = self.panes()

@@ -11,12 +11,13 @@ code box sealed to a key made for this one sign-in (card_seal); the gateway keep
 success `claude auth status --json` in that folder must name a claude.ai account; then its Keychain item
 becomes that account's saved sign-in (claude_signins.adopt, replacing a saved copy of the same account),
 and the folder's item and the folder are deleted. Any other end (a refused code, a value not sealed for
-this sign-in, Cancel, the 600 s wait, a crash) ends the sign-in by its recorded pid and start time,
-deletes the key, the folder's item and the folder. The core's own folder, its Keychain item, its
+this sign-in, Cancel, the 600 s wait, a crash, a newer Add account) ends the sign-in by its recorded pid and start
+time, deletes the key, the folder's item and the folder. The core's own folder, its Keychain item, its
 `.claude.json` and `.credentials.json` are never read or written here.
 
-One sign-in at a time (`claude-add.lock`, taken before the handoff's own lock), none while a switch
-holds the saved sign-ins' lock. Stdlib only, apart from `cryptography` for the sealed box.
+One sign-in at a time (`claude-add.lock`, taken before the handoff's own lock): a new Add account
+replaces one still waiting, whose card then takes nothing. None while a switch holds the saved
+sign-ins' lock. Stdlib only, apart from `cryptography` for the sealed box.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ import claude_signins as signins  # noqa: E402
 HOME = ("state", "claude-add")
 LOCK = ("state", "claude-add.lock")
 NONCE_FILE = "card"
+CARD_FILE = "card.json"     # {nonce, event} of the code card shown for the sign-in waiting, for its replacement
 CODE_INPUT = "code"
 STATUS_WAIT_S = 30.0
 WATCH_GRACE_S, WATCH_POLL_S = 60.0, 2.0
@@ -45,7 +47,6 @@ WATCH_GRACE_S, WATCH_POLL_S = 60.0, 2.0
 CODE_WORDS = r"[A-Za-z0-9_\-.~+/=]{8,700}#[A-Za-z0-9_\-.~+/=]{8,700}"
 
 NOTHING = "Nothing changed in the core."
-WAITING = "A sign-in to add an account is already waiting. Finish it on its card, or tap Cancel there."
 SWITCHING = "An account switch is under way. Tap Add account… again once it has finished."
 NO_SEAL = ("I can't encrypt a sign-in code on this computer (update Sutando), and I never take one unencrypted. "
            "Nothing changed.")
@@ -54,8 +55,8 @@ CANCELLED = "Cancelled the sign-in. " + NOTHING
 STALE = "That sign-in is no longer the one waiting, so I took nothing. " + NOTHING
 UNSEALED = ("That code didn't come encrypted for this sign-in, so I dropped it unread and ended the sign-in. "
             + NOTHING + " Update the app and tap Add account… to start again.")
-NO_VALUE = ("This app didn't send the code encrypted, so I took nothing and ended the sign-in. " + NOTHING
-            + " Update the app and tap Add account… to start again.")
+NO_VALUE = ("This app can't send the sign-in code securely yet, so I took nothing and ended the sign-in. " + NOTHING
+            + " Finish on the computer that runs the core.")
 BAD = "That isn't the code the sign-in page shows, so I ended the sign-in. " + NOTHING + " Tap Add account… to start again."
 FAILED = "The sign-in didn't finish: %s. " + NOTHING + " Tap Add account… to try again."
 NOT_SUBSCRIPTION = ("That sign-in isn't a Claude subscription (claude.ai) account; only those can be added here. "
@@ -64,6 +65,8 @@ NOT_SUBSCRIPTION = ("That sign-in isn't a Claude subscription (claude.ai) accoun
 IN_USE = "That's the account the core is already on, so there's nothing to add. " + NOTHING
 EXPIRED = ("The sign-in wasn't finished within 10 minutes, so I ended it. " + NOTHING
            + " Tap Add account… to start again.")
+# Shown before the newer card is posted, so it names no card to use.
+REPLACED = "Replaced by a newer Add account, so this card takes no code."
 ENDED = "The sign-in ended before a code arrived, so I cleaned it up. " + NOTHING + " Tap Add account… to start again."
 
 
@@ -135,16 +138,22 @@ def sweep(ws: Path, cdir: Optional[Path], log=lambda *a: None) -> bool:
 
 
 def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lambda *a: None) -> dict:
-    """{link, nonce, seal}: Claude Code's sign-in waiting in a new folder of its own. Refused (nothing left
-    behind) while another add waits, while a switch runs, or when no sealed box can be made."""
+    """{link, nonce, seal}: Claude Code's sign-in waiting in a new folder of its own; one still waiting is
+    ended first. Refused (nothing left behind) while a switch runs, or when no sealed box can be made."""
     import secrets
     from ag2_sparrow import card_seal
     with _lock(ws):
         d, staging = paths(ws)
-        if handoff.waiting(d):
-            raise Refused(WAITING)
         if signins.busy(ws):
             raise Refused(SWITCHING)
+        # A closed card or an abandoned sign-in page leaves no Cancel tap: the owner's newer ask wins.
+        replaced = {}
+        if handoff.waiting(d):
+            log("add: a sign-in still waiting was ended for a new one")
+            shown = handoff.read_json(staging.parent / CARD_FILE)
+            if shown.get("event") and shown.get("nonce") == waiting_nonce(d):
+                replaced = {"nonce": str(shown["nonce"]), "event": str(shown["event"])}
+        _forget_card(ws)
         handoff.end(d)
         _drop(ws, cdir, log)
         made = {}
@@ -175,7 +184,28 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
         except (Refused, handoff.Refused, OSError) as e:
             _drop(ws, cdir, log)
             raise e if isinstance(e, Refused) else Refused(NOT_STARTED % (str(e) or type(e).__name__))
-        return {"link": link, "nonce": made["nonce"], "seal": made["seal"]}
+        return {"link": link, "nonce": made["nonce"], "seal": made["seal"], "replaced": replaced}
+
+
+def _forget_card(ws: Path) -> None:
+    try:
+        os.unlink(str(paths(ws)[1].parent / CARD_FILE))
+    except OSError:
+        pass
+
+
+def remember_card(ws: Path, nonce: str, event: str) -> bool:
+    """Note the event of sign-in `nonce`'s code card, so a newer add can mark that card replaced; only
+    while `nonce` is still the one waiting. Whether it was noted."""
+    with _lock(ws):
+        d, staging = paths(ws)
+        if not nonce or waiting_nonce(d) != nonce:
+            return False
+        try:
+            handoff.detached_login.write_private(staging.parent / CARD_FILE, {"nonce": nonce, "event": event})
+        except OSError:
+            return False
+        return True
 
 
 def end(ws: Path, cdir: Optional[Path], nonce: str, log=lambda *a: None) -> bool:
