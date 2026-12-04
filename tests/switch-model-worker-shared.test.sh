@@ -95,7 +95,16 @@ core_snapshot(){ { find "$STATE" -maxdepth 1 -type f ! -name '.*' | sort; cat "$
 worker_as(){ echo "SUTANDO_TMUX_SESSION=sutando-worker-$1"; echo "SUTANDO_WORKER_ID=$1"; }
 field(){ python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(*[d.get(k) for k in sys.argv[2:]])" "$@" 2>/dev/null; }
 # FAKE_SAVE_RAW: the fake CLI saves this text instead, so the default cannot be read back.
-sed -i '' 's|      \[ -n "$folder" \] \&\& printf .*|      [ -n "$folder" ] \&\& { if [ -n "${FAKE_SAVE_RAW:-}" ]; then printf "%s" "$FAKE_SAVE_RAW" > "$folder/settings.json"; else printf '"'"'{"model":"%s"}\\n'"'"' "$model" > "$folder/settings.json"; fi; }|' "$T/bin/tmux"
+python3 - "$T/bin/tmux" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = '[ -n "$folder" ] && printf \'{"model":"%s"}\\n\' "$model" > "$folder/settings.json"'
+new = ('[ -n "$folder" ] && { if [ -n "${FAKE_SAVE_RAW:-}" ]; then printf "%s" "$FAKE_SAVE_RAW" > "$folder/settings.json"; '
+       'else printf \'{"model":"%s"}\\n\' "$model" > "$folder/settings.json"; fi; }')
+assert old in s, "the fake CLI's save line moved"
+open(p, "w").write(s.replace(old, new))
+PY
 grep -q FAKE_SAVE_RAW "$T/bin/tmux" || { echo "FAILED: the fake CLI could not be set up"; exit 1; }
 printf '{"model":"claude-opus-5","permissions":{"allow":["Bash"]}}\n' > "$CORE/settings.json"
 CORE_SETTINGS="$(cat "$CORE/settings.json")"

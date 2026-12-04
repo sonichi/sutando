@@ -988,6 +988,13 @@ def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kin
     return did, memo
 
 
+def auto_switch_outcome(did, now):
+    """(follow-up owed, acted): a switch owes `continue` once idle; a switch or its menu's Escape is this
+    tick's one action, so no other key and no card follows it."""
+    follow = {"key": _FOLLOW_UP["fable-limit-refused"], "at": now} if did == "switched" else None
+    return follow, did in ("switched", "escaped")
+
+
 def host_reports(state, kind, states=(), kinds=()):
     """True when the host said (--no-card-state / --no-card-kind) it reports this block itself."""
     return state in states or (kind is not None and kind in kinds)
@@ -1590,9 +1597,8 @@ def main():
         # The owner's automatic switch on a usage limit, before any card or hold for it.
         auto_did, auto_memo = auto_switch_step(auto_memo, workspace, a.socket, a.session, runtime, a.seat or None,
                                                state, kind, prompt, time.time(), a.auto_answer)
-        if auto_did == "switched":
-            follow_up = {"key": _FOLLOW_UP["fable-limit-refused"], "at": time.time()}
-        auto_acted = auto_did in ("switched", "escaped")
+        auto_follow, auto_acted = auto_switch_outcome(auto_did, time.time())
+        follow_up = auto_follow or follow_up
         # A passive monitor acts on nothing; a worker seat acts only with its pool's restart.
         if a.auto_answer and not auto_acted:
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
@@ -1677,9 +1683,7 @@ def main():
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
-            elif verdict == "escalate" and auto_acted:
-                pass  # switched (or escaping its menu) on the owner's setting: no card for this tick
-            elif verdict == "escalate":
+            elif verdict == "escalate" and not auto_acted:  # a switch on the owner's setting raises no card
                 drive_escalations(hitl, a.session, prompt, state,
                                   lambda k: send_keys(a.socket, a.session, k))
                 # Only the core's own seat owns tasks/; a worker's queue lives elsewhere.

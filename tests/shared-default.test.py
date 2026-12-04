@@ -18,6 +18,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +85,17 @@ class Restore(unittest.TestCase):
         self.assertTrue(said.startswith("FAILED"))
         rc, said = self.cli("restore", "--settings", str(self.path), "--snapshot", "[]", "--switched", "fable")
         self.assertEqual(rc, 1)
+
+    def test_a_settings_file_that_is_no_object_or_cannot_be_written_fails_and_leaves_no_temp(self):
+        self.path.write_text("[]")
+        with self.assertRaises(ValueError):
+            sd.snapshot(self.path)
+        self.write({"model": "sonnet"})
+        with unittest.mock.patch.object(sd.os, "replace", side_effect=OSError("read-only")):
+            with self.assertRaises(OSError):
+                sd.restore(self.path, {"has": True, "model": "opus"}, "sonnet")
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["settings.json"])
+        self.assertEqual(self.read(), {"model": "sonnet"})
 
 
 if __name__ == "__main__":

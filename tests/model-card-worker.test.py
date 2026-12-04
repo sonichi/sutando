@@ -214,6 +214,25 @@ class Refusals(Base):
         self.assertEqual(out["why"], mc.GONE)
         self.assertEqual(self.launched, [])
 
+    def test_a_codex_workers_tap_is_refused_too(self):
+        rc, posted = self.run_(["post", "--room", WORKER_DM])
+        self.RUNTIME = "codex"
+        path = self.ws / "task.txt"
+        path.write_text(task("Switch this worker to Opus", reply_to_event=posted["event_id"]))
+        rc, out = self.run_(["reply", "--task-file", str(path)])
+        self.assertEqual((rc, out["status"]), (2, "refused"))
+        self.assertEqual(self.launched, [])
+
+    def test_a_worker_posts_through_its_own_connection(self):
+        mc.WORKER = WID
+        seen = []
+        handoff = mock.Mock(worker_actions=lambda row: seen.append(row) or mock.Mock(execute="exec"))
+        with mock.patch.dict(sys.modules, {"pool_room_handoff": handoff}):
+            self.assertEqual(mc._execute(self.ws, WROW["instance"]), "exec")
+        self.assertEqual(seen, [WROW])
+        with self.assertRaises(LookupError):
+            mc._worker_row(self.ws, "s-space-other")
+
     def test_a_bad_worker_id_is_refused(self):
         rc, out = self.run_(["--worker", "../x", "status"])
         self.assertEqual((rc, out["why"]), (2, "that is not a worker id"))
@@ -229,6 +248,16 @@ class Refusals(Base):
         with mock.patch.object(connections, "worker_identities", lambda w, ws=None: []):
             with self.assertRaises(LookupError):
                 mc._core(self.ws)
+
+
+class LaunchTime(unittest.TestCase):
+    def test_when_a_workers_run_was_launched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            core_limit_hold.record_launch_account(ws, None, 1234.0, seat="sutando-worker-x", config_dir=None, run="r1")
+            self.assertEqual(core_limit_hold.seat_launch_at(ws, "sutando-worker-x", "r1"), 1234.0)
+            self.assertIsNone(core_limit_hold.seat_launch_at(ws, "sutando-worker-x", "r2"))
+            self.assertIsNone(core_limit_hold.seat_launch_at(ws, "sutando-worker-x", ""))
 
 
 if __name__ == "__main__":

@@ -140,6 +140,32 @@ class Policy(Base):
         self.assertEqual(self.step(memo, run, prompt=None, menu=False), las.SWITCHED)
         self.assertEqual(self.keys, ["Escape"])
 
+    def test_an_unrecorded_or_unstarted_switch_is_a_failure_and_a_lost_line_is_only_lost(self):
+        with mock.patch.object(las, "_write", side_effect=OSError("read-only")):
+            run = Runner()
+            self.assertEqual(self.step({}, run), las.FAILED)
+            self.assertEqual(run.switches, [], "unrecorded, no switch is made")
+
+        def no_bash(argv, **kw):
+            if "--auto-on-limit-setting" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="on\n", stderr="")
+            raise subprocess.TimeoutExpired(argv, 1)
+        self.assertEqual(self.step({}, no_bash, now=5000.0), las.FAILED)
+        self.assertEqual(las.spent(self.ws, "sutando-core", 5000.0)["result"], "failed:None")
+
+        writes = []
+        real = las._write
+
+        def second_fails(*a):
+            writes.append(a)
+            if len(writes) == 2:
+                raise OSError("full")
+            return real(*a)
+        with mock.patch.object(las, "_write", second_fails), \
+                mock.patch("result_publish.publish_text", side_effect=OSError("no results dir")):
+            self.assertEqual(self.step({}, Runner(), seat="W", now=30000.0), las.SWITCHED)
+        self.assertEqual(self.lines(), [])
+
     def test_nothing_offered_is_the_card(self):
         with mock.patch.object(runtime_models, "offer", lambda *a: []):
             self.assertEqual(self.step({}, Runner()), las.NONE)
@@ -188,10 +214,21 @@ class Monitor(Base):
             self.assertEqual(self.call(memo, "idle-ready", None, None, 12.0 + M.AUTO_SWITCH_KEEP_S + 1)[1], {})
 
     def test_the_loop_skips_the_card_and_owes_continue_on_a_switch(self):
+        self.assertEqual(M.auto_switch_outcome("switched", 5.0), ({"key": ("continue", "Enter"), "at": 5.0}, True))
+        self.assertEqual(M.auto_switch_outcome("escaped", 5.0), (None, True))
+        for did in (None, "off", "spent", "none", "failed"):
+            self.assertEqual(M.auto_switch_outcome(did, 5.0), (None, False), did)
         src = (REPO / "src" / "core-input-watch.py").read_text()
-        self.assertIn('if auto_did == "switched":\n            follow_up = {"key": _FOLLOW_UP["fable-limit-refused"]', src)
-        self.assertIn('elif verdict == "escalate" and auto_acted:', src)
+        self.assertIn('elif verdict == "escalate" and not auto_acted:', src)
         self.assertIn("if a.auto_answer and not auto_acted:", src)
+
+    def test_a_step_that_fails_settles_the_episode_and_the_card_follows(self):
+        def broken(*a, **k):
+            raise RuntimeError("boom")
+        with mock.patch("recovery_actions.current_model", lambda ws: None):
+            did, memo = M.auto_switch_step({}, self.ws, "/s.sock", "s", "claude", None, "blocked-human", "usage-limit",
+                                           "Usage limit reached", 1.0, True, step=broken)
+        self.assertEqual((did, memo["settled"]), (None, True))
 
 
 if __name__ == "__main__":

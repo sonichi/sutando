@@ -115,6 +115,17 @@ class Worker(unittest.TestCase):
             self.assertEqual(sci.intercept(self.file, self.ws, self.results, REPO, run=lambda *a, **k: self.fail("ran"),
                                            log=lambda m: None, worker=True), "")
 
+    def test_a_failure_or_another_holder_leaves_the_task_to_the_worker_or_holds_it(self):
+        with mock.patch.object(sci, "request", side_effect=RuntimeError("bad")):
+            self.assertEqual(self.run_with(task("/model")), "")
+            with mock.patch.object(sci, "_claimed", lambda ws, t: True):
+                self.assertEqual(self.run_with(task("/model")), sci.HELD)
+        with mock.patch.object(sci, "_hold", lambda *a: sci.HELD):
+            self.assertEqual(self.run_with(task("/model")), sci.HELD)
+        self.assertEqual(self.calls, [])
+        with mock.patch.object(sci, "answer", lambda *a: False):
+            self.assertEqual(self.run_with(task("/model")), sci.ANSWERED, "the card is out: never a second reply")
+
     def test_a_workers_lane_is_its_owners(self):
         owner = agent_card.lane_owner(self.ws)
         self.assertEqual(owner(WROW["instance"]), OWNER)
