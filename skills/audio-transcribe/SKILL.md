@@ -37,9 +37,10 @@ with the reason on stderr.
   silence. That takes about a minute on a fast connection; later voice notes are
   transcribed locally. Progress goes to `<workspace>/logs/audio-transcribe-setup.log`.
   Run `transcribe.py --setup` to do it in the foreground instead.
-  A lock left by an installer that died is cleared by the next attempt (on
-  Windows, where its process cannot be checked safely, once it is over an hour
-  old); a lock whose installer is still running is never cleared. After a failed install, voice notes
+  Only one install runs at a time: it holds an OS file lock (flock, or
+  msvcrt on Windows) that is released when the installer exits, so an
+  installer that died never blocks the next one. Each install step is capped
+  at 30 minutes. After a failed install, voice notes
   do not start another one for an hour; `transcribe.py --setup` retries at once.
 - **Latency.** On an Apple Silicon Mac a short note takes about 2–3 s end to end
   once warm; the first call after setup is slower (about 10 s). A local call is

@@ -222,86 +222,107 @@ class TestLocalDefault(unittest.TestCase):
         self.assertIn("not installed yet", err.getvalue())
         self.assertTrue((fake.workspace / "logs").is_dir())
 
+    def _hold_lock_in_child(self, venv):
+        """A separate process that takes the setup lock and keeps it until killed."""
+        code = ("import sys,time,importlib.util as u; s=u.spec_from_file_location('t', sys.argv[1]); "
+                "m=u.module_from_spec(s); s.loader.exec_module(m); from pathlib import Path; "
+                "c=m._held_setup_lock(Path(sys.argv[2])); print(c.__enter__(), flush=True); time.sleep(60)")
+        proc = subprocess.Popen([sys.executable, "-c", code, str(SKILL_SCRIPT), str(venv)],
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (proc.kill(), proc.wait(), proc.stdout.close()))
+        self.assertEqual(proc.stdout.readline().strip(), "True")
+        return proc
+
     def test_setup_in_progress_does_not_start_a_second(self):
         fake = _FakeVenv(self, self.mod, ready=False)
-        self.assertTrue(self.mod._take_setup_lock(self.mod._setup_lock(fake.venv)))
+        self._hold_lock_in_child(fake.venv)
+        self.assertTrue(self.mod.setup_running(fake.venv))
         with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
             self.assertIsNone(self.mod.transcribe(_audio_file(self)))
         popen.assert_not_called()
 
-    def _dead_pid(self):
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
-        return proc.pid
-
-    def test_stale_lock_from_a_dead_installer_does_not_block_setup(self):
+    def test_the_lock_is_free_again_once_its_holder_exits(self):
         fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text(str(self._dead_pid()))
-        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
-            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
-        popen.assert_called_once()
-        # The detached installer clears the dead lock and takes it for itself.
-        self.assertTrue(self.mod._take_setup_lock(lock))
-        self.assertEqual(lock.read_text(), str(os.getpid()))
-
-    def _aged(self, lock):
-        old = time.time() - self.mod.SETUP_LOCK_STALE_S - 60
-        os.utime(lock, (old, old))
-
-    def test_an_old_lock_held_by_a_live_installer_is_never_reclaimed(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        self.assertTrue(self.mod._take_setup_lock(lock))  # this live process holds it
-        self._aged(lock)
-        self.assertFalse(self.mod._lock_is_stale(lock))
-        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
-            self.mod.transcribe(_audio_file(self))
-        popen.assert_not_called()
-        self.assertFalse(self.mod._take_setup_lock(lock))
-        self.assertEqual(lock.read_text(), str(os.getpid()))
-
-    def test_an_old_lock_naming_no_process_is_stale_by_age(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text("")
-        self._aged(lock)
-        self.assertTrue(self.mod._lock_is_stale(lock))
+        holder = self._hold_lock_in_child(fake.venv)
+        self.assertTrue(self.mod.setup_running(fake.venv))
+        holder.kill()
+        holder.wait()
+        self.assertTrue(self.mod._setup_lock(fake.venv).exists())  # the file stays; the OS lock went
+        self.assertFalse(self.mod.setup_running(fake.venv))
         with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
             self.mod.transcribe(_audio_file(self))
         popen.assert_called_once()
 
-    def test_windows_never_signals_the_holder_and_waits_out_a_live_lock(self):
-        # os.kill(pid, 0) terminates the process on Windows, so it must never be called there.
+    def test_an_old_lock_file_with_no_holder_is_free(self):
         fake = _FakeVenv(self, self.mod, ready=False)
         lock = self.mod._setup_lock(fake.venv)
         lock.parent.mkdir(parents=True, exist_ok=True)
         lock.write_text("4242")
-        with patch.object(self.mod.sys, "platform", "win32"), \
-             patch.object(self.mod.os, "kill", side_effect=AssertionError("os.kill on Windows")):
-            self.assertFalse(self.mod._lock_is_stale(lock))
-            with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
-                self.assertIsNone(self.mod.transcribe(_audio_file(self)))  # a second call
-            popen.assert_not_called()
-            self.assertFalse(self.mod._take_setup_lock(lock))
-            self.assertEqual(lock.read_text(), "4242")
+        os.utime(lock, (0, 0))
+        self.assertFalse(self.mod.setup_running(fake.venv))
+        self.assertFalse(self.mod.setup_running(fake.venv.with_name("never")))
 
-    def test_windows_recovers_a_dead_owner_by_age_alone(self):
+    def test_setup_refuses_while_another_holds_the_lock(self):
         fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text("4242")
-        self._aged(lock)
+        engine = self.mod.local_engine()
+        self._hold_lock_in_child(fake.venv)
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "run") as run, redirect_stderr(err):
+            self.assertFalse(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
+        run.assert_not_called()
+        self.assertIn("setup already running", err.getvalue())
+
+    def _fake_msvcrt(self):
+        """msvcrt.locking semantics: one holder per file; a handle closed by exit releases it."""
+        held = {}
+        mod = types.ModuleType("msvcrt")
+        mod.LK_NBLCK, mod.LK_UNLCK = 2, 0
+
+        def locking(fd, mode, nbytes):
+            key = os.fstat(fd).st_ino
+            if mode == mod.LK_NBLCK:
+                if key in held:
+                    raise OSError(36, "Resource deadlock avoided")
+                held[key] = fd
+            elif held.get(key) == fd:
+                del held[key]
+
+        mod.locking = MagicMock(side_effect=locking)
+        return mod, held
+
+    def test_windows_uses_msvcrt_and_a_second_call_waits_for_the_live_installer(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        msvcrt, held = self._fake_msvcrt()
         with patch.object(self.mod.sys, "platform", "win32"), \
+             patch.dict(sys.modules, {"msvcrt": msvcrt}), \
              patch.object(self.mod.os, "kill", side_effect=AssertionError("os.kill on Windows")):
-            self.assertTrue(self.mod._lock_is_stale(lock))
+            with self.mod._held_setup_lock(fake.venv) as first:
+                self.assertTrue(first)
+                self.assertTrue(self.mod.setup_running(fake.venv))
+                with patch.object(self.mod.subprocess, "Popen") as popen, \
+                     redirect_stderr(io.StringIO()):
+                    self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+                popen.assert_not_called()
+            self.assertEqual(held, {})  # released with the holder
+            self.assertFalse(self.mod.setup_running(fake.venv))
             with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
                 self.mod.transcribe(_audio_file(self))
             popen.assert_called_once()
-            self.assertTrue(self.mod._take_setup_lock(lock))
-        self.assertEqual(lock.read_text(), str(os.getpid()))
+        modes = [c.args[1] for c in msvcrt.locking.call_args_list]
+        self.assertIn(msvcrt.LK_UNLCK, modes)
+
+    def test_a_hung_install_step_times_out_and_records_the_failure(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        engine = self.mod.local_engine()
+        fake.venv.mkdir(parents=True, exist_ok=True)
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "run",
+                          side_effect=subprocess.TimeoutExpired("pip", 1)) as run, redirect_stderr(err):
+            self.assertFalse(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
+        self.assertEqual(run.call_args.kwargs["timeout"], self.mod.SETUP_STEP_TIMEOUT_S)
+        self.assertIn("(timeout)", err.getvalue())
+        self.assertTrue(self.mod._setup_failed_stamp(fake.venv).exists())
+        self.assertFalse(self.mod.setup_running(fake.venv))
 
     def test_setup_that_cannot_start_says_so(self):
         _FakeVenv(self, self.mod, ready=False)
@@ -311,49 +332,6 @@ class TestLocalDefault(unittest.TestCase):
             self.assertIsNone(self.mod.transcribe(_audio_file(self)))
         self.assertIn("setup could not start: no exec", err.getvalue())
 
-    def test_a_fresh_lock_still_being_written_is_not_stale(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text("")
-        self.assertFalse(self.mod._lock_is_stale(lock))
-        self.assertFalse(self.mod._take_setup_lock(lock))
-        self.assertFalse(self.mod._lock_is_stale(lock.with_name("absent.lock")))
-
-    def test_a_lock_retaken_during_cleanup_is_put_back(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text(str(self._dead_pid()))
-        real_rename = os.rename
-
-        def racing_rename(src, dst):
-            Path(src).write_text(str(os.getpid()))  # a live installer wins the race
-            real_rename(src, dst)
-
-        with patch.object(self.mod.os, "rename", side_effect=racing_rename):
-            self.assertFalse(self.mod._take_setup_lock(lock))
-        self.assertEqual(lock.read_text(), str(os.getpid()))
-        self.assertEqual(sorted(p.name for p in lock.parent.glob("*.stale-*")), [])
-
-    def test_a_lock_whose_pid_cannot_be_signalled_is_live(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        lock.write_text("1")
-        with patch.object(self.mod.os, "kill", side_effect=PermissionError):
-            self.assertFalse(self.mod._lock_is_stale(lock))
-
-    def test_setup_refuses_while_another_holds_the_lock(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        engine = self.mod.local_engine()
-        self.assertTrue(self.mod._take_setup_lock(self.mod._setup_lock(fake.venv)))
-        err = io.StringIO()
-        with patch.object(self.mod.subprocess, "run") as run, redirect_stderr(err):
-            self.assertFalse(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
-        run.assert_not_called()
-        self.assertIn("setup already running", err.getvalue())
-
     def test_failed_setup_backs_off_background_retries_for_an_hour(self):
         fake = _FakeVenv(self, self.mod, ready=False)
         engine = self.mod.local_engine()
@@ -362,7 +340,7 @@ class TestLocalDefault(unittest.TestCase):
             self.assertFalse(self.mod.setup_local(engine, self.mod.local_model(engine), fake.venv))
         stamp = self.mod._setup_failed_stamp(fake.venv)
         self.assertTrue(stamp.exists())
-        self.assertFalse(self.mod._setup_lock(fake.venv).exists())
+        self.assertFalse(self.mod.setup_running(fake.venv))
         err = io.StringIO()
         with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(err):
             self.assertIsNone(self.mod.transcribe(_audio_file(self)))

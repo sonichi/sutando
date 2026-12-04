@@ -49,7 +49,8 @@ DEFAULT_MODELS = {"mlx": "mlx-community/whisper-large-v3-turbo", "faster-whisper
 READY_MARKER = ".sutando-stt-ready"
 # Under the bridges' 25 s subprocess cap, so this process reports the failure itself.
 LOCAL_TIMEOUT_S = 20
-SETUP_LOCK_STALE_S = 3600
+# Bounds each install step, so an installer that hangs exits and frees the setup lock.
+SETUP_STEP_TIMEOUT_S = 1800
 SETUP_RETRY_BACKOFF_S = 3600
 
 
@@ -192,91 +193,91 @@ def _setup_failed_stamp(venv: Path) -> Path:
     return venv.parent / "stt-setup.failed"
 
 
-def _pid_alive(pid: int) -> Optional[bool]:
-    """Whether `pid` runs; None where that cannot be checked safely (on Windows os.kill terminates)."""
-    if pid <= 0 or sys.platform == "win32":
-        return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
+def _try_lock(fh) -> bool:
+    """Take an exclusive lock on `fh` without waiting; the OS drops it when the holder exits."""
+    if sys.platform == "win32":
+        import msvcrt  # noqa: PLC0415
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
         return True
+    import fcntl  # noqa: PLC0415
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
     return True
 
 
-def _lock_is_stale(lock: Path) -> bool:
-    """A lock whose installer is gone; by age only where its process cannot be checked.
-
-    A lock naming a process that is still running is never stale, however old it is."""
-    try:
-        age = time.time() - lock.stat().st_mtime
-        text = lock.read_text().strip()
-    except OSError:
-        return False
-    alive = _pid_alive(int(text) if text.isdigit() else 0)
-    if alive is not None:
-        return not alive
-    return age > SETUP_LOCK_STALE_S
-
-
-def _clear_stale_lock(lock: Path) -> None:
-    try:
-        before = lock.read_text()
-    except OSError:
-        return
-    if not _lock_is_stale(lock):
-        return
-    aside = lock.with_name(f"{lock.name}.stale-{os.getpid()}")
+def _unlock(fh) -> None:
     with contextlib.suppress(OSError):
-        os.rename(lock, aside)
-        if aside.read_text() != before:
-            # A live installer took the lock between the check and the move: put its lock back.
-            with contextlib.suppress(OSError):
-                os.link(aside, lock)
-        aside.unlink()
+        if sys.platform == "win32":
+            import msvcrt  # noqa: PLC0415
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def _take_setup_lock(lock: Path) -> bool:
-    """True when this process now owns the setup lock; a stale lock is cleared first."""
+@contextlib.contextmanager
+def _held_setup_lock(venv: Path):
+    """Yield True while this process holds the setup lock, False when another installer does.
+
+    The lock file itself is never deleted: ownership is the OS lock, not the file's existence."""
+    lock = _setup_lock(venv)
     lock.parent.mkdir(parents=True, exist_ok=True)
-    _clear_stale_lock(lock)
-    try:
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
+    with open(lock, "a+b") as fh:
+        held = _try_lock(fh)
+        try:
+            yield held
+        finally:
+            if held:
+                _unlock(fh)
+
+
+def setup_running(venv: Path) -> bool:
+    """True while a live installer holds the setup lock."""
+    if not _setup_lock(venv).exists():
         return False
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
-    return True
+    with _held_setup_lock(venv) as held:
+        return not held
 
 
 def setup_local(engine: str, model: str, venv: Optional[Path] = None) -> bool:
     """Create the venv, install the engine, download the model, then mark it ready."""
     venv = venv or stt_venv()
-    lock = _setup_lock(venv)
-    if not _take_setup_lock(lock):
-        print(f"[audio-transcribe] setup already running ({lock})", file=sys.stderr)
-        return False
-    try:
-        py = _venv_python(venv)
-        steps = []
-        if not py.exists():
-            steps.append([sys.executable, "-m", "venv", str(venv)])
-        steps.append([str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q",
-                      *ENGINE_PACKAGES[engine]])
-        steps.append([str(py), str(WORKER), "warm", engine, model])
-        for argv in steps:
-            print(f"[audio-transcribe] setup: {' '.join(argv[-3:])}", file=sys.stderr, flush=True)
-            if subprocess.run(argv).returncode != 0:
-                print(f"[audio-transcribe] setup failed at: {' '.join(argv)}", file=sys.stderr)
-                _setup_failed_stamp(venv).write_text(f"{int(time.time())}\n", encoding="utf-8")
-                return False
-        (venv / READY_MARKER).write_text(_ready_tag(engine, model) + "\n", encoding="utf-8")
-        _setup_failed_stamp(venv).unlink(missing_ok=True)
-        return True
-    finally:
-        with contextlib.suppress(OSError):
-            lock.unlink()
+    with _held_setup_lock(venv) as held:
+        if not held:
+            print(f"[audio-transcribe] setup already running ({_setup_lock(venv)})", file=sys.stderr)
+            return False
+        return _install(engine, model, venv)
+
+
+def _install(engine: str, model: str, venv: Path) -> bool:
+    """Create the venv, install the engine, warm the model; every step is time-bounded."""
+    py = _venv_python(venv)
+    steps = []
+    if not py.exists():
+        steps.append([sys.executable, "-m", "venv", str(venv)])
+    steps.append([str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q",
+                  *ENGINE_PACKAGES[engine]])
+    steps.append([str(py), str(WORKER), "warm", engine, model])
+    for argv in steps:
+        print(f"[audio-transcribe] setup: {' '.join(argv[-3:])}", file=sys.stderr, flush=True)
+        try:
+            rc = subprocess.run(argv, timeout=SETUP_STEP_TIMEOUT_S).returncode
+        except subprocess.TimeoutExpired:
+            rc = "timeout"
+        if rc != 0:
+            print(f"[audio-transcribe] setup failed at: {' '.join(argv)} ({rc})", file=sys.stderr)
+            _setup_failed_stamp(venv).write_text(f"{int(time.time())}\n", encoding="utf-8")
+            return False
+    (venv / READY_MARKER).write_text(_ready_tag(engine, model) + "\n", encoding="utf-8")
+    _setup_failed_stamp(venv).unlink(missing_ok=True)
+    return True
 
 
 def _start_background_setup(venv: Path) -> str:
@@ -284,8 +285,7 @@ def _start_background_setup(venv: Path) -> str:
 
     Returns "running" (a live install holds the lock), "backoff" (setup failed within the
     hour; only `--setup` retries sooner) or "started"."""
-    lock = _setup_lock(venv)
-    if lock.exists() and not _lock_is_stale(lock):
+    if setup_running(venv):
         return "running"
     try:
         if time.time() - _setup_failed_stamp(venv).stat().st_mtime < SETUP_RETRY_BACKOFF_S:
