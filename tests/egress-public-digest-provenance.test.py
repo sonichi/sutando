@@ -515,6 +515,53 @@ class HelperContract:
         self.assertEqual(found, frozenset())
         self.assertLess(waited, 5)
 
+    def test_lookup_workers_are_capped_and_a_finished_worker_frees_its_slot(self):
+        self.assertEqual(self.mod.MAX_LOOKUP_WORKERS, 4)
+        release, entered, body = threading.Event(), threading.Semaphore(0), review_body()
+        self.addCleanup(release.set)
+
+        def stalled(path, timeout=None):
+            entered.release()
+            release.wait(20)
+            raise OSError("stalled")
+
+        def lookup_threads():
+            return [t for t in threading.enumerate() if t.name == "public-digest-lookup"]
+
+        deadline = time.monotonic() + 10  # workers left by earlier tests end first
+        while lookup_threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(lookup_threads(), [])
+        with mock.patch.object(self.mod, "TOTAL_BUDGET_S", 0.05):
+            for _ in range(4):
+                self.assertEqual(self.mod.verified_public_digests(body, SOURCES, stalled), frozenset())
+                self.assertTrue(entered.acquire(timeout=5))
+        workers = lookup_threads()
+        self.assertEqual(len(workers), 4)
+        self.assertTrue(all(t.daemon for t in workers))
+        refused = Fetch()
+        with mock.patch.object(self.mod.threading, "Thread") as started:
+            self.assertEqual(self.mod.verified_public_digests(body, SOURCES, refused), frozenset())
+        started.assert_not_called()
+        self.assertEqual(refused.calls, [])
+        self.assertEqual(len(lookup_threads()), 4)
+        if self.mod is public_digest:  # the source guard shares these slots: the result is withheld
+            with self.assertRaises(TeamResultLeakError):
+                guard(body, Fetch())
+        release.set()
+        for worker in workers:
+            worker.join(5)
+        self.assertEqual(lookup_threads(), [])
+        for _ in range(6):  # every slot is free again, and a finished lookup returns its own
+            self.assertEqual(self.mod.verified_public_digests(body, SOURCES, Fetch()), {DIGEST})
+
+    def test_a_worker_that_cannot_start_returns_its_slot(self):
+        with mock.patch.object(self.mod.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            for _ in range(6):
+                self.assertEqual(self.mod.verified_public_digests(review_body(), SOURCES, Fetch()),
+                                 frozenset())
+        self.assertEqual(self.mod.verified_public_digests(review_body(), SOURCES, Fetch()), {DIGEST})
+
     def test_only_an_explicitly_public_repository_counts(self):
         body = review_body()
         self.assertEqual(self.mod.verified_public_digests(body, SOURCES, Fetch()), {DIGEST})

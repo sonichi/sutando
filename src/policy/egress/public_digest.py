@@ -50,6 +50,7 @@ CHECK_RUN_APP = "github-actions"
 MAX_CITED_RUNS = 5
 FETCH_TIMEOUT_S = 10
 TOTAL_BUDGET_S = 15
+MAX_LOOKUP_WORKERS = 4
 GITHUB_API = "https://api.github.com/"
 MAX_RESPONSE_BYTES = 1 << 20
 
@@ -136,6 +137,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# A worker abandoned at the budget holds its slot until it ends, so stalled lookups cannot pile up threads.
+_LOOKUP_SLOTS = threading.BoundedSemaphore(MAX_LOOKUP_WORKERS)
 
 
 def anonymous_fetch(api_path: str, timeout: float = FETCH_TIMEOUT_S) -> dict:
@@ -237,6 +240,7 @@ def verified_public_digests(body: str, sources: Iterable, fetch: Fetch = anonymo
     """Digests in `body` that a cited, allowlisted check run in a public repository itself published.
 
     Returns within TOTAL_BUDGET_S: the lookups run on a worker that is abandoned, releasing nothing, at the budget.
+    With MAX_LOOKUP_WORKERS workers still running, it starts none and releases nothing.
     """
     allowed = {}
     for repo, check in sources or ():
@@ -248,11 +252,24 @@ def verified_public_digests(body: str, sources: Iterable, fetch: Fetch = anonymo
              if f"{c[0]}/{c[1]}".lower() in allowed]
     if not cited:
         return frozenset()
+    if not _LOOKUP_SLOTS.acquire(blocking=False):
+        _warn("too many digest lookups are still running")
+        return frozenset()
     done: list = []
     deadline = time.monotonic() + TOTAL_BUDGET_S
-    worker = threading.Thread(target=lambda: done.append(_verify(cited, allowed, fetch, deadline)),
-                              name="public-digest-lookup", daemon=True)
-    worker.start()
+
+    def work():
+        try:
+            done.append(_verify(cited, allowed, fetch, deadline))
+        finally:
+            _LOOKUP_SLOTS.release()
+
+    worker = threading.Thread(target=work, name="public-digest-lookup", daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:  # no thread could be started
+        _LOOKUP_SLOTS.release()
+        return frozenset()
     worker.join(TOTAL_BUDGET_S)
     return frozenset(done[0] & candidates) if done else frozenset()
 
