@@ -75,7 +75,13 @@ s.observe(True, 0)
 s.observe(False, 1000)
 check("clock-backwards-restarts-run", s.observe(False, 500) is False and s.observe(False, 799) is False)
 
+s = cue.UnhealthyStreak(300)
+check("unhealthy-for-zero-when-healthy", s.unhealthy_for() == 0.0)
+check("observe-defaults-to-now", s.observe(True) is False and s.observe(False) is False and s.since is not None)
+
 # --- config ---
+os.environ.pop("SLACK_UNHEALTHY_EXIT_SEC", None)
+check("config-real-getter-default", cue.exit_after_s("slack") == 300.0)
 check("config-key", cue.config_key("slack") == "SLACK_UNHEALTHY_EXIT_SEC")
 check("config-default", cue.exit_after_s("slack", lambda k, d: d) == 300.0)
 check("config-override", cue.exit_after_s("slack", lambda k, d: "600") == 600.0)
@@ -176,10 +182,21 @@ if mod is not None:
     watcher.start()
     check("send-is-stalled", send_entered.wait(10), "result_watcher never reached the send")
 
+    # One probe that raises must be logged and survived, not end the health thread.
+    real_healthy, raised = mod._socket_healthy, []
+
+    def _flaky_healthy():
+        if not raised:
+            raised.append(1)
+            raise RuntimeError("probe failed")
+        return real_healthy()
+
+    mod._socket_healthy = _flaky_healthy
     t = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1}, daemon=True)
     t.start()
     time.sleep(2.5)
     check("watchdog-healthy-no-exit", exits == [] and t.is_alive(), f"exits={exits}")
+    check("watchdog-survives-a-raising-probe", raised == [1] and t.is_alive())
 
     client.connected = False
     dropped = time.time()
