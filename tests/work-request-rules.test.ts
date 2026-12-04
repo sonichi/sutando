@@ -107,6 +107,13 @@ describe('rules: duplicate only for the same request again', () => {
 		assert.equal(check('Move the report from Archive to Drafts', '', { openTasks: moved }).action, 'submit');
 		assert.deepEqual(check('please move the report from Drafts to Archive', '', { openTasks: moved }), { action: 'duplicate', of: 'task-7' });
 	});
+	it('one changed qualifier is a correction, not a duplicate', () => {
+		const ask = 'Summarize the December planning notes from the finance team, including vendor costs, renewal deadlines, staffing plans, and budget assumptions';
+		const fix = ask.replace('including', 'excluding');
+		assert.equal(sameRequest(ask, fix), false);
+		assert.equal(check(fix, '', { openTasks: [{ id: 'task-8', text: ask }] }).action, 'submit');
+		assert.equal(sameRequest('Do not merge PR 5333', 'Do merge PR 5333'), false);
+	});
 	it('empty texts never match', () => {
 		assert.equal(sameRequest('', ''), false);
 		assert.equal(sameRequest('???', '!!!'), false);

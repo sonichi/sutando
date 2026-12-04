@@ -70,19 +70,11 @@ function words(text: string): string[] {
 	}
 	return out;
 }
-const numbersOf = (w: Set<string>) => [...w].filter((x) => /^\d+$/.test(x)).sort().join(',');
-
-/** The same request again: the same numbers, nearly the same words, and the shared words in the same order. Anything less is a new request. */
+/** The same request again: after filler is dropped, the same words in the same order. Any other difference is a new request. */
 export function sameRequest(a: string, b: string): boolean {
 	const la = words(a); const lb = words(b);
-	const wa = new Set(la); const wb = new Set(lb);
-	if (!wa.size || !wb.size || numbersOf(wa) !== numbersOf(wb)) return false;
-	let shared = 0;
-	for (const x of wa) if (wb.has(x)) shared++;
-	if (shared / (wa.size + wb.size - shared) < 0.85) return false;
-	// "from Drafts to Archive" and "from Archive to Drafts" share every word; order tells them apart.
-	const oa = la.filter((x) => wb.has(x)); const ob = lb.filter((x) => wa.has(x));
-	return oa.length === ob.length && oa.every((x, k) => x === ob[k]);
+	// "including" vs "excluding", "Drafts to Archive" vs "Archive to Drafts": one changed or moved word is a correction.
+	return la.length > 0 && la.length === lb.length && la.every((x, k) => x === lb[k]);
 }
 
 const ARTIFACT = '(?:app|application|website|site|page|document|doc|report|article|essay|paper|code|script|program|tool|game|tracker|dashboard|proposal|spec|plan|deck|slides|presentation|picture|image|illustration|video|logo)s?';
