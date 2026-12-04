@@ -96,14 +96,25 @@ def usable(data: dict) -> bool:
     return not data["ok"] or (isinstance(data.get("label"), str) and bool(data["label"].strip()))
 
 
-def write_request(config_dir, key: str, nonce: str, now: float) -> None:
+REMOVE_VERSION = 3      # {"v": 3, "op": "remove", "key", "then"}: an app that reads only v2 refuses it unread
+
+
+def write_removal(config_dir, key: str, then, nonce: str, now: float, signs_out: bool = False) -> None:
+    """The request to remove saved account `key`, saying what its card said: `then` is the saved account to move
+    to first (the card said `key` is in use), `signs_out` that the agent is signed out instead (in use, no other
+    saved). With neither the card said `key` is not in use, and the app signs nothing out."""
+    more = {"v": REMOVE_VERSION, "op": "remove", "then": then or None}
+    write_request(config_dir, key, nonce, now, dict(more, signs_out=True) if signs_out and not then else more)
+
+
+def write_request(config_dir, key: str, nonce: str, now: float, more=None) -> None:
     """The request, whole and owner-only, linked in only where there is none (two writers cannot both win)."""
     path = Path(config_dir) / REQUEST
     tmp = path.with_name("%s.%s.tmp" % (REQUEST, nonce))
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"v": VERSION, "key": key, "nonce": nonce, "at": int(now)}))
+            f.write(json.dumps(dict({"v": VERSION, "key": key, "nonce": nonce, "at": int(now)}, **(more or {}))))
             f.flush()
             os.fsync(f.fileno())
         os.link(str(tmp), str(path))
@@ -160,6 +171,17 @@ def consumer_takes(config_dir, runtime: str, now=None) -> bool:
     except ValueError:
         return False
     return consumer_live(data, runtime, now)
+
+
+def consumer_removes(config_dir, runtime: str) -> bool:
+    """Whether the app says it also removes a saved account of `runtime` on request (the marker's `remove`)."""
+    text, _ = read_regular(str(Path(config_dir) / CONSUMER), FILE_MAX, follow=False)
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        return False
+    removes = data.get("remove") if isinstance(data, dict) and data.get("v") == VERSION else None
+    return consumer_takes(config_dir, runtime) and isinstance(removes, list) and runtime in removes
 
 
 def retire_claims(config_dir, older_than: float, now=None) -> int:
