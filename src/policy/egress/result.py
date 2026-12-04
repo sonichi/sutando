@@ -611,6 +611,60 @@ def namespace_problems(directory: Path) -> list:
     return problems
 
 
+DROPPED_FIELD = "dropped"
+_DROP_WHY_MAX = 200
+
+
+def _one_line_text(value, limit: int) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def mark_review_dropped(path: Path, why: str, now=None) -> "bool | None":
+    """Mark a live, undelivered review dropped: True marked now, False nothing to mark (already marked
+    or no longer pending), None the write was refused; an unreadable or unwritable record raises."""
+    record = read_json_strict(Path(path))
+    if not isinstance(record, dict):
+        raise ValueError("the review record is not a JSON object")
+    if record.get(DROPPED_FIELD) or record.get("status") != "pending_dm":
+        return False
+    when = datetime.fromtimestamp(float(time.time() if now is None else now), timezone.utc).isoformat()
+    marked = {**record, DROPPED_FIELD: {"at": when, "why": _one_line_text(why, _DROP_WHY_MAX)}}
+    if update_record(Path(path), marked, expect=record_version(record)):
+        return True
+    current = read_json_strict(Path(path))
+    if isinstance(current, dict) and (current.get(DROPPED_FIELD) or current.get("status") != "pending_dm"):
+        return False  # another writer marked it or moved it on meanwhile
+    return None
+
+
+def dropped_review_notice(task_id: str, why: str) -> str:
+    """What the owner is told about a dropped review: the task and the reason, never its content."""
+    return (f"A reply withheld from a shared room could not be delivered to you for private review "
+            f"(task {_one_line_text(task_id, 120)}): {_one_line_text(why, _DROP_WHY_MAX)}. "
+            "Its content is not shown here; the record stays on this machine.")
+
+
+def dropped_reviews(state_dir: Path) -> list:
+    """Read-only, no lock: each live review still undelivered after it was dropped, as
+    {"task_id", "review_id", "at", "why"}, oldest first. Never the withheld body."""
+    directory = Path(state_dir) / WITHHELD_RESULT_DIR
+    found = []
+    for path in entries(directory, "wr_*.json"):
+        try:
+            record = read_json_strict(path)
+        except (OSError, ValueError):
+            continue  # namespace_problems reports these
+        if not isinstance(record, dict) or record.get("status") != "pending_dm":
+            continue
+        dropped = record.get(DROPPED_FIELD)
+        if not isinstance(dropped, dict):
+            continue
+        found.append({"task_id": _one_line_text(record.get("task_id"), 120),
+                      "review_id": path.stem, "at": str(dropped.get("at") or ""),
+                      "why": _one_line_text(dropped.get("why"), _DROP_WHY_MAX)})
+    return sorted(found, key=lambda d: d["at"])
+
+
 def _walk(path) -> "int | None":
     # lstat each step from the record namespace (or the parent) down: a link is unknown, and so is
     # a file on the way (ENOTDIR); None only when genuinely absent below a real, readable directory.
