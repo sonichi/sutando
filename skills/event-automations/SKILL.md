@@ -20,8 +20,7 @@ are in `skills/ag2-space-mcp/SKILL.md`.
 - Changes (`create`, `update`, `enable`, `pause`, `resume`, `delete`): run them
   with `space.action.execute`, with an `operation_id`. Reuse it only to retry
   the same change.
-- Pass the `task_id` of the owner's message on both. Without it the account
-  reads are refused.
+- Pass the `task_id` of the task you are on when you have one.
 
 Before setting one up, check automations are on for this owner: read
 `account.automations.limits`. They are off if the Action is not offered
@@ -60,7 +59,7 @@ Sutando Station, and don't show trigger ids unless asked.
    (a list of slugs such as `github`, `linear`, `gmail`; add
    `"mode": "switch"` when the wrong account is connected). Tell the owner
    the card is in their DM, then carry on once it is connected. Only if the
-   card is refused, tell them to connect it in Settings → Apps → Connected apps.
+   card is refused, tell them to connect it in Settings → Integrations.
 5. Give the config exactly the keys listed for that source, and no others.
    An extra key is refused (`INVALID_INPUT`, "source configuration is
    invalid").
@@ -174,7 +173,7 @@ running automations.
 | Someone pushes to a GitHub repository | `GITHUB_COMMIT_EVENT` | `{owner, repo}` | about a minute |
 | A pull request is opened or closed (new commits: not confirmed) | `GITHUB_PULL_REQUEST_EVENT` | `{owner, repo}` | about a minute |
 | A PR is ready for review, is merged (review requested: not confirmed yet); an issue or PR is labeled, assigned, closed or reopened | `GITHUB_ISSUE_EVENT_OCCURRED_TRIGGER` | `{owner, repo}` | 1 to 10 minutes |
-| A GitHub Actions (CI) run starts or finishes | `GITHUB_WORKFLOW_RUN_CREATED` | `{owner, repo}` | up to 5 minutes |
+| A GitHub Actions (CI) run is first seen (not when it finishes) | `GITHUB_WORKFLOW_RUN_CREATED` | `{owner, repo}` | up to 5 minutes |
 | A new GitHub issue is opened | `GITHUB_ISSUE_ADDED_EVENT` | `{owner, repo}` | about a minute |
 | A Linear issue in one team changes | `LINEAR_ISSUE_UPDATED_TRIGGER` | `{team_id}` (the team's id, a lowercase UUID) | pushed, usually quick (not timed) |
 
@@ -215,8 +214,10 @@ Say so plainly when asked; don't promise it.
   reviewer, so the instruction should say to open the link and check. Tell
   the owner the "review requested" event is not confirmed yet.
 - **"Ping me about new issues."** GitHub new issue. Card only, `for` empty.
-- **"Tell me when CI fails."** GitHub CI run. Warn that a long run may arrive
-  before it has a result.
+- **"Tell me when CI fails."** Not the GitHub CI run: it is sent once, when the
+  run is first seen, so a later failure sends nothing. Offer a scheduled check
+  of completed runs instead. Use the CI run source for "tell me when a run
+  starts".
 - **"Watch my Linear team."** Ask which team; get its id from Linear (a
   connected-app tool that lists teams). Use the id, not the name or key.
 - **"Why didn't I get a card?"** Check the delay first. Then `runs.list` for
@@ -271,7 +272,7 @@ If it is not listed:
 3. If the app is offered but not connected, post its Connect card
    (`account.connectors.request`). If the app is not offered at all, there is
    no card for that: tell the owner they can ask for it in
-   Settings → Apps → Integrations → "Request an app".
+   Settings → Integrations → "Request an app".
 
 Never set up your own webhooks, polling loops or app registrations for this.
 
