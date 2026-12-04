@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -241,147 +242,86 @@ class ConcurrentRequests(Base):
         self.assertEqual(RA.download(results["two"][0], ROOM, runner=runner, room_ops="/x"), JPEG)
 
 
-class UntiedImages(Base):
-    """Agents often upload the image standalone and then reply to the ask in text."""
+class RequestCode(Base):
+    """An untied image counts only when its own caption carries this request's code."""
 
-    FA = staticmethod(lambda msgs, asks: gen.room_agent.find_image(msgs, asks))
+    FIND = staticmethod(lambda msgs, asks, code: gen.room_agent.find_image(msgs, asks, code))
 
-    def test_the_exact_live_shape_is_accepted(self):
-        # ask, then a standalone m.image, then ~12 s later a text reply to the ask (newest first)
-        msgs = [dict(text(AGENT, "Here's the image you asked for.", ev="$t"), in_reply_to="$ask1"),
-                image(AGENT, ev="$img"), ask_msg("$ask1", AGENT)]
-        got, _, unsure = self.FA(msgs, {"$ask1": AGENT})
-        self.assertEqual((got["event_id"], unsure), ("$img", False))
-        room = FakeRoom(lambda n, asks: msgs, self.ws)
-        rc, line = self.run_main(room)
-        self.assertEqual((rc, line["model"]), (0, f"room-agent:{AGENT}"))
+    def coded(self, ev, code):
+        return dict(image(AGENT, ev=ev), body=f"Here you go ({code})")
 
-    def test_a_standalone_image_with_no_competing_ask_is_accepted_before_any_text(self):
-        got, _, _ = self.FA([image(AGENT, ev="$img"), ask_msg("$ask1", AGENT)], {"$ask1": AGENT})
+    def test_the_ask_carries_a_fresh_code_and_says_how_to_use_it(self):
+        room = FakeRoom(lambda n, asks: [], self.ws)
+        self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
+        body = room.bodies[0]
+        code = re.search(r"Request code: (img-[a-z0-9]{6})", body).group(1)
+        self.assertIn(f"with the exact code {code} in the image's caption", body)
+        self.assertNotEqual(gen.room_agent.new_code(), gen.room_agent.new_code())
+
+    def test_an_image_with_our_code_in_its_caption_is_accepted(self):
+        msgs = [self.coded("$img", "img-abc234"), ask_msg("$ask1", AGENT)]
+        got, _, _ = self.FIND(msgs, {"$ask1": AGENT}, "img-abc234")
         self.assertEqual(got["event_id"], "$img")
+        upper = dict(image(AGENT, ev="$img"), body="IMG-ABC234.png")
+        self.assertEqual(self.FIND([upper], {"$ask1": AGENT}, "img-abc234")[0]["event_id"], "$img")
 
-    def test_a_standalone_image_while_a_second_ask_is_open_is_rejected(self):
-        other_ask = {"sender": OTHER, "event_id": "$ask-other", "body": f"{AGENT} draw me a boat"}
-        msgs = [image(AGENT, ev="$img"), other_ask, ask_msg("$ask1", AGENT)]
-        got, _, unsure = self.FA(msgs, {"$ask1": AGENT})
-        self.assertEqual((got, unsure), (None, True))
-        # Even a text reply to this ask does not settle it while the other ask is still open.
-        reply = dict(text(AGENT, "here you go", ev="$t"), in_reply_to="$ask1")
-        got, _, unsure = self.FA([reply] + msgs, {"$ask1": AGENT})
-        self.assertEqual((got, unsure), (None, True))
+    def test_end_to_end_a_standalone_image_captioned_with_the_asked_code_is_fetched(self):
+        holder = {}
+
+        class Coded(FakeRoom):
+            def __call__(self, cmd, **kw):
+                if cmd[2] == "say":
+                    body = Path(cmd[cmd.index("--body-file") + 1]).read_text()
+                    holder["code"] = re.search(r"Request code: (img-\w+)", body).group(1)
+                return super().__call__(cmd, **kw)
+        room = Coded(lambda n, asks: [dict(image(AGENT, ev="$img"), body=f"{holder['code']}.png"),
+                                      ask_msg("$ask1", AGENT)], self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
+        self.assertEqual((rc, line["model"]), (0, f"room-agent:{AGENT}"))
+        self.assertIn("fetch", room.verbs())
+
+    def test_an_image_with_no_code_and_no_tie_is_rejected(self):
+        msgs = [image(AGENT, ev="$img"), ask_msg("$ask1", AGENT)]
+        got, _, untied = self.FIND(msgs, {"$ask1": AGENT}, "img-abc234")
+        self.assertEqual((got, untied), (None, True))
+        reply = dict(text(AGENT, "Here's the image", ev="$t"), in_reply_to="$ask1")
+        self.assertIsNone(self.FIND([reply] + msgs, {"$ask1": AGENT}, "img-abc234")[0],
+                          "a text reply does not tie a standalone image")
         room = FakeRoom(lambda n, asks: msgs, self.ws)
         rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
         self.assertEqual((rc, line["error"]), (1, "no_image"))
-        self.assertIn("another request to the same agent was open", line["message"])
+        self.assertIn("neither replied to this request nor carried its code", line["message"])
         self.assertNotIn("fetch", room.verbs())
 
-    def test_a_standalone_image_plus_a_reply_is_accepted_once_the_other_ask_is_answered(self):
-        other_ask = {"sender": OTHER, "event_id": "$ask-other", "body": f"{AGENT} draw me a boat"}
-        answered = dict(image(AGENT, ev="$boat"), in_reply_to="$ask-other")
-        reply = dict(text(AGENT, "here you go", ev="$t"), in_reply_to="$ask1")
-        msgs = [reply, image(AGENT, ev="$img"), answered, other_ask, ask_msg("$ask1", AGENT)]
-        got, _, unsure = self.FA(msgs, {"$ask1": AGENT})
-        self.assertEqual((got["event_id"], unsure), ("$img", False))
+    def test_a_code_must_match_exactly(self):
+        for body in ("img-abc2345", "ximg-abc234", "img-abc23", "img-zzz999"):
+            got, _, _ = self.FIND([dict(image(AGENT, ev="$i"), body=body)], {"$ask1": AGENT}, "img-abc234")
+            self.assertIsNone(got, body)
+        self.assertIsNone(self.FIND([self.coded("$i", "img-abc234")], {"$ask1": AGENT}, "")[0], "no code, no match")
 
-    def test_a_tied_image_still_wins_while_another_ask_is_open(self):
-        other_ask = {"sender": OTHER, "event_id": "$ask-other", "body": f"{AGENT} draw me a boat"}
-        mine = dict(image(AGENT, ev="$mine"), thread_root="$ask1")
-        got, _, _ = self.FA([mine, image(AGENT, ev="$loose"), other_ask, ask_msg("$ask1", AGENT)], {"$ask1": AGENT})
-        self.assertEqual(got["event_id"], "$mine")
+    def test_a_tied_image_is_accepted_without_a_code(self):
+        tied = dict(image(AGENT, ev="$img"), thread_root="$ask1")
+        self.assertEqual(self.FIND([tied], {"$ask1": AGENT}, "img-abc234")[0]["event_id"], "$img")
 
+    def test_another_senders_image_with_our_code_is_not_ours(self):
+        other = dict(image(OTHER, ev="$img"), body="img-abc234")
+        self.assertIsNone(self.FIND([other], {"$ask1": AGENT}, "img-abc234")[0])
 
-class OlderPendingAsk(Base):
-    """An earlier request to the same agent, still unanswered when ours is posted, may finish first."""
+    def test_a_late_image_from_an_earlier_request_is_ignored(self):
+        # The review's case: A's caller timed out, the agent kept generating, B is asked after A
+        # aged out, and A's image arrives standalone carrying A's code. B must not take it.
+        late_a = dict(self.coded("$img-a", "img-aaaaaa"), ts=3)
+        timeline = [late_a, ask_msg("$ask-b", AGENT)]
+        got, _, _ = self.FIND(timeline, {"$ask-b": AGENT}, "img-bbbbbb")
+        self.assertIsNone(got)
+        mine = self.coded("$img-b", "img-bbbbbb")
+        self.assertEqual(self.FIND([mine] + timeline, {"$ask-b": AGENT}, "img-bbbbbb")[0]["event_id"], "$img-b")
 
-    T = 1_790_000_000_000  # ms, the time our ask B is posted
-
-    def older(self, age_s, ev="$ask-a"):
-        return {"sender": OTHER, "event_id": ev, "body": f"{AGENT} draw me a boat", "ts": self.T - age_s * 1000}
-
-    def ours(self):
-        return dict(ask_msg("$ask-b", AGENT), ts=self.T)
-
-    def find(self, msgs, lookback=600):
-        return gen.room_agent.find_image(msgs, {"$ask-b": AGENT}, lookback)
-
-    def test_a_standalone_image_after_an_older_pending_ask_is_not_ours(self):
-        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), self.older(120)]
-        self.assertEqual(self.find(msgs)[::2], (None, True))
-        reply = dict(text(AGENT, "done", ev="$t"), in_reply_to="$ask-b", ts=self.T + 40_000)
-        self.assertEqual(self.find([reply] + msgs)[::2], (None, True), "a text reply cannot say which image")
-        live = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), dict(ask_msg("$ask1", AGENT), ts=self.T),
-                self.older(120)]
-        room = FakeRoom(lambda n, asks: live, self.ws)
-        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
-        self.assertEqual((rc, line["error"]), (1, "no_image"))
-        self.assertNotIn("fetch", room.verbs())
-
-    def test_once_the_older_ask_is_answered_the_standalone_image_is_ours(self):
-        theirs = dict(image(AGENT, ev="$boat"), in_reply_to="$ask-a", ts=self.T + 10_000)
-        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), theirs, self.ours(), self.older(120)]
-        self.assertEqual(self.find(msgs)[0]["event_id"], "$img")
-
-    def test_a_mention_older_than_the_deadline_window_cannot_block(self):
-        chatter = {"sender": OTHER, "event_id": "$chat", "body": "lunch?", "ts": self.T - 5_000}
-        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), chatter, self.older(601)]
-        self.assertEqual(self.find(msgs, lookback=600)[0]["event_id"], "$img")
-        self.assertEqual(self.find(msgs, lookback=900)[::2], (None, True))
-
-    def test_an_older_ask_without_a_timestamp_counts_as_pending(self):
-        stale = self.older(10)
-        stale.pop("ts")
-        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), stale]
-        self.assertEqual(self.find(msgs)[::2], (None, True))
-
-    def test_a_tied_image_is_still_accepted_with_an_older_ask_pending(self):
-        mine = dict(image(AGENT, ev="$mine"), in_reply_to="$ask-b", ts=self.T + 30_000)
-        self.assertEqual(self.find([mine, self.ours(), self.older(60)])[0]["event_id"], "$mine")
-
-    def test_an_acknowledged_older_ask_stays_pending_and_its_image_is_not_ours(self):
-        # The review's case: ask A, "On it" replying to A, ask B, then A's image posted standalone.
-        ack = dict(text(AGENT, "On it", ev="$ack"), in_reply_to="$ask-a", ts=self.T - 60_000)
-        msgs = [dict(image(AGENT, ev="$img-a"), ts=self.T + 30_000), self.ours(), ack, self.older(120)]
-        self.assertEqual(self.find(msgs)[::2], (None, True))
-        reply_b = dict(text(AGENT, "Here's the image", ev="$t"), in_reply_to="$ask-b", ts=self.T + 40_000)
-        self.assertEqual(self.find([reply_b] + msgs)[::2], (None, True))
-        live = [dict(image(AGENT, ev="$img-a"), ts=self.T + 30_000), dict(ask_msg("$ask1", AGENT), ts=self.T),
-                ack, self.older(120)]
-        room = FakeRoom(lambda n, asks: live, self.ws)
-        rc, line = self.run_main(room, env={"IMAGE_FALLBACK_AGENT": ""})
-        self.assertEqual((rc, line["error"]), (1, "no_image"))
-        self.assertNotIn("fetch", room.verbs())
-
-    def test_only_a_tied_image_closes_an_older_ask_never_a_text_reply(self):
-        closed = gen.room_agent.closed
-        for body in ("On it", "There was an error, retrying now", "Sorry, I can't make images",
-                     "I'm unable to generate this", "Image generation failed: error 500", "Done!"):
-            for rel in ("in_reply_to", "thread_root"):
-                msgs = [dict(text(AGENT, body, ev="$r"), **{rel: "$ask-a"})]
-                self.assertFalse(closed(msgs, "$ask-a", AGENT), (body, rel))
-        self.assertTrue(closed([dict(image(AGENT, ev="$i"), in_reply_to="$ask-a")], "$ask-a", AGENT))
-        self.assertTrue(closed([dict(image(AGENT, ev="$i"), thread_root="$ask-a")], "$ask-a", AGENT))
-        self.assertFalse(closed([dict(image(OTHER, ev="$i"), in_reply_to="$ask-a")], "$ask-a", AGENT),
-                         "only the agent's own image closes its ask")
-
-    def test_an_error_while_retrying_keeps_the_older_ask_open(self):
-        # The review's case: A's agent says it hit an error and is retrying; its image may still come.
-        note = dict(text(AGENT, "There was an error, retrying now", ev="$err"), in_reply_to="$ask-a",
-                    ts=self.T - 60_000)
-        msgs = [dict(image(AGENT, ev="$img-a"), ts=self.T + 30_000), self.ours(), note, self.older(120)]
-        self.assertEqual(self.find(msgs)[::2], (None, True))
-
-    def test_after_a_refusal_a_standalone_image_is_blocked_until_the_older_ask_ages_out(self):
-        refusal = dict(text(AGENT, "Sorry, I can't draw that", ev="$no"), in_reply_to="$ask-a", ts=self.T - 60_000)
-        msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), refusal, self.older(120)]
-        self.assertEqual(self.find(msgs, lookback=600)[::2], (None, True), "the known cost: blocked inside the window")
-        self.assertEqual(self.find(msgs, lookback=100)[0]["event_id"], "$img", "accepted once A is past the window")
-        mine = dict(image(AGENT, ev="$mine"), in_reply_to="$ask-b", ts=self.T + 40_000)
-        self.assertEqual(self.find([mine] + msgs, lookback=600)[0]["event_id"], "$mine", "a tied image still works")
-
-    def test_timestamps_in_seconds_or_milliseconds_read_the_same(self):
-        sec = gen.room_agent.seconds_of
-        self.assertEqual((sec(1_790_000_000_000), sec(1_790_000_000), sec(None), sec("x")),
-                         (1_790_000_000.0, 1_790_000_000.0, None, None))
+    def test_two_requests_by_code_each_get_their_own(self):
+        timeline = [self.coded("$img-2", "img-two222"), self.coded("$img-1", "img-one111"),
+                    ask_msg("$ask-2", AGENT), ask_msg("$ask-1", AGENT)]
+        self.assertEqual(self.FIND(timeline, {"$ask-1": AGENT}, "img-one111")[0]["event_id"], "$img-1")
+        self.assertEqual(self.FIND(timeline, {"$ask-2": AGENT}, "img-two222")[0]["event_id"], "$img-2")
 
 
 class Fallback(Base):

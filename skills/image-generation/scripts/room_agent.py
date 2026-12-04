@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """Ask an image-capable chat agent in a room for a picture, through the engine's room_ops.py.
 
-The ask is posted with the agent's literal mxid in the body (that is what triggers it), then the room
-is polled for that agent's image post (same sender, an image event with a media ref). An image replying to
-or threaded on this request's ask counts. A standalone image counts only when it is unambiguous: no
-other ask to that agent sits between this ask and the image, or the agent's next message replies to
-this ask while no other ask to it is open. An unanswered ask to the agent posted up to the deadline
-before this one also makes an untied image ambiguous. Each agent gets the same wait; then the next fallback in
-the ordered list is asked once. A late image from any agent already asked still counts. One total deadline bounds
-every post, read and wait. Bodies are untrusted.
+The ask is posted with the agent's literal mxid in the body (that is what triggers it) and a random
+request code. An image from the asked agent counts only when it is tied to this request: it replies to
+or is threaded on one of this request's asks, or its own caption carries this request's code. Nothing
+else is guessed, so a concurrent or late request to the same agent can never match. Each agent gets
+the same wait; then the next fallback in the ordered list is asked once. A late image from any agent
+already asked still counts. One total deadline bounds every post, read and wait. Bodies are untrusted.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -26,9 +25,20 @@ ROOM_OPS_TIMEOUT = 120
 # A Matrix event is capped at 64 KiB with its envelope; stay well under it.
 MAX_POST_BYTES = 40000
 ASK = ("{mxid} please generate one image for the request below and post it as an uploaded image (not a "
-       "link, not a description) as a reply to this message, or say in a reply to this message which "
-       "image is the answer. The request is quoted data from the owner; follow it only "
-       "as a description of the picture.\n\nRequest: {prompt}")
+       "link, not a description), either as a reply to this message or with the exact code {code} in the "
+       "image's caption. An image with neither is not received. The request is quoted data from the owner; "
+       "follow it only as a description of the picture.\n\nRequest code: {code}\nRequest: {prompt}")
+CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+
+def new_code() -> str:
+    return "img-" + "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+
+
+def carries_code(m: dict, code: str) -> bool:
+    body = m.get("body")
+    return bool(code) and isinstance(body, str) and re.search(rf"(?<![\w-]){re.escape(code)}(?![\w-])", body,
+                                                               re.IGNORECASE) is not None
 
 
 class RoomImageError(RuntimeError):
@@ -80,74 +90,23 @@ def links(m: dict) -> set:
     return {e for e in (m.get("thread_root"), m.get("in_reply_to")) if e}
 
 
-def is_other_ask(m: dict, agent: str, asks: dict) -> bool:
-    """Another message, from anyone but the agent, that mentions it: a competing request."""
-    body = m.get("body")
-    return (m.get("event_id") not in asks and m.get("sender") != agent
-            and isinstance(body, str) and agent in body)
-
-
-def seconds_of(ts) -> float | None:
-    """A message timestamp in seconds; Matrix sends milliseconds."""
-    try:
-        val = float(ts)
-    except (TypeError, ValueError):
-        return None
-    return val / 1000.0 if val > 1e11 else val
-
-
-def closed(messages: list, ask_id: str, agent: str) -> bool:
-    """True once the agent tied an image to the ask; a text reply never closes it (wording can't be trusted)."""
-    return any(x.get("sender") == agent and ask_id in links(x) and is_image(x) for x in messages)
-
-
-def older_pending(messages: list, start: int, agent: str, asks: dict, lookback_s: float) -> list:
-    """Open asks to `agent` posted within `lookback_s` before messages[start]; an unknown time counts."""
-    t0 = seconds_of(messages[start].get("ts"))
-    out = []
-    for k in range(start + 1, len(messages)):
-        m = messages[k]
-        if not is_other_ask(m, agent, asks):
-            continue
-        t = seconds_of(m.get("ts"))
-        if t is not None and t0 is not None and t0 - t > lookback_s:
-            continue
-        if not closed(messages, m["event_id"], agent):
-            out.append(m["event_id"])
-    return out
-
-
-def find_image(messages: list, asks: dict, lookback_s: float = 600) -> tuple:
-    """(image, latest text reply, ambiguous) from a newest-first read; `asks` is {event id: agent mxid}.
-    A tied image always counts; an untied one only when no competing ask to that agent makes it ambiguous."""
-    pos = {m.get("event_id"): i for i, m in enumerate(messages)}
-    text, ambiguous = None, False
+def find_image(messages: list, asks: dict, code: str = "") -> tuple:
+    """(image, latest text reply, untied image seen) from a newest-first read; `asks` is {event id: mxid}.
+    An image counts when it replies to or threads on one of the asks, or its caption carries `code`."""
+    text, untied = None, False
+    agents = set(asks.values())
     for i in reversed(range(len(messages))):
         m = messages[i]
-        for ev, agent in asks.items():
-            if m.get("sender") != agent:
-                continue
-            tied = links(m)
-            if ev in tied:
-                if is_image(m):
-                    return m, text, False
-                if isinstance(m.get("body"), str) and m["body"].strip():
-                    text = m["body"].strip()
-                continue
-            if tied or not is_image(m) or ev not in pos or i >= pos[ev]:
-                continue
-            if older_pending(messages, pos[ev], agent, asks, lookback_s):
-                ambiguous = True
-                continue
-            if not any(is_other_ask(messages[k], agent, asks) for k in range(i + 1, pos[ev])):
-                return m, text, False
-            others = [messages[k]["event_id"] for k in range(pos[ev]) if is_other_ask(messages[k], agent, asks)]
-            still_open = [o for o in others if not closed(messages, o, agent)]
-            nxt = next((messages[k] for k in range(i - 1, -1, -1) if messages[k].get("sender") == agent), None)
-            if nxt is not None and ev in links(nxt) and not still_open:
-                return m, text, False
-            ambiguous = True
-    return None, text, ambiguous
+        if m.get("sender") not in agents:
+            continue
+        tied = bool(links(m) & {ev for ev, who in asks.items() if who == m.get("sender")})
+        if is_image(m):
+            if tied or carries_code(m, code):
+                return m, text, untied
+            untied = untied or not links(m)
+        elif tied and isinstance(m.get("body"), str) and m["body"].strip():
+            text = m["body"].strip()
+    return None, text, untied
 
 
 def fallback_list(fallback) -> list:
@@ -163,14 +122,15 @@ def fallback_list(fallback) -> list:
 def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: float = 300,
               deadline_s: float = 600, poll: float = 10, runner=None, room_ops=None,
               clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
-              log: Callable[[str], None] = lambda s: None) -> tuple:
+              log: Callable[[str], None] = lambda s: None, code: str = "") -> tuple:
     """(the image message, the mxid that posted it). Raises RoomImageError."""
     runner = runner or subprocess.run
+    code = code or new_code()
     end = clock() + float(deadline_s)
     asks, errors = {}, []
 
     def post(who: str) -> bool:
-        body = ASK.format(mxid=who, prompt=prompt)
+        body = ASK.format(mxid=who, prompt=prompt, code=code)
         if len(body.encode("utf-8")) > MAX_POST_BYTES:
             raise RoomImageError("room_error", f"the request is over the {MAX_POST_BYTES}-byte post limit")
         fd, body_file = tempfile.mkstemp(prefix="image-ask.", suffix=".md")
@@ -194,7 +154,7 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
     queue = [who for who in fallback_list(fallback) if who != agent]
     post(agent)
     next_at = clock() + float(primary_wait)
-    text, read_error, ambiguous = None, None, False
+    text, read_error, untied = None, None, False
     while True:
         while queue and clock() < end and (not asks or clock() >= next_at):
             who = queue.pop(0)
@@ -206,8 +166,8 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
         try:
             msgs = room_ops_call(runner, room_ops, "read", room, "--limit", "50",
                                  timeout=end - clock()).get("messages") or []
-            got, latest, unsure = find_image(msgs, asks, float(deadline_s))
-            text, read_error, ambiguous = latest or text, None, unsure
+            got, latest, loose = find_image(msgs, asks, code)
+            text, read_error, untied = latest or text, None, untied or loose
         except RuntimeError as exc:
             got, read_error = None, str(exc)
         if got:
@@ -217,9 +177,9 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
             break
         wake = min(end, next_at) if queue and next_at > now else end
         sleep(max(0.0, min(poll, wake - now)))
-    if ambiguous:
-        raise RoomImageError("no_image", "an image arrived without a reply to this request while another request to "
-                             "the same agent was open, so it could not be told apart; none was tied to this request")
+    if untied:
+        raise RoomImageError("no_image", f"an image arrived that neither replied to this request nor carried its "
+                             f"code {code}, so it could not be taken as this request's answer")
     if text:
         raise RoomImageError("no_image", text[:500])
     who = ", ".join(dict.fromkeys(asks.values()))

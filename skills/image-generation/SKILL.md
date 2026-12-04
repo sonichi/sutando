@@ -9,21 +9,14 @@ description: "Generate an image from a prompt by asking the owner's image-capabl
 stdout. Never run `pip` for this skill. It has two backends:
 
 - **room (default).** The ask is posted in `IMAGE_WRITER_ROOM` with `IMAGE_WRITER_AGENT`'s mxid in
-  the body (that is what triggers it), asking it to answer as a reply to that message. The script
-  polls the room for that agent's image event. An image that replies to or is threaded on this
-  request's own ask (any of its asks once fallbacks are asked) always counts. Agents often upload
-  the image standalone and then reply to the ask in text; such an untied image counts only when it
-  is unambiguous: no other message mentioning that agent (from anyone) sits between this ask and
-  the image, or the agent's next message replies to this ask and no other ask to it is still
-  open. An ask to that agent posted up to `IMAGE_DEADLINE_S` before this one that is still open
-  also blocks an untied image (it may be that request's answer); an older mention cannot block.
-  An ask stays open until the agent ties an image to it or it is older than `IMAGE_DEADLINE_S`; a
-  text reply never closes it, since wording like "error, retrying now" or "sorry, on it" cannot be
-  read reliably. The cost: after an agent refuses another request in text, a standalone image for
-  this one is not taken until that request ages out of the window (a tied image still works, and
-  the run may end in `no_image` meanwhile). An image tied to another request's ask never counts. While a concurrent ask to the
-  same agent is open, an untied image is not taken; if no tied one arrives by the deadline the
-  result is `no_image`, saying so. It downloads the image
+  the body (that is what triggers it) and a fresh random request code (`img-xxxxxx`). The agent is
+  asked to post the image either as a reply to that message or with the exact code in the image's
+  caption. An image from the asked agent counts only if it replies to or is threaded on one of this
+  request's asks (any of its asks once fallbacks are asked), or its own caption carries this
+  request's code. Nothing else is accepted: a standalone image without the code is not taken even
+  if the agent later replies in text, and a concurrent or late request to the same agent cannot
+  match, since its code differs. When only such untied images arrive, the result is `no_image`
+  saying so. It downloads the image
   through `agent-room-ops` (`room_ops.py fetch`, as this agent) and saves it under `results/media`.
   If no image arrives within `IMAGE_PRIMARY_WAIT_S`, the next agent in `IMAGE_FALLBACK_AGENT` (a
   comma-separated, ordered list) is asked, once each, each with the same wait. A late image from any
