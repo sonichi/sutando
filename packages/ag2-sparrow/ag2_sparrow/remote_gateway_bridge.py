@@ -6387,7 +6387,7 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
             if 300 <= status < 400:
                 raise ValueError(f"authenticated media fetch got a redirect ({status})")
             data = resp.read(cap + 1)
-            announced = None if resp.headers.get("Transfer-Encoding") else resp.headers.get("Content-Length")
+            announced = None if getattr(resp, "chunked", False) else resp.headers.get("Content-Length")
     if len(data) > cap:
         raise ValueError(f"media exceeds {cap}-byte cap")
     # read(amt) returns a short body without raising when the connection ends early.
