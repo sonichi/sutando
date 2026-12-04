@@ -42,11 +42,13 @@ Sutando Station, and don't show trigger ids unless asked.
 1. Ask what should happen, if it is unclear: which app, which event, which
    room gets the card, and whether an agent should act on it or only report.
 2. Find the app. When the owner names an app you are not sure of ("my data
-   is in Databricks"), search with `mcp__sutando-station__composio_find` (`query`: the app name).
+   is in Databricks"), search with `mcp__sutando-station__composio_find` (`query`: the app name)
+   when it is available. Otherwise run
+   `python3 skills/connect-apps/scripts/connectors.py find "<app name>"`.
    It lists matching apps, connected or not. Not found: it is not offered
    (see the last section). Found: it can be connected and used with its
    tools, but it can start an automation only if `capabilities.list` lists a
-   supported event for it.
+   supported event for the returned toolkit slug.
 3. Call `account.automations.capabilities.list` with the `toolkit` (for
    example `github`). The answer is long: use only the entry whose
    `capability_id` you picked from the tables below, with `support:
@@ -55,11 +57,26 @@ Sutando Station, and don't show trigger ids unless asked.
    it can't be automated (see the last section); don't ask to connect it.
 4. The app must be connected. Check with `account.automations.connections.list`.
    Not connected, or unclear: post the Connect card for that app right away,
-   as `skills/connect-apps/SKILL.md` does (`connectors.py card <slug>`, with
-   `--switch` when the wrong account is connected). It arms the wait that
-   carries on once the owner signs in, so don't poll. Tell the owner the card
-   is in their DM. Only if the card is refused, tell them to connect it in
-   Settings → Integrations.
+   as `skills/connect-apps/SKILL.md` does:
+
+   ```bash
+   python3 skills/connect-apps/scripts/connectors.py card <slug> \
+     --room '<room id>' --reply-to '<source_message_id>' \
+     --task '<task id>' --owner-from-task [--private] [--switch] \
+     --request-file - <<'SUTANDO_REQUEST'
+   <the owner request, verbatim>
+   SUTANDO_REQUEST
+   ```
+
+   Add `--switch` when the wrong account is connected. In the owner's DM it
+   arms the wait and prints a `message`: post it, and tell the owner the card
+   is in their DM. In a room with other people add `--private`: the card goes
+   under the owner's original message, nothing to post, so tell them to look
+   there. The wait carries on once they sign in, so don't poll. If it
+   returns `all_connected: true`, no card or wait was made: read
+   `connections.list` once more, then go on if the app shows connected, or
+   tell the owner it looks connected but isn't ready. Only if the card is
+   refused, tell them to connect it in Settings → Integrations.
 5. Give the config exactly the keys listed for that source, and no others.
    An extra key is refused (`INVALID_INPUT`, "source configuration is
    invalid").
@@ -259,7 +276,7 @@ not used it before and the delay is unknown.
 
 If it is not listed:
 
-1. Search for the app with `composio_find` first, so you know whether it can
+1. Search for the app with `composio_find` (or `connectors.py find`) first, so you know whether it can
    at least be connected and used on request. Then say plainly it can't be automated on an event today. Don't promise it is
    coming.
 2. Offer the nearest thing that works:

@@ -47,6 +47,16 @@ class EventAutomationsSkill(unittest.TestCase):
     def test_changes_carry_an_operation_id(self):
         self.assertIn("operation_id", TEXT)
 
+    def test_keeps_the_review_fixes(self):
+        self.assertNotIn("account.connectors.request", TEXT)
+        self.assertNotIn("Settings → Apps → Connected apps", TEXT)
+        self.assertNotIn("starts or finishes", TEXT)
+
+    def test_connect_card_call_has_required_flags(self):
+        for flag in ("--room", "--reply-to", "--task", "--owner-from-task", "--request-file"):
+            self.assertIn(flag, TEXT)
+        self.assertIn("connectors.py find", TEXT)
+
     def test_skill_pointers_exist_in_this_repo(self):
         paths = set(re.findall(r"skills/[\w-]+/SKILL\.md", TEXT))
         self.assertTrue(paths)
