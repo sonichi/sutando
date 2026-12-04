@@ -5,8 +5,10 @@
   is refused, and a damaged file reads as no pick.
 - `seed` keeps the folder's current default (or `default`) only when the core has no pick yet.
 - The core's launch model is its pick, over what the Claude folder resolves (core_limit_hold.launch_model).
-- A worker launched with no pick of its own starts on the core's pick with --model, and keeps it as its own;
-  with neither, no --model (launch-worker-session.sh, its launch step run here on a scratch workspace).
+- A worker launched with no pick of its own IN THE CORE'S FOLDER starts on the core's pick with --model and
+  keeps it as its own; a worker with a folder of its own and no pick starts on that folder's default, as
+  before, and nothing is kept; with no pick anywhere, no --model (launch-worker-session.sh, its launch step
+  run here on a scratch workspace, after the folder is resolved).
 
 Run: python3 tests/core-model-pick.test.py
 """
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
@@ -74,13 +77,20 @@ class Pick(unittest.TestCase):
         self.assertEqual(run("set", str(self.ws), "no model")[0], 1)
         self.assertEqual(run("nope")[0], 2)
 
-    def test_the_cores_launch_model_is_its_pick(self):
-        cfg = self.ws / "cfg"
-        cfg.mkdir()
-        (cfg / "settings.json").write_text(json.dumps({"model": "haiku"}))
-        self.assertEqual(core_limit_hold.launch_model(self.ws, str(cfg)), "haiku", "nothing kept: the folder's")
-        cmp.set(self.ws, "fable[1m]")
-        self.assertEqual(core_limit_hold.launch_model(self.ws, str(cfg)), "fable[1m]")
+    def test_the_cores_launch_model_is_its_pick_and_a_workers_own_folder_is_its_own(self):
+        core, own = self.ws / "core", self.ws / "core-workers" / "w1"
+        for folder, model in ((core, "haiku"), (own, "sonnet")):
+            folder.mkdir(parents=True)
+            (folder / "settings.json").write_text(json.dumps({"model": model}))
+        with mock.patch.object(core_limit_hold, "_core_folder", lambda: str(core)):
+            self.assertEqual(core_limit_hold.launch_model(self.ws, str(core)), "haiku", "nothing kept: the folder's")
+            cmp.set(self.ws, "fable[1m]")
+            self.assertEqual(core_limit_hold.launch_model(self.ws, str(core)), "fable[1m]")
+            self.assertEqual(core_limit_hold.launch_model(self.ws, None), "fable[1m]")
+            self.assertEqual(core_limit_hold.launch_model(self.ws, str(own)), "sonnet", "a folder of its own is its own")
+        with mock.patch.dict(core_limit_hold.os.environ, {"CLAUDE_CONFIG_DIR": str(core)}), \
+                mock.patch("sutando_config.resolve_claude_sutando_config_dir", side_effect=RuntimeError("no")):
+            self.assertEqual(core_limit_hold._core_folder(), str(core))
 
 
 def launch_step() -> str:
@@ -94,9 +104,12 @@ def launch_step() -> str:
 class WorkerLaunch(unittest.TestCase):
     WID = "0123456789abcdef0123456789abcdef"
 
-    def run_step(self, ws: Path) -> list:
+    def run_step(self, ws: Path, folder: "Path | None" = None) -> list:
+        """The step as launched: the core's folder is `ws/core`; `folder` is where the launch resolved to."""
+        core = ws / "core"
         script = (f'REPO={json.dumps(str(REPO))}; WORKER_PY={json.dumps(sys.executable)}; '
-                  f'SUTANDO_WORKSPACE_DIR={json.dumps(str(ws))}; SUTANDO_WORKER_ID={self.WID}; SESSION_ARGS=()\n'
+                  f'SUTANDO_WORKSPACE_DIR={json.dumps(str(ws))}; SUTANDO_WORKER_ID={self.WID}; SESSION_ARGS=(); '
+                  f'_core_ccd={json.dumps(str(core))}; CLAUDE_CONFIG_DIR={json.dumps(str(folder or core))}\n'
                   + launch_step() + '\nprintf "%s\\n" ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"}\n')
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -112,6 +125,22 @@ class WorkerLaunch(unittest.TestCase):
             self.assertEqual(pick.read_text().strip(), "sonnet[1m]")
             cmp.set(ws, "opus")
             self.assertEqual(self.run_step(ws), ["--model", "sonnet[1m]"], "its own pick now stands")
+
+    def test_a_cold_launch_in_a_folder_of_its_own_keeps_that_folders_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            core, own = ws / "core", ws / "core-workers" / self.WID
+            for folder, model in ((core, "haiku"), (own, "sonnet")):
+                folder.mkdir(parents=True)
+                (folder / "settings.json").write_text(json.dumps({"model": model}))
+            cmp.set(ws, "opus")
+            self.assertEqual(self.run_step(ws, own), [], "its own folder's default (sonnet), not the core's pick")
+            self.assertFalse((ws / "state" / "workers" / self.WID / "model").exists(), "and nothing is kept")
+            self.assertEqual(self.run_step(ws, core), ["--model", "opus"], "the same worker in the core's folder")
+
+    def test_the_step_runs_after_the_folder_is_resolved(self):
+        text = LAUNCHER.read_text()
+        self.assertLess(text.index("export CLAUDE_CONFIG_DIR=\"$_own_ccd\""), text.index("core_model_pick.py\" get"))
 
 
 if __name__ == "__main__":

@@ -24,12 +24,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_model_switch  # noqa: E402
+from workspace_default import status_path  # noqa: E402
 
 NAME = "core-model"
 
 
 def path(workspace) -> Path:
-    return Path(workspace) / "state" / NAME
+    return status_path(NAME, Path(workspace))
 
 
 def get(workspace) -> str:

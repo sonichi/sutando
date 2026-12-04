@@ -460,9 +460,24 @@ def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
 
 
 def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
-    """The model a launch passes: the core's own pick (core_model_pick, its --model), else what the folder resolves."""
+    """The model a launch in `config_dir` passes: in the core's folder the core's own pick (core_model_pick,
+    its --model), else what the folder resolves; a worker's own folder is its own."""
     import core_model_pick
-    return core_model_pick.get(workspace) or qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+    pick = core_model_pick.get(workspace) if _is_core_folder(config_dir) else ""
+    return pick or qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+
+
+def _core_folder() -> Optional[str]:
+    try:
+        from sutando_config import resolve_claude_sutando_config_dir
+        return str(resolve_claude_sutando_config_dir())
+    except Exception:  # noqa: BLE001 - unresolved: only the launcher's own export says
+        return os.environ.get("CLAUDE_CONFIG_DIR") or None
+
+
+def _is_core_folder(config_dir: Optional[str]) -> bool:
+    core = _core_folder()
+    return config_dir is None or (core is not None and os.path.realpath(config_dir) == os.path.realpath(core))
 
 
 # The account the running core was launched with, recorded when the gate lets it launch: a limit its
