@@ -18,6 +18,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -336,6 +337,118 @@ class Config(Base):
         for key in ("IMAGE_WRITER_ROOM", "IMAGE_WRITER_AGENT", "IMAGE_FALLBACK_AGENT", "IMAGE_ROOM_OPS"):
             self.assertEqual(cfg[key], "", key)
         self.assertGreater(float(cfg["IMAGE_DEADLINE_S"]), float(cfg["IMAGE_PRIMARY_WAIT_S"]))
+
+
+RA = gen.room_agent
+
+
+def done(stdout, rc=0):
+    return subprocess.CompletedProcess([], rc, stdout, "")
+
+
+class Units(Base):
+    """The edges the end-to-end cases above do not reach."""
+
+    def test_setting_falls_back_to_env_then_manifest_without_the_core_tree(self):
+        with mock.patch.dict(sys.modules, {"skill_config": None}):
+            self.assertEqual(gen.setting("IMAGE_WRITER_AGENT", "cli-val"), "cli-val")
+            self.assertEqual(gen.setting("IMAGE_WRITER_AGENT"), AGENT)
+            os.environ.pop("IMAGE_DEADLINE_S", None)
+            self.assertEqual(gen.setting("IMAGE_DEADLINE_S"), "600")
+            self.assertEqual(gen.setting("NO_SUCH_KEY"), "")
+        with mock.patch.dict(os.environ, {"IMAGE_DEADLINE_S": "soon"}):
+            self.assertEqual(gen.seconds("IMAGE_DEADLINE_S", 42), 42.0)
+
+    def test_an_unknown_backend_and_a_missing_room_ops_are_not_configured(self):
+        room = FakeRoom(lambda n, asks: [], self.ws)
+        rc, line = self.run_main(room, env={"IMAGE_BACKEND": "dalle"})
+        self.assertEqual((rc, line["error"], room.calls), (2, "not_configured", []))
+        with mock.patch.object(RA, "find_room_ops", lambda *a: None):
+            rc, line = self.run_main(room)
+        self.assertEqual((rc, line["error"]), (2, "not_configured"))
+        self.assertIn("IMAGE_ROOM_OPS", line["message"])
+
+    def test_find_room_ops_looks_beside_the_skill(self):
+        skills = self.ws / "skills"
+        (skills / "image-generation").mkdir(parents=True)
+        self.assertIsNone(RA.find_room_ops("", skills / "image-generation"))
+        (skills / "agent-room-ops").mkdir()
+        (skills / "agent-room-ops" / "room_ops.py").write_text("")
+        self.assertEqual(RA.find_room_ops(str(self.ws / "nope.py"), skills / "image-generation"),
+                         skills / "agent-room-ops" / "room_ops.py")
+        self.assertEqual(RA.find_room_ops(), ROOT / "skills" / "agent-room-ops" / "room_ops.py")
+
+    def test_room_ops_call_reports_a_timeout_and_a_non_json_answer(self):
+        def slow(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 5)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            RA.room_ops_call(slow, "/x/room_ops.py", "read", ROOM)
+        with self.assertRaisesRegex(RuntimeError, "read failed: boom"):
+            RA.room_ops_call(lambda cmd, **kw: done("boom"), "/x/room_ops.py", "read", ROOM)
+
+    def test_an_oversized_request_and_a_post_without_an_event_id_are_room_errors(self):
+        with self.assertRaises(RA.RoomImageError) as ctx:
+            RA.ask_image("x" * RA.MAX_POST_BYTES, ROOM, AGENT, runner=FakeRoom(lambda n, a: [], self.ws),
+                         room_ops="/x/room_ops.py")
+        self.assertEqual(ctx.exception.kind, "room_error")
+        no_id = lambda cmd, **kw: done(json.dumps({"ok": True}))
+        with self.assertRaises(RA.RoomImageError) as ctx:
+            RA.ask_image("x", ROOM, AGENT, runner=no_id, room_ops="/x/room_ops.py")
+        self.assertIn("no event id", str(ctx.exception))
+
+    def test_a_failed_read_is_retried_on_the_next_poll(self):
+        def script(n, asks):
+            return [image(AGENT, thread="$ask1"), ask_msg("$ask1", AGENT)]
+
+        class Flaky(FakeRoom):
+            def __call__(self, cmd, **kw):
+                if cmd[2] == "read" and self.reads == 0:
+                    self.reads += 1
+                    return self._out({"ok": False, "reason": "gateway hiccup"})
+                return super().__call__(cmd, **kw)
+        room = Flaky(script, self.ws)
+        rc, line = self.run_main(room)
+        self.assertEqual(rc, 0)
+        self.assertEqual(room.reads, 2, "one failed read, then the one that found the image")
+
+    def test_download_needs_a_readable_local_path(self):
+        msg = image(AGENT)
+        with self.assertRaisesRegex(RuntimeError, "no local path"):
+            RA.download(msg, ROOM, runner=lambda cmd, **kw: done(json.dumps({"ok": True})), room_ops="/x")
+        gone = json.dumps({"ok": True, "path": str(self.ws / "missing.bin")})
+        with self.assertRaisesRegex(RuntimeError, "unreadable"):
+            RA.download(msg, ROOM, runner=lambda cmd, **kw: done(gone), room_ops="/x")
+
+    def test_bytes_that_are_no_known_image_are_no_image(self):
+        room = FakeRoom(lambda n, asks: [image(AGENT, thread="$ask1", mime="application/octet-stream"),
+                                         ask_msg("$ask1", AGENT)], self.ws, fetch_bytes=b"not an image")
+        rc, line = self.run_main(room)
+        self.assertEqual((rc, line["error"]), (1, "no_image"))
+        self.assertEqual(RA.sniff_mime(b"GIF89a....", ""), "image/gif")
+        self.assertEqual(RA.sniff_mime(b"????", "image/avif"), "image/avif")
+
+    def test_sips_converts_and_reports_when_it_cannot(self):
+        out = self.ws / "o.png"
+
+        def ok_run(cmd, **kw):
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"PNGDATA")
+            return done("")
+        with mock.patch.object(gen.shutil, "which", lambda name: None):
+            self.assertFalse(gen.convert_with_sips(WEBP, ".webp", out, "PNG"))
+        with mock.patch.object(gen.shutil, "which", lambda name: "/usr/bin/sips"):
+            with mock.patch.object(gen.subprocess, "run", ok_run):
+                self.assertTrue(gen.convert_with_sips(WEBP, ".webp", out, "PNG"))
+            out.unlink()
+            err = io.StringIO()
+            with mock.patch.object(gen.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 13, "", "Error: Unable to write")), \
+                    contextlib.redirect_stderr(err):
+                self.assertFalse(gen.convert_with_sips(WEBP, ".webp", out, "PNG"))
+            self.assertIn("Unable to write", err.getvalue())
+
+            def slow(cmd, **kw):
+                raise subprocess.TimeoutExpired(cmd, 60)
+            with mock.patch.object(gen.subprocess, "run", slow):
+                self.assertFalse(gen.convert_with_sips(WEBP, ".webp", out, "PNG"))
 
 
 if __name__ == "__main__":
