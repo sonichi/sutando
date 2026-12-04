@@ -67,6 +67,15 @@ class DotenvOverride(unittest.TestCase):
         get = lambda k: skill_config.dotenv_value(k, self.repo)
         self.assertEqual((get("A"), get("B"), get("C"), get("D"), get("Z")), ("3", "two words", "x", "", ""))
 
+    def test_quoted_value_with_trailing_comment(self):
+        self.env('Q="false" # keep the proxy\nH="a#b"\nS=\'x # y\' # c\nT=v\t# tab\nN=# empty\n')
+        get = lambda k: skill_config.dotenv_value(k, self.repo)
+        self.assertEqual((get("Q"), get("H"), get("S"), get("T"), get("N")), ("false", "a#b", "x # y", "v", ""))
+
+    def test_quoted_off_with_comment_routes_through_the_proxy(self):
+        self.env('QUOTA_STATUSLINE_ENABLED="false" # keep the long-lived token\n')
+        self.assertFalse(self.direct())
+
     def test_config_value_order(self):
         manifest = self.repo / "skills" / "quota-tracker" / "manifest.json"
         with unittest.mock.patch("skill_config.dotenv_value", lambda k, r=None: "from-dotenv"):

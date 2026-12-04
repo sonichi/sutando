@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -40,13 +41,18 @@ def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
         name, sep, val = line.partition("=")
         if not sep or name.strip() != key:
             continue
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1]
-        elif " #" in val:
-            val = val.split(" #", 1)[0].rstrip()
-        found = val.strip() or found
+        found = _dotenv_scalar(val) or found
     return found
+
+
+def _dotenv_scalar(val: str) -> str:
+    """One .env value: a quoted value ends at its closing quote (a # inside stays), else a ` #` starts a comment."""
+    val = val.strip()
+    if val[:1] in ("\"", "'"):
+        end = val.find(val[0], 1)
+        if end != -1:
+            return val[1:end].strip()
+    return re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()
 
 
 def config_value(key: str, manifest: Optional[Path] = None, cli=None,
