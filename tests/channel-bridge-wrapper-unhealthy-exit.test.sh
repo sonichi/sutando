@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # channel-bridge-wrapper.sh: a bridge that exits 76 (channel_unhealthy_exit.EXIT_UNHEALTHY,
-# alive but disconnected too long) is relaunched, and the owner gets the reconnect notice,
+# alive but disconnected too long) is relaunched, and the owner gets a "restarting to reconnect" notice,
 # at most once per cooldown, never the generic "exited" one.
 #
-#   exit-76 child, long cooldown -> relaunched repeatedly, exactly one "reconnected" notice
+#   exit-76 child, long cooldown -> relaunched repeatedly, exactly one "restarting" notice
 #   exit-76 child, no cooldown   -> burst limit still applies: 3 notices, then "restarting repeatedly"
-#   exit-1 child                 -> the generic "restarted" notice, never "reconnected"
+#   exit-1 child                 -> the generic "restarted" notice, never the restarting one
 #
 # Run: bash tests/channel-bridge-wrapper-unhealthy-exit.test.sh
 set -uo pipefail
@@ -60,11 +60,16 @@ p=$(start_wrapper "$d" 600)
 wait_launches "$d" 4
 stop_wrapper "$p"
 check "the wrapper relaunches an unhealthy exit" "$([ "$(launches "$d")" -ge 4 ] && echo yes)" yes
-check "exactly one reconnect notice per cooldown" "$(notices "$d" reconnected)" 1
+check "exactly one restarting notice per cooldown" "$(notices "$d" restarting-disconnected)" 1
 check "no generic 'exited' notice" "$(notices "$d" restarted)" 0
 check "the notice says messages may be missing" \
-  "$(grep -l 'may not have arrived' "$d"/ws/results/proactive-slack-bridge-reconnected-*.txt | wc -l | tr -d ' ')" 1
+  "$(grep -l 'may not have arrived' "$d"/ws/results/proactive-slack-bridge-restarting-disconnected-*.txt | wc -l | tr -d ' ')" 1
 check "not held as an auth failure" "$(notices "$d" auth-failed)" 0
+# Published before the relaunch, so it must not claim the bridge already came back.
+check "the notice says a restart is underway" \
+  "$(grep -l 'is restarting to reconnect' "$d"/ws/results/proactive-slack-bridge-restarting-disconnected-*.txt | wc -l | tr -d ' ')" 1
+check "the notice claims no completed reconnect" \
+  "$(grep -l -i -E 'reconnected|was restarted' "$d"/ws/results/proactive-slack-bridge-restarting-disconnected-*.txt | wc -l | tr -d ' ')" 0
 rm -rf "$d"
 
 echo "unhealthy exit (76), no cooldown: the burst limit still holds"
@@ -72,7 +77,7 @@ d=$(setup 76)
 p=$(start_wrapper "$d" 0)
 wait_launches "$d" 6
 stop_wrapper "$p"
-check "three reconnect notices" "$(notices "$d" reconnected)" 3
+check "three restarting notices" "$(notices "$d" restarting-disconnected)" 3
 check "then one 'restarting repeatedly'" "$(notices "$d" restarting-repeatedly)" 1
 rm -rf "$d"
 
@@ -82,7 +87,7 @@ p=$(start_wrapper "$d" 600)
 wait_launches "$d" 2
 stop_wrapper "$p"
 check "generic notice" "$(notices "$d" restarted)" 1
-check "no reconnect notice" "$(notices "$d" reconnected)" 0
+check "no restarting notice" "$(notices "$d" restarting-disconnected)" 0
 rm -rf "$d"
 
 [ "$fail" -eq 0 ] && echo "PASS"

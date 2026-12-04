@@ -5,7 +5,8 @@ Policy (src/channel_unhealthy_exit.py): no exit while healthy, exactly one due
 point per continuous unhealthy run, a recovery resets the run, a process never
 healthy since start waits NEVER_HEALTHY_FACTOR windows (no restart loop through
 an outage that predates it), 0 disables. Then the REAL slack-bridge
-result_watcher thread: healthy -> no exit; socket drops -> exactly one exit.
+socket_health_watchdog thread, with result_watcher stuck in a stalled send:
+healthy -> no exit; socket drops -> exactly one exit, on time.
 Run: python3 tests/channel-unhealthy-exit.test.py
 """
 
@@ -79,7 +80,7 @@ check("config-key", cue.config_key("slack") == "SLACK_UNHEALTHY_EXIT_SEC")
 check("config-default", cue.exit_after_s("slack", lambda k, d: d) == 300.0)
 check("config-override", cue.exit_after_s("slack", lambda k, d: "600") == 600.0)
 check("config-zero", cue.exit_after_s("slack", lambda k, d: "0") == 0.0)
-for bad in ("abc", "-5", "nan", None):
+for bad in ("abc", "-5", "nan", None, "inf", "Infinity", "1e400", "-inf"):
     check(f"config-bad-{bad}", cue.exit_after_s("slack", lambda k, d, b=bad: b) == 300.0)
 
 # --- exit ---
@@ -87,10 +88,16 @@ codes = []
 cue.exit_unhealthy("slack", 301.5, "test", _exit=codes.append)
 check("exit-code", codes == [cue.EXIT_UNHEALTHY] and cue.EXIT_UNHEALTHY == 76)
 WRAPPER = (REPO / "src" / "launchd" / "channel-bridge-wrapper.sh").read_text()
+# main() is not exercised (it blocks on Slack), so pin that it starts the health thread.
+BRIDGE = (REPO / "src" / "slack-bridge.py").read_text()
+main_src = BRIDGE[BRIDGE.index("\ndef main("):]
+check("main-starts-health-thread",
+      "threading.Thread(target=socket_health_watchdog," in main_src
+      and main_src.index("target=socket_health_watchdog") < main_src.index("_start_socket_mode(handler)"))
 check("wrapper-mirrors-code", "EXIT_UNHEALTHY=76" in WRAPPER and 'emit_restart_alert "$CHILD_RC"' in WRAPPER)
 
 
-# --- the real slack-bridge result_watcher ---
+# --- the real slack-bridge health thread, beside a stalled result_watcher ---
 class _StubApp:
     def __init__(self, *a, **k):
         pass
@@ -151,18 +158,41 @@ if mod is not None:
 
     mod.exit_after_s = lambda channel: 1.0
     mod.exit_unhealthy = _fake_exit
-    t = threading.Thread(target=mod.result_watcher, daemon=True)
+
+    # A reply send that never returns: result_watcher stays blocked inside it throughout.
+    send_entered, release_send = threading.Event(), threading.Event()
+
+    def _stalled_send(*a, **k):
+        send_entered.set()
+        release_send.wait(60)
+        return False
+
+    mod._send_reply = _stalled_send
+    task_id = f"task-stalled-send-{os.getpid()}-{int(time.time() * 1000)}"  # the workspace outlives a run
+    with mod.pending_replies_lock:
+        mod.pending_replies[task_id] = {"channel": "C000", "access_tier": "owner"}
+    (Path(mod.RESULTS_DIR) / f"{task_id}.txt").write_text("a reply Slack never acknowledges\n")
+    watcher = threading.Thread(target=mod.result_watcher, daemon=True)
+    watcher.start()
+    check("send-is-stalled", send_entered.wait(10), "result_watcher never reached the send")
+
+    t = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1}, daemon=True)
     t.start()
-    time.sleep(3.5)
-    check("watcher-healthy-no-exit", exits == [] and t.is_alive(), f"exits={exits}")
+    time.sleep(2.5)
+    check("watchdog-healthy-no-exit", exits == [] and t.is_alive(), f"exits={exits}")
 
     client.connected = False
-    deadline = time.time() + 8
+    dropped = time.time()
+    deadline = dropped + 5
     while time.time() < deadline and not exits:
-        time.sleep(0.1)
-    check("watcher-wedged-exits", len(exits) == 1 and exits[0][0] == "slack", f"exits={exits}")
-    check("watcher-waited-the-window", exits and exits[0][1] >= 1.0, f"exits={exits}")
-    time.sleep(2.5)
-    check("watcher-exactly-one-exit", len(exits) == 1 and not t.is_alive(), f"exits={exits}")
+        time.sleep(0.05)
+    took = time.time() - dropped
+    check("watchdog-exits-while-send-stalled",
+          len(exits) == 1 and exits[0][0] == "slack" and not release_send.is_set() and watcher.is_alive(),
+          f"exits={exits}")
+    check("watchdog-exits-on-time", 1.0 <= took < 2.0, f"took={took:.2f}s for a 1.0s window")
+    time.sleep(1.0)
+    check("watchdog-exactly-one-exit", len(exits) == 1 and not t.is_alive(), f"exits={exits}")
+    release_send.set()
 
 print(f"OK — {len(passed)} checks passed: {', '.join(passed)}")

@@ -8,6 +8,7 @@ own notice, and out-of-process watchdogs defer to it.
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -27,7 +28,7 @@ def config_key(channel: str) -> str:
 
 
 def exit_after_s(channel: str, get: Optional[Callable[[str, str], Optional[str]]] = None) -> float:
-    """Configured window in seconds; 0 disables, an unreadable value is the default."""
+    """Configured window in seconds; 0 disables. Unreadable, negative or non-finite is the default."""
     if get is None:
         from sutando_config import config_get as get
     raw = get(config_key(channel), str(int(DEFAULT_EXIT_AFTER_S)))
@@ -35,7 +36,7 @@ def exit_after_s(channel: str, get: Optional[Callable[[str, str], Optional[str]]
         value = float(raw) if raw is not None else DEFAULT_EXIT_AFTER_S
     except (TypeError, ValueError):
         return DEFAULT_EXIT_AFTER_S
-    if value != value or value < 0:  # NaN or negative
+    if not math.isfinite(value) or value < 0:
         return DEFAULT_EXIT_AFTER_S
     return value
 

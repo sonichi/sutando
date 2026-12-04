@@ -46,19 +46,19 @@ def check(name, cond, detail=""):
 # 1. The heartbeat write is GATED on _socket_healthy(): an unconditional write
 #    stays fresh through a wedge, a connection-only gate through reconnect churn.
 check("heartbeat-gated-on-health",
-      re.search(r"healthy\s*=\s*_socket_healthy\(\)\s*\n\s*if\s+now\s*-\s*last_heartbeat\s*>=\s*60\s+and\s+healthy\s*:", SRC) is not None,
-      "heartbeat write must be guarded by `and healthy` where healthy = _socket_healthy()")
+      re.search(r"if\s+now\s*-\s*last_heartbeat\s*>=\s*60\s+and\s+_socket_healthy\(\)\s*:", SRC) is not None,
+      "heartbeat write must be guarded by `and _socket_healthy()`")
 
 # 1b. _socket_healthy() requires BOTH the live connection and no churn.
 check("healthy-requires-connected-and-no-churn",
       re.search(r"def _socket_healthy\(\)[\s\S]+?_socket_connected\(\)\s+and\s+not\s+_reconnect_churning\(\)", SRC) is not None,
       "_socket_healthy() must be `_socket_connected() and not _reconnect_churning()`")
 
-# 1c. session id is sampled every result_watcher tick, not at heartbeat instants,
+# 1c. session id is sampled every health-thread tick, not at heartbeat instants,
 #     so churn faster than the 60s cadence is still observed.
 check("session-sampled-every-tick",
-      re.search(r"_note_session_sample\(\)\s*\n\s*now = time\.time\(\)", SRC) is not None,
-      "result_watcher must call _note_session_sample() each tick before the heartbeat check")
+      re.search(r"def socket_health_watchdog\([\s\S]+?_note_session_sample\(\)\s*\n\s*now = time\.time\(\)", SRC) is not None,
+      "socket_health_watchdog must call _note_session_sample() each tick")
 
 # 2. _socket_connected() consults the real socket client's is_connected().
 check("socket-connected-checks-is_connected",
@@ -116,6 +116,7 @@ def _extract(name):
 def make_churn_ns(handler):
     """Fresh namespace holding the real churn code + controllable state."""
     import collections
+    import threading
     ns = {
         "time": types.SimpleNamespace(time=lambda: 0.0),  # tests always pass now=
         "deque": collections.deque,
@@ -123,6 +124,7 @@ def make_churn_ns(handler):
         "_CHURN_WINDOW_S": 300,
         "_CHURN_MAX_SESSIONS": 3,
         "_session_changes": collections.deque(),
+        "_session_lock": threading.Lock(),
         "_last_session_id": None,
         "_churn_logged": False,
         "print": lambda *a, **k: None,  # churn-transition log lines, silenced

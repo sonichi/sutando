@@ -129,8 +129,9 @@ emit_restart_alert() {  # $1 = the previous child's exit code, when known
   fi
   { [ -z "$recent" ] || printf '%s\n' "$recent"; echo "$NOW"; } > "$ALERT_TIMES.tmp" && mv "$ALERT_TIMES.tmp" "$ALERT_TIMES"
   if [ "${1:-}" = "$EXIT_UNHEALTHY" ]; then
-    publish_notice reconnected \
-      "⚠️ The $CHANNEL bridge stayed disconnected from $CHANNEL and was restarted to reconnect. Messages sent to it while it was disconnected may not have arrived; see logs/$CHANNEL-bridge.log."
+    # Sent before the relaunch, so it says a restart is underway, not that it reconnected.
+    publish_notice restarting-disconnected \
+      "⚠️ The $CHANNEL bridge stayed disconnected from $CHANNEL and is restarting to reconnect. Messages sent to it while it was disconnected may not have arrived; see logs/$CHANNEL-bridge.log if it does not come back."
   else
     publish_notice restarted "⚠️ The $CHANNEL bridge exited and was automatically restarted."
   fi

@@ -747,6 +747,7 @@ def _socket_connected() -> bool:
 _CHURN_WINDOW_S = 300
 _CHURN_MAX_SESSIONS = 3
 _session_changes: deque = deque()  # timestamps of observed session-id changes
+_session_lock = threading.Lock()  # sampled by the health thread, read by result_watcher too
 _last_session_id = None
 _churn_logged = False
 
@@ -772,7 +773,8 @@ def _note_session_sample(now=None):
     if now is None:
         now = time.time()
     if _last_session_id is not None and sid != _last_session_id:
-        _session_changes.append(now)
+        with _session_lock:
+            _session_changes.append(now)
     _last_session_id = sid
 
 
@@ -781,9 +783,10 @@ def _reconnect_churning(now=None) -> bool:
     global _churn_logged
     if now is None:
         now = time.time()
-    while _session_changes and now - _session_changes[0] > _CHURN_WINDOW_S:
-        _session_changes.popleft()
-    churning = len(_session_changes) >= _CHURN_MAX_SESSIONS
+    with _session_lock:
+        while _session_changes and now - _session_changes[0] > _CHURN_WINDOW_S:
+            _session_changes.popleft()
+        churning = len(_session_changes) >= _CHURN_MAX_SESSIONS
     if churning and not _churn_logged:
         print(
             f"[Slack] reconnect churn: {len(_session_changes)} new socket "
@@ -1819,7 +1822,6 @@ def result_watcher():
     """Background thread: polls results/ for replies + proactive messages."""
     heartbeat_file = REPO / "state" / "slack-bridge.heartbeat"
     last_heartbeat = 0.0
-    unhealthy = UnhealthyStreak(exit_after_s("slack"))
     while True:
         try:
             # Surface tasks the core never answered (timeout → visible reply).
@@ -1978,24 +1980,37 @@ def result_watcher():
 
             # Written ONLY while the socket is up and not churning: this thread is independent
             # of the WSS loop, so an unconditional write would stay fresh through a wedge.
-            _note_session_sample()
             now = time.time()
-            healthy = _socket_healthy()
-            if now - last_heartbeat >= 60 and healthy:
+            if now - last_heartbeat >= 60 and _socket_healthy():
                 try:
                     heartbeat_file.write_text(str(int(now)))
                     last_heartbeat = now
                 except Exception:
                     pass
-            # Alive but deaf never exits on its own, and the wrapper restarts only on exit.
-            if unhealthy.observe(healthy, now):
-                exit_unhealthy("slack", unhealthy.unhealthy_for(now),
-                               "Socket Mode disconnected or churning")
 
             time.sleep(1)
         except Exception as e:
             print(f"[Slack] result_watcher error: {e}", flush=True)
             time.sleep(5)
+
+
+def socket_health_watchdog(tick: float = 1.0):
+    """Own thread: samples the socket and exits once it stays unhealthy past the window.
+
+    Kept off result_watcher, whose Slack sends can block: a stalled send must not hold
+    the exit past its deadline. Alive but deaf never exits, and the wrapper restarts on exit.
+    """
+    streak = UnhealthyStreak(exit_after_s("slack"))
+    while True:
+        try:
+            _note_session_sample()
+            now = time.time()
+            if streak.observe(_socket_healthy(), now):
+                exit_unhealthy("slack", streak.unhealthy_for(now),
+                               "Socket Mode disconnected or churning")
+        except Exception as e:
+            print(f"[Slack] socket_health_watchdog error: {e}", flush=True)
+        time.sleep(tick)
 
 
 def _no_events_hint_thread():
@@ -2064,6 +2079,7 @@ def main():  # pragma: no cover
         print("", flush=True)
 
     threading.Thread(target=result_watcher, name="slack-result-watcher", daemon=True).start()
+    threading.Thread(target=socket_health_watchdog, name="slack-socket-health", daemon=True).start()
     threading.Thread(target=_no_events_hint_thread, name="slack-no-events-hint", daemon=True).start()
     handler = SocketModeHandler(app, APP_TOKEN)
     global _socket_handler
