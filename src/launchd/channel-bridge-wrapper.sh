@@ -86,6 +86,8 @@ ALERT_BURST_WINDOW_S="${SUTANDO_BRIDGE_ALERT_BURST_WINDOW_S:-3600}"
 ALERT_QUIET_S="${SUTANDO_BRIDGE_ALERT_QUIET_S:-21600}"
 # 78 == channel_auth_exit.EXIT_AUTH_REJECTED (src/channel_auth_exit.py): the provider rejected the token.
 EXIT_AUTH_REJECTED=78
+# 76 == channel_unhealthy_exit.EXIT_UNHEALTHY: alive but disconnected too long; restart, with its own notice.
+EXIT_UNHEALTHY=76
 AUTH_HELD="$STATE_DIR/$CHANNEL.auth-held"
 AUTH_HOLD_POLL_S="${SUTANDO_BRIDGE_AUTH_HOLD_POLL_S:-30}"
 case "$CHANNEL" in
@@ -100,7 +102,7 @@ publish_notice() {  # $1=file tag, $2=text
     || echo "[$CHANNEL-bridge-wrapper] could not publish the $1 notice" >&2
   bash "$REPO/src/macos-notify.sh" "$2" || true
 }
-emit_restart_alert() {
+emit_restart_alert() {  # $1 = the previous child's exit code, when known
   NOW="$(date +%s)"
   echo "[$CHANNEL-bridge-wrapper] previous process exited; automatically restarting" >&2
   if [ -f "$DELIBERATE" ] && [ "$(_age "$DELIBERATE")" -lt "$DELIBERATE_WINDOW_S" ]; then
@@ -126,7 +128,12 @@ emit_restart_alert() {
     return 0
   fi
   { [ -z "$recent" ] || printf '%s\n' "$recent"; echo "$NOW"; } > "$ALERT_TIMES.tmp" && mv "$ALERT_TIMES.tmp" "$ALERT_TIMES"
-  publish_notice restarted "⚠️ The $CHANNEL bridge exited and was automatically restarted."
+  if [ "${1:-}" = "$EXIT_UNHEALTHY" ]; then
+    publish_notice reconnected \
+      "⚠️ The $CHANNEL bridge stayed disconnected from $CHANNEL and was restarted to reconnect. Messages sent to it while it was disconnected may not have arrived; see logs/$CHANNEL-bridge.log."
+  else
+    publish_notice restarted "⚠️ The $CHANNEL bridge exited and was automatically restarted."
+  fi
 }
 # Exit 0 is no way out: KeepAlive is unconditional, so launchd would relaunch at once.
 # Hold, with no child, until a deliberate-restart stamp newer than the one this child launched under.
@@ -211,7 +218,7 @@ while [ "$STOPPING" = 0 ]; do
     continue
   fi
   rm -f "$AUTH_HELD"
-  emit_restart_alert
+  emit_restart_alert "$CHILD_RC"
   sleep "$RESTART_DELAY" &
   CHILD_PID=$!
   set +e

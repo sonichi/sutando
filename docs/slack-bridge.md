@@ -115,6 +115,17 @@ bash src/startup.sh     # restart (and all other bridges)
 
 Logs land in `logs/slack-bridge.log`.
 
+### Automatic reconnect restart
+
+If the Socket Mode connection stays down or keeps churning through sessions for
+5 minutes while the process is alive, the bridge exits with code 76 and its
+supervisor (`src/launchd/channel-bridge-wrapper.sh`) restarts it. The owner gets
+one notice per cooldown saying it reconnected and that messages sent meanwhile
+may not have arrived. A bridge that has never connected since it started waits
+6x as long, so an outage that predates the start does not cause a restart loop.
+Change the window with `env.SLACK_UNHEALTHY_EXIT_SEC` in
+`sutando.config.local.json`; `0` turns it off.
+
 ## Install gotchas hit during real installs
 
 The Slack API config UI has a few places where a sensible default

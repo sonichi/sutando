@@ -115,6 +115,7 @@ if _PKG_ROOT not in sys.path:
 from ingress_identity import provider_task_id, already_admitted  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
 from channel_auth_exit import exit_auth_rejected  # noqa: E402
+from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
@@ -1818,6 +1819,7 @@ def result_watcher():
     """Background thread: polls results/ for replies + proactive messages."""
     heartbeat_file = REPO / "state" / "slack-bridge.heartbeat"
     last_heartbeat = 0.0
+    unhealthy = UnhealthyStreak(exit_after_s("slack"))
     while True:
         try:
             # Surface tasks the core never answered (timeout → visible reply).
@@ -1978,12 +1980,17 @@ def result_watcher():
             # of the WSS loop, so an unconditional write would stay fresh through a wedge.
             _note_session_sample()
             now = time.time()
-            if now - last_heartbeat >= 60 and _socket_healthy():
+            healthy = _socket_healthy()
+            if now - last_heartbeat >= 60 and healthy:
                 try:
                     heartbeat_file.write_text(str(int(now)))
                     last_heartbeat = now
                 except Exception:
                     pass
+            # Alive but deaf never exits on its own, and the wrapper restarts only on exit.
+            if unhealthy.observe(healthy, now):
+                exit_unhealthy("slack", unhealthy.unhealthy_for(now),
+                               "Socket Mode disconnected or churning")
 
             time.sleep(1)
         except Exception as e:

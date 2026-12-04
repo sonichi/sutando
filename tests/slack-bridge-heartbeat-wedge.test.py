@@ -46,8 +46,8 @@ def check(name, cond, detail=""):
 # 1. The heartbeat write is GATED on _socket_healthy(): an unconditional write
 #    stays fresh through a wedge, a connection-only gate through reconnect churn.
 check("heartbeat-gated-on-health",
-      re.search(r"if\s+now\s*-\s*last_heartbeat\s*>=\s*60\s+and\s+_socket_healthy\(\)\s*:", SRC) is not None,
-      "heartbeat write must be guarded by `and _socket_healthy()`")
+      re.search(r"healthy\s*=\s*_socket_healthy\(\)\s*\n\s*if\s+now\s*-\s*last_heartbeat\s*>=\s*60\s+and\s+healthy\s*:", SRC) is not None,
+      "heartbeat write must be guarded by `and healthy` where healthy = _socket_healthy()")
 
 # 1b. _socket_healthy() requires BOTH the live connection and no churn.
 check("healthy-requires-connected-and-no-churn",
