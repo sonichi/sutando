@@ -166,17 +166,80 @@ class Default(Base):
     def test_only_the_asked_agents_image_answering_the_ask_counts(self):
         def script(n, asks):
             stale = image(AGENT, ev="$old")  # older than the ask: not an answer
-            noise = [image(OTHER, ev="$x", thread="$ask1"), text(AGENT, "on it, drawing now", thread="$ask1"),
+            unlinked = image(AGENT, ev="$loose")  # newer than the ask but tied to nothing: not an answer
+            noise = [unlinked, image(OTHER, ev="$x", thread="$ask1"), text(AGENT, "on it, drawing now", thread="$ask1"),
                      {"sender": AGENT, "event_id": "$f", "body": "notes.pdf", "media_ref": "mxc://e/f",
                       "msgtype": "m.file", "mimetype": "application/pdf"}]
             if n < 3:
                 return noise + [ask_msg("$ask1", AGENT), stale]
-            return [image(AGENT, ev="$good")] + noise + [ask_msg("$ask1", AGENT), stale]
+            good = dict(image(AGENT, ev="$good"), in_reply_to="$ask1")
+            return [good] + noise + [ask_msg("$ask1", AGENT), stale]
         room = FakeRoom(script, self.ws)
         rc, line = self.run_main(room)
         self.assertEqual(rc, 0)
-        self.assertEqual(room.reads, 3, "the older image, another sender's image, a progress note and a pdf were skipped")
+        self.assertEqual(room.reads, 3, "an unlinked image, an older one, another sender's, a progress note and a pdf were skipped")
+        self.assertIn("reply to this message", room.bodies[0])
         self.assertEqual(len(room.bodies), 1)
+
+
+class ConcurrentRequests(Base):
+    """Two outstanding requests to the same agent in the same room: each gets only its own image."""
+
+    def test_an_image_replying_to_another_request_never_satisfies_this_one(self):
+        other = dict(image(AGENT, ev="$theirs"), in_reply_to="$someone-elses-ask")
+        mine = dict(image(AGENT, ev="$mine"), thread_root="$ask1")
+        asks = {"$ask1": AGENT}
+        # Newest first: the other request's image is newer than this ask, and must be ignored.
+        got, _ = gen.room_agent.find_image([other, ask_msg("$ask1", AGENT)], asks)
+        self.assertIsNone(got)
+        got, _ = gen.room_agent.find_image([other, mine, ask_msg("$ask1", AGENT)], asks)
+        self.assertEqual(got["event_id"], "$mine")
+
+    def test_two_requests_in_flight_each_get_their_own_file(self):
+        timeline = []
+        counter = {"say": 0}
+
+        def runner(cmd, **kw):
+            verb = cmd[2]
+            if verb == "say":
+                counter["say"] += 1
+                ev = f"$ask-{counter['say']}"
+                timeline.append(ask_msg(ev, AGENT))
+                return FakeRoom._out({"ok": True, "event_id": ev})
+            if verb == "read":
+                if counter["say"] >= 2 and not any(m["event_id"].startswith("$img") for m in timeline):
+                    # Both asks are out; the agent answers request 2 first, then request 1.
+                    timeline.append(dict(image(AGENT, ev="$img-2"), in_reply_to="$ask-2",
+                                         media_ref="mxc://example.org/two", mimetype="image/jpeg"))
+                    timeline.append(dict(image(AGENT, ev="$img-1"), thread_root="$ask-1",
+                                         media_ref="mxc://example.org/one"))
+                return FakeRoom._out({"ok": True, "messages": list(reversed(timeline))})
+            if verb == "fetch":
+                path = self.ws / f"inbox-{cmd[3][-3:]}.bin"
+                path.write_bytes({"mxc://example.org/one": PNG, "mxc://example.org/two": JPEG}[cmd[3]])
+                return FakeRoom._out({"ok": True, "path": str(path)})
+            raise AssertionError(cmd)
+
+        RA = gen.room_agent
+        clock = Clock()
+        kw = dict(runner=runner, room_ops="/x", clock=clock, sleep=clock.sleep, deadline_s=60, poll=10)
+        # Request 1 posts its ask; before it reads, request 2 posts its own.
+        orig_call = RA.room_ops_call
+        started = {"two": False}
+
+        def interleave(r, ops, *args, **k):
+            res = orig_call(r, ops, *args, **k)
+            if args[0] == "say" and not started["two"]:
+                started["two"] = True
+                results["two"] = RA.ask_image("request two", ROOM, AGENT, **kw)
+            return res
+        results = {}
+        with mock.patch.object(RA, "room_ops_call", interleave):
+            results["one"] = RA.ask_image("request one", ROOM, AGENT, **kw)
+        self.assertEqual(results["one"][0]["event_id"], "$img-1")
+        self.assertEqual(results["two"][0]["event_id"], "$img-2")
+        self.assertEqual(RA.download(results["one"][0], ROOM, runner=runner, room_ops="/x"), PNG)
+        self.assertEqual(RA.download(results["two"][0], ROOM, runner=runner, room_ops="/x"), JPEG)
 
 
 class Fallback(Base):

@@ -9,8 +9,10 @@ description: "Generate an image from a prompt by asking the owner's image-capabl
 stdout. Never run `pip` for this skill. It has two backends:
 
 - **room (default).** The ask is posted in `IMAGE_WRITER_ROOM` with `IMAGE_WRITER_AGENT`'s mxid in
-  the body (that is what triggers it). The script polls the room for that agent's image post: same
-  sender, threaded on or citing the ask or newer than it, and an image event. It downloads the image
+  the body (that is what triggers it), asking it to reply to that message. The script polls the
+  room for that agent's image post: same sender, a reply to or in the thread of this request's own
+  ask (any of its asks once fallbacks are asked), and an image event. An image tied to no ask, or to
+  another request's ask, never counts, so concurrent requests to one agent stay apart. It downloads the image
   through `agent-room-ops` (`room_ops.py fetch`, as this agent) and saves it under `results/media`.
   If no image arrives within `IMAGE_PRIMARY_WAIT_S`, the next agent in `IMAGE_FALLBACK_AGENT` (a
   comma-separated, ordered list) is asked, once each, each with the same wait. A late image from any
