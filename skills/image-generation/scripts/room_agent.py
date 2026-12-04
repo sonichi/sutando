@@ -96,12 +96,23 @@ def seconds_of(ts) -> float | None:
     return val / 1000.0 if val > 1e11 else val
 
 
-def answered(messages: list, ask_id: str, agent: str) -> bool:
-    return any(x.get("sender") == agent and ask_id in links(x) for x in messages)
+# Words that end a request without an image; anything else (an acknowledgement, progress) leaves it open.
+TERMINAL = re.compile(r"\b(can(?:'|no)t|couldn't|unable|not able|won't|refuse|declin\w*|sorry|error|failed)\b(?! wait)",
+                      re.IGNORECASE)
+
+
+def closed(messages: list, ask_id: str, agent: str) -> bool:
+    """True once the agent tied an image to the ask, or replied to it with an explicit refusal/failure."""
+    for x in messages:
+        if x.get("sender") != agent or ask_id not in links(x):
+            continue
+        if is_image(x) or (isinstance(x.get("body"), str) and TERMINAL.search(x["body"])):
+            return True
+    return False
 
 
 def older_pending(messages: list, start: int, agent: str, asks: dict, lookback_s: float) -> list:
-    """Unanswered asks to `agent` posted within `lookback_s` before messages[start]; an unknown time counts."""
+    """Open asks to `agent` posted within `lookback_s` before messages[start]; an unknown time counts."""
     t0 = seconds_of(messages[start].get("ts"))
     out = []
     for k in range(start + 1, len(messages)):
@@ -111,7 +122,7 @@ def older_pending(messages: list, start: int, agent: str, asks: dict, lookback_s
         t = seconds_of(m.get("ts"))
         if t is not None and t0 is not None and t0 - t > lookback_s:
             continue
-        if not answered(messages, m["event_id"], agent):
+        if not closed(messages, m["event_id"], agent):
             out.append(m["event_id"])
     return out
 
@@ -141,7 +152,7 @@ def find_image(messages: list, asks: dict, lookback_s: float = 600) -> tuple:
             if not any(is_other_ask(messages[k], agent, asks) for k in range(i + 1, pos[ev])):
                 return m, text, False
             others = [messages[k]["event_id"] for k in range(pos[ev]) if is_other_ask(messages[k], agent, asks)]
-            still_open = [o for o in others if not answered(messages, o, agent)]
+            still_open = [o for o in others if not closed(messages, o, agent)]
             nxt = next((messages[k] for k in range(i - 1, -1, -1) if messages[k].get("sender") == agent), None)
             if nxt is not None and ev in links(nxt) and not still_open:
                 return m, text, False
