@@ -50,6 +50,9 @@ export interface VoiceConfig {
 	divergenceCorrection: boolean;
 	/** Per-channel overrides, keyed by voice channel id. */
 	channels: Record<string, VoiceChannelConfig>;
+	/** Opt-in local cascade (VAD -> Whisper -> text LLM -> Kokoro) instead of Gemini Live, prototype.
+	 *  ABSENT or `enabled: false` = Gemini Live, unchanged. Keys: skills/local-voice/local-voice-transport.ts. */
+	localPipeline?: { enabled?: boolean; [key: string]: unknown };
 	/** The relay agent's text-model checks (is a request complete, is it a request for the core, was it
 	 *  already sent). ABSENT = on with the default model. `false` = off: requests go as the voice model
 	 *  writes them. `{ "model": "…" }` picks the model; `{ "enabled": false }` is also off. */
