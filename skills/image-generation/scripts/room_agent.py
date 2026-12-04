@@ -96,24 +96,9 @@ def seconds_of(ts) -> float | None:
     return val / 1000.0 if val > 1e11 else val
 
 
-# Words that end a request without an image; with any progress phrase beside them the ask stays open.
-TERMINAL = re.compile(r"\b(can(?:'|no)t|couldn't|unable|not able|won't|refuse|declin\w*|error|failed)\b(?! wait)",
-                      re.IGNORECASE)
-PROGRESS = re.compile(r"\b(on it|working|will|soon|shortly)\b", re.IGNORECASE)
-
-
-def is_terminal(body) -> bool:
-    return isinstance(body, str) and bool(TERMINAL.search(body)) and not PROGRESS.search(body)
-
-
 def closed(messages: list, ask_id: str, agent: str) -> bool:
-    """True once the agent tied an image to the ask, or replied to it with an explicit refusal/failure."""
-    for x in messages:
-        if x.get("sender") != agent or ask_id not in links(x):
-            continue
-        if is_image(x) or is_terminal(x.get("body")):
-            return True
-    return False
+    """True once the agent tied an image to the ask; a text reply never closes it (wording can't be trusted)."""
+    return any(x.get("sender") == agent and ask_id in links(x) and is_image(x) for x in messages)
 
 
 def older_pending(messages: list, start: int, agent: str, asks: dict, lookback_s: float) -> list:

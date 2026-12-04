@@ -351,25 +351,32 @@ class OlderPendingAsk(Base):
         self.assertEqual((rc, line["error"]), (1, "no_image"))
         self.assertNotIn("fetch", room.verbs())
 
-    def test_only_an_explicit_refusal_or_failure_closes_an_older_ask(self):
+    def test_only_a_tied_image_closes_an_older_ask_never_a_text_reply(self):
         closed = gen.room_agent.closed
-        for body in ("On it", "Working on it now", "Sure!", "Here you go", "I can't wait to draw this",
-                     "sorry for the wait, on it", "Sorry for the delay", "Hit an error, will retry shortly",
-                     "I can't post yet, working on it"):
-            msgs = [dict(text(AGENT, body, ev="$r"), in_reply_to="$ask-a")]
-            self.assertFalse(closed(msgs, "$ask-a", AGENT), body)
-        for body in ("Sorry, I can't make images", "Sorry, I can't make that image", "I'm unable to generate this", "Image generation failed: error 500",
-                     "I cannot do that", "I won't draw real people"):
-            msgs = [dict(text(AGENT, body, ev="$r"), thread_root="$ask-a")]
-            self.assertTrue(closed(msgs, "$ask-a", AGENT), body)
+        for body in ("On it", "There was an error, retrying now", "Sorry, I can't make images",
+                     "I'm unable to generate this", "Image generation failed: error 500", "Done!"):
+            for rel in ("in_reply_to", "thread_root"):
+                msgs = [dict(text(AGENT, body, ev="$r"), **{rel: "$ask-a"})]
+                self.assertFalse(closed(msgs, "$ask-a", AGENT), (body, rel))
         self.assertTrue(closed([dict(image(AGENT, ev="$i"), in_reply_to="$ask-a")], "$ask-a", AGENT))
-        self.assertFalse(closed([dict(text(OTHER, "sorry", ev="$r"), in_reply_to="$ask-a")], "$ask-a", AGENT),
-                         "only the agent can close its own ask")
+        self.assertTrue(closed([dict(image(AGENT, ev="$i"), thread_root="$ask-a")], "$ask-a", AGENT))
+        self.assertFalse(closed([dict(image(OTHER, ev="$i"), in_reply_to="$ask-a")], "$ask-a", AGENT),
+                         "only the agent's own image closes its ask")
 
-    def test_a_refused_older_ask_no_longer_blocks(self):
+    def test_an_error_while_retrying_keeps_the_older_ask_open(self):
+        # The review's case: A's agent says it hit an error and is retrying; its image may still come.
+        note = dict(text(AGENT, "There was an error, retrying now", ev="$err"), in_reply_to="$ask-a",
+                    ts=self.T - 60_000)
+        msgs = [dict(image(AGENT, ev="$img-a"), ts=self.T + 30_000), self.ours(), note, self.older(120)]
+        self.assertEqual(self.find(msgs)[::2], (None, True))
+
+    def test_after_a_refusal_a_standalone_image_is_blocked_until_the_older_ask_ages_out(self):
         refusal = dict(text(AGENT, "Sorry, I can't draw that", ev="$no"), in_reply_to="$ask-a", ts=self.T - 60_000)
         msgs = [dict(image(AGENT, ev="$img"), ts=self.T + 30_000), self.ours(), refusal, self.older(120)]
-        self.assertEqual(self.find(msgs)[0]["event_id"], "$img")
+        self.assertEqual(self.find(msgs, lookback=600)[::2], (None, True), "the known cost: blocked inside the window")
+        self.assertEqual(self.find(msgs, lookback=100)[0]["event_id"], "$img", "accepted once A is past the window")
+        mine = dict(image(AGENT, ev="$mine"), in_reply_to="$ask-b", ts=self.T + 40_000)
+        self.assertEqual(self.find([mine] + msgs, lookback=600)[0]["event_id"], "$mine", "a tied image still works")
 
     def test_timestamps_in_seconds_or_milliseconds_read_the_same(self):
         sec = gen.room_agent.seconds_of
