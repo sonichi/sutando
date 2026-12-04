@@ -138,6 +138,16 @@ class FollowsTheSession(unittest.TestCase):
         self.report("claude-haiku-4-5", 400.0)
         self.assertEqual(cmp.get(self.ws), "claude-haiku-4-5", "a later hand switch is kept")
 
+    def test_a_different_model_reported_after_a_card_switch_wins(self):
+        self.report("claude-sonnet-5-5", 100.0)
+        cmp.set(self.ws, "opus")       # the card saved Opus ...
+        (self.ws / "state" / "model-switch.json").write_text(json.dumps(
+            {"model": "opus", "accepted": True, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(150.0))}))
+        self.report("claude-haiku-4-5", 160.0)      # ... and Haiku was typed before Opus was ever reported
+        self.assertEqual(cmp.get(self.ws), "claude-haiku-4-5")
+        with mock.patch.object(core_limit_hold, "_core_folder", lambda: None):
+            self.assertEqual(core_limit_hold.launch_model(self.ws, None), "claude-haiku-4-5", "the relaunch uses it")
+
     def test_a_workers_report_never_moves_the_cores_pick(self):
         self.report("claude-opus-5-5", 100.0)
         for env in ({"SUTANDO_CORE_SESSION": "1", "SUTANDO_WORKER_ID": "w"}, {"SUTANDO_INSTANCE_ID": "w"}, {}):

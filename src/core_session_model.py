@@ -96,8 +96,8 @@ def record_statusline(workspace: Path, status: Any, env: Optional[Mapping[str, s
 
 def keep_pick(workspace: Path, mid: str, since: float) -> bool:
     """The core's session moved to `mid` during this launch (a /model typed in its pane, or the limit's own):
-    its launch pick follows, so a relaunch does not undo it. A pick that already names it, or that the
-    core's own switch wrote since the last report (`default` included), stays as written."""
+    its launch pick follows, so a relaunch does not undo it. A pick that already names it stays as written,
+    and so does a `default` the core's own switch wrote since the last report: that report is what it resolved to."""
     try:
         import calendar
         import core_model_pick
@@ -109,7 +109,7 @@ def keep_pick(workspace: Path, mid: str, since: float) -> bool:
             at = calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ"))
         except (OSError, ValueError, TypeError, AttributeError):
             rec, at = {}, None
-        if pick and rec.get("model") == pick and at is not None and at >= since - 1:
+        if pick == "default" and rec.get("model") == pick and at is not None and at >= since - 1:
             return False
         core_model_pick.set(workspace, mid)
         return True
