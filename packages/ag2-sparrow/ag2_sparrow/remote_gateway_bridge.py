@@ -6974,6 +6974,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
     task.pop(RESERVE_INTAKE_OWNER, None)        # handed over as `intake_owner`, never read from the task
+    task.pop(RESERVE_OWNER_VERIFIED, None)
     task.pop(QUESTION_REDACTED, None)
     # Before any durable writer (the reserve, the task file, the one-time store): a card's typed value
     # that did not come sealed for the agent is dropped here, where the task arrives.
@@ -7354,9 +7355,11 @@ _RESERVE_ID_RE = re.compile(r"v[12]-[0-9a-f]{32}")
 RESERVE_CLEANED = "reserve_cleaned"
 # Inside a saved serve's hashed body: the agent's owner verified when that serve was accepted.
 RESERVE_INTAKE_OWNER = "reserve_intake_owner"
+# Beside it in the hashed body, so the hash covers what makes that owner authoritative.
+RESERVE_OWNER_VERIFIED = "reserve_owner_verified"
 # 2: the copy is redacted, and the envelope's `cleaned` lists what was found.
 _RESERVE_FORMAT = 2
-# Set only by the owner-aware saver; earlier readers ignore it, so a rollback still reads every copy.
+# The envelope's copy of that mark; earlier readers ignore both, so a rollback still reads every copy.
 _RESERVE_OWNER_FLAG = "owner_verified"
 # What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
 QUESTION_REDACTED = "room_question_redacted"
@@ -7385,7 +7388,7 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     resend); its room question was redacted as the task came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
     out = {k: v for k, v in _sealed_click_only(task).items()
-           if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER)}
+           if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
@@ -7437,6 +7440,7 @@ def _reserve_body(wire_tid: str, task: dict, intake_owner: str = "") -> "tuple[d
     body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
     if intake_owner:
         body[RESERVE_INTAKE_OWNER] = intake_owner
+        body[RESERVE_OWNER_VERIFIED] = True
     return body, cleaned
 
 
@@ -7458,7 +7462,8 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
             task = json.loads(_reserve_path(wire_tid).read_text())
             if not isinstance(task, dict) or task.get("id") != wire_tid or _lease_id_of(task) != lease:
                 raise _ReserveLost("the task-wide saved serve is not this serve's")
-            return {k: v for k, v in task.items() if k not in (RESERVE_CLEANED, RESERVE_INTAKE_OWNER)}
+            return {k: v for k, v in task.items()
+                    if k not in (RESERVE_CLEANED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
         if (not isinstance(ref, dict) or type(ref.get("id")) is not str or not _RESERVE_ID_RE.fullmatch(ref["id"])
                 or ref.get("run") != run or ref.get("lease") != lease):
             raise _ReserveLost("its reference is not this serve's")
@@ -7468,9 +7473,11 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
         if (not isinstance(body, dict) or env.get("owner") != owner or env.get("sha256") != ref.get("sha256")
                 or _digest(body) != ref.get("sha256")):
             raise _ReserveLost("the saved serve is not the one its reference names")
-        verified = ref["id"].startswith("v2-") and env.get(_RESERVE_OWNER_FLAG) is True
-        body = {k: v for k, v in body.items()
-                if k != RESERVE_CLEANED and (verified or k != RESERVE_INTAKE_OWNER)}  # older: owner unknown
+        # Verified only when the hashed body and the envelope both say so; any other copy: owner unknown.
+        verified = (ref["id"].startswith("v2-") and env.get(_RESERVE_OWNER_FLAG) is True
+                    and body.get(RESERVE_OWNER_VERIFIED) is True)
+        body = {k: v for k, v in body.items() if k not in (RESERVE_CLEANED, RESERVE_OWNER_VERIFIED)
+                and (verified or k != RESERVE_INTAKE_OWNER)}
         if ref["id"].startswith("v2-"):
             if env.get("format") != _RESERVE_FORMAT or not isinstance(env.get("cleaned"), list):
                 raise _ReserveLost("a redacted serve's copy without its redaction record")
