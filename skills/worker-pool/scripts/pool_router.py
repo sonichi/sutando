@@ -331,13 +331,15 @@ def without_own_dir_workers(workspace, targets) -> list:
 
 
 def route(workspace, task: dict, roster=FROM_DISK, _between_suffix_checks=None, _arbitration_seams=None,
-          payload=None, renotify=False) -> dict:
+          payload=None, renotify=False, target_only=False) -> dict:
     """One task through one pass.
 
     An omitted `roster` loads it; an explicit None is an admitted "no roster".
     An absent or unreadable roster REFUSES the pass
     rather than defaulting to the core, which would aim every task at one
     recipient the moment the file is unwritable. `payload`, `renotify`: see `deliver_one`.
+    `target_only`: the task is for its requested worker alone; a target the router would hand on
+    (unknown, or on or switching to its own folders) is delivered to nobody, never to the core.
     """
     task_id = task.get("id")
     if not task_id:
@@ -379,7 +381,9 @@ def route(workspace, task: dict, roster=FROM_DISK, _between_suffix_checks=None, 
             if unknown:
                 targets = [pr.CORE]
             own = own_dir_workers(workspace, targets)
-            if own:
+            if target_only and (unknown or own):
+                targets, unknown = [], unknown or own
+            elif own:
                 targets = without_own_dir_workers(workspace, targets)
                 unknown = unknown + own
                 print(f"pool_router: {task_id} not delivered to {', '.join(own)}: on its own folders, it is "
