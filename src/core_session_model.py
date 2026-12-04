@@ -73,7 +73,9 @@ def _read(workspace: Path) -> Optional[dict]:
         return None
     if isinstance(at, bool) or not isinstance(at, (int, float)):
         return None
-    return {"id": mid, "at": float(at)}
+    seen = data.get("seen")
+    seen = float(seen) if isinstance(seen, (int, float)) and not isinstance(seen, bool) else float(at)
+    return {"id": mid, "at": float(at), "seen": max(seen, float(at))}
 
 
 REPORT_LOCK = FILE + ".lock"
@@ -104,14 +106,16 @@ def record_statusline(workspace: Path, status: Any, env: Optional[Mapping[str, s
     at = time.time() if now is None else now
     with locked_file(status_path(REPORT_LOCK, Path(workspace))):
         prev = _read(workspace)
-        if prev and at <= prev["at"]:
+        if prev and at <= prev["seen"]:
             return False
         before = observed(workspace)
         pending = _pending(workspace)
         if before and before != mid and prev:
             pending = {"to": mid, "at": at, "since": prev["at"]}
         # Throttled only while the saved report still counts: one from before this launch is replaced.
+        # A throttled report still moves the watermark, so an older one held up meanwhile is dropped.
         if not pending and prev and prev["id"] == mid and at - prev["at"] < REWRITE_AFTER_S and before == mid:
+            write_status(FILE, {"v": VERSION, "id": mid, "at": prev["at"], "seen": at}, workspace=Path(workspace))
             return False
         if pending and pending["to"] == mid and _follow(workspace, pending):
             pending = None

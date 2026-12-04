@@ -175,6 +175,14 @@ class FollowsTheSession(unittest.TestCase):
         self.assertFalse(self.report("claude-opus-5-5", 180.0), "a report older than the last applied is dropped")
         self.assertEqual(cmp.get(self.ws), "claude-sonnet-5-5")
 
+    def test_a_throttled_newer_report_still_drops_an_older_one_held_up_meanwhile(self):
+        """Opus at 100 kept; Sonnet at 120 held up; Opus at 140 throttled; Sonnet at 120 arrives."""
+        self.report("claude-opus-5-5", 100.0)
+        self.report("claude-opus-5-5", 140.0)
+        self.assertEqual(csm._read(self.ws)["at"], 100.0, "throttled: the report itself is not rewritten")
+        self.assertFalse(self.report("claude-sonnet-5-5", 120.0))
+        self.assertEqual((csm._read(self.ws)["id"], cmp.get(self.ws)), ("claude-opus-5-5", "opus"))
+
     def test_a_card_pick_written_while_a_report_is_in_flight_is_not_overwritten(self):
         import os
         from file_lock import locked_file
