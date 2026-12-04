@@ -1486,6 +1486,34 @@ class DroppedPoll(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual((sent[0].get("health") or {}).get("condition"), "healthy", sent[0])
 
+    def test_a_slow_health_command_cannot_hold_back_the_heartbeat_or_the_save(self):
+        m = load_bridge(self.base)
+        script = self.base / "slow.py"
+        script.write_text("import time; time.sleep(30)")
+        m._HEALTH_COMMAND = m.health_command.HealthCommand(f"{sys.executable} {script}", 60.0, lambda _m: None)
+        order, sent = [], []
+
+        def req(method, path, body=None, **k):
+            if path.startswith("/v1/tasks?"):
+                return {"tasks": []}
+            if path == "/v1/heartbeat":
+                m._pass_timeout(5.0)              # the real client's cut at the pass's deadline
+                order.append("heartbeat")
+                sent.append(body)
+            return {"ok": True}
+        m._req = req
+        real_save = m._save_inflight
+        m._save_inflight = lambda inflight: order.append("save") or real_save(inflight)
+        with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
+            start = time.monotonic()
+            self.assertEqual(m._serve_once(4), 0)
+            took = time.monotonic() - start
+        self.assertLess(took, 4, "the health read is cut inside the budget")
+        self.assertEqual(len(sent), 1, "the heartbeat still goes out")
+        self.assertIsNone(sent[0].get("health"), "with no row rather than a late one")
+        self.assertLess(m._stamp_age(m._PASS_HEARTBEAT_STAMP), 60, "its cadence stamp advanced")
+        self.assertEqual(order[:2], ["save", "heartbeat"], "the intake is checkpointed before it")
+
     def test_health_stays_healthy_across_an_idle_period_while_the_heartbeat_answers(self):
         m = load_bridge(self.base)
         beats = []

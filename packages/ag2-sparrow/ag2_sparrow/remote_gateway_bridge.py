@@ -12058,6 +12058,8 @@ ONCE_DRAIN_RESERVE_S = 1.5
 ONCE_ACK_RESERVE_S = 1.0
 # The end of the budget kept for the final save: the drain starts no send in it.
 ONCE_SAVE_RESERVE_S = 0.5
+# The part of a pass's remaining heartbeat time its health command may use.
+PASS_HEALTH_SHARE = 0.5
 HOOK_PASS_DECLARE = "hook_fetch"
 # How long a starting bridge waits for a hook pass to let go of the locks before standing down.
 HOOK_PASS_WAIT_S = 15.0
@@ -12202,9 +12204,9 @@ def _serve_once(budget_s: float) -> int:
         _log(f"hook pass: unexpected: {diagnostics.describe(e)}")
     finally:
         _PASS.update(deadline=None, media_deadline=None)
-    _pass_heartbeat(inflight, began, polled, start + budget_s - ONCE_SAVE_RESERVE_S)
-    # Checkpointed first: a drain the hook's hard bound ends cannot cost the intake's state.
+    # Checkpointed first: a slow heartbeat or a drain the hook's hard bound ends cannot cost the intake.
     _save_inflight(inflight)
+    _pass_heartbeat(inflight, began, polled, start + budget_s - ONCE_SAVE_RESERVE_S)
     _PASS["outbound_deadline"] = start + budget_s - ONCE_SAVE_RESERVE_S
     try:
         _outbound_once(inflight)
@@ -12220,8 +12222,10 @@ def _pass_heartbeat(inflight: "set[str]", began: float, polled: str, end: float)
     _PASS["deadline"] = end
     try:
         if _HEALTH_COMMAND and _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL:
-            # A fresh process has no cached row; read one inside the budget so the beat carries it.
-            _HEALTH_COMMAND.refresh(max(1.0, min(health_command.TIMEOUT_S, end - time.monotonic())))
+            # Only a share of what is left, so the POST keeps the rest; a cut read sends no row.
+            slot = min(health_command.TIMEOUT_S, (end - time.monotonic()) * PASS_HEALTH_SHARE)
+            if slot > 0:
+                _HEALTH_COMMAND.refresh(slot)
         if _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL and _post_heartbeat(inflight, force=True):
             _touch(_PASS_HEARTBEAT_STAMP)
             _touch(_PASS_ANSWERED_STAMP)
