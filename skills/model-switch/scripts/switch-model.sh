@@ -1,21 +1,29 @@
 #!/usr/bin/env bash
-# switch-model.sh <model> [--dry-run] [--confirm] [--offline] [--accept-timeout S] [--picker-dismiss-after S] [--state-dir DIR] [--brain DIR] [--session NAME] [--target core|worker] [--socket PATH] [--launcher PATH]
+# switch-model.sh <model> [--dry-run] [--confirm] [--offline] [--accept-timeout S] [--picker-dismiss-after S] [--state-dir DIR] [--brain DIR] [--session NAME] [--target core|worker] [--socket PATH] [--launcher PATH] [--shared-restore]
+# switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (env > manifest; default off).
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
 # Codex core: records the pick core-only (src/codex_core_model.py) for the seat's next turn or the TUI's next start; pool workers keep theirs.
 # A pool worker's session: switched only while it runs in a Claude folder of its own (worker_target.py), recorded under state/workers/<id>/.
+# --shared-restore: a worker in the core's folder too, the core's saved default put back right after (shared_default.py).
 set -u
-MODEL=""; DRY=""; OFFLINE=""; STATE_DIR=""; BRAIN=""; DESCF=""; SESSION="${SUTANDO_TMUX_SESSION:-}"; SOCK="${SUTANDO_TMUX_SOCKET:-}"; CONFIRM=""; ACCEPT_TIMEOUT=20; DISMISS_AFTER=""; LAUNCHER=""; RELAUNCH=""; TARGET=""
+MODEL=""; DRY=""; OFFLINE=""; STATE_DIR=""; BRAIN=""; DESCF=""; SESSION="${SUTANDO_TMUX_SESSION:-}"; SOCK="${SUTANDO_TMUX_SOCKET:-}"; CONFIRM=""; ACCEPT_TIMEOUT=20; DISMISS_AFTER=""; LAUNCHER=""; RELAUNCH=""; TARGET=""; SHARED_RESTORE=""; SHARED=""; SETTING=""
 SESSION_SRC=descriptor; [ -n "$SESSION" ] && SESSION_SRC=env
 while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1;; --offline) OFFLINE=1;; --state-dir) STATE_DIR="${2:?}"; shift;; --confirm) CONFIRM=1;; --accept-timeout) ACCEPT_TIMEOUT="${2:?}"; shift;;
   --picker-dismiss-after) DISMISS_AFTER="${2:?}"; shift;;
+  --shared-restore) SHARED_RESTORE=1;; --auto-on-limit-setting) SETTING=1;;
   --session) SESSION="${2:?}"; SESSION_SRC=flag; shift;; --target) TARGET="${2:?}"; shift;; --launcher) LAUNCHER="${2:?}"; shift;; --socket) SOCK="${2:?}"; shift;; --brain) BRAIN="${2:?}"; shift;; --descriptor-file) DESCF="${2:?}"; shift;;
   -*) echo "switch-model: unknown flag $1" >&2; exit 2;;
   *) [ -z "$MODEL" ] && MODEL="$1" || { echo "switch-model: one model, got '$1' too" >&2; exit 2; };;
 esac; shift; done
-[ -n "$MODEL" ] || { echo "usage: switch-model.sh <model> [--dry-run]" >&2; exit 2; }
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
+if [ -n "$SETTING" ]; then
+  AUTO="${MODEL_SWITCH_AUTO_ON_LIMIT:-$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"].get("MODEL_SWITCH_AUTO_ON_LIMIT",""))' "$REPO/skills/model-switch/manifest.json" 2>/dev/null)}"
+  case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|on) echo on;; *) echo off;; esac
+  exit 0
+fi
+[ -n "$MODEL" ] || { echo "usage: switch-model.sh <model> [--dry-run]" >&2; exit 2; }
 # The runtime decides which names are models. Fail closed: a resolver that errors, prints
 # nothing or names a runtime this script does not know is neither — refuse before any record
 # or pane action.
@@ -64,14 +72,32 @@ fi
 # A worker: the pane this send reaches, on this socket, must run in a Claude folder of its own.
 # In the core's (or one that cannot be read) it is refused (exit 15): nothing sent, nothing recorded.
 REC_DIR="$STATE_DIR"; EXPECT=(); PANE=(); CHECKED=""
-worker_check() { "$PY" "$HERE/worker_target.py" folder --core-folder "$BRAIN" --worker "$WORKER" --session "$SESSION" --socket "$SOCK" 2>&1; }
+worker_check() { "$PY" "$HERE/worker_target.py" "$([ -n "$SHARED" ] && echo shared || echo folder)" --core-folder "$BRAIN" --worker "$WORKER" --session "$SESSION" --socket "$SOCK" 2>&1; }
 # The same pane, process and folder as first checked; the core's switch has no such check.
 same_pane() { [ "$KIND" = core ] || [ "$(worker_check)" = "$CHECKED" ]; }
 pane_changed() { echo "switch-model: refused — worker $WORKER's pane or its Claude folder changed $1; nothing recorded" >&2; exit 15; }
+RESTORED=""
+restore_shared() {
+  local rc=$? out
+  [ -n "$SHARED" ] && [ -z "$RESTORED" ] || return 0
+  RESTORED=1
+  out="$("$PY" "$HERE/shared_default.py" restore --settings "$CFG" --snapshot "$SNAP" --switched "$MODEL")"
+  case "$out" in
+    UNCHANGED|RESTORED) return 0;;
+    OTHER*) echo "switch-model: the core's saved default was changed by someone else meanwhile (${out#OTHER }); left as it is" >&2; return 0;;
+  esac
+  echo "switch-model: the core's saved default could not be put back ($CFG: ${out#FAILED }); it may now name $MODEL" >&2
+  [ "$rc" = 0 ] && exit 16
+  exit "$rc"
+}
 if [ "$KIND" = worker ]; then
   REC_DIR="$STATE_DIR/workers/$WORKER"
   if [ -n "$OFFLINE" ]; then echo "switch-model: refused — --offline writes the core's settings; worker $WORKER is switched while it runs. Nothing changed." >&2; exit 2; fi
   CHECKED="$(worker_check)"; ORC=$?
+  if [ "$ORC" != 0 ] && [ -n "$SHARED_RESTORE" ]; then
+    SHARED=1; OWN_WHY="$CHECKED"; CHECKED="$(worker_check)"; ORC=$?
+    [ "$ORC" = 0 ] || { SHARED=""; CHECKED="$OWN_WHY; $CHECKED"; }
+  fi
   { IFS= read -r OWN; IFS= read -r PANE_ID; IFS= read -r PANE_PID; } <<EOF_PANE
 $CHECKED
 EOF_PANE
@@ -82,6 +108,9 @@ EOF_PANE
     echo "switch-model: refused — ${OWN:-its Claude folder could not be checked}; nothing sent, nothing recorded" >&2; exit 15
   fi
   CFG="$OWN/settings.json"; EXPECT=(--expected-pid "$PANE_PID"); PANE=(--pane "$PANE_ID" --expected-pid "$PANE_PID")
+  if [ -n "$DRY" ] && [ -n "$SHARED" ]; then
+    echo "dry-run: session kind=worker ($WORKER, tmux -S $SOCK -t $SESSION); would record $REC_DIR/model-switch.json and send '/model $MODEL' under the core's switch lock; the session uses the core's Claude folder, so the core's saved default in $CFG is put back right after"; exit 0
+  fi
   if [ -n "$DRY" ]; then
     echo "dry-run: session kind=worker ($WORKER, tmux -S $SOCK -t $SESSION); would record $REC_DIR/model-switch.json (previous read from $CFG) and send '/model $MODEL'; would not refuse: the running session uses its own Claude folder; the core's record and default are untouched"; exit 0
   fi
@@ -99,6 +128,15 @@ fi
 LOCK="$REC_DIR/.model-switch.lock"; mkdir -p "$REC_DIR" 2>/dev/null
 if ! { exec 9>"$LOCK"; } 2>/dev/null; then echo "switch-model: could not open the switch lock ($LOCK) — nothing changed" >&2; exit 1; fi
 "$PY" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || { echo "switch-model: could not take the switch lock — nothing changed" >&2; exit 1; }
+# A worker in the core's folder saves into the core's default: the core's own switch lock is held too.
+if [ -n "$SHARED" ]; then
+  if ! { exec 8>"$STATE_DIR/.model-switch.lock"; } 2>/dev/null \
+     || ! "$PY" -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)'; then
+    echo "switch-model: could not take the core's switch lock — nothing changed" >&2; exit 1
+  fi
+  SNAP="$("$PY" "$HERE/shared_default.py" snapshot --settings "$CFG")" \
+    || { echo "switch-model: the core's saved default could not be read ($CFG) — nothing sent" >&2; exit 1; }
+fi
 # A Codex core: its pick is core-only, kept in the switch record (src/codex_core_model.py), never in
 # the shared CODEX_HOME's config.toml, which the pool's Codex workers read too. Who applies it:
 # - the core's app-server seat: passes it as `model` on its next turn/start (seat.py), so it holds
@@ -207,12 +245,15 @@ OBS="$REPO/skills/model-switch/scripts/pane-observe.sh"
 if [ -z "$LIVE" ]; then echo "live: NOT sent — no tmux session '$SESSION' on $SOCK; nothing switched, nothing recorded" >&2; exit 3; fi
 # Snapshot `previous` BEFORE the send: the CLI persists the new model on
 # acceptance, so a read afterwards would return the model being switched to.
-PREVLINE="$("$PY" - "$CFG" "$REC_DIR" <<'PYEOF'
+PREVLINE="$("$PY" - "$CFG" "$REC_DIR" "$SHARED" <<'PYEOF'
 import json, os, sys
-cfg, state_dir = sys.argv[1], sys.argv[2]
-try: prev = json.load(open(cfg)).get("model")
+cfg, state_dir, shared = sys.argv[1], sys.argv[2], sys.argv[3]
+try: prev = None if shared else json.load(open(cfg)).get("model")
 except (OSError, ValueError): prev = None
 src = "settings.json" if prev else "none"
+if shared:
+    try: prev, src = open(os.path.join(state_dir, "model")).read().strip() or None, "worker-pick"
+    except OSError: prev = None
 if not prev:
     try: prev, src = json.load(open(os.path.join(state_dir, "model-switch.json"))).get("model"), "last-record"
     except (OSError, ValueError): prev, src = None, "none"
@@ -227,6 +268,8 @@ same_pane || pane_changed "before the send; nothing sent"
 # Attribute any picker this send leaves on screen to us, so the supervisor may Esc it later (CLI > env > manifest).
 [ -n "$DISMISS_AFTER" ] || DISMISS_AFTER="${MODEL_SWITCH_PICKER_DISMISS_AFTER_S:-$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"]["MODEL_SWITCH_PICKER_DISMISS_AFTER_S"])' "$REPO/skills/model-switch/manifest.json" 2>/dev/null)}"
 GATE="$REPO/src/self_opened_gate.py"
+# From the send on, every exit puts the core's saved default back (a late save included).
+[ -z "$SHARED" ] || trap 'restore_shared' EXIT
 "$PY" "$GATE" record --state-dir "$REC_DIR" --session "$SESSION" --opener model-switch \
   --dismiss-after "${DISMISS_AFTER:-0}" --claim-window "$((ACCEPT_TIMEOUT * 2 + 30))" || echo "switch-model: could not write the picker attribution; a picker left behind will wait for a human" >&2
 bash "$SENDER" "$SESSION" "/model $MODEL" --socket "$SOCK" --refuse-if-pending ${EXPECT[@]+"${EXPECT[@]}"} > /dev/null; SEND_RC=$?
@@ -269,6 +312,7 @@ case "$VERDICT" in
      echo "switch-model: sent '/model $MODEL' but saw no acceptance OF THAT MODEL within ${ACCEPT_TIMEOUT}s; nothing recorded. A picker it left on screen is dismissed after ${DISMISS_AFTER:-0}s unless someone answers it (0 = never)" >&2; exit 8;;
 esac
 same_pane || pane_changed "after the send, so the session that took it is gone"
+restore_shared
 # Record only now, with the previous model snapshotted before the send.
 OUT="$("$PY" - "$CFG" "$MODEL" "$REC_DIR" "$CONFIRMED" "$PREV" "$PREV_SRC" "$WORKER" <<'PYEOF'
 import json, os, sys, time, tempfile
@@ -297,6 +341,10 @@ if [ "$KIND" = worker ]; then
   PICK="$MODEL"; [ "$MODEL" = default ] && PICK=""
   "$PY" "$REPO/skills/worker-pool/scripts/worker_model.py" set "$(dirname "$STATE_DIR")" "$WORKER" "$PICK" > /dev/null \
     || echo "switch-model: worker $WORKER switched, but its launch pick could not be updated; its next start may use the earlier pick" >&2
+  if [ -n "$SHARED" ]; then
+    echo "switched: worker $WORKER model=$MODEL (was ${OUT#OK }); accepted by the CLI$([ "$CONFIRMED" = true ] && echo ' after confirming its dialog') for this session; it shares the core's Claude folder, so the core's saved default was put back; record: $REC_DIR/model-switch.json"
+    exit 0
+  fi
   echo "switched: worker $WORKER model=$MODEL (was ${OUT#OK }); accepted by the CLI$([ "$CONFIRMED" = true ] && echo ' after confirming its dialog') and saved in its own Claude folder; record: $REC_DIR/model-switch.json (the core's record and default are untouched)"
   exit 0
 fi

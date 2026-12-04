@@ -528,6 +528,15 @@ def seat_launch_run(workspace: Path, seat: str, run: str) -> tuple:
     return _record_account(record), _record_folder(record, seat), model
 
 
+def seat_launch_at(workspace: Path, seat: str, run: str) -> Optional[float]:
+    """When worker `seat`'s run `run` was launched, as its launch record says; None for another run's or none."""
+    record = _launch_record(workspace, seat)
+    at = record.get("at")
+    if not run or record.get("run") != run or not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    return float(at)
+
+
 def binding_hold(workspace: Path, now: Optional[float] = None,
                  identity: Optional[tuple] = None) -> Optional[dict]:
     """The hold in force that would stop the next launch, else None. Read-only.
