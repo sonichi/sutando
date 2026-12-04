@@ -17,6 +17,8 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Run Codex as the core](codex-core.md) — core selection, setup, and rollback.
 - [Run the Claude core on setup tokens](claude-setup-token.md) — per-account tokens past the browser login's time limit, with account switching.
 - [Use built-in tools](built-in-tools.md) — authoritative capability catalog.
+- [Windows and macOS support](platform-support.md) — capability limits, native
+  verification evidence, and the Windows parity backlog.
 - [External runtime dependencies](runtime-dependencies.md) — what must be
   installed, what only a feature needs, and what to vendor when embedding.
 
