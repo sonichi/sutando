@@ -182,7 +182,8 @@ class VenvAndEncode(unittest.TestCase):
         ran = []
         with mock.patch.object(self.lt, "supported_platform", return_value=True), \
                 mock.patch.object(self.lt.shutil, "which", return_value="/usr/fake/uv"), \
-                mock.patch.object(self.lt, "_run", side_effect=ran.append):
+                mock.patch.object(self.lt, "_run", side_effect=ran.append), \
+                mock.patch.object(self.lt, "render_wav"):
             self.lt.ensure_venv(venv)
         self.assertEqual(ran[0][:2], ["/usr/fake/uv", "venv"])
         self.assertEqual(ran[1][-len(self.lt.REQUIREMENTS):], self.lt.REQUIREMENTS)
@@ -319,11 +320,11 @@ class LocalTTSMainInProcess(unittest.TestCase):
                 mock.patch.object(self.lt.subprocess, "run", side_effect=failed):
             self.assertEqual(self.lt.main(["--out", str(self.tmp / "c.mp3"), "--", "x"]), 1)
 
-    def test_install_failure_returns_1(self):
-        with mock.patch.object(self.lt, "ensure_venv",
-                               side_effect=self.lt.LocalTTSError("no host")):
+    def test_render_failure_returns_1(self):
+        with mock.patch.object(self.lt, "render_wav",
+                               side_effect=self.lt.LocalTTSError("render failed")):
             self.assertEqual(self.lt.main(["--out", str(self.tmp / "d.mp3"), "--", "x"]), 1)
-        self.assertEqual(self.renders, [])
+        self.assertFalse((self.tmp / "d.mp3").exists())
 
 
 class ViralVideoMain(unittest.TestCase):
@@ -457,7 +458,7 @@ class LocalTTSHelpers(unittest.TestCase):
             self.lt.install_venv(venv)
         self.assertEqual(ran[0], ["/usr/fake/python3", "-m", "venv", str(venv)])
         self.assertEqual(ran[1][:4], [str(venv / "bin" / "python"), "-m", "pip", "install"])
-        self.assertTrue((venv / self.lt.READY_MARKER).exists())
+        self.assertFalse((venv / self.lt.READY_MARKER).exists())  # only after the warm-up
 
     def test_pip_path_without_a_usable_python_refuses(self):
         with mock.patch.object(self.lt, "supported_platform", return_value=True), \
@@ -498,6 +499,7 @@ class FirstRunNeverInstallsInline(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.venv = self.tmp / "ws" / "venvs" / "tts"
+        self.real_ensure = self.lt.ensure_venv
         clean = {k: v for k, v in os.environ.items() if not k.startswith("LOCAL_TTS_")}
         self.err = io.StringIO()
         self.patches = [
@@ -570,12 +572,47 @@ class FirstRunNeverInstallsInline(unittest.TestCase):
         stamp.parent.mkdir(parents=True)
         stamp.write_text("1\n")
         rendered = []
-        with mock.patch.object(self.lt, "ensure_venv", return_value=Path("/fake/python")), \
+        self.venv.mkdir(parents=True)
+        with mock.patch.object(self.lt, "ensure_venv", self.real_ensure), \
+                mock.patch.object(self.lt, "install_venv"), \
                 mock.patch.object(self.lt, "render_wav",
                                   side_effect=lambda py, text, wav, **kw: rendered.append(text)):
             self.assertEqual(self.lt.main(["--setup"]), 0)
         self.assertEqual(rendered, ["Ready."])
         self.assertFalse(stamp.exists())
+        self.assertTrue((self.venv / self.lt.READY_MARKER).exists())
+
+    def test_a_failed_warm_up_leaves_the_venv_unready_and_backs_off(self):
+        self.venv.mkdir(parents=True)
+        with mock.patch.object(self.lt, "ensure_venv", self.real_ensure), \
+                mock.patch.object(self.lt, "install_venv"), \
+                mock.patch.object(self.lt, "render_wav",
+                                  side_effect=self.lt.LocalTTSError("weights download failed")):
+            self.assertEqual(self.lt.main(["--setup"]), 1)
+        self.assertFalse((self.venv / self.lt.READY_MARKER).exists())
+        self.assertTrue(self.lt._failed_stamp(self.venv).exists())
+        rc, popen = self._synth()
+        self.assertEqual(rc, 1)
+        popen.assert_not_called()
+        self.assertIn("failed within the hour", self.err.getvalue())
+
+    def test_a_synthesis_call_during_warm_up_waits_for_the_install(self):
+        self.venv.mkdir(parents=True)
+        during = []
+
+        def warm(py, text, wav, **kw):
+            self.assertFalse(self.lt.venv_ready(self.venv))
+            during.append(self._synth())
+
+        with mock.patch.object(self.lt, "ensure_venv", self.real_ensure), \
+                mock.patch.object(self.lt, "install_venv"), \
+                mock.patch.object(self.lt, "render_wav", side_effect=warm):
+            self.assertEqual(self.lt.main(["--setup"]), 0)
+        [(rc, popen)] = during
+        self.assertEqual(rc, 1)
+        popen.assert_not_called()
+        self.assertIn("install is running", self.err.getvalue())
+        self.assertTrue((self.venv / self.lt.READY_MARKER).exists())
 
     def test_failed_setup_leaves_the_backoff_stamp(self):
         with mock.patch.object(self.lt, "ensure_venv",

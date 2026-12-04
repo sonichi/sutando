@@ -87,7 +87,7 @@ def _run(cmd: list[str]) -> None:
 
 
 def install_venv(venv: Path) -> None:
-    """Create the venv and install the pinned packages, then write the ready marker."""
+    """Create the venv and install the pinned packages; ensure_venv marks it ready after warm-up."""
     if not supported_platform():
         raise LocalTTSError(
             "local-tts needs an Apple Silicon Mac (mlx-audio); on this host choose a cloud "
@@ -107,7 +107,6 @@ def install_venv(venv: Path) -> None:
                                 "or one of " + ", ".join(VENV_PYTHONS))
         _run([base, "-m", "venv", str(venv)])
         _run([str(venv_python(venv)), "-m", "pip", "install", "-q", *REQUIREMENTS])
-    (venv / READY_MARKER).write_text(json.dumps({"requirements": REQUIREMENTS}), encoding="utf-8")
 
 
 @contextlib.contextmanager
@@ -164,12 +163,9 @@ def start_background_setup(venv: Path) -> str:
 
 
 def setup(venv: Path) -> int:
-    """Blocking install plus one short render, so the weights are cached before first use."""
+    """Blocking install and warm-up; on failure, synthesis calls back off for an hour."""
     try:
-        python = ensure_venv(venv)
-        with tempfile.TemporaryDirectory(prefix="local-tts-setup-") as tmp:
-            render_wav(python, "Ready.", Path(tmp) / "warm.wav", model=cfg("LOCAL_TTS_MODEL"),
-                       voice=cfg("LOCAL_TTS_VOICE"), lang=cfg("LOCAL_TTS_LANG"), speed="1.0")
+        ensure_venv(venv)
     except LocalTTSError as e:
         _failed_stamp(venv).parent.mkdir(parents=True, exist_ok=True)
         _failed_stamp(venv).write_text(f"{int(time.time())}\n", encoding="utf-8")
@@ -181,10 +177,19 @@ def setup(venv: Path) -> int:
 
 
 def ensure_venv(venv: Path) -> Path:
-    if not venv_ready(venv):
-        with install_lock(venv):
-            if not venv_ready(venv):
-                install_venv(venv)
+    """Install, then render one short clip to cache the weights, all under the install lock.
+
+    The ready marker is written only after the warm-up succeeds, so synthesis never sees a
+    half-set-up venv as ready."""
+    with install_lock(venv):
+        if not venv_ready(venv):
+            install_venv(venv)
+            with tempfile.TemporaryDirectory(prefix="local-tts-setup-") as tmp:
+                render_wav(venv_python(venv), "Ready.", Path(tmp) / "warm.wav",
+                           model=cfg("LOCAL_TTS_MODEL"), voice=cfg("LOCAL_TTS_VOICE"),
+                           lang=cfg("LOCAL_TTS_LANG"), speed="1.0")
+            (venv / READY_MARKER).write_text(json.dumps({"requirements": REQUIREMENTS}),
+                                             encoding="utf-8")
     return venv_python(venv)
 
 
@@ -265,7 +270,7 @@ def main(argv: list[str]) -> int:
     out = Path(args.out).expanduser() if args.out else default_out()
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
-        python = ensure_venv(venv)
+        python = venv_python(venv)
         with tempfile.TemporaryDirectory(prefix="local-tts-") as tmp:
             wav = Path(tmp) / "speech.wav"
             render_wav(python, text, wav, model=cfg("LOCAL_TTS_MODEL", args.model),
