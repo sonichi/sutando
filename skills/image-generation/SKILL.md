@@ -18,8 +18,9 @@ stdout. Never run `pip` for this skill. It has two backends:
   open. An ask to that agent posted up to `IMAGE_DEADLINE_S` before this one that is still open
   also blocks an untied image (it may be that request's answer); an older mention cannot block.
   An ask stays open until the agent ties an image to it or replies to it with an explicit refusal
-  or failure ("can't", "unable", "sorry", "error", ...); an acknowledgement such as "On it" does
-  not close it. An image tied to another request's ask never counts. While a concurrent ask to the
+  or failure ("can't", "unable", "error", ...) with no progress phrase beside it ("on it",
+  "working", "will", "soon", "shortly"); an acknowledgement such as "On it", or "sorry for the
+  wait, on it", does not close it. An image tied to another request's ask never counts. While a concurrent ask to the
   same agent is open, an untied image is not taken; if no tied one arrives by the deadline the
   result is `no_image`, saying so. It downloads the image
   through `agent-room-ops` (`room_ops.py fetch`, as this agent) and saves it under `results/media`.

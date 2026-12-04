@@ -353,10 +353,12 @@ class OlderPendingAsk(Base):
 
     def test_only_an_explicit_refusal_or_failure_closes_an_older_ask(self):
         closed = gen.room_agent.closed
-        for body in ("On it", "Working on it now", "Sure!", "Here you go", "I can't wait to draw this"):
+        for body in ("On it", "Working on it now", "Sure!", "Here you go", "I can't wait to draw this",
+                     "sorry for the wait, on it", "Sorry for the delay", "Hit an error, will retry shortly",
+                     "I can't post yet, working on it"):
             msgs = [dict(text(AGENT, body, ev="$r"), in_reply_to="$ask-a")]
             self.assertFalse(closed(msgs, "$ask-a", AGENT), body)
-        for body in ("Sorry, I can't make that image", "I'm unable to generate this", "Image generation failed: error 500",
+        for body in ("Sorry, I can't make images", "Sorry, I can't make that image", "I'm unable to generate this", "Image generation failed: error 500",
                      "I cannot do that", "I won't draw real people"):
             msgs = [dict(text(AGENT, body, ev="$r"), thread_root="$ask-a")]
             self.assertTrue(closed(msgs, "$ask-a", AGENT), body)
