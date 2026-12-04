@@ -2959,7 +2959,25 @@ class SelfRunClaudeHealth(SelfRunBase):
                 raise self.sg.KeychainError("x")
             return real(service, account)
         with mock.patch.object(self.sg, "_read", nothing_readable):
-            self.assertFalse(self.sg.switch(self.ws, self.cdir, self.ka)[0])
+            self.assertIs(self.sg.switch(self.ws, self.cdir, self.ka)[0], False)
+
+    def refused_for_every_saved_copy_shape(self):
+        self.before = (self.item(self.service), self.identity())
+        for name, patch in self.saved_copy_shapes():
+            with self.subTest(case=name), patch, mock.patch.object(self.sg, "_write") as write:
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
+                                                      "sign-in could not be read. Nothing changed."))
+                self.unchanged()
+                self.assertEqual(write.call_count, 0)
+
+    def test_a_dead_saved_copy_still_fails_use_from_another_account_whose_sign_in_is_unsaved(self):
+        self.sign_in(ACCT_B, dict(OAUTH_B, accessToken=SECRET_B + "-new", refreshToken=SECRET_B + "-new-r"))
+        self.refused_for_every_saved_copy_shape()
+
+    def test_a_dead_saved_copy_still_fails_use_when_the_sign_in_in_use_is_saved_as_another_accounts(self):
+        self.sign_in(ACCT_A, OAUTH_B)                                      # the record says A, the sign-in is B's
+        self.refused_for_every_saved_copy_shape()
 
     def test_a_folder_record_without_a_sign_in_still_answers_expired_for_a_refused_saved_copy(self):
         self.sign_in(ACCT_A, OAUTH_A)                                      # on A by its settings...
