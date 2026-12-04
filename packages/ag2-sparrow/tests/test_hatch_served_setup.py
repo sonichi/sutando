@@ -286,20 +286,24 @@ PUBLIC_FETCH_HEADERS = {"Accept", "User-Agent"}
 def anonymous_github_fetch_lines(source):
     """Lines of the one uncredentialed GitHub API read in public_digest.py, or {} if its shape moved.
 
-    Exempt only: `Request(GITHUB_API + api_path, headers={Accept, User-Agent})` then
-    `urlopen(request, ...)`, both in `anonymous_fetch`, with GITHUB_API the fixed public API root."""
+    Exempt only: the module's one opener, `_OPENER = urllib.request.build_opener(_NoRedirect)`, and
+    in `anonymous_fetch` `Request(GITHUB_API + api_path, headers={Accept, User-Agent})` then
+    `_OPENER.open(request, ...)`, with GITHUB_API the fixed public API root."""
     import ast
     tree = ast.parse(source)
     base = [n.value.value for n in tree.body if isinstance(n, ast.Assign)
             and [ast.unparse(t) for t in n.targets] == ["GITHUB_API"] and isinstance(n.value, ast.Constant)]
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "anonymous_fetch"]
-    if base != [PUBLIC_GITHUB_API] or len(funcs) != 1:
+    openers = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+               and [ast.unparse(t) for t in n.targets] == ["_OPENER"]]
+    if (base != [PUBLIC_GITHUB_API] or len(funcs) != 1 or len(openers) != 1 or openers[0] not in tree.body
+            or ast.unparse(openers[0].value) != "urllib.request.build_opener(_NoRedirect)"):
         return set()
     calls = [n for n in ast.walk(funcs[0]) if isinstance(n, ast.Call)
-             and ast.unparse(n.func) in {"urllib.request.Request", "urllib.request.urlopen"}]
+             and ast.unparse(n.func) in {"urllib.request.Request", "_OPENER.open"}]
     request = [c for c in calls if ast.unparse(c.func) == "urllib.request.Request"]
-    opened = [c for c in calls if ast.unparse(c.func) == "urllib.request.urlopen"]
-    if len(request) != 1 or len(opened) != 1 or len(calls) != 2:
+    opened = [c for c in calls if ast.unparse(c.func) == "_OPENER.open"]
+    if len(request) != 1 or len(opened) != 1:
         return set()
     req = request[0]
     headers = [k.value for k in req.keywords if k.arg == "headers"]
@@ -310,7 +314,7 @@ def anonymous_github_fetch_lines(source):
         return set()
     if not opened[0].args or ast.unparse(opened[0].args[0]) != "request":
         return set()
-    return {req.lineno, opened[0].lineno}
+    return {openers[0].lineno, req.lineno, opened[0].lineno}
 
 
 class Base(unittest.TestCase):
@@ -899,7 +903,7 @@ raise RuntimeError("fatal enrollment=SECRET%0aBAD")
 
     def test_public_digest_exemption_covers_only_its_anonymous_github_read(self):
         source = (PKG_ROOT / "ag2_sparrow" / "public_digest.py").read_text(encoding="utf-8")
-        self.assertEqual(len(anonymous_github_fetch_lines(source)), 2)
+        self.assertEqual(len(anonymous_github_fetch_lines(source)), 3)
         self.assertEqual(self.unwrapped_url_calls("public_digest.py", source), [])
         changed = {
             "another call": source + "\n\ndef other(u):\n    return urllib.request.urlopen(u)\n",
@@ -909,9 +913,14 @@ raise RuntimeError("fatal enrollment=SECRET%0aBAD")
                                            '"User-Agent": "sutando-egress-guard", "Authorization": t}'),
             "a free URL": source.replace("Request(GITHUB_API + api_path,", "Request(api_path,"),
             "a second read in the fetch": source.replace(
-                "        return json.loads(response.read(MAX_RESPONSE_BYTES))",
-                "        urllib.request.urlopen(api_path)\n"
-                "        return json.loads(response.read(MAX_RESPONSE_BYTES))"),
+                "    return json.loads(raw)",
+                "    urllib.request.urlopen(api_path)\n    return json.loads(raw)"),
+            "a second use of the opener": source + "\n\ndef other(u):\n    return _OPENER.open(u)\n",
+            "an opener that follows redirects": source.replace(
+                "urllib.request.build_opener(_NoRedirect)", "urllib.request.build_opener()"),
+            "a rebound opener": source.replace(
+                "    request = urllib.request.Request(GITHUB_API",
+                "    global _OPENER\n    _OPENER = make()\n    request = urllib.request.Request(GITHUB_API"),
         }
         for name, mutated in changed.items():
             with self.subTest(name=name):

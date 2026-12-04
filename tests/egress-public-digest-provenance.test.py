@@ -6,8 +6,8 @@ the only stub: it stands in for the check run the guard would read itself.
 
 Positive controls must stay held: a vendor token, an unverified 64-hex value,
 a token under a digest label, a real 64-hex secret, and a verified digest whose
-check run is not allowlisted, has another name, another author app, or does
-not state that digest.
+check run is not allowlisted, has another name, another author app, does
+not state that digest, or did not run on the repository's own default branch.
 
 Run: python3 tests/egress-public-digest-provenance.test.py
 """
@@ -18,6 +18,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -41,39 +43,88 @@ OTHER_HEX = hashlib.sha256(b"an unrelated 64-hex value nobody published").hexdig
 VENDOR_TOKEN = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
 
 
-def run_record(digest=DIGEST, name=CHECK, app="github-actions", owner=OWNER, repo=NAME):
+SUITE_ID, HEAD_SHA, REPO_ID = 777, "c0ffee" * 6 + "c0ff", 11
+_KEEP = object()
+
+
+def pull(head_repo=REPO_ID, base_repo=REPO_ID):
+    return {"head": {"repo": {"id": head_repo}}, "base": {"repo": {"id": base_repo}}}
+
+
+def run_record(digest=DIGEST, name=CHECK, app="github-actions", owner=OWNER, repo=NAME,
+               summary=None, suite=SUITE_ID, head_sha=HEAD_SHA, pulls=_KEEP):
     return {
         "name": name,
         "app": {"slug": app},
         "html_url": f"https://github.com/{owner}/{repo}/runs/{RUN_ID}",
-        "output": {"summary": f"Assessment digest: `{digest}`", "text": ""},
+        "output": {"summary": f"Assessment digest: `{digest}`" if summary is None else summary,
+                   "text": ""},
+        "head_sha": head_sha,
+        "check_suite": {"id": suite},
+        "pull_requests": [] if pulls is _KEEP else pulls,
     }
 
 
-def repo_record(private=False, visibility="public", owner=OWNER, repo=NAME):
-    return {"full_name": f"{owner}/{repo}", "private": private, "visibility": visibility}
+def repo_record(private=False, visibility="public", owner=OWNER, repo=NAME, default_branch="main"):
+    return {"full_name": f"{owner}/{repo}", "private": private, "visibility": visibility,
+            "default_branch": default_branch}
+
+
+def workflow_listing(branch="main", head_repo=f"{OWNER}/{NAME}", repo=f"{OWNER}/{NAME}",
+                     suite=SUITE_ID, head_sha=HEAD_SHA, pulls=_KEEP, runs=1):
+    run = {"check_suite_id": suite, "head_sha": head_sha, "head_branch": branch,
+           "repository": {"full_name": repo}, "head_repository": {"full_name": head_repo},
+           "pull_requests": [] if pulls is _KEEP else pulls}
+    return {"total_count": runs, "workflow_runs": [dict(run) for _ in range(runs)]}
 
 
 REPO_PATH = f"repos/{OWNER}/{NAME}"
 RUN_PATH = f"{REPO_PATH}/check-runs/{RUN_ID}"
+WORKFLOW_PATH = f"{REPO_PATH}/actions/runs?check_suite_id={SUITE_ID}"
+ALL_PATHS = [REPO_PATH, RUN_PATH, WORKFLOW_PATH]
 
 
 class Fetch:
-    """Answers the repository path with `repo` and the check-run path with `record`."""
+    """Answers the repository path with `repo`, a check-run path with `record` (or `runs[path]`)
+    and the workflow-run lookup with `workflow`; records each path and the timeout it was given."""
 
-    def __init__(self, record=None, error=None, repo=None, repo_error=None):
+    def __init__(self, record=None, error=None, repo=None, repo_error=None, workflow=None,
+                 workflow_error=None, runs=None):
         self.record, self.error, self.calls = record or run_record(), error, []
         self.repo, self.repo_error = repo or repo_record(), repo_error
+        self.workflow, self.workflow_error = workflow or workflow_listing(), workflow_error
+        self.runs, self.timeouts = runs, []
 
-    def __call__(self, path):
+    def __call__(self, path, timeout=None):
         self.calls.append(path)
+        self.timeouts.append(timeout)
+        if "/actions/runs?" in path:
+            if self.workflow_error:
+                raise self.workflow_error
+            return self.workflow
         if "/check-runs/" not in path:
             if self.repo_error:
                 raise self.repo_error
             return self.repo
         if self.error:
             raise self.error
-        return self.record
+        return self.record if self.runs is None else self.runs[path]
+
+
+class FakeResponse:
+    """A response whose `read(n)` honours `n`, as a socket does."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n=-1):
+        return self.raw if n is None or n < 0 else self.raw[:n]
 
 
 def review_body(value=DIGEST, cite=True, extra=""):
@@ -298,13 +349,171 @@ class HelperContract:
             self.assertEqual(self.mod.configured_sources(REPO, environ={}), ())
 
     def test_anonymous_fetch_sends_no_credentials(self):
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = b'{"name": "x"}'
-        with mock.patch.object(self.mod.urllib.request, "urlopen", return_value=response) as urlopen:
+        with mock.patch.object(self.mod._OPENER, "open",
+                               return_value=FakeResponse(b'{"name": "x"}')) as opened:
             self.assertEqual(self.mod.anonymous_fetch("repos/a/b/check-runs/1"), {"name": "x"})
-        request = urlopen.call_args.args[0]
+        request = opened.call_args.args[0]
         self.assertEqual(request.full_url, "https://api.github.com/repos/a/b/check-runs/1")
         self.assertFalse(request.has_header("Authorization"))
+
+    def test_every_request_carries_a_timeout_of_at_most_ten_seconds(self):
+        with mock.patch.object(self.mod._OPENER, "open", return_value=FakeResponse(b"{}")) as opened:
+            self.mod.anonymous_fetch("repos/a/b")
+            self.assertEqual(opened.call_args.kwargs, {"timeout": 10})
+            self.mod.anonymous_fetch("repos/a/b", 2.5)
+            self.assertEqual(opened.call_args.kwargs, {"timeout": 2.5})
+        fetch = Fetch()
+        self.assertEqual(self.mod.verified_public_digests(review_body(), SOURCES, fetch), {DIGEST})
+        self.assertEqual(len(fetch.timeouts), 3)
+        for timeout in fetch.timeouts:
+            self.assertTrue(0 < timeout <= 10, timeout)
+
+    def test_answer_over_the_size_cap_is_rejected(self):
+        cap = self.mod.MAX_RESPONSE_BYTES
+        self.assertEqual(cap, 1 << 20)
+        answer = json.dumps(repo_record()).encode()
+        for size, accepted in ((cap, True), (cap + 1, False)):
+            # Valid JSON padded with whitespace: only the size differs, and a cut copy still parses.
+            raw = answer + b" " * (size - len(answer))
+            with self.subTest(size=size), \
+                    mock.patch.object(self.mod._OPENER, "open", return_value=FakeResponse(raw)):
+                if accepted:
+                    self.assertEqual(self.mod.anonymous_fetch(REPO_PATH), repo_record())
+                    continue
+                with self.assertRaises(ValueError):
+                    self.mod.anonymous_fetch(REPO_PATH)
+                self.assertEqual(self.mod.verified_public_digests(
+                    review_body(), SOURCES, self.mod.anonymous_fetch), frozenset())
+
+    def test_redirect_is_not_followed(self):
+        import http.server
+        import urllib.error
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                moved = self.path != "/final"
+                body = b"" if moved else json.dumps(repo_record()).encode()
+                self.send_response(int(self.path[1:4]) if moved else 200)
+                if moved:
+                    self.send_header("Location", "/final")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(self.mod, "GITHUB_API", f"http://127.0.0.1:{server.server_port}/"):
+            self.assertEqual(self.mod.anonymous_fetch("final"), repo_record())  # the server works
+            for status in (301, 302, 303, 307, 308):
+                with self.subTest(status=status):
+                    with self.assertRaises(urllib.error.HTTPError) as refused:
+                        self.mod.anonymous_fetch(str(status))
+                    self.assertEqual(refused.exception.code, status)
+        self.assertEqual(seen, ["/final", "/301", "/302", "/303", "/307", "/308"])
+
+    def test_only_the_first_five_cited_runs_are_read(self):
+        self.assertEqual(self.mod.MAX_CITED_RUNS, 5)
+        silent = run_record(summary="nothing published")
+        for publisher, released in ((5, {DIGEST}), (6, frozenset())):
+            paths = {f"{REPO_PATH}/check-runs/{i}": run_record() if i == publisher else silent
+                     for i in range(1, 7)}
+            cites = "".join(f"https://github.com/{OWNER}/{NAME}/runs/{i}\n" for i in range(1, 7))
+            with self.subTest(publisher=publisher):
+                fetch = Fetch(runs=paths)
+                self.assertEqual(self.mod.verified_public_digests(
+                    review_body(cite=False, extra=cites), SOURCES, fetch), released)
+                read = [c for c in fetch.calls if "/check-runs/" in c]
+                self.assertEqual(read, list(paths)[:5])  # the sixth cited run is never fetched
+                self.assertEqual(fetch.calls.count(REPO_PATH), 1)  # one visibility read per repository
+
+    def test_only_the_marked_digest_line_is_evidence(self):
+        for summary in (DIGEST, f"`{DIGEST}`", f"digest: `{DIGEST}`", f"sha256:{DIGEST}",
+                        f"Assessment digest: {DIGEST}", f"assessment digest: `{DIGEST}`",
+                        f"Assessment digest: `{DIGEST}0`", f"Assessment digest:\n`{DIGEST}`"):
+            with self.subTest(summary=summary):
+                self.assertEqual(self.mod.verified_public_digests(
+                    review_body(), SOURCES, Fetch(run_record(summary=summary))), frozenset())
+        marked = f"Built.\nAssessment digest: `{DIGEST}`\nOther hash: `{OTHER_HEX}`"
+        both = review_body(extra=f"{OTHER_HEX}\n")
+        self.assertEqual(self.mod.verified_public_digests(
+            both, SOURCES, Fetch(run_record(summary=marked))), {DIGEST})
+
+    def test_only_a_run_on_the_repositorys_own_default_branch_counts(self):
+        body = review_body()
+        accepted = [Fetch(), Fetch(record=run_record(pulls=[pull()]), workflow=workflow_listing(pulls=[pull()])),
+                    Fetch(repo=repo_record(default_branch="trunk"), workflow=workflow_listing(branch="trunk"))]
+        for fetch in accepted:
+            self.assertEqual(self.mod.verified_public_digests(body, SOURCES, fetch), {DIGEST})
+            self.assertEqual(fetch.calls, ALL_PATHS)
+        rejected = {
+            "another branch": Fetch(workflow=workflow_listing(branch="feature")),
+            "the default branch is not main": Fetch(repo=repo_record(default_branch="trunk")),
+            "no default branch": Fetch(repo=repo_record(default_branch=None)),
+            "no branch": Fetch(workflow=workflow_listing(branch=None)),
+            "a fork's branch of the same name": Fetch(workflow=workflow_listing(head_repo=f"someone/{NAME}")),
+            "no head repository": Fetch(workflow=workflow_listing(head_repo=None)),
+            "a workflow run of another repository": Fetch(workflow=workflow_listing(repo="someone/else")),
+            "a fork pull request on the check run": Fetch(record=run_record(pulls=[pull(head_repo=12)])),
+            "a fork pull request on the workflow run": Fetch(
+                workflow=workflow_listing(pulls=[pull(), pull(head_repo=12)])),
+            "a pull request with no head repository": Fetch(record=run_record(pulls=[pull(None, None)])),
+            "a malformed pull request": Fetch(record=run_record(pulls=[{"head": None}])),
+            "pull requests missing": Fetch(record=run_record(pulls=None)),
+            "workflow pull requests missing": Fetch(workflow=workflow_listing(pulls=None)),
+            "another check suite": Fetch(workflow=workflow_listing(suite=SUITE_ID + 1)),
+            "another commit": Fetch(workflow=workflow_listing(head_sha="f" * 40)),
+            "no commit": Fetch(record=run_record(head_sha=None), workflow=workflow_listing(head_sha=None)),
+            "no workflow run": Fetch(workflow=workflow_listing(runs=0)),
+            "two workflow runs": Fetch(workflow=workflow_listing(runs=2)),
+            "a malformed listing": Fetch(workflow=["not", "a", "listing"]),
+            "a malformed workflow run": Fetch(workflow={"workflow_runs": ["x"]}),
+            "an unreadable workflow run": Fetch(workflow_error=OSError("offline")),
+        }
+        for why, fetch in rejected.items():
+            with self.subTest(why=why):
+                self.assertEqual(self.mod.verified_public_digests(body, SOURCES, fetch), frozenset())
+                self.assertEqual(fetch.calls, ALL_PATHS)
+        for suite in (None, "777", True, 0, -1, "1&per_page=100"):
+            with self.subTest(suite=suite):
+                fetch = Fetch(record=run_record(suite=suite), workflow=workflow_listing(suite=suite))
+                self.assertEqual(self.mod.verified_public_digests(body, SOURCES, fetch), frozenset())
+                self.assertEqual(fetch.calls, [REPO_PATH, RUN_PATH])  # nothing is asked with that id
+
+    def test_lookups_stop_at_the_total_time_budget(self):
+        self.assertEqual(self.mod.TOTAL_BUDGET_S, 15)
+        body = review_body()
+        for now, calls, last in (([0.0, 0.0, 6.0, 12.5], ALL_PATHS, 2.5),   # 2.5 s left of 15
+                                 ([0.0, 0.0, 6.0, 15.0], ALL_PATHS[:2], 9.0),
+                                 ([0.0, 15.0], [], None), ([0.0, 99.0], [], None)):
+            with self.subTest(now=now):
+                fetch, clock = Fetch(), iter(now)
+                with mock.patch.object(self.mod.time, "monotonic", lambda: next(clock)):
+                    found = self.mod.verified_public_digests(body, SOURCES, fetch)
+                self.assertEqual(fetch.calls, calls)
+                self.assertEqual(found, {DIGEST} if calls == ALL_PATHS else frozenset())
+                self.assertEqual(fetch.timeouts[-1] if calls else None, last)
+
+    def test_the_caller_waits_no_longer_than_the_budget(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stalled(path, timeout=None):
+            release.wait(20)  # a lookup that ignores its own timeout
+            return Fetch()(path)
+
+        with mock.patch.object(self.mod, "TOTAL_BUDGET_S", 0.3):
+            started = time.monotonic()
+            found = self.mod.verified_public_digests(review_body(), SOURCES, stalled)
+            waited = time.monotonic() - started
+        self.assertEqual(found, frozenset())
+        self.assertLess(waited, 5)
 
     def test_only_an_explicitly_public_repository_counts(self):
         body = review_body()
@@ -346,8 +555,9 @@ class DeliveryPath:
     """
 
     def setUp(self):
-        self.urls, self.served = [], {REPO_PATH: repo_record(), RUN_PATH: run_record()}
-        patcher = mock.patch("urllib.request.urlopen", side_effect=self.urlopen)
+        self.urls, self.served = [], {REPO_PATH: repo_record(), RUN_PATH: run_record(),
+                                      WORKFLOW_PATH: workflow_listing()}
+        patcher = mock.patch("urllib.request.OpenerDirector.open", side_effect=self.urlopen)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.env = {public_digest.CONFIG_KEY: json.dumps(
@@ -363,9 +573,7 @@ class DeliveryPath:
             raise answer
         if answer is None:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(answer).encode()
-        return response
+        return FakeResponse(json.dumps(answer).encode())
 
     def serve(self, record):
         self.served[RUN_PATH] = record
@@ -391,7 +599,7 @@ class DeliveryPath:
 
     def test_public_checksum_from_a_trusted_source_is_released(self):
         self.assertDelivered(review_body())
-        self.assertEqual(self.fetches(), [REPO_PATH, RUN_PATH])
+        self.assertEqual(self.fetches(), ALL_PATHS)
 
     def test_matching_check_in_a_private_repository_is_held(self):
         self.served[REPO_PATH] = repo_record(private=True, visibility="private")
@@ -412,6 +620,23 @@ class DeliveryPath:
 
     def test_check_run_the_anonymous_client_cannot_read_is_held(self):
         del self.served[RUN_PATH]
+        self.assertWithheld(review_body())
+
+    def test_check_run_from_a_fork_pull_request_is_held(self):
+        # A fork keeps its own branch name, so `main` alone proves nothing.
+        self.served[WORKFLOW_PATH] = workflow_listing(head_repo=f"someone/{NAME}")
+        self.assertWithheld(review_body())
+        self.assertEqual(self.fetches(), ALL_PATHS)
+
+    def test_check_run_off_the_default_branch_is_held(self):
+        self.served[WORKFLOW_PATH] = workflow_listing(branch="feature")
+        self.assertWithheld(review_body())
+        del self.served[WORKFLOW_PATH]  # the workflow run cannot be read
+        self.assertWithheld(review_body())
+
+    def test_redirected_answer_is_held(self):
+        import urllib.error
+        self.served[RUN_PATH] = urllib.error.HTTPError("u", 302, "Found", {"Location": "http://x/"}, None)
         self.assertWithheld(review_body())
 
     def test_same_checksum_from_an_untrusted_source_is_held(self):

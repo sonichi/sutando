@@ -291,7 +291,7 @@
         "verified_digest_sources": {
           "type": "array",
           "default": [],
-          "description": "GitHub check runs whose own output can prove a 64-hex digest public. The config-file tier of SUTANDO_VERIFIED_DIGEST_SOURCES (src/policy/egress/public_digest.manifest.json); an env value or a set manifest value takes precedence. A held Team result is re-scanned with a digest masked only when the result cites a check-run URL in one of these repositories, the repository reads as public without credentials, that run has this name, was created by GitHub Actions and its output states the digest as `Assessment digest: <digest>` in backticks. Empty (the default) or any malformed entry clears nothing.",
+          "description": "GitHub check runs whose own output can prove a 64-hex digest public. The config-file tier of SUTANDO_VERIFIED_DIGEST_SOURCES (src/policy/egress/public_digest.manifest.json); an env value or a set manifest value takes precedence. A held Team result is re-scanned with a digest masked only when the result cites a check-run URL in one of these repositories, the repository reads as public without credentials, that run has this name, was created by GitHub Actions, its output states the digest as `Assessment digest: <digest>` in backticks, and its workflow run ran in that repository on its default branch (not from a fork). Empty (the default) or any malformed entry clears nothing.",
           "items": {
             "type": "object",
             "additionalProperties": false,

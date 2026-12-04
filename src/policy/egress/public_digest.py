@@ -15,10 +15,12 @@ Three parts, shared by every filter:
     only detections masking may remove.
 
 Evidence today: a GitHub check run, cited in the body by URL, in an
-allowlisted repository that is public (both read without credentials, so a
+allowlisted repository that is public (every record is read without credentials, so a
 record only this host can see never counts), with the allowlisted check name, created by GitHub
-Actions, whose own output states ``Assessment digest: <digest>`` in backticks. Anything
-else, any fetch error, or a missing or invalid allowlist clears nothing.
+Actions, whose own output states ``Assessment digest: <digest>`` in backticks, and whose
+workflow run ran in that repository itself, on its default branch (a fork's pull request
+is not the repository's pipeline). Anything else, any fetch error, a redirect, an oversized
+answer, a spent time budget, or a missing or invalid allowlist clears nothing.
 
 The allowlist is the config key `SUTANDO_VERIFIED_DIGEST_SOURCES`, declared in
 `public_digest.manifest.json` beside this module and read per skills/MANIFEST.md:
@@ -32,6 +34,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
@@ -45,6 +49,7 @@ PUBLISHED_DIGEST = re.compile(r"Assessment digest: `([0-9a-f]{64})`")
 CHECK_RUN_APP = "github-actions"
 MAX_CITED_RUNS = 5
 FETCH_TIMEOUT_S = 10
+TOTAL_BUDGET_S = 15
 GITHUB_API = "https://api.github.com/"
 MAX_RESPONSE_BYTES = 1 << 20
 
@@ -56,7 +61,7 @@ CONFIG_KEY = "SUTANDO_VERIFIED_DIGEST_SOURCES"
 MANIFEST = Path(__file__).with_name("public_digest.manifest.json")
 _REPO_SLUG = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+$")
 
-Fetch = Callable[[str], dict]
+Fetch = Callable[[str, float], dict]
 
 
 def _warn(message: str) -> None:
@@ -123,12 +128,25 @@ def configured_sources(repo_root=None, environ: Optional[Mapping[str, str]] = No
     return ()
 
 
-def anonymous_fetch(api_path: str) -> dict:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error: the answer must come from the URL that was asked."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def anonymous_fetch(api_path: str, timeout: float = FETCH_TIMEOUT_S) -> dict:
     """GET one GitHub API path with no credentials, so only what anyone can read is returned."""
     request = urllib.request.Request(GITHUB_API + api_path, headers={
         "Accept": "application/vnd.github+json", "User-Agent": "sutando-egress-guard"})
-    with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as response:
-        return json.loads(response.read(MAX_RESPONSE_BYTES))
+    with _OPENER.open(request, timeout=timeout) as response:
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ValueError("response exceeds the size cap")
+    return json.loads(raw)
 
 
 def _is_public_repo(record, owner: str, name: str) -> bool:
@@ -151,29 +169,92 @@ def _published_digests(run: dict, owner: str, name: str, check: str) -> set:
     return set(PUBLISHED_DIGEST.findall(text))
 
 
+def _suite_id(run: dict):
+    suite = (run.get("check_suite") or {}).get("id")
+    return suite if isinstance(suite, int) and not isinstance(suite, bool) and suite > 0 else None
+
+
+def _same_repo_pulls(pulls) -> bool:
+    """True when every listed pull request has its head in the base repository."""
+    if not isinstance(pulls, list):
+        return False
+    for pull in pulls:
+        head, base = pull["head"]["repo"]["id"], pull["base"]["repo"]["id"]
+        if head is None or head != base:
+            return False
+    return True
+
+
+def _ran_on_default_branch(run: dict, listing, repo: dict, owner: str, name: str) -> bool:
+    """The check run's one workflow run ran in this repository, on its default branch."""
+    slug, branch = f"{owner}/{name}".lower(), repo.get("default_branch")
+    runs = listing.get("workflow_runs") if isinstance(listing, dict) else None
+    if not (isinstance(branch, str) and branch and isinstance(runs, list) and len(runs) == 1):
+        return False
+    workflow = runs[0]
+    # A fork's pull request keeps the fork's branch name, so the head repository is checked too.
+    homes = [str(workflow[key]["full_name"]).lower() for key in ("repository", "head_repository")]
+    return (workflow.get("check_suite_id") == _suite_id(run) and bool(run.get("head_sha"))
+            and workflow.get("head_sha") == run.get("head_sha")
+            and workflow.get("head_branch") == branch and homes == [slug, slug]
+            and _same_repo_pulls(run.get("pull_requests"))
+            and _same_repo_pulls(workflow.get("pull_requests")))
+
+
+def _verify(cited, allowed: dict, fetch: Fetch, deadline: float) -> set:
+    """Digests the cited runs published; any lookup that fails, or starts past `deadline`, adds none."""
+    def get(path: str):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("lookup budget spent")
+        return fetch(path, min(FETCH_TIMEOUT_S, remaining))
+
+    verified: set = set()
+    repos: dict = {}
+    for owner, name, run_id in cited:
+        slug = f"{owner}/{name}".lower()
+        try:
+            if slug not in repos:
+                repos[slug] = get(f"repos/{owner}/{name}")
+            if not _is_public_repo(repos[slug], owner, name):
+                continue
+            run = get(f"repos/{owner}/{name}/check-runs/{run_id}")
+            published = set()
+            for check in allowed[slug]:
+                published |= _published_digests(run, owner, name, check)
+            suite = _suite_id(run) if published else None
+            if suite is None:
+                continue
+            listing = get(f"repos/{owner}/{name}/actions/runs?check_suite_id={suite}")
+            if _ran_on_default_branch(run, listing, repos[slug], owner, name):
+                verified |= published
+        except Exception:  # noqa: BLE001 - an unreadable or malformed record releases nothing
+            continue
+    return verified
+
+
 def verified_public_digests(body: str, sources: Iterable, fetch: Fetch = anonymous_fetch) -> frozenset:
-    """Digests in `body` that a cited, allowlisted check run in a public repository itself published."""
+    """Digests in `body` that a cited, allowlisted check run in a public repository itself published.
+
+    Returns within TOTAL_BUDGET_S: the lookups run on a worker that is abandoned, releasing nothing, at the budget.
+    """
     allowed = {}
     for repo, check in sources or ():
         allowed.setdefault(str(repo).lower(), set()).add(check)
     candidates = set(DIGEST.findall(body or ""))
     if not allowed or not candidates:
         return frozenset()
-    verified: set = set()
-    cited = list(dict.fromkeys(CHECK_RUN_URL.findall(body)))[:MAX_CITED_RUNS]
-    for owner, name, run_id in cited:
-        checks = allowed.get(f"{owner}/{name}".lower())
-        if not checks:
-            continue
-        try:
-            if not _is_public_repo(fetch(f"repos/{owner}/{name}"), owner, name):
-                continue
-            run = fetch(f"repos/{owner}/{name}/check-runs/{run_id}")
-        except Exception:
-            continue
-        for check in checks:
-            verified |= _published_digests(run, owner, name, check)
-    return frozenset(verified & candidates)
+    cited = [c for c in list(dict.fromkeys(CHECK_RUN_URL.findall(body)))[:MAX_CITED_RUNS]
+             if f"{c[0]}/{c[1]}".lower() in allowed]
+    if not cited:
+        return frozenset()
+    done: list = []
+    deadline = time.monotonic() + TOTAL_BUDGET_S
+    worker = threading.Thread(target=lambda: done.append(_verify(cited, allowed, fetch, deadline)),
+                              name="public-digest-lookup", daemon=True)
+    worker.start()
+    worker.join(TOTAL_BUDGET_S)
+    return frozenset(done[0] & candidates) if done else frozenset()
 
 
 def mask_digests(text: str, digests: Iterable[str]):
