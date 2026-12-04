@@ -54,12 +54,12 @@ Sutando Station, and don't show trigger ids unless asked.
    and take `mode` from its `adapter_supported_modes`. No supported entry:
    it can't be automated (see the last section); don't ask to connect it.
 4. The app must be connected. Check with `account.automations.connections.list`.
-   Not connected, or unclear: post the Connect card for that app right away
-   with `account.connectors.request`, for example `{"toolkits": ["github"]}`
-   (a list of slugs such as `github`, `linear`, `gmail`; add
-   `"mode": "switch"` when the wrong account is connected). Tell the owner
-   the card is in their DM, then carry on once it is connected. Only if the
-   card is refused, tell them to connect it in Settings → Integrations.
+   Not connected, or unclear: post the Connect card for that app right away,
+   as `skills/connect-apps/SKILL.md` does (`connectors.py card <slug>`, with
+   `--switch` when the wrong account is connected). It arms the wait that
+   carries on once the owner signs in, so don't poll. Tell the owner the card
+   is in their DM. Only if the card is refused, tell them to connect it in
+   Settings → Integrations.
 5. Give the config exactly the keys listed for that source, and no others.
    An extra key is refused (`INVALID_INPUT`, "source configuration is
    invalid").
@@ -270,7 +270,7 @@ If it is not listed:
      `skills/ag2-space-mcp/SKILL.md#scheduling-timed-work`). It is
      slower and is not a real event, so say how often it checks.
 3. If the app is offered but not connected, post its Connect card
-   (`account.connectors.request`). If the app is not offered at all, there is
+   (`connectors.py card`, step 4). If the app is not offered at all, there is
    no card for that: tell the owner they can ask for it in
    Settings → Integrations → "Request an app".
 
