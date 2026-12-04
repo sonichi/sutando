@@ -460,7 +460,9 @@ def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
 
 
 def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
-    return qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+    """The model a launch passes: the core's own pick (core_model_pick, its --model), else what the folder resolves."""
+    import core_model_pick
+    return core_model_pick.get(workspace) or qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
 
 
 # The account the running core was launched with, recorded when the gate lets it launch: a limit its

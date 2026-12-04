@@ -114,18 +114,16 @@ the model card's state or the core's `settings.json`. `--offline` is the core's 
 and a down worker is never started from here. A picker a worker's switch leaves on screen is not
 dismissed by the core supervisor, which watches the core's pane only.
 
-**`--shared-restore`: a worker in the core's folder, switched in place.** With this flag a worker whose
+**`--shared-folder`: a worker in the core's folder, switched in place.** With this flag a worker whose
 running session is in the core's Claude folder (`worker_target.py shared`, the same pane, process and
-environment checks) is switched too, without a restart. The switch holds the core's own switch lock
-(`<workspace>/state/.model-switch.lock`) as well as the worker's, snapshots the `model` key of the core's
-`settings.json` before the send, and from the send on every exit puts it back
-(`scripts/shared_default.py restore`: only when the key names the model just sent, never another
-writer's value; only `model` changes, and the file is read again right before the rename, the edit
-redone on fresh content when another writer got in). Claude Code does not take the lock, so only a
-write landing between that last read and the rename can still be lost. The worker's session keeps the new model. A default that cannot
-be put back is **exit 16** (the worker did switch), said plainly. Claude Code 2.1.335 saves a typed
-`/model <x>` as the folder's default; its picker's "use this session only" key cannot be driven reliably
-from outside (focus and list position vary), so the switch types `/model` and restores the default.
+environment checks) is switched too, without a restart, under the core's switch lock as well as its own.
+The CLI saves the pick as that folder's default; nothing of ours writes that file. Every session starts
+on an explicit model instead: the core on its own pick (`src/core_model_pick.py`, `<workspace>/state/core-model`,
+written by every core switch, `[1m]` and `default` kept exactly; passed as `--model` by
+`src/agent/claude/cli/start-cli.sh`), a worker on its launch pick, and a worker with none on the core's
+(recorded as its pick at that launch). Before the first such worker switch the folder's default as it was is
+kept as the core's pick when the core has none. What remains: a plain `claude` started by hand in that
+folder starts on the last pick of any session.
 
 `--dry-run` prints the session kind (`core`, `worker (<id>)` or `unidentified`), the record path and
 whether the switch would be refused (with the exit code), and exits 0 without sending.
@@ -235,7 +233,7 @@ answers it in code (`src/switch_card_intercept.py --worker`, which also runs a t
 that is busy or at its limit still answers), posted as the worker's own agent, card id
 `worker-model-switch`, buttons `card:model:worker:<slug>`. Its model in use is the worker's: its last
 accepted switch when newer than its run's launch, else its launch model. A tap runs
-`switch-model.sh <model> --confirm --session <the worker's session> --target worker --shared-restore`
+`switch-model.sh <model> --confirm --session <the worker's session> --target worker --shared-folder`
 detached, then `settle --worker <id>`. Its records are under `<workspace>/state/workers/<id>/`.
 
 ## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)

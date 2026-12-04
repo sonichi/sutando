@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A pool worker that runs in the core's Claude folder is switched in place with --shared-restore: its
-# session takes the model, and the core's saved default is put back. Same PATH shims as switch-model-worker.test.sh.
+# A pool worker that runs in the core's Claude folder is switched in place with --shared-folder. Nothing
+# of ours writes that folder's settings; the core keeps a pick of its own (state/core-model) to start on.
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"; export TMUX_FAKE_UNWRAP="$HERE/tests/lib/tmux-fake-unwrap.sh"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
@@ -94,54 +94,53 @@ run(){ local envs=(); while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift;
 core_snapshot(){ { find "$STATE" -maxdepth 1 -type f ! -name '.*' | sort; cat "$STATE/model-switch.json" "$STATE/model-card-choices.json" "$STATE/model-card-outcome.json" "$CORE/settings.json"; } | cksum; }
 worker_as(){ echo "SUTANDO_TMUX_SESSION=sutando-worker-$1"; echo "SUTANDO_WORKER_ID=$1"; }
 field(){ python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(*[d.get(k) for k in sys.argv[2:]])" "$@" 2>/dev/null; }
-# FAKE_SAVE_RAW: the fake CLI saves this text instead, so the default cannot be read back.
+# FAKE_NO_SAVE: the fake CLI saves nothing, so any write to the folder's settings would be ours.
 python3 - "$T/bin/tmux" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
 old = '[ -n "$folder" ] && printf \'{"model":"%s"}\\n\' "$model" > "$folder/settings.json"'
-new = ('[ -n "$folder" ] && { if [ -n "${FAKE_SAVE_RAW:-}" ]; then printf "%s" "$FAKE_SAVE_RAW" > "$folder/settings.json"; '
-       'else printf \'{"model":"%s"}\\n\' "$model" > "$folder/settings.json"; fi; }')
+new = '[ -n "$folder" ] && [ -z "${FAKE_NO_SAVE:-}" ] && printf \'{"model":"%s"}\\n\' "$model" > "$folder/settings.json"'
 assert old in s, "the fake CLI's save line moved"
 open(p, "w").write(s.replace(old, new))
 PY
-grep -q FAKE_SAVE_RAW "$T/bin/tmux" || { echo "FAILED: the fake CLI could not be set up"; exit 1; }
+grep -q FAKE_NO_SAVE "$T/bin/tmux" || { echo "FAILED: the fake CLI could not be set up"; exit 1; }
 printf '{"model":"claude-opus-5","permissions":{"allow":["Bash"]}}\n' > "$CORE/settings.json"
-CORE_SETTINGS="$(cat "$CORE/settings.json")"
+CORE_SETTINGS="$(cat "$CORE/settings.json")"; WS="$(dirname "$STATE")"
+pick(){ cat "$WS/state/core-model" 2>/dev/null; }
 model_now(){ field "$CORE/settings.json" model; }
 
 rc=$(run $(worker_as "$C") -- opus)
-[ "$rc" = 15 ] && ! grep -q send-keys "$TMUX_LOG" && [ "$(model_now)" = claude-opus-5 ] \
-  && ok "1 without --shared-restore a worker in the core's folder is still refused (exit 15), nothing sent" || fail "1" "rc=$rc $(cat "$T/err")"
-rc=$(run $(worker_as "$C") -- opus --shared-restore --dry-run)
-[ "$rc" = 0 ] && grep -q "core's saved default in $CORE/settings.json is put back" "$T/out" && ! grep -q send-keys "$TMUX_LOG" \
-  && ok "2 dry-run says the core's default is put back, sends nothing" || fail "2" "$(cat "$T/out") $(cat "$T/err")"
-rc=$(run $(worker_as "$C") -- haiku --shared-restore)
+[ "$rc" = 15 ] && ! grep -q send-keys "$TMUX_LOG" && [ -z "$(pick)" ] \
+  && ok "1 without --shared-folder a worker in the core's folder is still refused (exit 15), nothing sent" || fail "1" "rc=$rc $(cat "$T/err")"
+rc=$(run $(worker_as "$C") -- opus --shared-folder --dry-run)
+[ "$rc" = 0 ] && grep -q "the core starts on its own pick" "$T/out" && ! grep -q send-keys "$TMUX_LOG" && [ -z "$(pick)" ] \
+  && ok "2 dry-run sends nothing and keeps nothing" || fail "2" "$(cat "$T/out") $(cat "$T/err")"
+rc=$(run FAKE_NO_SAVE=1 $(worker_as "$C") -- haiku --shared-folder)
 [ "$rc" = 0 ] && grep -q -- "send-keys -t sutando-worker-$C -l /model haiku" "$TMUX_LOG" && ! grep -q -- "-t sutando-core " "$TMUX_LOG" \
   && ok "3 worker C in the core's folder: /model went to its pane only (rc=0)" || fail "3" "rc=$rc $(cat "$T/err")"
-[ "$(model_now)" = claude-opus-5 ] && ok "4 the core's saved default is back to what it was" || fail "4" "$(cat "$CORE/settings.json")"
+[ "$(cat "$CORE/settings.json")" = "$CORE_SETTINGS" ] && ok "4 our code leaves the folder's settings file untouched" || fail "4" "$(cat "$CORE/settings.json")"
+[ "$(pick)" = claude-opus-5 ] && ok "5 the core's own model (the folder's default before the switch) is kept as its pick" || fail "5" "$(pick)"
 [ "$(field "$STATE/workers/$C/model-switch.json" model worker accepted)" = "haiku $C True" ] && [ "$(cat "$STATE/workers/$C/model")" = haiku ] \
   && [ "$(field "$STATE/model-switch.json" model)" = claude-opus-5 ] \
-  && ok "5 recorded under state/workers/<C>/ with its launch pick; the core's record untouched" || fail "5" "$(cat "$STATE/workers/$C/model-switch.json")"
-grep -q "the core's saved default was put back" "$T/out" && ok "6 it says the core's default was put back" || fail "6" "$(cat "$T/out")"
-printf '%s\n' "$CORE_SETTINGS" > "$CORE/settings.json"
-printf '{"permissions":{"allow":["Bash"]}}\n' > "$CORE/settings.json"
-rc=$(run $(worker_as "$C") -- sonnet --shared-restore)
-[ "$rc" = 0 ] && [ "$(python3 -c "import json;print('model' in json.load(open('$CORE/settings.json')))")" = False ] \
-  && ok "7 a core folder that saved no default is left with none" || fail "7" "rc=$rc $(cat "$CORE/settings.json")"
-printf '%s\n' "$CORE_SETTINGS" > "$CORE/settings.json"
-rc=$(run FAKE_SAVE_RAW='not json' $(worker_as "$C") -- opus --shared-restore)
-[ "$rc" = 16 ] && grep -q "could not be put back" "$T/err" && ok "8 a default that cannot be put back is exit 16, said plainly" || fail "8" "rc=$rc $(cat "$T/err")"
-printf '%s\n' "$CORE_SETTINGS" > "$CORE/settings.json"
-rc=$(run $(worker_as "$A") -- sonnet --shared-restore)
-[ "$rc" = 0 ] && [ "$(field "$OWN_A/settings.json" model)" = sonnet ] && [ "$(model_now)" = claude-opus-5 ] \
-  && ok "9 a worker in a folder of its own is switched there as before; the flag changes nothing for it" || fail "9" "rc=$rc $(cat "$T/err")"
-echo "" > "$T/proc/104.env"; rc=$(run $(worker_as "$C") -- opus --shared-restore)
-[ "$rc" = 15 ] && ! grep -q send-keys "$TMUX_LOG" && [ "$(model_now)" = claude-opus-5 ] \
-  && ok "10 a session whose folder cannot be read is refused even with --shared-restore" || fail "10" "rc=$rc $(cat "$T/err")"
+  && ok "6 recorded under state/workers/<C>/ with its launch pick; the core's record untouched" || fail "6" "$(cat "$STATE/workers/$C/model-switch.json")"
+rc=$(run $(worker_as "$C") -- sonnet --shared-folder)
+[ "$rc" = 0 ] && [ "$(model_now)" = sonnet ] && [ "$(pick)" = claude-opus-5 ] \
+  && ok "7 the CLI's own save leaves the folder on the worker's pick; the core's pick stays its own" || fail "7" "rc=$rc $(pick)"
+rc=$(run -- "sonnet[1m]")
+[ "$rc" = 0 ] && [ "$(pick)" = "sonnet[1m]" ] && ok "8 the core's own switch keeps its pick exactly, [1m] included" || fail "8" "rc=$rc $(pick) $(cat "$T/err")"
+rc=$(run $(worker_as "$C") -- opus --shared-folder)
+[ "$rc" = 0 ] && [ "$(pick)" = "sonnet[1m]" ] && ok "9 a later worker switch never replaces the core's pick" || fail "9" "$(pick)"
+rm -f "$WS/state/core-model"; printf '{"permissions":{}}\n' > "$CORE/settings.json"
+rc=$(run FAKE_NO_SAVE=1 $(worker_as "$C") -- opus --shared-folder)
+[ "$rc" = 0 ] && [ "$(pick)" = default ] && ok "10 a folder with no default keeps 'default' as the core's pick" || fail "10" "rc=$rc $(pick)"
+rc=$(run $(worker_as "$A") -- sonnet --shared-folder)
+[ "$rc" = 0 ] && [ "$(field "$OWN_A/settings.json" model)" = sonnet ] && [ "$(pick)" = default ] \
+  && ok "11 a worker in a folder of its own is switched there as before; the core's pick is untouched" || fail "11" "rc=$rc $(cat "$T/err")"
+echo "" > "$T/proc/104.env"; rc=$(run $(worker_as "$C") -- opus --shared-folder)
+[ "$rc" = 15 ] && ! grep -q send-keys "$TMUX_LOG" && ok "12 a session whose folder cannot be read is refused even with --shared-folder" || fail "12" "rc=$rc"
 proc 104 "sutando-worker-$C" "$CORE"
 ( exec 7>"$STATE/.model-switch.lock"; python3 -c 'import fcntl,time; fcntl.flock(7, fcntl.LOCK_EX); time.sleep(3)' ) &
-sleep 0.5; start=$(date +%s); rc=$(run $(worker_as "$C") -- haiku --shared-restore); took=$(( $(date +%s) - start )); wait
-[ "$rc" = 0 ] && [ "$took" -ge 2 ] && [ "$(model_now)" = claude-opus-5 ] \
-  && ok "11 it waits for the core's own switch lock" || fail "11" "rc=$rc took=${took}s"
+sleep 0.5; start=$(date +%s); rc=$(run $(worker_as "$C") -- haiku --shared-folder); took=$(( $(date +%s) - start )); wait
+[ "$rc" = 0 ] && [ "$took" -ge 2 ] && ok "13 it waits for the core's own switch lock" || fail "13" "rc=$rc took=${took}s"
 [ "$fails" = 0 ] && echo "PASS: switch-model worker in the core's folder" || { echo "FAILED: $fails"; exit 1; }

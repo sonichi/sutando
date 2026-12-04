@@ -45,9 +45,9 @@ prints one JSON object.
 A pool worker has its own card: `post` / `reply` in the owner's checked DM with a worker (or `--worker
 ID`) post it in that DM, as the worker's own agent, its buttons carrying target `worker`. The model in
 use is the worker's: its last accepted switch when newer than its run's launch, else the model it was
-launched on. A tap switches that worker's running session through `switch-model.sh --shared-restore`
-(one in the core's Claude folder has the core's saved default put back right after) and keeps its launch
-pick, so no restart is needed and the core's default stays as it was. Its records live under
+launched on. A tap switches that worker's running session in place through `switch-model.sh
+--shared-folder` and keeps its launch pick, so no restart is needed; the core starts on its own pick
+(src/core_model_pick.py), so the folder default that switch leaves is not the core's. Its records live under
 `<workspace>/state/workers/<id>/`, apart from the core's.
 Exit 0 done, 1 a negative answer, 2 refused.
 """
@@ -126,8 +126,7 @@ WORKER_REASONS = {**REASONS,
                   8: "this worker did not accept the switch in time",
                   14: "this worker's session could not be told apart from another",
                   15: "this worker's session could not be checked, so nothing was sent"}
-# Exit 16: the worker switched, but the core's saved default could not be put back.
-DEFAULT_NOT_RESTORED_RC = 16
+
 # Exit 12: a Codex seat saved the pick; it is not switched until Codex runs a turn on it.
 # Exit 13: no core is running; the pick applies at the next core start.
 PENDING_RC, NEXT_START_RC = 12, 13
@@ -136,10 +135,10 @@ PENDING_RC, NEXT_START_RC = 12, 13
 DETACHED = ('"$5" "$6" --workspace "$7" turn --attempt "$9" -- '
             'bash "$1" "$2" --confirm --accept-timeout "$3" --state-dir "$4"; '
             '"$5" "$6" --workspace "$7" settle --room "$8" --model "$2" --attempt "$9" --rc $?')
-# A worker's: its own records (--worker), and its session switched with the core's default kept.
+# A worker's: its own records (--worker), and its session switched in place, in the core's folder too.
 DETACHED_WORKER = ('"$5" "$6" --workspace "$7" --worker "${10}" turn --attempt "$9" -- '
                    'bash "$1" "$2" --confirm --accept-timeout "$3" --state-dir "$4" --session "${11}" '
-                   '--target worker --shared-restore; '
+                   '--target worker --shared-folder; '
                    '"$5" "$6" --workspace "$7" --worker "${10}" settle --room "$8" --model "$2" --attempt "$9" --rc $?')
 TURN_LOCK = ("state", "model-card-turn.lock")
 SKIPPED_RC = 75      # `turn` did not run the switch: a newer attempt had been accepted
@@ -436,9 +435,6 @@ def outcome(ws: Path, alias: str, rc: int) -> tuple:
     """(state, words) for a switch to `alias` that exited `rc`."""
     if rc == 0:
         return "done", f"Switched to {name_of(alias)} ✓"
-    if WORKER and rc == DEFAULT_NOT_RESTORED_RC:
-        return "error", (f"Switched this worker to {name_of(alias)}, but the core's saved default could not "
-                         "be put back, so the core may start on it next time. Check the core's model card.")
     if rc == NEXT_START_RC:
         return "pending", (f"Saved; {name_of(alias)} applies at the next core start. No core is running "
                            "now, so nothing has switched yet.")

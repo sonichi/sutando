@@ -16,7 +16,7 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
 - A limit menu on screen gets one Escape first (a /model cannot be typed under it); the switch runs on a
   later tick of the same session, once it is idle at its composer.
 - The core is switched with `switch-model.sh <model> --confirm`, a pool worker with `--target worker
-  --shared-restore` (a worker in the core's Claude folder has the core's saved default put back). The
+  --shared-folder` (a worker in the core's Claude folder too: the core starts on its own pick). The
   owner is told in one line what happened and how to switch back; the refused turn gets `continue`.
 """
 from __future__ import annotations
@@ -33,8 +33,6 @@ LEDGER = "limit-auto-switch.json"
 WINDOW_S = 5 * 3600.0
 SWITCH_TIMEOUT_S = 240
 SETTING_TIMEOUT_S = 20
-#: switch-model.sh: a worker switched, its shared folder's default not put back.
-DEFAULT_NOT_RESTORED_RC = 16
 _CAP = re.compile(r"\breached your ([A-Za-z][\w.-]{0,24}) limit\b", re.I)
 
 #: What `step` did this tick.
@@ -157,21 +155,18 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     except OSError:
         return FAILED           # unrecorded, a switch could repeat: none is made
     argv = ["bash", str(REPO / "scripts" / "switch-model.sh"), arg, "--confirm", "--socket", socket,
-            "--session", session] + (["--target", "worker", "--shared-restore"] if seat else [])
+            "--session", session] + (["--target", "worker", "--shared-folder"] if seat else [])
     try:
         rc = run(argv, capture_output=True, text=True, timeout=SWITCH_TIMEOUT_S, env=env,
                  stdin=subprocess.DEVNULL).returncode
     except (OSError, subprocess.SubprocessError):
         rc = None
-    row["result"] = "switched" if rc in (0, DEFAULT_NOT_RESTORED_RC) else f"failed:{rc}"
+    row["result"] = "switched" if rc == 0 else f"failed:{rc}"
     try:
         _write(workspace, session, row, now)
     except OSError:
         pass
-    if rc not in (0, DEFAULT_NOT_RESTORED_RC):
+    if rc != 0:
         return FAILED
-    line = owner_line(seat, limited, name)
-    if rc == DEFAULT_NOT_RESTORED_RC:
-        line += " The core's saved default could not be put back, so check the core's model card."
-    tell_owner(workspace, line, now)
+    tell_owner(workspace, owner_line(seat, limited, name), now)
     return SWITCHED

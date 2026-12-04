@@ -182,6 +182,12 @@ apply_skill_session_config
 if [ -n "$WORKER_PY" ] && [ -n "${SUTANDO_WORKSPACE_DIR:-}" ]; then
   _own_model="$("$WORKER_PY" "$REPO/skills/worker-pool/scripts/worker_model.py" get \
       "$SUTANDO_WORKSPACE_DIR" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" 2>/dev/null)" || _own_model=""
+  # No pick yet: the core's own, kept as this worker's, so it never starts on the folder's default.
+  if [ -z "$_own_model" ]; then
+    _own_model="$("$WORKER_PY" "$REPO/src/core_model_pick.py" get "$SUTANDO_WORKSPACE_DIR" 2>/dev/null)" || _own_model=""
+    [ -z "$_own_model" ] || "$WORKER_PY" "$REPO/skills/worker-pool/scripts/worker_model.py" set \
+        "$SUTANDO_WORKSPACE_DIR" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" "$_own_model" > /dev/null 2>&1 || true
+  fi
   [ -n "$_own_model" ] && SESSION_ARGS+=(--model "$_own_model")
 fi
 # A worker given a Claude folder of its own starts in it, so its account and model are its own.

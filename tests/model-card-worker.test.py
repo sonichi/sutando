@@ -5,7 +5,7 @@
   DM, its buttons carrying target `worker`, the model in use the worker's (its last accepted switch when
   newer than its run's launch, else its launch model), its records under state/workers/<id>/.
 - A tap on it starts the worker's switch detached: switch-model.sh on the worker's session with
-  `--target worker --shared-restore`, then `settle` for that worker; the outcome is told in the worker's words.
+  `--target worker --shared-folder`, then `settle` for that worker; the outcome is told in the worker's words.
 - Refusals say why: a Codex worker, a tap whose target is the core's, an unknown worker id.
 - The core's card, in the core's DM, is unchanged (tests/model-card.test.py).
 
@@ -171,7 +171,7 @@ class WorkerCard(Base):
         self.assertEqual(argv[3], mc.DETACHED_WORKER)
         self.assertEqual(argv[5:], [str(mc.SWITCH), "opus", "180", str(self.ws / "state"), sys.executable,
                                     str(SCRIPT), str(self.ws), WORKER_DM, out["attempt"], WID, RUN["seat"]])
-        self.assertIn('--session "${11}" --target worker --shared-restore', mc.DETACHED_WORKER)
+        self.assertIn('--session "${11}" --target worker --shared-folder', mc.DETACHED_WORKER)
         self.assertIn('--worker "${10}" settle', mc.DETACHED_WORKER)
         self.assertEqual(out["say"], "Switching this worker to Opus; it takes effect after this turn. "
                                      "I'll confirm here once it has switched.")
@@ -186,9 +186,6 @@ class WorkerCard(Base):
         self.assertEqual(state, "error")
         self.assertIn("there was unsent text in this worker's input box", words)
         self.assertIn("I'm still using Fable", words)
-        state, words = mc.outcome(self.ws, "opus", mc.DEFAULT_NOT_RESTORED_RC)
-        self.assertEqual(state, "error")
-        self.assertIn("Switched this worker to Opus, but the core's saved default could not be put back", words)
         self.assertIn("this worker's session could not be checked", mc.outcome(self.ws, "opus", 15)[1])
 
     def test_settle_for_a_worker_tells_it_in_the_workers_dm(self):

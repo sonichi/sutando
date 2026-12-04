@@ -97,6 +97,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core_input_hold.py`** — The hold file a host sets around a core re-launch, and the lock that makes it exact.
 - **`core_limit_hold.py`** — Hold the core's relaunch while its provider refuses it for a limit.
 - **`core_lineage.py`** — Which conversation this host's core is having, and which it had before.
+- **`core_model_pick.py`** — The model the Claude core starts on: `<workspace>/state/core-model`, one line, passed as `--model`.
 - **`core_quota_notice.py`** — The core's quota notice: the account card, unasked, in the owner's DM once the core is out of usage.
 - **`core_recovery_state.py`** — The core's recovery record (`core_recovery.v1`): one derivation, one writer.
 - **`core_restart_intent.py`** — core_restart_intent.py — the owner's easy-restart intent file (sonichi#2401).

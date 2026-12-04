@@ -8,7 +8,7 @@ has quota, once (src/limit_auto_switch.py, called by core-input-watch.py's auto_
   `continue` and no card is raised that tick.
 - At most one automatic switch per session per window: the fallback hitting its own limit, a failed
   switch, or a restarted monitor finds the window spent and the normal card follows; no loop.
-- A worker is switched with --target worker --shared-restore and the line says the core's model is unchanged.
+- A worker is switched in place (--target worker --shared-folder) and the line says the core's model is unchanged.
 - A limit menu on screen gets one Escape before the switch.
 
 No switch runs: the script call is a fake. Run: python3 tests/limit-auto-switch.test.py
@@ -121,16 +121,11 @@ class Policy(Base):
     def test_a_worker_is_switched_with_the_cores_default_kept(self):
         run = Runner()
         self.assertEqual(self.step({}, run, seat="Worker one", current=None), las.SWITCHED)
-        self.assertEqual(run.switches[0][-3:], ["--target", "worker", "--shared-restore"])
+        self.assertEqual(run.switches[0][-3:], ["--target", "worker", "--shared-folder"])
         said = self.lines()[0].read_text()
         self.assertIn("Worker one hit its Fable limit, so I switched it to Opus automatically; "
                       "the core's model is unchanged.", said)
         self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0), "the window is per session")
-
-    def test_a_worker_whose_default_was_not_put_back_says_so(self):
-        run = Runner(rc=las.DEFAULT_NOT_RESTORED_RC)
-        self.assertEqual(self.step({}, run, seat="Worker one", current=None), las.SWITCHED)
-        self.assertIn("could not be put back", self.lines()[0].read_text())
 
     def test_a_menu_gets_one_escape_first(self):
         run, memo = Runner(), {}
@@ -275,7 +270,7 @@ class WorkerWatcher(unittest.TestCase):
         self.assertEqual(did, las.SWITCHED)
         switch, = self.run_.switches
         self.assertEqual(switch[2], "opus")
-        self.assertEqual(switch[-3:], ["--target", "worker", "--shared-restore"])
+        self.assertEqual(switch[-3:], ["--target", "worker", "--shared-folder"])
         self.assertEqual(las.spent(self.ws, self.SESSION, 12.0)["from"], "fable")
         # A second tick, and a second limit episode in the window, never pick the capped model.
         self.assertEqual(self.tick(memo, "idle-ready", None, None, 13.0)[0], None)
