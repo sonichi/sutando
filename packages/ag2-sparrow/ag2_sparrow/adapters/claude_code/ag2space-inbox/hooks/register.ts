@@ -3,6 +3,8 @@ import type { KeptOffer } from '../types'
 
 const PLUGIN = 'ag2space-inbox'
 const POLL_MS = 1000
+// Recent turns whose prompt id a late StopFailure may still name.
+const PROMPTS_KEPT = 8
 const STALE_TICKS = 30
 // An interrupted answer that did not land: retried after 1, 2, 4 ... ticks, capped; marked stuck in the
 // record (verify and the card name it) once it has failed for STUCK_TICKS.
@@ -87,11 +89,24 @@ function submittedAt(turnText: string, msg: string): number {
   return at >= 0 && turnText.indexOf(msg, at + 1) < 0 ? at : -1
 }
 
+// Persist only codes that inbox.py maps to fixed owner-facing reasons.
+const STOP_FAILURE_CODES = new Set([
+  'billing_error', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold',
+  'cloud_credential_error', 'rate_limit', 'overloaded', 'server_error',
+])
+const failureCode = (value: unknown): string | undefined =>
+  typeof value === 'string' && STOP_FAILURE_CODES.has(value) ? value : undefined
+
+// code: StopFailure's raw `error`; keep() and restore() filter it, so an unrecognized one is never persisted.
+type ApiFailure = { text: string; code?: string }
+// A recognized code is sent as itself, so the line reads the same before and after a reload.
+const failureWords = (f?: ApiFailure): string => (f ? failureCode(f.code) ?? f.text : '')
+
 // One lifecycle claim as the Mod sees it: the phase is the CLI's answer, never a shadow machine.
 type Offer = { file: string; rid: string; attempt: number; msg: string; hash: string; token: string; turnId: string; phase: string
-                confirming?: { turnId: string; hash: string; completed?: string }; stagedText?: string
-                parkPending?: string; unconfirmed?: boolean; adoptedAt?: number; submitted?: boolean
-                staging?: string; waitUntil?: number; endBy?: number }
+                confirming?: { turnId: string; hash: string; completed?: string; completedError?: string; failureCode?: string }; stagedText?: string
+                parkPending?: string; parkError?: string; failureCode?: string; unconfirmed?: boolean; adoptedAt?: number
+                submitted?: boolean; staging?: string; waitUntil?: number; endBy?: number }
 
 // One session's inbox state: what was seen and answered, the offers in flight, the live watch, the
 // session-id witness and whether intake is open.
@@ -112,6 +127,12 @@ type State = {
   cleanup: Map<string, Cleanup>
   intake: 'open' | 'closed'
   intakeReason: string
+  // The main loop's last UserPromptSubmit prompt id, and turn id -> the prompt id it ran under (recent
+  // turns only): what a StopFailure is matched by.
+  promptId: string
+  prompts: Map<string, string>
+  // Turn id -> the API error words its StopFailure carried, until that turn completes.
+  apiErrors: Map<string, ApiFailure>
 }
 
 type CliOut = { ok: boolean; hard: boolean; data: any }
@@ -134,6 +155,13 @@ async function cli($: any, s: State, args: string[], stdin?: string): Promise<Cl
   const hard = r.exitCode === EXIT_PROGRESS
   if (hard) closeIntake($, s, `progress record not durable: ${data.error ?? r.stderr ?? 'unknown'}`)
   return { ok: r.exitCode === 0, hard, data }
+}
+
+// The prompt id the main loop is on as a turn starts, kept for the last few turns; none known, none kept.
+function rememberPrompt(s: State, turnId: string) {
+  if (s.promptId) s.prompts.set(turnId, s.promptId)
+  for (const t of [...s.prompts.keys()].slice(0, Math.max(0, s.prompts.size - PROMPTS_KEPT))) s.prompts.delete(t)
+  for (const t of [...s.apiErrors.keys()]) if (!s.prompts.has(t)) s.apiErrors.delete(t)
 }
 
 function closeIntake($: any, s: State, reason: string) {
@@ -220,9 +248,15 @@ async function nowMs($: any): Promise<number> {
 async function keep($: any, s: State): Promise<void> {
   const kept: KeptOffer[] = [...s.offers.values()].map(o => {
     const body = o.stagedText ?? o.staging
+    const c = o.confirming
+    const code = c?.completed === 'error' ? failureCode(c.failureCode) : undefined
+    const ended = o.phase === 'TURN_CONFIRMED' ? failureCode(o.failureCode) : undefined
     return { file: o.file, rid: o.rid, attempt: o.attempt, msg: o.msg, hash: o.hash, token: o.token, turnId: o.turnId, phase: o.phase,
       ...(body === undefined ? {} : { stagedText: body }), ...(o.submitted ? { submitted: true } : {}),
-      ...(o.confirming ? { confirming: { ...o.confirming } } : {}), ...(o.unconfirmed ? { unconfirmed: true } : {}),
+      ...(c ? { confirming: { turnId: c.turnId, hash: c.hash,
+        ...(c.completed === undefined ? {} : { completed: c.completed }), ...(code ? { failureCode: code } : {}) } } : {}),
+      ...(ended ? { failureCode: ended } : {}),
+      ...(o.unconfirmed ? { unconfirmed: true } : {}),
       ...(o.waitUntil === undefined ? {} : { waitUntil: o.waitUntil }),
       ...(o.endBy === undefined ? {} : { endBy: o.endBy }) }
   })
@@ -263,7 +297,10 @@ async function restore($: any, s: State): Promise<void> {
       if (c && typeof c.turnId === 'string' && c.turnId && typeof c.hash === 'string') {
         // Its turn had started: the confirmation is tried again at the next tick, and its end is not lost.
         offer.submitted = true
-        offer.confirming = { turnId: c.turnId, hash: c.hash, ...(typeof c.completed === 'string' ? { completed: c.completed } : {}) }
+        // Only the allowlisted code survives reload; inbox park still applies its owner-DM gate.
+        const code = c.completed === 'error' ? failureCode(c.failureCode) : undefined
+        offer.confirming = { turnId: c.turnId, hash: c.hash, ...(typeof c.completed === 'string' ? { completed: c.completed } : {}),
+          ...(code ? { failureCode: code, completedError: code } : {}) }
         offer.waitUntil = until(CONFIRM_MS)
         if (k.unconfirmed === true) offer.unconfirmed = true
       } else if (k.unconfirmed === true) {
@@ -285,7 +322,10 @@ async function restore($: any, s: State): Promise<void> {
                 // From the first reload that took it back: a later reload keeps this deadline.
                 endBy: typeof k.endBy === 'number' && Number.isFinite(k.endBy) ? k.endBy : at + ADOPT_MS }
       // An accepted answer needs no turn: published at the next tick.
+      const code = failureCode(k.failureCode)
       if (t.phase === 'RESULT_STAGED') offer.parkPending = 'ended across a plugin reload'
+      // Its turn ended on a recognized error and the park was not through: parked now, as it was before.
+      else if (code) { offer.parkPending = 'error'; offer.parkError = code; offer.failureCode = code }
     } else continue
     s.offers.set(rid, offer)
     s.seen.add(file)
@@ -305,7 +345,9 @@ async function releaseOffer($: any, s: State, offer: Offer, why: string): Promis
 
 // The turn ended: an accepted answer is delivered as it is, else the protocol failure. why is '' once delivered,
 // else why not (kept, retried by the scan behind the backoff); hard: a write closed intake (the scan ends).
-async function parkOffer($: any, s: State, offer: Offer, reason: string): Promise<{ why: string; hard: boolean }> {
+// error: the session's own words for an API error that ended the turn; the CLI scrubs it into the room's line.
+async function parkOffer($: any, s: State, offer: Offer, reason: string, error: string = offer.parkError ?? ''): Promise<{ why: string; hard: boolean }> {
+  offer.parkError = error
   if (offer.stagedText !== undefined && offer.phase === 'TURN_CONFIRMED') {
     const st = await cli($, s, ['stage', offer.rid, offer.turnId], offer.stagedText + '\n')
     if (st.ok || (st.hard && st.data?.outcome === 'staged')) offer.phase = 'RESULT_STAGED'
@@ -316,7 +358,8 @@ async function parkOffer($: any, s: State, offer: Offer, reason: string): Promis
     }
   }
   const r = offer.phase === 'RESULT_STAGED' ? await cli($, s, ['publish', offer.rid])
-    : await cli($, s, ['park', offer.rid, offer.turnId, '--detail', `turn ${reason} without a reply`])
+    : await cli($, s, ['park', offer.rid, offer.turnId, '--detail', `turn ${reason} without a reply`, ...(error ? ['--error-stdin'] : [])],
+                error || undefined)
   if (!(r.ok || (r.hard && r.data?.outcome === 'settled'))) {
     offer.parkPending = reason
     return { why: String(r.data?.refused ?? r.data?.error ?? 'not published'), hard: r.hard }
@@ -324,6 +367,7 @@ async function parkOffer($: any, s: State, offer: Offer, reason: string): Promis
   await $.ui.log(`${PLUGIN}: ${offer.rid} delivered at the turn's end (${offer.stagedText !== undefined || r.data?.parked === false ? 'the accepted answer' : 'the protocol failure'})`, {})
   s.answered.add(offer.rid)
   offer.parkPending = undefined
+  offer.parkError = undefined
   const hard = await releaseOffer($, s, offer, "delivered at the turn's end")
   return { why: '', hard: hard || r.hard }
 }
@@ -343,12 +387,24 @@ async function confirmOffer($: any, s: State, offer: Offer): Promise<boolean> {
     offer.unconfirmed = undefined
     offer.waitUntil = undefined         // the confirmation's deadline: it is through
     await keep($, s)
-    return (c.completed ? (await parkOffer($, s, offer, c.completed)).hard : false) || r.hard
+    // A StopFailure kept under the turn's id (raised before this landed, or during the await) is read
+    // with no await before parkPending is set, so a later one finds parkPending instead.
+    if (c.completed === 'error' && !c.completedError) {
+      const f = s.apiErrors.get(c.turnId)
+      c.completedError = failureWords(f)
+      c.failureCode = f?.code
+      s.apiErrors.delete(c.turnId)
+    }
+    if (c.completed === 'error' && !c.completedError) { offer.parkPending = 'error'; offer.parkError = ''; return r.hard }
+    offer.failureCode = c.completed === 'error' ? c.failureCode : undefined
+    if (offer.failureCode) await keep($, s)
+    return (c.completed ? (await parkOffer($, s, offer, c.completed, c.completedError)).hard : false) || r.hard
   }
   await $.ui.log(`${PLUGIN}: ${offer.rid} turn not confirmed: ${r.data?.refused ?? ''}; held until the next start answers it`, {})
   // The claim stays CALLING with no answer and the CLI refuses to claim it again: the offer is kept, never
   // re-claimed, marked stuck until the CLI reads it resolved (the next start's interrupted answer).
   offer.unconfirmed = true
+  s.apiErrors.delete(c.turnId)
   return r.hard
 }
 
@@ -589,7 +645,7 @@ async function arm($: any, s: State, inbox: string, results: string): Promise<{ 
 
 export const register: Register = (on) => {
   const s: State = { seen: new Set(), answered: new Set(), offers: new Map(), pending: null, stale: new Map(),
-    armedResults: '', stop: null, sessionId: '', stoppedFor: '', tick: 0, retry: new Map(), cleanup: new Map(), authorizing: new Map(), intake: 'open', intakeReason: '' }
+    armedResults: '', stop: null, sessionId: '', stoppedFor: '', tick: 0, retry: new Map(), cleanup: new Map(), authorizing: new Map(), intake: 'open', intakeReason: '', promptId: '', prompts: new Map(), apiErrors: new Map() }
 
   on('session.start', async ($, e, next) => {
     await $.tool.register({
@@ -642,6 +698,7 @@ export const register: Register = (on) => {
   })
 
   on('turn.start', async ($, e, next) => {
+    if (!e.agentId) rememberPrompt(s, String(e.turnId))
     await witness($, s, 'turn.start')
     // A main-loop turn other than the one a taken-back offer is waiting on: that turn is over, its end unseen.
     if (e.agentId === undefined) {
@@ -672,12 +729,64 @@ export const register: Register = (on) => {
     return next(e)
   })
 
+  // prompt_id correlates a prompt with every event until the next one: StopFailure carries it too.
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    if (!e.agent_id) s.promptId = typeof e.prompt_id === 'string' ? e.prompt_id : ''
+    return next(e)
+  })
+
+  // An API error's words come from StopFailure alone, and only for the one turn its prompt_id names;
+  // turn.complete's answer and last_assistant_message are session text, never the error.
+  on('classic.StopFailure', async ($, e, next) => {
+    const sameSession = !e.session_id || !s.sessionId || e.session_id === s.sessionId
+    const turns = e.prompt_id ? [...s.prompts].filter(([, p]) => p === e.prompt_id).map(([t]) => t) : []
+    const text = [e.error_details, e.error].find((v) => typeof v === 'string' && v.trim())
+    if (!e.agent_id && sameSession && turns.length === 1 && text) {
+      const turnId = turns[0]
+      const failure = { text, code: typeof e.error === 'string' ? e.error : undefined }
+      let waiting = false
+      let kept = false
+      for (const o of s.offers.values()) {
+        const c = o.confirming
+        if (c?.turnId === turnId && c.completed === 'error' && !c.completedError) {
+          c.completedError = failureWords(failure)
+          c.failureCode = failure.code
+          waiting = true
+          kept = kept || !!failureCode(failure.code)
+        }
+        // A confirmed turn that already ended on an error waits one scan tick for its own words.
+        if (o.parkPending === 'error' && !o.parkError && o.turnId === turnId) {
+          o.parkError = failureWords(failure)
+          o.failureCode = failure.code
+          waiting = true
+          kept = kept || !!failureCode(o.failureCode)
+        }
+      }
+      if (!waiting) s.apiErrors.set(turnId, failure)
+      if (kept) await keep($, s)
+    }
+    return next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
+    const own = e.agentId ? undefined : s.apiErrors.get(String(e.turnId))
+    s.apiErrors.delete(String(e.turnId))
+    const error = e.reason === 'error' ? failureWords(own) : ''
     for (const offer of [...s.offers.values()]) {
       // Its confirmation still pending: parked once it lands, so the turn's end is never lost.
-      if (offer.confirming?.turnId === e.turnId) { offer.confirming.completed = String(e.reason); await keep($, s); continue }
+      if (offer.confirming?.turnId === e.turnId) {
+        offer.confirming.completed = String(e.reason)
+        offer.confirming.completedError = error
+        offer.confirming.failureCode = e.reason === 'error' ? own?.code : undefined
+        await keep($, s)
+        continue
+      }
       if (offer.turnId === e.turnId && (offer.phase === 'TURN_CONFIRMED' || offer.phase === 'RESULT_STAGED')) {
-        await parkOffer($, s, offer, String(e.reason))
+        // No words yet: the scan parks it, so a StopFailure raised after the turn's end still names the cause.
+        if (e.reason === 'error' && !error) { offer.parkPending = 'error'; offer.parkError = ''; continue }
+        offer.failureCode = e.reason === 'error' ? own?.code : undefined
+        if (offer.failureCode) await keep($, s)
+        await parkOffer($, s, offer, String(e.reason), error)
       }
     }
     return next(e)
