@@ -246,17 +246,70 @@ class TestLocalDefault(unittest.TestCase):
         self.assertTrue(self.mod._take_setup_lock(lock))
         self.assertEqual(lock.read_text(), str(os.getpid()))
 
-    def test_lock_older_than_the_limit_is_stale_even_with_a_live_pid(self):
-        fake = _FakeVenv(self, self.mod, ready=False)
-        lock = self.mod._setup_lock(fake.venv)
-        self.assertTrue(self.mod._take_setup_lock(lock))
-        self.assertFalse(self.mod._lock_is_stale(lock))
+    def _aged(self, lock):
         old = time.time() - self.mod.SETUP_LOCK_STALE_S - 60
         os.utime(lock, (old, old))
+
+    def test_an_old_lock_held_by_a_live_installer_is_never_reclaimed(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        self.assertTrue(self.mod._take_setup_lock(lock))  # this live process holds it
+        self._aged(lock)
+        self.assertFalse(self.mod._lock_is_stale(lock))
+        with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+            self.mod.transcribe(_audio_file(self))
+        popen.assert_not_called()
+        self.assertFalse(self.mod._take_setup_lock(lock))
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+
+    def test_an_old_lock_naming_no_process_is_stale_by_age(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        self._aged(lock)
         self.assertTrue(self.mod._lock_is_stale(lock))
         with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
             self.mod.transcribe(_audio_file(self))
         popen.assert_called_once()
+
+    def test_windows_never_signals_the_holder_and_waits_out_a_live_lock(self):
+        # os.kill(pid, 0) terminates the process on Windows, so it must never be called there.
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("4242")
+        with patch.object(self.mod.sys, "platform", "win32"), \
+             patch.object(self.mod.os, "kill", side_effect=AssertionError("os.kill on Windows")):
+            self.assertFalse(self.mod._lock_is_stale(lock))
+            with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+                self.assertIsNone(self.mod.transcribe(_audio_file(self)))  # a second call
+            popen.assert_not_called()
+            self.assertFalse(self.mod._take_setup_lock(lock))
+            self.assertEqual(lock.read_text(), "4242")
+
+    def test_windows_recovers_a_dead_owner_by_age_alone(self):
+        fake = _FakeVenv(self, self.mod, ready=False)
+        lock = self.mod._setup_lock(fake.venv)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("4242")
+        self._aged(lock)
+        with patch.object(self.mod.sys, "platform", "win32"), \
+             patch.object(self.mod.os, "kill", side_effect=AssertionError("os.kill on Windows")):
+            self.assertTrue(self.mod._lock_is_stale(lock))
+            with patch.object(self.mod.subprocess, "Popen") as popen, redirect_stderr(io.StringIO()):
+                self.mod.transcribe(_audio_file(self))
+            popen.assert_called_once()
+            self.assertTrue(self.mod._take_setup_lock(lock))
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+
+    def test_setup_that_cannot_start_says_so(self):
+        _FakeVenv(self, self.mod, ready=False)
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "Popen", side_effect=OSError("no exec")), \
+             redirect_stderr(err):
+            self.assertIsNone(self.mod.transcribe(_audio_file(self)))
+        self.assertIn("setup could not start: no exec", err.getvalue())
 
     def test_a_fresh_lock_still_being_written_is_not_stale(self):
         fake = _FakeVenv(self, self.mod, ready=False)

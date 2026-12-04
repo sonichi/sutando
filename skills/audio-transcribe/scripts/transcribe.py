@@ -192,23 +192,32 @@ def _setup_failed_stamp(venv: Path) -> Path:
     return venv.parent / "stt-setup.failed"
 
 
-def _lock_is_stale(lock: Path) -> bool:
-    """A lock older than an hour, or one naming a process that no longer exists."""
-    try:
-        if time.time() - lock.stat().st_mtime > SETUP_LOCK_STALE_S:
-            return True
-        pid = int(lock.read_text().strip() or 0)
-    except (OSError, ValueError):
-        return False
-    if pid <= 0:
-        return False
+def _pid_alive(pid: int) -> Optional[bool]:
+    """Whether `pid` runs; None where that cannot be checked safely (on Windows os.kill terminates)."""
+    if pid <= 0 or sys.platform == "win32":
+        return None
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
+        return False
+    except OSError:
         return True
+    return True
+
+
+def _lock_is_stale(lock: Path) -> bool:
+    """A lock whose installer is gone; by age only where its process cannot be checked.
+
+    A lock naming a process that is still running is never stale, however old it is."""
+    try:
+        age = time.time() - lock.stat().st_mtime
+        text = lock.read_text().strip()
     except OSError:
         return False
-    return False
+    alive = _pid_alive(int(text) if text.isdigit() else 0)
+    if alive is not None:
+        return not alive
+    return age > SETUP_LOCK_STALE_S
 
 
 def _clear_stale_lock(lock: Path) -> None:
