@@ -309,7 +309,7 @@
    ],
    "status": "active",
    "canonical_for": "Slack bridge setup and behavior",
-   "last_verified": null
+   "last_verified": "2026-12-03"
   },
   "docs/sparrow-delivery-identity.md": {
    "title": "Sparrow delivery identity — frozen definitions (B, slice 1)",
