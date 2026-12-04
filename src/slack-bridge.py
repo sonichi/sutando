@@ -115,7 +115,7 @@ if _PKG_ROOT not in sys.path:
 from ingress_identity import provider_task_id, already_admitted  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
 from channel_auth_exit import exit_auth_rejected  # noqa: E402
-from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy  # noqa: E402
+from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy, take_supervised  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
@@ -755,7 +755,7 @@ _churn_logged = False
 def _note_session_sample(now=None):
     """Sample the live socket's session id; record a change timestamp.
 
-    Called from the result_watcher loop (~1s cadence), so sampling is far
+    Called from the socket_health_watchdog loop (~1s cadence), so sampling is far
     faster than the ~9s session lifetime seen in the wedge repro. A None id
     (between sessions, or handler not wired yet) is skipped rather than
     counted — only id -> different-id transitions are churn. The first
@@ -1994,13 +1994,17 @@ def result_watcher():
             time.sleep(5)
 
 
-def socket_health_watchdog(tick: float = 1.0):
+def socket_health_watchdog(tick: float = 1.0, armed: bool = False):
     """Own thread: samples the socket and exits once it stays unhealthy past the window.
 
     Kept off result_watcher, whose Slack sends can block: a stalled send must not hold
     the exit past its deadline. Alive but deaf never exits, and the wrapper restarts on exit.
+    Disarmed (sampling only) unless the wrapper supervises this process.
     """
-    streak = UnhealthyStreak(exit_after_s("slack"))
+    streak = UnhealthyStreak(exit_after_s("slack") if armed else 0)
+    if not armed:
+        print("[Slack] unhealthy-exit disarmed: not launched by channel-bridge-wrapper.sh, "
+              "so nothing would restart it", flush=True)
     while True:
         try:
             _note_session_sample()
@@ -2079,7 +2083,8 @@ def main():  # pragma: no cover
         print("", flush=True)
 
     threading.Thread(target=result_watcher, name="slack-result-watcher", daemon=True).start()
-    threading.Thread(target=socket_health_watchdog, name="slack-socket-health", daemon=True).start()
+    threading.Thread(target=socket_health_watchdog, name="slack-socket-health", daemon=True,
+                     kwargs={"armed": take_supervised()}).start()
     threading.Thread(target=_no_events_hint_thread, name="slack-no-events-hint", daemon=True).start()
     handler = SocketModeHandler(app, APP_TOKEN)
     global _socket_handler

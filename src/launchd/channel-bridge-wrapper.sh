@@ -199,7 +199,8 @@ trap stop_wrapper TERM INT HUP
 RESTART_DELAY="${SUTANDO_CHANNEL_BRIDGE_RESTART_DELAY:-10}"
 while [ "$STOPPING" = 0 ]; do
   LAUNCH_STAMP="$(_stamp "$DELIBERATE")"
-  "$PYTHON" "$REPO/src/$CHANNEL-bridge.py" &
+  # Marks the child as supervised: only then may it exit to be restarted (channel_unhealthy_exit.py).
+  SUTANDO_BRIDGE_SUPERVISED=1 "$PYTHON" "$REPO/src/$CHANNEL-bridge.py" &
   CHILD_PID=$!
   set +e
   wait "$CHILD_PID"

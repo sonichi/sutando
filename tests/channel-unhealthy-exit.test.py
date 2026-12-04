@@ -42,42 +42,63 @@ def check(name, cond, detail=""):
 
 
 # --- policy ---
+def run(s, healthy, start, end, step=10):
+    """Samples every `step` s over [start, end]; True if any sample was due."""
+    return any([s.observe(healthy, t) for t in range(start, end + 1, step)])
+
+
 s = cue.UnhealthyStreak(300)
-check("healthy-never-due", not any(s.observe(True, t) for t in range(0, 5000, 10)))
+check("healthy-never-due", not run(s, True, 0, 5000))
 
 s = cue.UnhealthyStreak(300)
 s.observe(True, 0)
-check("first-unhealthy-starts-run", s.observe(False, 100) is False)
-check("before-window-not-due", s.observe(False, 399) is False)
-check("at-window-due", s.observe(False, 400) is True)
-check("unhealthy-for-reported", s.unhealthy_for(400) == 300)
+check("before-window-not-due", run(s, False, 10, 300) is False)
+check("at-window-due", s.observe(False, 310) is True)
+check("unhealthy-for-reported", s.unhealthy_for(310) == 300)
 
 s = cue.UnhealthyStreak(300)
 s.observe(True, 0)
-s.observe(False, 10)
-s.observe(False, 300)
+run(s, False, 10, 300)
 s.observe(True, 305)
-check("recovery-resets-run", s.observe(False, 310) is False and s.observe(False, 600) is False
-      and s.observe(False, 610) is True)
+check("recovery-resets-run", run(s, False, 310, 600) is False and s.observe(False, 610) is True)
 
 s = cue.UnhealthyStreak(300)
-s.observe(False, 0)
-check("never-healthy-not-due-at-one-window", s.observe(False, 300) is False)
-check("never-healthy-waits-30-min", s.observe(False, 1799) is False)
+check("never-healthy-not-due-at-one-window", run(s, False, 0, 300) is False)
+check("never-healthy-waits-30-min", run(s, False, 310, 1790) is False)
 check("never-healthy-eventually-due", s.observe(False, 1800) is True)
 
 s = cue.UnhealthyStreak(0)
 s.observe(True, 0)
-check("zero-disables", not any(s.observe(False, t) for t in range(1, 100000, 100)))
+check("zero-disables", not run(s, False, 10, 100000, 50))
 
 s = cue.UnhealthyStreak(300)
 s.observe(True, 0)
 s.observe(False, 1000)
-check("clock-backwards-restarts-run", s.observe(False, 500) is False and s.observe(False, 799) is False)
+check("clock-backwards-restarts-run", s.observe(False, 500) is False and run(s, False, 510, 790) is False)
+
+# Host asleep: one unhealthy sample, then the next one 8 h later. Sleep is not unhealthy time.
+s = cue.UnhealthyStreak(300)
+s.observe(True, 0)
+s.observe(False, 10)
+wake = 10 + 8 * 3600
+check("sleep-gap-not-due-on-wake", s.observe(False, wake) is False and s.unhealthy_for(wake) == 0)
+check("sleep-gap-restarts-window", run(s, False, wake + 10, wake + 290) is False
+      and s.observe(False, wake + 300) is True)
+s = cue.UnhealthyStreak(300)
+s.observe(True, 0)
+s.observe(False, 10)
+check("gap-at-limit-is-not-sleep", s.observe(False, 10 + int(cue.MAX_TICK_GAP_S)) is False
+      and s.since == 10)
 
 s = cue.UnhealthyStreak(300)
 check("unhealthy-for-zero-when-healthy", s.unhealthy_for() == 0.0)
 check("observe-defaults-to-now", s.observe(True) is False and s.observe(False) is False and s.since is not None)
+
+# --- supervision flag ---
+env = {"SUTANDO_BRIDGE_SUPERVISED": "1", "OTHER": "x"}
+check("supervised-taken", cue.take_supervised(env) is True and "SUTANDO_BRIDGE_SUPERVISED" not in env)
+check("bare-not-supervised", cue.take_supervised({}) is False)
+check("only-1-is-supervised", cue.take_supervised({"SUTANDO_BRIDGE_SUPERVISED": "true"}) is False)
 
 # --- config ---
 os.environ.pop("SLACK_UNHEALTHY_EXIT_SEC", None)
@@ -86,6 +107,9 @@ check("config-key", cue.config_key("slack") == "SLACK_UNHEALTHY_EXIT_SEC")
 check("config-default", cue.exit_after_s("slack", lambda k, d: d) == 300.0)
 check("config-override", cue.exit_after_s("slack", lambda k, d: "600") == 600.0)
 check("config-zero", cue.exit_after_s("slack", lambda k, d: "0") == 0.0)
+for low in ("1", "0.001", "1e-9", "59"):
+    check(f"config-clamped-{low}", cue.exit_after_s("slack", lambda k, d, v=low: v) == 60.0)
+check("config-60-kept", cue.exit_after_s("slack", lambda k, d: "60") == 60.0)
 for bad in ("abc", "-5", "nan", None, "inf", "Infinity", "1e400", "-inf"):
     check(f"config-bad-{bad}", cue.exit_after_s("slack", lambda k, d, b=bad: b) == 300.0)
 
@@ -100,6 +124,12 @@ main_src = BRIDGE[BRIDGE.index("\ndef main("):]
 check("main-starts-health-thread",
       "threading.Thread(target=socket_health_watchdog," in main_src
       and main_src.index("target=socket_health_watchdog") < main_src.index("_start_socket_mode(handler)"))
+check("main-arms-only-when-supervised", '"armed": take_supervised()' in main_src)
+check("wrapper-marks-child-supervised",
+      'SUTANDO_BRIDGE_SUPERVISED=1 "$PYTHON" "$REPO/src/$CHANNEL-bridge.py" &' in WRAPPER)
+STARTUP = (REPO / "src" / "startup.sh").read_text()
+check("startup-bare-launch-stays-unsupervised",
+      'src/slack-bridge.py > "$LOGS_DIR/slack-bridge.log"' in STARTUP and "SUTANDO_BRIDGE_SUPERVISED" not in STARTUP)
 check("wrapper-mirrors-code", "EXIT_UNHEALTHY=76" in WRAPPER and 'emit_restart_alert "$CHILD_RC"' in WRAPPER)
 
 
@@ -192,7 +222,12 @@ if mod is not None:
         return real_healthy()
 
     mod._socket_healthy = _flaky_healthy
-    t = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1}, daemon=True)
+    # A bare launch (startup.sh, no wrapper) has nothing to restart it: it must never exit.
+    logged = []
+    mod.print = lambda *a, **k: logged.append(" ".join(str(x) for x in a))
+    bare = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1}, daemon=True)
+    bare.start()
+    t = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1, "armed": True}, daemon=True)
     t.start()
     time.sleep(2.5)
     check("watchdog-healthy-no-exit", exits == [] and t.is_alive(), f"exits={exits}")
@@ -210,6 +245,9 @@ if mod is not None:
     check("watchdog-exits-on-time", 1.0 <= took < 2.0, f"took={took:.2f}s for a 1.0s window")
     time.sleep(1.0)
     check("watchdog-exactly-one-exit", len(exits) == 1 and not t.is_alive(), f"exits={exits}")
+    check("bare-launch-never-exits", bare.is_alive() and len(exits) == 1, f"exits={exits}")
+    check("bare-launch-logs-disarmed", sum("unhealthy-exit disarmed" in line for line in logged) == 1, f"{logged}")
+    del mod.print
     release_send.set()
 
 print(f"OK — {len(passed)} checks passed: {', '.join(passed)}")

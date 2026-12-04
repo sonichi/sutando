@@ -27,7 +27,7 @@ setup() {  # $1 = exit code the stub bridge returns; prints the fixture dir
 case "\${1:-}" in workspace) echo "$d/ws" ;; *) echo "$d/none.env" ;; esac
 EOS
   chmod +x "$d/scripts/sutando-config.sh"
-  printf 'import sys\nopen("%s/launches", "a").write("x\\n")\nsys.exit(%s)\n' "$d" "$1" > "$d/src/slack-bridge.py"
+  printf 'import os, sys\nopen("%s/launches", "a").write("x\\n")\nopen("%s/flag", "w").write(os.environ.get("SUTANDO_BRIDGE_SUPERVISED", "unset"))\nsys.exit(%s)\n' "$d" "$d" "$1" > "$d/src/slack-bridge.py"
   cp "$REPO/src/launchd/channel-bridge-wrapper.sh" "$d/src/launchd/"
   cp "$REPO/src/result_publish.py" "$REPO/src/result_labels.py" "$d/src/"
   printf '#!/bin/bash\nexit 0\n' > "$d/shims/osascript"
@@ -65,6 +65,7 @@ check "no generic 'exited' notice" "$(notices "$d" restarted)" 0
 check "the notice says messages may be missing" \
   "$(grep -l 'may not have arrived' "$d"/ws/results/proactive-slack-bridge-restarting-disconnected-*.txt | wc -l | tr -d ' ')" 1
 check "not held as an auth failure" "$(notices "$d" auth-failed)" 0
+check "the child is marked supervised" "$(cat "$d/flag")" 1
 # Published before the relaunch, so it must not claim the bridge already came back.
 check "the notice says a restart is underway" \
   "$(grep -l 'is restarting to reconnect' "$d"/ws/results/proactive-slack-bridge-restarting-disconnected-*.txt | wc -l | tr -d ' ')" 1
