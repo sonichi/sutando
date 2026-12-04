@@ -934,7 +934,7 @@ class RemoteUnitTest(Home, unittest.TestCase):
         self.mode("hang")
         r = self.remote()
         seen = []
-        r.accounts.post.side_effect = lambda room, built, edit="", below=False: seen.append(
+        r.accounts.post.side_effect = lambda room, built, edit="", below=False, **queued: seen.append(
             detached_login.read_json(r.dir / "meta.json").get("cards")) or (_ for _ in ()).throw(RuntimeError("stop"))
         with self.assertRaises(RuntimeError):
             r.tapped(dl.ADD, dict(self.OWNER, reply_to_event="$e"), "out")
@@ -1062,6 +1062,106 @@ class RemoteUnitTest(Home, unittest.TestCase):
         self.assertEqual(r.tick(), "")
 
 
+class EmailCodeTest(Home, unittest.TestCase):
+    """The code also emailed by the bridge (connector_cards `then`, stubbed here: nothing is sent): only a new
+    sign-in's first code card asks for it, and the result word the bridge leaves adds its line, or none."""
+
+    OWNER = dict(RemoteUnitTest.OWNER, task_id="t-1")
+
+    def remote(self):
+        self.logged = []
+        self.bridge = Path(self.tmp.name) / "bridge-state"
+        accounts = mock.Mock(name="accounts", publish=lambda path, body: None, quoted=lambda t: t,
+                             pending=lambda: {}, post=mock.Mock(return_value=True), using=lambda: "I'm using a.")
+        accounts.name, accounts.bridge_state = "Codex", str(self.bridge)
+        r = dl.Remote(accounts, self.state, Path(self.tmp.name), str(self.codex), self.env,
+                      lambda *a: self.logged.append(" ".join(map(str, a))), homes=lambda: [])
+        r.fresh = lambda sent: True
+        return r
+
+    def texts(self, r):
+        return [(c.kwargs.get("edit"), c.kwargs.get("below", False), c.args[1][1]["text"])
+                for c in r.accounts.post.call_args_list]
+
+    def add(self):
+        self.mode("hang")
+        r = self.remote()
+        self.assertEqual(r.tapped(dl.ADD, self.OWNER, "out"), "account-device-started")
+        self.addCleanup(r.stop)
+        return r
+
+    def leave(self, r, word):
+        """The bridge's result word for this sign-in's code card, as Poster.run_then leaves it."""
+        meta = detached_login.read_json(r.dir / "meta.json")
+        connector_cards._write_text(self.bridge.joinpath(*connector_cards.THEN_RESULTS) / connector_cards.queue_id(*dl.email_key(meta)), word)
+
+    def test_a_poll_with_no_sign_in_takes_no_lock(self):
+        r = self.remote()
+        self.assertEqual(r.email_line(), "")
+        self.assertFalse(r.dir.parent.joinpath(r.dir.name + ".lock").exists(), "an idle poll leaves no lock file")
+
+    def test_only_the_first_code_card_asks_the_bridge_and_names_no_recipient(self):
+        r = self.add()
+        meta = detached_login.read_json(r.dir / "meta.json")
+        first = r.accounts.post.call_args_list[0].kwargs
+        self.assertEqual(first["then"], {"action": connector_cards.EMAIL_ACTION, "code": CODE, "link": LINK,
+                                         "expires_at_ms": int((meta["at"] + dl.LOGIN_WAIT_S) * 1000),
+                                         "task_id": "t-1"})
+        self.assertEqual((first["key"], first["at_ns"]), dl.email_key(meta))
+        self.assertFalse({"to", "email", "recipient", "address"} & set(first["then"]))
+        self.assertEqual(r.tapped(dl.ADD, self.OWNER, "out"), "account-device-again")
+        again = r.accounts.post.call_args_list[-1].kwargs
+        self.assertEqual((again["then"], again["key"]), (None, ""), "a card shown again asks for nothing")
+
+    def test_each_result_puts_its_one_line_on_the_code_card_once(self):
+        for word, line in dl.EMAIL_LINES.items():
+            with self.subTest(word=word):
+                r = self.add()
+                self.assertEqual(r.email_line(), "", "no word yet: nothing")
+                self.leave(r, word)
+                self.assertEqual(r.tick(), "")
+                (_, first_below, first), (edit, below, text) = self.texts(r)
+                self.assertEqual((first_below, edit, below), (True, "$e", False), "the same card, in place")
+                self.assertNotIn(line, first)
+                self.assertTrue(text.endswith("\n\n" + line) and CODE in text, text)
+                self.assertEqual(r.email_line(), "", "added once")
+                self.assertEqual(len(self.texts(r)), 2)
+                self.assertEqual(r.tapped(dl.ADD, self.OWNER, "out"), "account-device-again")
+                self.assertIn(line, self.texts(r)[-1][2], "shown again with its line")
+                self.assertFalse(any(CODE in ln for ln in self.logged), self.logged)
+                r.stop()
+
+    def test_disabled_or_error_adds_nothing(self):
+        for word in ("disabled", "error"):
+            with self.subTest(word=word):
+                r = self.add()
+                self.leave(r, word)
+                self.assertEqual(r.email_line(), word)
+                self.assertEqual(len(self.texts(r)), 1, "the code card only, no line")
+                self.assertEqual(r.email_line(), "", "noted: not read again")
+                self.assertFalse(any(CODE in ln for ln in self.logged), self.logged)
+                r.stop()
+
+    def test_an_unknown_word_or_a_sign_in_that_moved_on_adds_nothing(self):
+        r = self.add()
+        self.leave(r, "sent " + CODE)
+        self.assertEqual(r.email_line(), "", "not a result word")
+        self.leave(r, "sent")
+        meta = detached_login.read_json(r.dir / "meta.json")
+        r.stop()
+        self.assertEqual(r.email_line(), "", "ended: that card no longer shows this code")
+        self.assertEqual(len([t for t in self.texts(r) if dl.EMAIL_LINES["sent"] in t[2]]), 0)
+        self.assertTrue(meta["id"])
+
+    def test_a_line_that_cannot_be_queued_is_logged_without_the_code(self):
+        r = self.add()
+        r.accounts.post.return_value = False
+        self.leave(r, "sent")
+        self.assertEqual(r.email_line(), "sent")
+        self.assertIn("sign-in code email: sent (card line not shown)", self.logged)
+        self.assertFalse(any(CODE in ln for ln in self.logged), self.logged)
+
+
 class CardInvariantTest(Home, unittest.TestCase):
     """Every card ever queued with a code stays in exactly one of {the running sign-in's live cards, the
     withdrawal journal} until a code-free edit of it is queued, whatever happens in between: random,
@@ -1081,7 +1181,7 @@ class CardInvariantTest(Home, unittest.TestCase):
         r.fresh = lambda sent: True
         return r
 
-    def post(self, room, built, edit="", below=False):
+    def post(self, room, built, edit="", below=False, **queued):
         if not self.ok:
             return False
         if CODE in json.dumps(built[1]):
