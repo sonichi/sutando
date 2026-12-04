@@ -2638,6 +2638,9 @@ def main() -> int:
         def do_GET(self):
             if self.path == "/ok":
                 self.send_response(200); self.end_headers(); self.wfile.write(b"OK"); return
+            if self.path in ("/short", "/full"):
+                self.send_response(200); self.send_header("Content-Length", "18000"); self.end_headers()
+                self.wfile.write(b"x" * (8192 if self.path == "/short" else 18000)); return
             self.send_response(302); self.send_header("Location", "/ok"); self.end_headers()
 
         def log_message(self, *a):
@@ -2651,6 +2654,19 @@ def main() -> int:
         check(False, "a fetch with no credentials does not follow a 302 either")
     except Exception:
         check(True, "a fetch with no credentials does not follow a 302 either")
+    # 6c-2. a body cut short of its Content-Length is a failed fetch, not a smaller file
+    try:
+        _cut = rtc._download_bytes(_base + "/short", {"User-Agent": "t"}, 100000)
+        check(False, f"a body shorter than its Content-Length raises (got {len(_cut)} bytes back)")
+    except ValueError as _e:
+        check("8192 of 18000" in str(_e), "a body shorter than its Content-Length raises")
+    check(len(rtc._download_bytes(_base + "/full", {"User-Agent": "t"}, 100000)) == 18000,
+          "a body as long as its Content-Length is returned whole")
+    try:
+        rtc._download_bytes(_base + "/full", {"User-Agent": "t"}, 100)
+        check(False, "an over-cap body still fails on the cap")
+    except ValueError as _e:
+        check("cap" in str(_e), "an over-cap body still fails on the cap")
     _srv.shutdown(); _srv.server_close()
     STATE["force_media_redirect"] = False
 
