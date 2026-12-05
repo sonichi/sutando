@@ -193,6 +193,13 @@ class Staleness(unittest.TestCase):
     def test_a_lane_whose_window_has_reset_is_dropped(self):
         self.assertEqual(qs.scoped_lanes(_record(reset=T0 + 30), now=T0 + 60), [])
 
+    def test_a_malformed_row_is_no_window(self):
+        rec = _record()
+        rec["usage_report"]["session"] = {"used_pct": "lots"}
+        self.assertIsNone(qs.report_window(rec, "session", now=T0))
+        rec["usage_report"]["weekly_scoped"] = ["junk", {"model": "", "used_pct": 3}]
+        self.assertEqual(qs.scoped_lanes(rec, now=T0), [])
+
     def test_a_report_from_the_future_or_unstamped_is_not_current(self):
         self.assertEqual(qs.scoped_lanes(_record(read_at=T0 + 3600), now=T0), [])
         rec = _record()
@@ -375,6 +382,17 @@ class Fetcher(unittest.TestCase):
                                         spawn=spawned.append))
         self.assertEqual(len(spawned), 1)
 
+    def test_spawn_detaches_and_the_cli_runs_one_fetch(self):
+        with mock.patch.object(ur.subprocess, "Popen") as popen:
+            ur._spawn(["x"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        out = io.StringIO()
+        with mock.patch.object(ur, "run_once", return_value="not_due") as run, redirect_stdout(out):
+            self.assertEqual(ur.main(["--config-dir", str(self.cd), "--workspace", str(self.ws),
+                                      "--claude", "/bin/claude-test"]), 0)
+        self.assertEqual(run.call_args.args[:3], (self.ws, str(self.cd), "/bin/claude-test"))
+        self.assertEqual(out.getvalue().strip(), "not_due")
+
     def test_fetch_runs_isolated_and_reads_the_stream(self):
         seen = {}
 
@@ -414,6 +432,21 @@ class StatusLineHook(unittest.TestCase):
             status = {"rate_limits": {"seven_day": {"used_percentage": 5, "resets_at": T0}}}
             self.assertEqual(self._main(status, Path(d)), [(Path(d), "/cfg-test")])
             self.assertEqual(self._main({"model": {"id": "x"}}, Path(d)), [])
+
+    def test_a_failing_fetch_check_never_costs_the_render(self):
+        import statusline_config as cfg
+        mod = _load("statusline_record_usage_fail", SCRIPTS / "statusline-record.py")
+        buf = io.BytesIO()
+        out = io.TextIOWrapper(buf, write_through=True)
+        status = {"rate_limits": {"seven_day": {"used_percentage": 5, "resets_at": T0}}}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cfg, "workspace", return_value=Path(d)), \
+                mock.patch.object(cfg, "passthrough_command", return_value=None), \
+                mock.patch.object(ur, "maybe_spawn", side_effect=RuntimeError("boom")), \
+                mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(status).encode()))), \
+                mock.patch.object(sys, "stdout", out):
+            mod.main()
+        self.assertIn("7d 5%", buf.getvalue().decode())
 
     def test_the_short_line_shows_a_recorded_lane(self):
         mod = _load("statusline_record_short", SCRIPTS / "statusline-record.py")
