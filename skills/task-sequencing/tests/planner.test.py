@@ -47,6 +47,12 @@ class FrontierTests(unittest.TestCase):
         self.assertEqual(planner.plan_sequence(self.plan, {
             "fetch": "completed", "lint": "completed", "build": "completed"})["ready"], ["test"])
 
+    def test_waiting_for_omits_completed_prerequisites(self):
+        result = planner.plan_sequence(self.plan, {"fetch": "completed", "build": "completed"})
+        self.assertEqual(result["blocked"], [
+            {"id": "test", "waiting_for": ["lint"], "blocked_by": []},
+        ])
+
     def test_failed_and_cancelled_dependencies_block_transitively(self):
         result = planner.plan_sequence(self.plan, {"fetch": "failed", "lint": "cancelled"})
         self.assertEqual(result["ready"], [])
@@ -69,6 +75,12 @@ class FrontierTests(unittest.TestCase):
         result = planner.plan_sequence(p, {"root": "completed"})
         self.assertEqual(result["ready"], ["child", "other"])
         self.assertEqual(result["waves"], [["other", "root"], ["child"]])
+
+    def test_later_waves_follow_declaration_order(self):
+        p = plan("fetch", "lint", {"id": "report", "depends_on": ["lint"]},
+                 {"id": "build", "depends_on": ["fetch"]})
+        result = planner.plan_sequence(p)
+        self.assertEqual(result["waves"], [["fetch", "lint"], ["report", "build"]])
 
     def test_diamond_has_no_duplicate_readiness_or_terminal_blockers(self):
         p = plan("a", {"id": "b", "depends_on": ["a"]},
@@ -245,6 +257,22 @@ class CliTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(self.call_main(
                     [str(self.plan_file), "--outcomes", str(self.outcomes)])[:2], (2, ""))
+
+    def test_invalid_outcome_id_gets_a_single_line_diagnostic(self):
+        self.outcomes.write_text(json.dumps({"first\nsecond": "pending"}))
+        result = self.run_cli(self.plan_file, "--outcomes", self.outcomes)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertEqual(result.stderr.splitlines(), [
+            "task-sequencing: outcomes key must be a plain identifier of 1 to 128 characters",
+        ])
+
+    def test_duplicate_json_field_is_escaped_in_diagnostic(self):
+        self.outcomes.write_text(r'{"first\nsecond":"pending","first\nsecond":"failed"}')
+        result = self.run_cli(self.plan_file, "--outcomes", self.outcomes)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertEqual(result.stderr.splitlines(), [
+            r"task-sequencing: duplicate JSON field: 'first\nsecond'",
+        ])
 
     def test_actual_cli_replans_from_pending_through_completion(self):
         first = self.run_cli(self.plan_file)

@@ -91,6 +91,7 @@ def plan_sequence(plan, outcomes=_UNSET):
         raise ValueError("outcomes must be an object mapping task ids to states")
     states = dict.fromkeys(dependencies, "pending")
     for task_id, state in outcomes.items():
+        _id(task_id, "outcomes key")
         if task_id not in dependencies:
             raise ValueError(f"outcomes names an unknown task: {task_id}")
         if type(state) is not str or state not in STATES:

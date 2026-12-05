@@ -17,7 +17,7 @@ def _pairs(pairs):
     value = {}
     for key, item in pairs:
         if key in value:
-            raise ValueError(f"duplicate JSON field: {key}")
+            raise ValueError(f"duplicate JSON field: {key!a}")
         value[key] = item
     return value
 
