@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as td:
     leak = guard.TeamResultVerdict(guard.VERDICT_LEAK, guard.TEAM_LEAK_RESULT, "possible leak")
     verdict = guard.materialize_withheld_verdict(
         leak, "sensitive candidate", bridge._STATE, "task-one", context,
-        "@agent:ag2.space", now=1000)
+        "@agent:ag2.space", now=1000, owner="@owner:ag2.space")
     path = guard.withheld_review_path(bridge._STATE, "task-one")
     check(verdict.body == "[no-send]", "shared-room delivery must be suppressed")
     check(bridge._route_withheld_review(path), "review DM should route")
@@ -196,7 +196,7 @@ with tempfile.TemporaryDirectory() as td:
 
     guard.materialize_withheld_verdict(
         leak, "missing origin candidate", bridge._STATE, "task-no-origin", {},
-        "@agent:ag2.space", now=1000.5)
+        "@agent:ag2.space", now=1000.5, owner="@owner:ag2.space")
     failed_path = guard.withheld_review_path(bridge._STATE, "task-no-origin")
     bridge._route_withheld_review(failed_path)
     failed_record = json.loads(failed_path.read_text())
@@ -220,7 +220,7 @@ with tempfile.TemporaryDirectory() as td:
 
     guard.materialize_withheld_verdict(
         leak, "actually sensitive", bridge._STATE, "task-two", context,
-        "@agent:ag2.space", now=1001)
+        "@agent:ag2.space", now=1001, owner="@owner:ag2.space")
     yes_path = guard.withheld_review_path(bridge._STATE, "task-two")
     bridge._route_withheld_review(yes_path)
     yes_record = json.loads(yes_path.read_text())
@@ -243,7 +243,7 @@ with tempfile.TemporaryDirectory() as td:
 
     guard.materialize_withheld_verdict(
         leak, "card retry candidate", bridge._STATE, "task-card-retry", context,
-        "@agent:ag2.space", now=1002)
+        "@agent:ag2.space", now=1002, owner="@owner:ag2.space")
     retry_path = guard.withheld_review_path(bridge._STATE, "task-card-retry")
     bridge._route_withheld_review(retry_path)
     retry_record = json.loads(retry_path.read_text())
@@ -280,7 +280,7 @@ with tempfile.TemporaryDirectory() as td:
         "A marker shown in code stays: `[file: /tmp/example.png]`")
     guard.materialize_withheld_verdict(
         leak, marked_body, bridge._STATE, "task-markers", context,
-        "@agent:ag2.space", now=1003)
+        "@agent:ag2.space", now=1003, owner="@owner:ag2.space")
     marked_path = guard.withheld_review_path(bridge._STATE, "task-markers")
     bridge._route_withheld_review(marked_path)
     marked_record = json.loads(marked_path.read_text())
