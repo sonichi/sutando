@@ -691,6 +691,25 @@ enabled identity whose token cannot be read (`no_token`, exit 1), answers every 
 refusal rather than mint as the core. A Codex worker's proxy inherits no environment, so it does
 not yet take this path.
 
+A seat with no desktop proxy can be given the same reach, one worker at a time. When the worker-pool
+manifest's `WORKER_POOL_OWN_MCP_WORKERS` (comma-separated worker ids; empty by default, so off; set it
+in the host's `.env` to survive an update) lists the worker, the Claude worker launcher runs
+`scripts/connections.py worker-mcp-config --worker <id>` (`connections.worker_mcp_config`) once the
+seat's Claude folder is final, and starts the session with `--mcp-config` naming the file it wrote:
+`<workspace>/state/worker-mcp/<id>.json`, 0600, one `ag2-space` HTTP server at the MCP endpoint of
+the worker's server (its DotSpace, read from config) whose `headersHelper` is `scripts/connections.py
+worker-mcp-headers --worker <id> --server <server>` (`connections.worker_mcp_headers`). At each
+connect that helper reads the worker's own token from the vault (`worker_mcp_credential`, pinned to
+that server), runs the relay's discovery and mint with it and prints only the short-lived
+`Authorization` header; the file holds no secret. Nothing is written, any earlier file is removed,
+and the session starts with no `ag2-space` server of this kind when: the seat's Claude config
+registers the desktop's `s-space` proxy (that path is used instead, unchanged), already registers an
+`ag2-space` server in user or local scope (kept; its identity is whatever it was registered with),
+cannot be read, the worker has no serving identity on the primary connection's server
+(`no_identity`), or that server registers no MCP endpoint. The helper refuses (exit 1) for a worker
+with no token of its own and never uses the core's credential. A worker not listed is launched
+exactly as before. A Codex worker does not take this path yet.
+
 A seat's Claude config can also hold an MCP entry that connects straight to a server (`url`, no
 proxy). When that server has moved, the entry is refused on every connect, and the move re-points
 only the proxy's descriptor. `scripts/connections.py moved-mcp-servers`

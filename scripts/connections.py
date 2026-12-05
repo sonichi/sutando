@@ -64,6 +64,16 @@
                                (stdout only; exit 1 refused; the core's token never)
   worker-mcp-credential-argv --worker ID --repo DIR [--python PY]
                                the JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL
+  worker-mcp-config --worker ID --repo DIR [--python PY] [--claude-config FILE]
+                               write the worker's own 0600 --mcp-config file (an ag2-space HTTP entry
+                               whose headers helper mints as the worker's agent; no secret) and print
+                               its path; nothing printed, any old file removed, and the reason on
+                               stderr when the seat has the desktop proxy, already registers ag2-space,
+                               or the worker has no identity of its own (exit 0 either way)
+  worker-mcp-headers --worker ID --server NAME
+                               the headers helper: {"Authorization": "Bearer <short-lived token>"}
+                               minted as the worker's own agent (stdout only; exit 1 refused, never
+                               the core's credential)
   moved-mcp-servers [--mcp-config PATH]
                                one line per Claude Code MCP entry that connects straight to a server
                                that moved, naming the entry, the successor and the remove command
@@ -390,6 +400,32 @@ def cmd_worker_mcp_credential_argv(args) -> int:
     return 0
 
 
+def cmd_worker_mcp_config(args) -> int:
+    out = connections.worker_mcp_config(args.worker, args.repo, args.python, args.workspace,
+                                        claude_config=args.claude_config)
+    if out["path"]:
+        print(out["path"])
+    else:
+        print(f"worker-mcp-config: none written, {out['reason']}", file=sys.stderr)
+    return 0
+
+
+def cmd_worker_mcp_headers(args) -> int:
+    """The only output is the header line, to stdout; a refusal names its reason on stderr, never a secret."""
+    os.environ.setdefault("SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER", "1")
+    try:
+        headers = connections.worker_mcp_headers(args.worker, args.server, workspace=args.workspace)
+    except connections.NoWorkerCredential as e:
+        print(f"worker-mcp-headers: refused, {e.reason}: {e.detail}", file=sys.stderr)
+        return 1
+    except Exception as e:  # noqa: BLE001 - only the mint's own errors are redacted, so only they are quoted
+        why = str(e) if type(e).__name__ == "McpAuthError" else type(e).__name__
+        print(f"worker-mcp-headers: failed, {why}", file=sys.stderr)
+        return 1
+    print(json.dumps(headers))
+    return 0
+
+
 def cmd_moved_mcp_servers(args) -> int:
     """One line per Claude Code MCP entry on a server that moved; the config is only read."""
     for e in connections.moved_mcp_servers(args.mcp_config):
@@ -487,6 +523,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
     s.add_argument("--server", default="", help="pin the identity the seat's proxy mints with to this server")
     s.set_defaults(fn=cmd_worker_mcp_credential_argv)
+    s = sub.add_parser("worker-mcp-config"); s.add_argument("--worker", required=True)
+    s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
+    s.add_argument("--claude-config", type=Path, default=None,
+                   help="the seat's Claude config file (default: $CLAUDE_CONFIG_DIR/.claude.json)")
+    s.set_defaults(fn=cmd_worker_mcp_config)
+    s = sub.add_parser("worker-mcp-headers"); s.add_argument("--worker", required=True)
+    s.add_argument("--server", required=True); s.set_defaults(fn=cmd_worker_mcp_headers)
     s = sub.add_parser("lane-mcp-credential"); s.add_argument("--lane", required=True)
     s.set_defaults(fn=cmd_lane_mcp_credential)
     s = sub.add_parser("moved-mcp-servers")

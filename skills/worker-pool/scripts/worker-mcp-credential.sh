@@ -20,3 +20,24 @@ worker_mcp_moved_servers() {
     | while IFS= read -r line; do [ -z "$line" ] || echo "  ⚠ $line" >&2; done
   return 0
 }
+
+# worker_mcp_config REPO PYTHON WORKER [WORKSPACE] [CLAUDE_CONFIG_DIR] prints the worker's own --mcp-config file, or
+# nothing: only for a worker listed in WORKER_POOL_OWN_MCP_WORKERS, and never one that would act as the core.
+worker_mcp_config() {
+  local repo="$1" py="$2" worker="$3" ws="${4:-}" ccd="${5:-}" on err out
+  [ -n "$py" ] && [ -n "$worker" ] || return 0
+  on="$("$py" -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1] + "/src"); import skill_config
+print(skill_config.config_value("WORKER_POOL_OWN_MCP_WORKERS",
+                                pathlib.Path(sys.argv[1]) / "skills/worker-pool/manifest.json"))' "$repo" 2>/dev/null)" || return 0
+  case ",$(printf '%s' "$on" | tr ' ' ',')," in *",$worker,"*) ;; *) return 0 ;; esac
+  err="$(mktemp)"
+  out="$("$py" "$repo/scripts/connections.py" ${ws:+--workspace "$ws"} worker-mcp-config --worker "$worker" \
+    --repo "$repo" --python "$py" ${ccd:+--claude-config "$ccd/.claude.json"} 2>"$err")" || out=""
+  if [ -n "$out" ] && [ -f "$out" ]; then
+    printf '%s\n' "$out"
+  else
+    echo "  ⚠ no ag2-space MCP server of this worker's own ($(head -n 1 "$err")); it is never given the core's" >&2
+  fi
+  rm -f "$err"
+  return 0
+}

@@ -3003,6 +3003,105 @@ def mcp_worker_credential_argv(worker: str, repo: Path, python: str = "",
         (["--server", server] if server else [])
 
 
+# ag2_sparrow.mcp_auth.SERVER_NAME and the desktop proxy's registration name; a test pins both.
+WORKER_MCP_SERVER_NAME = "ag2-space"
+DESKTOP_MCP_SERVER_NAME = "s-space"
+WORKER_MCP_CONFIG_REASONS = ("desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint")
+
+
+def worker_mcp_config_path(worker: str, workspace: Optional[Path] = None) -> Path:
+    """Where `worker_mcp_config` writes a worker seat's `--mcp-config` file."""
+    return _workspace(workspace) / "state" / "worker-mcp" / f"{worker}.json"
+
+
+def _seat_mcp_names(claude_config: Path) -> set:
+    """Every MCP server name the seat's Claude config registers, user and local scope; ValueError when the
+    file exists but cannot be read, since a server it holds could then not be ruled out."""
+    try:
+        data = json.loads(Path(claude_config).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as e:
+        raise ValueError(str(e)) from None
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    projects = data.get("projects")
+    tables = [data.get("mcpServers")] + ([p.get("mcpServers") for p in projects.values() if isinstance(p, dict)]
+                                         if isinstance(projects, dict) else [])
+    return {str(k) for t in tables if isinstance(t, dict) for k in t}
+
+
+def worker_mcp_headers_command(worker: str, server: str, repo: Path, python: str = "",
+                               workspace: Optional[Path] = None) -> str:
+    """The `headersHelper` line of a worker's `ag2-space` entry: `worker-mcp-headers`, run at each connect."""
+    import shlex
+    argv = [python or "python3", str(Path(repo) / "scripts" / "connections.py"), "--workspace",
+            str(_workspace(workspace)), "worker-mcp-headers", "--worker", worker, "--server", server]
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+def worker_mcp_config(worker: str, repo: Path, python: str = "", workspace: Optional[Path] = None,
+                      claude_config: Optional[Path] = None, space_of=None) -> dict:
+    """Write `worker`'s own `--mcp-config` file (0600): one `ag2-space` HTTP server whose headers helper mints
+    from the worker's own identity at connect. No secret is in it. `{path, server, agent_id}` when written;
+    `{path: "", reason}` (WORKER_MCP_CONFIG_REASONS) when not, and any earlier file is removed:
+    the seat has the desktop proxy or already registers `ag2-space`, its config cannot be read, the worker
+    has no serving identity on the primary's server (it then gets no server, never the core's), or that
+    server registers no MCP endpoint."""
+    if not worker or not WORKER_RE.match(worker):
+        raise NoWorkerCredential("no_worker", "this session names no pool worker")
+    out = worker_mcp_config_path(worker, workspace)
+
+    def skip(reason: str) -> dict:
+        with contextlib.suppress(FileNotFoundError):
+            out.unlink()
+        return {"path": "", "reason": reason}
+
+    try:
+        names = _seat_mcp_names(claude_config or claude_config_file())
+    except ValueError:
+        return skip("config_unreadable")
+    if DESKTOP_MCP_SERVER_NAME in names:
+        return skip("desktop_proxy")
+    if WORKER_MCP_SERVER_NAME in names:
+        return skip("name_taken")
+    row = worker_home_identity(worker, workspace)
+    if row is None:
+        return skip("no_identity")
+    mxid = str(row.get("agent_mxid") or "").strip()
+    server = server_of_mxid(mxid) or str(row["server"]).lower()
+    mcp_url = str(getattr(_space(server, space_of), "mcp_url", "") or "")
+    if urllib.parse.urlsplit(mcp_url).scheme != "https":
+        return skip("no_endpoint")
+    entry = {"type": "http", "url": mcp_url,
+             "headersHelper": worker_mcp_headers_command(worker, server, repo, python, workspace)}
+    _atomic_text(out, json.dumps({"mcpServers": {WORKER_MCP_SERVER_NAME: entry}}, indent=2) + "\n")
+    return {"path": str(out), "server": server, "agent_id": mxid if _STRICT_MXID_RE.fullmatch(mxid) else None}
+
+
+def _mcp_auth():
+    """ag2_sparrow.mcp_auth from this checkout's package, for its discovery and mint."""
+    pkg = str(Path(__file__).resolve().parent.parent / "packages" / "ag2-sparrow")  # lint-workspace-resolution: allow-repo-root — locates the CODE package
+    if pkg not in sys.path:
+        sys.path.append(pkg)
+    from ag2_sparrow import mcp_auth
+    return mcp_auth
+
+
+def worker_mcp_headers(worker: str, server: str, *, workspace: Optional[Path] = None,
+                       environ: Optional[Mapping[str, str]] = None, vault=None, mcp_auth=None) -> dict:
+    """`{"Authorization": "Bearer <short-lived MCP token>"}` minted as `worker`'s own agent on `server`: its
+    vault token goes to its relay's discovery and mint, in memory only. NoWorkerCredential when the worker
+    does not act as its own agent there; the core's credential is never used."""
+    cred = worker_mcp_credential(worker, workspace=workspace, environ=environ, vault=vault, server=server)
+    if cred.get("acts_as") != "worker":
+        raise NoWorkerCredential("no_token", f"worker {worker} has no serving identity of its own on {server}"
+                                 f" ({cred.get('reason')})")
+    auth = mcp_auth or _mcp_auth()
+    mint_url, _mcp_url = auth.discover(cred["relay"], cred["bearer"])
+    return {"Authorization": f"Bearer {auth.mint(mint_url, cred['bearer'])}"}
+
+
 def worker_lane_named(name: str, workspace: Optional[Path] = None) -> bool:
     """Whether `name` is a pool worker's own lane, by its instance or its channel dir. Such a lane
     has no channel env file: its token lives in the vault alone (`connection_credential` reads it)."""

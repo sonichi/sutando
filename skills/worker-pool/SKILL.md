@@ -196,7 +196,10 @@ argv of `scripts/connections.py worker-mcp-credential`, which hands the desktop'
 token in memory, or tells it `acts_as: core` for a worker with no enabled identity; with no resolver the proxy
 refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`
-naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat.
+naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat. A Claude seat with no desktop proxy gets an `ag2-space` server of its own only when the
+manifest's `WORKER_POOL_OWN_MCP_WORKERS` lists the worker (off by default): a 0600 `--mcp-config` file whose
+headers helper mints as the worker's own agent at each connect, and none for a worker with no identity of its
+own (`docs/connections.md`, "In a pool worker's session").
 
 ```bash
 python3 skills/worker-pool/scripts/pool_identity.py add <worker> --repo . --logs-dir "$(bash scripts/sutando-config.sh workspace)/logs"
