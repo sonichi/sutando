@@ -70,11 +70,11 @@
                                its path; nothing printed, any old file removed, and the reason on
                                stderr when the seat has the desktop proxy, already registers ag2-space,
                                or the worker has no identity of its own (exit 0 either way)
-  worker-mcp-headers --worker ID --server NAME
+  worker-mcp-headers --worker ID --server NAME --endpoint URL
                                the headers helper: {"Authorization": "Bearer <short-lived token>"}
-                               minted as the worker's own agent, only for the endpoint its config file
-                               names (stdout only; exit 1 refused on any endpoint disagreement, never
-                               the core's credential)
+                               minted as the worker's own agent, only when discovery names URL, the
+                               endpoint the session loaded (stdout only; exit 1 refused without URL or
+                               on any disagreement, never the core's credential)
   moved-mcp-servers [--mcp-config PATH]
                                one line per Claude Code MCP entry that connects straight to a server
                                that moved, naming the entry, the successor and the remove command
@@ -416,7 +416,7 @@ def cmd_worker_mcp_headers(args) -> int:
     """The only output is the header line, to stdout; a refusal names its reason on stderr, never a secret."""
     os.environ.setdefault("SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER", "1")
     try:
-        headers = connections.worker_mcp_headers(args.worker, args.server, workspace=args.workspace)
+        headers = connections.worker_mcp_headers(args.worker, args.server, args.endpoint, workspace=args.workspace)
     except (connections.NoWorkerCredential, connections.WorkerMcpEndpointRefused) as e:
         print(f"worker-mcp-headers: refused, {e.reason}: {e.detail}", file=sys.stderr)
         return 1
@@ -531,7 +531,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the seat's Claude config file (default: $CLAUDE_CONFIG_DIR/.claude.json)")
     s.set_defaults(fn=cmd_worker_mcp_config)
     s = sub.add_parser("worker-mcp-headers"); s.add_argument("--worker", required=True)
-    s.add_argument("--server", required=True); s.set_defaults(fn=cmd_worker_mcp_headers)
+    s.add_argument("--server", required=True)
+    s.add_argument("--endpoint", default="", help="the MCP url the session loaded; without it nothing is minted")
+    s.set_defaults(fn=cmd_worker_mcp_headers)
     s = sub.add_parser("lane-mcp-credential"); s.add_argument("--lane", required=True)
     s.set_defaults(fn=cmd_lane_mcp_credential)
     s = sub.add_parser("moved-mcp-servers")

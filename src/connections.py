@@ -3025,13 +3025,13 @@ class WorkerMcpEndpointRefused(ConnectionsError):
         self.reason, self.detail = reason, detail
 
 
-WORKER_MCP_ENDPOINT_REASONS = ("config_unreadable", "endpoint_not_https", "discovery_failed", "endpoint_mismatch")
+WORKER_MCP_ENDPOINT_REASONS = ("endpoint_missing", "endpoint_not_https", "discovery_failed", "endpoint_mismatch")
 
 
 def mcp_endpoint_key(url: str) -> Optional[tuple]:
     """(host, port, path) of an https MCP endpoint, for an exact comparison: the host lower-cased, the default
-    port 443 made explicit, one trailing slash dropped. None for anything else (another scheme, no host, a
-    query, a fragment or credentials in it, a bad port)."""
+    port 443 made explicit, an empty path read as "/"; the path otherwise exact, a trailing slash included.
+    None for anything else (another scheme, no host, a query, a fragment or credentials in it, a bad port)."""
     try:
         u = urllib.parse.urlsplit(str(url or ""))
         port = u.port or 443
@@ -3039,8 +3039,7 @@ def mcp_endpoint_key(url: str) -> Optional[tuple]:
         return None
     if u.scheme != "https" or not u.hostname or u.query or u.fragment or u.username or u.password:
         return None
-    path = u.path[:-1] if u.path.endswith("/") and len(u.path) > 1 else (u.path or "/")
-    return u.hostname.lower(), port, path
+    return u.hostname.lower(), port, u.path or "/"
 
 
 def worker_mcp_config_path(worker: str, workspace: Optional[Path] = None) -> Path:
@@ -3065,12 +3064,14 @@ def _seat_mcp_names(claude_config: Path) -> set:
     return {str(k) for t in tables if isinstance(t, dict) for k in t}
 
 
-def worker_mcp_headers_command(worker: str, server: str, repo: Path, python: str = "",
+def worker_mcp_headers_command(worker: str, server: str, endpoint: str, repo: Path, python: str = "",
                                workspace: Optional[Path] = None) -> str:
-    """The `headersHelper` line of a worker's `ag2-space` entry: `worker-mcp-headers`, run at each connect."""
+    """The `headersHelper` line of a worker's `ag2-space` entry: `worker-mcp-headers`, run at each connect,
+    carrying the entry's own `url` as `--endpoint`, so a session's helper is bound to the URL it loaded."""
     import shlex
     argv = [python or "python3", str(Path(repo) / "scripts" / "connections.py"), "--workspace",
-            str(_workspace(workspace)), "worker-mcp-headers", "--worker", worker, "--server", server]
+            str(_workspace(workspace)), "worker-mcp-headers", "--worker", worker, "--server", server,
+            "--endpoint", endpoint]
     return " ".join(shlex.quote(a) for a in argv)
 
 
@@ -3108,7 +3109,7 @@ def worker_mcp_config(worker: str, repo: Path, python: str = "", workspace: Opti
     if mcp_endpoint_key(mcp_url) is None:
         return skip("no_endpoint")
     entry = {"type": "http", "url": mcp_url,
-             "headersHelper": worker_mcp_headers_command(worker, server, repo, python, workspace)}
+             "headersHelper": worker_mcp_headers_command(worker, server, mcp_url, repo, python, workspace)}
     _atomic_text(out, json.dumps({"mcpServers": {WORKER_MCP_SERVER_NAME: entry}}, indent=2) + "\n")
     return {"path": str(out), "server": server, "agent_id": mxid if _STRICT_MXID_RE.fullmatch(mxid) else None}
 
@@ -3122,25 +3123,23 @@ def _mcp_auth():
     return mcp_auth
 
 
-def worker_mcp_headers(worker: str, server: str, *, workspace: Optional[Path] = None,
+def worker_mcp_headers(worker: str, server: str, endpoint: str = "", *, workspace: Optional[Path] = None,
                        environ: Optional[Mapping[str, str]] = None, vault=None, mcp_auth=None) -> dict:
     """`{"Authorization": "Bearer <short-lived MCP token>"}` minted as `worker`'s own agent on `server`: its
     vault token goes to its relay's discovery and mint, in memory only. NoWorkerCredential when the worker
     does not act as its own agent there; the core's credential is never used. The environment is no token
     source here unless `environ` is given: a variable named after the worker's token ref is never read.
-    The token is minted only for the endpoint the worker's config file names (`mcp_endpoint_key`, exact):
-    WorkerMcpEndpointRefused, with nothing minted, when that file cannot be read, either endpoint is not
-    https, discovery fails, or discovery names another endpoint (the config must then be rewritten)."""
+    The token is minted only for `endpoint`, the URL the calling session's entry was written with and that its
+    helper command carries (`mcp_endpoint_key`, exact), never a file read now: WorkerMcpEndpointRefused, with
+    nothing minted, when it is missing, either endpoint is not https, discovery fails, or discovery names
+    another endpoint (the worker must then be relaunched, which writes a new entry)."""
     def refuse(reason: str, detail: str):
         raise WorkerMcpEndpointRefused(reason, f"worker {worker}: {detail}; no token minted")
 
-    try:
-        cfg = json.loads(worker_mcp_config_path(worker, workspace).read_text(encoding="utf-8"))
-        pinned = str(cfg["mcpServers"][WORKER_MCP_SERVER_NAME]["url"])
-    except (OSError, ValueError, KeyError, TypeError):
-        refuse("config_unreadable", "its MCP config file names no ag2-space endpoint")
-    if mcp_endpoint_key(pinned) is None:
-        refuse("endpoint_not_https", "its MCP config names an endpoint that is not plain https")
+    if not endpoint:
+        refuse("endpoint_missing", "the helper was given no --endpoint to bind to")
+    if mcp_endpoint_key(endpoint) is None:
+        refuse("endpoint_not_https", "its --endpoint is not plain https")
     cred = worker_mcp_credential(worker, workspace=workspace, environ={} if environ is None else environ,
                                  vault=vault, server=server)
     if cred.get("acts_as") != "worker":
@@ -3153,9 +3152,9 @@ def worker_mcp_headers(worker: str, server: str, *, workspace: Optional[Path] = 
         refuse("discovery_failed", str(e) if type(e).__name__ == "McpAuthError" else type(e).__name__)
     if mcp_endpoint_key(discovered) is None:
         refuse("endpoint_not_https", "discovery named an endpoint that is not plain https")
-    if mcp_endpoint_key(discovered) != mcp_endpoint_key(pinned):
-        refuse("endpoint_mismatch", "discovery names another MCP endpoint than its config; relaunch the worker "
-               "to rewrite the config")
+    if mcp_endpoint_key(discovered) != mcp_endpoint_key(endpoint):
+        refuse("endpoint_mismatch", "discovery names another MCP endpoint than the one this session loaded; "
+               "relaunch the worker")
     return {"Authorization": f"Bearer {auth.mint(mint_url, cred['bearer'])}"}
 
 

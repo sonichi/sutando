@@ -698,17 +698,18 @@ in the host's `.env` to survive an update) lists the worker, the Claude worker l
 seat's Claude folder is final, and starts the session with `--mcp-config` naming the file it wrote:
 `<workspace>/state/worker-mcp/<id>.json`, 0600, one `ag2-space` HTTP server at the MCP endpoint of
 the worker's server (its DotSpace, read from config) whose `headersHelper` is `scripts/connections.py
-worker-mcp-headers --worker <id> --server <server>` (`connections.worker_mcp_headers`). At each
-connect that helper reads the worker's own token from the vault (`worker_mcp_credential`, pinned to
-that server), runs the relay's discovery and mint with it and prints only the short-lived
-`Authorization` header; the file holds no secret. The token is minted only for the endpoint the file
-names: the helper reads the file's `url` first, and mints only when the MCP endpoint discovery
-returns for the worker's credential is the same one (`connections.mcp_endpoint_key`: https only, no
-query, fragment or credentials; the host compared case-insensitively, port 443 made explicit, one
-trailing slash ignored; everything else exact). Discovery follows no redirect. Otherwise it prints
-nothing and exits 1 with the reason (`config_unreadable`, `endpoint_not_https`, `discovery_failed`,
-`endpoint_mismatch`); a mismatch is fixed by relaunching the worker, which rewrites the file. No
-other credential is tried. Nothing is written, any earlier file is removed,
+worker-mcp-headers --worker <id> --server <server> --endpoint <that url>`
+(`connections.worker_mcp_headers`). The helper command carries the very URL its entry names, so a
+session's helper is bound to the endpoint that session loaded; a later launch that rewrites the file
+does not move it. At each connect the helper reads the worker's own token from the vault
+(`worker_mcp_credential`, pinned to that server), runs the relay's discovery with it, and mints and
+prints only the short-lived `Authorization` header when the MCP endpoint discovery returns is
+`--endpoint` (`connections.mcp_endpoint_key`: https only, with no query, fragment or credentials;
+the host compared case-insensitively, port 443 made explicit, an empty path read as `/`; the path
+otherwise exact, a trailing slash included). Discovery follows no redirect. Otherwise it prints
+nothing and exits 1 with the reason (`endpoint_missing`, `endpoint_not_https`, `discovery_failed`,
+`endpoint_mismatch`), and no other credential is tried; a mismatch is fixed by relaunching the
+worker. The file holds no secret. Nothing is written, any earlier file is removed,
 and the session starts with no `ag2-space` server of this kind when: the seat's Claude config
 registers the desktop's `s-space` proxy (that path is used instead, unchanged), already registers an
 `ag2-space` server in user or local scope (kept; its identity is whatever it was registered with),
