@@ -185,7 +185,7 @@ class TheCli(Base):
         r = self.cli("--worker", OTHER_W)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("refused, no_identity", r.stderr)
-        self.assertIn("gets no s.space session", r.stderr)
+        self.assertIn("gets no s-space MCP session", r.stderr)
         self.assertNotIn(CORE_SECRET, r.stderr)
 
     def test_with_the_opt_in_a_worker_with_no_identity_gets_acts_as_core_and_no_secret_on_stdout(self):

@@ -2995,7 +2995,7 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
             except (SchemaError, OSError):
                 reason = "record_unreadable"
         raise NoWorkerCredential(reason, f"worker {worker}: {WORKER_NO_IDENTITY_DETAIL[reason]}; its seat gets no "
-                                 "s.space session")
+                                 "s-space MCP session")
     try:
         gateway_url, token = connection_credential(row, environ, vault=vault)
     except NoConnectionForRoom as e:
