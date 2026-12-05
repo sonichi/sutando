@@ -69,6 +69,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'event_type',
 	'agent_trigger_id',
 	'playbook',
+	'onboarding',
 	'edit_of',
 	'edit_ts',
 	'voice_room_id',
