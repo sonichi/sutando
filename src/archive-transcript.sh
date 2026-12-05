@@ -47,26 +47,51 @@ SID="$(session_of "$TRANSCRIPT")"
 [ -n "$SID" ] || SID="$(basename "$TRANSCRIPT" .jsonl)"
 case "$SID" in *[!A-Za-z0-9._-]*) SID="" ;; esac
 
-STAMP="$(date +%Y-%m-%dT%H-%M-%S)"
-OUT="$DIR/$STAMP${SID:+_$SID}.jsonl"
-TMP="$DIR/.$STAMP.$$.tmp"
-if ! { cp "$TRANSCRIPT" "$TMP" && mv -f "$TMP" "$OUT"; }; then
-  rm -f "$TMP"
-  exit 6
+# True when file $2 begins with every byte of file $1.
+contains_prefix() {
+  local n m
+  n="$(wc -c < "$1" | tr -d ' ')"; m="$(wc -c < "$2" | tr -d ' ')"
+  [ -n "$n" ] && [ -n "$m" ] && [ "$m" -ge "$n" ] && head -c "$n" "$2" | cmp -s - "$1"
+}
+
+# One archiver per session at a time; without the lock, write but delete nothing.
+LOCK=""
+if [ -n "$SID" ]; then
+  L="$DIR/.archive-lock-$SID"
+  for _ in $(seq 1 150); do
+    if mkdir "$L" 2>/dev/null; then LOCK="$L"; break; fi
+    [ -n "$(find "$L" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$L" 2>/dev/null
+    sleep 0.2
+  done
+  [ -n "$LOCK" ] && trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 fi
+
+STAMP="$(date +%Y-%m-%dT%H-%M-%S)"
+TMP="$DIR/.$STAMP.$$.tmp"
+cp "$TRANSCRIPT" "$TMP" || { rm -f "$TMP"; exit 6; }
+OUT="$DIR/$STAMP${SID:+_$SID}.jsonl"
+i=1
+while [ -e "$OUT" ] && ! { [ -n "$LOCK" ] && contains_prefix "$OUT" "$TMP"; }; do
+  OUT="$DIR/$STAMP-$i${SID:+_$SID}.jsonl"; i=$((i+1))
+done
+mv -f "$TMP" "$OUT" || { rm -f "$TMP"; exit 6; }
 echo "archive-transcript: $TRANSCRIPT -> $OUT"
 
-# Transcripts are append-only, so the new copy holds every older copy of this
-# session: drop those (id-named, or legacy timestamp-named with the same sessionId).
-[ -n "$SID" ] || exit 0
+# Drop older copies of this session (exact id, or legacy timestamp-only name with
+# the same sessionId) only when the new copy begins with all of their bytes.
+[ -n "$LOCK" ] || exit 0
+TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(-[0-9]+)?'
 for f in "$DIR"/*.jsonl; do
   [ -f "$f" ] && [ "$f" != "$OUT" ] || continue
-  case "$(basename "$f")" in
-    *_"$SID".jsonl) ;;
-    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl)
-      [ "$(session_of "$f")" = "$SID" ] || continue ;;
-    *) continue ;;
-  esac
+  base="$(basename "$f" .jsonl)"
+  if [[ "$base" =~ ${TS_RE}_(.*)$ ]]; then
+    [ "${BASH_REMATCH[2]}" = "$SID" ] || continue
+  elif [[ "$base" =~ ${TS_RE}$ ]]; then
+    [ "$(session_of "$f")" = "$SID" ] || continue
+  else
+    continue
+  fi
+  contains_prefix "$f" "$OUT" || continue
   if rm -f "$f"; then
     echo "archive-transcript: removed older copy $f"
   else

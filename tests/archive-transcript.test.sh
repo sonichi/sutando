@@ -93,7 +93,7 @@ R="$ROOT/dest retention"; mkdir -p "$R"
 SA="$ROOT/sess-aaa.jsonl"; SB="$ROOT/sess-bbb.jsonl"
 printf '{"type":"summary"}\n{"sessionId":"sess-aaa","n":1}\n' > "$SA"
 printf '{"sessionId":"sess-bbb"}\n' > "$SB"
-printf '{"sessionId":"sess-aaa","legacy":1}\n' > "$R/2026-01-01T00-00-00.jsonl"
+cp "$SA" "$R/2026-01-01T00-00-00.jsonl"  # an earlier snapshot of the same session
 printf 'not a transcript\n' > "$R/notes.jsonl"
 STDIN_JSON="" run "$R" "$SB" >/dev/null
 printf '{"sessionId":"sess-bbb","legacy":1}\n' > "$R/2026-01-01T00-00-01.jsonl"
@@ -115,6 +115,47 @@ ok "retention: other session's legacy copy untouched" \
 ok "retention: unrelated file untouched" "$([ -e "$R/notes.jsonl" ] && echo 0 || echo 1)"
 ok "retention: no temp file left behind" \
    "$([ -z "$(ls -A "$R" | grep '\.tmp$')" ] && echo 0 || echo 1)"
+
+# --- retention: an id that ends another id never matches it -----------------
+O="$ROOT/dest overlap"; mkdir -p "$O"
+SW="$ROOT/sw.jsonl"; W="$ROOT/w.jsonl"
+printf '{"sessionId":"session_work"}\n' > "$SW"
+printf '{"sessionId":"work"}\n' > "$W"
+STDIN_JSON="" run "$O" "$SW" >/dev/null
+STDIN_JSON="" run "$O" "$W" >/dev/null
+printf '{"more":1}\n' >> "$W"
+STDIN_JSON="" run "$O" "$W" >/dev/null
+ok "overlap: archiving 'work' keeps the only copy of 'session_work'" \
+   "$([ "$(ls "$O" | grep -c '_session_work\.jsonl$')" = 1 ] && echo 0 || echo 1)"
+ok "overlap: 'work' itself still keeps one copy" \
+   "$([ "$(ls "$O" | grep -E -c '[0-9]_work\.jsonl$')" = 1 ] && echo 0 || echo 1)"
+
+# --- retention: a shorter snapshot never replaces a longer archive ----------
+S="$ROOT/dest shorter"; mkdir -p "$S"
+LONG="$ROOT/long.jsonl"
+printf '{"sessionId":"sess-s"}\n{"n":1}\n{"n":2}\n' > "$LONG"
+STDIN_JSON="" run "$S" "$LONG" >/dev/null
+long_copy="$S/$(ls "$S")"; cp "$long_copy" "$ROOT/long.expected"
+printf '{"sessionId":"sess-s"}\n' > "$LONG"
+STDIN_JSON="" run "$S" "$LONG" >/dev/null
+ok "shorter: the longer archive survives byte-for-byte" \
+   "$(cmp -s "$long_copy" "$ROOT/long.expected" && echo 0 || echo 1)"
+ok "shorter: the shorter snapshot is kept beside it" \
+   "$([ "$(ls "$S" | wc -l | tr -d ' ')" = 2 ] && echo 0 || echo 1)"
+
+# --- same-second name collision with different content loses nothing --------
+C="$ROOT/dest collision"; mkdir -p "$C"
+CT="$ROOT/coll.jsonl"; printf '{"sessionId":"sess-c"}\n{"new":1}\n' > "$CT"
+for s in $(python3 -c 'import datetime as d;n=d.datetime.now();print(" ".join((n+d.timedelta(seconds=i)).strftime("%Y-%m-%dT%H-%M-%S") for i in range(4)))'); do
+    printf '{"sessionId":"sess-c"}\n{"other":1}\n' > "$C/${s}_sess-c.jsonl"
+done
+STDIN_JSON="" run "$C" "$CT" >/dev/null
+ok "collision: every pre-existing same-name copy is intact" \
+   "$([ "$(grep -l '"other"' "$C"/*.jsonl | wc -l | tr -d ' ')" = 4 ] && echo 0 || echo 1)"
+ok "collision: the new snapshot landed under its own name" \
+   "$([ "$(grep -l '"new"' "$C"/*.jsonl | wc -l | tr -d ' ')" = 1 ] && echo 0 || echo 1)"
+ok "collision: no lock directory left behind" \
+   "$([ -z "$(ls -A "$C" "$O" "$S" "$R" | grep archive-lock)" ] && echo 0 || echo 1)"
 
 rm -rf "$ROOT"
 echo "---"
