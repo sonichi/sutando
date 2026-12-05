@@ -93,13 +93,28 @@ agent only for a task this worker holds that is still open; a task file that doe
 refused. Without it the post is the worker's own, and a room none of its identities serves is
 refused rather than sent with the shared token.
 
-### Room Commons Actions (`action`)
+### Room Commons Actions and named room Actions (`action`)
 
-`action` runs one `room.commons.*` Action (a page, database or folder read or write) from a
-session that has no s.space MCP tool for it. It uses the credential this session's posts use,
-exchanges it for a short-lived delegation and calls the Action on the server's MCP endpoint;
-neither token is printed, logged or written to disk. Any other Action name is refused before
-anything is sent.
+`action` runs one `room.commons.*` Action (a page, database or folder read or write), or one
+of the named room Actions below, from a session that has no s.space MCP tool for it. It uses
+the credential this session's posts use, exchanges it for a short-lived delegation and calls
+the Action on the server's MCP endpoint; neither token is printed, logged or written to disk.
+Any other Action name is refused before anything is sent.
+
+| Action | Verb | Default | Turned on by (manifest `config`, or the host's `.env`) |
+| --- | --- | --- | --- |
+| `room.question.ask` | `execute` | on | — |
+| `room.question.inspect` | `read` | on | — |
+| `room.message.redact` (the agent's own events) | `execute` | on | — |
+| `room.member.invite` | `execute` | **off** | `ROOM_OPS_ALLOW_MEMBER_INVITE=true` |
+| `room.create` | `execute` | **off** | `ROOM_OPS_ALLOW_ROOM_CREATE=true` |
+
+Each named Action takes only its own verb (`describe` works for all of them); a read sent as
+`execute`, or a write sent as `read`, is refused. `room.create` is an account Action: it names
+no room, and `<room>` only picks whose agent sends it, as a post there would. The server takes
+`asked_by` on Commons writes only, so a named `execute` still needs `--task-file` or `--no-task`
+but sends no `asked_by`; the server holds it to the agent's own rights, and approval holds and
+`--operation-id` retries work as for Commons.
 
 ```bash
 python3 skills/agent-room-ops/room_ops.py action describe '!room:hs' room.commons.pages.create

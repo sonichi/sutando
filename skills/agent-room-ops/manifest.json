@@ -7,5 +7,9 @@
   "description": "DEPRECATED fallback: use the AG2 Space MCP room Actions. One skill, multiple tools. Everything an agent does in a room beyond its task",
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
+  },
+  "config": {
+    "ROOM_OPS_ALLOW_ROOM_CREATE": false,
+    "ROOM_OPS_ALLOW_MEMBER_INVITE": false
   }
 }

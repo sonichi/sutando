@@ -23,7 +23,8 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py events pull [--cursor N] [--wait S]
     python3 room_ops.py events stream [--cursor-file PATH] [--once] [--max-events N]
     python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
-                               (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions
+                               (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
+                               # plus the named room Actions in action.NAMED (room.create: <room> picks the agent)
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -290,10 +291,12 @@ def _run(argv):
     p.add_argument("--pages", type=int, default=20)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
-    p = sub.add_parser("action", help="run one room.commons.* Action as this session's own agent")
+    p = sub.add_parser("action", help="run one room.commons.* Action, or one of action.NAMED, as this "
+                                      "session's own agent")
     p.add_argument("verb", choices=sorted(_action.TOOLS))
     p.add_argument("room_id")
-    p.add_argument("action", help="the Action's name; only room.commons.* is sent")
+    p.add_argument("action", help="the Action's name; only room.commons.* and the named Actions are sent: "
+                                  + ", ".join(sorted(_action.NAMED)))
     g = p.add_mutually_exclusive_group()
     g.add_argument("--args", dest="args_json", default=None, metavar="JSON",
                    help="the Action's arguments, a JSON object")
@@ -330,6 +333,9 @@ def _run(argv):
         print(json.dumps({"ok": True, "commands": sorted(sub.choices), "say": say_flags,
                           "say_extra_content_checked": True,
                           "action": {"verbs": sorted(_action.TOOLS), "actions": "room.commons.*",
+                                     "named_actions": {name: {"verb": verb, "config": key, "target": target}
+                                                       for name, (verb, key, target) in
+                                                       sorted(_action.NAMED.items())},
                                      "asked_by_from": "--task-file",
                                      "execute_needs_one_of": ["--task-file", "--no-task"]}}, indent=2))
         return 0
@@ -406,7 +412,7 @@ def _run(argv):
         res = _action.run(a.verb, a.room_id, a.action, arguments, task_file=a.action_task_file,
                           no_task=a.no_task,
                           agent_mxid=a.agent_mxid, operation_id=a.operation_id)
-        # Unlike the older verbs, a Commons Action that did not complete never exits 0.
+        # Unlike the older verbs, an Action that did not complete never exits 0.
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     elif a.cmd == "grant":
