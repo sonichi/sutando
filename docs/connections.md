@@ -683,12 +683,19 @@ from the worker's own credential when the worker acts as its own agent. The laun
 --worker <id>` (`connections.worker_mcp_credential`): one JSON line, either `acts_as: "worker"`
 with the worker's `lane`, `server`, `agent_id`, `relay` and `bearer` (resolved as every room
 client resolves a token, `connection_credential`, the vault's, and handed to the proxy's memory,
-never a file), or `acts_as: "core"` with a `reason` (`no_identity`, `disabled`) for a worker that
-acts through the core, whose proxy then reads the core's lane env as before. The proxy runs it
-when `SUTANDO_WORKER_ID` is set, uses a worker's bearer only when its relay is the descriptor's,
-loads none of the core's extra lanes for a worker acting as itself, and with no resolver, or an
-enabled identity whose token cannot be read (`no_token`, exit 1), answers every Action with a
-refusal rather than mint as the core. A Codex worker's proxy inherits no environment, so it does
+never a file). A worker with no serving identity of its own is refused (exit 1, nothing on
+stdout) with a reason on stderr: `no_identity` (none on the seat's server), `disabled` (disabled
+or parked) or `record_unreadable`; its seat still starts, and its `s-space` tools answer every
+Action with a refusal, so it has no s.space session. Only the worker-pool manifest's
+`WORKER_POOL_ACT_AS_CORE` (default `0`) changes that: on, both worker launchers add
+`--allow-core` to the argv, and such a worker answers `acts_as: "core"` with its `reason` and
+acts through the core's agent, whose proxy then reads the core's lane env, as every worker did
+before workers had identities. A worker that holds a serving identity always acts as itself. The
+proxy runs it when `SUTANDO_WORKER_ID` is set, uses a worker's bearer only when its relay is the
+descriptor's, loads none of the core's extra lanes for a worker acting as itself, and with no
+resolver, a refusal, or an enabled identity whose token cannot be read (`no_token`, exit 1),
+answers every Action with a refusal rather than mint as the core. The core's own seat runs no
+resolver and acts as the core. A Codex worker's proxy inherits no environment, so it does
 not yet take this path.
 
 A seat's Claude config can also hold an MCP entry that connects straight to a server (`url`, no
@@ -706,7 +713,8 @@ lookup and the lane lookup share one default file (`connections.claude_config_fi
 starts, and never edits the config.
 
 The proxy decides whom it acts as once, when the seat starts. A worker given its own agent while
-its seat runs keeps acting as the core's, and once the worker's credential exists every call
+its seat runs keeps the answer it started with (no s.space session, or the core's agent under
+`WORKER_POOL_ACT_AS_CORE`), and once the worker's credential exists every call
 fails with "descriptor changed during the call": the identity changed under the seat, and the fix
 is to restart the seat. `pool_identity.py` does that after any add that creates the identity
 (`pool_manage.py reseat <worker>`); a seat that owes work is left running and the command prints

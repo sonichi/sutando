@@ -193,8 +193,10 @@ task's room; a task file that does not bind is refused. A post with no task is t
 identity serves is refused, never sent with the shared token. The seat's
 `s-space` MCP tools mint as the worker's agent too: the launcher exports `AG2_MCP_WORKER_CREDENTIAL`, the
 argv of `scripts/connections.py worker-mcp-credential`, which hands the desktop's MCP proxy the worker's vault
-token in memory, or tells it `acts_as: core` for a worker with no enabled identity; with no resolver the proxy
-refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
+token in memory. A worker with no serving identity of its own (none, disabled, parked, or an unreadable record) is
+refused, so its seat starts with no s.space session; only `WORKER_POOL_ACT_AS_CORE=1` (manifest, default `0`) lets
+such a worker act through the core's agent, as before workers had identities. With no resolver the proxy refuses
+rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`
 naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat.
 
