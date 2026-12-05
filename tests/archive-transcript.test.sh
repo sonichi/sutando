@@ -157,6 +157,17 @@ ok "collision: the new snapshot landed under its own name" \
 ok "collision: no lock directory left behind" \
    "$([ -z "$(ls -A "$C" "$O" "$S" "$R" | grep archive-lock)" ] && echo 0 || echo 1)"
 
+# --- concurrent unlocked writers on one name: every copy survives -----------
+# No sessionId and a filename with a space leave no id, hence no lock.
+P="$ROOT/dest concurrent"; mkdir -p "$P"
+for n in 1 2 3 4 5 6 7 8; do printf '{"writer":%s}\n' "$n" > "$ROOT/conc $n.jsonl"; done
+for n in 1 2 3 4 5 6 7 8; do STDIN_JSON="" run "$P" "$ROOT/conc $n.jsonl" >/dev/null & done
+wait
+ok "concurrent: all 8 unlocked writers' copies survive" \
+   "$([ "$(cat "$P"/*.jsonl | sort -u | wc -l | tr -d ' ')" = 8 ] && echo 0 || echo 1)"
+ok "concurrent: no temp file left behind" \
+   "$([ -z "$(ls -A "$P" | grep '\.tmp$')" ] && echo 0 || echo 1)"
+
 rm -rf "$ROOT"
 echo "---"
 if [ "$fail" -gt 0 ]; then

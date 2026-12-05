@@ -70,11 +70,19 @@ STAMP="$(date +%Y-%m-%dT%H-%M-%S)"
 TMP="$DIR/.$STAMP.$$.tmp"
 cp "$TRANSCRIPT" "$TMP" || { rm -f "$TMP"; exit 6; }
 OUT="$DIR/$STAMP${SID:+_$SID}.jsonl"
-i=1
-while [ -e "$OUT" ] && ! { [ -n "$LOCK" ] && contains_prefix "$OUT" "$TMP"; }; do
-  OUT="$DIR/$STAMP-$i${SID:+_$SID}.jsonl"; i=$((i+1))
+placed=""
+for i in $(seq 1 1000); do
+  if [ -n "$LOCK" ] && [ -e "$OUT" ] && contains_prefix "$OUT" "$TMP"; then
+    mv -f "$TMP" "$OUT" && placed=1
+    break
+  fi
+  # A hard link fails if the name exists, so a fresh name is claimed atomically.
+  if ln "$TMP" "$OUT" 2>/dev/null; then placed=1; break; fi
+  [ -e "$OUT" ] || break
+  OUT="$DIR/$STAMP-$i${SID:+_$SID}.jsonl"
 done
-mv -f "$TMP" "$OUT" || { rm -f "$TMP"; exit 6; }
+rm -f "$TMP"
+[ -n "$placed" ] || exit 6
 echo "archive-transcript: $TRANSCRIPT -> $OUT"
 
 # Drop older copies of this session (exact id, or legacy timestamp-only name with
