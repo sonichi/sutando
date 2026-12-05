@@ -466,6 +466,7 @@ class NamedActions(Base):
 
     def test_each_named_action_is_forwarded_with_its_own_verb(self):
         for verb, name, tool in (("execute", "room.question.ask", "room.action.execute"),
+                                 ("execute", "room.question.answer", "room.action.execute"),
                                  ("read", "room.question.inspect", "room.action.read"),
                                  ("execute", "room.message.redact", "room.action.execute")):
             self.server.calls.clear()
@@ -484,6 +485,7 @@ class NamedActions(Base):
 
     def test_a_named_action_sent_with_the_wrong_verb_is_refused(self):
         for verb, name in (("execute", "room.question.inspect"), ("read", "room.question.ask"),
+                           ("read", "room.question.answer"),
                            ("read", "room.message.redact")):
             res = self.named(verb, name)
             self.assert_nothing_sent(res)
@@ -510,7 +512,7 @@ class NamedActions(Base):
         self.assertIn("do NOT run it again", res["reason"])
 
     def test_actions_outside_the_list_are_refused_and_the_refusal_names_the_list(self):
-        for name in ("room.member.kick", "room.agent_policy.set", "room.message.send", "room.question.answer",
+        for name in ("room.member.kick", "room.agent_policy.set", "room.message.send", "room.question.cancel",
                      "room.question.ask ", "room.message.redact.x"):
             for verb in ("describe", "read", "execute"):
                 res = self.named(verb, name)
@@ -523,8 +525,8 @@ class NamedActions(Base):
         with contextlib.redirect_stdout(out):
             room_ops._main(["capabilities"])
         self.assertEqual(json.loads(out.getvalue())["action"]["named_actions"],
-                         {"room.message.redact": "execute", "room.question.ask": "execute",
-                          "room.question.inspect": "read"})
+                         {"room.message.redact": "execute", "room.question.answer": "execute",
+                          "room.question.ask": "execute", "room.question.inspect": "read"})
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ ACTION_RE = re.compile(r"room\.commons\.[a-z0-9_]+(?:\.[a-z0-9_]+)*")
 # member invites are out of scope for this command.
 NAMED = {
     "room.question.ask": "execute",
+    "room.question.answer": "execute",
     "room.question.inspect": "read",
     "room.message.redact": "execute",
 }

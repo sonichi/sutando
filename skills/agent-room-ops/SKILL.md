@@ -104,6 +104,7 @@ Any other Action name is refused before anything is sent.
 | Action | Verb |
 | --- | --- |
 | `room.question.ask` | `execute` |
+| `room.question.answer` | `execute` |
 | `room.question.inspect` | `read` |
 | `room.message.redact` (the agent's own events) | `execute` |
 
