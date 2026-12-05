@@ -455,5 +455,77 @@ class NoSecretInOutput(Base):
         self.assertEqual(caps["action"]["execute_needs_one_of"], ["--task-file", "--no-task"])
 
 
+class NamedActions(Base):
+    """The named room Actions, each with its own verb. Room creation and invites are not among them."""
+
+    def named(self, verb, name, arguments=None, **kw):
+        if verb == "execute" and "task_file" not in kw:
+            kw.setdefault("no_task", True)
+        return action.run(verb, ROOM, name, arguments or {}, workspace=self.ws,
+                          environ={C.SESSION_WORKER_ENV: W}, vault=FakeVault(), request=self.server, **kw)
+
+    def test_each_named_action_is_forwarded_with_its_own_verb(self):
+        for verb, name, tool in (("execute", "room.question.ask", "room.action.execute"),
+                                 ("read", "room.question.inspect", "room.action.read"),
+                                 ("execute", "room.message.redact", "room.action.execute")):
+            self.server.calls.clear()
+            res = self.named(verb, name, {"x": 1})
+            self.assertTrue(res["ok"], res)
+            sent = self.server.sent(tool)
+            self.assertEqual(len(sent), 1, name)
+            self.assertEqual((sent[0]["room_id"], sent[0]["action"], sent[0]["arguments"]), (ROOM, name, {"x": 1}))
+
+    def test_a_named_execute_sends_no_asked_by_but_still_needs_a_task_or_no_task(self):
+        res = self.named("execute", "room.question.ask", task_file=self.task(f"user_id: {MEMBER}"))
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("asked_by", self.server.sent("room.action.execute")[0])
+        self.server.calls.clear()
+        self.assert_nothing_sent(self.named("execute", "room.question.ask", no_task=False))
+
+    def test_a_named_action_sent_with_the_wrong_verb_is_refused(self):
+        for verb, name in (("execute", "room.question.inspect"), ("read", "room.question.ask"),
+                           ("read", "room.message.redact")):
+            res = self.named(verb, name)
+            self.assert_nothing_sent(res)
+            self.assertIn(f"not `action {verb}`", res["reason"])
+
+    def test_describe_works_for_each_named_action(self):
+        for name in action.NAMED:
+            self.server.calls.clear()
+            self.assertTrue(self.named("describe", name)["ok"], name)
+
+    def test_room_creation_and_invites_are_refused_whatever_the_environment_says(self):
+        for name in ("room.create", "room.member.invite"):
+            for env in ({}, {"ROOM_OPS_ALLOW_ROOM_CREATE": "true", "ROOM_OPS_ALLOW_MEMBER_INVITE": "true"}):
+                for verb in ("describe", "read", "execute"):
+                    res = action.run(verb, ROOM, name, {"room_type": "chat"}, workspace=self.ws, no_task=verb == "execute",
+                                     environ={C.SESSION_WORKER_ENV: W, **env}, vault=FakeVault(), request=self.server)
+                    self.assert_nothing_sent(res)
+                    self.assertIn("room.commons.*", res["reason"])
+
+    def test_a_held_named_write_is_held_never_a_success(self):
+        self.server = FakeServer(held=True)
+        res = self.named("execute", "room.question.ask", operation_id="op-held")
+        self.assertEqual((res["ok"], res["state"], res["operation_id"]), (False, "held", "op-held"))
+        self.assertIn("do NOT run it again", res["reason"])
+
+    def test_actions_outside_the_list_are_refused_and_the_refusal_names_the_list(self):
+        for name in ("room.member.kick", "room.agent_policy.set", "room.message.send", "room.question.answer",
+                     "room.question.ask ", "room.message.redact.x"):
+            for verb in ("describe", "read", "execute"):
+                res = self.named(verb, name)
+                self.assert_nothing_sent(res)
+                for listed in action.NAMED:
+                    self.assertIn(listed, res["reason"])
+
+    def test_capabilities_lists_the_named_actions_with_their_verbs(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            room_ops._main(["capabilities"])
+        self.assertEqual(json.loads(out.getvalue())["action"]["named_actions"],
+                         {"room.message.redact": "execute", "room.question.ask": "execute",
+                          "room.question.inspect": "read"})
+
+
 if __name__ == "__main__":
     unittest.main()
