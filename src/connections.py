@@ -3017,6 +3017,32 @@ WORKER_MCP_CONFIG_REASONS = {
 }
 
 
+class WorkerMcpEndpointRefused(ConnectionsError):
+    """The headers helper mints nothing: `reason` is one of WORKER_MCP_ENDPOINT_REASONS."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason, self.detail = reason, detail
+
+
+WORKER_MCP_ENDPOINT_REASONS = ("config_unreadable", "endpoint_not_https", "discovery_failed", "endpoint_mismatch")
+
+
+def mcp_endpoint_key(url: str) -> Optional[tuple]:
+    """(host, port, path) of an https MCP endpoint, for an exact comparison: the host lower-cased, the default
+    port 443 made explicit, one trailing slash dropped. None for anything else (another scheme, no host, a
+    query, a fragment or credentials in it, a bad port)."""
+    try:
+        u = urllib.parse.urlsplit(str(url or ""))
+        port = u.port or 443
+    except ValueError:
+        return None
+    if u.scheme != "https" or not u.hostname or u.query or u.fragment or u.username or u.password:
+        return None
+    path = u.path[:-1] if u.path.endswith("/") and len(u.path) > 1 else (u.path or "/")
+    return u.hostname.lower(), port, path
+
+
 def worker_mcp_config_path(worker: str, workspace: Optional[Path] = None) -> Path:
     """Where `worker_mcp_config` writes a worker seat's `--mcp-config` file."""
     return _workspace(workspace) / "state" / "worker-mcp" / f"{worker}.json"
@@ -3079,7 +3105,7 @@ def worker_mcp_config(worker: str, repo: Path, python: str = "", workspace: Opti
     mxid = str(row.get("agent_mxid") or "").strip()
     server = server_of_mxid(mxid) or str(row["server"]).lower()
     mcp_url = str(getattr(_space(server, space_of), "mcp_url", "") or "")
-    if urllib.parse.urlsplit(mcp_url).scheme != "https":
+    if mcp_endpoint_key(mcp_url) is None:
         return skip("no_endpoint")
     entry = {"type": "http", "url": mcp_url,
              "headersHelper": worker_mcp_headers_command(worker, server, repo, python, workspace)}
@@ -3101,14 +3127,35 @@ def worker_mcp_headers(worker: str, server: str, *, workspace: Optional[Path] = 
     """`{"Authorization": "Bearer <short-lived MCP token>"}` minted as `worker`'s own agent on `server`: its
     vault token goes to its relay's discovery and mint, in memory only. NoWorkerCredential when the worker
     does not act as its own agent there; the core's credential is never used. The environment is no token
-    source here unless `environ` is given: a variable named after the worker's token ref is never read."""
+    source here unless `environ` is given: a variable named after the worker's token ref is never read.
+    The token is minted only for the endpoint the worker's config file names (`mcp_endpoint_key`, exact):
+    WorkerMcpEndpointRefused, with nothing minted, when that file cannot be read, either endpoint is not
+    https, discovery fails, or discovery names another endpoint (the config must then be rewritten)."""
+    def refuse(reason: str, detail: str):
+        raise WorkerMcpEndpointRefused(reason, f"worker {worker}: {detail}; no token minted")
+
+    try:
+        cfg = json.loads(worker_mcp_config_path(worker, workspace).read_text(encoding="utf-8"))
+        pinned = str(cfg["mcpServers"][WORKER_MCP_SERVER_NAME]["url"])
+    except (OSError, ValueError, KeyError, TypeError):
+        refuse("config_unreadable", "its MCP config file names no ag2-space endpoint")
+    if mcp_endpoint_key(pinned) is None:
+        refuse("endpoint_not_https", "its MCP config names an endpoint that is not plain https")
     cred = worker_mcp_credential(worker, workspace=workspace, environ={} if environ is None else environ,
                                  vault=vault, server=server)
     if cred.get("acts_as") != "worker":
         raise NoWorkerCredential("no_token", f"worker {worker} has no serving identity of its own on {server}"
                                  f" ({cred.get('reason')})")
     auth = mcp_auth or _mcp_auth()
-    mint_url, _mcp_url = auth.discover(cred["relay"], cred["bearer"])
+    try:
+        mint_url, discovered = auth.discover(cred["relay"], cred["bearer"])
+    except Exception as e:  # noqa: BLE001 - only the mint module's own errors are redacted, so only they are quoted
+        refuse("discovery_failed", str(e) if type(e).__name__ == "McpAuthError" else type(e).__name__)
+    if mcp_endpoint_key(discovered) is None:
+        refuse("endpoint_not_https", "discovery named an endpoint that is not plain https")
+    if mcp_endpoint_key(discovered) != mcp_endpoint_key(pinned):
+        refuse("endpoint_mismatch", "discovery names another MCP endpoint than its config; relaunch the worker "
+               "to rewrite the config")
     return {"Authorization": f"Bearer {auth.mint(mint_url, cred['bearer'])}"}
 
 

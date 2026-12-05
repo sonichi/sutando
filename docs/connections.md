@@ -701,7 +701,14 @@ the worker's server (its DotSpace, read from config) whose `headersHelper` is `s
 worker-mcp-headers --worker <id> --server <server>` (`connections.worker_mcp_headers`). At each
 connect that helper reads the worker's own token from the vault (`worker_mcp_credential`, pinned to
 that server), runs the relay's discovery and mint with it and prints only the short-lived
-`Authorization` header; the file holds no secret. Nothing is written, any earlier file is removed,
+`Authorization` header; the file holds no secret. The token is minted only for the endpoint the file
+names: the helper reads the file's `url` first, and mints only when the MCP endpoint discovery
+returns for the worker's credential is the same one (`connections.mcp_endpoint_key`: https only, no
+query, fragment or credentials; the host compared case-insensitively, port 443 made explicit, one
+trailing slash ignored; everything else exact). Discovery follows no redirect. Otherwise it prints
+nothing and exits 1 with the reason (`config_unreadable`, `endpoint_not_https`, `discovery_failed`,
+`endpoint_mismatch`); a mismatch is fixed by relaunching the worker, which rewrites the file. No
+other credential is tried. Nothing is written, any earlier file is removed,
 and the session starts with no `ag2-space` server of this kind when: the seat's Claude config
 registers the desktop's `s-space` proxy (that path is used instead, unchanged), already registers an
 `ag2-space` server in user or local scope (kept; its identity is whatever it was registered with),

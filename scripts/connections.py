@@ -72,7 +72,8 @@
                                or the worker has no identity of its own (exit 0 either way)
   worker-mcp-headers --worker ID --server NAME
                                the headers helper: {"Authorization": "Bearer <short-lived token>"}
-                               minted as the worker's own agent (stdout only; exit 1 refused, never
+                               minted as the worker's own agent, only for the endpoint its config file
+                               names (stdout only; exit 1 refused on any endpoint disagreement, never
                                the core's credential)
   moved-mcp-servers [--mcp-config PATH]
                                one line per Claude Code MCP entry that connects straight to a server
@@ -416,7 +417,7 @@ def cmd_worker_mcp_headers(args) -> int:
     os.environ.setdefault("SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER", "1")
     try:
         headers = connections.worker_mcp_headers(args.worker, args.server, workspace=args.workspace)
-    except connections.NoWorkerCredential as e:
+    except (connections.NoWorkerCredential, connections.WorkerMcpEndpointRefused) as e:
         print(f"worker-mcp-headers: refused, {e.reason}: {e.detail}", file=sys.stderr)
         return 1
     except Exception as e:  # noqa: BLE001 - only the mint's own errors are redacted, so only they are quoted

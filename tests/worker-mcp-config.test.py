@@ -63,12 +63,14 @@ def row(instance, agent, **extra):
 
 
 class FakeAuth:
-    def __init__(self):
-        self.seen = []
+    def __init__(self, mcp_url=MCP_URL, error=None):
+        self.seen, self.mcp_url, self.error = [], mcp_url, error
 
     def discover(self, relay, bearer):
         self.seen.append(("discover", relay, bearer))
-        return relay.rstrip("/") + "/api/v1/mcp/agent-access-tokens", MCP_URL
+        if self.error:
+            raise self.error
+        return relay.rstrip("/") + "/api/v1/mcp/agent-access-tokens", self.mcp_url
 
     def mint(self, mint_url, bearer):
         self.seen.append(("mint", mint_url, bearer))
@@ -192,6 +194,87 @@ class TheConfigFile(Base):
 
 
 class TheHeadersHelper(Base):
+    def setUp(self):
+        super().setUp()
+        for w in (W1, W2):
+            self.config(w)
+
+    def pin(self, worker, url):
+        path = C.worker_mcp_config_path(worker, self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"mcpServers": {"ag2-space": {"type": "http", "url": url, "headersHelper": "x"}}}))
+
+    def refused(self, reason, worker=W1, auth=None):
+        auth = auth or FakeAuth()
+        with self.assertRaises(C.WorkerMcpEndpointRefused) as cm:
+            C.worker_mcp_headers(worker, SERVER, workspace=self.ws, environ={}, mcp_auth=auth)
+        self.assertEqual(cm.exception.reason, reason)
+        self.assertIn(reason, C.WORKER_MCP_ENDPOINT_REASONS)
+        self.assertNotIn("mint", [s[0] for s in auth.seen], "nothing is minted")
+        for secret in (CORE_SECRET, SECRETS[W1], SECRETS[W2]):
+            self.assertNotIn(secret, str(cm.exception))
+        self.assertTrue(all(s[2] == SECRETS[worker] for s in auth.seen), "only the worker's own token is used")
+        return auth
+
+    def test_the_endpoint_key_normalises_only_case_default_port_and_one_trailing_slash(self):
+        k = C.mcp_endpoint_key
+        self.assertEqual(k("https://MCP.Example.org/mcp"), ("mcp.example.org", 443, "/mcp"))
+        self.assertEqual(k("https://mcp.example.org:443/mcp/"), k("https://mcp.example.org/mcp"))
+        self.assertNotEqual(k("https://mcp.example.org:8443/mcp"), k("https://mcp.example.org/mcp"))
+        self.assertNotEqual(k("https://mcp.example.org/mcp/v2"), k("https://mcp.example.org/mcp"))
+        for bad in ("http://mcp.example.org/mcp", "https:///mcp", "https://mcp.example.org/mcp?x=1",
+                    "https://mcp.example.org/mcp#f", "https://u:p@mcp.example.org/mcp", "https://h:99999/mcp",
+                    "", None):
+            self.assertIsNone(k(bad), bad)
+
+    def test_a_matching_endpoint_mints(self):
+        host = MCP_URL.split("/")[2]
+        for discovered in (MCP_URL, MCP_URL + "/", MCP_URL.replace(host, host.upper()),
+                           MCP_URL.replace(host, host + ":443")):
+            with self.subTest(discovered=discovered):
+                got = C.worker_mcp_headers(W1, SERVER, workspace=self.ws, environ={}, mcp_auth=FakeAuth(discovered))
+                self.assertEqual(got, {"Authorization": "Bearer short-lived-" + SECRETS[W1]})
+
+    def test_discovery_disagreeing_with_the_config_refuses(self):
+        host = MCP_URL.split("/")[2]
+        for discovered, reason in ((MCP_URL.replace(host, "mcp.elsewhere.example"), "endpoint_mismatch"),
+                                   (MCP_URL.replace(host, host + ":8443"), "endpoint_mismatch"),
+                                   (MCP_URL + "/other", "endpoint_mismatch"),
+                                   (MCP_URL.replace("https://", "http://"), "endpoint_not_https"),
+                                   ("", "endpoint_not_https")):
+            with self.subTest(discovered=discovered):
+                self.refused(reason, auth=FakeAuth(discovered))
+
+    def test_a_discovery_error_refuses_without_quoting_an_unredacted_one(self):
+        mcp_error = type("McpAuthError", (Exception,), {})
+        auth = self.refused("discovery_failed", auth=FakeAuth(error=mcp_error("MCP discovery answered 302 (no detail)")))
+        self.assertEqual([s[0] for s in auth.seen], ["discover"])
+        with self.assertRaises(C.WorkerMcpEndpointRefused) as cm:
+            C.worker_mcp_headers(W1, SERVER, workspace=self.ws, environ={},
+                                 mcp_auth=FakeAuth(error=RuntimeError("raw " + SECRETS[W1])))
+        self.assertEqual(cm.exception.reason, "discovery_failed")
+        self.assertNotIn(SECRETS[W1], str(cm.exception))
+
+    def test_a_config_edited_to_another_host_or_scheme_refuses(self):
+        host = MCP_URL.split("/")[2]
+        self.pin(W1, MCP_URL.replace(host, "mcp.elsewhere.example"))
+        self.refused("endpoint_mismatch")
+        self.pin(W1, MCP_URL.replace("https://", "http://"))
+        auth = self.refused("endpoint_not_https")
+        self.assertEqual(auth.seen, [], "a bad pin refuses before the vault or discovery")
+
+    def test_a_missing_or_broken_config_refuses_before_any_credential_is_read(self):
+        C.worker_mcp_config_path(W1, self.ws).unlink()
+        with mock.patch.object(C, "worker_mcp_credential", side_effect=AssertionError("credential read")):
+            self.assertEqual(self.refused("config_unreadable").seen, [])
+            C.worker_mcp_config_path(W1, self.ws).write_text('{"mcpServers": {}}')
+            self.assertEqual(self.refused("config_unreadable").seen, [])
+
+    def test_a_refusal_never_falls_back_to_another_credential(self):
+        host = MCP_URL.split("/")[2]
+        auth = self.refused("endpoint_mismatch", auth=FakeAuth(MCP_URL.replace(host, "mcp.elsewhere.example")))
+        self.assertEqual([(s[0], s[2]) for s in auth.seen], [("discover", SECRETS[W1])])
+
     def test_mints_with_the_workers_own_token_only(self):
         auth = FakeAuth()
         got = C.worker_mcp_headers(W1, SERVER, workspace=self.ws, environ={}, mcp_auth=auth)
@@ -199,6 +282,7 @@ class TheHeadersHelper(Base):
         self.assertTrue(auth.seen and all(s[2] == SECRETS[W1] for s in auth.seen))
 
     def test_a_worker_with_no_identity_is_refused_and_nothing_is_minted(self):
+        self.pin(BARE, MCP_URL)
         auth = FakeAuth()
         with self.assertRaises(C.NoWorkerCredential) as cm:
             C.worker_mcp_headers(BARE, SERVER, workspace=self.ws, environ={}, mcp_auth=auth)
@@ -254,6 +338,7 @@ class TheCli(Base):
                          {"desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint"})
 
     def test_headers_prints_only_the_header(self):
+        self.config(W1)
         with mock.patch.object(C, "_mcp_auth", return_value=FakeAuth()):
             rc, out, err = self.run_cli("worker-mcp-headers", "--worker", W1, "--server", SERVER)
         self.assertEqual(rc, 0, err)
