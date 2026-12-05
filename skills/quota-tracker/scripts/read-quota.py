@@ -338,8 +338,11 @@ def main():
     reset_7d_oi = headers.get("anthropic-ratelimit-unified-7d_oi-reset", "")
     oi_label = "top-tier models"
     if util_7d_oi is None:  # no proxy header: the most-used model lane of a fresh usage report
-        import quota_status
-        lanes = quota_status.scoped_lanes(data)
+        try:
+            import quota_status
+            lanes = quota_status.scoped_lanes(data)
+        except ImportError:  # a copy of this script run without src/
+            lanes = []
         if lanes:
             util_7d_oi, oi_label = lanes[0]["used_pct"] / 100.0, lanes[0]["model"]
             reset_7d_oi = str(lanes[0]["resets_at"]) if lanes[0]["resets_at"] else ""
