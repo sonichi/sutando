@@ -10814,6 +10814,10 @@ def _offer_result(tid: str, rfile: Path, inflight: "set[str]", rooms: "dict[str,
     return changed
 
 
+# Why the files of a result stay unsent when its text is redirected, and how to get them.
+_REDIRECTED_NO_FILES = "a redirected reply carries no files; ask for it in this room"
+
+
 def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[str]") -> bool:
     """Deliver one ready result and retire it; whether the in-flight set changed."""
     changed = False
@@ -10960,6 +10964,9 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 tier = team_result_guard.resolve_access_tier(task_file)
                 confine_root = _team_task_media_root(tid, tier)
         room = _load_task_rooms().get(tid, "")
+        # A redirect not proven to name the task's own room: the text, and any note in it,
+        # is read in another room.
+        away = redirect is not None and redirect.value != room
         sent = 0
         deferred = False
         for ordinal, fp in enumerate(attaches):
@@ -10971,6 +10978,10 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             if task_media:
                 status, reason = _upload_task_attachment(
                     _wire, ordinal, fp, confine_root=confine_root)
+            elif room and away:
+                # The broker sends this text to the room it names, once the result is accepted:
+                # no file goes to this room.
+                status, reason = "note", _REDIRECTED_NO_FILES
             else:
                 ok, reason = (_upload_attachment(room, fp) if room
                               else (False, "origin room unknown"))
@@ -10988,7 +10999,9 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                out_body += f"\n[attachment not sent: {fp} ({reason})]"
+                # Read in another room, the note names the file and no local path.
+                shown = team_result_guard.attachment_notice_name(fp, None) if away else fp
+                out_body += f"\n[attachment not sent: {shown} ({reason})]"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed
