@@ -76,12 +76,12 @@ def test_v4_preference_and_passthrough():
         (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.2.3.4", 443)),
     ]
-    # ag2.space host → v4 filtered to the front-only set
-    v4only = _with(
+    # ag2.space host → IPv4 first, IPv6 kept behind it for an IPv6-only network
+    ordered = _with(
         mod, timeout=5.0, resolver=lambda *a, **k: mixed,
         fn=lambda: mod._getaddrinfo_prefer_v4("relay.ag2.space", 443),
     )
-    assert all(i[0] == socket.AF_INET for i in v4only), v4only
+    assert ordered == [mixed[1], mixed[0]], ordered
     # non-ag2 host → untouched
     passthru = _with(
         mod, timeout=5.0, resolver=lambda *a, **k: mixed,

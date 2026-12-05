@@ -311,8 +311,9 @@ def _getaddrinfo_prefer_v4(host, *args, **kwargs):
             # A literal IP never touches DNS: this only shapes the tuples.
             infos.extend(_orig_getaddrinfo(ip, *args, **kwargs))
     if _PREFER_V4 and host and _prefer_v4_for(host):
+        # IPv4 first; IPv6 stays behind it, so an IPv6-only network still connects.
         v4 = [i for i in infos if i[0] == socket.AF_INET]
-        return v4 or infos
+        return v4 + [i for i in infos if i[0] != socket.AF_INET]
     return infos
 
 
