@@ -20,8 +20,6 @@ import unittest
 
 from _helpers.hermetic_env import isolate_os_environ
 
-isolate_os_environ()
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import task_delegation as delegation  # noqa: E402
 
@@ -40,6 +38,7 @@ def _command(connection, expected):
 
 def _worker(connection, workspace, spec):
     try:
+        isolate_os_environ(home=Path(workspace) / "home")
         connection.send({"event": "ready", "pid": os.getpid()})
         _command(connection, "run")
         real_replace = delegation.os.replace
@@ -145,6 +144,9 @@ class DelegationProcessTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="delegation-process-")
         self.addCleanup(temporary.cleanup)
         self.workspace = Path(temporary.name)
+        home = self.workspace / "home"
+        home.mkdir()
+        isolate_os_environ(home=home)
         task = self.workspace / "tasks" / (TASK_ID + ".txt")
         task.parent.mkdir()
         task.write_text("id: " + TASK_ID + "\ntask: synthetic lease evaluation\n")
