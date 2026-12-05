@@ -2,10 +2,12 @@
 # Sourced by both worker launchers. worker_mcp_credential REPO PYTHON WORKER [WORKSPACE] prints the seat's
 # AG2_MCP_WORKER_CREDENTIAL; a failed compose prints `[]`, a seat with no resolver, which the proxy refuses.
 worker_mcp_credential() {
-  local repo="$1" py="$2" worker="$3" ws="${4:-}" err out
+  local repo="$1" py="$2" worker="$3" ws="${4:-}" err out core=""
+  # WORKER_POOL_ACT_AS_CORE (manifest, default off) is the one way a worker with no identity acts as the core.
+  case "$(worker_pool_config "$repo" "$py" WORKER_POOL_ACT_AS_CORE)" in 1|true|yes|on) core=--allow-core ;; esac
   err="$(mktemp)"
   out="$("${py:-python3}" "$repo/scripts/connections.py" ${ws:+--workspace "$ws"} worker-mcp-credential-argv \
-    --worker "$worker" --repo "$repo" --python "$py" 2>"$err")" \
+    --worker "$worker" --repo "$repo" --python "$py" $core 2>"$err")" \
     || { out="[]"; echo "  ⚠ no MCP credential resolver for this worker ($(head -n 1 "$err")); its s-space MCP tools will refuse rather than act as the core" >&2; }
   [ -n "$out" ] || out="[]"
   rm -f "$err"
@@ -19,4 +21,11 @@ worker_mcp_moved_servers() {
   "${py:-python3}" "$repo/scripts/connections.py" moved-mcp-servers ${ccd:+--mcp-config "$ccd/.claude.json"} 2>/dev/null \
     | while IFS= read -r line; do [ -z "$line" ] || echo "  ⚠ $line" >&2; done
   return 0
+}
+
+# worker_pool_config REPO PYTHON KEY prints the worker-pool skill's KEY (CLI > env > .env > manifest), or nothing.
+worker_pool_config() {
+  "${2:-python3}" -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1] + "/src"); import skill_config
+print(skill_config.config_value(sys.argv[2], pathlib.Path(sys.argv[1]) / "skills/worker-pool/manifest.json"))' \
+    "$1" "$3" 2>/dev/null || true
 }

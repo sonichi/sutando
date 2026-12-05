@@ -4,14 +4,15 @@
 `connections.worker_mcp_credential` answers with the worker's own identity row and the token the
 vault holds for it, resolved by `connection_credential` like every room client's; it refuses, with
 a reason and no secret, for a session that names no worker, a worker with no identity, a disabled
-row or a missing token. `scripts/connections.py worker-mcp-credential` prints that one JSON line
+or parked row, an unreadable record or a missing token. Only the pool's explicit opt-in
+(`allow_core`, `--allow-core`) answers `acts_as: core` for a worker with no serving identity. `scripts/connections.py worker-mcp-credential` prints that one JSON line
 to stdout for the proxy's memory, and `worker-mcp-credential-argv` the argv the launcher exports.
 
 The record and the vault are fixtures; the CLI runs in a subprocess with a fake vault module.
 
 Run: python3 tests/connections-worker-mcp-credential.test.py
 """
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -103,16 +104,56 @@ class TheResolver(Base):
         self.assertEqual(self.refused(""), "no_worker")
         self.assertEqual(self.refused("Not A Worker"), "no_worker")
 
-    def test_a_worker_with_no_identity_of_its_own_acts_as_the_core_with_no_secret(self):
-        self.assertEqual(self.credential(OTHER_W), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"})
+    def test_a_worker_with_no_identity_of_its_own_is_refused(self):
+        self.assertEqual(self.refused(OTHER_W), "no_identity")
         self.assertIsNone(C.worker_enabled_identity(OTHER_W, self.ws))
 
-    def test_a_disabled_or_parked_identity_acts_as_the_core_too(self):
+    def test_a_disabled_or_parked_identity_is_refused(self):
         for extra in ({"disabled": True}, {"parked": True}):
             with self.subTest(**extra):
                 self.record(rows(**extra))
-                self.assertEqual(self.credential(W), {"worker": W, "acts_as": "core", "reason": "disabled"})
+                self.assertEqual(self.refused(W), "disabled")
                 self.assertIsNone(C.worker_enabled_identity(W, self.ws))
+
+    def test_the_switch_table(self):
+        """Switch off/on x the worker's identity state: the exact outcome and reason of each cell. The opt-in
+        reaches the core's agent only for a worker with no identity row at all in a readable record."""
+        own = {"worker": W, "acts_as": "worker", "lane": OWN, "server": "alpha-fixture.net", "agent_id": OWN_AGENT,
+               "relay": ALPHA, "bearer": OWN_SECRET}
+        core = {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"}
+        cases = {
+            # state: (fixture, worker, switch off, switch on); a string is the refusal's reason
+            "live": (lambda: self.record(rows()), W, own, own),
+            "no identity": (lambda: self.record(rows()), OTHER_W, "no_identity", core),
+            "disabled": (lambda: self.record(rows(disabled=True)), W, "disabled", "disabled"),
+            "parked": (lambda: self.record(rows(parked=True)), W, "disabled", "disabled"),
+            "unreadable": (lambda: C.record_path(self.ws).write_text("{not json"), W, "record_unreadable",
+                           "record_unreadable"),
+            "unreadable, no identity": (lambda: C.record_path(self.ws).write_text("{not json"), OTHER_W,
+                                        "record_unreadable", "record_unreadable"),
+            "only on another server": (lambda: self.record(rows()), W, "no_identity", "no_identity"),
+            "absent file": (self.no_record, OTHER_W, "record_missing", "record_missing"),
+            "empty file": (lambda: self.bad_record(""), OTHER_W, "record_unreadable", "record_unreadable"),
+            "valid JSON, wrong shape": (lambda: self.bad_record('{"connections": []}'), OTHER_W,
+                                        "record_unreadable", "record_unreadable"),
+            "a directory in its place": (self.dir_record, OTHER_W, "record_unreadable", "record_unreadable"),
+        }
+        if os.geteuid() != 0:  # root reads a mode-000 file
+            cases["permission error"] = (self.locked_record, OTHER_W, "record_unreadable", "record_unreadable")
+        for state, (fixture, worker, off, on) in cases.items():
+            for allow_core, want in ((False, off), (True, on)):
+                with self.subTest(state=state, switch=allow_core):
+                    fixture()
+                    kw = {"server": "beta-fixture.net"} if state == "only on another server" else {}
+                    if isinstance(want, str):
+                        with self.assertRaises(C.NoWorkerCredential) as cm:
+                            C.worker_mcp_credential(worker, workspace=self.ws, environ={}, allow_core=allow_core, **kw)
+                        self.assertEqual(cm.exception.reason, want)
+                        self.assertNotIn(CORE_SECRET, str(cm.exception))
+                        self.assertNotIn(OWN_SECRET, str(cm.exception))
+                    else:
+                        got = C.worker_mcp_credential(worker, workspace=self.ws, environ={}, allow_core=allow_core, **kw)
+                        self.assertEqual(got, want)
 
     def test_a_missing_token_is_refused_and_never_answered_with_the_cores(self):
         del VAULT[C.token_ref_for(OWN)]
@@ -120,15 +161,42 @@ class TheResolver(Base):
         VAULT[C.token_ref_for(OWN)] = "https://chat.beta-fixture.net/relay|" + OWN_SECRET
         self.assertEqual(self.refused(W), "no_token", "a token for another gateway is no token for this row")
 
-    def test_an_unreadable_record_reads_as_no_identity(self):
+    def no_record(self):
+        path = C.record_path(self.ws)
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink(missing_ok=True)
+
+    def bad_record(self, text):
+        self.no_record()
+        C.record_path(self.ws).write_text(text)
+
+    def dir_record(self):
+        self.no_record()
+        C.record_path(self.ws).mkdir()
+
+    def locked_record(self):
+        self.no_record()
+        self.record(rows())
+        C.record_path(self.ws).chmod(0)
+        self.addCleanup(C.record_path(self.ws).chmod, 0o600)
+
+    def test_an_unreadable_record_is_refused_by_name_before_anything_else(self):
         C.record_path(self.ws).write_text("{not json")
-        self.assertEqual(self.credential(W)["acts_as"], "core")
+        self.assertEqual(self.refused(W), "record_unreadable")
+        with mock.patch.object(C, "mcp_seat_server", side_effect=AssertionError("read after the record")):
+            with self.assertRaises(C.NoWorkerCredential) as cm:
+                C.worker_mcp_credential(W, workspace=self.ws, environ={}, allow_core=True)
+        self.assertEqual(cm.exception.reason, "record_unreadable")
 
     def test_the_argv_names_the_cli_in_the_repo_with_the_seats_interpreter(self):
         argv = C.mcp_worker_credential_argv(W, Path("/repo"), "/py/bin/python3", self.ws)
         self.assertEqual(argv, ["/py/bin/python3", "/repo/scripts/connections.py", "--workspace", str(self.ws),
                                 "worker-mcp-credential", "--worker", W])
         self.assertEqual(C.mcp_worker_credential_argv(W, Path("/repo"), workspace=self.ws)[0], "python3")
+        self.assertEqual(C.mcp_worker_credential_argv(W, Path("/repo"), workspace=self.ws, allow_core=True)[-1],
+                         "--allow-core")
         self.assertEqual(C.MCP_WORKER_CREDENTIAL_ENV, "AG2_MCP_WORKER_CREDENTIAL")
 
 
@@ -167,8 +235,29 @@ class TheCli(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["lane"], OWN)
 
-    def test_a_worker_with_no_identity_gets_acts_as_core_and_no_secret_on_stdout(self):
+    def test_a_worker_with_no_identity_is_refused_with_nothing_on_stdout(self):
         r = self.cli("--worker", OTHER_W)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("refused, no_identity", r.stderr)
+        self.assertIn("gets no s-space MCP session", r.stderr)
+        self.assertNotIn(CORE_SECRET, r.stderr)
+
+    def test_the_verb_in_process_passes_the_opt_in_through(self):
+        import contextlib
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("connections_cli", ROOT / "scripts" / "connections.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        for extra, rc in (([], 1), (["--allow-core"], 0)):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                got = cli.main(["--workspace", str(self.ws), "worker-mcp-credential", "--worker", OTHER_W, *extra])
+            self.assertEqual(got, rc, err.getvalue())
+            self.assertEqual(bool(out.getvalue()), rc == 0)
+
+    def test_with_the_opt_in_a_worker_with_no_identity_gets_acts_as_core_and_no_secret_on_stdout(self):
+        r = self.cli("--worker", OTHER_W, "--allow-core")
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
         self.assertEqual(json.loads(r.stdout), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"})
         self.assertNotIn(CORE_SECRET, r.stdout)
@@ -195,6 +284,52 @@ class TheCli(Base):
                            env={"HOME": os.environ.get("HOME", "/"), "PATH": os.environ.get("PATH", ""), "FAKE_VAULT": json.dumps(VAULT)})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["bearer"], OWN_SECRET)
+
+
+class TheLaunchers(Base):
+    """Both worker launchers compose the resolver argv through one helper; the pool's switch alone adds the opt-in,
+    and the composed argv still starts the seat (a refusal is the resolver's, at connect)."""
+
+    HELPER = ROOT / "skills" / "worker-pool" / "scripts" / "worker-mcp-credential.sh"
+    RUNNER, run_cli = TheCli.RUNNER, TheCli.run_cli
+
+    def compose(self, **env):
+        script = f'. "{self.HELPER}"; worker_mcp_credential "{ROOT}" "{sys.executable}" "{OTHER_W}" "{self.ws}"'
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                           env=hermetic_env(**env))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_by_default_the_argv_carries_no_opt_in_and_the_worker_is_refused(self):
+        argv = self.compose()
+        self.assertNotIn("--allow-core", argv)
+        self.assertEqual(argv[-2:], ["--worker", OTHER_W])
+        r = self.run_cli(*argv[2:])
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("refused, no_identity", r.stderr)
+
+    def test_the_pools_switch_is_the_only_way_to_the_cores_agent(self):
+        for value, opted in (("0", False), ("", False), ("1", True), ("on", True)):
+            with self.subTest(value=value):
+                self.assertEqual("--allow-core" in self.compose(WORKER_POOL_ACT_AS_CORE=value), opted)
+        r = self.run_cli(*self.compose(WORKER_POOL_ACT_AS_CORE="1")[2:])
+        self.assertEqual(json.loads(r.stdout)["acts_as"], "core")
+
+    def test_the_switch_is_declared_off_in_the_manifest(self):
+        cfg = json.loads((ROOT / "skills" / "worker-pool" / "manifest.json").read_text())["config"]
+        self.assertEqual(cfg["WORKER_POOL_ACT_AS_CORE"], "0")
+
+    def test_both_worker_launchers_compose_through_the_one_helper_and_the_cores_does_not(self):
+        scripts = ROOT / "skills" / "worker-pool" / "scripts"
+        for name in ("launch-worker-session.sh", "launch-codex-worker-session.sh"):
+            text = (scripts / name).read_text()
+            self.assertIn('. "$REPO/skills/worker-pool/scripts/worker-mcp-credential.sh"', text, name)
+            self.assertIn("worker_mcp_credential ", text, name)
+            self.assertNotIn("--allow-core", text, name)
+        core = [p for p in (ROOT / "src" / "agent").rglob("*") if p.is_file() and p.suffix in (".sh", ".py", ".ts")]
+        self.assertTrue(core)
+        for p in core:
+            self.assertNotIn(C.MCP_WORKER_CREDENTIAL_ENV, p.read_text(errors="ignore"), p)
 
 
 if __name__ == "__main__":
