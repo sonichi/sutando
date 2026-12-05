@@ -25,7 +25,9 @@ another account than its folder. Unknown row kinds are ignored; a report with no
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -115,16 +117,17 @@ MAX_SCOPED_LANES = 4
 
 
 def _row_window(row: dict) -> Optional[dict]:
+    """The row's window; a percent over 100 is a limit reached (100), a negative or non-finite one no window."""
     used = _number(row.get("percent"))
-    if used is None:
+    if used is None or not math.isfinite(used) or used < 0:
         return None
     reset = _parse_iso(row.get("resets_at"))
-    return {"used_pct": round(used, 1), "resets_at": iso(reset) if reset is not None else None}
+    return {"used_pct": round(min(used, 100.0), 1), "resets_at": iso(reset) if reset is not None else None}
 
 
 def lanes_from_usage_report(report: Any) -> Optional[dict]:
     """{"weekly_scoped": [{model, used_pct, resets_at}], "weekly_all"?, "session"?} from a usage
-    report's `rate_limits.limits`; None when there is no row list. Unknown kinds and malformed rows are skipped."""
+    report's `rate_limits.limits`; None when no row is usable. Unknown kinds and malformed rows are skipped."""
     limits = report.get("rate_limits") if isinstance(report, dict) else None
     rows = limits.get("limits") if isinstance(limits, dict) else None
     if not isinstance(rows, list):
@@ -141,11 +144,12 @@ def lanes_from_usage_report(report: Any) -> Optional[dict]:
             scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
             model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
             name = model.get("display_name")
-            if isinstance(name, str) and name.strip() and len(out["weekly_scoped"]) < MAX_SCOPED_LANES:
-                out["weekly_scoped"].append({"model": name.strip()[:40], **win})
+            name = " ".join(re.sub(r"[^A-Za-z0-9 .\-]", "", name).split())[:40] if isinstance(name, str) else ""
+            if name and len(out["weekly_scoped"]) < MAX_SCOPED_LANES:
+                out["weekly_scoped"].append({"model": name, **win})
         elif kind in ("weekly_all", "session") and kind not in out:
             out[kind] = win
-    return out
+    return out if out["weekly_scoped"] or len(out) > 1 else None
 
 
 def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_after_s: float) -> Optional[dict]:

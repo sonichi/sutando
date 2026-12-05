@@ -87,12 +87,29 @@ class Parse(unittest.TestCase):
         self.assertEqual(lanes["session"], {"used_pct": 12.5, "resets_at": qr.iso(T0 + 3600)})
         self.assertEqual(lanes["weekly_scoped"], [{"model": "Sonnet", "used_pct": 20.0, "resets_at": None}])
 
-    def test_no_row_list_is_nothing_and_an_empty_list_is_no_lanes(self):
+    def test_no_usable_row_is_nothing(self):
         for bad in (None, {}, {"rate_limits": None}, {"rate_limits": {"limits": None}}, "x",
-                    {"rate_limits": {"limits": {"kind": "session"}}}):
+                    {"rate_limits": {"limits": {"kind": "session"}}}, _report([]),
+                    _report([{"kind": "weekly_scoped", "percent": 5, "scope": None},
+                             {"kind": "monthly_new_thing", "percent": 3}, "junk"])):
             with self.subTest(bad=bad):
                 self.assertIsNone(qr.lanes_from_usage_report(bad))
-        self.assertEqual(qr.lanes_from_usage_report(_report([])), {"weekly_scoped": []})
+
+    def test_percent_is_range_checked(self):
+        def lane(pct):
+            got = qr.lanes_from_usage_report(_report([{"kind": "weekly_scoped", "percent": pct,
+                                                       "scope": {"model": {"display_name": "Fable"}}}]))
+            return got["weekly_scoped"][0]["used_pct"] if got else None
+        self.assertEqual(lane(250), 100.0)
+        self.assertEqual(lane(100), 100.0)
+        for bad in (-1, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(bad=bad):
+                self.assertIsNone(lane(bad))
+
+    def test_model_name_keeps_only_plain_characters(self):
+        got = qr.lanes_from_usage_report(_report([{"kind": "weekly_scoped", "percent": 4,
+                                                   "scope": {"model": {"display_name": "Fa\nble: 7d window"}}}]))
+        self.assertEqual(got["weekly_scoped"][0]["model"], "Fable 7d window")
 
     def test_stream_json_yields_the_report(self):
         self.assertEqual(ur.parse_stream("not json\n" + _stream(_report())), _report())
@@ -189,6 +206,13 @@ class Staleness(unittest.TestCase):
     def test_a_report_older_than_its_stale_bound_is_dropped(self):
         self.assertEqual(qs.scoped_lanes(_record(), now=T0 + 1801), [])
         self.assertIsNone(qs.report_window(_record(), "session", now=T0 + 1801))
+
+    def test_a_held_lane_above_100_reads_as_100_and_a_negative_one_is_dropped(self):
+        rec = _record()
+        rec["usage_report"]["weekly_scoped"][0]["used_pct"] = 250.0
+        rec["usage_report"]["weekly_scoped"][1]["used_pct"] = -5.0
+        self.assertEqual(qs.scoped_lanes(rec, now=T0 + 60),
+                         [{"model": "Fable", "used_pct": 100.0, "resets_at": int(T0 + 86400)}])
 
     def test_a_lane_whose_window_has_reset_is_dropped(self):
         self.assertEqual(qs.scoped_lanes(_record(reset=T0 + 30), now=T0 + 60), [])
@@ -289,6 +313,22 @@ class TopTierLane(unittest.TestCase):
         rec["usage_report"]["stale_after_s"] = -1
         self.assertNotIn("7d-oi", self._read(rec, ["read-quota.py"]))
 
+    def test_an_over_limit_lane_binds_the_tier_as_exhausted(self):
+        rec = _record()
+        rec["usage_report"]["weekly_scoped"][1]["used_pct"] = 250.0
+        out = self._read(rec, ["read-quota.py"])
+        self.assertIn("7d-oi window (Opus): 100% used, 0% remaining", out)
+        qt = _load("quota_tier_over_under_test", ROOT / "skills" / "proactive-loop" / "scripts" / "quota-tier.py")
+        buf, real = io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO(out)
+        try:
+            with redirect_stdout(buf):
+                rc = qt.main([])
+        finally:
+            sys.stdin = real
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("TIER MINIMAL (bound by 7d-oi)", buf.getvalue())
+
     def test_the_lane_binds_the_tier(self):
         rec = _record()
         rec["usage_report"]["weekly_scoped"][1]["used_pct"] = 99.0
@@ -346,6 +386,15 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(ur.backoff(600, 20), ur.MAX_BACKOFF_S)
         self.assertEqual(self._run(T0 + 1800), "recorded")
         self.assertEqual(self._state()["failures"], 0)
+
+    def test_a_report_with_no_usable_row_is_a_failure_and_keeps_the_last_good_block(self):
+        self.assertEqual(self._run(T0), "recorded")
+        held = json.loads((self.ws / "state" / "quota-state.json").read_text())["usage_report"]
+        self.assertEqual(self._run(T0 + 600, report=_report([])), "failed")
+        self.assertEqual(self._run(T0 + 1200, report=_report([{"kind": "weekly_scoped", "percent": -1}])),
+                         "failed")
+        self.assertEqual(self._state(), {"next_at": T0 + 1200 + 1200, "failures": 2})
+        self.assertEqual(json.loads((self.ws / "state" / "quota-state.json").read_text())["usage_report"], held)
 
     def test_a_malformed_report_is_a_failure_and_changes_no_record(self):
         self.assertEqual(self._run(T0, report={"rate_limits": "nope"}), "failed")

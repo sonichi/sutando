@@ -24,6 +24,7 @@ The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -89,12 +90,13 @@ def _report(record: dict, now: float) -> Optional[dict]:
 
 
 def _lane(win: Any, now: float) -> Optional[dict]:
-    if not isinstance(win, dict) or _num(win.get("used_pct")) is None:
+    used = _num(win.get("used_pct")) if isinstance(win, dict) else None
+    if used is None or not math.isfinite(used) or used < 0:
         return None
     reset = _epoch(win.get("resets_at"))
     if reset is not None and reset <= now:
         return None
-    return {"used_pct": round(float(win["used_pct"]), 1), "resets_at": reset}
+    return {"used_pct": round(min(used, 100.0), 1), "resets_at": reset}
 
 
 def scoped_lanes(record: Any, now: Optional[float] = None) -> list:
