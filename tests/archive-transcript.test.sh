@@ -88,6 +88,34 @@ ok "exit 7: missing hook_transcript_path.sh is distinct from exit 3" \
    "$([ $? = 7 ] && echo 0 || echo 1)"
 mv "$SRC/hook_transcript_path.sh.hidden" "$SRC/hook_transcript_path.sh"
 
+# --- retention: one archived copy per session -------------------------------
+R="$ROOT/dest retention"; mkdir -p "$R"
+SA="$ROOT/sess-aaa.jsonl"; SB="$ROOT/sess-bbb.jsonl"
+printf '{"type":"summary"}\n{"sessionId":"sess-aaa","n":1}\n' > "$SA"
+printf '{"sessionId":"sess-bbb"}\n' > "$SB"
+printf '{"sessionId":"sess-aaa","legacy":1}\n' > "$R/2026-01-01T00-00-00.jsonl"
+printf 'not a transcript\n' > "$R/notes.jsonl"
+STDIN_JSON="" run "$R" "$SB" >/dev/null
+printf '{"sessionId":"sess-bbb","legacy":1}\n' > "$R/2026-01-01T00-00-01.jsonl"
+STDIN_JSON="" run "$R" "$SA" >/dev/null
+sleep 1
+printf '{"sessionId":"sess-aaa","n":2}\n' >> "$SA"
+STDIN_JSON="" run "$R" "$SA" >/dev/null
+ok "retention: second archive of a session exits 0" $?
+a_copies="$(ls "$R" | grep -c '_sess-aaa\.jsonl$')"
+ok "retention: one copy of the session remains" "$([ "$a_copies" = 1 ] && echo 0 || echo 1)"
+ok "retention: the remaining copy is the newer, larger one" \
+   "$(cmp -s "$SA" "$R/$(ls "$R" | grep '_sess-aaa\.jsonl$')" && echo 0 || echo 1)"
+ok "retention: legacy timestamp-named copy of the session removed" \
+   "$([ ! -e "$R/2026-01-01T00-00-00.jsonl" ] && echo 0 || echo 1)"
+ok "retention: other session's copy untouched" \
+   "$([ "$(ls "$R" | grep -c '_sess-bbb\.jsonl$')" = 1 ] && echo 0 || echo 1)"
+ok "retention: other session's legacy copy untouched" \
+   "$([ -e "$R/2026-01-01T00-00-01.jsonl" ] && echo 0 || echo 1)"
+ok "retention: unrelated file untouched" "$([ -e "$R/notes.jsonl" ] && echo 0 || echo 1)"
+ok "retention: no temp file left behind" \
+   "$([ -z "$(ls -A "$R" | grep '\.tmp$')" ] && echo 0 || echo 1)"
+
 rm -rf "$ROOT"
 echo "---"
 if [ "$fail" -gt 0 ]; then

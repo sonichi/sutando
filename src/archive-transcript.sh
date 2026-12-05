@@ -39,6 +39,37 @@ if [ ! -f "$TRANSCRIPT" ]; then
 fi
 
 mkdir -p "$DEST" || exit 5
-OUT="${DEST%/}/$(date +%Y-%m-%dT%H-%M-%S).jsonl"
-cp "$TRANSCRIPT" "$OUT" || exit 6
+DIR="${DEST%/}"
+
+# Session id: the transcript's own sessionId, else its filename stem.
+session_of() { head -n 50 "$1" 2>/dev/null | grep -o -m 1 '"sessionId": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/'; }
+SID="$(session_of "$TRANSCRIPT")"
+[ -n "$SID" ] || SID="$(basename "$TRANSCRIPT" .jsonl)"
+case "$SID" in *[!A-Za-z0-9._-]*) SID="" ;; esac
+
+STAMP="$(date +%Y-%m-%dT%H-%M-%S)"
+OUT="$DIR/$STAMP${SID:+_$SID}.jsonl"
+TMP="$DIR/.$STAMP.$$.tmp"
+if ! { cp "$TRANSCRIPT" "$TMP" && mv -f "$TMP" "$OUT"; }; then
+  rm -f "$TMP"
+  exit 6
+fi
 echo "archive-transcript: $TRANSCRIPT -> $OUT"
+
+# Transcripts are append-only, so the new copy holds every older copy of this
+# session: drop those (id-named, or legacy timestamp-named with the same sessionId).
+[ -n "$SID" ] || exit 0
+for f in "$DIR"/*.jsonl; do
+  [ -f "$f" ] && [ "$f" != "$OUT" ] || continue
+  case "$(basename "$f")" in
+    *_"$SID".jsonl) ;;
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl)
+      [ "$(session_of "$f")" = "$SID" ] || continue ;;
+    *) continue ;;
+  esac
+  if rm -f "$f"; then
+    echo "archive-transcript: removed older copy $f"
+  else
+    echo "✗ archive-transcript: could not remove older copy $f" >&2
+  fi
+done
