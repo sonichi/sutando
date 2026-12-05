@@ -9,8 +9,8 @@ except the same skill name in both roots: the shipped copy wins and shadows the 
 rule `skills/install.sh` applies to the same pair.
 
 `declared(field, workspace, override=...)` is what an edge injects into a core helper: the one
-script, or none and why; `declared_values` gives a data field's value per declaring skill. Core
-helpers receive those; they do not call this.
+script, or none and why; `declared_values` gives a data field's value per declaring skill, and
+`declared_strings` a non-empty string field's. Core helpers receive those; they do not call this.
 """
 from __future__ import annotations
 
@@ -103,6 +103,21 @@ def declared_values(field: str, roots) -> list:
         if isinstance(data, dict) and field in data and data.get("enabled") is not False \
                 and audience(manifest.parent).value == USER:
             out.append((name, data[field]))
+    return out
+
+
+def declared_strings(field: str, roots) -> list:
+    """(skill name, value) per enabled manifest under `roots` whose `field` is a non-empty string;
+    the same precedence and skip rules as declared_scripts, with no script to resolve."""
+    out: list = []
+    for name, manifest in _manifests(roots):
+        try:
+            data = read_manifest(manifest)
+        except Exception:  # noqa: BLE001 — one unreadable manifest skips only itself
+            continue
+        value = data.get(field) if isinstance(data, dict) else None
+        if isinstance(value, str) and value and data.get("enabled") is not False:
+            out.append((name, value))
     return out
 
 
