@@ -1124,10 +1124,12 @@ def _validate(payload: object) -> dict:
             RELAUNCH_KEY: dict(pending), "worker_storage": _worker_storage(rows, storage)}
 
 
-def _read_record(path: Path) -> dict:
+def _read_record(path: Path, missing_ok: bool = True) -> dict:
     try:
         size = path.stat().st_size
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {"rows": [], REMOVED_KEY: [], LEGACY_PARKED_KEY: False, RELAUNCH_KEY: {}}
     if size > MAX_BYTES:
         raise SchemaError(f"connections.json: {size} bytes exceeds the {MAX_BYTES}-byte bound")
@@ -2826,9 +2828,15 @@ class NoWorkerCredential(ConnectionsError):
 
 
 WORKER_CREDENTIAL_REASONS = ("no_worker", "no_token", "ambiguous_server", "descriptor_missing",
-                             "descriptor_unresolved")
-# Why a worker acts through the core's agent instead of one of its own (`worker_mcp_credential`'s `reason`).
-WORKER_ACTS_AS_CORE_REASONS = ("no_identity", "disabled")
+                             "descriptor_unresolved", "no_identity", "disabled", "record_unreadable", "record_missing")
+# Why a worker acts through the core's agent: only with `allow_core`, and only with no identity row at all.
+WORKER_ACTS_AS_CORE_REASONS = ("no_identity",)
+WORKER_NO_IDENTITY_DETAIL = {
+    "no_identity": "it has no agent identity of its own on this server",
+    "disabled": "its own agent identity here is disabled or parked",
+    "record_unreadable": "the connections record cannot be read",
+    "record_missing": "there is no connections record to read its identity from",
+}
 # The worker seat's s-space MCP proxy runs this argv to learn whose credential to mint with (see
 # `mcp_worker_credential_argv`): a token comes from the vault to the proxy's memory, never a file.
 MCP_WORKER_CREDENTIAL_ENV = "AG2_MCP_WORKER_CREDENTIAL"
@@ -2966,20 +2974,33 @@ def proactive_author_phrase(name, host: str, workspace: Optional[Path] = None) -
 
 def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
                           environ: Optional[Mapping[str, str]] = None, vault=None,
-                          server: Optional[str] = None) -> dict:
+                          server: Optional[str] = None, allow_core: bool = False) -> dict:
     """Whose credential a worker session's MCP proxy mints with. A worker that acts as its own agent
     (`worker_enabled_identity`) answers `acts_as: "worker"` with its row and token, resolved as every room
     client resolves one (`connection_credential`: the vault's, by its `token_ref`):
     `{worker, acts_as, lane, server, agent_id, relay, bearer}`, `bearer` the secret half. A worker with no
-    identity, or a disabled or parked one, answers `{worker, acts_as: "core", reason}`: it acts through the
-    core's agent, as its notes do. The identity is the one on `server`, else on the server the seat's MCP
+    identity, a disabled or parked one, or a missing or unreadable record is refused (`no_identity`, `disabled`,
+    `record_missing`, `record_unreadable`). `allow_core`, the pool's explicit opt-in, covers one case only: a readable record
+    holding no identity row for the worker at all answers `{worker, acts_as: "core", reason: "no_identity"}`;
+    a missing or unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
     descriptor mints on (`mcp_seat_server`: the proxy's own) when known, so a token is never minted on
     another server's.
     Refused with NoWorkerCredential for no worker, for an enabled identity with no token, and
     (`ambiguous_server`) for several identities and no server to pick by; the core's is never answered."""
     if not worker or not WORKER_RE.match(worker):
         raise NoWorkerCredential("no_worker", "this session names no pool worker")
-    mine = worker_identities(worker, workspace)
+    def refuse(reason: str):
+        raise NoWorkerCredential(reason, f"worker {worker}: {WORKER_NO_IDENTITY_DETAIL[reason]}; its seat gets no "
+                                 "s-space MCP session")
+
+    # An absent record is no proof that the worker has no identity, so it is refused like an unreadable one.
+    try:
+        rows = _read_record(record_path(workspace), missing_ok=False)["rows"]
+    except FileNotFoundError:
+        refuse("record_missing")
+    except (SchemaError, OSError):
+        refuse("record_unreadable")
+    mine = [dict(r) for r in rows if r.get("worker") == worker]
     own = [r for r in mine if _serving(r)]
     server = (server or (mcp_seat_server(workspace, environ) if own else "")).strip().lower()
     if not server and len(own) > 1:
@@ -2987,8 +3008,10 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
                                  "seat's MCP descriptor names no server to pick one by")
     row = _pick_identity(worker, own, server)
     if row is None:
+        if allow_core and not mine:
+            return {"worker": worker, "acts_as": "core", "reason": "no_identity"}
         held = _pick_identity(worker, mine, server) if server else next(iter(mine), None)
-        return {"worker": worker, "acts_as": "core", "reason": "disabled" if held is not None else "no_identity"}
+        refuse("disabled" if held is not None else "no_identity")
     try:
         gateway_url, token = connection_credential(row, environ, vault=vault)
     except NoConnectionForRoom as e:
@@ -3001,14 +3024,14 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
 
 
 def mcp_worker_credential_argv(worker: str, repo: Path, python: str = "",
-                               workspace: Optional[Path] = None, server: str = "") -> list:
+                               workspace: Optional[Path] = None, server: str = "", allow_core: bool = False) -> list:
     """The argv a worker seat's MCP proxy runs for `worker_mcp_credential` (`MCP_WORKER_CREDENTIAL_ENV`
     carries it JSON-encoded): the seat's own interpreter when the launcher resolved one, else python3, and
     the workspace named outright, since the proxy runs it with a scrubbed environment; `server` pins the
-    identity a seat whose proxy mints on one server uses."""
+    identity a seat whose proxy mints on one server uses; `allow_core` carries the pool's opt-in."""
     return [python or "python3", str(Path(repo) / "scripts" / "connections.py"), "--workspace",
             str(_workspace(workspace)), "worker-mcp-credential", "--worker", worker] + \
-        (["--server", server] if server else [])
+        (["--server", server] if server else []) + (["--allow-core"] if allow_core else [])
 
 
 def worker_lane_named(name: str, workspace: Optional[Path] = None) -> bool:

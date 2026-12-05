@@ -178,6 +178,8 @@ ALLOWLIST = {
     # issued_cards never resolves the workspace: its ledger path is composed FROM the
     # caller's workspace, task_archive.py's caller-supplies-the-path rationale.
     "src/issued_cards.py",
+    # card_tap_outcome, likewise: its records sit under the workspace its caller passes.
+    "src/card_tap_outcome.py",
     # task_dispatch never resolves the workspace: worker_committed(workspace, …) reads the
     # attribution record under the root its caller (the watcher) resolved.
     "src/delivery/task_dispatch.py",

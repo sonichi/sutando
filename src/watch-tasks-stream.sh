@@ -1012,6 +1012,10 @@ dispatch_task() {
   if [ -z "${SUTANDO_INSTANCE_ID:-}" ] && [ ! -e "$CLAIMS_DIR/$filename" ]; then
     card_verdict="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
           --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT")" || true
+  elif [ ! -e "$CLAIMS_DIR/$filename" ]; then
+    # A pool worker: only its own model card, so the owner can switch it while it is busy or limited.
+    card_verdict="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
+          --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT" --worker)" || true
   fi
   if [ "$card_verdict" = switch-card-answered ]; then
     DECISION_IDENTITY="$identity"

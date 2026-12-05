@@ -73,7 +73,7 @@ import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndE
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder , heldByPacer} from './live-agent-runtime.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
@@ -1176,7 +1176,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started', timestamp: new Date().toISOString() });
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Started: ${e.sessionId}`);
 			},
 			onSessionEnd: (e) => {
@@ -1229,6 +1228,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 
 	sessionRef = session;
+	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
@@ -1762,9 +1762,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started:client_connect', timestamp: new Date().toISOString() });
-				// bodhi's onSessionStart won't re-fire (#1372 above), so start the
-				// usage ticker here too — otherwise this reconnect session emits no usage.
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Client connected after prior flush — reset metrics buffer`);
 			}
 			writeVoiceState(true);

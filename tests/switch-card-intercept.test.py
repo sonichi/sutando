@@ -342,6 +342,16 @@ class NotOwner(Intercept):
         done = sci.intercept(self.file, self.ws, self.results, REPO, run=run, log=lambda m: None)
         return out.read_text().rstrip("\n") if done else None
 
+    def test_no_hold_or_another_holder_means_no_line_here(self):
+        from unittest import mock
+        import task_delegation
+        with mock.patch.object(task_delegation, "_write", side_effect=OSError("read-only")):
+            self.assertIsNone(self.ask("what model are you using?"))
+        with mock.patch.object(task_delegation, "acquire", return_value=None):
+            self.assertEqual(sci.intercept(self.file, self.ws, self.results, REPO, run=None, log=lambda m: None), sci.HELD)
+        self.assertFalse((self.results / "task-abc.txt").exists())
+        self.assertEqual(self.calls, [], "nothing read or said while it is not this run's")
+
     def test_team_asking_which_model_is_told_its_name_only(self):
         for words, line in (("what model are you using?", "I'm running on Sonnet (1M context)."),
                             ("你在用什么模型", "我现在用的模型是 Sonnet (1M context)。"),
@@ -518,6 +528,88 @@ class CardWords(unittest.TestCase):
     def test_the_package_carries_this_very_file(self):
         pkg = REPO / "packages" / "ag2-sparrow" / "ag2_sparrow" / "card_words.py"
         self.assertEqual(pkg.read_text(), (REPO / "src" / "card_words.py").read_text())
+
+
+class StopHookWhileAnswering(unittest.TestCase):
+    """The core's turn ending while the card is being posted: its Stop hook (src/check-pending-tasks.sh)
+    must not hand the same task to the core, which posted a second card for it."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.ws = Path(self.td.name)
+        task_envelope.load_or_create_key(self.ws)
+        for d in ("tasks", "results", "deliveries", "state"):
+            (self.ws / d).mkdir(exist_ok=True)
+        self.file = self.ws / "tasks" / "task-abc.txt"
+        self.seen = []
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def stop_hook(self) -> str:
+        from _helpers.hermetic_env import isolated_child_env
+        env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), SUTANDO_CORE_SESSION="1",
+                                 SUTANDO_STOP_HOOK_WATCHER_GATE="0")
+        done = subprocess.run(["bash", str(REPO / "src" / "check-pending-tasks.sh")], input="", env=env,
+                              capture_output=True, text=True, timeout=60)
+        return done.stdout
+
+    def intercept(self, words, status="posted", rc=0):
+        if not self.file.exists():
+            self.file.write_text(task_envelope.stamp_text(task(words), self.ws))
+
+        def run(argv, **kw):
+            self.seen.append(self.stop_hook())
+            return subprocess.CompletedProcess(argv, rc, stdout=json.dumps({"status": status}) + "\n", stderr="")
+        return sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=run, log=lambda m: None)
+
+    def test_the_hook_does_not_hand_over_a_task_whose_card_is_being_posted(self):
+        self.assertEqual(self.intercept("switch account"), sci.ANSWERED)
+        self.assertEqual(len(self.seen), 1)
+        self.assertNotIn("task-abc", self.seen[0])
+        self.assertEqual(self.stop_hook().count("task-abc"), 0, "answered: its result stands")
+        self.assertFalse((self.ws / "state" / "task-delegations" / "task-abc.json").exists())
+
+    def test_a_card_not_posted_is_the_cores_again(self):
+        self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
+        self.assertIn("task-abc", self.stop_hook())
+
+    def test_no_hold_taken_means_no_card_here_and_the_core_takes_it(self):
+        # Never both: a card posted here while the hook hands the same task to the core.
+        from unittest import mock
+        import task_delegation
+        with mock.patch.object(task_delegation, "_write", side_effect=OSError("read-only")):
+            self.assertEqual(self.intercept("switch account"), "")
+        self.assertEqual(self.seen, [], "no card was posted")
+        self.assertFalse((self.ws / "results" / "task-abc.txt").exists())
+        self.assertIn("task-abc", self.stop_hook(), "the core takes it")
+
+    def test_another_holders_live_marker_is_kept_and_nothing_is_posted(self):
+        import task_delegation
+        self.file.write_text(task_envelope.stamp_text(task("switch account"), self.ws))
+        task_delegation.mark(self.ws, "task-abc", 1800)
+        theirs = (self.ws / "state" / "task-delegations" / "task-abc.json").read_text()
+        for status, rc in (("posted", 0), ("failed", 1)):
+            self.seen.clear()
+            self.assertEqual(self.intercept("switch account", status=status, rc=rc), sci.HELD)
+            self.assertEqual(self.seen, [], "no card while another holder has it")
+            self.assertEqual((self.ws / "state" / "task-delegations" / "task-abc.json").read_text(), theirs)
+        self.assertNotIn("task-abc", self.stop_hook())
+
+    def test_a_failed_post_releases_only_its_own_hold(self):
+        import task_delegation
+        self.file.write_text(task_envelope.stamp_text(task("switch account"), self.ws))
+        marker = self.ws / "state" / "task-delegations" / "task-abc.json"
+
+        def run(argv, **kw):    # another holder takes the task while the post is out
+            task_delegation.mark(self.ws, "task-abc", 1800)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        self.assertEqual(sci.intercept(self.file, self.ws, self.ws / "results", REPO, run=run, log=lambda m: None), "")
+        self.assertTrue(marker.exists(), "the other holder's marker stays")
+        marker.unlink()
+        from unittest import mock
+        with mock.patch.object(task_delegation, "release", side_effect=OSError("read-only")):
+            self.assertEqual(self.intercept("switch account", status="failed", rc=1), "")
 
 
 class Watcher(unittest.TestCase):

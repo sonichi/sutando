@@ -119,6 +119,9 @@ class Display(unittest.TestCase):
 
 class Workspace(unittest.TestCase):
     def setUp(self):
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})  # no real `claude` spawned
+        off.start()
+        self.addCleanup(off.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name)
@@ -247,6 +250,16 @@ class Surfaces(Workspace):
                     pass
         return out.getvalue()
 
+    def test_read_quota_routes_the_record_of_the_core_still_on_its_launch_account(self):
+        import core_limit_hold as clh
+        clh.record_launch_account(self.ws, self.a)
+        self.sl(self.core)
+        self._login(Path(self.core), ORG_B)  # the folder switches; the core has not restarted
+        out = json.loads(self._read_quota(["read-quota.py", "--json"]))
+        self.assertTrue(out["routed"], out)
+        self.assertTrue(out["available"], out)
+        self.assertIsNone(out["unavailable_reason"])
+
     def test_read_quota_default_and_json_output_carry_no_name(self):
         self.sl(self.other, five=90)
         self.sl(self.core)
@@ -371,10 +384,8 @@ class Dashboard(Workspace):
         self.assertEqual(self.dash._quota_account_label({"available": True}), "")
 
 
-class LaunchAccount(Workspace):
-    """A running session keeps the account it launched with; its folder's new sign-in reaches it
-    only on a restart, so the status line names the launch account and the restart."""
-
+class _Launched(Workspace):
+    STORED = True  # the folder holds a stored sign-in file, so a running session keeps its sign-in
     CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
     SEAT = "sutando-w1"
     WORKER_ENV = {"SUTANDO_WORKER_ID": "w1", "SUTANDO_TMUX_SESSION": SEAT, "SUTANDO_CORE_SESSION": ""}
@@ -389,6 +400,8 @@ class LaunchAccount(Workspace):
         self.addCleanup(patch.stop)
         self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
         self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
+        if self.STORED:
+            (Path(self.core) / clh.STORED_SIGNIN).touch()
 
     def line(self, folder, env):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": folder, **env}):
@@ -396,6 +409,16 @@ class LaunchAccount(Workspace):
 
     def switch(self, folder):
         self._login(Path(folder), ORG_B)
+
+    def record(self, env, now=T0 + 60, five=55, wrote=True):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **env}):
+            self.assertEqual(self.sl(self.core, now=now, five=five), wrote)
+        return self.rec()
+
+
+class LaunchAccount(_Launched):
+    """With a stored sign-in file a running session keeps the account it launched with; its folder's
+    new sign-in reaches it only on a restart, so the status line names the launch account and the restart."""
 
     def test_the_core_after_a_switch_names_its_launch_account_and_the_restart(self):
         self.sl(self.core)                                  # the quota record names A
@@ -446,17 +469,12 @@ class LaunchAccount(Workspace):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core}), \
                 mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
             change = self.clh.session_account_change(self.ws, self.CORE_ENV)
-        self.assertEqual(change, (self.a, self.b))
+        self.assertEqual(change, (self.a, self.b, self.clh.HELD))
 
     def test_a_core_launch_whose_account_is_unread_replaces_the_last_runs(self):
         self.clh.record_launch_account(self.ws, self.a)
         self.clh.record_launch_account(self.ws, None)
         self.assertIsNone(self.clh.running_account(self.ws))
-
-    def record(self, env, now=T0 + 60, five=55):
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **env}):
-            self.assertTrue(self.sl(self.core, now=now, five=five))
-        return self.rec()
 
     def test_a_session_launched_on_a_files_its_usage_under_a_after_its_folder_signs_in_to_b(self):
         self.sl(self.core)
@@ -532,6 +550,376 @@ class LaunchAccount(Workspace):
         self.assertEqual(qr.recorded_label(self.ws, self.a), self.old)
         self.assertIsNone(qr.recorded_label(self.ws, self.b))
         self.assertIsNone(qr.recorded_label(self.ws, None))
+
+
+
+ORG_C = ORG_A | {"organizationUuid": "cccccccc-0000-0000-0000-000000000003", "organizationName": "Org C"}
+# Each account's usage windows end at their own times: what tells one account's reading from another's.
+RESETS = {"a": (T0 + 4 * 3600, T0 + 5 * 86400), "b": (T0 + 3 * 3600, T0 + 6 * 86400),
+          "c": (T0 + 2 * 3600, T0 + 4 * 86400)}
+
+
+def _reading(spent, of="a", five=42):
+    r5, r7 = RESETS[of]
+    return {"model": {"id": "claude-opus-5-5", "display_name": "Opus"}, "cost": {"total_api_duration_ms": spent},
+            "rate_limits": {"five_hour": {"used_percentage": five, "resets_at": r5},
+                            "seven_day": {"used_percentage": 7, "resets_at": r7}}}
+
+
+class MovedInPlace(_Launched):
+    """With no stored sign-in file a running session takes its folder's new sign-in with its next
+    request. Only a reading that shows another account's usage windows proves it has: until then its
+    readings and limits are filed under neither account."""
+
+    STORED = False
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.c, self.third = ca.account_digest(ORG_C), f"{EMAIL} · Org C"
+
+    def run_line(self, spent, of="a"):
+        raw = json.dumps(_reading(spent, of)).encode()
+        with mock.patch.dict(os.environ, self.CORE_ENV), redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(raw))), \
+                mock.patch.object(self.clh.time, "time", return_value=T0 + 60):
+            self.mod.main()
+        return out.getvalue().strip()
+
+    def seen(self, env, spent, of="a", now=T0 + 60):
+        self.clh.observe_session_use(self.ws, _reading(spent, of), env, now=now)
+
+    def launch(self, env):
+        seat = self.SEAT if env is self.WORKER_ENV else None
+        self.clh.record_launch_account(self.ws, self.a, seat=seat, config_dir=self.core if seat else None)
+        return seat
+
+    def change(self, env=None):
+        return self.clh.session_account_change(self.ws, env or self.CORE_ENV)
+
+    def files(self, env, of, now=T0 + 60, five=55):
+        with mock.patch.dict(os.environ, env):
+            return qr.record_statusline(self.ws, _reading(0, of, five), now=now, config_dir=self.core,
+                                        core_dir=self.core)
+
+    def moved_to_b(self, env=None):
+        env = env or self.CORE_ENV
+        self.sl(self.core)
+        self.launch(env)
+        self.switch(self.core)
+        self.seen(env, 1)
+        self.seen(env, 2, "b")
+
+    def test_a_reading_of_the_new_accounts_windows_names_it_and_no_restart(self):
+        for env in (self.CORE_ENV, self.WORKER_ENV):
+            with self.subTest(env=env):
+                self._login(Path(self.core), ORG_A)
+                self.sl(self.core)
+                seat = self.launch(env)
+                self.seen(env, 500)                              # before the switch: on its launch account
+                self.assertIsNone(self.change(env))
+                self.switch(self.core)
+                self.seen(env, 500)
+                self.assertEqual(self.line(self.core, env), f"{self.old} · next request uses {self.new}")
+                self.assertEqual(self.clh.account_in_use(self.ws, seat), self.a)
+                self.seen(env, 500)
+                self.assertEqual(self.change(env), (self.a, self.b, self.clh.PENDING))
+                self.seen(env, 900, "b")
+                self.assertEqual(self.line(self.core, env), self.new)
+                self.assertIsNone(self.change(env))
+                self.assertEqual(self.clh.account_in_use(self.ws, seat), self.b)
+                self.seen(env, 100, "a")
+                self.assertEqual(self.line(self.core, env), self.new, "moved stays moved")
+
+    def test_a_first_reading_after_the_switch_that_is_already_the_new_accounts_proves_the_move(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.seen(self.CORE_ENV, 1)                              # idle on A through the switch
+        self.switch(self.core)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.seen(self.CORE_ENV, 2, "b")                         # its first line since is B's answer
+        self.assertIsNone(self.change())
+        self.assertEqual(self.clh.account_in_use(self.ws), self.b)
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        self.assertEqual((self.rec()["account"], self.rec()["utilization_5h"]), (self.b, 0.55))
+        self._login(Path(self.core), ORG_C)                      # B -> C: left from B's own readings
+        self.seen(self.CORE_ENV, 3, "c")
+        self.assertEqual(self.clh.account_in_use(self.ws), self.c)
+
+    def test_a_reset_a_few_seconds_off_is_the_same_window(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.seen(self.CORE_ENV, 1)
+        self.switch(self.core)
+        drift = _reading(2)
+        drift["rate_limits"]["five_hour"]["resets_at"] += 1
+        self.clh.observe_session_use(self.ws, drift, self.CORE_ENV, now=T0 + 60)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+
+    def partial(self, spent, five=0, seven=None, now=T0 + 60):
+        """A reading of A's five-hour window moved by `five` seconds, and its seven-day one by `seven` or absent."""
+        status = _reading(spent)
+        status["rate_limits"]["five_hour"]["resets_at"] += five
+        if seven is None:
+            del status["rate_limits"]["seven_day"]
+        else:
+            status["rate_limits"]["seven_day"]["resets_at"] += seven
+        self.clh.observe_session_use(self.ws, status, self.CORE_ENV, now=now)
+        return status
+
+    def test_a_window_missing_from_a_reading_is_no_proof(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.seen(self.CORE_ENV, 1)
+        self.switch(self.core)
+        status = self.partial(2)                                 # the same 5h reset, no 7d field
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+        with mock.patch.dict(os.environ, self.CORE_ENV):
+            self.assertFalse(qr.record_statusline(self.ws, status, now=T0 + 60, config_dir=self.core,
+                                                  core_dir=self.core))
+        self.clh.observe_session_use(self.ws, {"cost": {"total_api_duration_ms": 3}}, self.CORE_ENV, now=T0 + 60)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING), "no window at all is no proof either")
+
+    def test_a_window_in_both_readings_proves_the_move_only_when_its_reset_is_over_a_minute_off(self):
+        slack = int(self.clh.RESET_SLACK_S)
+        for seven, moved in ((slack + 1, True), (slack - 1, False), (-slack - 1, True), (-slack, False)):
+            with self.subTest(seven=seven):
+                self._login(Path(self.core), ORG_A)
+                self.clh.record_launch_account(self.ws, self.a, now=T0 + seven)   # each case its own run
+                self.seen(self.CORE_ENV, 1)
+                self.switch(self.core)
+                self.partial(2, seven=seven)
+                self.assertEqual(self.clh.account_in_use(self.ws), self.b if moved else self.a)
+
+    def test_a_late_partial_reading_of_the_account_left_is_not_filed(self):
+        self.moved_to_b()
+        partial = _reading(0)
+        del partial["rate_limits"]["seven_day"]
+        self.assertTrue(self.clh.reading_of_account_left(self.ws, partial, self.CORE_ENV, now=T0 + 60))
+        self.assertFalse(self.clh.reading_of_account_left(self.ws, {}, self.CORE_ENV, now=T0 + 60))
+
+    def test_a_switch_away_and_back_starts_over(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        for spent in (1, 2, 3):
+            self.seen(self.CORE_ENV, spent)
+        self.assertEqual(self.change()[2], self.clh.LIKELY)
+        self._login(Path(self.core), ORG_A)
+        self.clh.observe_session_switch(self.ws, None, T0 + 61)  # seen by a monitor, not by this session
+        self.switch(self.core)
+        self.seen(self.CORE_ENV, 3)
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING), "the same account, a later switch")
+
+    def test_a_request_in_flight_across_the_change_proves_nothing_and_files_nothing(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        self.seen(self.CORE_ENV, 1)
+        self.seen(self.CORE_ENV, 2)                              # the old account's request finishing
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"{self.old} · next request uses {self.new}")
+        self.assertFalse(self.files(self.CORE_ENV, "a"))
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+        self.seen(self.CORE_ENV, 3)                              # a second one, still showing A's windows
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.LIKELY))
+        self.assertEqual(self.line(self.core, self.CORE_ENV), self.new, "the line no longer waits on a restart")
+        self.assertFalse(self.files(self.CORE_ENV, "a"), "A's numbers are never filed under B")
+        self.assertEqual((self.rec()["account"], list(self.rec()["accounts"])), (self.a, [self.a]))
+        self.assertEqual(qa.core_current_account(self.ws), self.a)
+        self.seen(self.CORE_ENV, 4, "b")
+        self.assertIsNone(self.change())
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        self.assertEqual((self.rec()["account"], self.rec()["utilization_5h"]), (self.b, 0.55))
+
+    def test_a_late_answer_from_the_account_left_is_not_filed_under_the_new_one(self):
+        self.moved_to_b()
+        self.assertFalse(self.files(self.CORE_ENV, "a", five=99), "sent before the move, answered after")
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        self.assertEqual(self.rec()["utilization_5h"], 0.55)
+        late = T0 + 61 + self.clh.MOVE_SETTLE_S
+        self.assertTrue(self.files(self.CORE_ENV, "a", now=late, five=56), "long after, the windows are its own")
+        self.assertFalse(self.clh.reading_of_account_left(self.ws, _reading(0), {}, now=T0 + 60), "not a known session")
+        with mock.patch.object(self.clh, "reading_of_account_left", side_effect=OSError):
+            self.assertTrue(self.files(self.CORE_ENV, "b", now=late + 1), "unread is filed as before")
+        use = self.ws / "state" / self.clh.SIGNIN_USE_FILE
+        use.write_text(json.dumps({**json.loads(use.read_text()), "moved_at": None}))
+        self.assertFalse(self.clh.reading_of_account_left(self.ws, _reading(0), self.CORE_ENV, now=T0 + 60))
+
+    def test_a_limit_hit_before_the_move_is_proved_is_filed_under_neither_account(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        self.seen(self.CORE_ENV, 1)
+        before = self.rec()
+        with mock.patch.dict(os.environ, self.CORE_ENV):
+            self.assertFalse(qr.record_rate_limit(self.ws, now=T0 + 70, config_dir=self.core, core_dir=self.core))
+            self.assertEqual(self.rec(), before, "the launch account is not marked rejected")
+            self.seen(self.CORE_ENV, 2, "b")
+            later = T0 + 61 + self.clh.MOVE_SETTLE_S
+            self.assertTrue(qr.record_rate_limit(self.ws, now=later, config_dir=self.core, core_dir=self.core))
+        self.assertEqual(self.rec()["account"], self.b)
+        self.assertNotIn("rejected_by", self.rec()["accounts"][self.a])
+
+    def test_a_limit_just_after_the_move_is_filed_under_neither_account_and_later_under_the_one_in_use(self):
+        self.moved_to_b()                                        # proved at T0 + 60
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        before = self.rec()
+
+        def limit(now):
+            with mock.patch.dict(os.environ, self.CORE_ENV):
+                return qr.record_rate_limit(self.ws, now=now, config_dir=self.core, core_dir=self.core)
+
+        self.assertFalse(limit(T0 + 70), "it may answer a request sent on A")
+        self.assertFalse(limit(T0 + 60 + self.clh.MOVE_SETTLE_S))
+        self.assertEqual(self.rec(), before, "B's availability is unchanged, and A's")
+        self.assertTrue(qa.from_statusline(self.rec(), workspace=self.ws))
+        with mock.patch.object(self.clh, "just_moved", side_effect=OSError):
+            self.assertFalse(qr._just_moved(self.ws, T0 + 70), "unread is filed as before")
+        self.assertFalse(self.clh.just_moved(self.ws, {}, now=T0 + 70), "not a known session")
+        with mock.patch.object(self.clh, "_launch_record", side_effect=OSError):
+            self.assertFalse(self.clh.just_moved(self.ws, self.CORE_ENV, now=T0 + 70))
+            self.assertFalse(self.clh.reading_of_account_left(self.ws, _reading(0), self.CORE_ENV, now=T0 + 70))
+        self.assertTrue(limit(T0 + 61 + self.clh.MOVE_SETTLE_S))
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["rejected_by"]), (self.b, "stopfailure"))
+        self.assertNotIn("rejected_by", rec["accounts"][self.a])
+
+    def test_each_switch_needs_its_own_proof(self):
+        self.moved_to_b()                                        # A -> B, proved
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        self._login(Path(self.core), ORG_A)                      # B -> A
+        self.seen(self.CORE_ENV, 2, "b")
+        self.assertEqual(self.change(), (self.b, self.a, self.clh.PENDING))
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"{self.new} · next request uses {self.old}")
+        self.seen(self.CORE_ENV, 3, "a")
+        self.assertIsNone(self.change())
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+        self.switch(self.core)                                   # A -> B again: the first proof is spent
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.seen(self.CORE_ENV, 3, "a")
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+        self.seen(self.CORE_ENV, 4, "b")
+        self.assertEqual(self.clh.account_in_use(self.ws), self.b)
+
+    def test_a_second_change_names_the_account_last_moved_to(self):
+        self.moved_to_b()
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        self._login(Path(self.core), ORG_C)
+        self.assertEqual(self.change(), (self.b, self.c, self.clh.PENDING))
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"{self.new} · next request uses {self.third}")
+        self.assertEqual(self.clh.account_in_use(self.ws), self.b)
+        self.assertEqual(qa.core_current_account(self.ws), self.b)
+
+    def test_a_request_total_that_starts_over_is_counted_from_there(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        self.seen(self.CORE_ENV, 900)
+        self.seen(self.CORE_ENV, 100)                            # a new conversation: not a finished request
+        self.seen(self.CORE_ENV, 200)
+        self.assertEqual(self.change()[2], self.clh.PENDING)
+        self.seen(self.CORE_ENV, 300)
+        self.assertEqual(self.change()[2], self.clh.LIKELY)
+
+    def test_windows_that_have_ended_are_not_compared(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        self.clh.observe_session_use(self.ws, {"cost": {"total_api_duration_ms": 1}}, self.CORE_ENV, now=T0 + 60)
+        self.seen(self.CORE_ENV, 2, "b")                         # the first windows seen: whose is not known
+        self.assertEqual(self.change()[2], self.clh.PENDING)
+        after = RESETS["b"][1] + 1
+        self.seen(self.CORE_ENV, 3, "c", now=after)              # every kept window has ended: start over
+        self.assertEqual(self.change()[2], self.clh.LIKELY)
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+
+    def test_the_whole_line_after_a_move_reads_as_any_session_on_the_new_account(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        first, second = self.run_line(10), self.run_line(20, "b")
+        self.assertEqual(first, f"Opus · 5h 42% · 7d 7% · {self.old} · next request uses {self.new}")
+        self.assertEqual(second, f"Opus · 5h 42% · 7d 7% · {self.new}")
+        self.assertEqual(self.rec()["account"], self.b, "the reading that proved the move files under B")
+
+    def test_a_reading_that_cannot_be_kept_still_prints_the_line(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        with mock.patch.object(self.clh, "observe_session_use", side_effect=OSError):
+            self.assertEqual(self.run_line(10), f"Opus · 5h 42% · 7d 7% · {self.old} · next request uses {self.new}")
+
+    def test_unknown_claims_neither_the_new_account_nor_a_restart(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        for status in (None, {}, {"cost": None}, {"cost": {"total_api_duration_ms": True}},
+                       {"rate_limits": {"five_hour": None, "seven_day": {"resets_at": True}}}):
+            self.clh.observe_session_use(self.ws, status, self.CORE_ENV, now=T0 + 60)
+        line = self.line(self.core, self.CORE_ENV)
+        self.assertEqual(line, f"{self.old} · next request uses {self.new}")
+        self.assertNotIn("restart", line)
+        self.seen({}, 900, "b")                                  # not the core nor a worker: never its proof
+        self.assertEqual(self.line(self.core, self.CORE_ENV), line)
+        with mock.patch.object(self.clh, "observe_session_switch", return_value=None):
+            self.seen(self.CORE_ENV, 900, "b")                   # the folder's switch unread: nothing kept
+        self.assertEqual(self.line(self.core, self.CORE_ENV), line)
+        (self.ws / "state" / self.clh.SIGNIN_USE_FILE).write_text("[]")
+        self.assertEqual(self.line(self.core, self.CORE_ENV), line, "an unreadable record proves nothing")
+        self.path.unlink()
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"previous account · next request uses {self.new}")
+        with mock.patch.object(self.clh, "write_status", side_effect=OSError):
+            self.seen(self.CORE_ENV, 5)                          # never raises
+
+    def test_a_stored_sign_in_file_keeps_the_restart_hint_whatever_was_seen(self):
+        self.moved_to_b()
+        (Path(self.core) / self.clh.STORED_SIGNIN).touch()
+        self.seen(self.CORE_ENV, 3, "b")
+        self.assertEqual(self.line(self.core, self.CORE_ENV), f"{self.old} · restart to use {self.new}")
+        self.assertEqual(self.clh.account_in_use(self.ws), self.a)
+
+    def test_proof_belongs_to_one_launch(self):
+        self.moved_to_b()
+        self.clh.record_launch_account(self.ws, self.a, now=T0 + 999)   # a new run on A: not yet moved
+        self.assertEqual(self.change(), (self.a, self.b, self.clh.PENDING))
+        self.seen(self.CORE_ENV, 1)
+        self.seen(self.CORE_ENV, 2, "b")
+        self.assertIsNone(self.change())
+
+    def test_usage_files_under_the_new_account_once_moved_and_under_neither_before(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.switch(self.core)
+        self.seen(self.CORE_ENV, 1)
+        self.assertFalse(self.files(self.CORE_ENV, "a"))
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["utilization_5h"], list(rec["accounts"])), (self.a, 0.42, [self.a]))
+        self.assertEqual(qa.core_current_account(self.ws), self.a)
+        self.seen(self.CORE_ENV, 2, "b")
+        self.assertTrue(self.files(self.CORE_ENV, "b"))
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["utilization_5h"]), (self.b, 0.55), "the core's numbers are B's now")
+        self.assertEqual(rec["accounts"][self.a]["utilization_5h"], 0.42, "A keeps its own last reading")
+        self.assertEqual(rec["identity"]["label"], self.new)
+        self.assertEqual(qa.core_current_account(self.ws), self.b)
+        self.assertTrue(qa.from_statusline(rec, workspace=self.ws))
+
+    def test_a_moved_worker_files_under_the_new_account_beside_a_core_not_yet_moved(self):
+        self.sl(self.core)
+        self.launch(self.CORE_ENV)
+        self.launch(self.WORKER_ENV)
+        self.switch(self.core)
+        self.seen(self.WORKER_ENV, 1)
+        self.seen(self.WORKER_ENV, 2, "b")
+        self.assertTrue(self.files(self.WORKER_ENV, "b"))
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["utilization_5h"]), (self.a, 0.42), "the core is still on A")
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.55)
 
 
 class OwnerOnly(Workspace):

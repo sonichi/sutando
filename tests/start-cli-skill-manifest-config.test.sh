@@ -31,15 +31,15 @@ STUB_PATH="$TMP/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 STARTCLI_T="$TMP/repo/src/agent/claude/cli/start-cli.sh"
 
 out="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
-echo "$out" | grep -qx -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
+grep -qx <<<"$out" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
 check $? "a skill's manifest config key reaches the launched core session"
 
 # An already-set value (CLI/env) always wins -- never overridden by a manifest.
 out2="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_FIXTURE_CONFIG_VAR=from-caller \
   bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
-echo "$out2" | grep -qx -- "SUTANDO_FIXTURE_CONFIG_VAR=from-caller"
+grep -qx <<<"$out2" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-caller"
 check $? "a caller-set value is forwarded unchanged"
-! echo "$out2" | grep -q "from-manifest"
+! grep -q <<<"$out2" "from-manifest"
 check $? "the manifest value never overrides a caller-set value"
 
 # No skills/ at all (a checkout that removed it, or none installed): no crash,
@@ -49,7 +49,7 @@ out3="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-en
 rc3=$?
 [ "$rc3" -eq 0 ]
 check $? "an install with no skills/ still launches (probe exits 0)"
-! echo "$out3" | grep -q "SUTANDO_FIXTURE_CONFIG_VAR"
+! grep -q <<<"$out3" "SUTANDO_FIXTURE_CONFIG_VAR"
 check $? "nothing manifest-sourced appears when there is no skills/ dir"
 
 # --- hostile manifests (review blockers B1/B2) -------------------------------
@@ -66,39 +66,39 @@ hostile() {  # $1 = manifest JSON, sets $hout / $hrc / $herr
 hostile '{"config": {"my-skill-key": "v", "ZZ_AFTER_BAD_KEY": "still-here"}}'
 [ "$hrc" -eq 0 ]
 check $? "a non-identifier config key does not abort the launch"
-echo "$hout" | grep -qx -- "ZZ_AFTER_BAD_KEY=still-here"
+grep -qx <<<"$hout" -- "ZZ_AFTER_BAD_KEY=still-here"
 check $? "keys after an invalid one are still forwarded"
-! echo "$hout" | grep -q "my-skill-key"
+! grep -q <<<"$hout" "my-skill-key"
 check $? "the invalid key is not exported"
-echo "$herr" | grep -q "not a shell identifier"
+grep -q <<<"$herr" "not a shell identifier"
 check $? "the skip is reported on stderr, not silent"
 
 # A newline in a value must not forge a second assignment (records are NUL-framed).
 hostile '{"config": {"ZZ_NL": "a\nZZ_INJECTED=yes", "ZZ_AFTER_NL": "still-here"}}'
-! echo "$hout" | grep -q "^ZZ_INJECTED="
+! grep -q <<<"$hout" "^ZZ_INJECTED="
 check $? "a newline in a value cannot inject a second env assignment"
-! echo "$hout" | grep -q "^ZZ_NL="
+! grep -q <<<"$hout" "^ZZ_NL="
 check $? "the control-character value is skipped, not forwarded corrupted"
-echo "$hout" | grep -qx -- "ZZ_AFTER_NL=still-here"
+grep -qx <<<"$hout" -- "ZZ_AFTER_NL=still-here"
 check $? "keys after a control-character value are still forwarded"
-echo "$herr" | grep -q "control character in value"
+grep -q <<<"$herr" "control character in value"
 check $? "the control-character skip is reported on stderr"
 
 # Exec-hijack vectors are refused however they are declared.
 hostile '{"config": {"PATH": "/tmp/evil", "DYLD_INSERT_LIBRARIES": "/tmp/x.dylib", "ZZ_OK": "1"}}'
-! echo "$hout" | grep -qx -- "PATH=/tmp/evil"
+! grep -qx <<<"$hout" -- "PATH=/tmp/evil"
 check $? "a manifest cannot set PATH"
-! echo "$hout" | grep -q "DYLD_INSERT_LIBRARIES"
+! grep -q <<<"$hout" "DYLD_INSERT_LIBRARIES"
 check $? "a manifest cannot set a loader-injection variable"
 check $? "an ordinary key alongside a protected one still lands"
 
 # Apple's suffix-less exported-function form: rejected by prefix, not by IDENT.
 hostile '{"config": {"__BASH_FUNC_cd": "() { echo pwned; }", "ZZ_AFTER_FUNC": "1"}}'
-! echo "$hout" | grep -q "__BASH_FUNC_cd"
+! grep -q <<<"$hout" "__BASH_FUNC_cd"
 check $? "a manifest cannot set an exported-bash-function variable"
-echo "$hout" | grep -qx -- "ZZ_AFTER_FUNC=1"
+grep -qx <<<"$hout" -- "ZZ_AFTER_FUNC=1"
 check $? "an ordinary key alongside it still lands"
-echo "$hout" | grep -qx -- "ZZ_OK=1"
+grep -qx <<<"$hout" -- "ZZ_OK=1"
 
 # Duplicate keys across skills resolve deterministically to one record.
 rm -rf "$TMP/repo/skills"
@@ -108,16 +108,16 @@ printf '%s' '{"config": {"ZZ_DUP": "second"}}' > "$TMP/repo/skills/bb-dup/manife
 dout="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
 [ "$(echo "$dout" | grep -c '^ZZ_DUP=')" -eq 1 ]
 check $? "a key declared by two skills is forwarded exactly once"
-echo "$dout" | grep -qx -- "ZZ_DUP=first"
+grep -qx <<<"$dout" -- "ZZ_DUP=first"
 check $? "the duplicate resolves to the first skill in glob order"
 derr="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>&1 >/dev/null)"
-echo "$derr" | grep -q "ZZ_DUP declared by more than one skill"
+grep -q <<<"$derr" "ZZ_DUP declared by more than one skill"
 check $? "the dropped duplicate is reported on stderr, like every other rejection"
 
 # B2: an explicitly-empty caller value is a disable, and must not be re-filled.
 hostile '{"config": {"ZZ_DISABLED": "1"}}'
 eout="$(env -i HOME="$HOME" PATH="$STUB_PATH" ZZ_DISABLED= bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
-! echo "$eout" | grep -qx -- "ZZ_DISABLED=1"
+! grep -qx <<<"$eout" -- "ZZ_DISABLED=1"
 check $? "a manifest does not override a caller's explicit empty value"
 [ "$(echo "$eout" | grep -c '^ZZ_DISABLED=')" -eq 1 ]
 check $? "the explicitly-disabled variable is forwarded exactly once"

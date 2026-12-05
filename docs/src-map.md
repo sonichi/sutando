@@ -43,6 +43,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`browser-tools.ts`** — Browser & screen tools — Chrome tab control, scrolling, screenshots, and vision descriptions.
 - **`browser.mjs`** — Sutando browser automation — lightweight Playwright wrapper.
 - **`call-stats.py`** — Call statistics — summarize phone call activity over a time window.
+- **`card_tap_outcome.py`** — A card tap the task watcher ran in the core's place, recorded so it never runs twice.
 - **`card_words.py`** — What anyone but the owner is told about this agent's account and model, and the words that ask: one policy for the core (switch_card_intercept) and every connector (ag2_sparrow.card_desk, a sync_from_src copy).
 - **`cartesia-stt-provider.ts`** — Cartesia ink-whisper STT provider — drop-in replacement for GeminiBatchSTTProvider.
 - **`cartesia-tts.ts`** — Cartesia sonic-3 TTS — generates WAV audio files from text.
@@ -51,6 +52,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`channel_env_containment.py`** — Shared containment policy for a channel's `.env` credential file.
 - **`channel_env_resolve.py`** — Pick the channel env file a caller should source for `channels/<source>`.
 - **`channel_token.py`** — Shared token-resolution policy for the channel bridges.
+- **`channel_unhealthy_exit.py`** — Exit contract for a channel bridge that is alive but has stayed unhealthy.
 - **`chat-ui.ts`** — Sutando Chat UI — clean full-page chat experience.
 - **`chat_bridges.py`** — The chat-app bridges (Telegram, Discord, Slack): which are skipped on this host, set up, and running.
 - **`chat_redaction.py`** — The chat-body redaction CHAIN, owned in one place.
@@ -63,7 +65,10 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`claude_model_name.py`** — Model names the Claude CLI's `--model` and `/model` accept: an alias or a `claude-*` id.
 - **`claude_model_switch.py`** — What switching Claude Code's model by typing `/model` relies on: which model names may be typed, the two texts Claude Code answers with, and whether its input box is empty (read by the core's own parser, src/pane_composer.py).
 - **`claude_routing.sh`** — Whether Claude sessions are routed through the local credential proxy or call Anthropic directly.
+- **`claude_setup_token.py`** — Per-account `claude setup-token` tokens for the Claude core, used by the credential proxy.
+- **`claude_setup_token.sh`** — Sourced.
 - **`claude_signed_in.py`** — Detect a Claude config dir that is not signed in on its own, and tell the owner how to sign it in.
+- **`claude_signin_handoff.py`** — Claude Code's own sign-in, left waiting for the code a person types somewhere else (a phone).
 - **`cli_wedge.py`** — CLI progress detector for the core's tmux pane — advisory only.
 - **`cli_wedge_patterns.py`** — The abnormal-banner table of the CLI progress detector: text on a pane that says the CLI is parked (a login prompt, a provider limit, a compaction, an error it sits on), as data.
 - **`client-frame-hub.ts`** — Client-frame hub: optional voice plugins register handlers; the host offers them every client JSON frame it does not own.
@@ -90,8 +95,10 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core_gate_notice.py`** — Tell each task waiting behind a blocked core why it is on hold.
 - **`core_heartbeat.py`** — Per-host heartbeat for sutando-core sessions.
 - **`core_held_inbox.py`** — The core's inbox while a provider limit keeps the core from launching at all.
+- **`core_input_hold.py`** — The hold file a host sets around a core re-launch, and the lock that makes it exact.
 - **`core_limit_hold.py`** — Hold the core's relaunch while its provider refuses it for a limit.
 - **`core_lineage.py`** — Which conversation this host's core is having, and which it had before.
+- **`core_model_pick.py`** — The model the Claude core starts on: `<workspace>/state/core-model`, one line, passed as `--model`.
 - **`core_quota_notice.py`** — The core's quota notice: the account card, unasked, in the owner's DM once the core is out of usage.
 - **`core_recovery_state.py`** — The core's recovery record (`core_recovery.v1`): one derivation, one writer.
 - **`core_restart_intent.py`** — core_restart_intent.py — the owner's easy-restart intent file (sonichi#2401).
@@ -113,6 +120,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`dedup_recovery.py`** — Recovery for a `[deduped: <holder>]` result whose holder never answered.
 - **`dedup_soundness.py`** — Is a `[deduped: X]` sound?
 - **`detached_action.py`** — Run an action that can kill its caller (a restart of the session the caller lives in) in its own session, and know its outcome by a deadline.
+- **`detached_login.py`** — The process side of a sign-in that outlives the call that started it: a CLI's own sign-in run by a small detached supervisor, recorded by pid AND start time so that only that very process is ever signalled, and one lock over its state dir.
 - **`discord-bridge.py`** — Discord bridge for Sutando — listens for DMs, writes to tasks/, sends replies from results/.
 - **`discord-read.py`** — Read recent messages from a Discord channel via REST API.
 - **`discord_access.py`** — Shared Discord collaborator policy and verified task admission.
@@ -163,6 +171,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`issued_cards.py`** — The agent panel cards this agent itself posted, so a card click counts only as an answer to one of them.
 - **`lane_dedupe.py`** — Cross-lane duplicate guard: one room message becomes one task per agent, answered by its owner lane when known.
 - **`launch_hooks.py`** — Launch hooks: the scripts installed skills declare with the manifest field `on_launch`, each started once per core launch, detached, so no launch waits on or fails because of one.
+- **`limit_auto_switch.py`** — On a usage limit, switch the session to the next model that has quota, once, when the owner has turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scripts/switch-model.sh).
 - **`live-agent-runtime.ts`** — LiveAgentRuntime — step 5a-2 of the interaction-planes refactor.
 - **`local_api_gate.py`** — The one gate for the loopback HTTP services' privileged routes.
 - **`local_record.py`** — Local JSON records: one object per file under a directory, each written whole in one rename and read back only when its file name is a safe single path segment that the record itself names.
@@ -217,7 +226,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`quota_availability.py`** — Shared authority for whether Claude quota telemetry is usable.
 - **`quota_projection.py`** — Quota usage history + even-pace projection series for the dashboard chart.
 - **`quota_record.py`** — One writer of `state/quota-state.json` from Claude Code's own reports, for logins without the credential proxy: the status line's `rate_limits` and the StopFailure hook's `error: "rate_limit"`.
-- **`quota_status.py`** — The core's Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
+- **`quota_status.py`** — The core's (or a pool worker's) Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
 - **`reachability-endpoints.ts`** — Direct-reachability endpoint detection (US-10, Tier 2b) — "call your agent from another device and still reach YOUR core, directly, without routing through the cloud."
 - **`read_discord_channel.py`** — Gated Discord channel reader — compatibility wrapper over the shared reader and the shared contextNotFrom policy.
 - **`recording-state.ts`** — Shared recording state — used by both browser-tools.ts (describeScreenTool) and recording-tools.ts (scrollAndDescribeTool, screenRecordTool, etc.)
@@ -244,7 +253,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`runtime-health.py`** — runtime-health.py — derive this Sutando core's live health as one JSON object.
 - **`runtime_models.py`** — The models the core's runtime itself offers, read from its own model picker, by exact name.
 - **`runtime_observation.py`** — Runtime observations: one leased record per seat, written by whatever observes that seat's CLI.
-- **`runtime_profile.py`** — The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name.
+- **`runtime_profile.py`** — The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name and the account it is signed in to.
 - **`safe_number.py`** — One reader for a number from untrusted JSON (a ledger, a record, a payload).
 - **`scan-call-logs.py`** — Proactive call log scanner — detects issues and classifies by actionability.
 - **`schedule-crons-session-hint.sh`** — SessionStart hook — reminds the core agent to run /startup at the start of every session (including post-compaction restarts).
@@ -267,7 +276,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`skill-manifest-config.sh`** — Generic, skill-agnostic: reads every installed skill's manifest.json "config" block (skills/MANIFEST.md's own convention, previously Node-only via inline-tools.ts) and prints "KEY=VALUE" for each key, NUL-terminated.
 - **`skill-setup-runner.ts`** — Shared runner for optional skills' setup() hooks.
 - **`skill_audience.py`** — Who a skill is for, and whether this install may link it: the one decision every installer calls.
-- **`skill_config.py`** — A skill's config value, read CLI > env > the skill's manifest `config` block (skills/MANIFEST.md).
+- **`skill_config.py`** — A skill's config value, read CLI > env > the host's `.env` > the skill's manifest `config` block (skills/MANIFEST.md).
 - **`skill_hooks.py`** — Discovery for skill-declared Claude Code hooks (`hooks` in a skill manifest).
 - **`skill_install.py`** — Atomic, fail-closed installs of skill directories into the core's skills dir.
 - **`skill_roots.py`** — Where installed skills live, and what their manifests declare — the one Python scan of the sanctioned roots: the engine's `<repo>/skills` and the owner's `<workspace>/skills`, the pair `skills/install.sh` links (the TS loader `loadSkillManifestTools` scans these and more; consumers and their roots are listed in skills/MANIFEST.md).
@@ -406,6 +415,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 - **`build-core-settings.mjs`** — Build the Claude Code `--settings` JSON for the Sutando core session.
 - **`project-has-stop-hook.mjs`** — Exit 0 when a settings file's hooks.Stop runs `bash <script>` for the same file as <script>, else 1.
+- **`seed_claude_config.py`** — Answer, in a scoped CLAUDE_CONFIG_DIR, the Claude Code first-run questions a detached session cannot: onboarding, folder trust for each dir it is given, and (on request) the bypass-permissions acknowledgement.
 - **`session-launch.sh`** — src/agent/claude/cli/session-launch.sh — shared claude-CLI session launch mechanics, sourced by the core's own launcher and by a pool worker's own launcher (a separate script, outside core/src/).
 - **`start-cli.sh`** — src/agent/claude/cli/start-cli.sh — canonical launch script for the sutando-core tmux session.
 - **`sutando-shell-setup.sh`** — sutando-shell-setup — configure the `claude-sutando` shell alias.
@@ -553,6 +563,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 - **`__init__.py`** — _(no header comment)_
 - **`attachment.py`** — Shared file-attachment allowlist for `[file:|send:|attach:]` markers.
+- **`public_digest.py`** — Which 64-hex digests in an outgoing body have verified public provenance.
 - **`result.py`** — Final scan applied to a Team-tier result before any router reads its markers.
 - **`unfurl.py`** — Whether an outgoing chat post should render link preview cards.
 

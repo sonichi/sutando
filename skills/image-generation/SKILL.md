@@ -1,27 +1,83 @@
 ---
 name: image-generation
-description: "Generate an image from a prompt or edit an existing one (Gemini image model, standard library only, any Gemini key the resolver finds) and attach the file to the reply; generate a video with Veo when the google-genai SDK is installed. Use when the owner asks for a picture, logo, hero image, mockup, illustration, edited photo, or a short video clip."
+description: "Generate an image from a prompt by asking the owner's image-capable chat agent in a configured room (then an ordered list of fallback agents, one at a time, if it does not answer in time) and attach the file to the reply; with the Gemini opt-in, also edit an image or make a short Veo video. Use when the owner asks for a picture, logo, hero image, mockup, illustration, edited photo, or a short video clip."
 ---
 
 # Image and video generation
 
 `scripts/generate.py` makes an image (or a video) from a prompt and prints **one JSON line** on
-stdout. Nothing to install for images: it calls the Gemini REST API with the standard library and
-takes the key from the credential resolver (`gemini-image`: the managed key of a desktop install,
-else `GEMINI_API_KEY` / `GEMINI_VOICE_API_KEY`). Never run `pip` for this skill; `Pillow` is
-optional (input resizing, jpg/webp conversion) and `google-genai` is only needed for `--video`.
+stdout. Never run `pip` for this skill. It has two backends:
+
+- **room (default).** The ask is posted in `IMAGE_WRITER_ROOM` with `IMAGE_WRITER_AGENT`'s mxid in
+  the body (that is what triggers it) and a fresh random request code (`img-xxxxxx`). The agent is
+  asked to post the image either as a reply to that message or with the exact code in the image's
+  caption. An image from the asked agent counts only if it replies to or is threaded on one of this
+  request's asks (any of its asks once fallbacks are asked), or it has no reply or thread
+  relation at all and its own caption carries this request's code. An image related to another
+  message is never taken by its code. Nothing else is accepted: a standalone image without the code is not taken even
+  if the agent later replies in text, and a concurrent or late request to the same agent cannot
+  match, since its code differs. When only such untied images arrive, the result is `no_image`
+  saying so. It downloads the image
+  through `agent-room-ops` (`room_ops.py fetch`, as this agent) and saves it under `results/media`.
+  If no image arrives within `IMAGE_PRIMARY_WAIT_S`, the next agent in `IMAGE_FALLBACK_AGENT` (a
+  comma-separated, ordered list) is asked, once each, each with the same wait. A late image from any
+  agent already asked still counts. `IMAGE_DEADLINE_S` bounds the whole run, so it can end before
+  the later fallbacks are reached. Text to image only.
+- **gemini (opt-in only).** `IMAGE_BACKEND=gemini` or `--backend gemini`: the Gemini REST API with
+  the standard library, the key from the credential resolver (`gemini-image`: the managed key of a
+  desktop install, else `GEMINI_API_KEY` / `GEMINI_VOICE_API_KEY`). Editing an image (`--input`)
+  and video (`--video`, needs `google-genai`) exist only here. `Pillow` is optional (input
+  resizing, jpg/webp conversion).
+
+## Configure
+
+Config is read CLI > env > this skill's `manifest.json` `config` block. Nothing account-specific is
+shipped: the room and agents are empty until the owner sets them.
+
+| key | default | meaning |
+|---|---|---|
+| `IMAGE_BACKEND` | `room` | `room` or `gemini` |
+| `IMAGE_WRITER_ROOM` | empty | room id where the image agent takes asks; this agent must be able to post and read there |
+| `IMAGE_WRITER_AGENT` | empty | mxid of the image-capable agent asked first |
+| `IMAGE_FALLBACK_AGENT` | empty | comma-separated mxids, asked one at a time in this order, each once, when no image has arrived in time; empty for none |
+| `IMAGE_PRIMARY_WAIT_S` | `300` | seconds each agent gets before the next fallback is asked |
+| `IMAGE_DEADLINE_S` | `600` | total seconds for the whole run |
+| `IMAGE_ROOM_OPS` | empty | path to `room_ops.py` when it is not in the `agent-room-ops` skill beside this one |
+| `IMAGE_MODEL` / `VIDEO_MODEL` | see manifest | Gemini models (opt-in backend) |
+
+The room path can take minutes: run it in the background (not a long foreground wait) and deliver
+when it returns.
+
+### Which identity posts the ask
+
+The ask and the reads go through `room_ops.py`, which takes its server and credential from
+`GATEWAY_URL` / `GATEWAY_TOKEN` (then `RELAY_*`, `REMOTE_TASK_TOKEN`). It does not read
+`AG2_REMOTE_TOKEN` from the environment. So a script that must post as a specific identity (an agent
+that is a member of `IMAGE_WRITER_ROOM`) passes that identity's connection explicitly:
+
+```bash
+GATEWAY_URL='<relay URL of that identity>' GATEWAY_TOKEN='<secret of that identity>' \
+  python3 "$G" --prompt "..."
+```
+
+Without them `room_ops` falls back to whatever credential it finds, which may point at a different
+or retired server. A retired server answers HTTP 410 ("realm closed"); the script then returns
+`room_error` whose remedy names `GATEWAY_URL` / `GATEWAY_TOKEN`.
 
 ## Run it
 
 ```bash
 G="<this skill's directory>/scripts/generate.py"
 python3 "$G" --prompt "A flat-design mascot for a note-taking app, teal and cream"     # text-to-image
-python3 "$G" --input photo.jpg --prompt "Replace the background with a sunset"          # edit
 python3 "$G" --prompt "A cute robot" --output "<workspace>/results/media/robot.png"     # explicit path
-python3 "$G" --video --prompt "A timelapse of a city at sunset" [--aspect 9:16]         # video (SDK)
+python3 "$G" --backend gemini --input photo.jpg --prompt "Replace the background"       # edit (Gemini opt-in)
+python3 "$G" --backend gemini --video --prompt "A city timelapse" [--aspect 9:16]       # video (Gemini + SDK)
 ```
 
-Output lands at `<workspace>/results/media/generated-<ts>.png` (`.mp4` for video), which is inside
+Output lands at `<workspace>/results/media/generated-<ts>.png` (the posted format's own extension
+when the agent sends a jpg/webp/gif; `.mp4` for video). With `--output`, a file whose extension differs
+from the received format is converted (Pillow if installed, else `sips` on macOS); if neither can,
+it is saved under the received format's extension and the JSON `path` says so., which is inside
 the attachment allowlist, so the file can be sent as-is. `--model` overrides `IMAGE_MODEL` /
 `VIDEO_MODEL` (env, then this skill's `manifest.json` `config`).
 
@@ -31,7 +87,11 @@ stdout is exactly one JSON line; progress goes to stderr.
 
 | line | exit | what to do |
 |---|---|---|
-| `{"ok": true, "path": "...", "model": "...", "note"?: "..."}` | 0 | deliver the file (below) |
+| `{"ok": true, "path": "...", "model": "...", "note"?: "..."}` | 0 | deliver the file (below); `model` is `room-agent:<mxid>` on the room path |
+| `{"ok": false, "error": "not_configured", ...}` | 2 | say the not-configured message, verbatim, and stop |
+| `{"ok": false, "error": "unsupported", ...}` | 2 | say editing and video need the Gemini opt-in; offer a new image from a prompt |
+| `{"ok": false, "error": "no_reply", ...}` | 1 | say no image agent answered in time; offer to try later |
+| `{"ok": false, "error": "room_error", "message": ...}` | 1 | say the room could not be used: <message>; stop |
 | `{"ok": false, "error": "no_key", ...}` | 2 | say the no-key message, verbatim, and stop |
 | `{"ok": false, "error": "refused", "message": ...}` | 1 | say it was declined; offer a reworded prompt |
 | `{"ok": false, "error": "no_image", "message": ...}` | 1 | say what the model answered instead; offer a more concrete prompt |
@@ -95,12 +155,20 @@ error that still has `posted: true` means the picture is already in the chat: do
 
 ## What to say when it fails (verbatim)
 
-- `no_key`: "I can't generate images on this install yet: there is no Gemini key for image
+- `not_configured`: "I can't generate images on this install yet: no image agent is set up. Set
+  IMAGE_WRITER_ROOM and IMAGE_WRITER_AGENT for the image-generation skill (a room your image-capable
+  agent is in, and its id), or opt in to Gemini with IMAGE_BACKEND=gemini."
+- `unsupported`: "Editing an image and making a video need the Gemini opt-in (IMAGE_BACKEND=gemini).
+  I can make a new image from a description instead."
+- `no_reply`: "The image agent didn't post an image in time: <message>. I can try again later."
+- `room_error`: "I couldn't use the image room: <message>." When the remedy says the room tool is
+  pointed at a closed server, say that and the remedy; do not retry.
+- `no_key` (Gemini opt-in): "I can't generate images on this install yet: there is no Gemini key for image
   generation. Add one in Agent settings → Agent → Gemini API, or ask again once your plan
   includes the managed key."
 - `refused`: "Gemini declined to generate that image: <message>. I can try a reworded prompt
   (no real people's faces, no copyrighted characters)."
-- `no_image`: "Gemini answered with text instead of an image: <message>. Want me to try a more
+- `no_image`: "<Gemini or the image agent> answered with text instead of an image: <message>. Want me to try a more
   concrete description?"
 - `quota`: "I can't generate images with the current Gemini key: Google says it has no image quota
   (a free-tier key has 0 image requests per day). Enable billing on that key's Google Cloud project,

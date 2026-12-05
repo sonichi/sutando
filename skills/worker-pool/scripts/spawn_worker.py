@@ -63,11 +63,24 @@ def settled_launch(before: tuple, after: tuple) -> tuple:
     return before if before == after and before[0] else (None, after[1])
 
 
-def record_launch_account(workspace, session: str, launch: tuple) -> None:
-    """Keep, for the seat's limit hold, the account its run was launched under (launch_account)."""
+def launch_model(workspace, worker_id: str, folder) -> "str | None":
+    """The model a Claude run of this worker starts on: the owner's pick for it (passed as --model),
+    else its folder's default. None when neither says. Never raises."""
     try:
         import core_limit_hold
-        core_limit_hold.record_launch_account(workspace, launch[0], seat=session, config_dir=launch[1])
+        import worker_model
+        return worker_model.get(workspace, worker_id) or core_limit_hold.launch_model(Path(workspace), folder)
+    except Exception:  # noqa: BLE001 - unrecorded, the worker's profile names no model
+        return None
+
+
+def record_launch_account(workspace, session: str, launch: tuple, run=None, model=None) -> None:
+    """Keep, for the seat's limit hold and its profile, the account and model its run (incarnation
+    id `run`) was launched under."""
+    try:
+        import core_limit_hold
+        core_limit_hold.record_launch_account(workspace, launch[0], seat=session, config_dir=launch[1], run=run,
+                                              model=model)
     except Exception:  # noqa: BLE001 - the launch is done; unrecorded, the seat waits for its reset
         pass
 
@@ -549,6 +562,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
                        else {"SUTANDO_CLAUDE_SESSION_ID": session_id})
         # Read before the CLI starts: one read after it can name a sign-in made while it loaded.
         before = launch_account(rec["worker_id"]) if runtime == "claude" else None
+        started_on = launch_model(workspace, rec["worker_id"], before[1]) if before else None
         r = runner(p["launcher_argv"], env=env)
         if r.returncode == LAUNCH_LOST and session_probe(name, socket, runner)[0] == "exists":
             # Another launch holds the session name: this run never started, so it must not stay the open one.
@@ -561,7 +575,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             after, detail = session_probe(name, socket, runner)
             if after != "absent":
                 if runtime == "claude":
-                    record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])))
+                    record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),
+                                          (run or rec).get("incarnation_id"), started_on)
                 fate = ("is alive" if after == "exists"
                         else f"could not be checked ({detail})")
                 raise SpawnRetained(
@@ -583,7 +598,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
 
         # Only once a session is up, so a failed start leaves the last run's record as it was.
         if runtime == "claude":
-            record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])))
+            record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),
+                                  (run or rec).get("incarnation_id"), started_on)
         # Best-effort: a beat that fails to start is `state: live, beat: absent`,
         # which the roster's own three-state design already tolerates.
         beat_started = False

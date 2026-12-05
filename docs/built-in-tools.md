@@ -346,18 +346,20 @@ app: which apps it needs, which are connected (from the cache), and the room kin
 Settings → Integrations; `card --switch` (or `await --switch`) arms a wait that resumes only once the
 app is signed in with a new account.
 
-**Generate an image** — `skills/image-generation`: a picture, logo, hero image, mockup or edited
-photo from a prompt, over the Gemini REST API with the standard library (no pip; any Gemini key the
-credential resolver finds, the managed key included):
+**Generate an image** — `skills/image-generation`: a picture, logo, hero image or mockup from a
+prompt. By default the owner's image-capable chat agent draws it: the ask is posted in the configured
+room (`IMAGE_WRITER_ROOM` / `IMAGE_WRITER_AGENT`, then an ordered fallback list, one at a time) and
+its image post is downloaded. Gemini is an explicit opt-in (`IMAGE_BACKEND=gemini`), which also edits
+photos (`--input`) and makes Veo videos (`--video`, needs the `google-genai` SDK). It can take
+minutes, so run it in the background:
 ```bash
 python3 skills/image-generation/scripts/generate.py --prompt "A flat-design mascot, teal and cream"
-python3 skills/image-generation/scripts/generate.py --input photo.jpg --prompt "Replace the background"
+python3 skills/image-generation/scripts/generate.py --backend gemini --input photo.jpg --prompt "Replace the background"
 ```
 stdout is one JSON line: `{"ok": true, "path": "<workspace>/results/media/generated-<ts>.png", "model"}`
-or `{"ok": false, "error": no_key|refused|no_image|api_error, "message", "remedy"}` (exit 0 / 1 / 2).
-Deliver with `[file: <path>]` on its own line in the reply; on a failure say the skill's verbatim
-message for that error (`skills/image-generation/SKILL.md`) and stop. `--video` (Veo) needs the
-`google-genai` SDK and reports `sdk_missing` without it.
+or `{"ok": false, "error": not_configured|no_reply|room_error|no_image|unsupported|no_key|refused|api_error, "message", "remedy"}`
+(exit 0 / 1 / 2). Deliver with `[file: <path>]` on its own line in the reply; on a failure say the
+skill's verbatim message for that error (`skills/image-generation/SKILL.md`) and stop.
 
 **Activate a cloud tool** — the `marketplace` skill (below) is the activation: `install <slug> --yes`
 after the plan; a newly activated tool is usable at once through `station_find` / `station_call`.
@@ -470,7 +472,8 @@ the core's answer is theirs too.
 Triggers, from the **owner in their DM only**: "switch account", "use my other account", "sign in
 with another account", "add an account", or a tap on the core account card. Post the card; never
 start a sign-in yourself and never take a sign-in code or token in chat (if the owner pastes one,
-do not use it: tell them to paste it in Settings, in the app's own box).
+do not use it: tell them to paste it into the card's encrypted box, or in Settings, in the app's own box;
+an API key pasted in chat is exposed: tell them to delete it in the Anthropic Console or OpenAI dashboard and add a new one through the card).
 
 ```bash
 python3 skills/account-switch/scripts/account_card.py post --room <owner DM>   # the card
@@ -479,7 +482,12 @@ python3 skills/account-switch/scripts/account_card.py status                   #
 
 The card names the account in use and carries two row menus any client draws (a phone too):
 "Account" (on a Codex core each account saved on this Mac, from the desktop's store, then "Add
-account…", which points to Settings → Connections → the Sutando core's row → "Switch account") and
+account…", which points to Settings → Connections → the Sutando core's row → "Switch account"; on a
+self-run Claude core "Add account…" signs a new claude.ai account in from the card itself, its code only
+in an encrypted box, and saves it without switching; there "Add API key…" saves an Anthropic API key pasted
+into an encrypted box, shown only as "API key · <last 4>", and "Use" on it moves the core and its shared-folder
+workers onto it with no restart; on a Codex core "Add API key…" saves an OpenAI API key through the same box,
+and "Use" on it logs Codex in with it and restarts the core) and
 "Runs on" (Claude Code / Codex, as the runtime card). A tap reaches `account_card.py reply` through
 `src/agent_card.py click`; picking a saved account restarts the core on it and the card confirms the
 outcome in the DM; a "Runs on" pick is the runtime card's own switch. Details: `skills/account-switch/SKILL.md`.

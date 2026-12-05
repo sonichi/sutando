@@ -57,24 +57,49 @@ STATUSLINE_SOURCE = "statusline"
 _CURRENT = object()
 
 
-def from_statusline(record: Any, account: Any = _CURRENT) -> bool:
+def core_on_api_key() -> bool:
+    """Whether the core's config dir runs on an API key: no 5-hour or 7-day window speaks for it."""
+    try:
+        from claude_account import core_uses_api_key
+        return core_uses_api_key()
+    except Exception:  # noqa: BLE001 -- unreadable settings: the sign-in decides, as before
+        return False
+
+
+def core_current_account(workspace: Any = None) -> Optional[str]:
+    """The digest of the account the core runs on (core_limit_hold.account_in_use, from `workspace`),
+    else the one its config dir is signed in to now; None on an API key. Digests only."""
+    if core_on_api_key():
+        return None
+    if workspace is not None:
+        try:
+            from core_limit_hold import account_in_use
+            launched = account_in_use(Path(workspace))
+        except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
+            launched = None
+        if launched:  # its launch account, until it restarts or moves in place
+            return launched
+    from claude_account import core_account
+    return core_account()
+
+
+def from_statusline(record: Any, account: Any = _CURRENT, workspace: Any = None) -> bool:
     """Whether the record was written by Claude Code's own status line (src/quota_record.py) for
-    the account the core is signed in to now (`account`; default: read from its config dir).
+    the account the core runs on (`account`; default: `core_current_account(workspace)`).
     Only then does it speak for the core whatever the seat's routing; otherwise it is advisory."""
     if not isinstance(record, dict) or record.get("source") != STATUSLINE_SOURCE:
         return False
     if account is _CURRENT:
-        from claude_account import core_account
-        account = core_account()
+        account = core_current_account(workspace)
     return isinstance(account, str) and bool(account) and record.get("account") == account
 
 
-def trusted_record(record: Any, account: Any = _CURRENT) -> Optional[dict]:
+def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) -> Optional[dict]:
     """The record a decision may use: a proxy record as before; a status line record only
-    when it is the core's current login's (`from_statusline`); else None."""
-    if not isinstance(record, dict):
+    when it is the core's current login's (`from_statusline`); else None. None for the core on an API key."""
+    if not isinstance(record, dict) or (account is _CURRENT and core_on_api_key()):
         return None
-    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account):
+    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account, workspace):
         return None
     return record
 
@@ -171,13 +196,14 @@ def account_rows(payload: Any, current: Any = None) -> list:
     return rows
 
 
-def record_for_account(payload: Any, digest: Any) -> Optional[dict]:
+def record_for_account(payload: Any, digest: Any, workspace: Any = None) -> Optional[dict]:
     """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
-    with that account. With the account unknown, only an unlabeled record, as before labels existed."""
-    if not isinstance(payload, dict):
+    with that account. With the account unknown, only an unlabeled record, as before labels existed.
+    None while the core runs on an API key."""
+    if not isinstance(payload, dict) or core_on_api_key():
         return None
     if payload.get("source") == STATUSLINE_SOURCE:  # bound to the core's login by its own rule
-        return trusted_record(payload)
+        return trusted_record(payload, workspace=workspace)
     label = account_label(digest)
     return payload if payload.get("account") == label or (label is None and not payload.get("account")) else None
 
@@ -248,11 +274,13 @@ def availability_decision(
     *,
     base_url: "str | None",
     stale: bool,
+    account: Any = _CURRENT,
 ) -> dict[str, Any]:
-    """Return the one authoritative routed/fresh/accepted quota decision."""
+    """Return the one authoritative routed/fresh/accepted quota decision. `account` is the core's
+    account a status line record must be (default: its config dir's)."""
     payload = quota if isinstance(quota, dict) else {}
     statusline = payload.get("source") == STATUSLINE_SOURCE
-    verified = statusline and from_statusline(payload)
+    verified = statusline and from_statusline(payload, account)
     headers = payload.get("headers")
     headers = headers if isinstance(headers, dict) else {}
     status = headers.get("anthropic-ratelimit-unified-status", "unknown")
@@ -308,7 +336,7 @@ class QuotaRecord:
         return self.age_s is not None and 0 <= self.age_s <= fresh_sec
 
 
-def _parse_when(value) -> Optional[float]:
+def parse_when(value) -> Optional[float]:
     """An ISO-8601 timestamp (the proxy writes `...Z`) as epoch seconds, else None."""
     if not isinstance(value, str) or not value:
         return None
@@ -327,6 +355,9 @@ def _parse_when(value) -> Optional[float]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
+
+
+_parse_when = parse_when  # the name the authority's own callers used
 
 
 def read_quota_record(workspace, now: Optional[float] = None) -> Optional[QuotaRecord]:

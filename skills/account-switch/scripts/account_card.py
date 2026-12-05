@@ -6,6 +6,7 @@
     python3 account_card.py [--workspace WS] reply --task-file PATH
     python3 account_card.py [--workspace WS] switch --room ROOM --key KEY --attempt ID
     python3 account_card.py [--workspace WS] await-core --room ROOM --key KEY --nonce NONCE
+    python3 account_card.py [--workspace WS] add-watch --room ROOM --nonce NONCE --event EVENT
     python3 account_card.py [--workspace WS] status
 
 `post` sends the card to the owner's checked DM and records it (src/issued_cards.py), so only the
@@ -33,12 +34,31 @@ ahead; ag2space-cinny-desktop#1348, #1351), the menu lists the desktop's
 saved Claude accounts (`<app support>/accounts/claude/index.json`, key → label) and a "Use" pick leaves
 the request `.ag2-switch-request.json` ({"v":2,"key","nonce","at","target":"core"}, 0600, created
 exclusively) there; a detached `await-core` tells the desktop's answer (`.ag2-switch-result-<nonce>.json`)
-after the core's restart, and withdraws a request the desktop has not claimed within 90 s. Without that
-marker the menu offers only "Add account…".
+after the core's restart, and withdraws a request the desktop has not claimed within 90 s.
 
-"Add another account" never signs in from chat: it points the owner to Settings → Connections →
-the Sutando core's row → "Switch account", where the sign-in terminal takes the code in the app's
-own box. A sign-in code or token never goes in a message, a card or a log.
+Without that marker (a self-run core) the core keeps its own sign-ins in this computer's Keychain
+(claude_signins.py beside this file): `post` saves the folder's current sign-in, the menu lists the saved
+ones ("Use", the account in use marked), a "Saved" row's "Forget" menu (never the account in use) and, for a
+sign-in new to this computer on an account already saved, "Replace saved sign-in" (the owner's choice), and a
+"Use" pick is made at once, no restart: the current sign-in is saved first when it can be, the saved one into
+the folder's Claude Code Keychain item and verified, and `.claude.json` `oauthAccount` takes its identity.
+Running sessions pick it up on their next request; the outcome opens a fresh card naming the account now in
+use, which replaces the tapped one. While the worker pool's account move would restart
+idle workers (no `adopts` in it), "Use" is held; otherwise its move is started as after a desktop switch.
+A folder with a `.credentials.json`, or with no Claude Code Keychain item, is refused, untouched.
+"Add API key…" saves an Anthropic key pasted into a sealed box (claude_api_keys.py beside this file), and "Use" on
+it points the folder's `apiKeyHelper` at that key's Keychain item, no restart; "Use" on an account takes it out.
+On a Codex core "Add API key…" saves an OpenAI key through the same box (codex_api_keys.py), and "Use" on it is a
+switch like any other Codex account: `codex login --with-api-key` (the key on its stdin) into the core's home, then
+the restart. A "Saved" row forgets a key that is not in use.
+
+"Add account" never signs in from chat. On a self-run Claude core it starts Claude Code's
+sign-in in a new folder of its own (claude_add.py): a card shows its page and a code box sealed to a key
+made for that one sign-in, the gateway keeps only ciphertext, and the new account is saved beside the
+others, never put in use (`add-watch`, detached, tells the owner when the sign-in ends unfinished).
+Anywhere else it points the owner to Settings → Connections → the Sutando core's row → "Switch
+account", where the sign-in terminal takes the code in the app's own box. A sign-in code or token
+never goes in a message, a card or a log.
 
 A "Use" pick answers "switching" at once and starts `switch` detached, because the core restarts.
 It comes from any client the owner uses (the desktop app, the web, a phone): it carries only the
@@ -63,6 +83,7 @@ Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refuse
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -77,13 +98,20 @@ from typing import Optional
 
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parents[2]
-for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts"), str(_REPO / "packages" / "ag2-sparrow")):
+for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts"), str(_REPO / "packages" / "ag2-sparrow"),
+           str(_HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import claude_add  # noqa: E402
+import claude_api_keys as api_keys  # noqa: E402
+import claude_setup_token  # noqa: E402
+import claude_signins as signins  # noqa: E402
+import codex_api_keys as codex_keys  # noqa: E402
 import issued_cards  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
+from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
@@ -111,7 +139,16 @@ NOT_RESTARTED = (3, 4, 5)
 SETTLE_TRIES, SETTLE_PAUSE_S = 4, 15
 # The card's choices are two row menus of `reply` items, so a phone or a browser gets them too (listed()).
 MENU_ITEMS = ac.LIMITS["menu_items"]
-ADD_ITEM, ADD_WORDS = "Add account…", "Add another account"
+ADD_ITEM, ADD_WORDS = "Add account…", "Add account"
+# A self-run Claude core's API keys (claude_api_keys.py): saved entries are keyed PREFIX + id.
+KEY_ADD, KEY_ITEM, KEY_WORDS = "apikey-add", "Add API key…", "Add API key"
+KEY_SHOWN = "an API key"
+UNKNOWN_CREDENTIAL = ("I can't tell which credential the core is using: its Claude settings can't be read. Ask me for "
+                      "this card again once they can.")
+UNKNOWN_CODEX_CREDENTIAL = ("I can't tell which credential the core is using: its Codex sign-in file can't be read. "
+                            "Ask me for this card again once it can.")
+KEY_VERB_RE = re.compile(r"apikey-(save|cancel)\.([0-9a-f]{16})")
+ENTRY_RE = re.compile(r"(?:%s)?[0-9a-f]{16}" % re.escape(api_keys.PREFIX))
 CURRENT_TAG = " (current)"
 IN_USE_WORDS = "In use: "
 ACCOUNT_ROW, RUNTIME_ROW, MENU_LABEL = "Account", "Runs on", "Change"
@@ -121,14 +158,23 @@ RUNTIME_KIND, RUNTIMES = "runtime", (("claude", "Claude Code"), ("codex", "Codex
 RUNTIME_SCRIPT = _REPO / "skills" / "runtime-switch" / "scripts" / "runtime_card.py"
 # The pool's move of the workers that share the core's Claude folder (skills/worker-pool), when installed.
 MOVE_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "pool_account_move.py"
-WORKERS_FOLLOW = " Workers that share this sign-in follow it too; a card shows each one."
+WORKERS_FOLLOW = " Workers on this sign-in follow too."
 SETTINGS = ("Settings → Connections → the Sutando (on this computer) row → \"Switch account\". "
             "A sign-in opens there; paste the code only into that box in the app, never in this chat.")
-NO_CODE = "Never send me a sign-in code or token here."
+NO_CODE = "Never send sign-in codes or tokens here."
 SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
 GONE = "That account is no longer on my list. Ask me for the account card again."
+STALE_LEAD = "That card was out of date, so I didn't act on that tap. This is the current one."
+NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you can do with its sign-in."
+
+
+def already_on(label: str) -> str:
+    """The answer to a "Use" tap on the account the core is on: nothing changes."""
+    return f"You're already on {label}."
+UNSETTLED = ("The desktop app is moving its data folder, so I can't tell which saved accounts it uses. "
+             "Nothing changed; open the desktop app, then ask me for the account card again.")
 # A button keyed by the workspace id alone: that file may since hold another person of the workspace.
 OLD_CARD = "That card is from before an update, so nothing changed. Ask me for the account card again."
 BUSY = "An account switch is already under way. I'll confirm here when it has finished."
@@ -136,7 +182,14 @@ ACTED = "I already acted on that tap. Ask me for the account card again to switc
 # admit()'s answer when the attempt on record had lost its worker: that record is replaced.
 RECOVERED = "recovered"
 STOPPED = "The previous switch stopped before it finished."
-NOT_CODEX = "Saved accounts are kept only for a core on Codex. Add the account in Settings instead."
+FORGET, FORGET_ROW, REPLACE = "forget-", "Saved", "replace-"
+REPLACE_WORDS = "Replace saved sign-in"
+POOL_RESTARTS = ("I can't switch this core here yet: on this version the worker pool would restart idle workers "
+                 "after the account changes, and this switch restarts nothing. Switch in Settings, or update "
+                 "Sutando first.")
+LOCAL_PICK = ""
+LOCAL_NONE = (" No other account is saved on this computer yet. The account in use is saved each time you ask "
+              "for this card.")
 # A Claude core switched by the desktop (ag2space-cinny-desktop#1348): its files in the core's Claude folder.
 CONSUMER, REQUEST = ".ag2-switch-consumer.json", ".ag2-switch-request.json"
 CLAIMED, RESULT = ".ag2-switch-claimed-%s.json", ".ag2-switch-result-%s.json"
@@ -196,17 +249,66 @@ class Unreadable(Exception):
     """The live sign-in exists but cannot be read, so it must not be replaced."""
 
 
-def store_dir() -> Optional[Path]:
-    """The desktop's saved-account store for the core on Codex; None when no desktop hosts this engine."""
+def hosted_app() -> Optional[Path]:
+    """The desktop's data folder when it hosts this engine: $SUTANDO_APP_SUPPORT, which its launcher
+    exports. Not the inferred `<engine>/../runtime.json`: `codex-app-server-select` writes that file too."""
     app = os.environ.get("SUTANDO_APP_SUPPORT", "").strip()
-    if not app:
-        try:
-            from sutando_config import desktop_runtime_selection_path
-            path = desktop_runtime_selection_path()
-        except Exception:  # noqa: BLE001 - no config: no desktop
-            path = None
-        app = str(path.parent) if path else ""
-    return Path(app).joinpath(*STORE_SUB) if app else None
+    return Path(app) if app else None
+
+
+def store_dir() -> Optional[Path]:
+    """The desktop's saved-account store for the core on Codex; None when no desktop keeps one for it,
+    or when which data folder the desktop uses cannot be told (`store_unsettled`)."""
+    app = hosted_app()
+    if app:
+        return app.joinpath(*STORE_SUB)
+    try:
+        return external_store_dir()
+    except DataDirUnsettled:
+        return None
+
+
+def store_unsettled() -> bool:
+    """Whether a self-run core's store is withheld because the desktop is moving its data folder."""
+    if hosted_app():
+        return False
+    try:
+        settled_app_data_dir()
+    except DataDirUnsettled:
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def store_write(store: Path):
+    """Held around a write into a self-run core's store: the desktop's move lock, then the store still the
+    one it uses. Raises DataDirUnsettled otherwise. A hosted engine's folder is fixed by its launcher."""
+    if hosted_app():
+        yield
+        return
+    with move_lock():
+        if store_dir() != store:
+            raise DataDirUnsettled("the desktop's data folder changed")
+        yield
+
+
+def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None) -> Optional[Path]:
+    """A self-run core's store, which the desktop keeps apart from the bundled core's: accounts/
+    codex-external/<first 16 hex of the SHA-256 of this checkout's real path> under its data folder
+    (`data`, else the one the desktop uses; raises DataDirUnsettled while it is moving it)."""
+    try:
+        from sutando_config import _find_repo_root
+        root = root or _find_repo_root()
+    except Exception:  # noqa: BLE001 - no config: no checkout to key it by
+        root = None
+    if root is None:
+        return None
+    data = data or settled_app_data_dir()
+    if data is None:
+        return None
+    key = hashlib.sha256(os.path.realpath(str(root)).encode()).hexdigest()[:16]
+    store = Path(data) / STORE_SUB[0] / (STORE_SUB[1] + "-external") / key
+    return store if store.is_dir() else None
 
 
 def _claims(jwt: str) -> dict:
@@ -403,9 +505,9 @@ def _old_card_key(store: Path, key: str) -> bool:
 
 
 def claude_status(run=subprocess.run) -> dict:
-    """{signed_in, email, plan} of the Claude core's config dir, by `claude auth status --json`;
+    """{signed_in, email, plan, org_id} of the Claude core's config dir, by `claude auth status --json`;
     signed_in None when it could not be read."""
-    env = dict(os.environ)
+    env = claude_setup_token.strip_client_secret(dict(os.environ))
     try:
         from sutando_config import resolve_claude_sutando_config_dir
         env["CLAUDE_CONFIG_DIR"] = str(resolve_claude_sutando_config_dir())
@@ -416,11 +518,11 @@ def claude_status(run=subprocess.run) -> dict:
                 stdin=subprocess.DEVNULL)
         data = json.loads(r.stdout or "")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     if not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
-        return {"signed_in": None, "email": "", "plan": ""}
+        return {"signed_in": None, "email": "", "plan": "", "org_id": ""}
     return {"signed_in": data["loggedIn"], "email": str(data.get("email") or ""),
-            "plan": str(data.get("subscriptionType") or "")}
+            "plan": str(data.get("subscriptionType") or ""), "org_id": str(data.get("orgId") or "")}
 
 
 def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
@@ -445,11 +547,35 @@ def current(rt: str, *, run=subprocess.run, codex_read=None) -> dict:
         if not acct.get("kind") and ident is None:
             return {"runtime": rt, "signed_in": False, "shown": "", "key": ""}
         email = masked(str(acct.get("email") or "")) or (masked_label(ident[1]) if ident else "")
-        return {"runtime": rt, "signed_in": signed, "shown": email or "a ChatGPT account",
-                "key": ident[0] if ident else ""}
+        org = signins.one_line(acct.get("workspace")) if email else ""
+        return {"runtime": rt, "signed_in": signed, "shown": signins.SEP.join(p for p in (email, org) if p)
+                or "a ChatGPT account", "email": email, "key": ident[0] if ident else ""}
     st = claude_status(run)
-    shown = masked(st["email"]) or "an Anthropic account"  # the email only: the owner reads no plan name
-    return {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "key": ""}
+    email = masked(st["email"]) if st["signed_in"] else ""
+    shown = with_org(email, st.get("org_id", "")) or "an Anthropic account"  # no plan name: the owner reads none
+    out = {"runtime": rt, "signed_in": st["signed_in"], "shown": shown if st["signed_in"] else "", "email": email,
+           "key": ""}
+    return dict(out, credential="setup_token" if st["signed_in"] and core_setup_token() else "sign_in")
+
+
+def with_org(email: str, org_id: str = "") -> str:
+    """`email` as "email · organisation" when the core folder's `.claude.json` names that address, the
+    CLI's `org_id` (when given) and an organisation name; else `email` alone (an id is never shown)."""
+    cdir = claude_core_dir() if email else None
+    acct = signins.oauth_account(str(cdir)) if cdir else None
+    ident = signins.account_identity(acct) or {}
+    same_org = not org_id or str((acct or {}).get("organizationUuid") or "").lower() == org_id.lower()
+    return signins.label_of(acct) if same_org and str(ident.get("email") or "").lower() == email.lower() else email
+
+
+def core_setup_token() -> bool:
+    """The account the core's folder is on has a setup token, which the credential proxy uses in place
+    of its sign-in (src/claude_setup_token.py); a switch away from it uses the other account's own."""
+    import claude_account
+    try:
+        return claude_setup_token.has_token(claude_account.core_account())
+    except Exception:  # noqa: BLE001 - unknown reads as no token: the card then says only the account
+        return False
 
 
 # ── a Claude core the desktop switches ────────────────────────────────────────────────────────────
@@ -472,8 +598,9 @@ def core_consumer(cdir: Optional[Path]) -> bool:
 
 def claude_index() -> Optional[Path]:
     """The desktop's saved-account index of the core on Claude Code, beside the Codex store."""
-    store = store_dir()
-    return store.parent.parent.joinpath(*CLAUDE_SUB) if store else None
+    app = hosted_app()
+    # A self-run core has no Claude index of its own in the desktop's data folder.
+    return app.joinpath(*CLAUDE_SUB) if app else None
 
 
 def claude_saved(email: str = "") -> list:
@@ -541,14 +668,54 @@ def _seat_home() -> Optional[Path]:
     return path if (path / "auth.json").is_file() else None
 
 
+def key_mode(cur: dict, every: list, kid: Optional[str]) -> dict:
+    """`cur` on the API key the folder's helper names: its saved label, the generic one when the list lacks it.
+    `kid` None (settings unreadable): the credential is unknown, and no account is named as in use."""
+    if kid is None:
+        return dict(cur, key="", shown="", credential="unknown")
+    on = next((e for e in every if e["key"] == api_keys.PREFIX + kid), None)
+    return dict(cur, key=api_keys.PREFIX + kid, signed_in=True, shown=on["label"] if on else KEY_SHOWN,
+                credential="api_key")
+
+
+def codex_mode(ws: Path, cur: dict, store: Optional[Path]) -> tuple:
+    """(cur, every) of a Codex core: the saved accounts and the saved API keys, and `cur` on the key the home's
+    `auth.json` holds when it is one of them; the credential is unknown when that file can't be read."""
+    import codex_account
+    try:
+        home = codex_home()
+    except codex_account.NoHome:
+        home = _seat_home()
+    kid = codex_keys.active(home)
+    every = [dict(s, current=s["current"] and not kid) for s in saved(store, cur["key"])]
+    every += codex_keys.saved(ws, kid or "")
+    if kid is None:
+        return dict(cur, key="", shown="", credential="unknown"), every
+    entry = codex_keys.entry(ws, kid) if kid else None
+    if entry is not None:
+        # Read in place, as Codex itself would: it checks a key only on the first request.
+        cur = dict(cur, key=api_keys.PREFIX + kid, shown=api_keys.label_of(entry), credential="api_key",
+                   signed_in=True)
+    return cur, every
+
+
+def keys_here(cur: dict) -> bool:
+    """Whether the card offers "Add API key…": a self-run Claude core, or a Codex core."""
+    return bool(cur.get("local") or (cur["runtime"] == "codex" and not cur.get("remote")))
+
+
 def in_use_words(cur: dict) -> str:
     """The sentence naming the core's account; empty when it cannot be read, so the card's own
     account controls (which the desktop fills) are never contradicted."""
     cli = "Codex" if cur["runtime"] == "codex" else "Claude Code"
+    if cur.get("credential") == "unknown":
+        return UNKNOWN_CODEX_CREDENTIAL if cur["runtime"] == "codex" else UNKNOWN_CREDENTIAL
     if cur["signed_in"] is None:
         return ""
     if not cur["signed_in"]:
         return f"The core ({cli}) is not signed in."
+    if cur.get("credential") == "setup_token":
+        return f"I'm using {ac.md_escape(cur['shown'])}, on its setup token rather than its sign-in."
     return f"I'm using {ac.md_escape(cur['shown'])}."
 
 
@@ -557,18 +724,26 @@ def in_use_words(cur: dict) -> str:
 def _fit(name: str, tag: str, suffix: str = "") -> str:
     """`name` + `suffix` within a label's limit; `tag` (the " #N" at the end of `name`) kept whole."""
     room = ac.LIMITS["label"] - len(tag) - len(suffix)
-    return name[: len(name) - len(tag)][:room] + tag + suffix
+    return _cut(name[: len(name) - len(tag)], room) + tag + suffix
+
+
+def _cut(name: str, room: int) -> str:
+    """`name` within `room`: an "email · organisation" cuts the organisation, marked "…", so the email stays whole."""
+    head, sep, org = name.partition(signins.SEP)
+    if len(name) <= room or not sep or len(head) + len(sep) + 2 > room:
+        return name[:room]
+    return head + sep + org[: room - len(head) - len(sep) - 1] + "…"
 
 
 def listed(cur: dict, others: list, signed_out: bool = False) -> tuple:
     """(the account in use is an item, the other saved accounts that are items, how many are left out).
     The menu holds MENU_ITEMS: "Add account…", the account in use when its saved key is known and its
     login was not refused, then the others by label as many as fit."""
-    if cur.get("remote"):
-        in_use = bool(cur["signed_in"] and cur.get("shown") and not signed_out)
+    if cur.get("remote") or cur.get("local"):
+        in_use = bool(cur["signed_in"] and cur.get("shown") and not signed_out and (cur.get("remote") or cur["key"]))
     else:
         in_use = bool(cur["runtime"] == "codex" and cur.get("key") and not signed_out)
-    room = MENU_ITEMS - 1 - int(in_use)
+    room = MENU_ITEMS - (2 if keys_here(cur) else 1) - int(in_use)
     return in_use, others[:room], max(len(others) - room, 0)
 
 
@@ -589,6 +764,8 @@ def account_items(cur: dict, others: list, names: dict, signed_out: bool = False
                                command="" if mine else ac.reply(KIND, TARGET, s["key"]),
                                **({"disabled": True} if mine else {})))
     items.append(ac.button(ADD_ITEM, "reply", reply=ADD_WORDS, command=ac.reply(KIND, TARGET, ADD)))
+    if keys_here(cur):
+        items.append(ac.button(KEY_ITEM, "reply", reply=KEY_WORDS, command=ac.reply(KIND, TARGET, KEY_ADD)))
     return items
 
 
@@ -606,11 +783,35 @@ def choice_rows(cur: dict, others: list, names: dict, signed_out: bool = False, 
     unsigned = signed_out or (cur["signed_in"] is False and not retry)
     who = "Not signed in" if unsigned else (cur["shown"] or "Unknown")
     on = dict(RUNTIMES)[cur["runtime"]]
-    return [{"rows": [
+    rows = [
         ac.row(ACCOUNT_ROW, subtitle=who, actions=[ac.button(MENU_LABEL, "menu",
                                                              items=account_items(cur, others, names, signed_out))]),
         ac.row(RUNTIME_ROW, subtitle=on, actions=[ac.button(MENU_LABEL, "menu", items=runtime_items(cur["runtime"]))]),
-    ]}]
+    ]
+    if cur.get("local") and others:
+        rows.append(ac.row(FORGET_ROW, subtitle=f"{len(others) + 1} on this computer",
+                           actions=[ac.button("Forget", "menu", items=forget_items(listed(cur, others, signed_out)[1],
+                                                                                  names))]))
+    elif cur["runtime"] == "codex" and not cur.get("remote"):
+        # A Codex core forgets only its API keys here: the desktop keeps its saved accounts.
+        keys = [s for s in listed(cur, others, signed_out)[1] if s["key"].startswith(api_keys.PREFIX)]
+        if keys:
+            rows.append(ac.row(FORGET_ROW, subtitle=f"{len(keys)} API key{'s' if len(keys) > 1 else ''} not in use",
+                               actions=[ac.button("Forget", "menu", items=forget_items(keys, names))]))
+    return [{"rows": rows}]
+
+
+def forget_items(others: list, names: dict) -> list:
+    """A self-run Claude core's "Forget" menu: each saved account but the one in use, asked to confirm first."""
+    items = []
+    for s in others:
+        name = names.get(s["key"]) or masked_label(s["label"])
+        items.append(ac.button(_fit("Forget " + name, ""), "reply", reply=("Forget " + name)[: ac.LIMITS["reply"]],
+                               command=ac.reply(KIND, TARGET, FORGET + s["key"]),
+                               confirm=(f"Forget {name}? " + ("Using it again needs the key pasted again."
+                                                              if s["key"].startswith(api_keys.PREFIX) else
+                                                              "Using it again needs a new sign-in."))[: ac.LIMITS["confirm"]]))
+    return items
 
 
 def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "", retry: bool = False,
@@ -620,28 +821,46 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     refused, so the card drops the account in use and, with no `lead`, opens with SIGNED_OUT. `retry`
     (the quota card) adds a Retry button whose words are the owner's own "retry now", which the Claude
     core's limit hold acts on; a Codex core has no such hold, so its card carries none. Saved accounts
-    are menu items only; "Add another account" is also a button, for a client that draws no row menus."""
+    are menu items only; "Add account" is also a button, for a client that draws no row menus. A `lead`
+    stands in for the line naming the account in use: the "Account" row names it too."""
     names = names if names is not None else shown_names(others)
     buttons = []
     if retry and cur["runtime"] != "codex":
         buttons.append(ac.button("Retry", "reply", style="secondary", reply=RETRY_WORDS))
     buttons.append(ac.button(ADD_WORDS, "reply", style="primary", reply=ADD_WORDS,
                              command=ac.reply(KIND, TARGET, ADD)))
+    if keys_here(cur):
+        buttons.append(ac.button(KEY_WORDS, "reply", style="secondary", reply=KEY_WORDS,
+                                 command=ac.reply(KIND, TARGET, KEY_ADD)))
+    if cur.get("local") and cur.get("replace"):
+        name = (names or {}).get(cur["replace"]) or "that account"
+        buttons.append(ac.button(REPLACE_WORDS, "reply", style="secondary", reply=REPLACE_WORDS,
+                                 command=ac.reply(KIND, TARGET, REPLACE + cur["replace"]),
+                                 confirm=(f"Keep this as the saved sign-in for {name}? I can't tell whose it is: choose "
+                                          f"this only if you signed in to {name} again or it was refreshed, not if you "
+                                          "just switched away from another account.")[: ac.LIMITS["confirm"]]))
     if signed_out:
         lead = lead or SIGNED_OUT
-    if cur["runtime"] == "codex" or cur.get("remote"):
+    if cur.get("local"):
+        _, _, left = listed(cur, others, signed_out)
+        more = (" " + signins.CREDENTIALS_BLOCK) if cur.get("blocked") else (LOCAL_PICK if others else LOCAL_NONE)
+        more += f" {cur['note']}" if cur.get("note") else ""
+        if left:
+            more += f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here."
+    elif cur["runtime"] == "codex" or cur.get("remote"):
         _, _, left = listed(cur, others, signed_out)
         more = (" Pick an account to switch to; the core restarts on it." if others else
                 " No other account is saved on this computer yet.")
         if left:
             more += (f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here; "
                      "switch in Settings on the computer that runs the core.")
+        more += f" {cur['note']}" if cur.get("note") else ""
     else:
         more = ""
     note = NO_CODE
     lead = ac.md_escape(lead)[:1000]
     # The quota card says the limit and its reset alone: a probe at the limit may read the account as signed out.
-    using = "" if signed_out or retry else in_use_words(cur)
+    using = "" if signed_out or retry or lead else in_use_words(cur)
     words = " ".join(w for w in (lead, using, more.strip()) if w)
     words = words or "Pick an account below."
     # Out of usage or signed out, the core waits on the owner: `pending`, as the app's needs-you bar lists it.
@@ -708,8 +927,9 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def remember_keys(ws: Path, event_id: str, keys: list, now: float) -> None:
-    """Keep which saved keys the card posted as `event_id` offered; fixed once kept."""
+def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "") -> None:
+    """Keep which saved keys the card posted as `event_id` offered, and the fingerprint of the sign-in its
+    Replace was shown for; fixed once kept."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
@@ -717,9 +937,16 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float) -> None:
         cards = _read_json(path).get("cards")
         cards = cards if isinstance(cards, dict) else {}
         if event_id not in cards:
-            cards[event_id] = {"keys": list(keys), "ts": now}
+            cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
         write_whole(path, {"cards": dict(newest)})
+
+
+def offered_seen(ws: Path, event_id: str) -> str:
+    """The fingerprint of the sign-in the card posted as `event_id` offered Replace for, "" when none."""
+    entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
+    seen = entry.get("seen") if isinstance(entry, dict) else None
+    return seen if isinstance(seen, str) else ""
 
 
 def offered_keys(ws: Path, event_id: str) -> list:
@@ -729,51 +956,119 @@ def offered_keys(ws: Path, event_id: str) -> list:
 
 
 def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time, run=subprocess.run, codex_read=None) -> int:
+    return _emit(*post_menu(ws, args, core=core, execute=execute, now=now, run=run, codex_read=codex_read))
+
+
+def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
+    """(the core's account as the card names it, every saved account with `current` marked)."""
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
+    if rt == "codex" and store is None and store_unsettled():
+        cur = dict(cur, note=UNSETTLED)
     if store is not None:
         import codex_account
         try:
-            save_current(store, _live_auth(codex_home()))
+            with store_write(store):
+                save_current(store, _live_auth(codex_home()))
+        except DataDirUnsettled:
+            store, cur = None, dict(cur, note=UNSETTLED)
         except (OSError, codex_account.NoHome):
             pass  # the card still names the account; only the copy for switching back is missing
-    if rt == "claude" and core_consumer(claude_core_dir()):
-        every = claude_saved(cur["shown"] if cur["signed_in"] else "")
+    cdir = claude_core_dir() if rt == "claude" else None
+    if rt == "claude" and core_consumer(cdir):
+        every = claude_saved(cur["email"])
         cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
+    elif cdir is not None:
+        # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
+        claude_add.sweep(ws, cdir, _log(ws))
+        api_keys.sweep(ws)
+        got = signins.save_current(ws, cdir)
+        kid = api_keys.active(cdir)
+        every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir, got["current"])]
+        every += api_keys.saved(ws, kid or "")
+        note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS,
+                                    api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
+        cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
+                   replace=got["replace"], seen=got["seen"])
+        if kid != "":
+            cur = dict(key_mode(cur, every, kid), replace="", seen="")
+    elif rt == "codex":
+        api_keys.sweep(ws)
+        cur, every = codex_mode(ws, cur, store)
     else:
         every = saved(store, cur["key"])
+    return cur, every
+
+
+def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=subprocess.run, codex_read=None) -> tuple:
+    """(what `post` prints, its exit code): the card built, then printed or posted and recorded."""
+    cur, every = menu_state(ws, run=run, codex_read=codex_read)
     others = [s for s in every if not s["current"]]
     try:
         body, card = menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "",
                                retry=args.retry, names=shown_names(every))
     except ac.CardError as e:
-        return _emit({"status": "failed", "why": str(e)}, 1)
+        return {"status": "failed", "why": str(e)}, 1
     if args.print:
-        return _emit({"body": body, "card": card, "handler": HANDLER})
+        return {"body": body, "card": card, "handler": HANDLER}, 0
     room = args.room
     if not room:
         try:
             core = core if core is not None else _core(ws)
             room = _owner_dm(ws, core)
         except Exception as e:  # noqa: BLE001 - no core lane: named, nothing posted
-            return _emit({"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1)
+            return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
         if not room:
-            return _emit({"status": "failed", "why": "the owner's DM is not known"}, 1)
+            return {"status": "failed", "why": "the owner's DM is not known"}, 1
     in_use, listed_others, _ = listed(cur, others, args.signed_out)
     shown = [s["key"] for s in listed_others]
     tag = hashlib.sha256(",".join(shown).encode()).hexdigest()[:12]
     kind = "signed-out" if args.signed_out else "menu"
     reply_to = args.reply_to or ""
-    out = _post(ws, room, body, card, f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}",
-                reply_to=reply_to, core=core, execute=execute)
+    op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
-            remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown, now())
+            remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown
+                          + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "")
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
-    return _emit(out, 0 if out["status"] == "posted" else 1)
+    return out, 0 if out["status"] == "posted" else 1
+
+
+def fresh_card(ws: Path, room: str, lead: str, operation_id: str, *, reply_to: str = "", core=None, execute=None,
+               now=time.time, run=subprocess.run, codex_read=None) -> dict:
+    """Post the account card as it reads now, opening with `lead`. It replaces the earlier card, whose
+    taps then act only where this one offers the same."""
+    args = argparse.Namespace(room=room, reply_to=reply_to, print=False, signed_out=False, lead=lead, retry=False,
+                              operation_id=operation_id)
+    return post_menu(ws, args, core=core, execute=execute, now=now, run=run, codex_read=codex_read)[0]
+
+
+def stale_reply(ws: Path, headers: dict, verdict, *, core=None, execute=None, now=time.time, run=subprocess.run,
+                codex_read=None) -> int:
+    """The owner's tap on an account card that a newer one replaced, with a pick that card no longer
+    offers: never acted on. A "Use" of the account in use is told so; anything else gets the current card."""
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    tap, t = str(headers.get("source_message_id") or ""), now()
+    verb = verdict.command.verb if verdict.command and verdict.command.kind == KIND else ""
+    try:
+        cur, every = menu_state(ws, run=run, codex_read=codex_read)
+    except Exception:  # noqa: BLE001 - unreadable: no "already on" claim, the card below says what it can
+        cur, every = {}, []
+    key = verb if ENTRY_RE.fullmatch(verb) else "-"
+    if key != "-" and cur.get("key") == verb and cur.get("signed_in") is not False:
+        audit(ws, headers, key, "already_using", t)
+        label = shown_names(every).get(verb) or cur.get("shown") or "that account"
+        return _emit({"status": "say", "say": already_on(label)})
+    audit(ws, headers, key, "refused:stale_card", t)
+    posted = fresh_card(ws, room, STALE_LEAD, f"account-card:stale:{ac.send_key(room, tap, now)}", reply_to=event,
+                        core=core, execute=execute, now=now, run=run, codex_read=codex_read)
+    if posted.get("event_id"):
+        return _emit({"status": "say", "say": STALE_LEAD, "event_id": posted["event_id"]})
+    return _emit({"status": "say", "say": ac.STALE_CLICK, "card_why": posted.get("why", "")})
 
 
 # ── a tap ─────────────────────────────────────────────────────────────────────────────────────────
@@ -809,7 +1104,7 @@ def release_tap(ws: Path, tap: str) -> None:
         pass
 
 
-def audit(ws: Path, headers: dict, key: str, outcome: str, now: float) -> None:
+def audit(ws: Path, headers: dict, key: str, outcome: str, now: float, action: str = "switch_account") -> None:
     """One line in the owner-action audit for a "Use" tap: ids and the outcome, never an address or
     message text. A line that cannot be written stops nothing (the cards are the record)."""
     try:
@@ -817,7 +1112,7 @@ def audit(ws: Path, headers: dict, key: str, outcome: str, now: float) -> None:
     except ImportError:
         return
     recovery.audit(ws, {"at": int(now), "card": CARD_ID, "event": str(headers.get("reply_to_event") or ""),
-                        "tap": str(headers.get("source_message_id") or ""), "action_id": f"switch_account:{key}",
+                        "tap": str(headers.get("source_message_id") or ""), "action_id": f"{action}:{key}",
                         "outcome": outcome, "sender": str(headers.get("user_id") or ""),
                         "room": str(headers.get("channel_id") or "")})
 
@@ -905,12 +1200,19 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         headers, said = ac.reply_words(Path(args.task_file).read_text(encoding="utf-8"))
     except OSError as e:
         return _emit({"status": "refused", "why": f"the task file is unreadable ({type(e).__name__})"}, 2)
+    import card_tap_outcome
+    told = card_tap_outcome.owned_elsewhere(ws, Path(args.task_file).stem)
+    if told is not None:    # the task watcher already ran this tap: its outcome, never a second run
+        return _emit({"status": "say", "say": told})
     try:
         core = core if core is not None else _core(ws)
     except Exception:  # noqa: BLE001 - a card records its own lane; only one without it needs the core's owner
         core = {}
     verdict = ac.click_verdict(headers, said, ws, ac.lane_owner(ws, str(core.get("owner_mxid") or "")))
     other = ac.click_answer(verdict, said, (KIND, RUNTIME_KIND))
+    if other is not None and other.get("stale") and other["card"] in (KIND, RUNTIME_KIND):
+        return stale_reply(ws, headers, verdict, core=core or None, execute=execute, now=now, run=run,
+                           codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
     if verdict.command.kind == RUNTIME_KIND:
@@ -921,6 +1223,17 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     event = str(headers.get("reply_to_event") or "")
     if verdict.command.target != TARGET:
         return _emit({"status": "refused", "say": GONE}, 2)
+    if runtime() != "codex":
+        cdir = claude_core_dir()
+        if cdir is not None and not core_consumer(cdir):
+            claude_add.sweep(ws, cdir, _log(ws))
+            if verb == ADD or ADD_VERB_RE.fullmatch(verb):
+                return add_reply(ws, headers, verb, cdir, core=core, execute=execute, popen=popen, now=now, run=run)
+            if verb == KEY_ADD or KEY_VERB_RE.fullmatch(verb):
+                return key_reply(ws, headers, verb, cdir, core=core, execute=execute, now=now, run=run)
+    elif verb == KEY_ADD or KEY_VERB_RE.fullmatch(verb):
+        return key_reply(ws, headers, verb, None, core=core, execute=execute, now=now, run=run, provider=codex_keys.KIND,
+                         codex_read=codex_read)
     if verb == ADD:
         words = (f"Adding an account needs the computer that runs the core. There, open {SETTINGS} "
                  "Then ask me for the account card again.")
@@ -934,21 +1247,31 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if runtime() != "codex":
         cdir = claude_core_dir()
         if not core_consumer(cdir):
-            audit(ws, headers, key, "refused:not_codex", t)
-            return _emit({"status": "refused", "say": NOT_CODEX}, 2)
+            return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now, popen=popen, run=run)
         return claude_pick(ws, headers, verb, cdir, t, core=core, execute=execute, popen=popen, run=run)
+    if verb.startswith(FORGET + api_keys.PREFIX):
+        return codex_forget(ws, headers, verb[len(FORGET):], t, core=core, execute=execute, now=now)
+    kentry = codex_keys.entry(ws, verb[len(api_keys.PREFIX):]) if verb.startswith(api_keys.PREFIX) else None
+    key = verb if ENTRY_RE.fullmatch(verb) else "-"
     store = store_dir()
-    if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or store is None:
+    if store is None and store_unsettled():
+        audit(ws, headers, key, "refused:data_dir_moving", t)
+        return _emit({"status": "refused", "say": UNSETTLED}, 2)
+    if not ENTRY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or \
+            (store is None if not verb.startswith(api_keys.PREFIX) else kentry is None):
         audit(ws, headers, key, "refused:gone", t)
         return _emit({"status": "refused", "say": GONE}, 2)
-    if _saved_auth(store, verb) is None:
+    if kentry is None and _saved_auth(store, verb) is None:
         audit(ws, headers, key, "refused:old_card" if _old_card_key(store, verb) else "refused:gone", t)
         return _emit({"status": "refused", "say": OLD_CARD if _old_card_key(store, verb) else GONE}, 2)
-    cur = current("codex", run=run, codex_read=codex_read)
-    label = shown_names(saved(store)).get(verb) or "that account"
+    cur, _ = codex_mode(ws, current("codex", run=run, codex_read=codex_read), store)
+    if cur.get("credential") == "unknown":
+        audit(ws, headers, key, "refused:unknown_credential", t)
+        return _emit({"status": "refused", "say": UNKNOWN_CODEX_CREDENTIAL}, 2)
+    label = api_keys.label_of(kentry) if kentry else shown_names(saved(store)).get(verb) or "that account"
     if cur["key"] == verb:
         audit(ws, headers, key, "already_using", t)
-        return _emit({"status": "say", "say": f"Already using {label} — nothing to change."})
+        return _emit({"status": "say", "say": already_on(label)})
     tap = str(headers.get("source_message_id") or "")
     attempt = f"{int(t)}-{secrets.token_hex(4)}"
     rec = {"attempt": attempt, "key": verb, "room": room, "ts": t}
@@ -984,6 +1307,387 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     return _emit(out)
 
 
+# ── a self-run Claude core's pick, switched here through the Keychain ──────────────────────────────
+
+def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: float, *, core=None, execute=None,
+               now=time.time, popen=subprocess.Popen, run=subprocess.run) -> int:
+    """A "Use", "Forget" or "Replace saved sign-in" tap on a Claude core no desktop switches: done here
+    at once, no restart, and its outcome posted under the card."""
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    act = next((a for a in (FORGET, REPLACE) if verb.startswith(a)), "")
+    key = verb[len(act):]
+    every = (signins.saved(ws, cdir) + api_keys.saved(ws)) if cdir is not None else []
+    names = shown_names(every)
+    audit_key = key if ENTRY_RE.fullmatch(key) else "-"
+    is_key = key.startswith(api_keys.PREFIX)
+    if cdir is None or not ENTRY_RE.fullmatch(key) or key not in offered_keys(ws, event) or key not in names \
+            or (is_key and act == REPLACE):
+        audit(ws, headers, audit_key, "refused:gone", t)
+        return _emit({"status": "refused", "say": GONE}, 2)
+    tap = str(headers.get("source_message_id") or "")
+    try:
+        if tap and not take_tap(ws, tap, t):
+            audit(ws, headers, audit_key, "refused:tap_acted_on", t)
+            return _emit({"status": "say", "say": ACTED})
+    except OSError as e:
+        audit(ws, headers, audit_key, "failed", t)
+        return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
+                      "why": type(e).__name__}, 1)
+    kid = key[len(api_keys.PREFIX):] if is_key else ""
+    leaving = not is_key and bool(api_keys.in_use(cdir))
+    if act == FORGET:
+        ok, words = api_keys.forget(ws, cdir, kid) if is_key else signins.forget(ws, cdir, key)
+        outcome, state, status = ("forgot" if ok else "refused:forget"), ("done" if ok else "error"), \
+            ("Forgotten" if ok else "Kept")
+    elif act == REPLACE:
+        ok, words = signins.replace(ws, cdir, key, offered_seen(ws, event))
+        outcome, state, status = ("replaced" if ok else "refused:replace"), ("done" if ok else "error"), \
+            ("Saved" if ok else "Not saved")
+    elif is_key:
+        ok, words = api_keys.use(ws, cdir, kid)
+        if ok is None:
+            release_tap(ws, tap)
+            audit(ws, headers, audit_key, "already_using", t)
+            return _emit({"status": "say", "say": already_on(names[key])})
+        unknown = not ok and words.startswith(api_keys.UNCONFIRMED)
+        outcome, state, status = ("switched" if ok else "unknown" if unknown else "failed"), \
+            ("done" if ok else "info" if unknown else "error"), \
+            ("Switched" if ok else "Not confirmed" if unknown else "Not switched")
+    elif api_keys.foreign(cdir):
+        ok, words, outcome, state, status = False, api_keys.FOREIGN, "refused:foreign_helper", "error", "Not switched"
+    elif not pool_adopts() and not (leaving and signins.current_key(cdir) == key):
+        ok, words, outcome, state, status = False, POOL_RESTARTS, "refused:pool_restarts", "error", "Not switched"
+    else:
+        ok, words = signins.switch(ws, cdir, key)
+        moved = False
+        if leaving and ok is not False:
+            ok, words, moved = leave_key(cdir, names[key], ok, words)
+        if ok is None:
+            release_tap(ws, tap)
+            audit(ws, headers, audit_key, "already_using", t)
+            if words.startswith(signins.IN_USE_UNSAVED.split("{")[0]):
+                # A fresh card carries the "Replace saved sign-in" button the words point to.
+                posted = fresh_card(ws, room, words, f"account-card:local:{ac.send_key(room, tap, now)}:card",
+                                    reply_to=event, core=core or None, execute=execute, now=now, run=run)
+                if posted.get("event_id"):
+                    return _emit({"status": "say", "say": words, "event_id": posted["event_id"]})
+                return _emit({"status": "say", "say": f"{already_on(names[key])} {NO_FRESH_CARD}",
+                              "card_why": posted.get("why", "")})
+            return _emit({"status": "say", "say": already_on(names[key])})
+        moved = moved if leaving else bool(ok)
+        if ok and moved:
+            words += WORKERS_FOLLOW if start_moves(ws, popen) is not None else ""
+        outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \
+            ("Switched" if ok else "Not switched")
+    if not ok:
+        release_tap(ws, tap)
+    audit(ws, headers, audit_key, outcome, t)
+    op = f"account-card:local:{ac.send_key(room, tap, now)}"
+    posted = {}
+    if ok and not act:
+        # A confirmed switch: the outcome opens a fresh card naming the account now in use, which replaces the tapped one.
+        posted = fresh_card(ws, room, words, op + ":card", reply_to=event, core=core or None, execute=execute,
+                            now=now, run=run)
+    if not posted.get("event_id"):
+        body, card = notice_card(state, status, words)
+        posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+    out = {"status": "done" if ok else "refused", "say": words}
+    out.update({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})
+    return _emit(out, 0 if ok else 1)
+
+
+def leave_key(cdir: Path, label: str, ok, words: str) -> tuple:
+    """(ok, words, moved) once the folder holds `label`'s sign-in (`ok` True: just switched; None: it was
+    already): our API key helper taken out of the core's settings, so that sign-in applies again."""
+    try:
+        api_keys.leave(cdir)
+    except (OSError, ValueError) as e:
+        held = f"{label}'s sign-in is in the core's folder" if ok else f"The core's folder is on {label}"
+        return False, (f"{held}, but I couldn't take the API key out of the core's settings ({type(e).__name__}), "
+                       "so sessions still use the API key. Ask me for the account card to check."), False
+    if ok is None:
+        return True, f"Switched to {label}. {signins.ADOPT}", False
+    return True, words, True
+
+
+# ── a self-run Claude core's "Add account…" (claude_add.py) ──────────────────────────────────────
+
+ADD_CARD_ID = "core-account-add"
+ADD_VERB_RE = re.compile(r"(code|cancel)\.([0-9a-f]{16})")
+SUBMIT_WORDS, CANCEL_WORDS = "Submit code", "Cancel"
+SIGN_IN_TEXT = ("Open the sign-in page and sign in with the Claude account you want to add. Then paste the code it "
+                "shows into the box below and tap Submit code. The box is encrypted: only this core can read the "
+                "code, and it never appears in the chat. The code works once. Adding an account doesn't switch the "
+                "core.")
+# What a client that cannot draw the card shows: never an invitation to send the code as text.
+SIGN_IN_FALLBACK = "Sign in on the computer that runs the core: this app can't send a sign-in code encrypted."
+NOT_SHOWN = "I couldn't show the sign-in card, so I ended the sign-in. Nothing changed."
+NOT_SHOWN_AGAIN = ("I couldn't show the new sign-in card, so I ended that sign-in; the earlier one is ended too. "
+                   "Nothing changed. Tap Add account… to start again.")
+ALREADY_ENDED = "That sign-in already ended. Nothing changed in the core."
+
+
+def _log(ws: Path):
+    """A line-writer to the card's log; it never raises and is never given a code or token."""
+    def log(*parts) -> None:
+        try:
+            path = ws / "logs" / "account-card.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(str(p) for p in parts)}\n")
+        except OSError:
+            pass
+    return log
+
+
+def add_card(state: str, status: str, words: str) -> tuple:
+    """The add's outcome, under the code card's own id so it takes that card's place."""
+    return ac.build(ADD_CARD_ID, state, title="Add account", avatar_=ac.avatar(initial="A"), status=status,
+                    text=words, body=words)
+
+
+def code_card(link: str, nonce: str, seal: dict, expires_at: float) -> tuple:
+    return ac.build(ADD_CARD_ID, "pending", title="Add account", avatar_=ac.avatar(initial="A"),
+                    body=SIGN_IN_FALLBACK, text=SIGN_IN_TEXT, expires_at_ms=int(expires_at * 1000),
+                    input_={"name": claude_add.CODE_INPUT, "label": "Sign-in code",
+                            "hint": "The code the sign-in page shows",
+                            "pattern": "^(?:%s)$" % claude_add.CODE_WORDS, "seal": seal},
+                    buttons=[ac.button("Open sign-in page", "url", url=link),
+                             ac.button(SUBMIT_WORDS, "reply", style="primary", reply=SUBMIT_WORDS, uses_input=True,
+                                       command=ac.reply(KIND, TARGET, f"code.{nonce}")),
+                             ac.button(CANCEL_WORDS, "reply", style="secondary", reply=CANCEL_WORDS,
+                                       command=ac.reply(KIND, TARGET, f"cancel.{nonce}"))])
+
+
+def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, execute=None, popen=subprocess.Popen,
+              now=time.time, run=subprocess.run) -> int:
+    """"Add account…", "Submit code" or "Cancel" on a self-run Claude core: a new sign-in saved, never used."""
+    room, event, t = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or ""), now()
+    log = _log(ws)
+    if verb == ADD:
+        try:
+            got = claude_add.begin(ws, cdir, log=log)
+        except claude_add.Refused as e:
+            audit(ws, headers, "-", "refused", t, action="add_account")
+            body, card = notice_card("error", "Not started", str(e))
+            tap = str(headers.get("source_message_id") or "")
+            posted = _post(ws, room, body, card, f"account-card:add:{ac.send_key(room, tap, now)}", reply_to=event,
+                           core=core or None, execute=execute)
+            return _emit({"status": "refused", "say": str(e), **_where(posted)}, 1)
+        nonce, old = got["nonce"], got.get("replaced") or {}
+        if old.get("event"):
+            body, card = add_card("expired", "Replaced", claude_add.REPLACED)
+            gone = _post(ws, room, body, card, f"account-card:add-outcome:{old['nonce']}", reply_to=old["event"],
+                         core=core or None, execute=execute)
+            if gone.get("why"):
+                log(f"add: the replaced card was not updated ({gone['why']})")
+        try:
+            body, card = code_card(got["link"], nonce, got["seal"], t + claude_add.handoff.LOGIN_WAIT_S)
+            posted = _post(ws, room, body, card, f"account-card:add:{nonce}", reply_to=event, core=core or None,
+                           execute=execute)
+        except ac.CardError as e:
+            posted = {"status": "failed", "why": str(e)}
+        if not posted.get("event_id") or posted.get("why"):
+            claude_add.end(ws, cdir, nonce, log)
+            audit(ws, headers, "-", "failed", t, action="add_account")
+            return _emit({"status": "failed", "say": NOT_SHOWN_AGAIN if old else NOT_SHOWN,
+                          "why": posted.get("why", "")}, 1)
+        claude_add.remember_card(ws, nonce, posted["event_id"])
+        try:
+            start_add_watch(ws, room, nonce, posted["event_id"], popen)
+        except OSError as e:
+            log(f"add: no watch on the sign-in ({type(e).__name__}); the next card cleans it up")
+        audit(ws, headers, "-", "started", t, action="add_account")
+        return _emit({"status": "started", "say": SIGN_IN_TEXT, "event_id": posted["event_id"]})
+    kind, nonce = ADD_VERB_RE.fullmatch(verb).groups()
+    op = f"account-card:add-outcome:{nonce}"
+    if kind == "cancel":
+        if not claude_add.end(ws, cdir, nonce, log):
+            audit(ws, headers, "-", "refused:ended", t, action="add_account")
+            body, card = notice_card("info", "Ended", ALREADY_ENDED)
+            posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
+            return _emit({"status": "say", "say": ALREADY_ENDED, **_where(posted)})
+        audit(ws, headers, "-", "cancelled", t, action="add_account")
+        body, card = add_card("expired", "Cancelled", claude_add.CANCELLED)
+        posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "done", "say": claude_add.CANCELLED, **_where(posted)})
+    got = claude_add.give(ws, cdir, nonce, ac.card_click(headers) or {}, log=log)
+    audit(ws, headers, got.get("key") or "-", got["outcome"], t, action="add_account")
+    if got["outcome"] == "stale":
+        body, card = notice_card("error", "Not used", got["words"])
+        posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "refused", "say": got["words"], **_where(posted)}, 1)
+    added = got["outcome"] == "added"
+    body, card = add_card("done" if added else "error", "Added" if added else "Not added", got["words"])
+    posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+    out = {"status": "done" if added else "refused", "say": got["words"], **_where(posted)}
+    if added:
+        menu, _ = post_menu(ws, argparse.Namespace(room=room, reply_to="", print=False, signed_out=False, lead="",
+                                                  retry=False), core=core or None, execute=execute, now=now, run=run)
+        out["menu"] = {k: menu[k] for k in ("status", "event_id", "why") if k in menu}
+    return _emit(out, 0 if added else 1)
+
+
+# ── a self-run Claude core's "Add API key…" (claude_api_keys.py) ─────────────────────────────────
+
+KEY_CARD_ID = "core-account-add-key"
+SAVE_KEY_WORDS = "Save key"
+KEY_TEXT = ("Paste an Anthropic API key (it starts with sk-ant-) into the box below and tap Save key. To name it, "
+            "add a space and a name after the key. The box is encrypted: only this core can read it, and the key "
+            "never appears in the chat. The card shows only its last 4 characters. Saving a key doesn't switch "
+            "the core.")
+KEY_FALLBACK = "This app can't send a key encrypted, so a key can't be added from here. Never paste a key in the chat."
+KEY_NOT_SHOWN = "I couldn't show the key box, so I closed it. Nothing changed."
+KEY_ENDED = "That box is already closed. Nothing changed in the core."
+# A Codex core's box: its own card id, so a value sealed for one provider's box never opens in the other's.
+CODEX_KEY_CARD_ID = "core-account-add-openai-key"
+CODEX_KEY_TEXT = ("Paste an OpenAI API key (it starts with sk-) into the box below and tap Save key. To name it, add a "
+                  "space and a name after the key. The box is encrypted: only this core can read it, and the key never "
+                  "appears in the chat. The card shows only its last 4 characters. Saving a key doesn't switch the "
+                  "core; using it restarts the core.")
+
+
+def _box(provider) -> tuple:
+    """(card id, words, input label, hint, value pattern) of `provider`'s key box."""
+    if provider is codex_keys.KIND:
+        return (CODEX_KEY_CARD_ID, CODEX_KEY_TEXT, "OpenAI API key", "sk-…, then optionally a space and a name",
+                codex_keys.VALUE_WORDS)
+    return KEY_CARD_ID, KEY_TEXT, "Anthropic API key", "sk-ant-…, then optionally a space and a name", api_keys.VALUE_WORDS
+
+
+def key_card(nonce: str, seal: dict, expires_at: float, provider=None) -> tuple:
+    card_id, text, label, hint, pattern = _box(provider)
+    return ac.build(card_id, "pending", title="Add API key", avatar_=ac.avatar(initial="A"),
+                    body=KEY_FALLBACK, text=text, expires_at_ms=int(expires_at * 1000),
+                    input_={"name": api_keys.KEY_INPUT, "label": label, "hint": hint,
+                            "pattern": "^(?:%s)$" % pattern, "seal": seal},
+                    buttons=[ac.button(SAVE_KEY_WORDS, "reply", style="primary", reply=SAVE_KEY_WORDS, uses_input=True,
+                                       command=ac.reply(KIND, TARGET, f"apikey-save.{nonce}")),
+                             ac.button(CANCEL_WORDS, "reply", style="secondary", reply=CANCEL_WORDS,
+                                       command=ac.reply(KIND, TARGET, f"apikey-cancel.{nonce}"))])
+
+
+def key_reply(ws: Path, headers: dict, verb: str, cdir: Optional[Path], *, core=None, execute=None, now=time.time,
+              run=subprocess.run, provider=None, codex_read=None) -> int:
+    """"Add API key…", "Save key" or "Cancel" on a self-run Claude core (`provider` None) or a Codex core
+    (codex_api_keys.KIND): a key saved, never put in use."""
+    room, event, t = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or ""), now()
+    tap = str(headers.get("source_message_id") or "")
+    card_id, text = _box(provider)[:2]
+    if verb == KEY_ADD:
+        try:
+            got = api_keys.begin(ws)
+        except api_keys.Refused as e:
+            audit(ws, headers, "-", "refused", t, action="add_api_key")
+            body, card = notice_card("error", "Not started", str(e))
+            posted = _post(ws, room, body, card, f"account-card:add-key:{ac.send_key(room, tap, now)}",
+                           reply_to=event, core=core or None, execute=execute)
+            return _emit({"status": "refused", "say": str(e), **_where(posted)}, 1)
+        nonce = got["nonce"]
+        try:
+            body, card = key_card(nonce, got["seal"], t + api_keys.ADD_TTL_S, provider)
+            posted = _post(ws, room, body, card, f"account-card:add-key:{nonce}", reply_to=event,
+                           core=core or None, execute=execute)
+        except ac.CardError as e:
+            posted = {"status": "failed", "why": str(e)}
+        if not posted.get("event_id") or posted.get("why"):
+            api_keys.end(ws, nonce)
+            audit(ws, headers, "-", "failed", t, action="add_api_key")
+            return _emit({"status": "failed", "say": KEY_NOT_SHOWN, "why": posted.get("why", "")}, 1)
+        audit(ws, headers, "-", "started", t, action="add_api_key")
+        return _emit({"status": "started", "say": text, "event_id": posted["event_id"]})
+    kind, nonce = KEY_VERB_RE.fullmatch(verb).groups()
+    op = f"account-card:add-key-outcome:{nonce}"
+    if kind == "cancel":
+        if not api_keys.end(ws, nonce):
+            audit(ws, headers, "-", "refused:ended", t, action="add_api_key")
+            body, card = notice_card("info", "Ended", KEY_ENDED)
+            posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
+            return _emit({"status": "say", "say": KEY_ENDED, **_where(posted)})
+        audit(ws, headers, "-", "cancelled", t, action="add_api_key")
+        body, card = ac.build(card_id, "expired", title="Add API key", avatar_=ac.avatar(initial="A"),
+                              status="Cancelled", text=api_keys.CANCELLED, body=api_keys.CANCELLED)
+        posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "done", "say": api_keys.CANCELLED, **_where(posted)})
+    got = api_keys.give(ws, nonce, ac.card_click(headers) or {}, card_id, provider)
+    audit(ws, headers, got.get("key") or "-", got["outcome"], t, action="add_api_key")
+    if got["outcome"] == "stale":
+        body, card = notice_card("error", "Not used", got["words"])
+        posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "refused", "say": got["words"], **_where(posted)}, 1)
+    added = got["outcome"] == "added"
+    body, card = ac.build(card_id, "done" if added else "error", title="Add API key",
+                          avatar_=ac.avatar(initial="A"), status="Saved" if added else "Not saved",
+                          text=got["words"], body=got["words"])
+    posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+    out = {"status": "done" if added else "refused", "say": got["words"], **_where(posted)}
+    if added:
+        menu, _ = post_menu(ws, argparse.Namespace(room=room, reply_to="", print=False, signed_out=False, lead="",
+                                                  retry=False), core=core or None, execute=execute, now=now, run=run,
+                            codex_read=codex_read)
+        out["menu"] = {k: menu[k] for k in ("status", "event_id", "why") if k in menu}
+    return _emit(out, 0 if added else 1)
+
+
+def codex_forget(ws: Path, headers: dict, key: str, t: float, *, core=None, execute=None, now=time.time) -> int:
+    """"Forget" on a Codex core's saved API key: removed at once, never the one its `auth.json` holds."""
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    audit_key = key if ENTRY_RE.fullmatch(key) else "-"
+    kid = key[len(api_keys.PREFIX):]
+    if not ENTRY_RE.fullmatch(key) or key not in offered_keys(ws, event) or codex_keys.entry(ws, kid) is None:
+        audit(ws, headers, audit_key, "refused:gone", t)
+        return _emit({"status": "refused", "say": GONE}, 2)
+    tap = str(headers.get("source_message_id") or "")
+    try:
+        if tap and not take_tap(ws, tap, t):
+            audit(ws, headers, audit_key, "refused:tap_acted_on", t)
+            return _emit({"status": "say", "say": ACTED})
+    except OSError as e:
+        audit(ws, headers, audit_key, "failed", t)
+        return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
+                      "why": type(e).__name__}, 1)
+    import codex_account
+    try:
+        home = codex_home()
+    except codex_account.NoHome:
+        home = _seat_home()
+    ok, words = codex_keys.forget(ws, home, kid)
+    if not ok:
+        release_tap(ws, tap)
+    audit(ws, headers, audit_key, "forgot" if ok else "refused:forget", t)
+    body, card = notice_card("done" if ok else "error", "Forgotten" if ok else "Kept", words)
+    posted = _post(ws, room, body, card, f"account-card:forget:{ac.send_key(room, tap, now)}", reply_to=event,
+                   core=core or None, execute=execute)
+    return _emit({"status": "done" if ok else "refused", "say": words, **_where(posted)}, 0 if ok else 1)
+
+
+def _where(posted: dict) -> dict:
+    return {"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")}
+
+
+def start_add_watch(ws: Path, room: str, nonce: str, event: str, popen=subprocess.Popen) -> int:
+    """Start `add-watch` in a session of its own: it tells the owner when the sign-in ends unfinished."""
+    log = ws / "logs" / "account-card.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    argv = ["nohup", sys.executable, str(Path(__file__).resolve()), "--workspace", str(ws), "add-watch",
+            "--room", room, "--nonce", nonce, "--event", event]
+    with open(log, "ab") as fh:
+        proc = popen(argv, cwd=str(ws), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    return int(proc.pid)
+
+
+def cmd_add_watch(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time) -> int:
+    cdir = claude_core_dir()
+    got = claude_add.watch(ws, cdir, args.nonce, sleep=sleep, clock=clock, log=_log(ws))
+    if got["outcome"] == "gone":
+        return _emit({"status": "gone"})
+    body, card = add_card("expired", "Ended", got["words"])
+    posted = _post(ws, args.room, body, card, f"account-card:add-outcome:{args.nonce}", reply_to=args.event,
+                   core=core, execute=execute)
+    return _emit({"status": got["outcome"], "say": got["words"], **_where(posted)})
+
+
 # ── a Claude core's pick, switched by the desktop ─────────────────────────────────────────────────
 
 def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, core=None, execute=None,
@@ -993,7 +1697,7 @@ def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, cor
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     key = verb if KEY_RE.fullmatch(verb) else "-"
     cur = current("claude", run=run)
-    every = claude_saved(cur["shown"] if cur["signed_in"] else "")
+    every = claude_saved(cur["email"])
     names = shown_names(every)
     if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or verb not in names:
         audit(ws, headers, key, "refused:gone", t)
@@ -1001,7 +1705,7 @@ def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, cor
     label = names[verb]
     if any(s["current"] and s["key"] == verb for s in every):
         audit(ws, headers, key, "already_using", t)
-        return _emit({"status": "say", "say": f"Already using {label} — nothing to change."})
+        return _emit({"status": "say", "say": already_on(label)})
     tap = str(headers.get("source_message_id") or "")
     nonce = str(uuid.uuid4())
     try:
@@ -1103,6 +1807,17 @@ def _tell(ws: Path, room: str, state: str, words: str, op: str, *, core, execute
             return out
         sleep(SETTLE_PAUSE_S)
     return out
+
+
+def pool_adopts() -> bool:
+    """Whether a sign-in changed in place moves no worker by restart: no pool installed, or one whose
+    account move adopts it (its `adopts`); the sweep runs that move after any change, tapped or not."""
+    try:
+        return "\ndef adopts(" in MOVE_SCRIPT.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def start_moves(ws: Path, popen=subprocess.Popen) -> Optional[int]:
@@ -1240,46 +1955,81 @@ def _restore(home: Path, before: Optional[str]) -> None:
         write_text_whole(home / "auth.json", before)
 
 
+# A switch whose failed write could not be undone: what the core's home holds is not known.
+UNCONFIRMED = "unconfirmed"
+NOT_PUT_BACK = "I can't confirm your previous sign-in is back: putting it back failed"
+# How a switch ended, as its card's state and status and the audit's outcome.
+ENDINGS = {"done": ("done", "Sign-in switched", "switched"), "info": ("info", "Sign-in switched", "switched"),
+           UNCONFIRMED: ("info", "Not confirmed", "unknown"), "error": ("error", "Not switched", "failed")}
+
+
 def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, live=live_account,
-              clock=time.time, held=held_elsewhere) -> tuple:
+              clock=time.time, held=held_elsewhere, login=None) -> tuple:
     """(state, words). The previous `auth.json` is kept in memory and saved in the store first; a
-    sign-in that cannot be read or saved is never replaced. When the restart definitely did not
-    happen, the previous state (absence included) is put back."""
+    sign-in that cannot be read or saved is never replaced (an API key it holds counts as saved only
+    when its id is among the saved keys). `key` is a saved account, or a saved API key (PREFIX + id),
+    which Codex's own login puts in place. When the restart definitely did not happen, the previous
+    state (absence included) is put back."""
     import codex_account
     from local_record import write_text_whole
+    login = login or codex_keys.login
     store = store_dir()
     try:
         home = codex_home()
     except codex_account.NoHome as e:
         return "error", f"Couldn't switch: the core's Codex home is not usable ({e}). Nothing changed."
-    want = _saved_auth(store, key) if store else None
-    if want is None:
-        return "error", "Couldn't switch: that account is no longer saved here. Nothing changed."
-    label = masked_label(identity(want)[1])
-    if held(home, key):
-        return "error", (f"Couldn't switch to {label}: another Codex on this computer is signed in with that "
-                         "account, and two copies of one sign-in end each other when either refreshes. Sign in to "
-                         "it here with \"Add another account\" instead. Nothing changed.")
+    if store is None and store_unsettled():
+        return "error", UNSETTLED
+    kid = key[len(api_keys.PREFIX):] if key.startswith(api_keys.PREFIX) else ""
+    if kid:
+        kentry = codex_keys.entry(ws, kid)
+        if kentry is None:
+            return "error", "Couldn't switch: that key is no longer saved here. Nothing changed."
+        want, label = None, api_keys.label_of(kentry)
+    else:
+        want = _saved_auth(store, key) if store else None
+        if want is None:
+            return "error", "Couldn't switch: that account is no longer saved here. Nothing changed."
+        label = masked_label(identity(want)[1])
+        if held(home, key):
+            return "error", (f"Couldn't switch to {label}: another Codex on this computer is signed in with that "
+                             "account, and two copies of one sign-in end each other when either refreshes. Sign in "
+                             "to it here with \"Add account\" instead. Nothing changed.")
     try:
         before = _previous_auth(home)
     except Unreadable as e:
         return "error", (f"Couldn't switch to {label}: the core's current sign-in could not be read ({e}), "
                          "so I left it in place. Nothing changed.")
-    if before is not None and identity(before) is None:
+    was_kid = codex_keys.key_in(before)
+    was_key = codex_keys.entry(ws, was_kid) if was_kid else None
+    if before is not None and identity(before) is None and was_key is None:
         return "error", (f"Couldn't switch to {label}: the core's current sign-in is not one I can save to "
-                         "switch back to (an API key or an unreadable file), so I left it in place. Nothing changed.")
-    was = masked_label(identity(before)[1]) if before else "no account"
+                         "switch back to (an API key I don't keep, or an unreadable file), so I left it in place. "
+                         "To keep that key, add it with Add API key… first. Nothing changed.")
+    if before is not None and identity(before) is not None and store is None:
+        return "error", (f"Couldn't switch to {label}: there is nowhere on this computer to save the current "
+                         "sign-in to switch back to, so I left it in place. Nothing changed.")
+    was = (api_keys.label_of(was_key) if was_key else masked_label(identity(before)[1])) if before else "no account"
     try:
-        save_current(store, before)
-        if before is not None and _saved_auth(store, identity(before)[0]) != before:
-            raise OSError("the current sign-in was not saved")
-        write_text_whole(home / "auth.json", want)
-    except OSError as e:
+        with (store_write(store) if store is not None else contextlib.nullcontext()):
+            if store is not None:
+                save_current(store, before)
+            if before is not None and identity(before) and _saved_auth(store, identity(before)[0]) != before:
+                raise OSError("the current sign-in was not saved")
+            if kid:
+                login(home, kid)
+            else:
+                write_text_whole(home / "auth.json", want)
+    except DataDirUnsettled:
+        return "error", UNSETTLED
+    except (OSError, api_keys.Refused) as e:
+        why = str(e) if isinstance(e, api_keys.Refused) else f"the sign-in could not be written ({type(e).__name__})"
         try:
             _restore(home, before)
-        except OSError:
-            pass
-        return "error", f"Couldn't switch to {label}: the sign-in could not be written ({type(e).__name__}). I'm still signed in as {was}."
+        except OSError as r:
+            return UNCONFIRMED, (f"Couldn't switch to {label}: {why}. {NOT_PUT_BACK} ({type(r).__name__}). "
+                                 "Ask me for the account card to check.")
+        return "error", f"Couldn't switch to {label}: {why}. I'm still signed in as {was}."
     started = clock()
     rc = restart()
     if rc in NOT_RESTARTED:
@@ -1298,8 +2048,17 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
             "I haven't seen a heartbeat from the core session since")
     asked = f"I asked the core to restart with {label}'s sign-in, and {seen}."
     unconfirmed = "The running core's own account isn't confirmed."
-    now_ident = identity(_live_auth(home) or "")
+    if kid:
+        # Read in place: a lookup through Codex would copy the key to a scratch home (codex_account.snapshot).
+        now = codex_keys.active(home)
+        if now == kid and (codex_account.from_auth_file(home) or {}).get("kind") == "apiKey":
+            return ("done" if beat else "info"), (f"{asked} Saved login verified: the core's Codex sign-in file "
+                                                  f"holds {label}. {unconfirmed}")
+        if now is None:
+            return "error", f"{asked} I can't read its saved login back. Ask me for the account card to check."
+        return "error", f"{asked} But its saved login is not {label}. Ask me for the account card to try again."
     acct = live(home)
+    now_ident = identity(_live_auth(home) or "")
     want_email = _email(want).lower()
     if now_ident and now_ident[0] == key and acct.get("kind") == "chatgpt" and \
             (not want_email or str(acct.get("email") or "").lower() == want_email):
@@ -1338,8 +2097,9 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             unlock_fd(fd)
     finally:
         os.close(fd)
-    status = {"done": "Sign-in switched", "info": "Sign-in switched"}.get(state, "Not switched")
-    body, card = notice_card(state, status, words)
+    card_state, status, outcome = ENDINGS[state]
+    audit(ws, {"channel_id": args.room}, args.key, outcome, time.time(), action="switch_account_outcome")
+    body, card = notice_card(card_state, status, words)
     out = {"status": "failed"}
     for i in range(SETTLE_TRIES):
         out = _post(ws, args.room, body, card, f"account-card:{args.attempt}:outcome", core=core, execute=execute)
@@ -1378,6 +2138,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     a.add_argument("--room", required=True)
     a.add_argument("--key", required=True)
     a.add_argument("--nonce", required=True)
+    aw = sub.add_parser("add-watch")
+    aw.add_argument("--room", required=True)
+    aw.add_argument("--nonce", required=True)
+    aw.add_argument("--event", required=True)
     sub.add_parser("status")
     args = p.parse_args(argv)
     if args.workspace:
@@ -1390,19 +2154,33 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     if args.cmd == "reply":
         return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read)
     if args.cmd == "switch":
-        if not KEY_RE.fullmatch(args.key):
+        if not ENTRY_RE.fullmatch(args.key):
             return _emit({"status": "refused", "why": "that is not a saved account's key"}, 2)
         return cmd_switch(ws, args, core=core, execute=execute, restart=restart, sleep=sleep, ready=ready, live=live)
     if args.cmd == "await-core":
         if not KEY_RE.fullmatch(args.key) or not NONCE_RE.fullmatch(args.nonce):
             return _emit({"status": "refused", "why": "that is not a request this card made"}, 2)
         return cmd_await_core(ws, args, core=core, execute=execute, sleep=sleep, clock=clock, popen=popen)
+    if args.cmd == "add-watch":
+        if not re.fullmatch(r"[0-9a-f]{16}", args.nonce):
+            return _emit({"status": "refused", "why": "that is not a sign-in this card started"}, 2)
+        return cmd_add_watch(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
+    cdir = claude_core_dir() if rt == "claude" else None
+    if cdir is not None and not core_consumer(cdir):
+        kid = api_keys.active(cdir)
+        every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir)]
+        every += api_keys.saved(ws, kid or "")
+        cur = key_mode(cur, every, kid) if kid != "" else cur
+    elif rt == "codex":
+        cur, every = codex_mode(ws, cur, store)
+    else:
+        every = saved(store, cur["key"])
     return _emit({**cur, "words": in_use_words(cur),
                   "saved": [{"key": s["key"], "label": masked_label(s["label"]), "current": s["current"]}
-                            for s in saved(store, cur["key"])]})
+                            for s in every]})
 
 
 if __name__ == "__main__":

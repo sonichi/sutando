@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 50 of them, including outbox.py and its
+canonical for those modules — currently 54 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -58,6 +58,10 @@ MAP = {
     "src/workspace_lock.py": "workspace_lock.py",
     "src/chat_secret_filter.py": "chat_secret_filter.py",
     "src/policy/egress/result.py": "team_result_guard.py",
+    # which digests a Team result may carry; the guard and the chat filter share it
+    "src/policy/egress/public_digest.py": "public_digest.py",
+    # its config declaration; the helper reads it from beside itself
+    "src/policy/egress/public_digest.manifest.json": "public_digest.manifest.json",
     "src/policy/guardrail.py": "team_guardrail.py",
     "src/vault_set_grammar.py": "vault_set_grammar.py",
     "src/send_failure_policy.py": "send_failure_policy.py",
@@ -110,6 +114,10 @@ MAP = {
     "src/local_record.py": "local_record.py",
     # what anyone but the owner is told about the account and model, and the words that ask
     "src/card_words.py": "card_words.py",
+    # a CLI sign-in run by a detached supervisor, and Claude Code's code handoff built on it, shared with the
+    # core's account card
+    "src/detached_login.py": "detached_login.py",
+    "src/claude_signin_handoff.py": "claude_signin_handoff.py",
 }
 PKG_DIR = Path(__file__).resolve().parent.parent / "ag2_sparrow"
 REPO_ROOT = Path(__file__).resolve().parents[3]

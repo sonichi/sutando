@@ -41,7 +41,7 @@
    ],
    "status": "draft",
    "canonical_for": "proposed core, enterprise, and extension architecture boundaries",
-   "last_verified": "2026-08-02"
+   "last_verified": "2026-12-03"
   },
   "docs/benchmarking.md": {
    "title": "Sutando black-box benchmarks",
@@ -76,7 +76,7 @@
    ],
    "status": "canonical",
    "canonical_for": "built-in capability catalog",
-   "last_verified": "2026-11-27"
+   "last_verified": "2026-11-30"
   },
   "docs/census/d1-identity-census.md": {
    "title": "D1 identity/state census — Discord / AG2 Space / Slack",
@@ -108,6 +108,16 @@
    "canonical_for": "Codex core setup, earned-reset policy, and rollback",
    "last_verified": "2026-11-24"
   },
+  "docs/claude-setup-token.md": {
+   "title": "Claude core on per-account setup tokens",
+   "audience": [
+    "users",
+    "operators"
+   ],
+   "status": "active",
+   "canonical_for": "storing, using, rotating and removing per-account setup tokens the credential proxy signs the Claude core in with",
+   "last_verified": "2026-11-30"
+  },
   "docs/community-use-cases/README.md": {
    "title": "Community use cases",
    "audience": [
@@ -135,7 +145,7 @@
    ],
    "status": "active",
    "canonical_for": "the state/connections.json record, preview-then-confirm add, primary and state semantics, and the startup launch plan for multi-gateway bridges",
-   "last_verified": "2026-11-23"
+   "last_verified": "2026-12-05"
   },
   "docs/delivery-protocol.md": {
    "title": "The file delivery protocol as a formal state machine",
@@ -267,7 +277,7 @@
    ],
    "status": "canonical",
    "canonical_for": "remote gateway wire protocol",
-   "last_verified": "2026-11-27"
+   "last_verified": "2026-12-05"
   },
   "docs/runtime-dependencies.md": {
    "title": "External runtime dependencies",
@@ -299,7 +309,7 @@
    ],
    "status": "active",
    "canonical_for": "Slack bridge setup and behavior",
-   "last_verified": null
+   "last_verified": "2026-12-03"
   },
   "docs/sparrow-delivery-identity.md": {
    "title": "Sparrow delivery identity — frozen definitions (B, slice 1)",
@@ -380,7 +390,7 @@
    ],
    "status": "active",
    "canonical_for": "voice-agent test framework",
-   "last_verified": null
+   "last_verified": "2026-12-02"
   },
   "docs/workspace-config.md": {
    "title": "Workspace configuration",
@@ -391,7 +401,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace configuration and resolver APIs",
-   "last_verified": "2026-11-22"
+   "last_verified": "2026-12-04"
   },
   "docs/workspace-contract.md": {
    "title": "Workspace contract",
@@ -443,7 +453,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace synchronization mechanics",
-   "last_verified": "2026-11-14"
+   "last_verified": "2026-12-01"
   },
   "docs/benchmarks/gaia-100-2026-08-26.md": {
    "title": "GAIA-100 benchmark run (2026-08-26)",
@@ -514,7 +524,7 @@
    ],
    "status": "draft",
    "canonical_for": "the v1 worker pool: durable worker identities and run history, zero-byte delivery sentinels under deliveries/<recipient>/ with the payload immutable in tasks/, the router as the core watcher's task-event handler over an owner-declared, core-compiled roster (unknown targets go to the core; liveness never routes), residue-based recovery, and the Phase 1 / Phase 2 split",
-   "last_verified": "2026-11-30"
+   "last_verified": "2026-12-03"
   },
   "docs/worker-pool-design-notes.md": {
    "title": "Worker pool — design notes",
