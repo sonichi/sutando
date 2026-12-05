@@ -132,7 +132,9 @@ case declarations and do not authenticate artifacts or certify the grader.
 
 An all-pass run exits 0 and leaves the output untouched. Input or publication
 errors exit 2. A successful output is published as a complete new file; an
-existing destination is never overwritten. The output contains the source
+existing destination is never overwritten. Publication requires filesystem
+hard-link support; choose a destination that provides it if publication is refused.
+The output contains the source
 suite's prompts, assertions and metadata, so retain it privately unless those
 contents are suitable for sharing.
 
