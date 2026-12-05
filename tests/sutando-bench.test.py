@@ -118,6 +118,113 @@ class Responder:
             time.sleep(0.001)
 
 
+class LatencyBudgetTests(unittest.TestCase):
+    def test_latency_budget_checks_answer_and_inclusive_measured_boundary(self):
+        expected = {"equals": "OK", "max_latency_ms": 125}
+        for response, elapsed, passed in [("OK", 0, True), ("OK", 125, True),
+                                          ("OK", 125.001, False), ("WRONG", 1, False)]:
+            with self.subTest(response=response, elapsed=elapsed):
+                result, checks = bench.score_response(response, expected, latency_ms=elapsed)
+                self.assertEqual(result, passed)
+                self.assertEqual(checks[-1], {"kind": "max_latency_ms", "expected": 125,
+                                              "actual": elapsed, "passed": elapsed <= 125})
+        self.assertTrue(bench.score_response("OK", {"equals": "OK"})[0])
+
+    def test_timing_only_budget_keeps_default_nonempty_response_check(self):
+        for response, passed in [("OK", True), ("", False), (" \n", False)]:
+            with self.subTest(response=response):
+                result, checks = bench.score_response(response, {"max_latency_ms": 10}, latency_ms=1)
+                self.assertEqual(result, passed)
+                self.assertEqual([check["kind"] for check in checks], ["nonempty", "max_latency_ms"])
+        self.assertTrue(bench.score_response("", {"equals": "", "max_latency_ms": 0}, latency_ms=0)[0])
+
+    def test_latency_budget_requires_valid_controller_measurement(self):
+        for elapsed in [None, True, -1, "1", [], {}, float("nan"), float("inf")]:
+            with self.subTest(elapsed=elapsed), self.assertRaisesRegex(ValueError, "measured latency_ms"):
+                bench.score_response("OK", {"max_latency_ms": 1}, latency_ms=elapsed)
+
+    def test_suite_accepts_finite_nonnegative_budgets(self):
+        for limit in [0, 0.5, 1000, 1e300, 10 ** 300]:
+            with self.subTest(limit=limit):
+                bench.validate_suite({"schema": 1, "name": "latency", "cases": [
+                    {"id": "one", "prompt": "reply", "expect": {"max_latency_ms": limit}}]})
+
+    def test_invalid_budgets_refuse_before_probe_or_any_case_submission(self):
+        for limit in [None, True, False, -1, -0.5, "100", [], {}, float("nan"), float("inf")]:
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ws = workspace(root / "ws")
+                suite = {"schema": 1, "name": "latency", "cases": [
+                    {"id": "first", "prompt": "reply"},
+                    {"id": "second", "prompt": "reply", "expect": {"max_latency_ms": limit}}]}
+                path = root / "suite.json"
+                path.write_text(json.dumps(suite))
+                stderr = io.StringIO()
+                with mock.patch.object(bench, "probe_runtime", side_effect=AssertionError("invalid suite reached probe")) as probe, \
+                        mock.patch.object(bench, "_submit") as submit, \
+                        contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                    rc = bench.main(["run", "--workspace", str(ws), "--suite", str(path),
+                                     "--output", str(root / "output")])
+                self.assertEqual(rc, 2)
+                self.assertIn("case 2: expect.max_latency_ms", stderr.getvalue())
+                probe.assert_not_called()
+                submit.assert_not_called()
+                self.assertEqual(list((ws / "tasks").iterdir()), [])
+                self.assertFalse((root / "output").exists())
+                with self.assertRaisesRegex(ValueError, "case 2: expect.max_latency_ms"):
+                    bench.run_suite(ws, suite, 1, 0.1, 0.001, "invalid")
+
+    def test_run_suite_grades_unrounded_completion_measurement(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = workspace(Path(td) / "ws")
+            suite = {"schema": 1, "name": "latency", "cases": [
+                {"id": "one", "prompt": "reply", "expect": {"equals": "OK", "max_latency_ms": 0.04}}]}
+            with mock.patch.object(bench, "_wait_for_result", return_value=("OK", None, 0.01)), \
+                    mock.patch.object(bench.time, "perf_counter", side_effect=[1.0, 1.000049]):
+                run = bench.run_suite(ws, suite, 1, 1, 0.001, "unrounded")
+            row = run["cases"][0]
+            self.assertEqual(row["latency_ms"], 0.0)
+            self.assertFalse(row["passed"])
+            self.assertEqual(row["status"], "completed")
+            self.assertEqual(row["response"], "OK")
+            self.assertGreater(row["checks"][-1]["actual"], 0.04)
+            self.assertEqual(run["summary"]["failed"], 1)
+
+    def test_main_records_late_correct_response_and_separate_response_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = workspace(root / "ws")
+            suite = {"schema": 1, "name": "latency", "cases": [
+                {"id": "late", "prompt": "answer", "expect": {"equals": "OK", "max_latency_ms": 0}},
+                {"id": "within", "prompt": "answer", "expect": {"equals": "OK", "max_latency_ms": 1e9}},
+                {"id": "empty", "prompt": "blank", "expect": {"max_latency_ms": 1e9}}]}
+            path = root / "suite.json"
+            path.write_text(json.dumps(suite))
+            stdout = io.StringIO()
+            with Responder(ws, {"answer": "OK", "blank": ""}), \
+                    mock.patch.object(bench, "probe_runtime", return_value=runtime_snapshot(ws)), \
+                    contextlib.redirect_stdout(stdout):
+                rc = bench.main(["run", "--workspace", str(ws), "--suite", str(path),
+                                 "--output", str(root / "output"), "--timeout", "1", "--poll", "0.001"])
+            self.assertEqual(rc, 1)
+            saved = bench._load_run(root / "output" / "run.json")
+            self.assertEqual(saved["summary"]["passed"], 1)
+            self.assertEqual(saved["summary"]["no_response"], 0)
+            self.assertEqual([row["passed"] for row in saved["cases"]], [False, True, False])
+            self.assertTrue(all(row["status"] == "completed" for row in saved["cases"]))
+            self.assertEqual(saved["cases"][0]["response"], "OK")
+            self.assertFalse(saved["cases"][0]["checks"][-1]["passed"])
+            self.assertTrue(saved["cases"][2]["checks"][-1]["passed"])
+            self.assertIn("latency budget exceeded", stdout.getvalue())
+
+    def test_report_preserves_legacy_unknown_check_metadata(self):
+        for checks in [None, True, 1, "old", {}, [None, "old", 1], [{"kind": "max_latency_ms"}]]:
+            with self.subTest(checks=checks):
+                run = example_run(passed=False)
+                run["cases"][0]["checks"] = checks
+                self.assertNotIn("latency budget exceeded", bench.render_run(run))
+
+
 class BenchTests(unittest.TestCase):
     def test_percentile_and_format(self):
         self.assertIsNone(bench.percentile([], 0.5))

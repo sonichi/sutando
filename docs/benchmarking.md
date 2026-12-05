@@ -107,7 +107,8 @@ authenticate artifacts or identify the controller's scoring implementation.
 ## Suite format
 
 Suites are dependency-free JSON. Every case requires `id` and `prompt` and may
-use `equals`, `contains`, `regex`, `max_chars`, and `json_equals` assertions:
+use `equals`, `contains`, `regex`, `max_chars`, `json_equals`, and
+`max_latency_ms` assertions:
 
 ```json
 {
@@ -139,6 +140,24 @@ must pass:
 | `regex` | Nonempty valid Python regex string | Search with ignore-case and multiline flags |
 | `max_chars` | Nonnegative integer, including zero | Stripped response length is at most this value |
 | `json_equals` | Any finite JSON value, including `null` | Complete response is equivalent JSON; object-key order and whitespace do not matter |
+| `max_latency_ms` | Finite nonnegative number, including zero | Controller-observed completion latency is at most this many milliseconds |
+
+Use `max_latency_ms` to evaluate responsiveness separately from the hard
+`--timeout` wait limit. For example, `"expect": {"equals": "OK", "max_latency_ms": 2000}`
+requires both the correct answer and completion within two seconds. A late
+answer is still captured and scored; it is a completed failure, not a timeout.
+The controller does not cancel the task when the grading budget expires.
+
+The measurement starts before task publication and ends when the controller
+reads a stable result. It includes queueing, execution, polling and result-settle
+overhead, and excludes grading time; it is not model-only latency. Grading uses
+the unrounded measurement, preserved in the timing check's `actual` field.
+The row's display latency remains rounded to one decimal place. A budget-only
+expectation also requires a nonempty answer; combine it with `equals: ""` when
+an empty answer is intentional. Saved JSON checks include the limit, observed
+latency and verdict, and the Markdown failure list identifies exceeded budgets.
+Cases without a budget retain their existing grading. Direct `score_response`
+callers using a budget must supply a finite nonnegative `latency_ms` measurement.
 
 Use `json_equals` to evaluate structured task answers, such as a plan or a
 tool-result summary, without requiring one particular JSON serialization:
