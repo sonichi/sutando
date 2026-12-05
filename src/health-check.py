@@ -6269,20 +6269,11 @@ def _window_summary(windows: dict) -> str:
     return ", ".join(parts)
 
 
-def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`; the rule is claude_account's."""
-    from claude_account import keychain_service
-    return keychain_service(config_dir)
-
-
-def _keychain_service_exists(service: str) -> bool:
-    try:
-        return subprocess.run(
-            ["security", "find-generic-password", "-s", service],
-            capture_output=True, timeout=5,
-        ).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+# Centralized: auth_preflight.py needs this exact resolution too.
+from keychain_service import (  # noqa: E402
+    scoped_keychain_service as _scoped_keychain_service,
+    keychain_service_exists as _keychain_service_exists,
+)
 
 
 # Distinct from None and from "": the environment could not be READ at all.
