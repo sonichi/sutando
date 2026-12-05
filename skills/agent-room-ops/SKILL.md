@@ -101,20 +101,22 @@ the credential this session's posts use, exchanges it for a short-lived delegati
 the Action on the server's MCP endpoint; neither token is printed, logged or written to disk.
 Any other Action name is refused before anything is sent.
 
-| Action | Verb | Default | Turned on by (manifest `config`, or the host's `.env`) |
-| --- | --- | --- | --- |
-| `room.question.ask` | `execute` | on | — |
-| `room.question.inspect` | `read` | on | — |
-| `room.message.redact` (the agent's own events) | `execute` | on | — |
-| `room.member.invite` | `execute` | **off** | `ROOM_OPS_ALLOW_MEMBER_INVITE=true` |
-| `room.create` | `execute` | **off** | `ROOM_OPS_ALLOW_ROOM_CREATE=true` |
+| Action | Verb |
+| --- | --- |
+| `room.question.ask` | `execute` |
+| `room.question.inspect` | `read` |
+| `room.message.redact` (the agent's own events) | `execute` |
 
-Each named Action takes only its own verb (`describe` works for all of them); a read sent as
-`execute`, or a write sent as `read`, is refused. `room.create` is an account Action: it names
-no room, and `<room>` only picks whose agent sends it, as a post there would. The server takes
+Each named Action runs as the session's own agent in the room named, as a post there would, and
+takes only its own verb (`describe` works for all of them); a read sent as `execute`, or a write
+sent as `read`, is refused before any request, as is every Action not listed. A question's
+`target_members` with `answerable_by: "targets"` names who may answer it. The server takes
 `asked_by` on Commons writes only, so a named `execute` still needs `--task-file` or `--no-task`
-but sends no `asked_by`; the server holds it to the agent's own rights, and approval holds and
-`--operation-id` retries work as for Commons.
+but sends no `asked_by`. A held approval is reported as `held` and never retried; `--operation-id`
+retries work as for Commons.
+
+Room creation and member invites are out of scope for this command; do them through a connection
+that carries the platform's own approval flow, or by hand.
 
 ```bash
 python3 skills/agent-room-ops/room_ops.py action describe '!room:hs' room.commons.pages.create

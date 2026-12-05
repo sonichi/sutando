@@ -6,9 +6,8 @@
     room_ops.py action execute  <room> <action> [--args JSON | --args-file PATH]
                                 (--task-file TASK | --no-task) [--operation-id ID]
 
-Only `room.commons.*` and the exact names in `NAMED` are sent; each named Action takes one data verb,
-and the two that create rooms or add members stay off until the skill's manifest config turns them
-on. The session's relay credential is exchanged for a
+Only `room.commons.*` and the exact names in `NAMED` are sent; each named Action takes one data
+verb. The session's relay credential is exchanged for a
 short-lived delegation and the Action runs on the server's MCP endpoint
 (`pool_provision.Actions`, the one client for that exchange); both tokens stay in this process's
 memory and are scrubbed from everything returned.
@@ -36,15 +35,12 @@ from typing import Callable, Mapping, Optional, Tuple
 import _gateway
 
 ACTION_RE = re.compile(r"room\.commons\.[a-z0-9_]+(?:\.[a-z0-9_]+)*")
-MANIFEST = Path(__file__).resolve().parent / "manifest.json"
-# name -> (its data verb, the manifest config key that must be on or None, target kind). `describe`
-# is zero-effect and allowed for each; a room-targeted call still resolves its agent from <room>.
+# name -> its one data verb; `describe` is zero-effect and allowed for each. Room creation and
+# member invites are out of scope for this command.
 NAMED = {
-    "room.question.ask": ("execute", None, "room"),
-    "room.question.inspect": ("read", None, "room"),
-    "room.message.redact": ("execute", None, "room"),
-    "room.member.invite": ("execute", "ROOM_OPS_ALLOW_MEMBER_INVITE", "room"),
-    "room.create": ("execute", "ROOM_OPS_ALLOW_ROOM_CREATE", "account"),
+    "room.question.ask": "execute",
+    "room.question.inspect": "read",
+    "room.message.redact": "execute",
 }
 TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute"}
 # The server's own rule for `asked_by`.
@@ -65,26 +61,15 @@ class Refused(Exception):
     """Nothing was sent; the text says why and what to do instead. It never carries a secret."""
 
 
-def permitted(verb: str, action, environ: Optional[Mapping[str, str]] = None) -> str:
-    """The Action's target kind ("room" or "account") when this command may send it with `verb`;
-    Refused before any request otherwise, naming the way through."""
+def permitted(verb: str, action) -> None:
+    """Refused before any request unless `action` is a Commons Action, or a named one sent with its verb."""
     if isinstance(action, str) and ACTION_RE.fullmatch(action):
-        return "room"
+        return
     if not isinstance(action, str) or action not in NAMED:
         raise Refused("only room.commons.* Actions and these named Actions go through this command: "
                       f"{', '.join(sorted(NAMED))}; nothing was sent")
-    data_verb, key, target = NAMED[action]
-    if verb == "describe":
-        return target
-    if verb != data_verb:
-        raise Refused(f"{action} is sent with `action {data_verb}`, not `action {verb}`; nothing was sent")
-    if key:
-        _owners()
-        from skill_config import enabled
-        if not enabled(key, MANIFEST, environ):
-            raise Refused(f"{action} is off on this install; the owner turns it on by setting {key} to true "
-                          "(this skill's manifest.json config, or the host's .env); nothing was sent")
-    return target
+    if verb not in ("describe", NAMED[action]):
+        raise Refused(f"{action} is sent with `action {NAMED[action]}`, not `action {verb}`; nothing was sent")
 
 
 def _owners():
@@ -189,7 +174,7 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
     try:
         if verb not in TOOLS:
             raise Refused(f"unknown verb {verb!r}; one of {', '.join(sorted(TOOLS))}")
-        target = permitted(verb, action, environ)
+        permitted(verb, action)
         if not room_id:
             raise Refused("room_id required")
         arguments = {} if arguments is None else arguments
@@ -209,9 +194,7 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         if not _gateway.gate_allows(acting or agent_mxid, room_id, gate):
             raise Refused(f"client gate denied for {acting or agent_mxid}")
         out["acting_as"] = acting
-        # An account Action names no room; <room> only chose whose agent sends it.
-        payload = {"action": action, "target_kind": "account"} if target == "account" else \
-            {"room_id": room_id, "action": action}
+        payload = {"room_id": room_id, "action": action}
         if verb != "describe":
             payload["arguments"] = arguments
         if verb == "execute":

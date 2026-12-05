@@ -24,7 +24,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py events stream [--cursor-file PATH] [--once] [--max-events N]
     python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
                                (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
-                               # plus the named room Actions in action.NAMED (room.create: <room> picks the agent)
+                               # plus the named room Actions in action.NAMED
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -333,9 +333,7 @@ def _run(argv):
         print(json.dumps({"ok": True, "commands": sorted(sub.choices), "say": say_flags,
                           "say_extra_content_checked": True,
                           "action": {"verbs": sorted(_action.TOOLS), "actions": "room.commons.*",
-                                     "named_actions": {name: {"verb": verb, "config": key, "target": target}
-                                                       for name, (verb, key, target) in
-                                                       sorted(_action.NAMED.items())},
+                                     "named_actions": dict(sorted(_action.NAMED.items())),
                                      "asked_by_from": "--task-file",
                                      "execute_needs_one_of": ["--task-file", "--no-task"]}}, indent=2))
         return 0
