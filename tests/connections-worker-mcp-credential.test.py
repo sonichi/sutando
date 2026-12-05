@@ -188,6 +188,20 @@ class TheCli(Base):
         self.assertIn("gets no s-space MCP session", r.stderr)
         self.assertNotIn(CORE_SECRET, r.stderr)
 
+    def test_the_verb_in_process_passes_the_opt_in_through(self):
+        import contextlib
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("connections_cli", ROOT / "scripts" / "connections.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        for extra, rc in (([], 1), (["--allow-core"], 0)):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                got = cli.main(["--workspace", str(self.ws), "worker-mcp-credential", "--worker", OTHER_W, *extra])
+            self.assertEqual(got, rc, err.getvalue())
+            self.assertEqual(bool(out.getvalue()), rc == 0)
+
     def test_with_the_opt_in_a_worker_with_no_identity_gets_acts_as_core_and_no_secret_on_stdout(self):
         r = self.cli("--worker", OTHER_W, "--allow-core")
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
