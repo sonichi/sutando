@@ -384,6 +384,20 @@ class Fetcher(unittest.TestCase):
                                      environ=NOENV), "unchanged")
         self.assertFalse((self.ws / "state" / "quota-state.json").exists())
 
+    def test_a_sign_in_change_between_the_check_and_the_routing_files_nothing(self):
+        probed = claude_account.account_key(str(self.cd))
+        real = qr._who
+
+        def who_after_switch(*a, **k):
+            (self.cd / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-B"}}))
+            return real(*a, **k)
+        with mock.patch.object(qr, "_who", side_effect=who_after_switch):
+            self.assertFalse(qr.record_usage_report(self.ws, _report(), 1800, now=T0,
+                                                    config_dir=str(self.cd), probed=probed))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        self.assertTrue(qr.record_usage_report(self.ws, _report(), 1800, now=T0, config_dir=str(self.cd),
+                                               probed=claude_account.account_key(str(self.cd))))
+
     def test_interval_has_a_floor(self):
         self.assertEqual(ur.interval({"QUOTA_USAGE_REPORT_INTERVAL_S": "30"}), ur.MIN_INTERVAL_S)
         self.assertEqual(ur.interval({"QUOTA_USAGE_REPORT_INTERVAL_S": "junk"}), ur.DEFAULT_INTERVAL_S)

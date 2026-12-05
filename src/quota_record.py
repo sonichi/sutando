@@ -476,15 +476,12 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
     """Record one usage report, which a fresh CLI on `config_dir` fetched, under that folder's sign-in;
     True when written. Nothing is written for a report with no row list, while the session is on
     another account than its folder, or when the folder's sign-in is no longer `probed` (its account key)."""
-    from claude_account import account_key
     lanes = lanes_from_usage_report(report)
     if lanes is None or session_off_its_folder(workspace):
         return False
-    if probed is not None and account_key(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None) != probed:
-        return False
     at = time.time() if now is None else now
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, None)
-    if not bound:
+    if not bound or (probed is not None and key != probed):  # the key it is filed under is the one probed
         return False
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_from_usage_report(e, lanes, at, stale_after_s),
