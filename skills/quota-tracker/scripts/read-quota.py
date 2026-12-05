@@ -151,7 +151,7 @@ def _window_horizon(ewma, util, reset_epoch):
     return passes
 
 
-def _update_burn_rate(current_util_5h: float, current_util_7d=None,
+def _update_burn_rate(current_util_5h=None, current_util_7d=None,
                       reset_5h_epoch=None, reset_7d_epoch=None) -> dict | None:
     """Update the burn-rate EWMAs and forecast the BINDING window.
 
@@ -175,7 +175,10 @@ def _update_burn_rate(current_util_5h: float, current_util_7d=None,
 
     new_h = dict(h)
     new_h["last_read_ts"] = now
-    new_h["last_util_5h"] = current_util_5h
+    if current_util_5h is not None:
+        new_h["last_util_5h"] = current_util_5h
+    else:  # a window that comes back must not difference against its last reading
+        new_h.pop("last_util_5h", None)
     if current_util_7d is not None:
         new_h["last_util_7d"] = current_util_7d
     new_h["schema_version"] = 2
@@ -192,7 +195,8 @@ def _update_burn_rate(current_util_5h: float, current_util_7d=None,
             # `burn_samples` keeps its pre-existing meaning — 5h samples — so a
             # v1 history file carries over without reinterpretation.
             last_5h = h.get("last_util_5h")
-            if last_5h is not None and current_util_5h - last_5h >= 0:
+            if (current_util_5h is not None and last_5h is not None
+                    and current_util_5h - last_5h >= 0):
                 ewma_5h, samples_5h = _advance_ewma(
                     ewma_5h, (current_util_5h - last_5h) * scale, samples_5h)
                 new_h["burn_rate_5h_ewma"] = ewma_5h
@@ -222,7 +226,8 @@ def _update_burn_rate(current_util_5h: float, current_util_7d=None,
     # binding_window null and the human path said "no window runs out".
     # The same guard covers a 7d stream that never matures; omission is never
     # read as safety.
-    expected = ["5h"] + (["7d"] if current_util_7d is not None else [])
+    expected = ((["5h"] if current_util_5h is not None else [])
+                + (["7d"] if current_util_7d is not None else []))
     samples = {"5h": new_h.get("burn_samples", 0),
                "7d": new_h.get("burn_samples_7d", 0)}
     utils = {"5h": current_util_5h, "7d": current_util_7d}
@@ -243,7 +248,8 @@ def _update_burn_rate(current_util_5h: float, current_util_7d=None,
                   key=lambda w: horizons[w], default=None)
 
     result = {
-        "burn_rate_pct_per_pass": round((new_h.get("burn_rate_5h_ewma") or 0) * 100, 2),
+        "burn_rate_pct_per_pass": (round((new_h.get("burn_rate_5h_ewma") or 0) * 100, 2)
+                                   if current_util_5h is not None else None),
         "burn_samples": new_h.get("burn_samples", 0),
         "binding_window": binding,
         "estimated_passes_left": round(horizons[binding], 1) if binding else None,
@@ -255,6 +261,13 @@ def _update_burn_rate(current_util_5h: float, current_util_7d=None,
     if new_h.get("burn_rate_7d_ewma"):
         result["burn_rate_7d_pct_per_pass"] = round(new_h["burn_rate_7d_ewma"] * 100, 2)
     return result
+
+
+def _optional_float(raw):
+    try:
+        return float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def resolve_available(status: str, proxy_available) -> bool:
@@ -327,8 +340,9 @@ def main():
     # Presence is not destination: the launcher honours a caller-set URL verbatim,
     # so only the proxy's own host:port proves these numbers describe this session.
     status = headers.get("anthropic-ratelimit-unified-status", "unknown")
-    util_5h = float(headers.get("anthropic-ratelimit-unified-5h-utilization", 0))
-    util_7d = float(headers.get("anthropic-ratelimit-unified-7d-utilization", 0))
+    # Either window can be absent (Claude Code omits one it was not sent); absent is not 0% used.
+    util_5h = _optional_float(headers.get("anthropic-ratelimit-unified-5h-utilization"))
+    util_7d = _optional_float(headers.get("anthropic-ratelimit-unified-7d-utilization"))
     reset_5h = headers.get("anthropic-ratelimit-unified-5h-reset", "")
     reset_7d = headers.get("anthropic-ratelimit-unified-7d-reset", "")
     # The API also meters a top-tier-model weekly lane (`7d_oi`); a pinned
@@ -355,10 +369,6 @@ def main():
         # Fails closed when unrouted OR stale: --gate exits on this field, and a
         # machine consumer never sees the human NOT ROUTED / STALE banner.
         "available": available,
-        "utilization_5h": util_5h,
-        "utilization_7d": util_7d,
-        "remaining_5h_pct": round((1 - util_5h) * 100),
-        "remaining_7d_pct": round((1 - util_7d) * 100),
         "state_age_seconds": int(age_s),
         "stale": stale,
         "routed": routed,
@@ -367,6 +377,10 @@ def main():
         "unavailable_reason": decision["unavailable_reason"],
     }
 
+    for short, util in (("5h", util_5h), ("7d", util_7d)):
+        if util is not None:
+            result[f"utilization_{short}"] = util
+            result[f"remaining_{short}_pct"] = round((1 - util) * 100)
     if reset_5h:
         result["reset_5h"] = datetime.fromtimestamp(int(reset_5h)).isoformat()
     if reset_7d:
@@ -421,11 +435,17 @@ def main():
         hrs = age_s / 3600
         print(f"⚠ STALE: quota state is {hrs:.1f}h old — proxy not feeding it; numbers below are historical, not current")
     print(f"Status: {status}")
-    print(f"5h window: {int(util_5h * 100)}% used, {result['remaining_5h_pct']}% remaining")
-    if reset_5h:
+    if util_5h is None:
+        print("5h window: not reported")
+    else:
+        print(f"5h window: {int(util_5h * 100)}% used, {result['remaining_5h_pct']}% remaining")
+    if util_5h is not None and reset_5h:
         print(f"  Resets: {datetime.fromtimestamp(int(reset_5h)).strftime('%H:%M %b %d')}")
-    print(f"7d window: {int(util_7d * 100)}% used, {result['remaining_7d_pct']}% remaining")
-    if reset_7d:
+    if util_7d is None:
+        print("7d window: not reported")
+    else:
+        print(f"7d window: {int(util_7d * 100)}% used, {result['remaining_7d_pct']}% remaining")
+    if util_7d is not None and reset_7d:
         print(f"  Resets: {datetime.fromtimestamp(int(reset_7d)).strftime('%H:%M %b %d')}")
     if util_7d_oi is not None:
         print(f"7d-oi window (top-tier models): {int(util_7d_oi * 100)}% used, "
@@ -437,7 +457,8 @@ def main():
               "this session's.")
     elif result.get("burn"):
         b = result["burn"]
-        print(f"Burn rate: {b['burn_rate_pct_per_pass']}%/pass ({b['burn_samples']} samples)")
+        if b.get("burn_rate_pct_per_pass") is not None:
+            print(f"Burn rate: {b['burn_rate_pct_per_pass']}%/pass ({b['burn_samples']} samples)")
         # An unforecast window taints BOTH outcomes, not just the empty one: a
         # binding number is only the minimum over the windows actually measured,
         # so printing it bare while another window is unmeasured asserts more
