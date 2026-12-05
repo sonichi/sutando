@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Behavioral dependency planning and real CLI controls with fictional local inputs."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import itertools
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import planner  # noqa: E402
+import sequence  # noqa: E402
+
+
+def plan(*tasks):
+    return {"version": 1, "tasks": [dict(t) if isinstance(t, dict) else {"id": t} for t in tasks]}
+
+
+class FrontierTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = plan("fetch", "lint", {"id": "build", "depends_on": ["fetch"]},
+                         {"id": "test", "depends_on": ["build", "lint"]})
+
+    def test_independent_roots_are_ready_and_remaining_work_is_blocked(self):
+        result = planner.plan_sequence(self.plan)
+        self.assertEqual(result["ready"], ["fetch", "lint"])
+        self.assertEqual(result["blocked"], [
+            {"id": "build", "waiting_for": ["fetch"], "blocked_by": []},
+            {"id": "test", "waiting_for": ["build", "lint"], "blocked_by": []}])
+        self.assertEqual(result["order"], ["fetch", "lint", "build", "test"])
+        self.assertEqual(result["waves"], [["fetch", "lint"], ["build"], ["test"]])
+
+    def test_replanning_unlocks_only_completed_prerequisites(self):
+        result = planner.plan_sequence(self.plan, {"fetch": "completed", "lint": "running"})
+        self.assertEqual(result["ready"], ["build"])
+        self.assertEqual(result["completed"], ["fetch"])
+        self.assertEqual(result["running"], ["lint"])
+        self.assertEqual(result["blocked"][0]["waiting_for"], ["build", "lint"])
+        self.assertEqual(planner.plan_sequence(self.plan, {
+            "fetch": "completed", "lint": "completed", "build": "completed"})["ready"], ["test"])
+
+    def test_failed_and_cancelled_dependencies_block_transitively(self):
+        result = planner.plan_sequence(self.plan, {"fetch": "failed", "lint": "cancelled"})
+        self.assertEqual(result["ready"], [])
+        self.assertEqual(result["failed"], ["fetch"])
+        self.assertEqual(result["cancelled"], ["lint"])
+        self.assertEqual(result["blocked"], [
+            {"id": "build", "waiting_for": ["fetch"], "blocked_by": ["fetch"]},
+            {"id": "test", "waiting_for": ["build", "lint"], "blocked_by": ["fetch", "lint"]}])
+
+    def test_completed_plan_has_no_runnable_or_blocked_work(self):
+        result = planner.plan_sequence(self.plan, dict.fromkeys(
+            (t["id"] for t in self.plan["tasks"]), "completed"))
+        self.assertEqual(result["completed"], ["fetch", "lint", "build", "test"])
+        for field in ("ready", "running", "failed", "cancelled", "blocked"):
+            self.assertEqual(result[field], [])
+
+    def test_frontier_ties_follow_declaration_order_even_with_forward_references(self):
+        p = plan({"id": "child", "depends_on": ["root"]}, "other", "root")
+        self.assertEqual(planner.plan_sequence(p)["ready"], ["other", "root"])
+        result = planner.plan_sequence(p, {"root": "completed"})
+        self.assertEqual(result["ready"], ["child", "other"])
+        self.assertEqual(result["waves"], [["other", "root"], ["child"]])
+
+    def test_diamond_has_no_duplicate_readiness_or_terminal_blockers(self):
+        p = plan("a", {"id": "b", "depends_on": ["a"]},
+                 {"id": "c", "depends_on": ["a"]}, {"id": "d", "depends_on": ["b", "c"]})
+        result = planner.plan_sequence(p, {"a": "failed"})
+        self.assertEqual(result["blocked"][-1]["blocked_by"], ["a"])
+        result = planner.plan_sequence(p, {"a": "completed", "b": "completed", "c": "completed"})
+        self.assertEqual(result["ready"], ["d"])
+
+    def test_no_input_mutation_and_repeated_results_are_identical(self):
+        states = {"fetch": "completed", "lint": "pending"}
+        original = copy.deepcopy((self.plan, states))
+        first = planner.plan_sequence(self.plan, states)
+        self.assertEqual(first, planner.plan_sequence(self.plan, states))
+        self.assertEqual((self.plan, states), original)
+        first["waves"][0].append("made-up")
+        self.assertEqual((self.plan, states), original)
+
+    def test_maximum_length_chain_uses_no_recursive_graph_walk(self):
+        tasks = [{"id": f"t{i}", "depends_on": [f"t{i-1}"] if i else []}
+                 for i in range(planner.MAX_TASKS)]
+        result = planner.plan_sequence({"version": 1, "tasks": tasks})
+        self.assertEqual(len(result["order"]), planner.MAX_TASKS)
+        self.assertEqual(result["ready"], ["t0"])
+        self.assertEqual(result["order"][-1], f"t{planner.MAX_TASKS-1}")
+
+    def test_all_forward_four_task_dags_and_outcomes_match_a_reachability_oracle(self):
+        ids = ["a", "b", "c", "d"]
+        possible = list(itertools.combinations(ids, 2))
+        checked = 0
+        for mask in range(1 << len(possible)):
+            deps = {task_id: [] for task_id in ids}
+            for index, (parent, child) in enumerate(possible):
+                if mask & (1 << index):
+                    deps[child].append(parent)
+            p = plan(*({"id": task_id, "depends_on": deps[task_id]} for task_id in reversed(ids)))
+            for values in itertools.product(("pending", "completed", "failed"), repeat=len(ids)):
+                states = dict(zip(ids, values))
+                valid = all(states[t] != "completed" or all(states[d] == "completed" for d in deps[t])
+                            for t in ids)
+                if not valid:
+                    with self.assertRaises(ValueError):
+                        planner.plan_sequence(p, states)
+                else:
+                    result = planner.plan_sequence(p, states)
+                    self.assertEqual(set(result["ready"]), {
+                        t for t in ids if states[t] == "pending"
+                        and all(states[d] == "completed" for d in deps[t])})
+                    for blocked in result["blocked"]:
+                        ancestors, stack = set(), list(deps[blocked["id"]])
+                        while stack:
+                            ancestor = stack.pop()
+                            if ancestor not in ancestors:
+                                ancestors.add(ancestor)
+                                stack.extend(deps[ancestor])
+                        self.assertEqual(set(blocked["blocked_by"]), {
+                            t for t in ancestors if states[t] == "failed"})
+                checked += 1
+        self.assertEqual(checked, 5184)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_wrong_plan_and_task_shapes_are_rejected(self):
+        cases = [None, [], {}, {"version": True, "tasks": [{"id": "a"}]},
+                 {"version": 2, "tasks": [{"id": "a"}]}, {"version": 1, "tasks": []},
+                 {"version": 1, "tasks": {}}, {"version": 1, "tasks": [None]},
+                 {"version": 1, "tasks": [{}]}, {"version": 1, "tasks": [{"id": "a", "run": "bad"}]},
+                 {"version": 1, "tasks": [{"id": "a"}], "extra": True}]
+        for p in cases:
+            with self.subTest(plan=p), self.assertRaises(ValueError):
+                planner.plan_sequence(p)
+
+    def test_ids_and_dependencies_have_strict_types_and_bounds(self):
+        for value in (None, 1, True, "", "has space", "../a", "a" * 129, "a\n"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                planner.plan_sequence(plan({"id": value}))
+        for value in (None, "a", {}, [1], ["a", "a"]):
+            with self.subTest(dependencies=value), self.assertRaises(ValueError):
+                planner.plan_sequence(plan("a", {"id": "b", "depends_on": value}))
+        self.assertEqual(planner.plan_sequence(plan("a" * 128))["ready"], ["a" * 128])
+
+    def test_duplicate_ids_unknown_edges_and_self_edges_are_rejected(self):
+        for p in (plan("a", "a"), plan({"id": "a", "depends_on": ["missing"]}),
+                  plan({"id": "a", "depends_on": ["a"]})):
+            with self.subTest(plan=p), self.assertRaises(ValueError):
+                planner.plan_sequence(p)
+
+    def test_cycles_are_rejected_even_with_an_independent_root(self):
+        p = plan("root", {"id": "a", "depends_on": ["b"]},
+                 {"id": "b", "depends_on": ["a"]}, {"id": "child", "depends_on": ["b"]})
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            planner.plan_sequence(p)
+
+    def test_graph_size_limits_are_enforced(self):
+        with self.assertRaisesRegex(ValueError, "tasks"):
+            planner.plan_sequence(plan(*(f"t{i}" for i in range(planner.MAX_TASKS + 1))))
+        with patch.object(planner, "MAX_DEPENDENCIES", 1):
+            with self.assertRaisesRegex(ValueError, "dependencies"):
+                planner.plan_sequence(plan("a", "b", {"id": "c", "depends_on": ["a", "b"]}))
+
+    def test_outcomes_reject_null_unknown_ids_and_unknown_states(self):
+        for states in (None, [], {"missing": "completed"}, {"a": True},
+                       {"a": "done"}, {"a": "skipped"}, {"a": "COMPLETED"}):
+            with self.subTest(states=states), self.assertRaises(ValueError):
+                planner.plan_sequence(plan("a"), states)
+
+    def test_running_or_completed_children_require_completed_direct_dependencies(self):
+        p = plan("a", {"id": "b", "depends_on": ["a"]})
+        for parent in ("pending", "running", "failed", "cancelled"):
+            for child in ("running", "completed"):
+                with self.subTest(parent=parent, child=child), self.assertRaisesRegex(
+                        ValueError, "before its dependencies completed"):
+                    planner.plan_sequence(p, {"a": parent, "b": child})
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.plan_file = self.directory / "plan.json"
+        self.plan_file.write_text(json.dumps(plan("a", {"id": "b", "depends_on": ["a"]})))
+        self.outcomes = self.directory / "outcomes.json"
+        self.outcomes.write_text('{"a":"completed"}')
+
+    def call_main(self, args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = sequence.main(args)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(SCRIPTS / "sequence.py"), *map(str, args)],
+                              text=True, capture_output=True, timeout=15)
+
+    def test_main_without_outcomes_outputs_only_roots(self):
+        rc, out, err = self.call_main([str(self.plan_file)])
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out)["ready"], ["a"])
+
+    def test_main_with_outcomes_unlocks_work_without_mutating_files(self):
+        before = {p.name: p.read_bytes() for p in self.directory.iterdir()}
+        rc, out, err = self.call_main([str(self.plan_file), "--outcomes", str(self.outcomes)])
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out)["ready"], ["b"])
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.directory.iterdir()})
+
+    def test_invalid_inputs_exit_two_without_partial_stdout(self):
+        for raw in ('{', 'null', '{"version":1,"tasks":[{"id":"a","id":"b"}]}',
+                    '{"version":1,"tasks":[{"id":"a"}],"version":1}',
+                    '{"version":NaN,"tasks":[]}', '{"version":Infinity,"tasks":[]}'):
+            self.plan_file.write_text(raw)
+            with self.subTest(raw=raw):
+                rc, out, err = self.call_main([str(self.plan_file)])
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn("task-sequencing:", err)
+
+    def test_invalid_utf8_missing_files_and_oversized_files_are_controlled(self):
+        self.plan_file.write_bytes(b"\xff")
+        self.assertEqual(self.call_main([str(self.plan_file)])[0], 2)
+        self.assertEqual(self.call_main([str(self.directory / "missing.json")])[0], 2)
+        self.plan_file.write_bytes(b" " * (sequence.MAX_INPUT_BYTES + 1))
+        rc, out, err = self.call_main([str(self.plan_file)])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("exceeds", err)
+
+    def test_nested_json_recursion_error_is_controlled(self):
+        with patch.object(sequence, "read_json", side_effect=RecursionError("too deeply nested")):
+            self.assertEqual(self.call_main([str(self.plan_file)])[:2], (2, ""))
+
+    def test_null_and_duplicate_outcomes_are_refused(self):
+        for raw in ('null', '{"a":"completed","a":"failed"}'):
+            self.outcomes.write_text(raw)
+            with self.subTest(raw=raw):
+                self.assertEqual(self.call_main(
+                    [str(self.plan_file), "--outcomes", str(self.outcomes)])[:2], (2, ""))
+
+    def test_actual_cli_replans_from_pending_through_completion(self):
+        first = self.run_cli(self.plan_file)
+        second = self.run_cli(self.plan_file, "--outcomes", self.outcomes)
+        self.outcomes.write_text('{"a":"completed","b":"completed"}')
+        third = self.run_cli(self.plan_file, "--outcomes", self.outcomes)
+        self.assertEqual([r.returncode for r in (first, second, third)], [0, 0, 0])
+        self.assertEqual([json.loads(r.stdout)["ready"] for r in (first, second, third)],
+                         [["a"], ["b"], []])
+        self.assertEqual(json.loads(third.stdout)["completed"], ["a", "b"])
+
+    def test_actual_cli_refuses_cycles_and_propagates_failure(self):
+        self.outcomes.write_text('{"a":"failed"}')
+        failed = self.run_cli(self.plan_file, "--outcomes", self.outcomes)
+        self.assertEqual(failed.returncode, 0)
+        self.assertEqual(json.loads(failed.stdout)["blocked"][0]["blocked_by"], ["a"])
+        self.plan_file.write_text(json.dumps(plan(
+            {"id": "a", "depends_on": ["b"]}, {"id": "b", "depends_on": ["a"]})))
+        cycle = self.run_cli(self.plan_file)
+        self.assertEqual((cycle.returncode, cycle.stdout), (2, ""))
+        self.assertIn("cycle", cycle.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
