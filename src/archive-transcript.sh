@@ -55,12 +55,12 @@ contains_prefix() {
 }
 
 # One archiver per session at a time; without the lock, write but delete nothing.
+# A held lock is never taken over: its holder may still be writing.
 LOCK=""
 if [ -n "$SID" ]; then
   L="$DIR/.archive-lock-$SID"
-  for _ in $(seq 1 150); do
+  for _ in $(seq 1 25); do
     if mkdir "$L" 2>/dev/null; then LOCK="$L"; break; fi
-    [ -n "$(find "$L" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$L" 2>/dev/null
     sleep 0.2
   done
   [ -n "$LOCK" ] && trap 'rmdir "$LOCK" 2>/dev/null' EXIT

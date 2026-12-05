@@ -168,6 +168,21 @@ ok "concurrent: all 8 unlocked writers' copies survive" \
 ok "concurrent: no temp file left behind" \
    "$([ -z "$(ls -A "$P" | grep '\.tmp$')" ] && echo 0 || echo 1)"
 
+# --- a held lock, however old, is never taken over --------------------------
+H="$ROOT/dest heldlock"; mkdir -p "$H"
+HT="$ROOT/held.jsonl"; printf '{"sessionId":"sess-h"}\n' > "$HT"
+STDIN_JSON="" run "$H" "$HT" >/dev/null
+first="$H/$(ls "$H")"
+mkdir "$H/.archive-lock-sess-h"; touch -t 202001010000 "$H/.archive-lock-sess-h"
+printf '{"n":2}\n' >> "$HT"; sleep 1
+STDIN_JSON="" run "$H" "$HT" >/dev/null
+ok "held lock: the writer without the lock still exits 0" $?
+ok "held lock: the earlier copy survives" "$([ -f "$first" ] && echo 0 || echo 1)"
+ok "held lock: the new copy landed beside it" \
+   "$([ "$(ls "$H" | wc -l | tr -d ' ')" = 2 ] && echo 0 || echo 1)"
+ok "held lock: the old lock was not taken over" \
+   "$([ -d "$H/.archive-lock-sess-h" ] && echo 0 || echo 1)"
+
 rm -rf "$ROOT"
 echo "---"
 if [ "$fail" -gt 0 ]; then
