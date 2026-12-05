@@ -336,6 +336,13 @@ def main():
     util_7d_oi_raw = headers.get("anthropic-ratelimit-unified-7d_oi-utilization")
     util_7d_oi = float(util_7d_oi_raw) if util_7d_oi_raw is not None else None
     reset_7d_oi = headers.get("anthropic-ratelimit-unified-7d_oi-reset", "")
+    oi_label = "top-tier models"
+    if util_7d_oi is None:  # no proxy header: the most-used model lane of a fresh usage report
+        import quota_status
+        lanes = quota_status.scoped_lanes(data)
+        if lanes:
+            util_7d_oi, oi_label = lanes[0]["used_pct"] / 100.0, lanes[0]["model"]
+            reset_7d_oi = str(lanes[0]["resets_at"]) if lanes[0]["resets_at"] else ""
 
     # Stated once: a second copy of this predicate drifts the moment either is
     # extended, and the two fields then contradict each other in one payload.
@@ -374,6 +381,7 @@ def main():
     if util_7d_oi is not None:
         result["utilization_7d_oi"] = util_7d_oi
         result["remaining_7d_oi_pct"] = round((1 - util_7d_oi) * 100)
+        result["model_7d_oi"] = oi_label
         if reset_7d_oi:
             result["reset_7d_oi"] = datetime.fromtimestamp(int(reset_7d_oi)).isoformat()
 
@@ -428,7 +436,7 @@ def main():
     if reset_7d:
         print(f"  Resets: {datetime.fromtimestamp(int(reset_7d)).strftime('%H:%M %b %d')}")
     if util_7d_oi is not None:
-        print(f"7d-oi window (top-tier models): {int(util_7d_oi * 100)}% used, "
+        print(f"7d-oi window ({oi_label}): {int(util_7d_oi * 100)}% used, "
               f"{result['remaining_7d_oi_pct']}% remaining")
         if reset_7d_oi:
             print(f"  Resets: {datetime.fromtimestamp(int(reset_7d_oi)).strftime('%H:%M %b %d')}")

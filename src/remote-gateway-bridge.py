@@ -129,11 +129,11 @@ _SUTANDO_CORE_RECOVERY_READER = None if _OWN_DIRS else _sutando_core_recovery
 _QUOTA_TRACKER_MANIFEST = _REPO / "skills" / "quota-tracker" / "manifest.json"
 
 
-def _sutando_quota_status():
+def _sutando_quota_status(scoped=False):
     """The core's quota block (src/quota_status.py); a Codex core has none."""
     import core_recovery_state
     import quota_status
-    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS))
+    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS), scoped=scoped)
 
 
 _WORKER_FOLDER_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_claude_folder.py"
@@ -156,10 +156,10 @@ def _sutando_worker_has_own_folder(worker):
     return mod.folder(core, worker).is_dir()
 
 
-def _sutando_worker_quota_status(worker):
+def _sutando_worker_quota_status(worker, scoped=False):
     """A reader of pool worker `worker`'s (identity, quota block), read together (quota_status.read_worker)."""
     import quota_status
-    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder)
+    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder, scoped=scoped)
 
 
 def _sutando_quota_status_reader():
@@ -169,13 +169,14 @@ def _sutando_quota_status_reader():
         if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
             return None
         import quota_status
+        scoped = skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", _QUOTA_TRACKER_MANIFEST)
         if not _OWN_DIRS:
-            return quota_status.Debounced(_sutando_quota_status)
+            return quota_status.Debounced(lambda: _sutando_quota_status(scoped))
         import connections
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
         if not worker:
             return None
-        return quota_status.Debounced(_sutando_worker_quota_status(worker), keyed=True)
+        return quota_status.Debounced(_sutando_worker_quota_status(worker, scoped), keyed=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)

@@ -44,6 +44,16 @@ What it gives up compared with the proxy:
 - nothing for API-key, Bedrock or Vertex logins (Claude Code sends no `rate_limits` there);
 - a refresh only when a session on that login gets a reply; between replies the record ages and goes stale as usual.
 
+## Model-scoped weekly lanes from `/usage`
+
+The status line reports only the 5-hour and 7-day windows, and either can be absent. Claude Code's `/usage` screen also lists a weekly limit per model (for example `Current week (Fable)`). Sent as a prompt to `claude -p --output-format stream-json`, `/usage` is answered locally, with no model turn and no tokens, by an assistant message carrying `usage_report` (`SDKUsageReport` in the Agent SDK reference; the type is marked experimental and its shape may change). Its `rate_limits.limits` rows have a `kind` (`session`, `weekly_all`, `weekly_scoped`), a `percent`, a `resets_at` and, on a scoped row, `scope.model.display_name`.
+
+- **Who fetches.** Each subscriber session's status line (a render whose input has `rate_limits`) checks a small per-account state file, `state/quota-usage-report/<account>.json`, and when a fetch is due starts `scripts/usage_report.py` detached; the render never waits. The fetch takes the account's lock, runs `claude -p /usage` once from an empty temporary folder with only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR` and the session's `CLAUDE_CONFIG_DIR`, with `--tools ""`, `--max-turns 1`, `--no-session-persistence`, `--strict-mcp-config` and `--setting-sources project`, so no user hook, MCP server or saved session is involved (managed settings still apply). It never reads a credential: Claude Code uses the config dir's own sign-in. The core and every pool worker on its own account are covered by their own sessions' status lines, with no restart.
+- **Cadence.** At most once per `QUOTA_USAGE_REPORT_INTERVAL_S` seconds per account (default 600, never below 300). A failed fetch (no report, a report without rows, a timeout after 60 seconds) waits the interval, then twice it, up to 2 hours; a success resets that. `/usage`'s own endpoint is rate limited, and a rate-limited answer is a failed fetch.
+- **What is recorded.** `src/quota_record.py` files the rows under the session's account as the entry's `usage_report` block: `weekly_scoped` (model name as the report gives it, used percentage, reset), `weekly_all`, `session` when present, the read time and a staleness bound of three intervals. Unknown kinds and malformed rows are skipped; a report with no row list writes nothing. A status line write carries the block across.
+- **Who reads it.** `src/quota_status.py` `scoped_lanes()` returns the lanes of a block read within its bound whose window has not reset, most used first; anything older is dropped, never shown as current. A `session` row fills the 5-hour window only when the status line did not report one. `read-quota.py` shows the most-used lane as the top-tier weekly lane (`7d-oi window (<model>)`, `utilization_7d_oi` and `model_7d_oi` in `--json`) when the proxy's `7d_oi` header is absent, so `quota-tier.py` can bind on it. The status line's own short line adds `<model> <used>%`.
+- **Config.** `QUOTA_USAGE_REPORT_ENABLED` (default `true`) turns the fetch off. `QUOTA_SCOPED_WEEKLY_PUBLISH` (default `false`) adds the lanes to the heartbeat block (below); off by default until the broker is known to accept the field.
+
 ## Which account a record is
 
 A record's `account` is an opaque digest (status line) or its `acct_` label (proxy), which is what decisions match on. Beside it each record carries `identity`: `email`, `organization`, `organization_type`, `organization_role` (each only when the CLI's `oauthAccount` has it) and `label`, the text to show a person. The label is `<email> · <organisation name>`; without an organisation name it uses a short form of the organisation id (`<email> · org 1a2b3c4d`), so two organisations under one sign-in address never share a label. One function owns the rule, `account_identity` in `src/claude_account.py`; `src/quota_record.py` stamps it on the live record and on that login's entry under `accounts`, and the proxy stamps the same fields by the same rule (both run `tests/fixtures/account-identity.parity.json`). Only those identity fields are read; no token is.
@@ -118,7 +128,9 @@ Times are epoch seconds. `limit_state` is `allowed`, `overage` or `rejected`. `r
 - Not sent from a Codex core or a standalone Sparrow.
 - `QUOTA_STATUS_PUBLISH` (`manifest.json` `config`, default `true`; env overrides): `false` stops it at the gateway's next start.
 
-`python3 src/quota_status.py show` prints the block as it would be sent now.
+- With `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default `false`; read at the gateway's start), the block also carries `weekly_scoped`: each fresh model-scoped weekly lane, most used first, as `{"model": "<the report's display name>", "used_pct": 41.0, "resets_at": 1796547600}`. It is left out when there is none. A lane added, removed or moved by 1 point counts as a change. Example: `contracts/quota_status.v1/heartbeat-scoped.json`.
+
+`python3 src/quota_status.py show` prints the block as it would be sent now (`show --scoped` with the lanes).
 
 ## Quick Check
 

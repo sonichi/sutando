@@ -16,6 +16,10 @@ A session still on its launch account after its folder signs in to another files
 one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
+
+Usage report: `record_usage_report` files the plan rows of Claude Code's `/usage` report (SDKUsageReport,
+an experimental type) under the same account rule, as the entry's `usage_report` block, which a status
+line write carries across. Unknown row kinds are ignored; a report with no row list writes nothing.
 """
 from __future__ import annotations
 
@@ -101,6 +105,60 @@ def _carry(prev: dict, state: dict) -> None:
     if isinstance(prev.get("credential_state"), str):
         for k in ("credential_state", "credential_state_detail", "credential_state_at"):
             state[k] = prev.get(k)
+    if isinstance(prev.get(USAGE_REPORT), dict):
+        state[USAGE_REPORT] = prev[USAGE_REPORT]
+
+
+USAGE_REPORT = "usage_report"
+MAX_SCOPED_LANES = 4
+
+
+def _row_window(row: dict) -> Optional[dict]:
+    used = _number(row.get("percent"))
+    if used is None:
+        return None
+    reset = _parse_iso(row.get("resets_at"))
+    return {"used_pct": round(used, 1), "resets_at": iso(reset) if reset is not None else None}
+
+
+def lanes_from_usage_report(report: Any) -> Optional[dict]:
+    """{"weekly_scoped": [{model, used_pct, resets_at}], "weekly_all"?, "session"?} from a usage
+    report's `rate_limits.limits`; None when there is no row list. Unknown kinds and malformed rows are skipped."""
+    limits = report.get("rate_limits") if isinstance(report, dict) else None
+    rows = limits.get("limits") if isinstance(limits, dict) else None
+    if not isinstance(rows, list):
+        return None
+    out: dict = {"weekly_scoped": []}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("kind"), str):
+            continue
+        win = _row_window(row)
+        if win is None:
+            continue
+        kind = row["kind"]
+        if kind == "weekly_scoped":
+            scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+            model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+            name = model.get("display_name")
+            if isinstance(name, str) and name.strip() and len(out["weekly_scoped"]) < MAX_SCOPED_LANES:
+                out["weekly_scoped"].append({"model": name.strip()[:40], **win})
+        elif kind in ("weekly_all", "session") and kind not in out:
+            out[kind] = win
+    return out
+
+
+def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_after_s: float) -> Optional[dict]:
+    """The entry with its `usage_report` block replaced by `lanes`, read at `observed_at`; None (no
+    write) when the entry already holds a later report. Every other field is left as it is."""
+    prev = prev if isinstance(prev, dict) else {}
+    held = prev.get(USAGE_REPORT) if isinstance(prev.get(USAGE_REPORT), dict) else {}
+    before = _parse_iso(held.get("read_at"))
+    if before is not None and observed_at < before:
+        return None
+    state = {**prev, USAGE_REPORT: {**lanes, "read_at": iso(observed_at),
+                                    "stale_after_s": int(stale_after_s)}}
+    state.setdefault("source", SOURCE)
+    return state
 
 
 def _model(status: Any) -> str:
@@ -403,6 +461,23 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     return _update(workspace, lambda prev: route(
         prev, key, is_core,
         lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
+
+
+def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optional[float] = None,
+                        config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
+    """Record one usage report under the session's account; True when written. Nothing is written
+    for a report with no row list, nor while the session is between accounts."""
+    lanes = lanes_from_usage_report(report)
+    change = _account_change(workspace)
+    if lanes is None or _between_accounts(change):
+        return False
+    at = time.time() if now is None else now
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    if not bound:
+        return False
+    return _update(workspace, lambda prev: route(
+        prev, key, is_core, lambda e: record_from_usage_report(e, lanes, at, stale_after_s),
+        bound, identity), LOCK_WAIT_S)
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",

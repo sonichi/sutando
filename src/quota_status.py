@@ -10,7 +10,7 @@ gets the core's block; one on its own folder the record of the account its curre
 on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
 `accounts`; an unknown account has no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
-record was last checked. Never the account digest, the `accounts` map, headers, the rejection
+record was last checked; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
 
 `Debounced` holds the block steady between meaningful changes, so the heartbeat's own
@@ -78,6 +78,45 @@ def _window(record: dict, short: str) -> Optional[dict]:
     return {"used_pct": round(frac * 100.0, 1), "resets_at": reset}
 
 
+def _report(record: dict, now: float) -> Optional[dict]:
+    """The record's usage report block while it is fresh (read within its own `stale_after_s`), else None."""
+    rep = record.get("usage_report") if isinstance(record.get("usage_report"), dict) else None
+    read_at = qa._parse_when(rep.get("read_at")) if rep else None
+    ttl = _num(rep.get("stale_after_s")) if rep else None
+    if read_at is None or ttl is None or not read_at <= now + 60 or now - read_at > ttl:
+        return None
+    return rep
+
+
+def _lane(win: Any, now: float) -> Optional[dict]:
+    if not isinstance(win, dict) or _num(win.get("used_pct")) is None:
+        return None
+    reset = _epoch(win.get("resets_at"))
+    if reset is not None and reset <= now:
+        return None
+    return {"used_pct": round(float(win["used_pct"]), 1), "resets_at": reset}
+
+
+def scoped_lanes(record: Any, now: Optional[float] = None) -> list:
+    """Each model-scoped weekly lane of a fresh usage report whose window has not reset:
+    [{"model": <the report's display name>, "used_pct", "resets_at"}], most used first."""
+    at = time.time() if now is None else now
+    rep = _report(record, at) if isinstance(record, dict) else None
+    out = []
+    for row in (rep.get("weekly_scoped") if rep and isinstance(rep.get("weekly_scoped"), list) else []):
+        lane = _lane(row, at)
+        if lane is not None and isinstance(row.get("model"), str) and row["model"]:
+            out.append({"model": row["model"], **lane})
+    return sorted(out, key=lambda r: -r["used_pct"])
+
+
+def report_window(record: Any, kind: str, now: Optional[float] = None) -> Optional[dict]:
+    """The fresh usage report's `kind` row (`session`, `weekly_all`) as a window, else None."""
+    at = time.time() if now is None else now
+    rep = _report(record, at) if isinstance(record, dict) else None
+    return _lane(rep.get(kind), at) if rep else None
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -92,8 +131,9 @@ def _resumes_at(record: dict, windows: dict, now: float) -> Optional[int]:
     return max(ahead)[1] if ahead else None
 
 
-def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
-    """The `quota_status.v1` block for a trusted record, or None when it names no window."""
+def project(record: Any, now: Optional[float] = None, scoped: bool = False) -> Optional[dict]:
+    """The `quota_status.v1` block for a trusted record, or None when it names no window. A 5-hour
+    window the status line did not report comes from a fresh usage report's session row."""
     if not isinstance(record, dict):
         return None
     at = time.time() if now is None else now
@@ -102,6 +142,8 @@ def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
         win = _window(record, short)
         if win is not None:
             windows[name] = win
+    if "five_hour" not in windows and (session := report_window(record, "session", at)) is not None:
+        windows["five_hour"] = session
     if not windows:
         return None
     state = _limit_state(record)
@@ -109,27 +151,30 @@ def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
     if state != "allowed":
         block["resumes_at"] = _resumes_at(record, windows, at)
     block["last_checked"] = _epoch(record.get("last_checked"))
+    lanes = scoped_lanes(record, at) if scoped else []
+    if lanes:
+        block["weekly_scoped"] = lanes
     return block
 
 
 def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None,
          worker: Optional[str] = None,
-         own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+         own_folder: Optional[Callable[[str], Optional[bool]]] = None, scoped: bool = False) -> Optional[dict]:
     """The block for the core's current login, or for pool worker `worker` (`read_worker`): a worker
     on the core's Claude folder the core's, one on its own folder its own; None when unknown or Codex."""
     if worker is not None:
-        return read_worker(workspace, worker, own_folder, now)[1]
+        return read_worker(workspace, worker, own_folder, now, scoped)[1]
     if runtime == "codex":
         return None
     raw = _quota_record(workspace)
     if raw is None:
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
-    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
+    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped)
 
 
 def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
-                now: Optional[float] = None) -> tuple:
+                now: Optional[float] = None, scoped: bool = False) -> tuple:
     """(identity, block) for pool worker `worker` from one consistent read: the identity (run id,
     account digest, shared folder) is read before and after the quota, and a change between gives (None, None)."""
     before = worker_account(workspace, worker, own_folder)
@@ -138,10 +183,11 @@ def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str
         block = None
     elif shared:  # it follows the folder's sign-in: exactly the core's block, under the core's runtime
         import core_recovery_state
-        block = read(workspace, runtime=core_recovery_state.recorded_runtime(Path(workspace)), now=now)
+        block = read(workspace, runtime=core_recovery_state.recorded_runtime(Path(workspace)), now=now,
+                     scoped=scoped)
     else:
         raw = _quota_record(workspace)
-        block = project(record_for_seat(raw, account), now) if raw is not None else None
+        block = project(record_for_seat(raw, account), now, scoped) if raw is not None else None
     if worker_account(workspace, worker, own_folder) != before:
         return None, None
     return ((run, account, shared) if block is not None else None), block
@@ -243,7 +289,10 @@ def moved(old: Optional[dict], new: Optional[dict], min_points: float = MIN_POIN
             return True
         if a and b and abs(a["used_pct"] - b["used_pct"]) >= min_points:
             return True
-    return False
+    lanes = [{r.get("model"): r.get("used_pct") for r in (blk.get("weekly_scoped") or [])} for blk in (old, new)]
+    if lanes[0].keys() != lanes[1].keys():
+        return True
+    return any(abs(lanes[0][m] - lanes[1][m]) >= min_points for m in lanes[0])
 
 
 class Debounced:
@@ -280,10 +329,10 @@ class Debounced:
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args != ["show"]:
-        print("usage: quota_status.py show", file=sys.stderr)
+    if args not in (["show"], ["show", "--scoped"]):
+        print("usage: quota_status.py show [--scoped]", file=sys.stderr)
         return 2
-    print(json.dumps(read(Path(resolve_workspace(migrate=False))), indent=2))
+    print(json.dumps(read(Path(resolve_workspace(migrate=False)), scoped="--scoped" in args), indent=2))
     return 0
 
 
