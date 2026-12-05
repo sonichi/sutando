@@ -171,47 +171,34 @@ def _update_burn_rate(current_util_5h=None, current_util_7d=None,
     """
     now = time.time()
     h = _load_burn_history()
-    last_ts = h.get("last_read_ts")
 
     new_h = dict(h)
     new_h["last_read_ts"] = now
-    if current_util_5h is not None:
-        new_h["last_util_5h"] = current_util_5h
-    else:  # a window that comes back must not difference against its last reading
-        new_h.pop("last_util_5h", None)
-    if current_util_7d is not None:
-        new_h["last_util_7d"] = current_util_7d
     new_h["schema_version"] = 2
 
-    ewma_5h = h.get("burn_rate_5h_ewma")
-    ewma_7d = h.get("burn_rate_7d_ewma")
-    samples_5h = h.get("burn_samples", 0)
-    samples_7d = h.get("burn_samples_7d", 0)
-
-    if last_ts is not None:
+    # `burn_samples` keeps its pre-existing meaning — 5h samples — so a
+    # v1 history file carries over without reinterpretation.
+    keys = {"5h": ("burn_rate_5h_ewma", "burn_samples"),
+            "7d": ("burn_rate_7d_ewma", "burn_samples_7d")}
+    current = {"5h": current_util_5h, "7d": current_util_7d}
+    # Each window is folded on its OWN counter and its OWN last-reading time: the windows
+    # reset independently, and one can be absent from a reading the other is in.
+    for w, util in current.items():
+        ewma_key, samples_key = keys[w]
+        last_util = h.get(f"last_util_{w}")
+        last_ts = h.get(f"last_ts_{w}", h.get("last_read_ts"))
+        if util is None:
+            if last_util is not None and last_ts is not None:
+                new_h[f"last_ts_{w}"] = last_ts
+            continue
+        new_h[f"last_util_{w}"], new_h[f"last_ts_{w}"] = util, now
+        if last_util is None or last_ts is None or util - last_util < 0:
+            continue
         gap = now - last_ts
         if _MIN_GAP_S <= gap <= _MAX_GAP_S:
-            scale = 300.0 / gap
-            # `burn_samples` keeps its pre-existing meaning — 5h samples — so a
-            # v1 history file carries over without reinterpretation.
-            last_5h = h.get("last_util_5h")
-            if (current_util_5h is not None and last_5h is not None
-                    and current_util_5h - last_5h >= 0):
-                ewma_5h, samples_5h = _advance_ewma(
-                    ewma_5h, (current_util_5h - last_5h) * scale, samples_5h)
-                new_h["burn_rate_5h_ewma"] = ewma_5h
-                new_h["burn_samples"] = samples_5h
-            # 7d is folded on its OWN counter. The windows reset independently:
-            # a 5h reset zeroes that delta while 7d keeps climbing, so a shared
-            # counter would suppress the 7d forecast for exactly the readings
-            # taken across a 5h reset — the moments the 7d number matters most.
-            last_7d = h.get("last_util_7d")
-            if (current_util_7d is not None and last_7d is not None
-                    and current_util_7d - last_7d >= 0):
-                ewma_7d, samples_7d = _advance_ewma(
-                    ewma_7d, (current_util_7d - last_7d) * scale, samples_7d)
-                new_h["burn_rate_7d_ewma"] = ewma_7d
-                new_h["burn_samples_7d"] = samples_7d
+            ewma, samples = _advance_ewma(h.get(ewma_key), (util - last_util) * 300.0 / gap,
+                                          h.get(samples_key, 0))
+            new_h[ewma_key], new_h[samples_key] = ewma, samples
 
     _save_burn_history(new_h)
 
@@ -258,7 +245,7 @@ def _update_burn_rate(current_util_5h=None, current_util_7d=None,
         # reads `binding_window: null` on its own cannot tell those apart.
         "unforecast_windows": unforecast,
     }
-    if new_h.get("burn_rate_7d_ewma"):
+    if current_util_7d is not None and new_h.get("burn_rate_7d_ewma"):
         result["burn_rate_7d_pct_per_pass"] = round(new_h["burn_rate_7d_ewma"] * 100, 2)
     return result
 

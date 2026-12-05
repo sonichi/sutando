@@ -96,7 +96,6 @@ class AbsentFiveHourWindow(unittest.TestCase):
         self.assertNotEqual(res.get("binding_window"), "5h")
         self.assertNotIn("5h", res.get("unforecast_windows") or [])
         self.assertIsNone(res["burn_rate_pct_per_pass"])
-        self.assertNotIn("last_util_5h", json.loads(mod.BURN_HISTORY_FILE.read_text()))
 
     def test_quota_tier_tiers_the_seven_day_window_alone(self):
         out = self._read(["read-quota.py"])
@@ -138,6 +137,51 @@ class AbsentFiveHourWindow(unittest.TestCase):
         qt = _load("quota_tier_absent_under_test2", _TIER)
         with self.assertRaises(ValueError):
             qt.parse("7d window: 47% used, 53% remaining\n")
+
+
+class WindowGapInTheBurnHistory(unittest.TestCase):
+    """Readings five minutes apart where one window is absent from the third: that pass
+    reports no rate for it, and the fourth measures its change over the ten real minutes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="quota-gap-"))
+        self._env = dict(os.environ)
+        os.environ["SUTANDO_WORKSPACE"] = str(self.tmp); os.environ["SUTANDO_TEST_MODE"] = "1"
+        state = self.tmp / "state"; state.mkdir(parents=True, exist_ok=True)
+        (state / "quota-state.json").write_text(json.dumps({"headers": _SEVEN_DAY_ONLY}))
+        sys.path.insert(0, str(REPO / "src"))
+        self.mod = _load("read_quota_gap_under_test", _READ)
+        self.mod.BURN_HISTORY_FILE = self.tmp / "state" / "quota-burn-history.json"
+        self.clock = [1_800_000_000.0]
+        self.mod.time = type("Clock", (), {"time": staticmethod(lambda: self.clock[0])})
+
+    def tearDown(self):
+        os.environ.clear(); os.environ.update(self._env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _pass(self, util_5h, util_7d):
+        res = self.mod._update_burn_rate(util_5h, util_7d, None, None)
+        self.clock[0] += 300
+        return res or {}
+
+    def test_absent_weekly_reading_reports_no_weekly_rate(self):
+        self._pass(0.10, 0.40); self._pass(0.10, 0.41)
+        self.assertNotIn("burn_rate_7d_pct_per_pass", self._pass(0.10, None))
+
+    def test_returning_weekly_reading_is_measured_over_the_real_interval(self):
+        self._pass(0.10, 0.40); self._pass(0.10, 0.41); self._pass(0.10, None)
+        # 1.0 %/pass, then 4 points over 10 minutes = 2.0 %/pass: 0.3*2.0 + 0.7*1.0.
+        self.assertEqual(self._pass(0.10, 0.45)["burn_rate_7d_pct_per_pass"], 1.3)
+
+    def test_returning_five_hour_reading_is_measured_over_the_real_interval(self):
+        self._pass(0.20, 0.40); self._pass(0.21, 0.40); self._pass(None, 0.40)
+        self.assertEqual(self._pass(0.25, 0.40)["burn_rate_pct_per_pass"], 1.3)
+
+    def test_a_window_absent_past_the_sample_limit_is_not_differenced(self):
+        self._pass(0.10, 0.40); self._pass(0.10, 0.41)
+        for _ in range(int(self.mod._MAX_GAP_S // 300) + 1):
+            self._pass(0.10, None)
+        self.assertEqual(self._pass(0.10, 0.90)["burn_rate_7d_pct_per_pass"], 1.0)
 
 
 if __name__ == "__main__":
