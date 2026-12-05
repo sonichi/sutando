@@ -152,6 +152,9 @@ The measurement starts before task publication and ends when the controller
 reads a stable result. It includes queueing, execution, polling and result-settle
 overhead, and excludes grading time; it is not model-only latency. Grading uses
 the unrounded measurement, preserved in the timing check's `actual` field.
+The controller waits 10 ms to check that a result file has settled. A budget at
+or below 10 ms will fail during a run, including a budget of zero. Allow some
+headroom for polling and the rest of the measured work.
 The row's display latency remains rounded to one decimal place. A budget-only
 expectation also requires a nonempty answer; combine it with `equals: ""` when
 an empty answer is intentional. Saved JSON checks include the limit, observed
