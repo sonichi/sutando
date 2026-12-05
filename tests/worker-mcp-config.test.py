@@ -23,9 +23,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import contextlib
+import importlib.util
+import io
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -160,6 +164,19 @@ class TheConfigFile(Base):
         (self.ccd / ".claude.json").write_text("{not json")
         self.assertEqual(self.config(W1)["reason"], "config_unreadable")
 
+    def test_a_seat_config_that_is_not_an_object_writes_nothing(self):
+        (self.ccd / ".claude.json").write_text("[]")
+        self.assertEqual(self.config(W1)["reason"], "config_unreadable")
+
+    def test_a_session_that_names_no_worker_is_refused(self):
+        for worker in ("", "Not A Worker"):
+            with self.assertRaises(C.NoWorkerCredential):
+                self.config(worker)
+
+    def test_the_mint_is_the_packages_own(self):
+        self.assertTrue(callable(C._mcp_auth().mint))
+        self.assertEqual(C._mcp_auth().SERVER_NAME, "ag2-space")
+
     def test_a_server_with_no_mcp_endpoint_writes_nothing(self):
         out = C.worker_mcp_config(W1, Path("/repo"), "", self.ws, claude_config=self.ccd / ".claude.json",
                                   space_of=lambda _name: None)
@@ -194,6 +211,50 @@ class TheHeadersHelper(Base):
         with self.assertRaises(C.NoWorkerCredential):
             C.worker_mcp_headers(W1, SERVER, workspace=self.ws, environ={}, mcp_auth=auth)
         self.assertEqual(auth.seen, [])
+
+
+def _cli_module():
+    spec = importlib.util.spec_from_file_location("connections_cli", ROOT / "scripts" / "connections.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TheCli(Base):
+    """The verbs parse, call one unit and print: the path or the header on stdout, a reason on stderr."""
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = _cli_module().main(["--workspace", str(self.ws), *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_config_prints_the_path_or_the_reason(self):
+        args = ("worker-mcp-config", "--repo", "/repo", "--claude-config", str(self.ccd / ".claude.json"))
+        rc, out, err = self.run_cli(*args, "--worker", W1)
+        self.assertEqual((rc, out.strip(), err), (0, str(C.worker_mcp_config_path(W1, self.ws)), ""))
+        rc, out, err = self.run_cli(*args, "--worker", BARE)
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("no_identity", err)
+
+    def test_headers_prints_only_the_header(self):
+        with mock.patch.object(C, "_mcp_auth", return_value=FakeAuth()):
+            rc, out, err = self.run_cli("worker-mcp-headers", "--worker", W1, "--server", SERVER)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"Authorization": "Bearer short-lived-" + SECRETS[W1]})
+
+    def test_headers_refusals_name_a_reason_and_no_secret(self):
+        rc, out, err = self.run_cli("worker-mcp-headers", "--worker", BARE, "--server", SERVER)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("refused", err)
+        mcp_error = type("McpAuthError", (Exception,), {})
+        for exc, said in ((mcp_error("discovery answered 401"), "discovery answered 401"),
+                          (RuntimeError(SECRETS[W1]), "RuntimeError")):
+            with self.subTest(said=said), mock.patch.object(C, "worker_mcp_headers", side_effect=exc):
+                rc, out, err = self.run_cli("worker-mcp-headers", "--worker", W1, "--server", SERVER)
+            self.assertEqual((rc, out), (1, ""))
+            self.assertIn(said, err)
+            self.assertNotIn(SECRETS[W1], err)
 
 
 class TheLauncherHelper(Base):
