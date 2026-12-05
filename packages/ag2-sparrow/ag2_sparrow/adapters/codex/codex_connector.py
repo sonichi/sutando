@@ -34,7 +34,7 @@ import time
 import uuid
 
 from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
-                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch)
+                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch, turn_error)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
 from ...collaborator_turn import TIER_BLOCK_END, TIER_BLOCK_HEADER, TIER_REWRITES, stage_own_attachments, with_staged_paths
@@ -1560,7 +1560,7 @@ class Connector:
             raise SigninUnknown("the sign-in file could not be read after the account changed")
         raise SigninNotReady(self.signin_failed or "the sign-in kept changing while Codex restarted")
 
-    def result_body(self, status, text, err):
+    def result_body(self, status, text, err, access_tier=None, channel_kind=None):
         if status == "completed":
             said = (text or "").strip()
             if said:
@@ -1576,7 +1576,9 @@ class Connector:
         elif status == "failed" and not self.turn_worked and model_refused(err):
             head = self.model_refused_words()
         else:
-            head = "Codex ended this task with status %s." % status
+            message = err.get("message") if isinstance(err, dict) else None
+            why = turn_error.owner_reason(access_tier, channel_kind, message).rstrip(".")
+            head = "Codex ended this task with status %s%s." % (status, ": " + why if why else "")
         partial = (text or "").strip()
         return head + ("\n\nPartial reply:\n" + partial if partial else "")
 
@@ -1797,7 +1799,7 @@ class Connector:
             if status == NOT_READY:
                 log("not sent ->", task_id, "(no server on the selected account: %s)" % err)
                 self.signin_told = True
-            out = self.result_body(status, text, err)
+            out = self.result_body(status, text, err, headers["access_tier"], headers.get("channel_kind"))
             if limit is not None:
                 out = LIMITED_NO_SEND if self.quota.limited() or self.quota.answered(task_id) else quoted(quota_notice.words(
                     "Codex", quota_notice.reset_from_text(limit.get("message") if isinstance(limit, dict) else ""), ""))
