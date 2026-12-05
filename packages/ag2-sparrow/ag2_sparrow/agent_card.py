@@ -558,6 +558,21 @@ def click_input(given) -> dict:
     return dict(given)
 
 
+# The chat line a client sends for a tap that hands over the card's sealed input: "<label>: hidden".
+SEALED_LINE_SUFFIX = ": hidden"
+
+
+def sealed_tap_words(click: Optional[dict], said: str, record: Optional[Mapping]) -> str:
+    """The tap's own action when `said` is the line a client shows for it while sealing the card's input
+    ("<action>: hidden") and the issued card's `record` lists that action as one that takes the sealed input;
+    `said` unchanged otherwise. The click and its card are still checked as usual."""
+    sealed = (record or {}).get("sealed")
+    if click is not None and said == click["action"] + SEALED_LINE_SUFFIX and isinstance(sealed, list) \
+            and click["action"] in sealed and str((record or {}).get("card_id") or "") == click["card_id"]:
+        return click["action"]
+    return said
+
+
 def click_tagged(headers: Mapping[str, str]) -> bool:
     """Whether the task carries a `card_click` header at all, usable or not: a tap, never typed words."""
     return bool(str(headers.get("card_click") or "").strip())
@@ -612,8 +627,9 @@ class Click:
 
 
 def lane_owner(workspace, default: str = "") -> Callable[[str], str]:
-    """lane -> its owner's mxid, from this machine's core connections: the row whose `instance` is the lane,
-    else the one whose bridge runs under it as a launch-key alias. A card with no lane was posted on the
+    """lane -> its owner's mxid, from this machine's connections: the core row whose `instance` is the lane,
+    else the one whose bridge runs under it as a launch-key alias, else a pool worker's row by its exact
+    `instance`. A card with no lane was posted on the
     legacy connection (the core row whose `instance` is ""), so it is that row's owner; `default` when
     this machine has no such row or that row names no owner."""
     def owner(lane: str) -> str:
@@ -621,9 +637,12 @@ def lane_owner(workspace, default: str = "") -> Callable[[str], str]:
             import connections
         except ImportError:  # a copy without the core's connection record (ag2-sparrow's bundle)
             return "" if lane else default
-        rows = [r for r in connections.read_rows(workspace) if not r.get("worker")]
+        every = connections.read_rows(workspace)
+        rows = [r for r in every if not r.get("worker")]
         row = next((r for r in rows if r.get("instance") == lane), None) \
             or next((r for r in rows if lane and lane in connections.alias_instances(r)), None)
+        # A pool worker's own lane (its own model card) is its owner's, by its exact instance only.
+        row = row or next((r for r in every if r.get("worker") and lane and r.get("instance") == lane), None)
         return str((row or {}).get("owner_mxid") or "") or ("" if lane else default)
     return owner
 
@@ -705,6 +724,7 @@ def click_verdict(headers: Mapping[str, str], said: str, workspace, owner_of: Ca
     event = str(headers.get("reply_to_event") or "")
     entry = issued_cards.live(workspace, event, now=now)
     click = card_click(headers)
+    said = sealed_tap_words(click, said, entry if entry is not None else issued_cards.retired(workspace, event, now=now))
     if entry is None and click is not None and click["action"] == said:
         old = issued_cards.retired(workspace, event, now=now)
         if old is not None and old.get("card_id") == click["card_id"] and isinstance(old.get("offers"), dict) \
