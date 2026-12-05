@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(SCRIPTS))
 import planner  # noqa: E402
 import sequence  # noqa: E402
