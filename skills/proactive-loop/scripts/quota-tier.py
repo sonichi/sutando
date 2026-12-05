@@ -81,9 +81,11 @@ def parse(text: str) -> dict:
         if r:
             resets.append(r.group(1))
             if cur and cur not in by_win: by_win[cur] = r.group(1)
-    out = {"used5": grab("5h", "used"), "rem5": grab("5h", "rem"),
-           "used7": grab("7d", "used"), "rem7": grab("7d", "rem"),
+    out = {"used7": grab("7d", "used"), "rem7": grab("7d", "rem"),
            "resets": resets, "resets_by_window": by_win}
+    # An absent 5h window is printed "not reported": tier the windows that were measured.
+    if not re.search(r"5h window: not reported", text):
+        out["used5"], out["rem5"] = grab("5h", "used"), grab("5h", "rem")
     m = re.search(r"7d-oi window[^:]*: (\d+)% used, (\d+)% remaining", text)
     if m:
         out["used7oi"], out["rem7oi"] = int(m.group(1)), int(m.group(2))
@@ -117,7 +119,14 @@ def main(argv=None) -> int:
                   f"Nothing guessed.", file=sys.stderr)
             return 2
     r5, r7 = flags["--reset5"], flags["--reset7"]
-    if not (r5 and r7):
+    if "rem5" not in q and not r7:
+        try:
+            r7 = parse_reset(q["resets_by_window"]["7d"], now, 8 * 24)
+        except (ValueError, KeyError) as e:
+            print(f"quota-tier: cannot resolve the 7d reset ({e}); pass --reset7. "
+                  f"Nothing guessed.", file=sys.stderr)
+            return 2
+    if "rem5" in q and not (r5 and r7):
         # Fall back to the printed reset lines, year inferred and bounds-checked.
         try:
             r5 = r5 or parse_reset(q["resets"][0], now, 6)      # 5h: <=6h ahead
@@ -126,7 +135,7 @@ def main(argv=None) -> int:
             print(f"quota-tier: cannot resolve reset times ({e}); pass "
                   f"--reset5/--reset7. Nothing guessed.", file=sys.stderr)
             return 2
-    m5 = (r5 - now).total_seconds() / 60
+    m5 = (r5 - now).total_seconds() / 60 if "rem5" in q else None
     s7 = r7 - datetime.timedelta(days=7)
     el = (now - s7).total_seconds() / (r7 - s7).total_seconds()
     el_oi = None
@@ -143,17 +152,21 @@ def main(argv=None) -> int:
             return 2
         s7oi = r7oi - datetime.timedelta(days=7)
         el_oi = (now - s7oi).total_seconds() / (r7oi - s7oi).total_seconds()
-    t5, t7 = tier_5h(q["rem5"], m5), tier_7d(q["rem7"], el)
+    t7 = tier_7d(q["rem7"], el)
     burn = (q["used7"] / 100) / el if el > 0 else float("inf")
     head = (q["rem7"] / 100) / (1 - el) if el < 1 else float("inf")
-    tiers = {"5h": t5, "7d": t7}
+    tiers = {"5h": tier_5h(q["rem5"], m5)} if "rem5" in q else {}
+    tiers["7d"] = t7
     if "rem7oi" in q:
         tiers["7d-oi"] = tier_7d(q["rem7oi"], el_oi)
     sel = most_restrictive(*tiers.values())
     bound = [w for w, t in tiers.items() if t == sel]
     binding = "both" if len(bound) == len(tiers) == 2 else "+".join(bound)
-    print(f"5h  {q['rem5']}% rem, {m5:.0f} min -> retained "
-          f"{q['rem5']/(m5/5):.2f} %/pass -> {t5}")
+    if "rem5" in q:
+        print(f"5h  {q['rem5']}% rem, {m5:.0f} min -> retained "
+              f"{q['rem5']/(m5/5):.2f} %/pass -> {tiers['5h']}")
+    else:
+        print("5h  not reported -> not tiered")
     print(f"7d  {q['rem7']}% rem, elapsed {el:.4f}, burn {burn:.2f}, "
           f"headroom {head:.3f} -> {t7}")
     if "rem7oi" in q:
