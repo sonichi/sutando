@@ -175,8 +175,10 @@ STDIN_JSON="" run "$H" "$HT" >/dev/null
 first="$H/$(ls "$H")"
 mkdir "$H/.archive-lock-sess-h"; touch -t 202001010000 "$H/.archive-lock-sess-h"
 printf '{"n":2}\n' >> "$HT"; sleep 1
-STDIN_JSON="" run "$H" "$HT" >/dev/null
+held_out="$(STDIN_JSON="" run "$H" "$HT")"
 ok "held lock: the writer without the lock still exits 0" $?
+printf '%s' "$held_out" | grep -q "lock held, older copies kept: .*/.archive-lock-sess-h"
+ok "held lock: skipped cleanup warns with the lock path" $?
 ok "held lock: the earlier copy survives" "$([ -f "$first" ] && echo 0 || echo 1)"
 ok "held lock: the new copy landed beside it" \
    "$([ "$(ls "$H" | wc -l | tr -d ' ')" = 2 ] && echo 0 || echo 1)"

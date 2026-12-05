@@ -87,7 +87,10 @@ echo "archive-transcript: $TRANSCRIPT -> $OUT"
 
 # Drop older copies of this session (exact id, or legacy timestamp-only name with
 # the same sessionId) only when the new copy begins with all of their bytes.
-[ -n "$LOCK" ] || exit 0
+if [ -z "$LOCK" ]; then
+  [ -n "$SID" ] && echo "✗ archive-transcript: lock held, older copies kept: $DIR/.archive-lock-$SID" >&2
+  exit 0
+fi
 TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(-[0-9]+)?'
 for f in "$DIR"/*.jsonl; do
   [ -f "$f" ] && [ "$f" != "$OUT" ] || continue
