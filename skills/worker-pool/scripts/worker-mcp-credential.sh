@@ -23,6 +23,25 @@ worker_mcp_moved_servers() {
   return 0
 }
 
+# worker_mcp_config REPO PYTHON WORKER [WORKSPACE] [CLAUDE_CONFIG_DIR] prints the worker's own --mcp-config file, or
+# nothing: only for a worker listed in WORKER_POOL_OWN_MCP_WORKERS; the file's helper mints only as that worker.
+worker_mcp_config() {
+  local repo="$1" py="$2" worker="$3" ws="${4:-}" ccd="${5:-}" on err out
+  [ -n "$py" ] && [ -n "$worker" ] || return 0
+  on="$(worker_pool_config "$repo" "$py" WORKER_POOL_OWN_MCP_WORKERS)"
+  case ",$(printf '%s' "$on" | tr ' ' ',')," in *",$worker,"*) ;; *) return 0 ;; esac
+  err="$(mktemp)"
+  out="$("$py" "$repo/scripts/connections.py" ${ws:+--workspace "$ws"} worker-mcp-config --worker "$worker" \
+    --repo "$repo" --python "$py" ${ccd:+--claude-config "$ccd/.claude.json"} 2>"$err")" || out=""
+  if [ -n "$out" ] && [ -f "$out" ]; then
+    printf '%s\n' "$out"
+  else
+    echo "  ⚠ no ag2-space MCP server of this worker's own ($(head -n 1 "$err"))" >&2
+  fi
+  rm -f "$err"
+  return 0
+}
+
 # worker_pool_config REPO PYTHON KEY prints the worker-pool skill's KEY (CLI > env > .env > manifest), or nothing.
 worker_pool_config() {
   "${2:-python3}" -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1] + "/src"); import skill_config

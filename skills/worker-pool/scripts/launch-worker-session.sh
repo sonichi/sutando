@@ -198,6 +198,10 @@ if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
 fi
 # After the folder is final: a seat's MCP entry on a server that moved is refused on every connect.
 worker_mcp_moved_servers "$REPO" "$WORKER_PY" "${CLAUDE_CONFIG_DIR:-}"
+# Opt-in per worker: with no desktop proxy, an ag2-space server minting as this worker's own agent.
+_own_mcp="$(worker_mcp_config "$REPO" "$WORKER_PY" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" \
+    "${SUTANDO_WORKSPACE_DIR:-}" "${CLAUDE_CONFIG_DIR:-}")"
+[ -z "$_own_mcp" ] || SESSION_ARGS+=(--mcp-config "$_own_mcp")
 # The owner's model pick for this worker rides the launch; `/model` would save it for the core too.
 if [ -n "$WORKER_PY" ] && [ -n "${SUTANDO_WORKSPACE_DIR:-}" ]; then
   _own_model="$("$WORKER_PY" "$REPO/skills/worker-pool/scripts/worker_model.py" get \
