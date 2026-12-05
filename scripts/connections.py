@@ -58,11 +58,12 @@
                                one pass of the primary gateway wrapper: start each launch-plan lane
                                no bridge holds, backing off a lane that does not start; one line per try.
                                A pass still running after N seconds (default 300) says so and exits 3
-  worker-mcp-credential [--worker ID]
+  worker-mcp-credential [--worker ID] [--allow-core]
                                one JSON line for a worker seat's MCP proxy: the worker's own identity
-                               and vault token, or acts_as=core for a worker with no enabled identity
-                               (stdout only; exit 1 refused; the core's token never)
-  worker-mcp-credential-argv --worker ID --repo DIR [--python PY]
+                               and vault token; a worker with no serving identity of its own is refused
+                               (exit 1, the reason on stderr), or with --allow-core answered acts_as=core
+                               (stdout only; the core's token never)
+  worker-mcp-credential-argv --worker ID --repo DIR [--python PY] [--allow-core]
                                the JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL
   worker-mcp-config --worker ID --repo DIR [--python PY] [--claude-config FILE]
                                write the worker's own 0600 --mcp-config file (an ag2-space HTTP entry
@@ -368,11 +369,12 @@ def cmd_enabled(args) -> int:
 
 def cmd_worker_mcp_credential(args) -> int:
     """One JSON line telling a worker seat's MCP proxy whose credential to mint with
-    (`connections.worker_mcp_credential`): the worker's own, with its secret, or `acts_as: core`. The only
+    (`connections.worker_mcp_credential`): the worker's own, with its secret, or with --allow-core `acts_as: core`. The only
     command here that prints a secret, to stdout alone, for the proxy's memory. Exit 1 refused."""
     worker = args.worker or connections.session_worker()
     try:
-        cred = connections.worker_mcp_credential(worker, workspace=args.workspace, server=args.server or None)
+        cred = connections.worker_mcp_credential(worker, workspace=args.workspace, server=args.server or None,
+                                                 allow_core=args.allow_core)
     except connections.NoWorkerCredential as e:
         print(f"worker-mcp-credential: refused, {e.reason}: {e.detail}", file=sys.stderr)
         return 1
@@ -397,7 +399,7 @@ def cmd_lane_mcp_credential(args) -> int:
 def cmd_worker_mcp_credential_argv(args) -> int:
     """The JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL (no secret, no vault read)."""
     print(json.dumps(connections.mcp_worker_credential_argv(args.worker, args.repo, args.python, args.workspace,
-                                                        args.server)))
+                                                        args.server, allow_core=args.allow_core)))
     return 0
 
 
@@ -520,10 +522,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-s", type=float, default=connections.LANE_PASS_MAX_S)
     s = sub.add_parser("worker-mcp-credential"); s.add_argument("--worker", default="")
     s.add_argument("--server", default="", help="the identity on this server, for a worker with several")
+    s.add_argument("--allow-core", action="store_true",
+                   help="a worker with no serving identity of its own acts through the core's agent (opt-in)")
     s.set_defaults(fn=cmd_worker_mcp_credential)
     s = sub.add_parser("worker-mcp-credential-argv"); s.add_argument("--worker", required=True)
     s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
     s.add_argument("--server", default="", help="pin the identity the seat's proxy mints with to this server")
+    s.add_argument("--allow-core", action="store_true", help="carry the pool's act-as-core opt-in into the argv")
     s.set_defaults(fn=cmd_worker_mcp_credential_argv)
     s = sub.add_parser("worker-mcp-config"); s.add_argument("--worker", required=True)
     s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
