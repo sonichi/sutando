@@ -3006,7 +3006,15 @@ def mcp_worker_credential_argv(worker: str, repo: Path, python: str = "",
 # ag2_sparrow.mcp_auth.SERVER_NAME and the desktop proxy's registration name; a test pins both.
 WORKER_MCP_SERVER_NAME = "ag2-space"
 DESKTOP_MCP_SERVER_NAME = "s-space"
-WORKER_MCP_CONFIG_REASONS = ("desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint")
+# Why no file was written, as the launcher's warning says it: what the seat uses instead, if anything.
+WORKER_MCP_CONFIG_REASONS = {
+    "desktop_proxy": "the seat's desktop s-space proxy serves it, as before",
+    "name_taken": "the seat already registers an ag2-space server, used as registered (its identity is whoever "
+                  "registered it)",
+    "config_unreadable": "the seat's Claude config cannot be read",
+    "no_identity": "the worker has no serving identity of its own on the primary connection's server",
+    "no_endpoint": "the worker's server registers no MCP endpoint",
+}
 
 
 def worker_mcp_config_path(worker: str, workspace: Optional[Path] = None) -> Path:
@@ -3092,8 +3100,10 @@ def worker_mcp_headers(worker: str, server: str, *, workspace: Optional[Path] = 
                        environ: Optional[Mapping[str, str]] = None, vault=None, mcp_auth=None) -> dict:
     """`{"Authorization": "Bearer <short-lived MCP token>"}` minted as `worker`'s own agent on `server`: its
     vault token goes to its relay's discovery and mint, in memory only. NoWorkerCredential when the worker
-    does not act as its own agent there; the core's credential is never used."""
-    cred = worker_mcp_credential(worker, workspace=workspace, environ=environ, vault=vault, server=server)
+    does not act as its own agent there; the core's credential is never used. The environment is no token
+    source here unless `environ` is given: a variable named after the worker's token ref is never read."""
+    cred = worker_mcp_credential(worker, workspace=workspace, environ={} if environ is None else environ,
+                                 vault=vault, server=server)
     if cred.get("acts_as") != "worker":
         raise NoWorkerCredential("no_token", f"worker {worker} has no serving identity of its own on {server}"
                                  f" ({cred.get('reason')})")

@@ -205,6 +205,17 @@ class TheHeadersHelper(Base):
         self.assertNotIn(CORE_SECRET, str(cm.exception))
         self.assertEqual(auth.seen, [])
 
+    def test_a_variable_named_after_the_workers_ref_is_never_its_token(self):
+        ref = C.token_ref_for(C.worker_instance_for(SERVER, W1))
+        auth = FakeAuth()
+        with mock.patch.dict(os.environ, {ref: RELAY + "|" + CORE_SECRET}):
+            got = C.worker_mcp_headers(W1, SERVER, workspace=self.ws, mcp_auth=auth)
+            self.assertEqual(got, {"Authorization": "Bearer short-lived-" + SECRETS[W1]})
+            del VAULT[ref]
+            with self.assertRaises(C.NoWorkerCredential):
+                C.worker_mcp_headers(W1, SERVER, workspace=self.ws, mcp_auth=FakeAuth())
+        self.assertNotIn(CORE_SECRET, [s[2] for s in auth.seen])
+
     def test_a_missing_token_is_refused_never_replaced_by_the_cores(self):
         del VAULT[C.token_ref_for(C.worker_instance_for(SERVER, W1))]
         auth = FakeAuth()
@@ -235,7 +246,12 @@ class TheCli(Base):
         self.assertEqual((rc, out.strip(), err), (0, str(C.worker_mcp_config_path(W1, self.ws)), ""))
         rc, out, err = self.run_cli(*args, "--worker", BARE)
         self.assertEqual((rc, out), (0, ""))
-        self.assertIn("no_identity", err)
+        self.assertIn("no_identity: " + C.WORKER_MCP_CONFIG_REASONS["no_identity"], err)
+        self.seat({"ag2-space": {"type": "http", "url": MCP_URL}})
+        rc, out, err = self.run_cli(*args, "--worker", W1)
+        self.assertIn("used as registered", err)
+        self.assertEqual(set(C.WORKER_MCP_CONFIG_REASONS),
+                         {"desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint"})
 
     def test_headers_prints_only_the_header(self):
         with mock.patch.object(C, "_mcp_auth", return_value=FakeAuth()):
@@ -291,6 +307,7 @@ class TheLauncherHelper(Base):
         proc, _ = self.run_helper(BARE, WORKER_POOL_OWN_MCP_WORKERS=BARE)
         self.assertEqual((proc.returncode, proc.stdout), (0, ""))
         self.assertIn("no_identity", proc.stderr)
+        self.assertNotIn("never given the core", proc.stderr)
         self.assertFalse(C.worker_mcp_config_path(BARE, self.ws).exists())
 
     def test_the_launchers_own_lines_leave_session_args_unchanged_when_off(self):

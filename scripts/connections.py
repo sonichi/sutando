@@ -406,7 +406,8 @@ def cmd_worker_mcp_config(args) -> int:
     if out["path"]:
         print(out["path"])
     else:
-        print(f"worker-mcp-config: none written, {out['reason']}", file=sys.stderr)
+        why = connections.WORKER_MCP_CONFIG_REASONS.get(out["reason"], "")
+        print(f"worker-mcp-config: none written, {out['reason']}: {why}", file=sys.stderr)
     return 0
 
 

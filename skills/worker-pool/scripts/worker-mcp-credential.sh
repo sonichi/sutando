@@ -22,7 +22,7 @@ worker_mcp_moved_servers() {
 }
 
 # worker_mcp_config REPO PYTHON WORKER [WORKSPACE] [CLAUDE_CONFIG_DIR] prints the worker's own --mcp-config file, or
-# nothing: only for a worker listed in WORKER_POOL_OWN_MCP_WORKERS, and never one that would act as the core.
+# nothing: only for a worker listed in WORKER_POOL_OWN_MCP_WORKERS; the file's helper mints only as that worker.
 worker_mcp_config() {
   local repo="$1" py="$2" worker="$3" ws="${4:-}" ccd="${5:-}" on err out
   [ -n "$py" ] && [ -n "$worker" ] || return 0
@@ -36,7 +36,7 @@ print(skill_config.config_value("WORKER_POOL_OWN_MCP_WORKERS",
   if [ -n "$out" ] && [ -f "$out" ]; then
     printf '%s\n' "$out"
   else
-    echo "  ⚠ no ag2-space MCP server of this worker's own ($(head -n 1 "$err")); it is never given the core's" >&2
+    echo "  ⚠ no ag2-space MCP server of this worker's own ($(head -n 1 "$err"))" >&2
   fi
   rm -f "$err"
   return 0
