@@ -7,7 +7,8 @@ model-scoped weekly limits the status line does not report. src/quota_record.py 
 
 The status line recorder calls `maybe_spawn`: a cheap due check, then a detached fetch, so a render or
 a turn never waits. The fetch runs from an empty temporary folder with a minimal environment and the
-session's own CLAUDE_CONFIG_DIR, takes the account's lock, and backs off on failure.
+session's own CLAUDE_CONFIG_DIR, takes the account's lock, and backs off on failure. A session running on
+another account than its folder's sign-in fetches nothing: the report would be the folder's account.
 
 Config (skills/MANIFEST.md precedence, CLI > env > host .env > manifest `config`):
 - QUOTA_USAGE_REPORT_ENABLED: fetch the report (default on).
@@ -128,7 +129,7 @@ def fetch(binary: str, config_dir: str, timeout: float = FETCH_TIMEOUT_S) -> Opt
 def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optional[float] = None,
              force: bool = False, fetcher: Callable[..., Optional[dict]] = fetch, environ=None) -> str:
     """Fetch and record once for the account of `config_dir`, if due. Returns what happened:
-    `disabled`, `busy`, `not_due`, `recorded`, `unchanged` or `failed`."""
+    `disabled`, `busy`, `not_due`, `off_folder`, `recorded`, `unchanged` or `failed`."""
     from claude_account import account_key
     from file_lock import try_lock_fd, unlock_fd
     import quota_record
@@ -136,7 +137,8 @@ def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optio
         return "disabled"
     at = time.time() if now is None else now
     every = interval(environ)
-    path = _state_path(workspace, account_key(config_dir))
+    probed = account_key(config_dir)
+    path = _state_path(workspace, probed)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path.with_name(path.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -147,6 +149,9 @@ def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optio
             if not force and not due(state, at):
                 return "not_due"
             failures = int(state.get("failures") or 0)
+            if quota_record.session_off_its_folder(workspace):
+                _write_state(path, {**state, "next_at": at + every})
+                return "off_folder"
             _write_state(path, {**state, "next_at": at + FETCH_TIMEOUT_S})  # in flight: renders spawn no more
             report = fetcher(binary, config_dir) if binary else None
             if quota_record.lanes_from_usage_report(report) is None:
@@ -154,7 +159,7 @@ def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optio
                 _write_state(path, {"next_at": at + backoff(every, failures), "failures": failures})
                 return "failed"
             wrote = quota_record.record_usage_report(workspace, report, every * STALE_FACTOR, now=at,
-                                                     config_dir=config_dir)
+                                                     config_dir=config_dir, probed=probed)
             _write_state(path, {"next_at": at + every, "failures": 0})
             return "recorded" if wrote else "unchanged"
         finally:
@@ -167,7 +172,8 @@ def maybe_spawn(workspace: Path, config_dir: Optional[str], now: Optional[float]
                 environ=None, spawn: Callable[[list], Any] = None) -> bool:
     """Start a detached fetch for this session's account when one is due; never waits on it."""
     from claude_account import account_key
-    if not config_dir or not enabled(environ):
+    import quota_record
+    if not config_dir or not enabled(environ) or quota_record.session_off_its_folder(workspace):
         return False
     at = time.time() if now is None else now
     if not due(_read_state(_state_path(workspace, account_key(config_dir))), at):

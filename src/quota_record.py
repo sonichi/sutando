@@ -18,8 +18,9 @@ Each identified entry carries `identity` (email, organisation, a display label),
 under one email read apart; an entry written before that has none until its login writes again.
 
 Usage report: `record_usage_report` files the plan rows of Claude Code's `/usage` report (SDKUsageReport,
-an experimental type) under the same account rule, as the entry's `usage_report` block, which a status
-line write carries across. Unknown row kinds are ignored; a report with no row list writes nothing.
+an experimental type), fetched by a fresh CLI on the session's folder, under that folder's sign-in, as the
+entry's `usage_report` block, which a status line write carries across; never while the session runs on
+another account than its folder. Unknown row kinds are ignored; a report with no row list writes nothing.
 """
 from __future__ import annotations
 
@@ -463,16 +464,26 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
         lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
 
 
+def session_off_its_folder(workspace) -> bool:
+    """Whether this session makes its requests on another account than its folder's sign-in (held,
+    pending or likely): a fresh CLI on that folder then reports an account the session is not on."""
+    return _account_change(workspace) is not None
+
+
 def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optional[float] = None,
-                        config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one usage report under the session's account; True when written. Nothing is written
-    for a report with no row list, nor while the session is between accounts."""
+                        config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                        probed: Optional[str] = None) -> bool:
+    """Record one usage report, which a fresh CLI on `config_dir` fetched, under that folder's sign-in;
+    True when written. Nothing is written for a report with no row list, while the session is on
+    another account than its folder, or when the folder's sign-in is no longer `probed` (its account key)."""
+    from claude_account import account_key
     lanes = lanes_from_usage_report(report)
-    change = _account_change(workspace)
-    if lanes is None or _between_accounts(change):
+    if lanes is None or session_off_its_folder(workspace):
+        return False
+    if probed is not None and account_key(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None) != probed:
         return False
     at = time.time() if now is None else now
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, None)
     if not bound:
         return False
     return _update(workspace, lambda prev: route(

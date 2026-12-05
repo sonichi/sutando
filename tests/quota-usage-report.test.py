@@ -365,6 +365,25 @@ class Fetcher(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_a_session_held_on_its_launch_login_fetches_and_files_nothing(self):
+        held = ("digest-A", "digest-B", "held")
+        with mock.patch.object(qr, "_account_change", return_value=held):
+            self.assertEqual(self._run(T0), "off_folder")
+            self.assertFalse(ur.maybe_spawn(self.ws, str(self.cd), now=T0 + 9999,
+                                            environ={"CLAUDE_CODE_EXECPATH": sys.executable}, spawn=self.calls.append))
+            self.assertFalse(qr.record_usage_report(self.ws, _report(), 1800, now=T0, config_dir=str(self.cd)))
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        self.assertEqual(self._state()["next_at"], T0 + 600)
+
+    def test_a_folder_signed_in_elsewhere_during_the_fetch_files_nothing(self):
+        def fetcher(binary, config_dir):
+            (self.cd / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-B"}}))
+            return _report()
+        self.assertEqual(ur.run_once(self.ws, str(self.cd), "/bin/claude-test", now=T0, fetcher=fetcher,
+                                     environ=NOENV), "unchanged")
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
     def test_interval_has_a_floor(self):
         self.assertEqual(ur.interval({"QUOTA_USAGE_REPORT_INTERVAL_S": "30"}), ur.MIN_INTERVAL_S)
         self.assertEqual(ur.interval({"QUOTA_USAGE_REPORT_INTERVAL_S": "junk"}), ur.DEFAULT_INTERVAL_S)
