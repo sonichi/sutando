@@ -113,6 +113,27 @@ class AbsentFiveHourWindow(unittest.TestCase):
         self.assertIn("5h  not reported", buf.getvalue())
         self.assertRegex(buf.getvalue(), r"TIER \w+ \(bound by 7d\)")
 
+    def test_quota_tier_refuses_when_the_seven_day_reset_is_missing(self):
+        qt = _load("quota_tier_absent_under_test3", _TIER)
+        real_stdin = sys.stdin
+        sys.stdin = io.StringIO("5h window: not reported\n7d window: 47% used, 53% remaining\n")
+        try:
+            with redirect_stdout(io.StringIO()):
+                rc = qt.main([])
+        finally:
+            sys.stdin = real_stdin
+        self.assertEqual(rc, 2)
+
+    def test_a_malformed_window_value_reads_as_absent(self):
+        os.environ["SUTANDO_WORKSPACE"] = str(self.tmp); os.environ["SUTANDO_TEST_MODE"] = "1"
+        state = self.tmp / "state"; state.mkdir(parents=True, exist_ok=True)
+        (state / "quota-state.json").write_text(json.dumps({"headers": _SEVEN_DAY_ONLY}))
+        sys.path.insert(0, str(REPO / "src"))
+        mod = _load("read_quota_malformed_under_test", _READ)
+        self.assertIsNone(mod._optional_float("n/a"))
+        self.assertIsNone(mod._optional_float(None))
+        self.assertEqual(mod._optional_float("0.5"), 0.5)
+
     def test_quota_tier_still_requires_the_five_hour_line_when_not_marked_absent(self):
         qt = _load("quota_tier_absent_under_test2", _TIER)
         with self.assertRaises(ValueError):
