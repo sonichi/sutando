@@ -54,7 +54,7 @@ def _epoch(value: Any) -> Optional[int]:
     n = _num(value)
     if n is not None:
         return int(n)
-    at = qa._parse_when(value)
+    at = qa.parse_when(value)
     return int(at) if at is not None else None
 
 
@@ -82,7 +82,7 @@ def _window(record: dict, short: str) -> Optional[dict]:
 def _report(record: dict, now: float) -> Optional[dict]:
     """The record's usage report block while it is fresh (read within its own `stale_after_s`), else None."""
     rep = record.get("usage_report") if isinstance(record.get("usage_report"), dict) else None
-    read_at = qa._parse_when(rep.get("read_at")) if rep else None
+    read_at = qa.parse_when(rep.get("read_at")) if rep else None
     ttl = _num(rep.get("stale_after_s")) if rep else None
     if read_at is None or ttl is None or not read_at <= now + 60 or now - read_at > ttl:
         return None
