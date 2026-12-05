@@ -142,13 +142,36 @@ class TheConfigFile(Base):
         self.assertEqual(self.config(BARE), {"path": "", "reason": "no_identity"})
         self.assertFalse(stale.exists())
 
-    def test_a_disabled_or_parked_identity_is_no_identity(self):
+    def test_a_disabled_or_parked_identity_is_refused_by_the_resolvers_reason(self):
         for extra in ({"disabled": True}, {"parked": True}):
             with self.subTest(**extra):
                 rows = [dict(r, **extra) if r.get("worker") == W1 else r for r in self.rows]
                 self.record(rows)
-                self.assertEqual(self.config(W1)["reason"], "no_identity")
+                self.assertEqual(self.config(W1)["reason"], "disabled")
                 self.assertFalse(C.worker_mcp_config_path(W1, self.ws).exists())
+
+    def test_the_file_follows_the_one_identity_decision_and_never_the_core(self):
+        """The own connection is written only where the shared resolver answers with the worker's own row, and
+        is refused by that resolver's reason otherwise; the act-as-core opt-in never writes one."""
+        cases = {"live": (lambda: self.record(self.rows), W1, ""),
+                 "no identity": (lambda: self.record(self.rows), BARE, "no_identity"),
+                 "disabled": (lambda: self.record([dict(r, disabled=True) if r.get("worker") == W1 else r
+                                                   for r in self.rows]), W1, "disabled"),
+                 "absent record": (lambda: C.record_path(self.ws).unlink(missing_ok=True), W1, "record_missing"),
+                 "unreadable record": (lambda: C.record_path(self.ws).write_text("{"), W1, "record_unreadable")}
+        for state, (fixture, worker, reason) in cases.items():
+            for env in ({}, {"WORKER_POOL_ACT_AS_CORE": "1"}):
+                with self.subTest(state=state, **env), mock.patch.dict(os.environ, env):
+                    fixture()
+                    out = self.config(worker)
+                    self.assertEqual(out.get("reason", ""), reason)
+                    if not reason:
+                        self.assertEqual(out["agent_id"], AGENTS[W1])
+                        continue
+                    self.assertFalse(C.worker_mcp_config_path(worker, self.ws).exists())
+                    with self.assertRaises(C.NoWorkerCredential) as cm:
+                        C.worker_mcp_credential(worker, workspace=self.ws, environ={}, server=SERVER)
+                    self.assertEqual(cm.exception.reason, reason, "the same reason the seat's resolver gives")
 
     def test_a_seat_with_the_desktop_proxy_is_left_alone(self):
         self.seat({"s-space": {"command": "/app/node", "args": ["proxy.mjs"]}})
@@ -235,6 +258,10 @@ class TheHeadersHelper(Base):
         for other in ("https://mcp.example.org/mcp/", "https://mcp.example.org:8443/mcp",
                       "https://mcp.example.org/mcp/v2", "https://mcp.example.org/MCP"):
             self.assertNotEqual(k(other), k("https://mcp.example.org/mcp"), other)
+        self.assertEqual(k("HTTPS://mcp.example.org/mcp"), k("https://mcp.example.org/mcp"), "scheme case")
+        self.assertNotEqual(k("https://mcp.example.org./mcp"), k("https://mcp.example.org/mcp"),
+                            "a trailing dot is another name, so it never matches")
+        self.assertEqual(k("https://mcp.example.org@evil.example/mcp"), None, "userinfo is refused, never a host")
         for bad in ("http://mcp.example.org/mcp", "https:///mcp", "https://mcp.example.org/mcp?x=1",
                     "https://mcp.example.org/mcp#f", "https://u:p@mcp.example.org/mcp", "https://h:99999/mcp",
                     "", None):
@@ -354,7 +381,8 @@ class TheCli(Base):
         rc, out, err = self.run_cli(*args, "--worker", W1)
         self.assertIn("used as registered", err)
         self.assertEqual(set(C.WORKER_MCP_CONFIG_REASONS),
-                         {"desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint"})
+                         {"desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint",
+                          "disabled", "record_missing", "record_unreadable", "ambiguous_server"})
 
     def test_headers_prints_only_the_header(self):
         with mock.patch.object(C, "_mcp_auth", return_value=FakeAuth()):

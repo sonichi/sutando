@@ -2979,6 +2979,27 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
     another server's.
     Refused with NoWorkerCredential for no worker, for an enabled identity with no token, and
     (`ambiguous_server`) for several identities and no server to pick by; the core's is never answered."""
+    row = worker_identity_decision(worker, workspace=workspace, environ=environ, server=server,
+                                   allow_core=allow_core)
+    if row.get("acts_as") == "core":
+        return row
+    try:
+        gateway_url, token = connection_credential(row, environ, vault=vault)
+    except NoConnectionForRoom as e:
+        raise NoWorkerCredential("no_token", str(e)) from None
+    mxid = str(row.get("agent_mxid") or "").strip()
+    return {"worker": worker, "acts_as": "worker", "lane": str(row["instance"]), "server": str(row["server"]),
+            "agent_id": mxid if _STRICT_MXID_RE.fullmatch(mxid) else None,
+            "relay": (gateway_url_of(token) or gateway_url).rstrip("/"),
+            "bearer": secret_of(token) if gateway_url_of(token) else token.strip()}
+
+
+def worker_identity_decision(worker: str, *, workspace: Optional[Path] = None,
+                             environ: Optional[Mapping[str, str]] = None, server: Optional[str] = None,
+                             allow_core: bool = False) -> dict:
+    """The one decision of whose agent a worker seat acts as, reading no secret: the worker's serving identity
+    row, or (only with `allow_core`, only for no row at all) `{worker, acts_as: "core", reason}`. Refused with
+    NoWorkerCredential, by the reasons `worker_mcp_credential` documents."""
     if not worker or not WORKER_RE.match(worker):
         raise NoWorkerCredential("no_worker", "this session names no pool worker")
     def refuse(reason: str):
@@ -3004,15 +3025,7 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
             return {"worker": worker, "acts_as": "core", "reason": "no_identity"}
         held = _pick_identity(worker, mine, server) if server else next(iter(mine), None)
         refuse("disabled" if held is not None else "no_identity")
-    try:
-        gateway_url, token = connection_credential(row, environ, vault=vault)
-    except NoConnectionForRoom as e:
-        raise NoWorkerCredential("no_token", str(e)) from None
-    mxid = str(row.get("agent_mxid") or "").strip()
-    return {"worker": worker, "acts_as": "worker", "lane": str(row["instance"]), "server": str(row["server"]),
-            "agent_id": mxid if _STRICT_MXID_RE.fullmatch(mxid) else None,
-            "relay": (gateway_url_of(token) or gateway_url).rstrip("/"),
-            "bearer": secret_of(token) if gateway_url_of(token) else token.strip()}
+    return row
 
 
 def mcp_worker_credential_argv(worker: str, repo: Path, python: str = "",
@@ -3036,6 +3049,10 @@ WORKER_MCP_CONFIG_REASONS = {
                   "registered it)",
     "config_unreadable": "the seat's Claude config cannot be read",
     "no_identity": "the worker has no serving identity of its own on the primary connection's server",
+    "disabled": "the worker's own identity there is disabled or parked",
+    "record_missing": "there is no connections record to read its identity from",
+    "record_unreadable": "the connections record cannot be read",
+    "ambiguous_server": "the worker has identities on several servers and no primary connection picks one",
     "no_endpoint": "the worker's server registers no MCP endpoint",
 }
 
@@ -3123,9 +3140,12 @@ def worker_mcp_config(worker: str, repo: Path, python: str = "", workspace: Opti
         return skip("desktop_proxy")
     if WORKER_MCP_SERVER_NAME in names:
         return skip("name_taken")
-    row = worker_home_identity(worker, workspace)
-    if row is None:
-        return skip("no_identity")
+    primary = primary_row(workspace)
+    try:
+        row = worker_identity_decision(worker, workspace=workspace, environ={},
+                                       server=str(primary["server"]) if primary else None)
+    except NoWorkerCredential as e:
+        return skip(e.reason if e.reason in WORKER_MCP_CONFIG_REASONS else "no_identity")
     mxid = str(row.get("agent_mxid") or "").strip()
     server = server_of_mxid(mxid) or str(row["server"]).lower()
     mcp_url = str(getattr(_space(server, space_of), "mcp_url", "") or "")
