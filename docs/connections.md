@@ -685,15 +685,16 @@ from the worker's own credential when the worker acts as its own agent. The laun
 with the worker's `lane`, `server`, `agent_id`, `relay` and `bearer` (resolved as every room
 client resolves a token, `connection_credential`, the vault's, and handed to the proxy's memory,
 never a file). A worker with no serving identity of its own is refused (exit 1, nothing on
-stdout) with a reason on stderr: `record_unreadable` (the connections record cannot be read,
-checked first), `disabled` (its row here is disabled or parked) or `no_identity` (no row on the
+stdout) with a reason on stderr: `record_missing` (there is no connections record) or
+`record_unreadable` (it cannot be read or parsed; both checked first), `disabled` (its row here is disabled or parked) or `no_identity` (no row on the
 seat's server); its seat still starts, and its `s-space` tools answer every Action with a refusal,
 so it has no s.space session. The worker-pool manifest's `WORKER_POOL_ACT_AS_CORE` (default `0`)
 covers one case only, a pool without per-worker identities: on, both worker launchers add
-`--allow-core` to the argv, and a worker with no identity row at all in a readable record answers
+`--allow-core` to the argv, and a worker with no identity row at all in a record that exists and
+parses answers
 `acts_as: "core"` (`reason: "no_identity"`) and acts through the core's agent, whose proxy then
-reads the core's lane env, as every worker did before workers had identities. Even then an
-unreadable record, a disabled or parked identity, or an identity only on another server is
+reads the core's lane env, as every worker did before workers had identities. Even then a missing
+or unreadable record, a disabled or parked identity, or an identity only on another server is
 refused. A worker that holds a serving identity always acts as itself. The
 proxy runs it when `SUTANDO_WORKER_ID` is set, uses a worker's bearer only when its relay is the
 descriptor's, loads none of the core's extra lanes for a worker acting as itself, and with no

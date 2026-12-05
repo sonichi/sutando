@@ -132,7 +132,14 @@ class TheResolver(Base):
             "unreadable, no identity": (lambda: C.record_path(self.ws).write_text("{not json"), OTHER_W,
                                         "record_unreadable", "record_unreadable"),
             "only on another server": (lambda: self.record(rows()), W, "no_identity", "no_identity"),
+            "absent file": (self.no_record, OTHER_W, "record_missing", "record_missing"),
+            "empty file": (lambda: self.bad_record(""), OTHER_W, "record_unreadable", "record_unreadable"),
+            "valid JSON, wrong shape": (lambda: self.bad_record('{"connections": []}'), OTHER_W,
+                                        "record_unreadable", "record_unreadable"),
+            "a directory in its place": (self.dir_record, OTHER_W, "record_unreadable", "record_unreadable"),
         }
+        if os.geteuid() != 0:  # root reads a mode-000 file
+            cases["permission error"] = (self.locked_record, OTHER_W, "record_unreadable", "record_unreadable")
         for state, (fixture, worker, off, on) in cases.items():
             for allow_core, want in ((False, off), (True, on)):
                 with self.subTest(state=state, switch=allow_core):
@@ -153,6 +160,27 @@ class TheResolver(Base):
         self.assertEqual(self.refused(W), "no_token")
         VAULT[C.token_ref_for(OWN)] = "https://chat.beta-fixture.net/relay|" + OWN_SECRET
         self.assertEqual(self.refused(W), "no_token", "a token for another gateway is no token for this row")
+
+    def no_record(self):
+        path = C.record_path(self.ws)
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink(missing_ok=True)
+
+    def bad_record(self, text):
+        self.no_record()
+        C.record_path(self.ws).write_text(text)
+
+    def dir_record(self):
+        self.no_record()
+        C.record_path(self.ws).mkdir()
+
+    def locked_record(self):
+        self.no_record()
+        self.record(rows())
+        C.record_path(self.ws).chmod(0)
+        self.addCleanup(C.record_path(self.ws).chmod, 0o600)
 
     def test_an_unreadable_record_is_refused_by_name_before_anything_else(self):
         C.record_path(self.ws).write_text("{not json")

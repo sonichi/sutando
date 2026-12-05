@@ -1124,10 +1124,12 @@ def _validate(payload: object) -> dict:
             RELAUNCH_KEY: dict(pending), "worker_storage": _worker_storage(rows, storage)}
 
 
-def _read_record(path: Path) -> dict:
+def _read_record(path: Path, missing_ok: bool = True) -> dict:
     try:
         size = path.stat().st_size
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {"rows": [], REMOVED_KEY: [], LEGACY_PARKED_KEY: False, RELAUNCH_KEY: {}}
     if size > MAX_BYTES:
         raise SchemaError(f"connections.json: {size} bytes exceeds the {MAX_BYTES}-byte bound")
@@ -2818,13 +2820,14 @@ class NoWorkerCredential(ConnectionsError):
 
 
 WORKER_CREDENTIAL_REASONS = ("no_worker", "no_token", "ambiguous_server", "descriptor_missing",
-                             "descriptor_unresolved", "no_identity", "disabled", "record_unreadable")
+                             "descriptor_unresolved", "no_identity", "disabled", "record_unreadable", "record_missing")
 # Why a worker acts through the core's agent: only with `allow_core`, and only with no identity row at all.
 WORKER_ACTS_AS_CORE_REASONS = ("no_identity",)
 WORKER_NO_IDENTITY_DETAIL = {
     "no_identity": "it has no agent identity of its own on this server",
     "disabled": "its own agent identity here is disabled or parked",
     "record_unreadable": "the connections record cannot be read",
+    "record_missing": "there is no connections record to read its identity from",
 }
 # The worker seat's s-space MCP proxy runs this argv to learn whose credential to mint with (see
 # `mcp_worker_credential_argv`): a token comes from the vault to the proxy's memory, never a file.
@@ -2968,10 +2971,10 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
     (`worker_enabled_identity`) answers `acts_as: "worker"` with its row and token, resolved as every room
     client resolves one (`connection_credential`: the vault's, by its `token_ref`):
     `{worker, acts_as, lane, server, agent_id, relay, bearer}`, `bearer` the secret half. A worker with no
-    identity, a disabled or parked one, or an unreadable record is refused (`no_identity`, `disabled`,
-    `record_unreadable`). `allow_core`, the pool's explicit opt-in, covers one case only: a readable record
+    identity, a disabled or parked one, or a missing or unreadable record is refused (`no_identity`, `disabled`,
+    `record_missing`, `record_unreadable`). `allow_core`, the pool's explicit opt-in, covers one case only: a readable record
     holding no identity row for the worker at all answers `{worker, acts_as: "core", reason: "no_identity"}`;
-    an unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
+    a missing or unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
     descriptor mints on (`mcp_seat_server`: the proxy's own) when known, so a token is never minted on
     another server's.
     Refused with NoWorkerCredential for no worker, for an enabled identity with no token, and
@@ -2982,8 +2985,11 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
         raise NoWorkerCredential(reason, f"worker {worker}: {WORKER_NO_IDENTITY_DETAIL[reason]}; its seat gets no "
                                  "s-space MCP session")
 
+    # An absent record is no proof that the worker has no identity, so it is refused like an unreadable one.
     try:
-        rows = _read(record_path(workspace))
+        rows = _read_record(record_path(workspace), missing_ok=False)["rows"]
+    except FileNotFoundError:
+        refuse("record_missing")
     except (SchemaError, OSError):
         refuse("record_unreadable")
     mine = [dict(r) for r in rows if r.get("worker") == worker]
