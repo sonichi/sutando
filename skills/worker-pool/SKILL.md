@@ -19,8 +19,8 @@ contracts are in [`docs/worker-pool-design.md`](../../docs/worker-pool-design.md
 - `rename_worker.py` — change a worker's base routing alias after creation: `python3 skills/worker-pool/scripts/rename_worker.py --worker <id-or-label> --label "<new alias>" [--workspace W]`. The id and its tmux session name stay.
 - `apply_profile_label_overrides.py` — apply an s.space profile's complete worker display-label map from JSON stdin with `--workspace W --profile-mxid M --config-version N`.
 - `worker_bootstrap.py` — a worker session's first-turn decision (worker vs core mode) from its env.
-- `pool_roster.py` — owner bindings + compiled roster; `register_worker` is the locked read-merge-write. `set_worker_state` / `remove_worker` are its writers for a worker's lifecycle; `set_worker_plugin_dirs` writes a row's `plugin_dirs`.
-- `pool_manage.py` — stop, retire, re-enable, remove, reseat or retry (restart at once after a provider limit, on the owner's "retry now") a worker, record its extra Claude plugin dirs, and bind or unbind a room (below).
+- `pool_roster.py` — owner bindings + compiled roster; `register_worker` is the locked read-merge-write. `set_worker_state` / `remove_worker` are its writers for a worker's lifecycle; `set_worker_plugin_dirs` writes a row's `plugin_dirs`, `set_worker_model` its `model`.
+- `pool_manage.py` — stop, retire, re-enable, remove, reseat or retry (restart at once after a provider limit, on the owner's "retry now") a worker, record its extra Claude plugin dirs or its model, and bind or unbind a room (below).
 - `pool_account_move.py` — after the core's Claude folder is signed in to another account, keeps one card of where every Claude session launched from it is. With no stored sign-in file (`.credentials.json`, only checked for, never opened) nothing restarts: each session picks up the new sign-in from its next request, and a worker stopped at its usage limit is sent `continue` once per switch of the folder's sign-in (A→B→A counts twice) through the guarded sender (`tmux-send-line.sh`). With that file, sessions keep the old sign-in, so it falls back to restarting each worker (`retry --account-move`) only when it is parked at a limit or idle with no background work (its own task-watcher Monitor discounted when the pool can tell it is one), with "Move now" for one that waits on background work. The sweep runs `pass` each tick; the account card runs `follow` after a switch. Codex workers and workers on their own folder are never touched (`docs/worker-pool-design.md`, "A second exception").
 - `pool_identity.py` — give a worker an s.space agent of its own, show it, rotate its token or remove it (below).
 - `pool_provision.py` — the local half of creating that agent without a pasted token: claim secret, redeem, retire (below).
@@ -40,7 +40,7 @@ python3 skills/worker-pool/scripts/pool_sessions.py list --workspace "$WS" [--ro
 
 Suites live at `tests/skills/worker-pool/`.
 
-## Managing workers: stop, retire, enable, remove, plugins
+## Managing workers: stop, retire, enable, remove, plugins, set-model
 
 Killing a worker's tmux session does not stop it: the remedy timer's next sweep
 (every 5 minutes) sees a dead session and resumes it on the same conversation.
@@ -58,6 +58,7 @@ python3 skills/worker-pool/scripts/pool_manage.py enable <worker> [--no-start]
 python3 skills/worker-pool/scripts/pool_manage.py remove <worker> [--hand-off]
 python3 skills/worker-pool/scripts/pool_manage.py plugins <worker> add|remove <dir>
 python3 skills/worker-pool/scripts/pool_manage.py plugins <worker> list
+python3 skills/worker-pool/scripts/pool_manage.py set-model <worker> <model> | --clear
 python3 skills/worker-pool/scripts/pool_manage.py bind   <room id> <worker id or label>
 python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
 ```
@@ -109,6 +110,23 @@ python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
   worker, never on your own. The command does not check who calls it, like the
   other verbs here; the owner's word is the only gate. It applies at the
   worker's next start; `reseat` applies it now.
+- `set-model` records the model one Claude worker launches with (`model` on its
+  roster row: an alias such as `opus`, `sonnet[1m]`, or a `claude-*` id); `--clear`
+  drops it. Every start of a Claude worker passes `--model`: its recorded model,
+  else the pool default `WORKER_POOL_DEFAULT_MODEL` (manifest `config`, `opus`). The
+  default is read from the manifest only, never the env: a worker starts from the
+  core, a shell or the recovery timer, whose envs differ, and an env value would
+  change its model on recovery. A recorded change is applied by `reseat`: a running seat that
+  owes nothing restarts on the same conversation with the new `--model`
+  (`"result": "applied"`). The last owes check and the kill run with the worker's
+  deliveries folder locked, the lock every delivery to it takes, so no task lands in
+  between. One that owes work, a worker on its own folders (its own lane writes its
+  inbox under no such lock), or no running seat keeps it for its next start
+  (`"result": "recorded"`, the reason under `apply`). It never types
+  `/model` into a pane: `/model` saves its pick as the shared `settings.json`
+  default even in a session started with `--model`, which moves the core's next
+  start and every unpinned session with it. For the same reason, do not type
+  `/model` in a worker's terminal; use `set-model`. Codex workers are refused.
 
 ## A worker's life
 
