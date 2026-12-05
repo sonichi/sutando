@@ -42,7 +42,8 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 | `blocked_prompt` | any other prompt that needs a person |
 | `crash_loop` | the core is down after 4 launches in 10 minutes, or the backend supervisor spent a service's recovery budget |
 | `starting` | the core is down and will be revived |
-| `unknown` | nothing reliable to read (hung, unobserved, gateway down, no monitor record) |
+| `disconnected` | the core is up but the relay gateway cannot reach s.space (a network problem; no action is offered, because restarting the core cannot fix it) |
+| `unknown` | nothing reliable to read (hung, unobserved, no monitor record) |
 
 `offline` is never written: the server derives it from missing heartbeats.
 
