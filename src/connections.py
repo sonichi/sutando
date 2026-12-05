@@ -2819,8 +2819,8 @@ class NoWorkerCredential(ConnectionsError):
 
 WORKER_CREDENTIAL_REASONS = ("no_worker", "no_token", "ambiguous_server", "descriptor_missing",
                              "descriptor_unresolved", "no_identity", "disabled", "record_unreadable")
-# Why a worker has no serving identity of its own: refused, or with `allow_core` acting through the core's agent.
-WORKER_ACTS_AS_CORE_REASONS = ("no_identity", "disabled")
+# Why a worker acts through the core's agent: only with `allow_core`, and only with no identity row at all.
+WORKER_ACTS_AS_CORE_REASONS = ("no_identity",)
 WORKER_NO_IDENTITY_DETAIL = {
     "no_identity": "it has no agent identity of its own on this server",
     "disabled": "its own agent identity here is disabled or parked",
@@ -2969,15 +2969,24 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
     client resolves one (`connection_credential`: the vault's, by its `token_ref`):
     `{worker, acts_as, lane, server, agent_id, relay, bearer}`, `bearer` the secret half. A worker with no
     identity, a disabled or parked one, or an unreadable record is refused (`no_identity`, `disabled`,
-    `record_unreadable`); only with `allow_core`, the pool's explicit opt-in, does it answer
-    `{worker, acts_as: "core", reason}` and act through the core's agent. The identity is the one on `server`, else on the server the seat's MCP
+    `record_unreadable`). `allow_core`, the pool's explicit opt-in, covers one case only: a readable record
+    holding no identity row for the worker at all answers `{worker, acts_as: "core", reason: "no_identity"}`;
+    an unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
     descriptor mints on (`mcp_seat_server`: the proxy's own) when known, so a token is never minted on
     another server's.
     Refused with NoWorkerCredential for no worker, for an enabled identity with no token, and
     (`ambiguous_server`) for several identities and no server to pick by; the core's is never answered."""
     if not worker or not WORKER_RE.match(worker):
         raise NoWorkerCredential("no_worker", "this session names no pool worker")
-    mine = worker_identities(worker, workspace)
+    def refuse(reason: str):
+        raise NoWorkerCredential(reason, f"worker {worker}: {WORKER_NO_IDENTITY_DETAIL[reason]}; its seat gets no "
+                                 "s-space MCP session")
+
+    try:
+        rows = _read(record_path(workspace))
+    except (SchemaError, OSError):
+        refuse("record_unreadable")
+    mine = [dict(r) for r in rows if r.get("worker") == worker]
     own = [r for r in mine if _serving(r)]
     server = (server or (mcp_seat_server(workspace, environ) if own else "")).strip().lower()
     if not server and len(own) > 1:
@@ -2985,17 +2994,10 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
                                  "seat's MCP descriptor names no server to pick one by")
     row = _pick_identity(worker, own, server)
     if row is None:
+        if allow_core and not mine:
+            return {"worker": worker, "acts_as": "core", "reason": "no_identity"}
         held = _pick_identity(worker, mine, server) if server else next(iter(mine), None)
-        reason = "disabled" if held is not None else "no_identity"
-        if allow_core:
-            return {"worker": worker, "acts_as": "core", "reason": reason}
-        if not mine:
-            try:
-                _read(record_path(workspace))
-            except (SchemaError, OSError):
-                reason = "record_unreadable"
-        raise NoWorkerCredential(reason, f"worker {worker}: {WORKER_NO_IDENTITY_DETAIL[reason]}; its seat gets no "
-                                 "s-space MCP session")
+        refuse("disabled" if held is not None else "no_identity")
     try:
         gateway_url, token = connection_credential(row, environ, vault=vault)
     except NoConnectionForRoom as e:

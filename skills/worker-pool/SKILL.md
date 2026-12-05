@@ -194,9 +194,11 @@ identity serves is refused, never sent with the shared token. The seat's
 `s-space` MCP tools mint as the worker's agent too: the launcher exports `AG2_MCP_WORKER_CREDENTIAL`, the
 argv of `scripts/connections.py worker-mcp-credential`, which hands the desktop's MCP proxy the worker's vault
 token in memory. A worker with no serving identity of its own (none, disabled, parked, or an unreadable record) is
-refused, so its seat starts with no s.space session; only `WORKER_POOL_ACT_AS_CORE=1` (manifest, default `0`) lets
-such a worker act through the core's agent, as before workers had identities. With no resolver the proxy refuses
-rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
+refused, so its seat has no s.space session. `WORKER_POOL_ACT_AS_CORE=1` (manifest, default `0`) covers only a pool
+without per-worker identities: a worker with no identity row at all, in a readable record, acts through the core's
+agent, as before workers had identities; a disabled or parked identity and an unreadable record stay refused. The
+proxy re-runs the resolver at most every 30 s, so a record or checkout change reaches a running seat at once, while
+the switch takes effect only after a reseat. With no resolver the proxy refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`
 naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat.
 

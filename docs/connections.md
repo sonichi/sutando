@@ -633,7 +633,8 @@ A worker's row has no channel env file: its token is in the vault alone, so
 Whether a worker acts as its own agent on a server is one test, `connections.worker_enabled_identity`
 (`server=`): its row on that server exists and is neither disabled nor parked, so a lane serves it. A
 worker with no row there, or a disabled or parked one, acts through the core's agent in everything
-below, as every worker did before it had an identity.
+below, as every worker did before it had an identity, except its seat's `s-space` MCP tools (see
+below), which act only as the worker's own agent.
 
 A worker holds at most one identity per server, so it can have one on each homeserver the core is
 connected to (`require_no_worker_identity` is the one check, on the server of the `--lane` it is
@@ -684,13 +685,16 @@ from the worker's own credential when the worker acts as its own agent. The laun
 with the worker's `lane`, `server`, `agent_id`, `relay` and `bearer` (resolved as every room
 client resolves a token, `connection_credential`, the vault's, and handed to the proxy's memory,
 never a file). A worker with no serving identity of its own is refused (exit 1, nothing on
-stdout) with a reason on stderr: `no_identity` (none on the seat's server), `disabled` (disabled
-or parked) or `record_unreadable`; its seat still starts, and its `s-space` tools answer every
-Action with a refusal, so it has no s.space session. Only the worker-pool manifest's
-`WORKER_POOL_ACT_AS_CORE` (default `0`) changes that: on, both worker launchers add
-`--allow-core` to the argv, and such a worker answers `acts_as: "core"` with its `reason` and
-acts through the core's agent, whose proxy then reads the core's lane env, as every worker did
-before workers had identities. A worker that holds a serving identity always acts as itself. The
+stdout) with a reason on stderr: `record_unreadable` (the connections record cannot be read,
+checked first), `disabled` (its row here is disabled or parked) or `no_identity` (no row on the
+seat's server); its seat still starts, and its `s-space` tools answer every Action with a refusal,
+so it has no s.space session. The worker-pool manifest's `WORKER_POOL_ACT_AS_CORE` (default `0`)
+covers one case only, a pool without per-worker identities: on, both worker launchers add
+`--allow-core` to the argv, and a worker with no identity row at all in a readable record answers
+`acts_as: "core"` (`reason: "no_identity"`) and acts through the core's agent, whose proxy then
+reads the core's lane env, as every worker did before workers had identities. Even then an
+unreadable record, a disabled or parked identity, or an identity only on another server is
+refused. A worker that holds a serving identity always acts as itself. The
 proxy runs it when `SUTANDO_WORKER_ID` is set, uses a worker's bearer only when its relay is the
 descriptor's, loads none of the core's extra lanes for a worker acting as itself, and with no
 resolver, a refusal, or an enabled identity whose token cannot be read (`no_token`, exit 1),
@@ -712,9 +716,11 @@ lookup and the lane lookup share one default file (`connections.claude_config_fi
 `$CLAUDE_CONFIG_DIR/.claude.json`, else `.claude.json` in the home folder. The Claude worker launcher prints one warning per entry when the seat
 starts, and never edits the config.
 
-The proxy decides whom it acts as once, when the seat starts. A worker given its own agent while
-its seat runs keeps the answer it started with (no s.space session, or the core's agent under
-`WORKER_POOL_ACT_AS_CORE`), and once the worker's credential exists every call
+The resolver's argv, `--allow-core` included, is fixed when the seat starts; the proxy runs it
+again at most every 30 seconds (and at once after an auth rejection), so a change to the record or
+to the checkout's resolver reaches a running seat within about 30 seconds, while turning
+`WORKER_POOL_ACT_AS_CORE` on or off takes effect only when the seat is restarted. A worker given
+its own agent while its seat runs: once the worker's credential exists every call
 fails with "descriptor changed during the call": the identity changed under the seat, and the fix
 is to restart the seat. `pool_identity.py` does that after any add that creates the identity
 (`pool_manage.py reseat <worker>`); a seat that owes work is left running and the command prints

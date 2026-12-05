@@ -115,15 +115,38 @@ class TheResolver(Base):
                 self.assertEqual(self.refused(W), "disabled")
                 self.assertIsNone(C.worker_enabled_identity(W, self.ws))
 
-    def test_only_the_pools_opt_in_lets_a_worker_with_no_serving_identity_act_as_the_core(self):
-        core = C.worker_mcp_credential(OTHER_W, workspace=self.ws, environ={}, allow_core=True)
-        self.assertEqual(core, {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"})
-        self.record(rows(disabled=True))
-        core = C.worker_mcp_credential(W, workspace=self.ws, environ={}, allow_core=True)
-        self.assertEqual(core, {"worker": W, "acts_as": "core", "reason": "disabled"})
-        self.record(rows())
-        own = C.worker_mcp_credential(W, workspace=self.ws, environ={}, allow_core=True)
-        self.assertEqual((own["acts_as"], own["bearer"]), ("worker", OWN_SECRET), "the opt-in never overrides an own identity")
+    def test_the_switch_table(self):
+        """Switch off/on x the worker's identity state: the exact outcome and reason of each cell. The opt-in
+        reaches the core's agent only for a worker with no identity row at all in a readable record."""
+        own = {"worker": W, "acts_as": "worker", "lane": OWN, "server": "alpha-fixture.net", "agent_id": OWN_AGENT,
+               "relay": ALPHA, "bearer": OWN_SECRET}
+        core = {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"}
+        cases = {
+            # state: (fixture, worker, switch off, switch on); a string is the refusal's reason
+            "live": (lambda: self.record(rows()), W, own, own),
+            "no identity": (lambda: self.record(rows()), OTHER_W, "no_identity", core),
+            "disabled": (lambda: self.record(rows(disabled=True)), W, "disabled", "disabled"),
+            "parked": (lambda: self.record(rows(parked=True)), W, "disabled", "disabled"),
+            "unreadable": (lambda: C.record_path(self.ws).write_text("{not json"), W, "record_unreadable",
+                           "record_unreadable"),
+            "unreadable, no identity": (lambda: C.record_path(self.ws).write_text("{not json"), OTHER_W,
+                                        "record_unreadable", "record_unreadable"),
+            "only on another server": (lambda: self.record(rows()), W, "no_identity", "no_identity"),
+        }
+        for state, (fixture, worker, off, on) in cases.items():
+            for allow_core, want in ((False, off), (True, on)):
+                with self.subTest(state=state, switch=allow_core):
+                    fixture()
+                    kw = {"server": "beta-fixture.net"} if state == "only on another server" else {}
+                    if isinstance(want, str):
+                        with self.assertRaises(C.NoWorkerCredential) as cm:
+                            C.worker_mcp_credential(worker, workspace=self.ws, environ={}, allow_core=allow_core, **kw)
+                        self.assertEqual(cm.exception.reason, want)
+                        self.assertNotIn(CORE_SECRET, str(cm.exception))
+                        self.assertNotIn(OWN_SECRET, str(cm.exception))
+                    else:
+                        got = C.worker_mcp_credential(worker, workspace=self.ws, environ={}, allow_core=allow_core, **kw)
+                        self.assertEqual(got, want)
 
     def test_a_missing_token_is_refused_and_never_answered_with_the_cores(self):
         del VAULT[C.token_ref_for(OWN)]
@@ -131,10 +154,13 @@ class TheResolver(Base):
         VAULT[C.token_ref_for(OWN)] = "https://chat.beta-fixture.net/relay|" + OWN_SECRET
         self.assertEqual(self.refused(W), "no_token", "a token for another gateway is no token for this row")
 
-    def test_an_unreadable_record_is_refused_by_name(self):
+    def test_an_unreadable_record_is_refused_by_name_before_anything_else(self):
         C.record_path(self.ws).write_text("{not json")
         self.assertEqual(self.refused(W), "record_unreadable")
-        self.assertEqual(C.worker_mcp_credential(W, workspace=self.ws, environ={}, allow_core=True)["acts_as"], "core")
+        with mock.patch.object(C, "mcp_seat_server", side_effect=AssertionError("read after the record")):
+            with self.assertRaises(C.NoWorkerCredential) as cm:
+                C.worker_mcp_credential(W, workspace=self.ws, environ={}, allow_core=True)
+        self.assertEqual(cm.exception.reason, "record_unreadable")
 
     def test_the_argv_names_the_cli_in_the_repo_with_the_seats_interpreter(self):
         argv = C.mcp_worker_credential_argv(W, Path("/repo"), "/py/bin/python3", self.ws)
