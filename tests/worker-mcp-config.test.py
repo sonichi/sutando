@@ -44,6 +44,7 @@ import connections as C  # noqa: E402
 import dotspace  # noqa: E402
 
 SERVER = dotspace.SUCCESSOR_SERVER
+OTHER_SERVER = dotspace.LEGACY_SERVER
 MCP_URL = dotspace.dotspace_for(SERVER, fetch=dotspace.NO_FETCH).mcp_url
 RELAY = f"https://chat.{SERVER}/relay"
 CORE_AGENT = f"@core:{SERVER}"
@@ -55,8 +56,8 @@ LAUNCHER = ROOT / "skills" / "worker-pool" / "scripts" / "launch-worker-session.
 HELPER = ROOT / "skills" / "worker-pool" / "scripts" / "worker-mcp-credential.sh"
 
 
-def row(instance, agent, **extra):
-    r = {"server": SERVER, "instance": instance, "gateway_url": RELAY, "token_ref": C.token_ref_for(instance),
+def row(instance, agent, server=SERVER, **extra):
+    r = {"server": server, "instance": instance, "gateway_url": RELAY, "token_ref": C.token_ref_for(instance),
          "primary": False, "added_by": "owner", "added_at": "2026-10-01T00:00:00Z", "verified": True,
          "server_source": "identity", "agent_mxid": agent}
     r.update(extra)
@@ -172,6 +173,44 @@ class TheConfigFile(Base):
                     with self.assertRaises(C.NoWorkerCredential) as cm:
                         C.worker_mcp_credential(worker, workspace=self.ws, environ={}, server=SERVER)
                     self.assertEqual(cm.exception.reason, reason, "the same reason the seat's resolver gives")
+
+    def two_servers(self, primary):
+        """W1 holds an identity on SERVER and on OTHER_SERVER; the core's primary connection is on `primary`."""
+        other = C.worker_instance_for(OTHER_SERVER, W1)
+        rows = [row("core", CORE_AGENT, primary=primary == SERVER),
+                row("core-old", f"@core:{OTHER_SERVER}", server=OTHER_SERVER, primary=primary == OTHER_SERVER)]
+        rows += [r for r in self.rows if r.get("worker")]
+        rows.append(row(other, f"@alpha:{OTHER_SERVER}", server=OTHER_SERVER, worker=W1))
+        self.record(rows)
+
+    def test_the_file_names_the_primary_connections_server_of_several(self):
+        for primary in (SERVER, OTHER_SERVER):
+            with self.subTest(primary=primary):
+                self.two_servers(primary)
+                out = self.config(W1)
+                self.assertEqual(out["server"], primary)
+                entry = json.loads(Path(out["path"]).read_text())["mcpServers"]["ag2-space"]
+                self.assertEqual(entry["url"], dotspace.dotspace_for(primary, fetch=dotspace.NO_FETCH).mcp_url)
+                self.assertIn(f"--server {primary} ", entry["headersHelper"])
+
+    def test_the_sessions_own_descriptor_never_picks_the_server(self):
+        self.two_servers(OTHER_SERVER)
+        desc = self.root / "desc.json"
+        desc.write_text(json.dumps({"agent_id": f"@alpha:{SERVER}"}))
+        with mock.patch.dict(os.environ, {C.MCP_DESCRIPTOR_ENV: str(desc)}):
+            self.assertEqual(self.config(W1)["server"], OTHER_SERVER)
+
+    def test_no_primary_connection_writes_nothing_and_says_so(self):
+        self.record([dict(r, primary=False) for r in self.rows])
+        self.assertEqual(self.config(W1), {"path": "", "reason": "no_primary"})
+        self.assertFalse(C.worker_mcp_config_path(W1, self.ws).exists())
+
+    def test_a_descriptor_refusal_keeps_its_own_name(self):
+        for reason in ("descriptor_missing", "descriptor_unresolved"):
+            with self.subTest(reason=reason), mock.patch.object(
+                    C, "worker_identity_decision", side_effect=C.NoWorkerCredential(reason, "x")):
+                self.assertEqual(self.config(W1), {"path": "", "reason": reason})
+                self.assertIn(reason, C.WORKER_MCP_CONFIG_REASONS)
 
     def test_a_seat_with_the_desktop_proxy_is_left_alone(self):
         self.seat({"s-space": {"command": "/app/node", "args": ["proxy.mjs"]}})
@@ -382,7 +421,8 @@ class TheCli(Base):
         self.assertIn("used as registered", err)
         self.assertEqual(set(C.WORKER_MCP_CONFIG_REASONS),
                          {"desktop_proxy", "name_taken", "config_unreadable", "no_identity", "no_endpoint",
-                          "disabled", "record_missing", "record_unreadable", "ambiguous_server"})
+                          "disabled", "record_missing", "record_unreadable", "ambiguous_server", "no_primary",
+                          "descriptor_missing", "descriptor_unresolved"})
 
     def test_headers_prints_only_the_header(self):
         with mock.patch.object(C, "_mcp_auth", return_value=FakeAuth()):
