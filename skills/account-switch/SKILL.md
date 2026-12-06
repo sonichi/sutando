@@ -90,6 +90,19 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   the saved copy over it or sends the owner to "Add account". If that card can't be posted, the answer
   says nothing changed and to open the account card again.
   When the sign-in being left was not saved, the answer names that account, not the one switched to.
+- **Each saved sign-in is its own row.** A saved sign-in is keyed by its account id, organisation id and
+  email together, so two under one email never share a copy. When two saved sign-ins share an email, each
+  label names its organisation, the personal one included ("<email> · <email>'s Organization"); a
+  personal organisation is otherwise left out. Labels that still read alike get " #1", " #2".
+- **A sign-in known not to refresh is not offered as a switch.** When the token endpoint refuses a saved
+  sign-in's refresh token (`invalid_grant`), the list notes it (no secret). The card then shows that
+  account as "<label> (sign in again)", whose tap starts "Add account", and says "<label> can't be
+  switched to: its saved sign-in no longer works. Pick it in the menu to sign in again." A check that
+  could not be made (no answer, a proxy's refusal, another status) never marks it. Saving that account's
+  sign-in again clears the note.
+- **Leaving an unsaved sign-in asks first.** While the card says the sign-in in use isn't saved, each
+  "Use" asks: "The sign-in in use isn't saved, so going back to it may need a new sign-in. To keep it,
+  cancel and tap "Replace saved sign-in" first. Switch anyway?" The switch is never refused.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists

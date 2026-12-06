@@ -2748,6 +2748,135 @@ class SelfRunClaudeHolds(SelfRunBase):
             self.assertFalse(acc.pool_adopts())
 
 
+ACCT_A_OWN = dict(ACCT_A, organizationUuid="77777777-eeee-4eee-8eee-777777777777",
+                  organizationName="alice@example.com's Organization", organizationRole="admin")
+OAUTH_A_OWN = {"accessToken": SECRET_C, "refreshToken": SECRET_C + "-r", "expiresAt": FAR + 2, "scopes": ["user:inference"]}
+
+
+class SelfRunClaudeRows(SelfRunBase):
+    """Every saved sign-in is a row the owner can tell from the others, one known not to refresh leads to a
+    new sign-in instead of a switch, and leaving an unsaved sign-in asks first."""
+
+    def setUp(self):
+        super().setUp()
+        self.sg = acc.signins
+        self.both_saved()                                                 # on B, A saved
+        self.ka, self.kb, self.kown = (self.sg.account_digest(a) for a in (ACCT_A, ACCT_B, ACCT_A_OWN))
+
+    def card(self):
+        self.post()
+        return self.fake.cards()[-1]
+
+    def use(self, label, tap):
+        return self.tap(label, event=f"$card{len(self.fake.calls)}", source_message_id=tap)
+
+    def expire(self, key):
+        items = self.items()
+        for i in items:
+            if i["s"] == self.sg.SAVED_SERVICE and i["a"] == key:
+                i["p"] = json.dumps(dict(json.loads(i["p"]), expiresAt=1000), separators=(",", ":"), sort_keys=True)
+        self.keychain.write_text(json.dumps(items))
+
+    def answer(self, status=None, body=None, error=None):
+        def post(raw):
+            if error is not None:
+                raise error
+            return status, json.dumps(body).encode() if body is not None else b""
+        return mock.patch.object(self.sg, "_token_post", side_effect=post)
+
+    def test_two_sign_ins_under_one_email_are_two_rows_named_by_their_organisations(self):
+        self.sign_in(ACCT_A_OWN, OAUTH_A_OWN)                              # the same person, their own organisation
+        self.post()
+        self.sign_in(ACCT_B, OAUTH_B)
+        card = self.card()
+        own = "alice@example.com · alice@example.com's Organization"
+        self.assertEqual([i["label"] for i in account_menu(card)],
+                         ["bob@work.io (current)", "alice@example.com · Acme", own, "Add account…", "Add API key…"])
+        commands = {i["label"]: i["command"] for i in picks(card)}
+        self.assertEqual((commands["alice@example.com · Acme"], commands[own]),
+                         (f"card:account:core:{self.ka}", f"card:account:core:{self.kown}"))
+        saved = {k: json.loads(self.item(self.sg.SAVED_SERVICE, k))["accessToken"] for k in (self.ka, self.kown)}
+        self.assertEqual(saved, {self.ka: SECRET_A, self.kown: SECRET_C}, "one account's copy took the other's place")
+        rc, out = self.use("Use " + own, "$t1")
+        self.assertEqual((rc, out["say"]), (0, f"Switched to {own}. Sessions follow on their next request."))
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_A_OWN, ACCT_A_OWN))
+        self.auth_follows_folder = True
+        card = self.card()
+        self.assertEqual(account_menu(card)[0]["label"], own + " (current)")
+        self.assertIn(f"I'm using {own}.", card["text"])
+        self.assertEqual(card["groups"][0]["rows"][0]["subtitle"], own)
+
+    def test_a_personal_organisation_is_named_only_when_the_email_is_shared(self):
+        self.sign_in(ACCT_A_OWN, OAUTH_A_OWN)
+        self.post()
+        ok, words = self.sg.forget(self.ws, self.cdir, self.ka)           # the Acme sign-in is gone
+        self.assertTrue(ok, words)
+        self.assertEqual([s["label"] for s in self.sg.saved(self.ws, self.cdir)], ["alice@example.com", "bob@work.io"])
+
+    def test_two_sign_ins_no_name_tells_apart_are_numbered(self):
+        other = dict(ACCT_B, organizationUuid="88888888-ffff-4fff-8fff-888888888888")
+        self.sign_in(other, OAUTH_A_OWN)
+        self.post()
+        self.sign_in(ACCT_A, OAUTH_A)
+        labels = [i["label"] for i in picks(self.card())]
+        self.assertEqual(labels[:2], ["bob@work.io #1", "bob@work.io #2"])
+
+    def test_a_sign_in_the_endpoint_refused_is_offered_as_a_new_sign_in_not_a_switch(self):
+        self.expire(self.ka)
+        with self.answer(400, {"error": "invalid_grant"}):
+            rc, out = self.use("Use alice@example.com · Acme", "$t1")
+        self.assertEqual(rc, 1)
+        self.assertIn("saved sign-in has expired", out["say"])
+        card = self.card()
+        item = next(i for i in account_menu(card) if i["label"].startswith("alice@"))
+        self.assertEqual((item["label"], item["reply"], item["command"]),
+                         ("alice@example.com · Acme (sign in again)", "Sign in to alice@example.com · Acme again",
+                          "card:account:core:add"))
+        self.assertNotIn(f"card:account:core:{self.ka}", [i.get("command") for i in account_menu(card)])
+        self.assertIn("alice@example.com · Acme can't be switched to: its saved sign-in no longer works. Pick it in "
+                      "the menu to sign in again.", card["text"])
+        self.assertEqual(json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))["accessToken"], SECRET_A)  # still kept
+
+    def test_a_check_that_could_not_be_made_never_marks_a_sign_in(self):
+        self.expire(self.ka)
+        for kw in ({"status": 403, "body": {"error": {"code": 1010}}}, {"status": 403}, {"status": 500},
+                   {"status": 400, "body": {"error": "invalid_request"}}, {"error": OSError("down")},
+                   {"status": 200, "body": {"access_token": ""}}):
+            with self.subTest(kw=str(kw)), self.answer(**kw):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertEqual((ok, words[:16]), (False, "I couldn't check"))
+                self.assertEqual(self.sg.saved(self.ws, self.cdir)[0],
+                                 {"key": self.ka, "label": "alice@example.com · Acme", "current": False, "dead": False})
+        self.assertIn(f"card:account:core:{self.ka}", [i.get("command") for i in account_menu(self.card())])
+
+    def test_a_new_save_of_a_refused_sign_in_makes_it_a_switch_again(self):
+        self.expire(self.ka)
+        with self.answer(400, {"error": "invalid_grant"}):
+            self.use("Use alice@example.com · Acme", "$t1")
+        self.assertTrue(self.sg.saved(self.ws, self.cdir)[0]["dead"])
+        again = dict(OAUTH_A, accessToken=SECRET_A + "-again", refreshToken=SECRET_A + "-again-r")
+        self.sg._keep(self.ws, self.sg._index(self.ws), self.ka, ACCT_A, again)   # as a new sign-in from the card does
+        self.assertFalse(self.sg.saved(self.ws, self.cdir)[0]["dead"])
+        self.assertIn(f"card:account:core:{self.ka}", [i.get("command") for i in account_menu(self.card())])
+        rc, out = self.use("Use alice@example.com · Acme", "$t2")
+        self.assertEqual((rc, out["status"]), (0, "done"))
+        self.assertEqual(self.live_oauth()["accessToken"], SECRET_A + "-again")
+
+    def test_leaving_a_sign_in_that_is_not_saved_asks_first_and_only_then(self):
+        self.assertFalse([i for i in account_menu(self.card()) if i.get("confirm")])
+        self.put_raw(json.dumps({"claudeAiOauth": dict(OAUTH_B, refreshToken=SECRET_B + "-new-r"), **MCP}))
+        card = self.card()
+        asked = {i["label"]: i.get("confirm") for i in account_menu(card)}
+        self.assertEqual(asked, {"bob@work.io (current)": None, "alice@example.com · Acme": acc.UNSAVED_CONFIRM,
+                                 "Add account…": None, "Add API key…": None})
+        self.assertIn("isn't saved", acc.UNSAVED_CONFIRM)
+        self.assertLessEqual(len(acc.UNSAVED_CONFIRM), ac.LIMITS["confirm"])
+        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # confirmed in the client: still allowed
+        self.assertEqual((rc, out["status"]), (0, "done"))
+        self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
+                      out["say"])
+
+
 class SelfRunClaudeRefresh(SelfRunBase):
     """A token new to a saved account (a rotated refresh, a write-back, a sign-in elsewhere) is never kept
     without the owner's Replace, and recovery says success only when both stores read back."""
