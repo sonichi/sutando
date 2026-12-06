@@ -227,6 +227,10 @@ DM, on that card, within 5 minutes and once, runs the same switch as the core's 
 Cancel, a second tap, an older confirmation, a nonce issued in another DM, for another owner or for another
 account, a newer account card or a newer confirmation: nothing changes and the answer says so. The
 confirmation card is the one question the owner is asked.
+A tap on a worker's card is answered only as that worker, on its own connection. When the worker cannot be
+told (the lookup fails or finds none, two workers claim the DM, the worker has no connection of its own, the
+card was posted on another connection) or the card's ledger cannot be read, the tap is refused in one line and
+nothing changes: it is never handed to the core's handlers, and no card of the core's is posted.
 Adding an account or an API key stays on the core's card. A worker on a folder of its own, or one whose folder
 cannot be told, gets one line and no picks. Only the owner's click on that card, in that DM, acts; the
 worker's watcher runs it only for a card posted on a worker's own connection.

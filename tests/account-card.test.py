@@ -3330,7 +3330,8 @@ class WorkerAccountCard(WorkerBase):
             rc, out = self.run_w(["post", "--room", WDM])
         self.assertEqual((rc, out["status"]), (1, "failed"), out)
         with mock.patch.object(connections, "read_rows", side_effect=RuntimeError("unread")):
-            self.assertEqual(acc.worker_of_room(self.ws, WDM), "")
+            self.assertIsNone(acc.worker_of_room(self.ws, WDM), "unread is not 'no worker'")
+        self.assertEqual(acc.worker_of_room(self.ws, DM), "")
 
     def test_a_workers_card_is_sent_through_the_workers_own_actions(self):
         import pool_room_handoff
@@ -3518,11 +3519,111 @@ class WorkerSwitchConfirmation(WorkerBase):
         self.assertEqual((rc, out["status"], len(self.fake.calls)), (1, "failed", before), out)
 
     def test_a_confirmation_is_refused_once_the_worker_no_longer_shares_the_folder(self):
+        for shares in (None, False):
+            with self.subTest(shares=shares):
+                self.shares = True
+                _, event, _ = self.ask()
+                self.shares, before = shares, len(self.fake.calls)
+                rc, out = self.answer(acc.CONFIRM_WORDS, event)
+                self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}))
+                self.assertEqual((self.on(), len(self.fake.calls)), ("bob@work.io", before))
+
+
+class WorkerUnresolved(WorkerBase):
+    """A tap on a worker's card whose worker cannot be told is refused in plain words: it never switches and
+    is never answered by the core's path or with the core's card."""
+
+    UNKNOWN = (2, {"status": "refused", "say": acc.WORKER_UNKNOWN})
+
+    def refused(self, patches, want):
+        """A "Use" tap, then a confirm tap, each under `patches`: both refused as `want`, nothing posted or switched."""
+        _, eid = self.card()
         _, event, _ = self.ask()
-        self.shares = None
-        rc, out = self.answer(acc.CONFIRM_WORDS, event)
-        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}))
-        self.assertEqual(self.on(), "bob@work.io")
+        before = len(self.fake.calls)
+        for name, tap in (("use", lambda: self.tap(self.USE, eid)),
+                          ("confirm", lambda: self.answer(acc.CONFIRM_WORDS, event))):
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                self.assertEqual(tap(), want)
+            self.assertEqual((self.on(), len(self.fake.calls)), ("bob@work.io", before), name)
+        return event
+
+    def test_a_lookup_that_fails_refuses_the_tap(self):
+        self.refused([mock.patch.object(connections, "read_rows", side_effect=RuntimeError("unread"))], self.UNKNOWN)
+
+    def test_a_lookup_that_finds_no_worker_refuses_the_tap(self):
+        self.refused([mock.patch.object(connections, "read_rows", lambda ws=None: [CORE])], self.UNKNOWN)
+
+    def test_a_dm_two_workers_claim_refuses_the_tap(self):
+        self.refused([mock.patch.object(connections, "owner_dm", lambda row, ws=None: WDM if row.get("worker") else DM)],
+                     self.UNKNOWN)
+
+    def test_a_worker_with_no_connection_of_its_own_refuses_the_tap(self):
+        self.refused([mock.patch.object(connections, "worker_identities", lambda w, ws=None: [])], self.UNKNOWN)
+
+    def test_a_card_posted_on_another_connection_refuses_the_tap(self):
+        moved = dict(WROW, instance="s-space-cccccccc")
+        self.refused([mock.patch.object(connections, "worker_identities", lambda w, ws=None: [moved])], self.UNKNOWN)
+
+    def test_the_cores_own_row_never_answers_a_workers_card(self):
+        _, event, _ = self.ask()
+        path = self.ws / "wtask.txt"
+        click = json.dumps({"card_id": acc.WORKER_CONFIRM_ID, "action": acc.CONFIRM_WORDS})
+        path.write_text(task(acc.CONFIRM_WORDS, room=WDM, reply_to_event=event, card_click=click))
+        before, out = len(self.fake.calls), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = acc.main(["--workspace", str(self.ws), "reply", "--task-file", str(path)], core=CORE,
+                          popen=self.launch, run=self.claude_run, execute=lambda *a, **k: self.fake.execute(*a, **k))
+        self.outputs.append(out.getvalue())
+        self.assertEqual((rc, json.loads(out.getvalue())), self.UNKNOWN)
+        self.assertEqual((self.on(), len(self.fake.calls)), ("bob@work.io", before))
+
+    def test_an_unreadable_ledger_refuses_the_tap_and_is_never_read_as_nothing_open(self):
+        path = self.ws.joinpath(*acc.ISSUED)
+
+        class Unreadable:
+            def __enter__(inner):
+                inner.kept = path.read_text()
+                path.write_text("{ not json")
+
+            def __exit__(inner, *exc):
+                path.write_text(inner.kept)
+
+        event = self.refused([Unreadable()], (2, {"status": "refused", "say": acc.WORKER_UNREAD}))
+        self.assertIn(WID, self.open_asks(), "the open confirmation was not dropped by the unreadable read")
+        path.write_text(json.dumps({"cards": {}, "confirms": []}))
+        with self.assertRaises(OSError):
+            acc.take_confirm(self.ws, {"nonce": "ab" * 8, "worker": WID, "room": WDM, "owner": OWNER, "event": event}, 0)
+        before = len(self.fake.calls)
+        rc, out = self.run_w(["post", "--room", WDM])
+        self.assertEqual((rc, out["status"], len(self.fake.calls)), (1, "failed", before), out)
+
+    def test_no_card_is_posted_when_whose_dm_it_is_cannot_be_told(self):
+        before = len(self.fake.calls)
+        with mock.patch.object(connections, "read_rows", side_effect=RuntimeError("unread")):
+            rc, out = self.run_w(["post", "--room", WDM])
+        self.assertEqual((rc, out, len(self.fake.calls)),
+                         (1, {"status": "failed", "why": "whose DM that room is cannot be told"}, before))
+
+    def test_a_workers_tap_never_reaches_the_cores_own_handlers(self):
+        _, event, _ = self.ask()
+        before = len(self.fake.calls)
+        for verb in (acc.ADD, acc.KEY_ADD):
+            with self.subTest(verb), mock.patch.object(acc, "worker_tap", lambda *a, **k: (None, verb)), \
+                    mock.patch.object(acc, "add_reply", side_effect=AssertionError("the core's add ran")), \
+                    mock.patch.object(acc, "key_reply", side_effect=AssertionError("the core's key box ran")):
+                self.assertEqual(self.answer(acc.CONFIRM_WORDS, event), (2, {"status": "refused", "say": acc.GONE}))
+        self.assertEqual((self.on(), len(self.fake.calls)), ("bob@work.io", before))
+
+    def test_a_stale_tap_gets_no_card_of_the_cores_when_the_worker_cannot_be_told(self):
+        _, first = self.card()
+        self.sign_in(ACCT_A, OAUTH_A)
+        self.card()
+        before = len(self.fake.calls)
+        with mock.patch.object(connections, "read_rows", lambda ws=None: [CORE]):
+            self.assertEqual(self.tap(self.USE, first), self.UNKNOWN)
+        self.assertEqual(len(self.fake.calls), before)
 
 
 class SelfRunClaudeRefresh(SelfRunBase):

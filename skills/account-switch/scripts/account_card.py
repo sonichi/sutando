@@ -921,17 +921,27 @@ WORKER_KEPT = "Cancelled. Nothing changed: the core and its workers stay on the 
 WORKER_NOT_OPEN = ("That confirmation is no longer open: it was used, cancelled, replaced by a newer card or older "
                    "than 5 minutes. I didn't switch. Nothing changed.")
 WORKER_NOT_ASKED = "I couldn't show the confirmation, so I didn't switch. Nothing changed."
+WORKER_UNKNOWN = "I can't tell which worker that card belongs to, so I didn't act on that tap. Nothing changed."
+WORKER_UNREAD = "I can't read my record of this card's confirmations, so I didn't act on that tap. Nothing changed."
 
 
-def worker_of_room(ws: Path, room: str) -> str:
-    """The pool worker whose checked owner DM `room` is; "" for none (the core's card)."""
+def worker_of_room(ws: Path, room: str) -> Optional[str]:
+    """The pool worker whose checked owner DM `room` is; "" for none (the core's card). None when that
+    cannot be told (the lookup failed, or two workers claim the room): then nothing is posted or acted on."""
     try:
         import connections
         found = {str(r["worker"]) for r in connections.read_rows(ws)
                  if r.get("worker") and room and connections.owner_dm(r, ws) == room}
-    except Exception:  # noqa: BLE001 - unread: the core's card, whose own DM check refuses another room
-        return ""
-    return found.pop() if len(found) == 1 else ""
+    except Exception:  # noqa: BLE001 - unread is not "no worker": the caller refuses
+        return None
+    return None if len(found) > 1 else found.pop() if found else ""
+
+
+def workers_tap(headers: dict, command) -> bool:
+    """Whether a tap is on a worker's card: by the card its click names, or by a verb only a worker's card carries."""
+    card = (ac.card_click(headers) or {}).get("card_id")
+    return card in (WORKER_CARD_ID, WORKER_CONFIRM_ID) or (
+        command is not None and command.kind == KIND and bool(WORKER_VERB_RE.fullmatch(command.verb)))
 
 
 def _worker_row(ws: Path, lane: Optional[str]) -> dict:
@@ -1003,8 +1013,13 @@ def _confirms(ws: Path, change):
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
     with locked_file(path.with_name(path.name + ".lock")):
-        data = _read_json(path)
-        asks = data.get("confirms") if isinstance(data.get("confirms"), dict) else {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("confirms", {}), dict):
+            raise OSError("the account card's ledger is unreadable")    # never read as "nothing open"
+        asks = data.get("confirms") or {}
         before = json.dumps(asks, sort_keys=True)
         out = change(asks)
         if json.dumps(asks, sort_keys=True) != before:
@@ -1060,9 +1075,15 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
     if command.kind != KIND or command.target != TARGET or not answer or not worker_switches(ws):
         return _emit({"status": "refused", "say": GONE}, 2), ""
     kind, verb = answer.groups()
+    try:
+        _confirms(ws, lambda asks: None)
+        nonce = verb if kind != "ask" else ""
+        key = nonce and take_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender,
+                                          "event": event}, t)
+    except OSError:
+        audit(ws, headers, "-", "refused:ledger_unreadable", t)
+        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), ""
     if kind != "ask":
-        nonce = verb
-        key = take_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender, "event": event}, t)
         if not key or offered_keys(ws, event) != [key]:
             audit(ws, headers, "-", "refused:confirmation", t)
             return _emit({"status": "refused", "say": WORKER_NOT_OPEN}, 2), ""
@@ -1236,7 +1257,10 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
 def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=subprocess.run, codex_read=None) -> tuple:
     """(what `post` prints, its exit code): the card built, then printed or posted and recorded."""
     global WORKER
-    WORKER = WORKER or worker_of_room(ws, args.room or "")
+    who = WORKER or worker_of_room(ws, args.room or "")
+    if who is None:
+        return {"status": "failed", "why": "whose DM that room is cannot be told"}, 1
+    WORKER = who
     cur, every = menu_state(ws, run=run, codex_read=codex_read)
     others = [s for s in every if not s["current"]]
     try:
@@ -1445,12 +1469,19 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if told is not None:    # the task watcher already ran this tap: its outcome, never a second run
         return _emit({"status": "say", "say": told})
     global WORKER
-    WORKER = WORKER or worker_of_room(ws, str(headers.get("channel_id") or ""))
+    who = WORKER or worker_of_room(ws, str(headers.get("channel_id") or ""))
+    if who is None:
+        return _emit({"status": "refused", "say": WORKER_UNKNOWN}, 2)
+    WORKER = who
     try:
         core = core if core is not None else _core(ws)
     except Exception:  # noqa: BLE001 - a card records its own lane; only one without it needs the core's owner
         core = {}
     verdict = ac.click_verdict(headers, said, ws, ac.lane_owner(ws, str(core.get("owner_mxid") or "")))
+    # A worker's card is answered only as that worker, on its own connection: never by the core's path.
+    if (not WORKER and workers_tap(headers, verdict.command)) or (WORKER and (
+            not core.get("instance") or (verdict.lane and verdict.lane != core["instance"]))):
+        return _emit({"status": "refused", "say": WORKER_UNKNOWN}, 2)
     other = ac.click_answer(verdict, said, (KIND, RUNTIME_KIND))
     if other is not None and other.get("stale") and other["card"] in (KIND, RUNTIME_KIND):
         return stale_reply(ws, headers, verdict, core=core or None, execute=execute, now=now, run=run,
@@ -1463,6 +1494,8 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         done, verb = worker_tap(ws, headers, verdict.command, core=core or None, execute=execute, now=now)
         if done is not None:
             return done
+        return local_pick(ws, headers, verb, claude_core_dir(), now(), core=core, execute=execute, now=now,
+                          popen=popen, run=run)
     if verdict.command.kind == RUNTIME_KIND:
         # A pick in the "Runs on" row: the core runtime card's own command, acted on by that card's handler.
         return runtime_card().cmd_reply(ws, args, core=core or None, execute=execute, popen=popen, now=now,
