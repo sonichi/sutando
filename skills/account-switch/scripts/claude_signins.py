@@ -485,6 +485,11 @@ def left_unchanged(ok, words: str) -> bool:
     return ok is None or (ok is False and ("Nothing changed." in words or "so I kept the account in use" in words))
 
 
+def said_moved(words: str) -> bool:
+    """Whether a `switch` answer is the one for a sign-in that changed under it (MOVED)."""
+    return str(words).startswith(MOVED.split("{")[0])
+
+
 def _mark_dead(ws: Path, key: str) -> None:
     """Note (no secret) that the endpoint refused `key`'s saved refresh token; the next save of it clears that."""
     try:

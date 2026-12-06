@@ -21,7 +21,8 @@ session monitor that sees the limit runs the account card's `auto-switch`, which
 
 `run` returns {"status": ...}: `switched` (the owner was told in one line; no card), `already` (the
 folder left that account; no card), `busy` (ask again shortly), and `off`, `unsupported`, `unread`,
-`recent`, `none`, `unconfirmed` (a switch failed without confirming it changed nothing: no other
+`recent`, `none`, `moved` (the sign-in in use changed under the switch: no other account is
+tried), `unconfirmed` (a switch failed without confirming it changed nothing: no other
 account is tried), `all-limited` (the caller's own limit card follows, led by `note` when given).
 Account names appear only in the owner's line and in `note`, which leads the owner's card.
 """
@@ -55,7 +56,7 @@ OFF_WORDS = ("0", "false", "no", "off")
 
 OFF, UNSUPPORTED, UNREAD, BUSY, ALREADY = "off", "unsupported", "unread", "busy", "already"
 RECENT, NONE, ALL_LIMITED, SWITCHED = "recent", "none", "all-limited", "switched"
-UNCONFIRMED = "unconfirmed"
+UNCONFIRMED, MOVED = "unconfirmed", "moved"
 SWITCH_BUSY = "busy"
 
 
@@ -203,11 +204,15 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         # Kept before the switch: one cut off part-way is not made again inside the gap.
         led["last"] = {"at": now, "from": current, "to": "", "by": seat or "core"}
         _keep(ws, led, now)
-        refused, to = [], None
+        refused, to, words = [], None, ""
         for row in tries:
+            if signins.current_key(cdir) != current:
+                break
             ok, words = switch(ws, cdir, row["key"])
             if ok is True:
                 to = row
+                break
+            if signins.said_moved(words) or signins.current_key(cdir) != current:
                 break
             if not signins.left_unchanged(ok, str(words)):
                 # The folder may be part-way: the ledger keeps the try, and the card shows what is there.
@@ -215,10 +220,11 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             if any(r["key"] == row["key"] and r["dead"] for r in signins.saved(ws, cdir, current)):
                 refused.append(row["label"])
         if to is None:
-            # Nothing changed: a later limit may try again.
+            # Nothing changed here: a later limit may try again.
             led["last"] = last
             _keep(ws, led, now)
-            return {"status": NONE, "refused": len(refused)}
+            gone = signins.current_key(cdir) != current or signins.said_moved(words)
+            return {"status": MOVED if gone else NONE, "refused": len(refused)}
         led["last"]["to"] = to["key"]
         _keep(ws, led, now)
         moves()

@@ -85,7 +85,7 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
         env.start()
         self.addCleanup(env.stop)
-        self.refused, self.broken, self.switches, self.moves, self.slow = set(), set(), [], [], 0.0
+        self.moving, self.refused, self.broken, self.switches, self.moves, self.slow = {}, set(), set(), [], [], 0.0
         self.sign_in("A")
         clh.record_launch_account(self.ws, key("A"))
 
@@ -107,6 +107,9 @@ class Base(unittest.TestCase):
         if k in self.refused:
             signins._mark_dead(ws, k)
             return False, signins.EXPIRED.format(label="it")
+        if k in self.moving:
+            self.sign_in(self.moving[k])
+            return False, signins.MOVED.format(label="it")
         if k in self.broken:
             return False, "The previous sign-in could not be put back; ask me for the account card to check."
         (Path(cdir) / ".claude.json").write_text(json.dumps({"oauthAccount": signins._index(ws)[k]["account"]}))
@@ -163,6 +166,23 @@ class Policy(Base):
                                 (False, signins.UNCHECKED.format(label="B", why="x"), True),
                                 (False, "Couldn't switch: the sign-in could not be written.", False), (True, "", False)):
             self.assertEqual(signins.left_unchanged(ok, words), same)
+
+    def test_a_sign_in_that_changes_under_the_switch_tries_no_other_account(self):
+        self.save("A", "B", "C", "D")
+        self.moving = {key("B"): "D"}             # the owner signs in to D while B is checked
+        self.assertEqual(self.run_limit()["status"], ls.MOVED)
+        self.assertEqual((self.switches, self.on(), self.lines(), self.moves), ([key("B")], key("D"), [], []))
+        self.moving = {key("B"): "A"}             # the answer alone stops it, wherever the folder is now
+        self.sign_in("A")
+        self.assertEqual(self.run_limit(now=T0 + 1)["status"], ls.MOVED)
+        self.assertEqual(self.switches, [key("B"), key("B")])
+        self.moving, self.refused = {}, {key("B")}
+
+        def refused_while_moving(ws, cdir, k):
+            self.sign_in("D")
+            return self.switch(ws, cdir, k)
+        out = ls.run(self.ws, self.cfg, now=T0 + 2, environ=ON, switch=refused_while_moving)
+        self.assertEqual((out["status"], self.switches[2:]), (ls.MOVED, [key("B")]), "C is not tried on D's folder")
 
     def test_a_switch_cut_off_part_way_is_not_made_again_inside_the_gap(self):
         self.save("A", "B")
