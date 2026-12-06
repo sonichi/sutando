@@ -2871,6 +2871,73 @@ def worker_acts_as_core(worker: str, workspace: Optional[Path] = None,
                                       "one rather than as the core")
 
 
+class WorkerSeatNotCore(NoWorkerCredential):
+    """A pool worker's seat with an agent of its own asked to act as the core's agent (`own_identity`)."""
+
+
+def require_core_seat(workspace: Optional[Path] = None, environ: Optional[Mapping[str, str]] = None) -> None:
+    """For a caller about to act as the core's own agent with no task to answer: refused in a pool worker's
+    seat unless `worker_acts_as_core` lets that worker act as the core (else WorkerHasNoIdentity); a worker
+    with an agent of its own acts as that agent, never as the core's (WorkerSeatNotCore)."""
+    worker = session_worker(environ)
+    if not worker:
+        return
+    if any(_serving(r) for r in worker_identities(worker, workspace)):
+        raise WorkerSeatNotCore("own_identity", f"worker {worker} acts as its own agent, so a command that acts "
+                                "as the core's is refused in its seat; name the worker, or run it from the core")
+    worker_acts_as_core(worker, workspace, environ)
+
+
+# The pool's opt-in, read CLI > env > the host's .env > the worker-pool manifest, which ships it off.
+POOL_ACT_AS_CORE_KEY = "WORKER_POOL_ACT_AS_CORE"
+
+
+class AmbiguousSetting(ValueError):
+    """More than one skill manifest declares a setting, so which one applies is not known."""
+
+
+def _declared_config(key: str, manifest: Optional[Path]) -> dict:
+    """The `config` block declaring `key`: `manifest`'s, else the one manifest under the skill roots that does;
+    {} when none. Read bounded (`skill_roots.read_manifest`); an unreadable manifest declares nothing."""
+    import skill_roots
+    paths = [manifest] if manifest is not None else [m for _, m in skill_roots._manifests(skill_roots.skill_roots())]
+    found = []
+    for path in paths:
+        try:
+            cfg = skill_roots.read_manifest(path).get("config")
+        except Exception:  # noqa: BLE001 — a FIFO, an oversized or a broken manifest declares nothing
+            continue
+        if isinstance(cfg, dict) and key in cfg:
+            found.append((path, cfg))
+    if len(found) > 1:
+        names = ", ".join(p.parent.name for p, _ in found)
+        raise AmbiguousSetting(f"{key} is declared by {len(found)} manifests: {names}")
+    return found[0][1] if found else {}
+
+
+def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None, manifest: Optional[Path] = None) -> bool:
+    """Whether a worker seat launched now carries the opt-in (`WORKER_ACT_AS_CORE_ENV`): the one parser both
+    launchers and health-check use, read CLI > env > the host's .env > `manifest` (else the one manifest that
+    declares the key; raises AmbiguousSetting for several). A running seat keeps its launch value until reseated."""
+    import skill_config
+    cfg = _declared_config(POOL_ACT_AS_CORE_KEY, manifest)
+    # Exactly the values the launchers have always accepted, case included: widening an authority opt-in is its own change.
+    value = skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ, manifest_cfg=cfg)
+    return value in ("1", "true", "yes", "on")
+
+
+def worker_identity_gap(worker: str, workspace: Optional[Path] = None, opted_in: bool = False) -> str:
+    """Why `worker`'s room clients and proactive notes are refused (a WORKER_NO_IDENTITY_DETAIL reason);
+    "" when it has a serving identity of its own, or `opted_in` lets it act as the core."""
+    if any(_serving(r) for r in worker_identities(worker, workspace)):
+        return ""
+    try:
+        worker_acts_as_core(worker, workspace, {WORKER_ACT_AS_CORE_ENV: "1" if opted_in else ""})
+    except WorkerHasNoIdentity as e:
+        return e.reason
+    return ""
+
+
 # The worker seat's s-space MCP proxy runs this argv to learn whose credential to mint with (see
 # `mcp_worker_credential_argv`): a token comes from the vault to the proxy's memory, never a file.
 MCP_WORKER_CREDENTIAL_ENV = "AG2_MCP_WORKER_CREDENTIAL"

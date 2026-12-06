@@ -13,11 +13,13 @@ worker_mcp_credential() {
   printf '%s\n' "$out"
 }
 
-# worker_act_as_core REPO PYTHON prints 1 when WORKER_POOL_ACT_AS_CORE (manifest, default off) is on, else nothing:
+# worker_act_as_core REPO PYTHON prints 1 when WORKER_POOL_ACT_AS_CORE (manifest, default off) is on, else nothing,
+# by the one parser health-check also uses (connections.pool_act_as_core_configured):
 # the one way a worker with no identity acts as the core, for its MCP proxy and (SUTANDO_WORKER_ACT_AS_CORE) its room clients.
 worker_act_as_core() {
-  case "$(worker_pool_config "$1" "$2" WORKER_POOL_ACT_AS_CORE)" in 1|true|yes|on) echo 1 ;; esac
-  return 0
+  "${2:-python3}" -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1] + "/src"); import connections
+m = pathlib.Path(sys.argv[1]) / "skills/worker-pool/manifest.json"
+print(1 if connections.pool_act_as_core_configured(manifest=m) else "")' "$1" 2>/dev/null || true
 }
 
 # worker_mcp_moved_servers REPO PYTHON [CLAUDE_CONFIG_DIR] warns, one line each, about the seat's MCP
