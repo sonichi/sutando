@@ -105,6 +105,12 @@ class QuotaCard:
         got = self.ws / "results" / path.name
         return got.read_text() if got.exists() else ""
 
+    def told_once(self, path, words):
+        """The handler's own card carries `words`, and the task's result says nothing more in the room."""
+        said = [c for c in self.fake.cards() if words in c.get("text", "")]
+        self.assertEqual(len(said), 1, [c.get("text") for c in self.fake.cards()])
+        self.assertEqual(self.answer(path).strip(), "[no-send]")
+
 
 class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
     """A self-run Claude core on B, with A saved, out of usage."""
@@ -130,8 +136,7 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
         self.tick()
         self.assertEqual(self.intercept(path), sci.ANSWERED)
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
-        self.assertIn("alice@example.com", self.answer(path))
-        self.assertNotIn("couldn't match", self.answer(path))
+        self.told_once(path, "Switched to alice@example.com")
 
     def test_retry_on_the_quota_card_is_the_limit_holds_to_act_on(self):
         card, eid = self.quota_card()
@@ -168,7 +173,7 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
         use = [i for i in suite.picks(card) if i["reply"].startswith("Use ")][0]["reply"]
         path = self.tap_task(use, eid)
         self.assertEqual(self.intercept(path), sci.ANSWERED)
-        self.assertTrue(self.answer(path).strip().startswith("Switched to alice@example.com"), self.answer(path))
+        self.told_once(path, "Switched to alice@example.com")
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
         # The switch's fresh card no longer offers it: the same pick again (the core answers, no longer held)
         # goes to the card's handler as stale, is told so, and changes nothing.
@@ -208,7 +213,7 @@ class QuotaCardAdd(QuotaCard, add_suite.AddBase):
         self.assertEqual(self.intercept(path), sci.ANSWERED)
         card, _ = self.code_card()
         self.assertEqual(card["id"], acc.ADD_CARD_ID)
-        self.assertEqual(self.answer(path).strip(), acc.SIGN_IN_TEXT)
+        self.told_once(path, acc.SIGN_IN_TEXT)
 
 
 class TapEdges(QuotaCard, suite.SelfRunBase):
@@ -239,8 +244,18 @@ class TapEdges(QuotaCard, suite.SelfRunBase):
         self.assertEqual(card_tap_outcome.read(self.ws, self.path.stem), {})
 
     def test_a_handler_that_posted_its_answer_is_not_answered_twice(self):
-        self.assertEqual(self.handler_says(json.dumps({"status": "asked", "event_id": "$x"}) + "\n"), sci.ANSWERED)
-        self.assertEqual(self.answer(self.path).strip(), "[no-send]")
+        for n, out in enumerate(({"status": "asked", "event_id": "$x"},
+                                 {"status": "done", "say": "Switched to A.", "event_id": "$x"},
+                                 {"status": "refused", "say": "A's saved sign-in has expired.", "event_id": "$x"},
+                                 {"status": "posted", "say": "Here it is."})):
+            self.path = self.tap_task("Use alice@example.com · Acme", self.eid, name=f"task-p{n}")
+            self.assertEqual(self.handler_says(json.dumps(out) + "\n"), sci.ANSWERED, out)
+            self.assertEqual(self.answer(self.path).strip(), "[no-send]", out)
+
+    def test_a_handler_whose_card_was_not_shown_says_its_line_in_the_room(self):
+        out = {"status": "done", "say": "Switched to A.", "card_why": "RuntimeError: no lane"}
+        self.assertEqual(self.handler_says(json.dumps(out) + "\n"), sci.ANSWERED)
+        self.assertEqual(self.answer(self.path).strip(), "Switched to A.")
 
     def test_the_core_waits_when_signed_out_or_held_and_not_otherwise(self):
         record = self.ws.joinpath(*cqn.FILE)
@@ -328,8 +343,8 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         with self.abandoned(), self.published() as writes:
             self.assertEqual(self.watcher(), sci.ANSWERED)              # storage is back
             self.assertEqual(self.watcher(), sci.ANSWERED)              # and a later pass rewrites nothing
-        self.assertEqual(len(writes), 1)
-        self.assertIn("alice@example.com", writes[0])
+        self.assertEqual(writes, ["[no-send]"])
+        self.told_once(self.path, "Switched to alice@example.com")
         self.assertEqual(self.handler_runs, 1)
         self.assertEqual(len(self.switches()), 1)
 
@@ -337,7 +352,7 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         with mock.patch.object(card_tap_outcome, "published"):      # the result is written, its receipt is not
             self.assertEqual(self.watcher(), sci.ANSWERED)
         first = self.answer(self.path)
-        self.assertIn("alice@example.com", first)
+        self.told_once(self.path, "Switched to alice@example.com")
         archive = self.ws / "results" / "archive"
         archive.mkdir(exist_ok=True)
         (self.ws / "results" / self.path.name).rename(archive / self.path.name)   # the bridge delivered it
@@ -443,7 +458,7 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         with mock.patch.object(sci, "say_in_room", return_value=False):
             self.assertEqual(self.watcher(), sci.HELD)
         self.assertEqual(self.watcher(), sci.ANSWERED)              # its lease ended with the failure: the same line
-        self.assertIn("alice@example.com", self.answer(self.path))
+        self.told_once(self.path, "Switched to alice@example.com")
         self.assertEqual(self.handler_runs, 1)
 
     def test_a_claim_that_cannot_be_written_runs_nothing_and_leaves_the_tap_to_the_core(self):

@@ -207,7 +207,10 @@ class CoreContinue(unittest.TestCase):
                 self.tick(BANNER)
                 self.outcome = None
                 self.tick(BANNER)
-                self.tick(BANNER)
+                self.assertEqual(self.unconfirmed_notes(), [], "not told while the core may still resume")
+                with mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+                    self.tick(BANNER)
+                    self.tick(BANNER)
                 self.assertEqual(len(self.calls), 1, "an outcome nobody confirmed is not replayed")
                 self.assertEqual(self.claim()["state"], "unknown")
                 notes = list((self.ws / "results").glob("proactive-core-account-continue-*.txt"))
@@ -220,7 +223,43 @@ class CoreContinue(unittest.TestCase):
     def unconfirmed_notes(self):
         return list((self.ws / "results").glob("proactive-core-account-continue-*.txt"))
 
+    def long_after(self):
+        """The wait for the core to show a turn is over, from here on."""
+        wait = mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0)
+        wait.start()
+        self.addCleanup(wait.stop)
+
+    def test_an_unconfirmed_continue_the_core_resumed_from_is_never_told(self):
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        self.assertEqual(self.claim()["state"], "unknown")
+        self.outcome = None
+        self.tick(WORKING)
+        self.assertEqual(self.claim()["state"], "sent", "a running turn is the confirmation")
+        self.long_after()
+        self.tick(BANNER)
+        self.tick(IDLE)
+        self.assertEqual(self.unconfirmed_notes(), [], "a switch that worked says nothing more")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_an_unconfirmed_continue_is_told_only_after_the_wait_and_only_while_no_turn_ran(self):
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        self.outcome = None
+        for pane in (BANNER, IDLE, LOGIN_STOPPED):
+            self.tick(pane)
+        self.assertEqual(self.unconfirmed_notes(), [])
+        self.long_after()
+        self.tick(IDLE)
+        self.assertEqual(len(self.unconfirmed_notes()), 1)
+        self.tick(WORKING)
+        self.tick(BANNER)
+        self.assertEqual(len(self.unconfirmed_notes()), 1)
+
     def test_the_unconfirmed_notice_is_sent_once_per_switch_across_ticks_and_a_monitor_restart(self):
+        self.long_after()
         self.sign_in("B")
         self.outcome = 1
         self.tick(BANNER)
@@ -308,8 +347,10 @@ class CoreContinue(unittest.TestCase):
         self.sign_in("B")
         key = clh.claim_account_continue(self.ws, stopped_line=True)
         told = []
-        with mock.patch.object(clh, "_tell_owner", side_effect=lambda *a: told.append(a)):
-            self._race(lambda: clh.settle_account_continue(self.ws, key, "unknown"))
+        clh.settle_account_continue(self.ws, key, "unknown")
+        with mock.patch.object(clh, "_tell_owner", side_effect=lambda *a: told.append(a)), \
+                mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+            self._race(lambda: clh.confirm_account_continue(self.ws, False))
         self.assertEqual(len(told), 1, "one notice per switch")
 
     def test_a_sender_that_could_not_run_is_tried_again(self):

@@ -467,8 +467,10 @@ def _answer_of(stdout) -> str:
         return ""
     if not isinstance(out, dict):
         return ""
-    line = str(out.get("say") or out.get("why") or "").strip()
-    return line or ("[no-send]" if out.get("event_id") or out.get("status") in ("posted", "asked") else "")
+    # A handler that posted its own answer already showed its line there: saying it too is a second copy.
+    if out.get("event_id") or out.get("status") in ("posted", "asked"):
+        return "[no-send]"
+    return str(out.get("say") or out.get("why") or "").strip()
 
 
 def _claimed(workspace: Path, task: str) -> bool:
