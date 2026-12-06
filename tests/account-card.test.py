@@ -2837,6 +2837,14 @@ class SelfRunClaudeRows(SelfRunBase):
                       "the menu to sign in again.", card["text"])
         self.assertEqual(json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))["accessToken"], SECRET_A)  # still kept
 
+    def test_a_refusal_that_cannot_be_noted_is_still_answered_as_expired(self):
+        self.expire(self.ka)
+        with self.answer(400, {"error": "invalid_grant"}), \
+                mock.patch.object(self.sg, "_write_index", side_effect=PermissionError("ro")):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual((ok, "saved sign-in has expired" in words), (False, True))
+        self.assertFalse(self.sg.saved(self.ws, self.cdir)[0]["dead"])     # offered as before; refused again
+
     def test_a_check_that_could_not_be_made_never_marks_a_sign_in(self):
         self.expire(self.ka)
         for kw in ({"status": 403, "body": {"error": {"code": 1010}}}, {"status": 403}, {"status": 500},
