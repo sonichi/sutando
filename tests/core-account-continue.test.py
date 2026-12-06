@@ -258,6 +258,34 @@ class CoreContinue(unittest.TestCase):
         self.assertEqual(self.unconfirmed_notes(), [], "the first switch's continue is never reported late")
         self.assertEqual(len(self.calls), 1)
 
+    def test_a_switch_arriving_while_the_notice_is_decided_waits_until_it_is_staged(self):
+        import threading
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        self.outcome = None
+        order, real, seen = [], clh._current_switch, []
+
+        def then_a_switch_arrives(ws, key):
+            ok = real(ws, key)
+            self.sign_in("C")
+            racer = threading.Thread(target=lambda: (clh.observe_session_switch(self.ws, None),
+                                                     order.append("switch recorded")))
+            racer.start()
+            racer.join(0.5)
+            seen.append((racer, racer.is_alive()))
+            return ok
+        with mock.patch.object(clh, "_current_switch", then_a_switch_arrives), \
+                mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0), \
+                mock.patch.object(clh, "_tell_owner", side_effect=lambda *a: order.append("notice staged")):
+            self.assertEqual(clh.confirm_account_continue(self.ws, False), "told")
+        racer, waited = seen[0]
+        racer.join(10)
+        self.assertTrue(waited, "the newer switch could not be recorded while the notice was being decided")
+        self.assertEqual(order, ["notice staged", "switch recorded"])
+        with mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+            self.assertIsNone(clh.confirm_account_continue(self.ws, False), "and it is not told again")
+
     def test_two_switches_inside_the_wait_give_one_notice_and_only_for_an_unconfirmed_second(self):
         for second, notes in ((9, 1), (0, 0)):
             with self.subTest(second=second):

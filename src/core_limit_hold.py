@@ -1078,20 +1078,20 @@ def confirm_account_continue(workspace: Path, resumed: bool, now: Optional[float
             done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             if not isinstance(done, dict) or done.get("state") != "unknown" or done.get("told"):
                 return None
-            # A switch recorded since is the one that counts: this continue's own is over, and says nothing.
+            # Held to the end, as the claim does: no switch is recorded between this check and the notice.
             with _state_lock(workspace, SWITCH_FILE):
-                current = _current_switch(workspace, str(done.get("key") or ""))
-            if not current:
-                write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "superseded"}, workspace=Path(workspace))
-                return "superseded"
-            if resumed:
-                write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "sent"}, workspace=Path(workspace))
-                return "resumed"
-            if now - float(done.get("unknown_at") or done.get("at") or now) < CONTINUE_CONFIRM_S:
-                return None
-            write_status(ACCOUNT_CONTINUE_FILE, {**done, "told": True}, workspace=Path(workspace))
-            _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
-            return "told"
+                if not _current_switch(workspace, str(done.get("key") or "")):
+                    # A switch recorded since is the one that counts: this one's continue says nothing.
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "superseded"}, workspace=Path(workspace))
+                    return "superseded"
+                if resumed:
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "sent"}, workspace=Path(workspace))
+                    return "resumed"
+                if now - float(done.get("unknown_at") or done.get("at") or now) < CONTINUE_CONFIRM_S:
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {**done, "told": True}, workspace=Path(workspace))
+                _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                return "told"
     except (OSError, ValueError, TypeError):
         return None
 
