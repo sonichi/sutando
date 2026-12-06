@@ -6,7 +6,9 @@
   "never_in_place_with": ["uses_input", "confirm"],
   "substitute_account_block": {
     "requires": "account_controls",
-    "never_with": ["input", "uses_input", "in_place_confirm"]
+    "never_with": ["input", "uses_input", "in_place_confirm"],
+    "replaces": "in_place",
+    "keeps": "pass"
   },
   "kinds": {
     "account": {
@@ -29,7 +31,7 @@
     "model": {
       "targets": ["core", "agent"],
       "in_place": [
-        {"action": "model", "pattern": "^[A-Za-z0-9._@!$=+-]{1,200}$"}
+        {"action": "model", "pattern": "^[A-Za-z0-9._@!$=+-]{1,200}$", "offered": true}
       ],
       "pass": []
     },

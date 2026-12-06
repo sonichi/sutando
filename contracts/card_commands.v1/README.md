@@ -27,7 +27,10 @@ A button with `confirm` is passed through so the card's own question is asked
 and its answer, yes or no, is the card's: a client never acts in its place.
 
 A `model` verb is the engine's own short name for one model on that card, so
-the contract cannot list them: every verb on a listed target is a model pick.
+the contract cannot list them. An entry marked `offered` is acted on only when
+the verb is one that card itself offers: the verb of a `model` command, for the
+same target, on one of the card's own enabled buttons, row actions or menu
+items. A well-formed model verb the card does not offer is passed through.
 
 `pass` names the verbs engines send today that a client must not act on. It is
 there so an engine's tests can show every verb it emits was considered; a
@@ -40,9 +43,18 @@ on a command the client would otherwise act on in place (`in_place_confirm`: the
 block would make that pick without the card's question). Otherwise the card is
 drawn as sent, with every control it has.
 
+The block replaces only what the client acts on itself (`replaces`): the
+controls whose commands it would run in place, and the disabled control with no
+command that marks the one in use. Every passed-through control (`keeps`: forget,
+replace, a verb listed nowhere) stays drawn as the engine sent it, with its
+`confirm`, and its tap, its Cancel and its Confirm go to the agent as the card
+defines. A menu keeps its passed-through items; a row whose actions are not all
+menus is not split and stays whole.
+
 - `commands.json`: the kinds, targets and verbs above, and the substitution rule.
-- `cases.json`: commands with the treatment a client gives each, and cards with
-  whether a client may substitute its account block.
+- `cases.json`: commands with the treatment a client gives each (`offered`: the
+  model verbs the card offers), menus with the items a drawn block keeps
+  (`rows`), and cards with whether a client may substitute its account block.
 
 Each repo that copies these files (sonichi/sutando, ag2-space/cinny-webclient)
 pins every file's SHA-256 in its tests, so a change is re-copied to both or its

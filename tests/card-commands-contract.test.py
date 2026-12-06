@@ -25,9 +25,9 @@ import agent_card as ac  # noqa: E402
 
 CONTRACT = ROOT / "contracts" / "card_commands.v1"
 HASHES = {
-    "README.md": "3f0d665aeea350a533076c2cce4c2b84af0779781f35249f02ae2a137cac12dc",
-    "cases.json": "d17f2c39a8a0bf911c3233c933e8f5c506b649b741bed3326c483c41ce8be4f4",
-    "commands.json": "3f8e69cd64f5e3ee38e305bceac8709b60cee1d3214a48ce0f1296a1546a217f",
+    "README.md": "a894fd4621c8db37e62fdd587378c0925927e1ccf2723ac577b36689c4af9954",
+    "cases.json": "add15725c3d0a71e798cb8908044617345386cd0bd8952927ac62c7f4f3dc59d",
+    "commands.json": "647cad8f361caa75e91d411705918a6087c806c650d505572b4f89bd28a2edec",
 }
 SPEC = json.loads((CONTRACT / "commands.json").read_text(encoding="utf-8"))
 CASES = json.loads((CONTRACT / "cases.json").read_text(encoding="utf-8"))
@@ -59,7 +59,7 @@ def _names(entries: list, verb: str) -> list:
     return [e for e in entries if verb in e.get("verbs", ()) or ("pattern" in e and re.fullmatch(e["pattern"], verb))]
 
 
-def treatment(command: str, uses_input: bool = False, confirm: bool = False) -> tuple:
+def treatment(command: str, uses_input: bool = False, confirm: bool = False, offered=None) -> tuple:
     """(what a client does with the tap, whether the contract names its verb): the README's rule."""
     parsed = ac.parse_reply(command)
     kind = SPEC["kinds"].get(parsed.kind) if parsed else None
@@ -71,7 +71,37 @@ def treatment(command: str, uses_input: bool = False, confirm: bool = False) -> 
         confirm and "confirm" in SPEC["never_in_place_with"])
     if barred or parsed.target not in kind["targets"] or not acts:
         return "pass", named
+    if acts[0].get("offered") and parsed.verb not in (offered or ()):
+        return "pass", named
     return acts[0]["action"], named
+
+
+def offered_on(card: dict, kind: str, target: str) -> list:
+    """The verbs of `kind` commands for `target` on the card's enabled controls."""
+    out = []
+    for leaf in leaves(card):
+        parsed = ac.parse_reply(leaf.get("command") or "")
+        if parsed and not leaf.get("disabled") and (parsed.kind, parsed.target) == (kind, target):
+            out.append(parsed.verb)
+    return out
+
+
+def of_leaf(card: dict, leaf: dict) -> tuple:
+    """treatment() of one of a card's own controls."""
+    parsed = ac.parse_reply(leaf.get("command") or "")
+    offered = offered_on(card, parsed.kind, parsed.target) if parsed else []
+    return treatment(leaf.get("command") or "", bool(leaf.get("uses_input")), bool(leaf.get("confirm")), offered)
+
+
+def kept(items: list) -> list:
+    """The items of a menu a drawn account block keeps: all but the picks the client makes itself and the
+    disabled, command-less mark of the one in use."""
+    def replaced(item):
+        if not item.get("command"):
+            return bool(item.get("disabled"))
+        return treatment(item["command"], bool(item.get("uses_input")), bool(item.get("confirm")))[0] != "pass"
+    assert SPEC["substitute_account_block"]["replaces"] == "in_place" and SPEC["substitute_account_block"]["keeps"] == "pass"
+    return [item for item in items if not replaced(item)]
 
 
 def leaves(card: dict) -> list:
@@ -156,10 +186,14 @@ class Contract(unittest.TestCase):
         for case in CASES["commands"]:
             flags = (bool(case.get("uses_input")), bool(case.get("confirm")))
             with self.subTest(case["command"], flags=flags):
-                self.assertEqual(treatment(case["command"], *flags)[0], case["expect"])
+                self.assertEqual(treatment(case["command"], *flags, case.get("offered"))[0], case["expect"])
         expected = {c["expect"] for c in CASES["commands"]}
         actions = {e["action"] for k in SPEC["kinds"].values() for e in k["in_place"]}
         self.assertEqual(expected, actions | {"pass"}, "an action has no case")
+        for case in CASES["rows"]:
+            with self.subTest(case["name"]):
+                self.assertEqual([item["label"] for item in kept(case["items"])], case["kept"])
+        self.assertEqual({bool(c["kept"]) for c in CASES["rows"]}, {True, False})
         for case in CASES["cards"]:
             with self.subTest(case["name"]):
                 self.assertEqual(may_substitute(case["card"]), case["substitute"])
@@ -174,7 +208,7 @@ class Engine(unittest.TestCase):
                 command = leaf.get("command")
                 if not command:
                     continue
-                does, named = treatment(command, bool(leaf.get("uses_input")), bool(leaf.get("confirm")))
+                does, named = of_leaf(card, leaf)
                 if ac.parse_reply(command).kind not in SPEC["kinds"]:
                     continue    # a kind the contract does not list is passed through by its rule
                 self.assertTrue(named, f"{name}: {command} is a verb the contract does not name")
@@ -188,7 +222,7 @@ class Engine(unittest.TestCase):
         for name, card in boxes.items():
             self.assertFalse(may_substitute(card), name)
             acts = [leaf["command"] for leaf in leaves(card)
-                    if leaf.get("command") and treatment(leaf["command"], bool(leaf.get("uses_input")))[0] != "pass"]
+                    if leaf.get("command") and of_leaf(card, leaf)[0] != "pass"]
             self.assertEqual(acts, [], f"{name}: a client would run these itself")
 
     def test_the_account_menu_is_replaceable_only_through_the_engines_marker(self):
@@ -206,6 +240,26 @@ class Engine(unittest.TestCase):
         for leaf in asking:
             self.assertEqual(treatment(leaf["command"], confirm=True)[0], "pass", leaf["command"])
             self.assertEqual(treatment(leaf["command"])[0], "use", "the same pick without the question")
+
+    def test_a_model_is_switched_here_only_when_the_card_offers_it(self):
+        card = engine_cards()["model menu"]
+        offered = offered_on(card, "model", "core")
+        self.assertEqual(sorted(offered), ["opus", "sonnet-1m"])
+        for verb in offered:
+            self.assertEqual(treatment(ac.reply("model", "core", verb), offered=offered)[0], "model")
+        self.assertEqual(treatment(ac.reply("model", "core", "haiku"), offered=offered)[0], "pass")
+        self.assertEqual(treatment(ac.reply("model", "core", "opus"))[0], "pass", "no card: nothing is offered")
+
+    def test_a_drawn_block_keeps_the_engines_forget_and_its_question(self):
+        card = engine_cards()["account menu (claude)"]
+        items = [item for group in card["groups"] for row in group["rows"] for action in row["actions"]
+                 for item in action.get("items") or []]
+        stay = kept(items)
+        self.assertTrue(stay and all(treatment(item["command"])[0] == "pass" for item in stay), stay)
+        forget = [item for item in stay if item["label"].startswith("Forget")]
+        self.assertTrue(forget and all(item.get("confirm") for item in forget))
+        gone = [item["label"] for item in items if item not in stay]
+        self.assertTrue(any("bob@example.com" in label for label in gone) and any("Add account" in label for label in gone))
 
     def test_every_verb_the_local_agent_adapters_build_is_one_the_contract_names(self):
         for command in adapter_commands():
