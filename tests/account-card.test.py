@@ -55,6 +55,7 @@ _spec.loader.exec_module(acc)
 ac = acc.ac
 REAL_CLAUDE_CORE_DIR = acc.claude_core_dir  # the tests' Base stands in for it; its own test calls this
 
+import claude_account  # noqa: E402
 import connections  # noqa: E402
 
 DM, ROOM, OWNER = "!dm:s.space", "!team:s.space", "@owner:s.space"
@@ -256,6 +257,7 @@ class Base(unittest.TestCase):
                                     (acc, "runtime", lambda: self.RUNTIME),
                                     (acc, "codex_home", lambda: self.home),
                                     (acc, "claude_core_dir", lambda: self.cdir),
+                                    (claude_account, "core_config_dir", lambda: str(self.cdir)),
                                     (acc, "local_codex_homes", lambda user_home=None: list(self.agent_homes)),
                                     (acc, "MOVE_SCRIPT", root / "no-pool" / "pool_account_move.py"),
                                     (connections, "read_rows", lambda ws=None: [CORE])):
@@ -2306,10 +2308,13 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((rc, out["say"]), (2, acc.GONE))
         self.assertEqual(self.item(self.service), before)
 
-    def test_a_desktop_watching_the_folder_keeps_its_own_path_and_no_keychain_is_read(self):
+    def test_a_desktop_watching_the_folder_keeps_its_own_path_and_no_sign_in_is_read(self):
         (self.cdir / acc.CONSUMER).write_text(json.dumps(live()))
         self.post()
-        self.assertFalse(self.security_log.exists())
+        # The one Keychain call is whether this account has a setup token: attributes only, never a value.
+        token = "CLAUDE_CODE_OAUTH_TOKEN_" + claude_account.account_fingerprint(str(self.cdir))
+        calls = [json.loads(line) for line in self.security_log.read_text().splitlines()]
+        self.assertEqual(calls, [["find-generic-password", "-a", "sutando", "-s", token]])
         self.assertFalse((self.ws / "state" / "claude-signins.json").exists())
         self.assertNotIn("Forget", json.dumps(self.fake.cards()[0]))
 
