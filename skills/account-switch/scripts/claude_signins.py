@@ -479,6 +479,12 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     return True, f"Switched to {label}. {ADOPT}{left}"
 
 
+def left_unchanged(ok, words: str) -> bool:
+    """Whether a `switch` answer says the folder is as it was: already there, or refused in words that
+    say nothing changed. A failed switch that could not confirm its own undo is not."""
+    return ok is None or (ok is False and ("Nothing changed." in words or "so I kept the account in use" in words))
+
+
 def _mark_dead(ws: Path, key: str) -> None:
     """Note (no secret) that the endpoint refused `key`'s saved refresh token; the next save of it clears that."""
     try:

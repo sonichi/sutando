@@ -245,6 +245,8 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   then the most recently used. Never the account in use, one marked "(sign in again)", or one whose
   own limit is remembered as still standing. Nothing is checked beforehand: a saved sign-in the token
   service refuses is found by the switch, skipped, and named in that one line.
+  A switch that fails without confirming
+  that nothing changed stops there: no other account is tried, and the account card follows.
 - **When it does not.** No other usable account, every other one at its own limit (the card's words
   then name the earliest reset), a second limit within `ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN` minutes
   (default 10) of the last automatic switch, a switch from the card under way, or the core's

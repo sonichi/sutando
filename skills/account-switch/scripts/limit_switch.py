@@ -21,7 +21,8 @@ session monitor that sees the limit runs the account card's `auto-switch`, which
 
 `run` returns {"status": ...}: `switched` (the owner was told in one line; no card), `already` (the
 folder left that account; no card), `busy` (ask again shortly), and `off`, `unsupported`, `unread`,
-`recent`, `none`, `all-limited` (the caller's own limit card follows, led by `note` when given).
+`recent`, `none`, `unconfirmed` (a switch failed without confirming it changed nothing: no other
+account is tried), `all-limited` (the caller's own limit card follows, led by `note` when given).
 Account names appear only in the owner's line and in `note`, which leads the owner's card.
 """
 from __future__ import annotations
@@ -54,6 +55,7 @@ OFF_WORDS = ("0", "false", "no", "off")
 
 OFF, UNSUPPORTED, UNREAD, BUSY, ALREADY = "off", "unsupported", "unread", "busy", "already"
 RECENT, NONE, ALL_LIMITED, SWITCHED = "recent", "none", "all-limited", "switched"
+UNCONFIRMED = "unconfirmed"
 SWITCH_BUSY = "busy"
 
 
@@ -203,10 +205,13 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         _keep(ws, led, now)
         refused, to = [], None
         for row in tries:
-            ok, _words = switch(ws, cdir, row["key"])
+            ok, words = switch(ws, cdir, row["key"])
             if ok is True:
                 to = row
                 break
+            if not signins.left_unchanged(ok, str(words)):
+                # The folder may be part-way: the ledger keeps the try, and the card shows what is there.
+                return {"status": UNCONFIRMED, "refused": len(refused)}
             if any(r["key"] == row["key"] and r["dead"] for r in signins.saved(ws, cdir, current)):
                 refused.append(row["label"])
         if to is None:

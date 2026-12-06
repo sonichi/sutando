@@ -85,7 +85,7 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
         env.start()
         self.addCleanup(env.stop)
-        self.refused, self.switches, self.moves, self.slow = set(), [], [], 0.0
+        self.refused, self.broken, self.switches, self.moves, self.slow = set(), set(), [], [], 0.0
         self.sign_in("A")
         clh.record_launch_account(self.ws, key("A"))
 
@@ -106,7 +106,9 @@ class Base(unittest.TestCase):
         time.sleep(self.slow)
         if k in self.refused:
             signins._mark_dead(ws, k)
-            return False, "expired"
+            return False, signins.EXPIRED.format(label="it")
+        if k in self.broken:
+            return False, "The previous sign-in could not be put back; ask me for the account card to check."
         (Path(cdir) / ".claude.json").write_text(json.dumps({"oauthAccount": signins._index(ws)[k]["account"]}))
         return True, "Switched."
 
@@ -150,6 +152,17 @@ class Policy(Base):
         self.assertEqual(self.run_limit()["to"], key("C"))
         self.assertEqual(self.switches, [key("C")])
         self.assertNotIn("no longer works", self.lines()[0], "the card already says so for that one")
+
+    def test_a_switch_that_cannot_confirm_nothing_changed_tries_no_other_account(self):
+        self.save("A", "B", "C")
+        self.broken = {key("B")}
+        self.assertEqual(self.run_limit()["status"], ls.UNCONFIRMED)
+        self.assertEqual((self.switches, self.lines(), self.moves), ([key("B")], [], []))
+        self.assertEqual(self.run_limit(now=T0 + 5)["status"], ls.RECENT, "the try stays on the ledger")
+        for ok, words, same in ((None, "Already using it", True), (False, signins.MOVED.format(label="B"), True),
+                                (False, signins.UNCHECKED.format(label="B", why="x"), True),
+                                (False, "Couldn't switch: the sign-in could not be written.", False), (True, "", False)):
+            self.assertEqual(signins.left_unchanged(ok, words), same)
 
     def test_a_switch_cut_off_part_way_is_not_made_again_inside_the_gap(self):
         self.save("A", "B")
