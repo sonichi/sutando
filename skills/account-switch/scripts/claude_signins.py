@@ -392,12 +392,14 @@ def _put_identity(cdir: Path, acct: dict) -> None:
     write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def switch(ws: Path, cdir: Path, key: str) -> tuple:
+def switch(ws: Path, cdir: Path, key: str, expect: str = "") -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
     it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
-    identity into `.claude.json`."""
+    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED)."""
     try:
         with _locked(ws):
+            if expect and current_key(cdir) != expect:
+                return False, MOVED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
             return _switch(ws, cdir, key)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."

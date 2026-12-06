@@ -85,7 +85,7 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
         env.start()
         self.addCleanup(env.stop)
-        self.moving, self.refused, self.broken, self.switches, self.moves, self.slow = {}, set(), set(), [], [], 0.0
+        self.expected, self.moving, self.refused, self.broken, self.switches, self.moves, self.slow = [], {}, set(), set(), [], [], 0.0
         self.sign_in("A")
         clh.record_launch_account(self.ws, key("A"))
 
@@ -100,7 +100,8 @@ class Base(unittest.TestCase):
                              "at": int((at or {}).get(w, T0 - 1000 - i))}
         signins._write_index(self.ws, index)
 
-    def switch(self, ws, cdir, k):
+    def switch(self, ws, cdir, k, expect=""):
+        self.expected.append(expect)
         """The card's switch, faked: a refused sign-in is marked as the real one marks it."""
         self.switches.append(k)
         time.sleep(self.slow)
@@ -136,6 +137,7 @@ class Policy(Base):
         out = self.run_limit(reset_at=T0 + 3600)
         self.assertEqual((out["status"], out["to"]), (ls.SWITCHED, key("B")))
         self.assertEqual((self.switches, self.on(), self.moves), ([key("B")], key("B"), [1]))
+        self.assertEqual(self.expected, [key("A")], "the try names the account that hit its limit")
         when = cqn.reset_from_epoch(T0 + 3600, T0)
         self.assertEqual(self.lines(), [f"[dm-only]\n{label('A')} hit its usage limit (resets {when}), "
                                         f"so I switched to {label('B')}.\n"])
@@ -178,11 +180,22 @@ class Policy(Base):
         self.assertEqual(self.switches, [key("B"), key("B")])
         self.moving, self.refused = {}, {key("B")}
 
-        def refused_while_moving(ws, cdir, k):
+        def refused_while_moving(ws, cdir, k, expect=""):
             self.sign_in("D")
-            return self.switch(ws, cdir, k)
+            return self.switch(ws, cdir, k, expect)
         out = ls.run(self.ws, self.cfg, now=T0 + 2, environ=ON, switch=refused_while_moving)
         self.assertEqual((out["status"], self.switches[2:]), (ls.MOVED, [key("B")]), "C is not tried on D's folder")
+
+    def test_the_cards_switch_leaves_a_folder_that_left_the_expected_account_under_its_own_lock(self):
+        self.save("A", "B", "D")
+        real, touched = signins.switch, []
+
+        def late(ws, cdir, k, expect=""):
+            self.sign_in("D")                      # the owner's own switch lands before the lock is taken
+            with mock.patch.object(signins, "_switch", lambda *a: touched.append(a) or (True, "Switched.")):
+                return real(ws, cdir, k, expect)
+        out = ls.run(self.ws, self.cfg, now=T0, environ=ON, switch=late, moves=lambda: self.moves.append(1))
+        self.assertEqual((out["status"], touched, self.on(), self.lines(), self.moves), (ls.MOVED, [], key("D"), [], []))
 
     def test_a_switch_cut_off_part_way_is_not_made_again_inside_the_gap(self):
         self.save("A", "B")

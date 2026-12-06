@@ -208,7 +208,7 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         for row in tries:
             if signins.current_key(cdir) != current:
                 break
-            ok, words = switch(ws, cdir, row["key"])
+            ok, words = switch(ws, cdir, row["key"], current)
             if ok is True:
                 to = row
                 break
