@@ -457,8 +457,10 @@ class ArchiveTheSentGeneration(unittest.TestCase):
         (self.tasks / f'{TID}.txt').write_text(
             f'id: {TID}\nsource: ag2space\nchannel_id: {ROOM}\nuser_id: @alice:ag2.space\n'
             'access_tier: team\ntask: Same question\n')
+        gw._mark_accepted(TID, '@owner:ag2.space')  # as the bridge does when it accepts a task
         routed = []
-        with patch.object(gw, '_route_withheld_review',
+        with patch.object(gw, '_gateway_owner', return_value='@owner:ag2.space'), \
+                patch.object(gw, '_route_withheld_review',
                           side_effect=lambda p: routed.append(json.loads(p.read_text())['withheld_body']) or True):
             self.publish()
             self.server.during = lambda: (self.live().write_text('[file: /tmp/b.txt]\nBODY-B'))
