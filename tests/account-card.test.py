@@ -2839,8 +2839,13 @@ class SelfRunClaudeRows(SelfRunBase):
 
     def test_a_refusal_that_cannot_be_noted_is_still_answered_as_expired(self):
         self.expire(self.ka)
-        with self.answer(400, {"error": "invalid_grant"}), \
-                mock.patch.object(self.sg, "_write_index", side_effect=PermissionError("ro")):
+        real = self.sg._write_index
+
+        def write(ws, accounts):
+            if any(v.get("dead") for v in accounts.values()):
+                raise PermissionError("ro")
+            real(ws, accounts)
+        with self.answer(400, {"error": "invalid_grant"}), mock.patch.object(self.sg, "_write_index", write):
             ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
         self.assertEqual((ok, "saved sign-in has expired" in words), (False, True))
         self.assertFalse(self.sg.saved(self.ws, self.cdir)[0]["dead"])     # offered as before; refused again
