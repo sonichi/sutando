@@ -205,6 +205,11 @@ def saved(ws: Path, cdir: Optional[Path], current: Optional[str] = None) -> list
                    for k, v in _index(ws).items()), key=lambda s: s["label"])
 
 
+def used_at(ws: Path) -> dict:
+    """{key: when its sign-in was last saved or switched to (epoch seconds, 0 when not kept)}; no Keychain read."""
+    return {k: v["at"] if isinstance(v.get("at"), int) else 0 for k, v in _index(ws).items()}
+
+
 def blocked(cdir: Path) -> bool:
     """A plain-text sign-in file in the folder: sessions read it, not the Keychain, so a switch would not move them."""
     return os.path.lexists(cdir / CREDENTIALS_FILE)

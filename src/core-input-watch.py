@@ -1331,14 +1331,14 @@ def limit_reset(text, now=None):
 _MENU_RESUME = re.compile(r"\bcontinue automatically at\b", re.I)
 
 
-def quota_step(quota, limited, text, now=None):
+def quota_step(quota, limited, text, now=None, note=""):
     """The core's quota notice (core_quota_notice): the account card once per limit, cleared once the
     pane shows the core idle or working again. Never fatal to the monitor."""
     if quota is None:
         return ""
     try:
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
-                         credits=core_quota_notice.credits_offered(text, quota.workspace)) \
+                         credits=core_quota_notice.credits_offered(text, quota.workspace), note=note) \
             if limited else quota.cleared()
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
@@ -1380,7 +1380,7 @@ def card_replaces_notice(quota, kind, prompt, now=None):
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
                      seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
-                     account_cmd=None):
+                     account_cmd=None, auto=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
@@ -1389,7 +1389,9 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
     given, sends the account card for a usage limit in place of the paused notice; a card that cannot
     be posted leaves the notice to tell it. A held worker seat whose folder is signed in to another
     account than the one it runs on is restarted with the `account_cmd` argv its pool injected
-    (core_limit_hold.restart_seat_on_account_change). Returns the reply ids acted on."""
+    (core_limit_hold.restart_seat_on_account_change). With `auto` (core_quota_notice.AutoSwitch), a
+    usage limit is first offered to the account command's own switch: while that deals with it, nothing
+    is held or carded. Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1402,10 +1404,15 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
             print("limit hold lifted: the core is signed in to another account", file=_sys.stderr, flush=True)
         state, kind, prompt = settled
         if state == "blocked-human" and is_usage_limit(kind, prompt):
-            carded = False
+            carded, note = False, ""
             limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
-            if not seat and quota is not None and (limit is None or limit.kind == "usage-limit"):
-                quota_step(quota, True, prompt, now)
+            usage = limit is None or limit.kind == "usage-limit"
+            if auto is not None and usage:
+                held, note = auto.step(*limit_reset(prompt, now), now=now)
+                if held:
+                    return []
+            if not seat and quota is not None and usage:
+                quota_step(quota, True, prompt, now, note=note)
                 carded = card_replaces_notice(quota, kind, prompt, now)
                 if not carded:
                     quota.yield_to_notice()
@@ -1422,6 +1429,8 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 and not is_signed_out(seen_state, seen_kind) \
                 and ((_is_idle_ready(pane, runtime) and refused_turn(pane) is None) or cli_wedge.frame_working(pane)):
             core_limit_hold.release_pane_hold(workspace, now, seat=seat)
+            if auto is not None:
+                auto.clear()
             if not seat:
                 quota_step(quota, False, "", now)
     except Exception as exc:  # noqa: BLE001 — never let the hold take down the monitor
@@ -1540,6 +1549,12 @@ def main():
             workspace, "Claude Code",
             core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
             runtime="claude")
+    auto_account = None
+    if a.quota_card_script and os.path.isfile(a.quota_card_script):
+        auto_account = core_quota_notice.AutoSwitch(core_quota_notice.auto_asker(
+            [_sys.executable, a.quota_card_script], workspace, a.session if a.seat else "",
+            lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
+            lambda *parts: print(*parts, file=_sys.stderr, flush=True))
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1610,7 +1625,8 @@ def main():
                              pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
                              card_surface=a.chat_escalation, quota=quota,
-                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None)
+                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None,
+                             auto=auto_account)
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
@@ -1685,7 +1701,10 @@ def main():
                             socket=a.socket, seat=a.seat or None,
                             retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None)
             verdict, idle_ticks = card_step(bool(pane and pane.strip()), state, idle_ticks, a.stable, settling)
-            if verdict == "escalate" and not a.seat and (
+            if verdict == "escalate" and auto_account is not None and auto_account.held() \
+                    and is_usage_limit(kind, prompt):
+                pass  # the account was switched for this limit: no card while the session moves
+            elif verdict == "escalate" and not a.seat and (
                     card_replaces_notice(quota, kind, prompt)
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):

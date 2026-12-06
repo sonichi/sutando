@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""A usage limit moves the core's shared sign-in to the next saved account by itself, once.
+
+- The policy (skills/account-switch/scripts/limit_switch.py `run`) against a temporary workspace and
+  Claude folder: made-up accounts, the saved-sign-in index written by the skill's own writer, and a
+  fake of the card's switch (no Keychain, no token service). core_limit_hold is the real one.
+- The card's `auto-switch` command (account_card.py), with that switch faked: it starts the pool's own
+  worker move, and reads a tap's own refusals.
+- The core's monitor (src/core-input-watch.py, one real tick at a time): one switch, one "continue",
+  one line to the owner and no card; with nothing to switch to, or the setting off, today's card.
+
+Run: python3 tests/account-auto-switch-on-limit.test.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPTS = REPO / "skills" / "account-switch" / "scripts"
+for _p in (str(REPO / "src"), str(SCRIPTS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import claude_signins as signins  # noqa: E402
+import core_limit_hold as clh  # noqa: E402
+
+import core_quota_notice as cqn  # noqa: E402
+import limit_switch as ls  # noqa: E402
+
+from delivery import pane_gate  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("ciw_account_auto_switch", str(REPO / "src" / "core-input-watch.py"))
+M = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(M)
+
+T0 = 1_800_000_000.0
+ON = {ls.SETTING: "on", ls.GAP: "10"}
+SEAT = "sutando-worker-0a1b2c3d"
+SESSION = "sutando-core"
+RULE = "─" * 40 + "\n"
+FOOTER = "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
+DONE = "● Sent a cross-session message.\n✻ Worked for 27s · done 6:54 PM\n"
+BANNER = ("❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
+          f"{RULE}❯ \n{RULE}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n{FOOTER}")
+IDLE = f"{DONE}{RULE}❯ \n{RULE}{FOOTER}"
+
+
+def account(which: str) -> dict:
+    return {"accountUuid": f"uuid-{which}", "emailAddress": f"{which.lower()}@example.test",
+            "organizationUuid": f"org-{which}", "organizationName": f"Org {which}"}
+
+
+def key(which: str) -> str:
+    return signins.account_digest(account(which))
+
+
+def label(which: str) -> str:
+    return signins.label_of(account(which))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name) / "ws"
+        for d in ("state", "tasks", "results"):
+            (self.ws / d).mkdir(parents=True)
+        self.cfg = Path(td.name) / "claude"
+        self.cfg.mkdir()
+        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.refused, self.switches, self.moves, self.slow = set(), [], [], 0.0
+        self.sign_in("A")
+        clh.record_launch_account(self.ws, key("A"))
+
+    def sign_in(self, which):
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": account(which)}))
+
+    def save(self, *which, at=None):
+        """Saved sign-ins, each used a second before the one listed before it unless `at` says when."""
+        index = dict(signins._index(self.ws))
+        for i, w in enumerate(which):
+            index[key(w)] = {"label": label(w), "account": account(w), "fps": [],
+                             "at": int((at or {}).get(w, T0 - 1000 - i))}
+        signins._write_index(self.ws, index)
+
+    def switch(self, ws, cdir, k):
+        """The card's switch, faked: a refused sign-in is marked as the real one marks it."""
+        self.switches.append(k)
+        time.sleep(self.slow)
+        if k in self.refused:
+            signins._mark_dead(ws, k)
+            return False, "expired"
+        (Path(cdir) / ".claude.json").write_text(json.dumps({"oauthAccount": signins._index(ws)[k]["account"]}))
+        return True, "Switched."
+
+    def run_limit(self, now=T0, seat=None, env=ON, reset_at=None, refusal=lambda: ""):
+        return ls.run(self.ws, self.cfg, seat=seat, reset_at=reset_at, now=now, environ=env, refusal=refusal,
+                      switch=self.switch, moves=lambda: self.moves.append(1))
+
+    def moved_to(self, which, now=T0):
+        """The core's session is on `which` now (it was launched again there)."""
+        clh.record_launch_account(self.ws, key(which), now)
+
+    def lines(self):
+        return [p.read_text() for p in sorted((self.ws / "results").glob("proactive-account-auto-switch-*.txt"))]
+
+    def on(self):
+        return signins.current_key(self.cfg)
+
+
+class Policy(Base):
+    def test_a_limit_with_another_account_saved_switches_once_and_tells_the_owner_one_line(self):
+        self.save("A", "B")
+        out = self.run_limit(reset_at=T0 + 3600)
+        self.assertEqual((out["status"], out["to"]), (ls.SWITCHED, key("B")))
+        self.assertEqual((self.switches, self.on(), self.moves), ([key("B")], key("B"), [1]))
+        when = cqn.reset_from_epoch(T0 + 3600, T0)
+        self.assertEqual(self.lines(), [f"[dm-only]\n{label('A')} hit its usage limit (resets {when}), "
+                                        f"so I switched to {label('B')}.\n"])
+
+    def test_a_saved_sign_in_the_token_service_refuses_is_skipped_and_named(self):
+        self.save("A", "B", "C")           # B used most recently, so it is tried first
+        self.refused = {key("B")}
+        out = self.run_limit()
+        self.assertEqual((out["status"], out["to"], out["refused"]), (ls.SWITCHED, key("C"), 1))
+        self.assertEqual(self.switches, [key("B"), key("C")])
+        self.assertTrue(self.lines()[0].endswith(
+            f"so I switched to {label('C')}. {label('B')}'s saved sign-in no longer works; sign in again to use it.\n"))
+
+    def test_an_account_known_to_need_a_new_sign_in_is_never_tried(self):
+        self.save("A", "B", "C")
+        signins._mark_dead(self.ws, key("B"))
+        self.assertEqual(self.run_limit()["to"], key("C"))
+        self.assertEqual(self.switches, [key("C")])
+        self.assertNotIn("no longer works", self.lines()[0], "the card already says so for that one")
+
+    def test_a_switch_cut_off_part_way_is_not_made_again_inside_the_gap(self):
+        self.save("A", "B")
+        with self.assertRaises(RuntimeError):
+            ls.run(self.ws, self.cfg, now=T0, environ=ON, switch=mock.Mock(side_effect=RuntimeError("cut off")))
+        self.assertEqual(self.run_limit(now=T0 + 5)["status"], ls.RECENT)
+        self.assertEqual(self.switches, [])
+
+    def test_nothing_usable_switches_nothing_and_says_nothing(self):
+        self.save("A")
+        self.assertEqual(self.run_limit(), {"status": ls.NONE})
+        self.save("B")
+        self.refused = {key("B")}
+        self.assertEqual(self.run_limit(now=T0 + 1)["status"], ls.NONE)
+        self.assertEqual((self.on(), self.lines(), self.moves), (key("A"), [], []))
+        self.refused = set()
+        signins._write_index(self.ws, {k: {**v, "dead": False} for k, v in signins._index(self.ws).items()})
+        self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED, "a try that changed nothing spends no gap")
+
+    def test_every_other_account_at_its_limit_names_the_earliest_reset(self):
+        self.save("A", "B", "C")
+        ls._keep(self.ws, {"limited": {key("B"): T0 + 7200, key("C"): T0 + 1800}, "last": {}}, T0)
+        out = self.run_limit()
+        self.assertEqual(out["status"], ls.ALL_LIMITED)
+        self.assertEqual(out["note"], f"The other saved accounts are at their usage limit too; the earliest, "
+                                      f"{label('C')}, resets {cqn.reset_from_epoch(T0 + 1800, T0)}.")
+        self.assertEqual((self.switches, self.lines()), ([], []))
+
+    def test_the_setting_off_does_nothing(self):
+        self.save("A", "B")
+        for off in ("off", "0", "false", "no", "OFF"):
+            self.assertEqual(self.run_limit(env={ls.SETTING: off}), {"status": ls.OFF})
+        self.assertEqual((self.switches, ls.limited(self.ws, T0)), ([], {}))
+
+    def test_the_setting_is_on_by_default_and_declared_in_the_manifest(self):
+        cfg = json.loads(ls.MANIFEST.read_text())["config"]
+        self.assertEqual((cfg[ls.SETTING], cfg[ls.GAP], cfg[ls.ORDER]), ("on", "10", ""))
+        self.assertEqual(ls.settings({}), {"on": True, "gap_s": 600.0, "order": []})
+        self.assertEqual(ls.settings({ls.GAP: "not a number"})["gap_s"], 600.0)
+
+    def test_a_second_limit_inside_the_gap_switches_nothing_and_after_it_does(self):
+        self.save("A", "B", "C")
+        self.run_limit()
+        self.moved_to("B")
+        self.assertEqual(self.run_limit(now=T0 + 300)["status"], ls.RECENT)
+        self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
+        self.assertIn(key("B"), ls.limited(self.ws, T0 + 300))
+        self.assertEqual(self.run_limit(now=T0 + 601)["to"], key("C"))
+
+    def test_the_account_that_hit_its_limit_is_not_picked_before_its_reset(self):
+        self.save("A", "B")
+        self.run_limit(reset_at=T0 + 5 * 3600)
+        self.moved_to("B")
+        out = self.run_limit(now=T0 + 3600, reset_at=T0 + 6 * 3600)
+        self.assertEqual(out["status"], ls.ALL_LIMITED)
+        self.assertIn(label("A"), out["note"])
+        self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
+
+    def test_a_reset_of_the_first_account_switches_nothing_back(self):
+        self.save("A", "B")
+        self.run_limit(reset_at=T0 + 3600)
+        self.moved_to("B")
+        self.assertEqual(ls.limited(self.ws, T0 + 3601), {}, "A's limit is over")
+        self.assertEqual((self.switches, self.on()), ([key("B")], key("B")), "and the folder stays on B")
+        self.assertEqual(self.run_limit(now=T0 + 7200)["to"], key("A"), "only B's own limit moves it again")
+
+    def test_a_limit_shown_by_a_session_not_yet_on_the_folders_account_is_the_one_already_left(self):
+        self.save("A", "B", "C")
+        self.run_limit()
+        out = self.run_limit(now=T0 + 3600)        # the core still shows A's limit an hour later
+        self.assertEqual((out["status"], out["from"], out["to"]), (ls.ALREADY, key("A"), key("B")))
+        self.assertEqual((self.switches, len(self.lines())), ([key("B")], 1))
+        self.assertNotIn(key("B"), ls.limited(self.ws, T0 + 3600), "B is not blamed for A's limit")
+
+    def test_two_sessions_reporting_one_limit_make_exactly_one_switch(self):
+        self.save("A", "B", "C")
+        clh.record_launch_account(self.ws, key("A"), seat=SEAT, config_dir=str(self.cfg))
+        self.slow, out = 0.2, {}
+        threads = [threading.Thread(target=lambda s=s: out.__setitem__(s, self.run_limit(seat=s)))
+                   for s in (None, SEAT)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(o["status"] for o in out.values()), [ls.ALREADY, ls.SWITCHED])
+        self.assertEqual((self.switches, len(self.lines()), self.moves), ([key("B")], 1, [1]))
+
+    def test_a_worker_on_a_folder_of_its_own_switches_nothing(self):
+        self.save("A", "B")
+        own = self.cfg.parent / "own"
+        own.mkdir()
+        clh.record_launch_account(self.ws, key("A"), seat=SEAT, config_dir=str(own))
+        self.assertEqual(self.run_limit(seat=SEAT)["status"], ls.UNSUPPORTED)
+        self.assertEqual(self.switches, [])
+
+    def test_a_session_whose_account_is_not_on_record_switches_nothing(self):
+        self.save("A", "B")
+        (self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).unlink()
+        self.assertEqual(self.run_limit(), {"status": ls.UNREAD})
+
+    def test_a_switch_from_the_card_under_way_stops_the_automatic_one(self):
+        self.save("A", "B")
+        self.assertEqual(self.run_limit(refusal=lambda: ls.SWITCH_BUSY)["status"], ls.BUSY)
+        self.assertEqual(self.run_limit(refusal=lambda: "api-key")["status"], ls.UNSUPPORTED)
+        self.assertEqual(self.switches, [])
+
+    def test_an_open_continue_from_an_earlier_switch_stops_it_until_it_closes(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 60)
+        self.sign_in("B")                              # the owner's own switch, a minute ago
+        self.moved_to("B", T0 - 30)
+        claim = clh.claim_account_continue(self.ws, T0 - 20, stopped_line=True)
+        self.assertTrue(claim)
+        clh.settle_account_continue(self.ws, claim, "unknown", T0 - 20)
+        out = self.run_limit()
+        self.assertEqual((out["status"], out["why"], self.switches), (ls.BUSY, "continue-open", []))
+        self.assertEqual(clh.confirm_account_continue(self.ws, True, T0 + 1), "resumed")
+        self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED)
+
+    def test_the_order_is_most_recently_used_unless_the_owner_set_one(self):
+        self.save("A", "B", "C", "D", at={"B": T0 - 300, "C": T0 - 100, "D": T0 - 200})
+        rows = signins.saved(self.ws, self.cfg, key("A"))
+        tried = lambda order: [r["label"] for r in ls.candidates(rows, {}, signins.used_at(self.ws), order)]  # noqa: E731
+        self.assertEqual(tried([]), [label("C"), label("D"), label("B")])
+        self.assertEqual(tried(["d@example.test", "b@"]), [label("D"), label("B"), label("C")])
+        self.assertEqual(self.run_limit(env={**ON, ls.ORDER: "B@example.test"})["to"], key("B"))
+
+
+class Command(Base):
+    """account_card.py's `auto-switch`: the tap's own switch and worker move, and its refusals."""
+
+    def setUp(self):
+        super().setUp()
+        import account_card
+        import skill_config
+        self.card = account_card
+        self.started = []
+        for target, name, value in ((account_card, "claude_core_dir", lambda: self.cfg),
+                                    (account_card, "runtime", lambda: "claude"),
+                                    (account_card, "_emit", lambda payload, code=0: self.out.append(payload) or code),
+                                    (signins, "switch", self.switch),
+                                    (skill_config, "dotenv_value", lambda *a, **k: "")):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.out = []
+
+    def popen(self, argv, **kw):
+        self.started.append(argv)
+        return mock.Mock(pid=4242)
+
+    def test_the_command_switches_through_the_cards_switch_and_starts_the_pools_worker_move(self):
+        self.save("A", "B")
+        with mock.patch.dict(os.environ, ON):
+            code = self.card.main(["--workspace", str(self.ws), "auto-switch", "--reset", "5:50 PM"],
+                                  popen=self.popen, clock=lambda: T0)
+        self.assertEqual((code, self.out[0]["status"], self.switches), (0, ls.SWITCHED, [key("B")]))
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(self.started[0][1:], [str(self.card.MOVE_SCRIPT), "--workspace", str(self.ws), "--repo",
+                                              str(REPO), "follow"])
+        self.assertIn("(resets 5:50 PM)", self.lines()[0])
+
+    def test_a_tap_that_would_not_switch_in_place_is_the_automatic_switchs_refusal_too(self):
+        self.assertEqual(self.card.tap_refusal(self.ws, self.cfg, T0), "")
+        with signins._locked(self.ws):
+            self.assertEqual(self.card.tap_refusal(self.ws, self.cfg, T0), ls.SWITCH_BUSY)
+        self.assertEqual(self.card.tap_refusal(self.ws, None, T0), "not-self-run")
+        (self.cfg / signins.CREDENTIALS_FILE).write_text("")
+        self.assertEqual(self.card.tap_refusal(self.ws, self.cfg, T0), "restarts")
+
+
+class Episode(unittest.TestCase):
+    """core_quota_notice.AutoSwitch: one ask per limit episode, and how long its card waits."""
+
+    def auto(self, answers):
+        self.asked = []
+
+        def ask(reset="", reset_at=None):
+            self.asked.append((reset, reset_at))
+            return answers.pop(0)
+        return cqn.AutoSwitch(ask, log=lambda *a: None)
+
+    def test_a_switch_holds_the_card_for_the_settle_time_only_and_is_asked_once(self):
+        a = self.auto([{"status": "switched"}])
+        self.assertEqual(a.step("3pm", T0 + 9, now=T0), (True, ""))
+        self.assertEqual(a.step(now=T0 + cqn.AUTO_SETTLE_S - 1), (True, ""))
+        self.assertEqual(a.step(now=T0 + cqn.AUTO_SETTLE_S), (False, ""), "still at its limit: the card follows")
+        self.assertEqual(self.asked, [("3pm", T0 + 9)])
+
+    def test_a_refusal_holds_nothing_and_its_note_leads_the_card(self):
+        for status in ("off", "none", "recent", "unsupported", "unread", "all-limited", ""):
+            a = self.auto([{"status": status, "note": "N"}])
+            self.assertEqual(a.step(now=T0), (False, "N"))
+            self.assertEqual(a.step(now=T0 + 60), (False, "N"))
+            self.assertEqual(len(self.asked), 1)
+
+    def test_busy_is_asked_again_after_a_wait_and_carded_once_the_settle_time_is_up(self):
+        a = self.auto([{"status": "busy"}, {"status": "busy"}, {"status": "switched"}])
+        self.assertEqual(a.step(now=T0)[0], True)
+        self.assertEqual(a.step(now=T0 + cqn.AUTO_RETRY_S - 1)[0], True)
+        self.assertEqual(len(self.asked), 1)
+        a.step(now=T0 + cqn.AUTO_RETRY_S)
+        self.assertEqual(a.step(now=T0 + 2 * cqn.AUTO_RETRY_S)[0], True)
+        self.assertEqual(len(self.asked), 3)
+        b = self.auto([{"status": "busy"}])
+        b.step(now=T0)
+        self.assertEqual(b.step(now=T0 + cqn.AUTO_SETTLE_S)[0], False)
+
+    def test_an_ask_that_fails_is_a_refusal_and_a_cleared_episode_asks_again(self):
+        a = cqn.AutoSwitch(lambda *x: 1 / 0, log=lambda *x: None)
+        self.assertEqual(a.step(now=T0), (False, ""))
+        b = self.auto([{"status": "switched"}, {"status": "none"}])
+        b.step(now=T0)
+        b.clear()
+        self.assertEqual(b.step(now=T0 + 1), (False, ""))
+
+    def test_the_injected_command_is_asked_with_the_seat_and_the_reset(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout='{"status": "switched"}\n', returncode=0)
+        ask = cqn.auto_asker(["py", "card.py"], "/ws", SEAT, log=lambda *a: None, run=run)
+        self.assertEqual(ask("3:00 PM", 12.0), {"status": "switched"})
+        self.assertEqual(calls, [["py", "card.py", "--workspace", "/ws", "auto-switch", "--seat", SEAT,
+                                  "--reset", "3:00 PM", "--reset-at", "12.0"]])
+        hung = cqn.auto_asker(["x"], "/ws", log=lambda *a: None,
+                              run=mock.Mock(side_effect=subprocess.TimeoutExpired("x", 1)))
+        self.assertEqual(hung(), {})
+
+
+class _RH:
+    TMUX_SOCKET = SESSION = None
+
+    def derive(self):
+        return {"health": "idle", "signals": {"process": True}}
+
+
+class Monitor(Base):
+    """The core's own monitor, one real tick at a time; only the pane, the key sender, the card sender
+    and the account command (run in process on the fakes above) are stood in for."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = str(self.ws / "state" / "core-supervisor.json")
+        self.typed, self.cards, self.asks, self.env = [], [], [], ON
+        real = subprocess.Popen
+        p = mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: None if "relaunch" in cmd else real(cmd, **kw))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def deliver(self, line, session, runtime, **kw):
+        stopped = pane_gate.limit_holds(self.pane, pane_gate.CLAUDE) or pane_gate.stopped_by_sign_in(self.pane, pane_gate.CLAUDE)
+        code = 0 if stopped else 8
+        if code == 0:
+            self.typed.append(line)
+        return pane_gate.Outcome(pane_gate.EXIT_STATUS.get(code, "failed"), code, "")
+
+    def asker(self, argv, workspace, seat="", log=print, run=None):
+        def ask(reset="", reset_at=None):
+            self.asks.append(reset)
+            return ls.run(self.ws, self.cfg, seat=seat or None, reset_at=reset_at, reset=reset, environ=self.env,
+                          switch=self.switch, moves=lambda: self.moves.append(1))
+        return ask
+
+    def sender(self, argv, workspace, log=print, run=None):
+        def send(text, signed_out=False):
+            self.cards.append(text)
+            return True
+        return send
+
+    def tick(self, pane, extra=("--no-chat-escalation",)):
+        self.pane = pane
+        argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", SESSION, "--out", self.out,
+                "--once", "--stable", "1", *extra]
+        with mock.patch.object(M, "capture_styled", lambda s, sess: pane), \
+                mock.patch.object(M, "_load_runtime_health", lambda: _RH()), \
+                mock.patch.object(M, "gateway_alive", lambda *a: True), \
+                mock.patch.object(M, "_ensure_tmux_on_path", lambda: None), \
+                mock.patch.object(M, "session_runtime", lambda *a: "claude"), \
+                mock.patch.object(M, "send_keys", lambda *a: False), \
+                mock.patch.object(M, "_pg_deliver", side_effect=self.deliver), \
+                mock.patch.object(M.core_quota_notice, "auto_asker", self.asker), \
+                mock.patch.object(M.core_quota_notice, "card_sender", self.sender), \
+                mock.patch.object(sys, "argv", argv):
+            M.main()
+
+    def test_a_limit_is_one_switch_one_continue_one_line_and_no_card(self):
+        self.save("A", "B", "C")
+        for _ in range(4):
+            self.tick(BANNER)
+        self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
+        self.assertEqual(self.typed, ["continue"])
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn(f"so I switched to {label('B')}.", self.lines()[0])
+        self.assertEqual((self.cards, self.moves), ([], [1]))
+        self.assertIsNone(clh.active_hold(self.ws), "nothing is paused for a limit that was switched away from")
+
+    def test_with_chat_escalation_the_monitors_own_limit_card_is_not_raised_either(self):
+        self.save("A", "B")
+        for _ in range(3):
+            self.tick(BANNER, extra=())
+        cards = [r for r in M._hitl_manager(self.out).active() if (r.subject or {}).get("session") == SESSION]
+        self.assertEqual((cards, self.cards, self.switches), ([], [], [key("B")]))
+
+    def test_the_episode_ends_once_the_pane_works_again(self):
+        auto = cqn.AutoSwitch(lambda *a: {"status": "switched"}, log=lambda *a: None)
+        settled = ("blocked-human", "usage-limit", BANNER)
+        M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", auto=auto)
+        self.assertTrue(auto.held())
+        M.limit_reply_step(self.ws, ("idle-ready", None, None), ("idle-ready", None, None), IDLE, "claude", auto=auto)
+        self.assertEqual((auto.memo, auto.held()), ({}, False))
+
+    def test_with_no_other_account_the_card_is_todays_word_for_word(self):
+        self.save("A")
+        self.tick(BANNER)
+        self.tick(BANNER)
+        self.env = {ls.SETTING: "off"}
+        (self.ws / "state" / "core-quota-card.json").unlink()
+        self.tick(BANNER)
+        self.assertEqual(len(self.cards), 2)
+        self.assertEqual(self.cards[0], self.cards[1], "nothing usable reads exactly as the setting off does")
+        self.assertRegex(self.cards[0], r"^Claude Code has reached its usage limit \(resets [^)]+\), so I can't "
+                                        r"answer until then\. Switch to another account to go on now\.$")
+        self.assertEqual((self.switches, self.typed, self.lines()), ([], [], []))
+
+    def test_the_setting_off_sends_the_card_and_switches_nothing(self):
+        self.save("A", "B")
+        self.env = {ls.SETTING: "off"}
+        self.tick(BANNER)
+        self.assertEqual((len(self.cards), self.switches, self.on(), self.lines()), (1, [], key("A"), []))
+
+    def test_every_account_limited_sends_the_card_with_the_earliest_reset(self):
+        self.save("A", "B")
+        ls._keep(self.ws, {"limited": {key("B"): time.time() + 7200}, "last": {}}, time.time())
+        self.tick(BANNER)
+        self.assertEqual((len(self.cards), self.switches), (1, []))
+        self.assertIn(f"The other saved accounts are at their usage limit too; the earliest, {label('B')}, resets ",
+                      self.cards[0])
+
+    def test_a_pane_that_shows_no_limit_asks_for_nothing(self):
+        self.save("A", "B")
+        self.tick(IDLE)
+        self.assertEqual((self.asks, self.switches), ([], []))
+
+    def test_a_passive_monitor_asks_for_nothing(self):
+        self.save("A", "B")
+        self.tick(BANNER, extra=("--no-chat-escalation", "--no-auto-answer"))
+        self.assertEqual((self.asks, self.switches), ([], []))
+
+    def test_a_card_held_for_a_switch_follows_once_the_settle_time_is_up(self):
+        settled = ("blocked-human", "usage-limit", BANNER)
+        auto = cqn.AutoSwitch(lambda *a: {"status": "switched"}, log=lambda *a: None)
+        quota = cqn.QuotaNotice(self.ws, "Claude Code", self.sender(None, None), log=lambda *a: None, runtime="claude")
+        step = lambda at: M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", now=at, quota=quota, auto=auto)  # noqa: E731
+        now = time.time()
+        step(now)
+        step(now + cqn.AUTO_SETTLE_S - 1)
+        self.assertEqual((self.cards, clh.active_hold(self.ws, now)), ([], None))
+        step(now + cqn.AUTO_SETTLE_S)
+        self.assertEqual(len(self.cards), 1)
+
+    def test_a_worker_seat_reports_its_limit_and_is_not_paused_while_the_switch_settles(self):
+        settled = ("blocked-human", "usage-limit", BANNER)
+        asked = []
+        auto = cqn.AutoSwitch(lambda *a: asked.append(a) or {"status": "already"}, log=lambda *a: None)
+        now = time.time()
+        M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", now=now, seat=SEAT, label="worker One",
+                           retry_cmd=["true"], auto=auto)
+        self.assertEqual((len(asked), clh.active_hold(self.ws, now, SEAT)), (1, None))
+        M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", now=now + cqn.AUTO_SETTLE_S, seat=SEAT,
+                           label="worker One", retry_cmd=["true"], auto=auto)
+        self.assertIsNotNone(clh.active_hold(self.ws, now + cqn.AUTO_SETTLE_S, SEAT), "then paused as before")
+
+
+if __name__ == "__main__":
+    unittest.main()

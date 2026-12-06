@@ -1860,6 +1860,30 @@ def start_moves(ws: Path, popen=subprocess.Popen) -> Optional[int]:
     return int(proc.pid)
 
 
+def tap_refusal(ws: Path, cdir: Optional[Path], now: float) -> str:
+    """Why a "Use" tap would not switch this core in place now: '' when it would, limit_switch.SWITCH_BUSY
+    while a switch is under way, else the reason (a core the desktop switches, an API key in use, a
+    stored sign-in file, a pool that restarts workers)."""
+    import limit_switch
+    if cdir is None or core_consumer(cdir):
+        return "not-self-run"
+    if api_keys.in_use(cdir) or api_keys.foreign(cdir):
+        return "api-key"
+    if signins.blocked(cdir) or not pool_adopts():
+        return "restarts"
+    return limit_switch.SWITCH_BUSY if running(ws, now) or executing(ws) or signins.busy(ws) else ""
+
+
+def cmd_auto_switch(ws: Path, args, *, popen=subprocess.Popen, clock=time.time) -> int:
+    """A session's usage limit, from its monitor: the next saved account through the tap's own switch
+    and worker move, when the owner's setting allows (limit_switch.run). One JSON line."""
+    import limit_switch
+    cdir = claude_core_dir() if runtime() == "claude" else None
+    return _emit(limit_switch.run(ws, cdir, seat=args.seat or None, reset_at=args.reset_at, reset=args.reset,
+                                  now=clock(), refusal=lambda: tap_refusal(ws, cdir, clock()),
+                                  moves=lambda: start_moves(ws, popen)))
+
+
 def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time,
                    popen=subprocess.Popen) -> int:
     cdir = claude_core_dir()
@@ -2166,6 +2190,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     aw.add_argument("--nonce", required=True)
     aw.add_argument("--event", required=True)
     sub.add_parser("status")
+    au = sub.add_parser("auto-switch", help="a session's usage limit: switch to the next saved account, if set to")
+    au.add_argument("--seat", default="", help="the worker session that shows the limit (default: the core)")
+    au.add_argument("--reset-at", type=float, default=None)
+    au.add_argument("--reset", default="")
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)
@@ -2188,6 +2216,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         if not re.fullmatch(r"[0-9a-f]{16}", args.nonce):
             return _emit({"status": "refused", "why": "that is not a sign-in this card started"}, 2)
         return cmd_add_watch(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
+    if args.cmd == "auto-switch":
+        return cmd_auto_switch(ws, args, popen=popen, clock=clock)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = store_dir() if rt == "codex" else None
