@@ -25,6 +25,7 @@
         {"pattern": "^replace-[0-9a-f]{16}$"},
         {"pattern": "^(code|cancel)\\.[0-9a-f]{16}$"},
         {"pattern": "^apikey-(save|cancel)\\.[0-9a-f]{16}$"},
+        {"pattern": "^switch-(ask|confirm|cancel)\\.[0-9a-f]{16}$"},
         {"pattern": "^all-[A-Za-z0-9._@!$=+-]{1,196}$"}
       ]
     },

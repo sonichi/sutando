@@ -74,9 +74,17 @@ class Worker(unittest.TestCase):
         self.assertEqual(argv[argv.index("post") + 1:], ["--room", WDM, "--reply-to", "$evt"])
         self.assertTrue((self.results / "task-abc.txt").read_text().startswith("[no-send]"))
 
+    def test_account_in_a_workers_dm_posts_its_own_account_card_and_answers(self):
+        self.assertEqual(self.run_with(task("/account")), sci.ANSWERED)
+        argv, = self.calls
+        self.assertTrue(argv[1].endswith("skills/account-switch/scripts/account_card.py"))
+        self.assertEqual(argv[argv.index("post") + 1:], ["--room", WDM, "--reply-to", "$evt"])
+        self.assertTrue((self.results / "task-abc.txt").read_text().startswith("[no-send]"))
+        self.assertIn("skills/account-switch/scripts/account_card.py reply", sci.WORKER_TAP_HANDLERS)
+
     def test_everything_else_stays_with_the_worker(self):
-        for text in (task("switch account"), task("switch core"), task("/model", room=CDM),
-                     task("/model", kind="room"), task("what is the weather")):
+        for text in (task("switch core"), task("/model", room=CDM), task("/account", room=CDM),
+                     task("/model", kind="room"), task("/account", kind="room"), task("what is the weather")):
             self.calls.clear()
             with self.subTest(text=text.splitlines()[4]):
                 self.assertEqual(self.run_with(text), "")
@@ -105,8 +113,9 @@ class Worker(unittest.TestCase):
             self.assertEqual(got, sci.ANSWERED)
             self.assertTrue(ran[0][1].endswith("skills/model-switch/scripts/model_card.py"))
             self.assertIn("reply", ran[0])
+        # The account handler runs here only for a card posted on a worker's own lane: never the core's card.
         other = agent_card.Click(agent_card.COMMAND, agent_card.Reply("account", "core", "b", False),
-                                 handler="skills/account-switch/scripts/account_card.py reply")
+                                 handler="skills/account-switch/scripts/account_card.py reply", lane="s_core")
         self.file = self.ws / "task-other.txt"
         with mock.patch.object(agent_card, "click_tagged", lambda h: True), \
                 mock.patch.object(agent_card, "click_verdict", lambda *a, **k: other):

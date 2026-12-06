@@ -338,7 +338,8 @@ def core_waits(workspace: Path, now=time.time) -> bool:
 # to the runtime card's). Any other card's tap waits for the core.
 TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
 # A worker's own model card: its tap runs here whatever the worker is doing.
-WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",)
+WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",
+                       "skills/account-switch/scripts/account_card.py reply")
 TAP_TIMEOUT_S = 120
 
 
@@ -388,8 +389,9 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
     verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
                                        platform_taps=agent_card.declared_platform_taps(workspace))
     handlers = WORKER_TAP_HANDLERS if worker else TAP_HANDLERS
-    if worker and (verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers):
-        return ""       # anything else, a forged click included, is the worker's own to answer
+    if worker and (verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers
+                   or not _worker_lane(workspace, verdict.lane)):
+        return ""       # anything else, a forged click or a card posted on another lane included, is the worker's
     if verdict.verdict == agent_card.FORGED:
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
         return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD
@@ -580,6 +582,12 @@ def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, 
     return ANSWERED
 
 
+def _worker_lane(workspace: Path, lane: str) -> bool:
+    """Whether `lane` is the connection of one of the pool's workers: the lane its own cards are posted on."""
+    import connections
+    return bool(lane) and any(r.get("worker") and r.get("instance") == lane for r in connections.read_rows(workspace))
+
+
 def worker_dm(workspace: Path, room: str) -> bool:
     """Whether `room` is the owner's checked DM with one of the pool's workers."""
     import connections
@@ -597,7 +605,7 @@ def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo:
         if tapped:
             return tapped
         req = request(text, workspace)
-        if req is None or req.get("kinds") != ["model"] or in_room(text, workspace) \
+        if req is None or req.get("kinds") not in (["model"], ["account"]) or in_room(text, workspace) \
                 or not worker_dm(workspace, req["room"]):
             return ""
     except Exception as exc:  # noqa: BLE001 - never stand between a task and the worker
@@ -610,11 +618,12 @@ def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo:
     if hold is None or hold:
         return hold or ""
     if not post(req, workspace, repo, run):
-        log(f"{name}: the worker's model card was not posted; the worker takes it")
+        log(f"{name}: the worker's card was not posted; the worker takes it")
         return ""
-    if not answer(results_dir, name, "model"):
-        log(f"{name}: the worker's model card was posted but the result was not written")
-    log(f"{name}: posted the worker's model card; answered without the worker")
+    kind = req["kinds"][0]
+    if not answer(results_dir, name, kind):
+        log(f"{name}: the worker's {kind} card was posted but the result was not written")
+    log(f"{name}: posted the worker's {kind} card; answered without the worker")
     return ANSWERED
 
 
