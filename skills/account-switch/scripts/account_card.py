@@ -114,6 +114,8 @@ from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker
 from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
+# The boxes' own kind: a client that runs "account" taps itself must send these to the core.
+INPUT_KIND = "account-input"
 # The "switching" answer and the outcome have an id of their own: under the menu's id they would
 # retire the menu (one live card per id and room) while its buttons are still on screen.
 NOTE_ID = "core-account-switch-status"
@@ -1230,8 +1232,8 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     except Exception:  # noqa: BLE001 - a card records its own lane; only one without it needs the core's owner
         core = {}
     verdict = ac.click_verdict(headers, said, ws, ac.lane_owner(ws, str(core.get("owner_mxid") or "")))
-    other = ac.click_answer(verdict, said, (KIND, RUNTIME_KIND))
-    if other is not None and other.get("stale") and other["card"] in (KIND, RUNTIME_KIND):
+    other = ac.click_answer(verdict, said, (KIND, INPUT_KIND, RUNTIME_KIND))
+    if other is not None and other.get("stale") and other["card"] in (KIND, INPUT_KIND, RUNTIME_KIND):
         return stale_reply(ws, headers, verdict, core=core or None, execute=execute, now=now, run=run,
                            codex_read=codex_read)
     if other is not None:
@@ -1475,9 +1477,9 @@ def code_card(link: str, nonce: str, seal: dict, expires_at: float) -> tuple:
                             "pattern": "^(?:%s)$" % claude_add.CODE_WORDS, "seal": seal},
                     buttons=[ac.button("Open sign-in page", "url", url=link),
                              ac.button(SUBMIT_WORDS, "reply", style="primary", reply=SUBMIT_WORDS, uses_input=True,
-                                       command=ac.reply(KIND, TARGET, f"code.{nonce}")),
+                                       command=ac.reply(INPUT_KIND, TARGET, f"code.{nonce}")),
                              ac.button(CANCEL_WORDS, "reply", style="secondary", reply=CANCEL_WORDS,
-                                       command=ac.reply(KIND, TARGET, f"cancel.{nonce}"))])
+                                       command=ac.reply(INPUT_KIND, TARGET, f"cancel.{nonce}"))])
 
 
 def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, execute=None, popen=subprocess.Popen,
@@ -1583,9 +1585,9 @@ def key_card(nonce: str, seal: dict, expires_at: float, provider=None) -> tuple:
                     input_={"name": api_keys.KEY_INPUT, "label": label, "hint": hint,
                             "pattern": "^(?:%s)$" % pattern, "seal": seal},
                     buttons=[ac.button(SAVE_KEY_WORDS, "reply", style="primary", reply=SAVE_KEY_WORDS, uses_input=True,
-                                       command=ac.reply(KIND, TARGET, f"apikey-save.{nonce}")),
+                                       command=ac.reply(INPUT_KIND, TARGET, f"apikey-save.{nonce}")),
                              ac.button(CANCEL_WORDS, "reply", style="secondary", reply=CANCEL_WORDS,
-                                       command=ac.reply(KIND, TARGET, f"apikey-cancel.{nonce}"))])
+                                       command=ac.reply(INPUT_KIND, TARGET, f"apikey-cancel.{nonce}"))])
 
 
 def key_reply(ws: Path, headers: dict, verb: str, cdir: Optional[Path], *, core=None, execute=None, now=time.time,
