@@ -14,6 +14,8 @@
     {"command": "card:account:core:code.0123456789abcdef", "expect": "pass"},
     {"command": "card:account:core:cancel.0123456789abcdef", "expect": "pass"},
     {"command": "card:account:core:apikey-save.0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:switch-confirm.0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:switch-cancel.0123456789abcdef", "expect": "pass"},
     {"command": "card:account:core:apikey-cancel.0123456789abcdef", "expect": "pass"},
     {"command": "card:account:agent:here", "expect": "pass"},
     {"command": "card:account:agent:use", "expect": "pass"},

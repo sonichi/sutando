@@ -3171,23 +3171,26 @@ class SelfRunClaudeRows(SelfRunBase):
 
 WID, WDM = "w1", "!worker-dm:s.space"
 WROW = {"instance": "s-space-aaaaaaaa", "worker": WID, "owner_mxid": OWNER, "agent_mxid": "@w.agent:s.space"}
+WID2, WDM2 = "w2", "!other-worker-dm:s.space"
+WROW2 = {"instance": "s-space-bbbbbbbb", "worker": WID2, "owner_mxid": OWNER, "agent_mxid": "@w2.agent:s.space"}
+WROWS = {WID: WROW, WID2: WROW2}
 
 
 REAL_WORKER_SHARES = acc.worker_shares
 
 
-class WorkerAccountCard(SelfRunBase):
-    """A pool worker's own account card, in the owner's DM with it: the core's saved sign-ins when it shares
-    the core's folder, each asking first; honoured only there, only for the owner's click."""
+class WorkerBase(SelfRunBase):
+    """Two pool workers that share the core's folder, each with its own DM to the owner; the core is on B, A saved."""
 
     def setUp(self):
         super().setUp()
         self.both_saved()                                                  # on B, A saved (the core's own cards)
         self.shares = True
-        dms = lambda row, ws=None: WDM if row.get("worker") else DM  # noqa: E731
-        for target, name, value in ((connections, "read_rows", lambda ws=None: [CORE, WROW]),
+        dms = lambda row, ws=None: {WID: WDM, WID2: WDM2}.get(row.get("worker"), DM)  # noqa: E731
+        for target, name, value in ((connections, "read_rows", lambda ws=None: [CORE, WROW, WROW2]),
                                     (connections, "owner_dm", dms),
-                                    (connections, "worker_identities", lambda w, ws=None: [WROW] if w == WID else []),
+                                    (connections, "worker_identities",
+                                     lambda w, ws=None: [WROWS[w]] if w in WROWS else []),
                                     (acc, "_owner_dm", lambda ws, core: dms(core)),
                                     (acc, "worker_shares", lambda ws: self.shares)):
             patch = mock.patch.object(target, name, value)
@@ -3204,20 +3207,51 @@ class WorkerAccountCard(SelfRunBase):
         self.outputs.append(out.getvalue())
         return rc, json.loads(out.getvalue())
 
-    def card(self):
-        rc, out = self.run_w(["post", "--room", WDM])
+    def card(self, room=WDM):
+        rc, out = self.run_w(["post", "--room", room])
         self.assertEqual((rc, out["status"]), (0, "posted"), out)
         return self.fake.cards()[-1], out["event_id"]
 
-    def tap(self, label, event, **kw):
+    def tap(self, label, event, card_id=acc.WORKER_CARD_ID, **kw):
         kw.setdefault("room", WDM)
         kw.setdefault("reply_to_event", event)
-        kw.setdefault("card_click", json.dumps({"card_id": acc.WORKER_CARD_ID, "action": label}))
+        kw.setdefault("card_click", json.dumps({"card_id": card_id, "action": label}))
+        self.taps = getattr(self, "taps", 0) + 1
+        kw.setdefault("source_message_id", f"$tap{self.taps}")
         path = self.ws / "wtask.txt"
         path.write_text(task(label, **kw))
         return self.run_w(["reply", "--task-file", str(path)])
 
+    def ask(self, room=WDM):
+        """A "Use" tap on a fresh card in `room`: (the confirmation card it posted, that card's event, its nonce)."""
+        _, eid = self.card(room)
+        rc, out = self.tap(self.USE, eid, room=room)
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        card = self.fake.cards()[-1]
+        nonce = acc.WORKER_VERB_RE.fullmatch(ac.parse_reply(card["buttons"][0]["command"]).verb).group(2)
+        return card, out["event_id"], nonce
+
+    def answer(self, words, event, **kw):
+        return self.tap(words, event, card_id=acc.WORKER_CONFIRM_ID, **kw)
+
+    def on(self):
+        return self.identity()["emailAddress"]
+
+    def open_asks(self):
+        return json.loads(self.ws.joinpath(*acc.ISSUED).read_text()).get("confirms") or {}
+
+    def rewrite_ask(self, worker, **changed):
+        path = self.ws.joinpath(*acc.ISSUED)
+        data = json.loads(path.read_text())
+        data["confirms"][worker].update(changed)
+        path.write_text(json.dumps(data))
+
     USE = "Use alice@example.com · Acme"
+
+
+class WorkerAccountCard(WorkerBase):
+    """A pool worker's own account card, in the owner's DM with it: the core's saved sign-ins when it shares
+    the core's folder; honoured only there, only for the owner's click, and a "Use" only asks."""
 
     def test_the_card_is_the_workers_own_in_its_dm_and_every_pick_asks_first(self):
         card, _ = self.card()
@@ -3233,14 +3267,6 @@ class WorkerAccountCard(SelfRunBase):
         self.assertIn("Switch anyway?", picks[0]["confirm"])
         self.assertNotIn(acc.ADD_WORDS, json.dumps(card))
         self.assertFalse(card.get("buttons"))
-
-    def test_a_tap_there_by_the_owner_switches_the_shared_sign_in_once(self):
-        _, eid = self.card()
-        rc, out = self.tap(self.USE, eid)
-        self.assertEqual((rc, out["status"]), (0, "done"), out)
-        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
-        self.assertEqual(self.fake.calls[-1][3], WDM, "its outcome is told in the worker's DM")
-        self.assertEqual(self.fake.cards()[-1]["id"], acc.WORKER_CARD_ID)
 
     def test_nothing_but_the_owners_click_on_this_card_in_this_dm_acts(self):
         _, eid = self.card()
@@ -3319,6 +3345,162 @@ class WorkerAccountCard(SelfRunBase):
         rc, out = self.run_(["post", "--room", DM])
         self.assertEqual(self.fake.cards()[-1]["id"], acc.CARD_ID)
         self.assertEqual(acc.WORKER, "")
+
+
+class WorkerSwitchConfirmation(WorkerBase):
+    """A "Use" on a worker's card switches nothing: it posts one confirmation whose nonce this engine keeps.
+    Only the owner's tap on that card's confirm button, in that DM, in time and once, switches."""
+
+    def test_a_use_tap_changes_nothing_and_posts_exactly_one_confirmation(self):
+        _, eid = self.card()
+        before = len(self.fake.calls)
+        rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertEqual(self.on(), "bob@work.io")
+        self.assertEqual(len(self.fake.calls), before + 1)
+        card = self.fake.cards()[-1]
+        self.assertEqual((card["id"], card["state"], self.fake.calls[-1][3]), (acc.WORKER_CONFIRM_ID, "pending", WDM))
+        for part in ("the core and every worker", "alice@example.com · Acme", "Nothing has changed yet"):
+            self.assertIn(part, card["text"])
+        asked = self.open_asks()[WID]
+        self.assertEqual([(b["reply"], b["command"]) for b in card["buttons"]],
+                         [(acc.CONFIRM_WORDS, ac.reply(acc.KIND, acc.TARGET, "switch-confirm." + asked["nonce"])),
+                          (acc.KEEP_WORDS, ac.reply(acc.KIND, acc.TARGET, "switch-cancel." + asked["nonce"]))])
+        self.assertFalse([b for b in card["buttons"] if b.get("confirm")], "no question is left to the client")
+        self.assertLessEqual(card["expires_at"] / 1000 - asked["ts"], acc.CONFIRM_TTL_S)
+        self.assertEqual({k: asked[k] for k in ("worker", "room", "owner", "key", "card", "event")},
+                         {"worker": WID, "room": WDM, "owner": OWNER, "key": acc.signins.account_digest(ACCT_A),
+                          "card": eid, "event": out["event_id"]})
+
+    def test_a_use_tap_the_client_marked_confirmed_still_only_asks(self):
+        _, eid = self.card()
+        entry = acc.issued_cards.live(self.ws, eid)
+        entry["offers"][self.USE] += ":" + ac.CONFIRMED
+        with mock.patch.object(acc.issued_cards, "live", lambda ws, event, now=None: entry if event == eid else None):
+            rc, out = self.tap(self.USE, eid)
+        self.assertEqual((out["status"], self.on()), ("asked", "bob@work.io"))
+
+    def test_a_use_tap_delivered_twice_asks_once(self):
+        _, eid = self.card()
+        self.tap(self.USE, eid, source_message_id="$same")
+        before = len(self.fake.calls)
+        rc, out = self.tap(self.USE, eid, source_message_id="$same")
+        self.assertEqual((out["say"], len(self.fake.calls), self.on()), (acc.WORKER_ASKED, before, "bob@work.io"))
+
+    def test_the_confirm_tap_switches_once_and_a_second_tap_on_it_does_nothing(self):
+        _, event, _ = self.ask()
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.assertEqual(self.on(), "alice@example.com")
+        self.assertEqual(self.fake.calls[-1][3], WDM, "its outcome is told in the worker's DM")
+        self.assertEqual(self.fake.cards()[-1]["id"], acc.WORKER_CARD_ID)
+        self.assertEqual(self.open_asks(), {})
+        self.sign_in(ACCT_B, OAUTH_B)                                      # back on B: a replay would switch again
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.WORKER_NOT_OPEN}))
+        self.assertEqual(self.on(), "bob@work.io")
+
+    def test_cancel_changes_nothing_and_closes_the_confirmation(self):
+        _, event, _ = self.ask()
+        rc, out = self.answer(acc.KEEP_WORDS, event)
+        self.assertEqual((rc, out["say"]), (0, acc.WORKER_KEPT), out)
+        self.assertEqual((self.on(), self.open_asks()), ("bob@work.io", {}))
+        self.assertEqual((self.fake.cards()[-1]["id"], self.fake.cards()[-1]["state"]), (acc.WORKER_CONFIRM_ID, "expired"))
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertNotEqual(out["status"], "done", out)
+        self.assertEqual(self.on(), "bob@work.io")
+
+    def test_a_confirmation_older_than_its_time_is_refused(self):
+        _, event, _ = self.ask()
+        self.rewrite_ask(WID, ts=self.open_asks()[WID]["ts"] - acc.CONFIRM_TTL_S - 1)
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.WORKER_NOT_OPEN}))
+        self.assertEqual((self.on(), self.open_asks()), ("bob@work.io", {}))
+        want = {"nonce": "ab" * 8, "worker": WID, "room": WDM, "owner": OWNER, "event": "$e"}
+        for age, key in ((acc.CONFIRM_TTL_S - 1, "k"), (acc.CONFIRM_TTL_S, ""), (-1, "")):
+            acc.stage_confirm(self.ws, dict(want, key="k", ts=1000.0))
+            self.assertEqual(acc.take_confirm(self.ws, want, 1000.0 + age), key, age)
+
+    def test_a_nonce_issued_in_another_workers_dm_is_refused(self):
+        _, event, nonce = self.ask()
+        _, event2, _ = self.ask(WDM2)
+        rc, out = self.answer(acc.CONFIRM_WORDS, event, room=WDM2)
+        self.assertNotIn(out["status"], ("done", "say"), out)
+        entry = acc.issued_cards.live(self.ws, event2)                     # worker 2's card made to carry worker 1's nonce
+        entry["offers"][acc.CONFIRM_WORDS] = ac.reply(acc.KIND, acc.TARGET, "switch-confirm." + nonce)
+        with mock.patch.object(acc.issued_cards, "live", lambda ws, e, now=None: entry if e == event2 else None):
+            rc, out = self.answer(acc.CONFIRM_WORDS, event2, room=WDM2)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.WORKER_NOT_OPEN}))
+        self.assertEqual(self.on(), "bob@work.io")
+        self.assertEqual(sorted(self.open_asks()), [WID, WID2], "neither confirmation was taken by it")
+
+    def test_a_nonce_is_good_only_for_the_room_owner_and_card_it_was_issued_for(self):
+        for field, other in (("room", WDM2), ("owner", "@mallory:s.space"), ("event", "$another")):
+            with self.subTest(field):
+                _, event, nonce = self.ask()
+                rec = self.open_asks()[WID]
+                want = {k: rec[k] for k in ("nonce", "worker", "room", "owner", "event")}
+                self.assertEqual(acc.take_confirm(self.ws, dict(want, **{field: other}), rec["ts"]), "")
+                rc, out = self.answer(acc.CONFIRM_WORDS, event)            # a nonce presented wrongly is closed
+                self.assertEqual((out["status"], self.on()), ("refused", "bob@work.io"))
+
+    def test_a_nonce_issued_for_another_account_is_refused(self):
+        _, event, _ = self.ask()
+        self.rewrite_ask(WID, key=acc.signins.account_digest(ACCT_B))
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.WORKER_NOT_OPEN}))
+        self.assertEqual(self.on(), "bob@work.io")
+
+    def test_nothing_but_the_owners_click_on_the_confirmation_in_this_dm_switches(self):
+        _, event, nonce = self.ask()
+        command = ac.reply(acc.KIND, acc.TARGET, "switch-confirm." + nonce)
+        menu_click = json.dumps({"card_id": acc.WORKER_CARD_ID, "action": acc.CONFIRM_WORDS})
+        for name, words, kw in (("a room", acc.CONFIRM_WORDS, {"kind": "group", "room": ROOM}),
+                                ("another sender", acc.CONFIRM_WORDS, {"user": "@mallory:s.space"}),
+                                ("a guest", acc.CONFIRM_WORDS, {"user": "@guest:s.space", "tier": "guest"}),
+                                ("the core's DM", acc.CONFIRM_WORDS, {"room": DM}),
+                                ("the button's words typed", acc.CONFIRM_WORDS, {"card_click": ""}),
+                                ("the command typed", command, {"card_click": ""}),
+                                ("the command typed outside the card", command, {"card_click": "", "reply_to_event": ""}),
+                                ("another card's click", acc.CONFIRM_WORDS, {"card_click": menu_click}),
+                                ("another event", acc.CONFIRM_WORDS, {"reply_to_event": "$nothing"})):
+            with self.subTest(name):
+                rc, out = self.answer(words, event, **kw)
+                self.assertNotIn(out["status"], ("done", "say", "asked"), out)
+                self.assertEqual(self.on(), "bob@work.io", name)
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)                    # none of them closed it: the owner's tap acts
+        self.assertEqual((out["status"], self.on()), ("done", "alice@example.com"))
+
+    def test_a_newer_card_closes_an_open_confirmation(self):
+        _, event, _ = self.ask()
+        self.card()                                                        # the account card asked for again
+        self.assertEqual(self.open_asks(), {})
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.WORKER_NOT_OPEN}))
+        self.assertEqual(self.on(), "bob@work.io")
+
+    def test_a_second_ask_replaces_the_first_confirmation(self):
+        _, eid = self.card()
+        first = self.tap(self.USE, eid)[1]["event_id"]
+        second = self.tap(self.USE, eid)[1]["event_id"]
+        self.assertNotEqual(first, second)
+        rc, out = self.answer(acc.CONFIRM_WORDS, first)
+        self.assertNotEqual(out["status"], "done", out)
+        self.assertEqual(self.on(), "bob@work.io")
+
+    def test_a_confirmation_that_could_not_be_shown_is_not_left_open(self):
+        _, eid = self.card()
+        with mock.patch.object(acc, "_post", lambda *a, **k: {"status": "failed", "why": "no connection"}):
+            rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out["status"], out["say"]), (1, "failed", acc.WORKER_NOT_ASKED))
+        self.assertEqual((self.open_asks(), self.on()), ({}, "bob@work.io"))
+
+    def test_a_confirmation_is_refused_once_the_worker_no_longer_shares_the_folder(self):
+        _, event, _ = self.ask()
+        self.shares = None
+        rc, out = self.answer(acc.CONFIRM_WORDS, event)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}))
+        self.assertEqual(self.on(), "bob@work.io")
 
 
 class SelfRunClaudeRefresh(SelfRunBase):

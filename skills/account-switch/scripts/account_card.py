@@ -908,6 +908,19 @@ WORKER_OWN = "I sign in from a folder of my own, so my account is not changed fr
 WORKER_ELSEWHERE = "I use the core's sign-in. Ask the core for its account card to change it."
 WORKER_ADD = "To add an account or an API key, ask the core for its account card."
 WORKER_CONFIRM = "This switches the core and every worker that shares its sign-in to {label}. Switch anyway?"
+# A "Use" on a worker's card only asks: the switch needs a tap on the card this posts, with the nonce kept for it.
+WORKER_CONFIRM_ID = "worker-account-switch-confirm"
+WORKER_VERB_RE = re.compile(r"switch-(confirm|cancel)\.([0-9a-f]{16})")
+CONFIRM_TTL_S = 300
+CONFIRM_WORDS, KEEP_WORDS = "Switch the core and every worker", "Keep the account in use"
+WORKER_ASK = ("This switches the core and every worker that shares its sign-in to {label}. Nothing has changed yet. "
+              "Tap \"Switch the core and every worker\" within 5 minutes to switch, or keep the account in use.")
+WORKER_ASK_FALLBACK = "Switching the core and every worker to {label} needs your confirmation on the card. Nothing has changed."
+WORKER_ASKED = "I already asked you to confirm that tap. Nothing changed."
+WORKER_KEPT = "Cancelled. Nothing changed: the core and its workers stay on the account in use."
+WORKER_NOT_OPEN = ("That confirmation is no longer open: it was used, cancelled, replaced by a newer card or older "
+                   "than 5 minutes. I didn't switch. Nothing changed.")
+WORKER_NOT_ASKED = "I couldn't show the confirmation, so I didn't switch. Nothing changed."
 
 
 def worker_of_room(ws: Path, room: str) -> str:
@@ -973,6 +986,127 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
     return body, dict(card, **{CONTROLS: {"runtime": cur["runtime"]}})
 
 
+def confirm_card(label: str, nonce: str, expires_at: float) -> tuple:
+    """(body, card) asking the owner to confirm a switch of the shared sign-in to `label`, as the worker."""
+    words = WORKER_ASK.format(label=label)
+    return ac.build(WORKER_CONFIRM_ID, "pending", title="Switch account", avatar_=ac.avatar(initial="A"),
+                    status="Confirm", text=words, body=WORKER_ASK_FALLBACK.format(label=label),
+                    expires_at_ms=int(expires_at * 1000),
+                    buttons=[ac.button(CONFIRM_WORDS, "reply", style="primary", reply=CONFIRM_WORDS,
+                                       command=ac.reply(KIND, TARGET, f"switch-confirm.{nonce}")),
+                             ac.button(KEEP_WORDS, "reply", style="secondary", reply=KEEP_WORDS,
+                                       command=ac.reply(KIND, TARGET, f"switch-cancel.{nonce}"))])
+
+
+def _confirms(ws: Path, change):
+    """`change`'s answer, run on the workers' open confirmations ({worker: record}) under the card ledger's lock."""
+    from file_lock import locked_file
+    from local_record import write_whole
+    path = ws.joinpath(*ISSUED)
+    with locked_file(path.with_name(path.name + ".lock")):
+        data = _read_json(path)
+        asks = data.get("confirms") if isinstance(data.get("confirms"), dict) else {}
+        before = json.dumps(asks, sort_keys=True)
+        out = change(asks)
+        if json.dumps(asks, sort_keys=True) != before:
+            write_whole(path, dict(data, confirms=asks))
+    return out
+
+
+def stage_confirm(ws: Path, rec: dict) -> None:
+    """Keep `rec` as its worker's one open confirmation; the one it had before is void from here."""
+    _confirms(ws, lambda asks: asks.__setitem__(rec["worker"], rec))
+
+
+def bind_confirm(ws: Path, worker: str, nonce: str, event: str) -> bool:
+    """Note the card that carries confirmation `nonce`, while it is still the worker's open one."""
+    def change(asks):
+        rec = asks.get(worker)
+        if not isinstance(rec, dict) or rec.get("nonce") != nonce:
+            return False
+        rec["event"] = event
+        return True
+    return _confirms(ws, change)
+
+
+def void_confirm(ws: Path, worker: str, nonce: str = "") -> None:
+    """Close the worker's open confirmation (only the one `nonce` names, when given)."""
+    def change(asks):
+        if not nonce or (asks.get(worker) or {}).get("nonce") == nonce:
+            asks.pop(worker, None)
+    _confirms(ws, change)
+
+
+def take_confirm(ws: Path, want: dict, now: float) -> str:
+    """The saved sign-in confirmation `want["nonce"]` was issued for, "" unless it is its worker's open one,
+    in time, and issued for this very room, owner and card. A nonce that is presented is closed either way."""
+    def change(asks):
+        rec = asks.get(want["worker"])
+        if not isinstance(rec, dict) or not want["nonce"] or rec.get("nonce") != want["nonce"]:
+            return ""
+        del asks[want["worker"]]
+        at = rec.get("ts")
+        fits = all(v and rec.get(k) == v for k, v in want.items()) and isinstance(at, (int, float)) \
+            and 0 <= now - at < CONFIRM_TTL_S
+        return str(rec.get("key") or "") if fits else ""
+    return _confirms(ws, change)
+
+
+def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now=time.time) -> tuple:
+    """(exit code, "") for a tap on a worker's card answered here, or (None, key) for the owner's taken
+    confirmation of a switch to the saved sign-in `key`. A "Use" only asks: it never switches."""
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    tap, sender, t = str(headers.get("source_message_id") or ""), str(headers.get("user_id") or ""), now()
+    verb = command.verb
+    answer = WORKER_VERB_RE.fullmatch(verb)
+    if command.kind != KIND or command.target != TARGET or not (answer or KEY_RE.fullmatch(verb)) \
+            or not worker_switches(ws):
+        return _emit({"status": "refused", "say": GONE}, 2), ""
+    if answer:
+        kind, nonce = answer.groups()
+        key = take_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender, "event": event}, t)
+        if not key or offered_keys(ws, event) != [key]:
+            audit(ws, headers, "-", "refused:confirmation", t)
+            return _emit({"status": "refused", "say": WORKER_NOT_OPEN}, 2), ""
+        if kind == "cancel":
+            audit(ws, headers, key, "cancelled", t)
+            body, card = ac.build(WORKER_CONFIRM_ID, "expired", title="Switch account", avatar_=ac.avatar(initial="A"),
+                                  status="Cancelled", text=WORKER_KEPT, body=WORKER_KEPT)
+            posted = _post(ws, room, body, card, f"account-card:confirm-outcome:{nonce}", reply_to=event,
+                           core=core, execute=execute)
+            return _emit({"status": "say", "say": WORKER_KEPT, **_where(posted)}), ""
+        return None, key
+    names = shown_names(signins.saved(ws, claude_core_dir()))
+    if verb not in offered_keys(ws, event) or verb not in names:
+        audit(ws, headers, verb, "refused:gone", t)
+        return _emit({"status": "refused", "say": GONE}, 2), ""
+    nonce = secrets.token_hex(8)
+    try:
+        if tap and not take_tap(ws, tap, t):
+            return _emit({"status": "say", "say": WORKER_ASKED}), ""
+        stage_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender, "key": verb,
+                           "card": event, "ts": t})
+        body, card = confirm_card(names[verb][:ac.LIMITS["label"]], nonce, t + CONFIRM_TTL_S)
+        posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
+                       execute=execute)
+        shown = bool(posted.get("event_id")) and not posted.get("why")
+        if shown:
+            remember_keys(ws, posted["event_id"], [verb], t)
+            shown = bind_confirm(ws, WORKER, nonce, posted["event_id"])
+    except (OSError, ac.CardError) as e:
+        shown, posted = False, {"why": type(e).__name__}
+    if not shown:
+        try:
+            void_confirm(ws, WORKER, nonce)
+        except OSError:
+            pass    # unbound, so it can never be taken
+        release_tap(ws, tap)
+        audit(ws, headers, verb, "failed", t)
+        return _emit({"status": "failed", "say": WORKER_NOT_ASKED, "why": posted.get("why", "")}, 1), ""
+    audit(ws, headers, verb, "asked", t)
+    return _emit({"status": "asked", "say": WORKER_ASK.format(label=names[verb]), "event_id": posted["event_id"]}), ""
+
+
 def _core(ws: Path) -> dict:
     if WORKER:
         return _worker_row(ws, None)
@@ -1036,7 +1170,7 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "
         if event_id not in cards:
             cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
-        write_whole(path, {"cards": dict(newest)})
+        write_whole(path, dict(_read_json(path), cards=dict(newest)))
 
 
 def offered_seen(ws: Path, event_id: str) -> str:
@@ -1124,6 +1258,11 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
             return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
         if not room:
             return {"status": "failed", "why": "the owner's DM is not known"}, 1
+    if WORKER:
+        try:
+            void_confirm(ws, WORKER)    # a newer card: the confirmation an earlier one asked for is closed
+        except OSError as e:
+            return {"status": "failed", "why": f"an open confirmation could not be closed ({type(e).__name__})"}, 1
     in_use, listed_others, _ = listed(cur, others, args.signed_out)
     shown = [s["key"] for s in listed_others]
     tag = hashlib.sha256(",".join(shown).encode()).hexdigest()[:12]
@@ -1320,16 +1459,17 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
                            codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
-    # A worker's card offers only a saved sign-in of the folder it shares with the core: nothing else acts.
-    if WORKER and not (verdict.command.kind == KIND and KEY_RE.fullmatch(verdict.command.verb)
-                       and worker_switches(ws)):
-        return _emit({"status": "refused", "say": GONE}, 2)
+    verb = verdict.command.verb
+    if WORKER:
+        # A worker's card acts only on the taken confirmation of a switch to a saved sign-in of the shared folder.
+        done, verb = worker_tap(ws, headers, verdict.command, core=core or None, execute=execute, now=now)
+        if done is not None:
+            return done
     if verdict.command.kind == RUNTIME_KIND:
         # A pick in the "Runs on" row: the core runtime card's own command, acted on by that card's handler.
         return runtime_card().cmd_reply(ws, args, core=core or None, execute=execute, popen=popen, now=now,
                                         run=run, codex_read=codex_read)
-    verb, room = verdict.command.verb, str(headers.get("channel_id") or "")
-    event = str(headers.get("reply_to_event") or "")
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     if verdict.command.target != TARGET:
         return _emit({"status": "refused", "say": GONE}, 2)
     if runtime() != "codex":

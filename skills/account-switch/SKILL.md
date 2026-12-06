@@ -217,8 +217,15 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
 
 A pool worker asked for its account in the owner's DM with it (`/account`, "switch account") posts a card of
 its own there, as itself (`worker-account-switch`). When it signs in from the core's folder, on a self-run
-Claude core, the card says so and lists the core's saved sign-ins; each "Use" asks first ("This switches the
-core and every worker…"), and a confirmed tap runs the same switch as the core's card, on that shared folder.
+Claude core, the card says so and lists the core's saved sign-ins. A "Use" there never switches: the worker
+posts a confirmation card (`worker-account-switch-confirm`) that says it switches the core and every worker
+that shares its sign-in to that account, with "Switch the core and every worker" and "Keep the account in
+use". The confirm button carries a nonce the engine keeps (`switch-confirm.<nonce>`, in
+`state/account-card-keys.json`, one open confirmation per worker). Only the owner's tap on that button, in that
+DM, on that card, within 5 minutes and once, runs the same switch as the core's card on that shared folder.
+Cancel, a second tap, an older confirmation, a nonce issued in another DM, for another owner or for another
+account, a newer account card or a newer confirmation: nothing changes and the answer says so. The question
+the client asks on "Use" is a courtesy only; the engine does not count it.
 Adding an account or an API key stays on the core's card. A worker on a folder of its own, or one whose folder
 cannot be told, gets one line and no picks. Only the owner's click on that card, in that DM, acts; the
 worker's watcher runs it only for a card posted on a worker's own connection.

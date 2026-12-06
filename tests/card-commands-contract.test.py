@@ -26,8 +26,8 @@ import agent_card as ac  # noqa: E402
 CONTRACT = ROOT / "contracts" / "card_commands.v1"
 HASHES = {
     "README.md": "602724c903e6d26748d213307f672b19f490f621f7cedc0a3c244b1de5a5c221",
-    "cases.json": "fb90f3265e0c9fd2b770793f32dde9d659fd8f183ed648262a53754ba883adaf",
-    "commands.json": "647cad8f361caa75e91d411705918a6087c806c650d505572b4f89bd28a2edec",
+    "cases.json": "a9269bca32ddcfca19c1af03240d54979c6aa06b7686ab85c0a0262a89ba6635",
+    "commands.json": "770d799cb297d056052113094c64d937fb268cb59875266eb62361cc60a9499b",
 }
 SPEC = json.loads((CONTRACT / "commands.json").read_text(encoding="utf-8"))
 CASES = json.loads((CONTRACT / "cases.json").read_text(encoding="utf-8"))
@@ -146,6 +146,7 @@ def engine_cards() -> dict:
     cards["sign-in code box"] = account.code_card("https://claude.ai/oauth/authorize?x=1", NONCE, SEAL, 2e9)[1]
     cards["Anthropic key box"] = account.key_card(NONCE, SEAL, 2e9)[1]
     cards["OpenAI key box"] = account.key_card(NONCE, SEAL, 2e9, account.codex_keys.KIND)[1]
+    cards["worker switch confirmation"] = account.confirm_card("bob@example.com", NONCE, 2e9)[1]
     picks = [("claude-sonnet-5[1m]", "Sonnet 5 (1M)", "sonnet-1m"), ("claude-opus-5", "Opus 5", "opus")]
     cards["model menu"] = model.menu_card("claude-opus-5", picks)[1]
     cards["runtime menu"] = runtime.menu_card("claude")[1]
@@ -224,6 +225,16 @@ class Engine(unittest.TestCase):
             acts = [leaf["command"] for leaf in leaves(card)
                     if leaf.get("command") and of_leaf(card, leaf)[0] != "pass"]
             self.assertEqual(acts, [], f"{name}: a client would run these itself")
+
+    def test_a_workers_switch_confirmation_is_only_ever_sent_to_the_engine(self):
+        card = engine_cards()["worker switch confirmation"]
+        commands = [leaf["command"] for leaf in leaves(card) if leaf.get("command")]
+        self.assertEqual(sorted(commands),
+                         sorted(ac.reply("account", "core", f"switch-{v}.{NONCE}") for v in ("confirm", "cancel")))
+        for leaf in leaves(card):
+            if leaf.get("command"):
+                self.assertEqual(of_leaf(card, leaf), ("pass", True), leaf["command"])
+        self.assertFalse(may_substitute(card))
 
     def test_the_account_menu_is_replaceable_only_through_the_engines_marker(self):
         cards = engine_cards()
