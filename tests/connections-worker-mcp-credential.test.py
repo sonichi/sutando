@@ -315,6 +315,15 @@ class TheLaunchers(Base):
         r = self.run_cli(*self.compose(WORKER_POOL_ACT_AS_CORE="1")[2:])
         self.assertEqual(json.loads(r.stdout)["acts_as"], "core")
 
+    def test_the_seats_room_clients_get_the_same_switch_as_its_proxy(self):
+        script = f'. "{self.HELPER}"; printf "[%s]" "$(worker_act_as_core "{ROOT}" "{sys.executable}")"'
+        for value, opted in (("0", False), ("", False), ("off", False), ("1", True), ("on", True), ("yes", True)):
+            with self.subTest(value=value):
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                                   env=hermetic_env(WORKER_POOL_ACT_AS_CORE=value))
+                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if opted else "[]"), r.stderr)
+                self.assertEqual("--allow-core" in self.compose(WORKER_POOL_ACT_AS_CORE=value), opted)
+
     def test_the_switch_is_declared_off_in_the_manifest(self):
         cfg = json.loads((ROOT / "skills" / "worker-pool" / "manifest.json").read_text())["config"]
         self.assertEqual(cfg["WORKER_POOL_ACT_AS_CORE"], "0")

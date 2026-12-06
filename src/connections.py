@@ -1759,14 +1759,26 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
     single-connection resolution: fewer than two rows, no primary, or an unreadable record.
     NoConnectionForRoom when the domain has no row, or its row is disconnected.
     In a pool worker's session (`session_worker`) with an identity of its own, `acting_identity`
-    decides; a reply to `task_file` posts as the agent `task_reply_agent` binds it to, or is refused."""
+    decides; a reply to `task_file` posts as the agent `task_reply_agent` binds it to, or is refused.
+    A worker's session with no serving identity of its own is refused (WorkerHasNoIdentity) unless
+    `worker_acts_as_core` allows it; a core task it holds is still answered as that core agent."""
+    worker = session_worker(environ)
     try:
         every = _read(record_path(workspace))
     except (SchemaError, OSError):
+        every = None
+    if worker and not _serving_own(every or [], worker):
+        try:
+            worker_acts_as_core(worker, workspace, environ)
+        except WorkerHasNoIdentity as e:
+            if task_file is None or every is None or e.reason in ("record_missing", "record_unreadable"):
+                raise
+            agent = task_reply_agent(task_file, room_id, worker, every, workspace)
+            return dict(_core_row_for(every, server_of_room(room_id or ""), agent))
+    if every is None:
         return None
-    worker = session_worker(environ)
     agent = ""
-    if task_file is not None and _enabled_own(every, worker):
+    if task_file is not None and _serving_own(every, worker):
         agent = task_reply_agent(task_file, room_id, worker, every, workspace)
     own = acting_identity(every, room_id, worker, workspace, agent)
     if own is not None:
@@ -2660,8 +2672,9 @@ def session_worker(environ: Optional[Mapping[str, str]] = None) -> str:
     return worker if WORKER_RE.match(worker) else ""
 
 
-def _enabled_own(rows: list, worker: str) -> list:
-    return [r for r in rows if worker and r.get("worker") == worker and not r.get("disabled")]
+def _serving_own(rows: list, worker: str) -> list:
+    """`worker`'s own rows a lane serves (`_serving`: neither disabled nor parked), the MCP and note paths' test."""
+    return [r for r in rows if worker and r.get("worker") == worker and _serving(r)]
 
 
 def _agent_of(row: Mapping[str, object]) -> str:
@@ -2670,7 +2683,7 @@ def _agent_of(row: Mapping[str, object]) -> str:
 
 def acting_identity(rows: list, room_id: Optional[str], worker: str,
                     workspace: Optional[Path] = None, task_agent: str = "") -> Optional[dict]:
-    """The row `worker`'s session acts through in `room_id`; None when it has no enabled identity
+    """The row `worker`'s session acts through in `room_id`; None when it has no serving identity
     row of its own (or is the core's session), leaving the install's rule. Identity comes from the
     task, never from which lane once handled the room:
     - answering a task (`task_agent`, as `task_reply_agent` bound it): exactly that agent's row, the
@@ -2679,7 +2692,7 @@ def acting_identity(rows: list, room_id: Optional[str], worker: str,
       WorkerRoomAmbiguous when it holds one on several servers), except a core lane's own owner DM,
       which stays the core's.
     NoConnectionForRoom when nothing serves the room: never the core or the shared token in its place."""
-    own = _enabled_own(rows, worker)
+    own = _serving_own(rows, worker)
     if not own:
         return None
     server = server_of_room(room_id or "")
@@ -2775,7 +2788,7 @@ def task_reply_agent(task_file, room_id: Optional[str], worker: str, rows: list,
     task_room = str(headers.get("channel_id") or headers.get("source_room_id") or "").strip()
     if not task_room or task_room != (room_id or ""):
         refuse("the post's room is not the task's room")
-    if any(agent == _agent_of(r) for r in _enabled_own(rows, worker)):
+    if any(agent == _agent_of(r) for r in _serving_own(rows, worker)):
         return agent
     if not any(agent == _agent_of(r) for r in _core_rows(rows)):
         refuse(f"it is addressed to {agent}, neither this worker's agent nor the core's")
@@ -2829,6 +2842,35 @@ WORKER_NO_IDENTITY_DETAIL = {
     "record_unreadable": "the connections record cannot be read",
     "record_missing": "there is no connections record to read its identity from",
 }
+# The pool launchers set this in a worker's seat when the pool's compatibility opt-in is on; the core's names none.
+WORKER_ACT_AS_CORE_ENV = "SUTANDO_WORKER_ACT_AS_CORE"
+
+
+class WorkerHasNoIdentity(NoWorkerCredential, NoConnectionForRoom):
+    """A pool worker's session with no serving identity of its own, refused where it would otherwise act
+    as the core: every room client and its proactive notes. `reason` as WORKER_NO_IDENTITY_DETAIL names it."""
+
+
+def worker_acts_as_core(worker: str, workspace: Optional[Path] = None,
+                        environ: Optional[Mapping[str, str]] = None) -> bool:
+    """For `worker`'s session once it has no serving identity of its own: True only when the pool's opt-in
+    is on (WORKER_ACT_AS_CORE_ENV) and a readable record holds no identity row for it at all, the one case
+    `worker_identity_decision` also lets act as the core. Otherwise WorkerHasNoIdentity with its reason."""
+    environ = os.environ if environ is None else environ
+    try:
+        rows = _read_record(record_path(workspace), missing_ok=False)["rows"]
+        reason = "disabled" if any(r.get("worker") == worker for r in rows) else "no_identity"
+    except FileNotFoundError:
+        reason = "record_missing"
+    except (SchemaError, OSError):
+        reason = "record_unreadable"
+    opted_in = str(environ.get(WORKER_ACT_AS_CORE_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    if opted_in and reason in WORKER_ACTS_AS_CORE_REASONS:
+        return True
+    raise WorkerHasNoIdentity(reason, f"worker {worker}: {WORKER_NO_IDENTITY_DETAIL[reason]}; it acts as no "
+                                      "one rather than as the core")
+
+
 # The worker seat's s-space MCP proxy runs this argv to learn whose credential to mint with (see
 # `mcp_worker_credential_argv`): a token comes from the vault to the proxy's memory, never a file.
 MCP_WORKER_CREDENTIAL_ENV = "AG2_MCP_WORKER_CREDENTIAL"
@@ -2856,10 +2898,10 @@ def session_proactive_name(name, environ: Optional[Mapping[str, str]] = None,
                            workspace: Optional[Path] = None) -> str:
     """The name this session publishes a proactive file under (`proactive_routing.stamp_worker`): stamped
     with its worker when the session is a pool worker's that acts as its own agent
-    (`worker_home_identity`), so that worker's home lane claims it; unchanged for the core's session and
-    for a worker acting through the core's agent, whose notes a core lane sends as before, and for every
-    name the stamp leaves alone (a task result). AmbiguousWorkerIdentity for a proactive note when the
-    worker serves on several servers and none is the primary's."""
+    (`worker_home_identity`), so that worker's home lane claims it; unchanged for the core's session, for
+    a worker `worker_acts_as_core` lets act through the core's agent (a core lane sends its notes), and for
+    every name the stamp leaves alone (a task result). AmbiguousWorkerIdentity for a proactive note when the
+    worker serves on several servers and none is the primary's; WorkerHasNoIdentity when it serves nowhere."""
     from proactive_routing import stamp_worker
     worker = session_worker(environ)
     if not worker or stamp_worker(name, worker) == Path(name).name:
@@ -2869,6 +2911,7 @@ def session_proactive_name(name, environ: Optional[Mapping[str, str]] = None,
     if any(_serving(r) for r in worker_identities(worker, workspace)):
         raise AmbiguousWorkerIdentity(f"worker {worker} has an agent on several servers and none on the primary "
                                       "connection's; its note names no server to be sent from")
+    worker_acts_as_core(worker, workspace, environ)
     return Path(name).name
 
 

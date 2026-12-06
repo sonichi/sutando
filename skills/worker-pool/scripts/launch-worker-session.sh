@@ -148,6 +148,8 @@ ENV_ARGS+=(-e "SUTANDO_PY=$WORKER_PY")
 . "$REPO/skills/worker-pool/scripts/worker-mcp-credential.sh"
 MCP_WORKER_CREDENTIAL="$(worker_mcp_credential "$REPO" "$WORKER_PY" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" "${SUTANDO_WORKSPACE_DIR:-}")"
 ENV_ARGS+=(-e "AG2_MCP_WORKER_CREDENTIAL=$MCP_WORKER_CREDENTIAL")
+# Always set, empty included: an omitted one inherits the tmux server's global env.
+ENV_ARGS+=(-e "SUTANDO_WORKER_ACT_AS_CORE=$(worker_act_as_core "$REPO" "$WORKER_PY")")
 # Forward the embedder-provided default workspace for the same reason as
 # above (tmux takes the server env, not this shell's).
 [ -n "${SUTANDO_DEFAULT_WORKSPACE:-}" ] && ENV_ARGS+=(-e "SUTANDO_DEFAULT_WORKSPACE=$SUTANDO_DEFAULT_WORKSPACE")

@@ -3,8 +3,7 @@
 # AG2_MCP_WORKER_CREDENTIAL; a failed compose prints `[]`, a seat with no resolver, which the proxy refuses.
 worker_mcp_credential() {
   local repo="$1" py="$2" worker="$3" ws="${4:-}" err out core=""
-  # WORKER_POOL_ACT_AS_CORE (manifest, default off) is the one way a worker with no identity acts as the core.
-  case "$(worker_pool_config "$repo" "$py" WORKER_POOL_ACT_AS_CORE)" in 1|true|yes|on) core=--allow-core ;; esac
+  [ -z "$(worker_act_as_core "$repo" "$py")" ] || core=--allow-core
   err="$(mktemp)"
   out="$("${py:-python3}" "$repo/scripts/connections.py" ${ws:+--workspace "$ws"} worker-mcp-credential-argv \
     --worker "$worker" --repo "$repo" --python "$py" $core 2>"$err")" \
@@ -12,6 +11,13 @@ worker_mcp_credential() {
   [ -n "$out" ] || out="[]"
   rm -f "$err"
   printf '%s\n' "$out"
+}
+
+# worker_act_as_core REPO PYTHON prints 1 when WORKER_POOL_ACT_AS_CORE (manifest, default off) is on, else nothing:
+# the one way a worker with no identity acts as the core, for its MCP proxy and (SUTANDO_WORKER_ACT_AS_CORE) its room clients.
+worker_act_as_core() {
+  case "$(worker_pool_config "$1" "$2" WORKER_POOL_ACT_AS_CORE)" in 1|true|yes|on) echo 1 ;; esac
+  return 0
 }
 
 # worker_mcp_moved_servers REPO PYTHON [CLAUDE_CONFIG_DIR] warns, one line each, about the seat's MCP

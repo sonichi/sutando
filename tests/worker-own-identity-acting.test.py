@@ -136,9 +136,11 @@ class TheWorkersSession(Base):
         self.assertIn("no identity of its own", str(cm.exception))
         self.assertEqual(self.instance(BETA_ROOM, CORE_ENV), "beta")
 
-    def test_a_disconnected_identity_answers_through_the_cores(self):
+    def test_a_disconnected_identity_is_refused_never_the_cores(self):
         self.record(rows(disabled=True))
-        self.assertEqual(self.instance(ROOM, SEAT), "alpha")
+        with self.assertRaises(C.WorkerHasNoIdentity) as cm:
+            C.connection_for_room(ROOM, self.ws, SEAT)
+        self.assertEqual(cm.exception.reason, "disabled")
 
 
 class NeverSomeoneElses(Base):
@@ -149,8 +151,10 @@ class NeverSomeoneElses(Base):
         self.assertEqual(C.room_credential(ROOM, workspace=self.ws, environ=CORE_ENV), (ALPHA, ALPHA + "|core-secret"))
 
     def test_another_workers_session_never_does(self):
-        for seat in ({**CORE_ENV, SEAT_VAR: OTHER_W}, {**CORE_ENV, SEAT_VAR: "not a worker id"}):
-            self.assertEqual(self.instance(ROOM, seat), "alpha")
+        with self.assertRaises(C.WorkerHasNoIdentity) as cm:
+            C.connection_for_room(ROOM, self.ws, {**CORE_ENV, SEAT_VAR: OTHER_W})
+        self.assertEqual(cm.exception.reason, "no_identity")
+        self.assertEqual(self.instance(ROOM, {**CORE_ENV, SEAT_VAR: "not a worker id"}), "alpha")
         self.assertEqual(C.session_worker({SEAT_VAR: "not a worker id"}), "")
 
     def test_the_seat_variable_is_the_one_the_launchers_export(self):
@@ -307,7 +311,10 @@ class IdentityComesFromTheTask(TaskCase):
         self.record([r for r in rows() if r["instance"] != "beta"])
         self.assertIsNone(self.via(ROOM, CORE_ENV, missing))
         C.record_path(self.ws).unlink()
-        self.assertIsNone(self.via(ROOM, SEAT, missing))
+        self.assertIsNone(self.via(ROOM, CORE_ENV, missing))
+        with self.assertRaises(C.WorkerHasNoIdentity) as cm:
+            self.via(ROOM, SEAT, missing)
+        self.assertEqual(cm.exception.reason, "record_missing")
 
 
 class EveryRefusalNamesItsReason(TaskCase):
@@ -545,6 +552,149 @@ class RoomClients(Base):
             with self.assertRaises(_gateway.RoomConnectionError):
                 _gateway.gateway("!r:gamma-fixture.net")
             self.assertIsNone(notify._gateway_config("ag2space", "!r:gamma-fixture.net"))
+
+
+BARE = {**CORE_ENV, SEAT_VAR: OTHER_W}
+OPT_IN = C.WORKER_ACT_AS_CORE_ENV
+
+
+class AWorkerWithNoIdentityOfItsOwn(TaskCase):
+    """It acts as no one, never silently as the core: the same reasons and the same switch as its
+    seat's MCP tools (`worker_identity_decision`), with `worker_acts_as_core` the one exception."""
+
+    def states(self):
+        """(name, seat, set up the record) for each refused state, the reason being the name."""
+        def unreadable():
+            C.record_path(self.ws).write_text("{not json")
+        return (("no_identity", BARE, lambda: None),
+                ("disabled", SEAT, lambda: self.record(rows(disabled=True))),
+                ("record_missing", SEAT, lambda: C.record_path(self.ws).unlink()),
+                ("record_unreadable", SEAT, unreadable))
+
+    def reason(self, room, environ, task_file=None):
+        with self.assertRaises(C.WorkerHasNoIdentity) as cm:
+            C.connection_for_room(room, self.ws, environ, task_file)
+        self.assertIsInstance(cm.exception, C.NoConnectionForRoom)
+        self.assertIsInstance(cm.exception, C.NoWorkerCredential)
+        self.assertIn("rather than as the core", str(cm.exception))
+        return cm.exception.reason
+
+    def test_each_state_is_refused_with_its_reason(self):
+        for reason, seat, setup in self.states():
+            with self.subTest(reason=reason):
+                self.record(rows())
+                setup()
+                self.assertEqual(self.reason(ROOM, seat), reason)
+                self.assertEqual(self.reason(None, seat), reason)
+                self.assertIn(reason, C.WORKER_NO_IDENTITY_DETAIL)
+
+    def test_the_switch_table_matches_the_mcp_resolvers(self):
+        for value, on in (("1", True), ("true", True), ("YES", True), (" on ", True),
+                          ("", False), ("0", False), ("off", False), ("no", False)):
+            for reason, seat, setup in self.states():
+                with self.subTest(value=value, reason=reason):
+                    self.record(rows())
+                    setup()
+                    environ = {**seat, OPT_IN: value}
+                    if on and reason in C.WORKER_ACTS_AS_CORE_REASONS:
+                        self.assertEqual(self.instance(ROOM, environ), "alpha")
+                    else:
+                        self.assertEqual(self.reason(ROOM, environ), reason)
+        self.assertEqual(C.WORKER_ACTS_AS_CORE_REASONS, ("no_identity",))
+
+    def test_a_parked_only_identity_is_refused_like_a_disabled_one_whatever_the_switch_says(self):
+        self.record(rows(parked=True))
+        for value in ("", "1"):
+            with self.subTest(opt_in=value):
+                for room in (ROOM, None):
+                    self.assertEqual(self.reason(room, {**SEAT, OPT_IN: value}), "disabled")
+                with mock.patch.dict("os.environ", {**SEAT, OPT_IN: value}), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(_gateway.RoomConnectionError):
+                        _gateway.gateway(ROOM)
+                    self.assertIsNone(notify._gateway_config("ag2space", ROOM))
+
+    def test_a_parked_row_beside_an_active_one_never_serves(self):
+        beta_own = C.worker_instance_for("beta-fixture.net", W)
+        VAULT[C.token_ref_for(beta_own)] = BETA + "|parked-secret"
+        self.record(rows() + [row("beta-fixture.net", beta_own, BETA, "@helper:beta-fixture.net", worker=W, parked=True)])
+        for value in ("", "1"):
+            with self.subTest(opt_in=value):
+                environ = {**SEAT, OPT_IN: value}
+                self.assertEqual(self.instance(ROOM, environ), OWN)
+                self.assertEqual(self.instance(None, environ), OWN, "the parked row is not a second home")
+                with self.assertRaises(C.NoConnectionForRoom) as cm:
+                    C.connection_for_room(BETA_ROOM, self.ws, environ)
+                self.assertIn("no identity of its own", str(cm.exception))
+
+    def test_a_task_addressed_to_its_parked_agent_is_refused(self):
+        self.record(rows(parked=True))
+        own = write_task(self.ws, f"task-{OWN}~abc123", ROOM, OWN_AGENT)
+        self.assertIn("neither this worker's agent nor the core's", self.refused(ROOM, own))
+
+    def test_the_cores_session_is_unchanged_whatever_the_switch_says(self):
+        for value in ("", "1"):
+            environ = {**CORE_ENV, OPT_IN: value}
+            self.assertEqual(self.instance(ROOM, environ), "alpha")
+            self.assertEqual(C.room_credential(ROOM, workspace=self.ws, environ=environ), (ALPHA, ALPHA + "|core-secret"))
+
+    def test_a_worker_with_its_own_identity_acts_as_itself_whatever_the_switch_says(self):
+        for value in ("", "1"):
+            self.assertEqual(self.instance(ROOM, {**SEAT, OPT_IN: value}), OWN)
+
+    def test_a_core_task_it_holds_is_still_answered_as_that_core_agent(self):
+        core = write_task(self.ws, "task-abc123", ROOM, CORE_AGENT)
+        self.deliver("task-abc123", OTHER_W)
+        self.assertEqual(self.via(ROOM, BARE, core), "alpha")
+        self.assertEqual(C.room_agent_mxid(ROOM, workspace=self.ws, environ=BARE, task_file=core), CORE_AGENT)
+        beta = write_task(self.ws, "task-beta~def456", BETA_ROOM, BETA_AGENT)
+        self.deliver("task-beta~def456", OTHER_W)
+        self.assertEqual(self.via(BETA_ROOM, BARE, beta), "beta")
+        self.record([r for r in rows() if r["instance"] != "beta"])
+        self.assertEqual(C.room_credential(ROOM, workspace=self.ws, environ=BARE, task_file=core),
+                         (ALPHA, ALPHA + "|core-secret"))
+
+    def test_a_task_it_does_not_hold_or_cannot_bind_is_refused(self):
+        core = write_task(self.ws, "task-abc123", ROOM, CORE_AGENT)
+        self.assertIn("does not hold it", self.refused(ROOM, core, BARE))
+        self.deliver("task-abc123", OTHER_W)
+        self.assertIn("not the task's room", self.refused(CORE_DM, core, BARE))
+        self.assertIn("no task file named", self.refused(ROOM, "", BARE))
+
+    def test_an_unreadable_record_is_refused_before_any_task_is_read(self):
+        core = write_task(self.ws, "task-abc123", ROOM, CORE_AGENT)
+        self.deliver("task-abc123")
+        C.record_path(self.ws).unlink()
+        self.assertEqual(self.reason(ROOM, SEAT, core), "record_missing")
+        C.record_path(self.ws).write_text("{not json")
+        self.assertEqual(self.reason(ROOM, SEAT, core), "record_unreadable")
+
+    def test_every_room_client_refuses_through_the_one_resolver(self):
+        import channel_credentials
+        import action
+        with mock.patch.dict("os.environ", BARE), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(_gateway.RoomConnectionError) as cm:
+                _gateway.gateway(ROOM)
+            self.assertIn("no_identity", str(cm.exception))
+            self.assertIsNone(notify._gateway_config("ag2space", ROOM))
+            with self.assertRaises(C.WorkerHasNoIdentity):
+                channel_credentials.room_env(("GATEWAY_URL",), ("GATEWAY_TOKEN",), ROOM, workspace=self.ws)
+            with self.assertRaises(C.WorkerHasNoIdentity):
+                channel_credentials.room_agent_mxid(ROOM, workspace=self.ws)
+            with self.assertRaises(action.Refused) as cm:
+                action.credential(ROOM, workspace=self.ws)
+            self.assertIn("no_identity", str(cm.exception))
+        self.assertIn("no_identity", err.getvalue())
+        with mock.patch.dict("os.environ", {**BARE, OPT_IN: "1"}):
+            self.assertEqual(_gateway.gateway(ROOM)[1]["Authorization"], "Bearer core-secret")
+            self.assertEqual(notify._gateway_config("ag2space", ROOM), (ALPHA, "core-secret"))
+
+    def test_both_launchers_carry_the_switch_into_the_seat_always_set(self):
+        self.assertEqual(OPT_IN, "SUTANDO_WORKER_ACT_AS_CORE")
+        scripts = ROOT / "skills" / "worker-pool" / "scripts"
+        line = 'ENV_ARGS+=(-e "SUTANDO_WORKER_ACT_AS_CORE=$(worker_act_as_core "$REPO" "$WORKER_PY")")'
+        for launcher in ("launch-worker-session.sh", "launch-codex-worker-session.sh"):
+            self.assertIn(line, (scripts / launcher).read_text(), launcher)
 
 
 class WhoATaskIsAnsweredAs(Base):

@@ -4,7 +4,9 @@
 - In a worker session (SUTANDO_WORKER_ID) whose own identity is enabled, ask-owner's text ask is
   queued under the name `result_publish.worker_published_path` gives it (`.by-<worker>`), so that
   worker's own lane delivers it; the store adapter and the no-store path both do.
-- The core's session, and a worker with no identity or a disabled one, queue unstamped names.
+- The core's session queues unstamped names. A worker with no identity or a disabled one queues
+  nothing and says why (the question is still recorded); only the pool's opt-in lets a worker with no
+  identity row at all queue unstamped, as the core.
 - An ask bound for Discord, Slack or Telegram keeps its bare name, so that bridge delivers it.
 - The question records who asked (the worker's agent id when stamped) in the outbox and the row.
 - A worker's decision card names the worker (`by_worker`, its title, its asker) so only its own lane
@@ -106,8 +108,9 @@ class _Ws(unittest.TestCase):
                          "agent_mxid": AGENT, **extra})
         C.record_path(self.ws).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": rows}))
 
-    def as_worker(self, worker=W):
-        return mock.patch.dict(os.environ, {"SUTANDO_WORKER_ID": worker} if worker else {})
+    def as_worker(self, worker=W, opt_in=False):
+        env = {"SUTANDO_WORKER_ID": worker} if worker else {}
+        return mock.patch.dict(os.environ, {**env, C.WORKER_ACT_AS_CORE_ENV: "1" if opt_in else ""})
 
     def task(self, headers):
         (self.ws / "tasks").mkdir(exist_ok=True)
@@ -166,17 +169,26 @@ class StoreAdapterAsk(_Ws):
         self.assertEqual(out["question"]["asked_by"], None)
         self.assertNotIn("asked_by", next(iter(db.data.values()))["cells"])
 
-    def test_a_worker_with_no_identity_or_a_disabled_one_asks_unstamped(self):
-        for label, kw in (("none", {"own": False}), ("disabled", {"disabled": True}), ("parked", {"parked": True})):
+    def test_a_worker_with_no_identity_or_a_disabled_one_queues_nothing_and_says_why(self):
+        for label, kw, reason in (("none", {"own": False}, "no_identity"), ("disabled", {"disabled": True}, "disabled"),
+                                  ("parked", {"parked": True}, "disabled")):
             with self.subTest(label):
                 for p in (self.ws / "results").glob("*"):
                     p.unlink()
                 self.record(**kw)
                 with self.as_worker():
                     out = self.ask()
-                [name] = self.proactive()
-                self.assertIsNone(pr.proactive_worker(name), name)
+                self.assertEqual(self.proactive(), [])
+                self.assertIn(f"WorkerHasNoIdentity: {reason}", out["send_error"])
                 self.assertIsNone(out["question"]["asked_by"])
+
+    def test_with_the_pools_opt_in_a_worker_with_no_identity_row_asks_unstamped_as_before(self):
+        self.record(own=False)
+        with self.as_worker(opt_in=True):
+            out = self.ask()
+        [name] = self.proactive()
+        self.assertIsNone(pr.proactive_worker(name), name)
+        self.assertIsNone(out["question"]["asked_by"])
 
     def test_the_stamp_comes_from_result_publishs_helper(self):
         calls = []
@@ -274,7 +286,7 @@ class StoreAdapterAsk(_Ws):
         from hitl.manager import HitlManager, HitlStore
         manager = HitlManager(HitlStore(self.ws / "state" / "hitl" / "requirements"))
         for worker in (None, "w-noid"):
-            with self.subTest(worker=worker), self.as_worker(worker):
+            with self.subTest(worker=worker), self.as_worker(worker, opt_in=True):
                 out = pqa.queue_question(f"Merge it {worker}?", workspace=self.ws, host=HOST,
                                          default_action="merge", options=[("Hold", "wait")], manager=manager)
                 self.assertEqual(pqa.create_card(out), pqa.CARD_STORED)
@@ -378,19 +390,32 @@ class NoStoreAsk(_Ws):
             names, rec = self.run_cli()
         self.assertEqual(([pr.proactive_worker(n) for n in names], rec["asked_by"]), ([W], AGENT))
 
-    def test_the_core_and_a_worker_without_an_enabled_identity_queue_unstamped(self):
-        for label, kw, worker in (("core", {}, ""), ("none", {"own": False}, W), ("disabled", {"disabled": True}, W)):
+    def test_the_core_and_an_opted_in_worker_without_an_identity_row_queue_unstamped(self):
+        for label, kw, worker in (("core", {}, ""), ("none, opted in", {"own": False}, W)):
             with self.subTest(label):
                 shutil.rmtree(self.ws / "results")
                 (self.ws / "results").mkdir()
                 shutil.rmtree(self.ws / "state" / "ask-owner", ignore_errors=True)
                 self.record(**kw)
-                with self.as_worker(worker):
+                with self.as_worker(worker, opt_in=True):
                     if not worker:
                         os.environ.pop("SUTANDO_WORKER_ID", None)
                     names, rec = self.run_cli()
                 self.assertEqual([pr.proactive_worker(n) for n in names], [None])
                 self.assertIsNone(rec["asked_by"])
+
+    def test_a_worker_without_an_enabled_identity_queues_nothing_and_says_why(self):
+        for label, kw in (("none", {"own": False}), ("disabled", {"disabled": True})):
+            with self.subTest(label):
+                shutil.rmtree(self.ws / "results")
+                (self.ws / "results").mkdir()
+                self.record(**kw)
+                err, outp = io.StringIO(), io.StringIO()
+                with self.as_worker(), contextlib.redirect_stderr(err), contextlib.redirect_stdout(outp), \
+                        mock.patch.object(ask_owner_cli, "declared", return_value=None):
+                    rc = ask_owner_cli.main(["Ship it?", "--workspace", str(self.ws), "--urgency", "durable"])
+                self.assertEqual((rc, self.proactive()), (0, []))
+                self.assertIn("sent: FAILED — WorkerHasNoIdentity", outp.getvalue())
 
 
 class AskerWording(_Ws):
@@ -428,8 +453,8 @@ class AskerWording(_Ws):
                          ["[dm-only]", self.CORE_LEAD, "", "Merge #12 now?"])
 
     def test_a_worker_acting_through_the_core_still_reads_as_the_core(self):
-        self.record(disabled=True, agent_display_name="Helper")
-        with self.as_worker():
+        self.record(own=False)
+        with self.as_worker(opt_in=True):
             bodies = self.bodies()
         for label, body in bodies.items():
             self.assertEqual(body.splitlines()[1], self.CORE_LEAD, label)
