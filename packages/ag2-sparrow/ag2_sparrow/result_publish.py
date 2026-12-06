@@ -168,6 +168,15 @@ def worker_published_path(path: str | Path, environ=None, workspace=None) -> Pat
     return _own_results_path(connections, named, environ, workspace)
 
 
+def _identity_refusals() -> tuple:
+    """The engine's refusals of whose agent a pool worker's note is sent as; none in a copy without it."""
+    try:
+        import connections
+    except ImportError:
+        return ()
+    return (connections.ConnectionsError,)
+
+
 def _own_results_path(connections, path: Path, environ, workspace) -> Path:
     """Where `path`, aimed at the shared results/ or the session's worker's own, is published. A task's
     result goes to its task's current home (`connections.task_home`): a late answer to work handed back to
@@ -345,7 +354,11 @@ def _main(argv: list[str]) -> int:
         print(f"result_publish: refused, relative path {path} is not results/<name>, so it would "
               "land where no reader looks; pass results/<id>.txt or the absolute path", file=sys.stderr)
         return 2
-    stamped = worker_published_path(path)
+    try:
+        stamped = worker_published_path(path)
+    except _identity_refusals() as exc:
+        print(f"result_publish: refused, {exc}; nothing was published", file=sys.stderr)
+        return 2
     if stamped.name != Path(path).name:
         print(f"result_publish: publishing {Path(path).name} as {stamped.name}: a pool worker's "
               "proactive file carries its worker's stamp, so its own lane delivers it", file=sys.stderr)

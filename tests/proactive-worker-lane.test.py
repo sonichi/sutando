@@ -265,7 +265,8 @@ class TheGatewayHost(unittest.TestCase):
 
 class ThePublisher(unittest.TestCase):
     """`result_publish.py` stamps exactly the files of a worker that acts as its own agent: one with an
-    enabled identity row (`connections.worker_enabled_identity`). Every other session keeps the name."""
+    enabled identity row (`connections.worker_enabled_identity`). A worker with none is refused unless the
+    pool's opt-in covers it; the core's session keeps the name."""
 
     def setUp(self):
         import connections as C
@@ -310,25 +311,40 @@ class ThePublisher(unittest.TestCase):
         rc, names, _ = self.publish("proactive-12.to-ag2space.txt", W)
         self.assertEqual((rc, names[-1]), (0, f"proactive-12.by-{W}.to-ag2space.txt"))
 
-    def test_a_worker_with_no_identity_of_its_own_publishes_unstamped_and_a_core_lane_claims_it(self):
-        self.record(own=False)
-        rc, names, err = self.publish("proactive-31.txt", W)
-        self.assertEqual((rc, names, err), (0, ["proactive-31.txt"], ""))
-        self.assertTrue(pr.lane_claims_proactive("proactive-31.txt"), "a core lane sends it, as before")
-        self.assertFalse(pr.lane_claims_proactive("proactive-31.txt", W))
+    def refused(self, name, reason):
+        rc, names, err = self.publish(name, W)
+        self.assertEqual((rc, [n for n in names if n.startswith(name[:-len(".txt")])]), (2, []),
+                         "nothing is published, so no core lane sends it")
+        self.assertIn(f"result_publish: refused, {reason}: worker {W}", err)
+        self.assertIn("rather than as the core; nothing was published", err)
 
-    def test_a_worker_whose_identity_is_disabled_or_parked_publishes_unstamped(self):
+    def test_a_worker_with_no_identity_of_its_own_is_refused_never_sent_by_a_core_lane(self):
+        self.record(own=False)
+        self.refused("proactive-31.txt", "no_identity")
+
+    def test_a_worker_whose_identity_is_disabled_or_parked_is_refused(self):
         for extra in ({"disabled": True}, {"parked": True}):
             with self.subTest(**extra):
                 self.record(own=True, **extra)
-                rc, names, _ = self.publish(f"proactive-4{len(extra)}{'d' if 'disabled' in extra else 'p'}.txt", W)
-                self.assertEqual(rc, 0)
-                self.assertIsNone(pr.proactive_worker(names[-1]), names)
+                self.refused("proactive-41.txt", "disabled")
 
-    def test_an_unreadable_record_stamps_nothing(self):
+    def test_an_unreadable_or_missing_record_is_refused(self):
         self.C.record_path(self.ws).write_text("{not json")
-        rc, names, _ = self.publish("proactive-51.txt", W)
-        self.assertEqual((rc, names[-1]), (0, "proactive-51.txt"))
+        self.refused("proactive-51.txt", "record_unreadable")
+        self.C.record_path(self.ws).unlink()
+        self.refused("proactive-52.txt", "record_missing")
+
+    def test_the_pools_opt_in_covers_only_a_worker_with_no_identity_row_at_all(self):
+        on = {"SUTANDO_WORKER_ACT_AS_CORE": "1"}
+        self.record(own=False)
+        with mock.patch.dict("os.environ", on):
+            rc, names, err = self.publish("proactive-61.txt", W)
+        self.assertEqual((rc, names, err), (0, ["proactive-61.txt"], ""))
+        self.assertTrue(pr.lane_claims_proactive("proactive-61.txt"), "a core lane sends it, as before")
+        self.assertFalse(pr.lane_claims_proactive("proactive-61.txt", W))
+        self.record(own=True, disabled=True)
+        with mock.patch.dict("os.environ", on):
+            self.refused("proactive-62.txt", "disabled")
 
     def test_the_cores_session_a_task_result_and_a_copy_without_connections_keep_their_names(self):
         rc, names, err = self.publish("proactive-21.txt", "")

@@ -205,6 +205,15 @@ class TheConfigFile(Base):
         self.assertEqual(self.config(W1), {"path": "", "reason": "no_primary"})
         self.assertFalse(C.worker_mcp_config_path(W1, self.ws).exists())
 
+    def test_with_no_primary_the_decisions_refusal_is_named_no_primary(self):
+        for case, worker in (("two identities", W1), ("none", BARE)):
+            with self.subTest(case=case):
+                self.two_servers(primary=None)
+                with self.assertRaises(C.NoWorkerCredential):
+                    C.worker_identity_decision(worker, workspace=self.ws, environ={}, server=None)
+                self.assertEqual(self.config(worker), {"path": "", "reason": "no_primary"})
+                self.assertFalse(C.worker_mcp_config_path(worker, self.ws).exists())
+
     def test_a_descriptor_refusal_keeps_its_own_name(self):
         for reason in ("descriptor_missing", "descriptor_unresolved"):
             with self.subTest(reason=reason), mock.patch.object(
