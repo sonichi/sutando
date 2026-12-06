@@ -536,6 +536,17 @@
    "canonical_for": "the record behind the v1 worker-pool design: rejected alternatives, the failure model inherited from the #3860 draft, and the owner decisions it encodes",
    "last_verified": "2026-09-08"
   },
+  "docs/task-sequencing.md": {
+   "title": "Task dependency planning",
+   "audience": [
+    "agents",
+    "operators",
+    "contributors"
+   ],
+   "status": "canonical",
+   "canonical_for": "optional task-sequencing skill: validated dependency plans and outcome-driven readiness frontiers",
+   "last_verified": "2026-12-05"
+  },
   "docs/task-watcher-hosting-modes.md": {
    "title": "Task watcher hosting modes — session watcher, standby, supervisor",
    "audience": [

@@ -124,6 +124,8 @@ def credential(room_id: str, agent_mxid: Optional[str] = None, *, workspace=None
                 raise Refused(_NOT_OWN if row is not None else _NO_RECORD)
             gateway_url, token = connections.connection_credential(row, environ, vault=vault)
         except connections.ConnectionsError as e:
+            if getattr(e, "reason", "") == "record_missing":
+                raise Refused(_NO_RECORD) from None
             raise Refused(f"this worker's own credential is not usable ({e}); nothing was sent") from None
         if agent_mxid and agent_mxid != acting:
             raise Refused(f"--agent names {agent_mxid}, but this worker acts as {acting}; nothing was sent")
