@@ -1046,20 +1046,54 @@ def _newer_switch(held, key: str) -> bool:
         return False
 
 
-def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
+def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
     "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
-    next pass may try. The owner is told of an unknown one once per switch. Never raises."""
+    next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
             done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             if isinstance(done, dict) and done.get("key") == key:
-                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
-                             workspace=Path(workspace))
-                if verdict == "unknown" and done.get("state") != "unknown":
-                    _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                if verdict == "unknown" and done.get("state") == "unknown":
+                    return
+                kept = {**done, "state": verdict}
+                if verdict == "unknown":
+                    kept["unknown_at"] = time.time() if now is None else now
+                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else kept, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
+
+
+# How long a core whose continue was not confirmed may take to show a turn before the owner is told.
+CONTINUE_CONFIRM_S = 120.0
+
+
+def confirm_account_continue(workspace: Path, resumed: bool, now: Optional[float] = None) -> Optional[str]:
+    """Close an unconfirmed continue by what the core's pane shows: "resumed" once a turn runs (nothing
+    is said), "told" when none has after CONTINUE_CONFIRM_S (the owner is told once per switch), and
+    "superseded" once its folder's sign-in switched again (nothing is said: only the latest switch reports)."""
+    now = time.time() if now is None else now
+    try:
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            if not isinstance(done, dict) or done.get("state") != "unknown" or done.get("told"):
+                return None
+            # Held to the end, as the claim does: no switch is recorded between this check and the notice.
+            with _state_lock(workspace, SWITCH_FILE):
+                if not _current_switch(workspace, str(done.get("key") or "")):
+                    # A switch recorded since is the one that counts: this one's continue says nothing.
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "superseded"}, workspace=Path(workspace))
+                    return "superseded"
+                if resumed:
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "sent"}, workspace=Path(workspace))
+                    return "resumed"
+                if now - float(done.get("unknown_at") or done.get("at") or now) < CONTINUE_CONFIRM_S:
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {**done, "told": True}, workspace=Path(workspace))
+                _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                return "told"
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 # A seat held on one account while its folder is signed in to another is restarted, at most this

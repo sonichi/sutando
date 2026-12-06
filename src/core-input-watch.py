@@ -1650,6 +1650,8 @@ def main():
             core_limit_hold.settle_account_continue(workspace, cto, verdict)
             if verdict == "sent":
                 last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
+        if a.auto_answer and not a.seat and runtime in (None, "claude") and styled_pane:
+            core_limit_hold.confirm_account_continue(workspace, turn_running(styled_pane, CLAUDE))
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)

@@ -551,6 +551,11 @@ def settled(state: dict) -> bool:
                                         for w in state["workers"].values())
 
 
+def needs_owner(state: dict) -> bool:
+    """Whether a session that adopts the new sign-in by itself is stuck where only the owner can help."""
+    return any(w["status"] in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
+
+
 def _card(manager, to: str, switch=None):
     """(the open card for `to` (and for `switch` when given), the open cards for any other)."""
     mine, others = None, []
@@ -717,13 +722,15 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
         if settled(state) or _adopted(workspace) == key:
             return {"result": "settled", "to": to, "continued": sent}
+        # Sessions that pick the sign-in up by themselves ask nothing of the owner: no card for them.
+        if not needs_owner(state):
+            return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False)
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
     pressed = card.status == STATUS_IN_PROGRESS
-    done = (all(w["status"] not in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
-            or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S)
+    done = not needs_owner(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
     if pressed or changed or state != card.subject:
         _set(manager, card, message, actions, state, reopen=pressed or (changed and not done))
