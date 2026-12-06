@@ -145,10 +145,17 @@ def _index(ws: Path) -> dict:
     except (OSError, ValueError):
         return {}
     accounts = data.get("accounts") if isinstance(data, dict) else None
-    # The label is re-read from the identity kept, so an entry saved before a label change reads as new ones do.
-    return {k: dict(v, label=label_of(v["account"])) for k, v in accounts.items()
+    kept = {k: v for k, v in accounts.items()
             if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
             and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
+    emails = [_email(v["account"]) for v in kept.values()]
+    # The label is re-read from the identity kept, so an entry saved before a label change reads as new ones do.
+    return {k: dict(v, label=label_of(v["account"], whole=emails.count(_email(v["account"])) > 1))
+            for k, v in kept.items()}
+
+
+def _email(acct: dict) -> str:
+    return str((account_identity(acct) or {}).get("email") or "").lower()
 
 
 def _write_index(ws: Path, accounts: dict) -> None:
@@ -168,12 +175,13 @@ def _locked(ws: Path):
     return locked_file(path, create_mode=0o600)
 
 
-def label_of(acct: dict) -> str:
+def label_of(acct: dict, whole: bool = False) -> str:
     """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)
-    or with the personal one Anthropic names after the email."""
+    or with the personal one Anthropic names after the email, which `whole` keeps: it tells two sign-ins
+    under one email apart."""
     ident = account_identity(acct) or {}
     email, org = ident.get("email", ""), ident.get("organization", "")
-    parts = [email, "" if org == f"{email}'s Organization" else org]
+    parts = [email, "" if org == f"{email}'s Organization" and not whole else org]
     return SEP.join(p for p in parts if p) or "Claude account"
 
 
@@ -189,11 +197,12 @@ def current_key(cdir: Optional[Path]) -> str:
 
 
 def saved(ws: Path, cdir: Optional[Path], current: Optional[str] = None) -> list:
-    """[{key, label, current}] of the saved sign-ins, by label; no Keychain read. `current` is the key
-    the folder is on (save_current's), else the one `.claude.json` names."""
+    """[{key, label, current, dead}] of the saved sign-ins, by label; no Keychain read. `current` is the key
+    the folder is on (save_current's), else the one `.claude.json` names. `dead`: the token endpoint
+    refused its refresh token, so only a new sign-in brings it back."""
     mine = current_key(cdir) if current is None else current
-    return sorted(({"key": k, "label": v["label"], "current": k == mine} for k, v in _index(ws).items()),
-                  key=lambda s: s["label"])
+    return sorted(({"key": k, "label": v["label"], "current": k == mine, "dead": v.get("dead") is True}
+                   for k, v in _index(ws).items()), key=lambda s: s["label"])
 
 
 def blocked(cdir: Path) -> bool:
@@ -427,6 +436,7 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except Unchecked as e:
         return False, UNCHECKED.format(label=label, why=e)
     if fresh is None:
+        _mark_dead(ws, key)
         return False, EXPIRED.format(label=label)
     if fresh is not want:
         try:
@@ -462,6 +472,16 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+def _mark_dead(ws: Path, key: str) -> None:
+    """Note (no secret) that the endpoint refused `key`'s saved refresh token; the next save of it clears that."""
+    try:
+        accounts = _index(ws)
+        if key in accounts:
+            _write_index(ws, {**accounts, key: dict(accounts[key], dead=True)})
+    except OSError:
+        pass  # the card offers it as before; the next tap is refused again
 
 
 def _in_use(ws: Path, cdir: Path, key: str, entry: dict) -> Optional[tuple]:
@@ -541,7 +561,7 @@ def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
 def _left_label(ws: Path, was: dict, key: str) -> str:
     """The account being left: the folder's own when it is not the target, else the one last switched to."""
     if was["current"] and was["current"] != key and was["label"]:
-        return was["label"]
+        return (_index(ws).get(was["current"]) or was)["label"]
     others = [v for k, v in _index(ws).items() if k != key]
     last = max(others, key=lambda v: v.get("at") if isinstance(v.get("at"), int) else 0, default=None)
     return last["label"] if last else "it"
