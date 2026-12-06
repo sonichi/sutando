@@ -198,10 +198,11 @@ def current_key(cdir: Optional[Path]) -> str:
 
 def saved(ws: Path, cdir: Optional[Path], current: Optional[str] = None) -> list:
     """[{key, label, current, dead}] of the saved sign-ins, by label; no Keychain read. `current` is the key
-    the folder is on (save_current's), else the one `.claude.json` names. `dead`: the token endpoint
-    refused its refresh token, so only a new sign-in brings it back."""
+    the folder is on (save_current's), else the one `.claude.json` names. `dead`: only a new sign-in brings
+    it back (the token endpoint refused its refresh token, or a newer sign-in of it was left unsaved)."""
     mine = current_key(cdir) if current is None else current
-    return sorted(({"key": k, "label": v["label"], "current": k == mine, "dead": v.get("dead") is True}
+    return sorted(({"key": k, "label": v["label"], "current": k == mine,
+                    "dead": v.get("dead") is True or v.get("left_unsaved") is True}
                    for k, v in _index(ws).items()), key=lambda s: s["label"])
 
 
@@ -468,7 +469,12 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
     try:
         accounts = _index(ws)
-        _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})
+        accounts[key] = dict(accounts.get(key, entry), at=int(time.time()))
+        gone = was["current"]
+        # The sign-in just replaced was newer than `gone`'s saved copy and is nowhere now: that copy was rotated out.
+        if not was["kept"] and was["fp"] and gone != key and gone in accounts:
+            accounts[gone] = dict(accounts[gone], left_unsaved=True)
+        _write_index(ws, accounts)
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"

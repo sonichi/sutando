@@ -3168,6 +3168,36 @@ class SelfRunClaudeRows(SelfRunBase):
         self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
                       out["say"])
 
+    def left_unsaved(self):
+        """On A, having left B on a sign-in newer than B's saved copy (the owner chose to switch anyway)."""
+        self.put_raw(json.dumps({"claudeAiOauth": dict(OAUTH_B, refreshToken=SECRET_B + "-new-r"), **MCP}))
+        self.assertEqual(self.use("Use alice@example.com · Acme", "$t1")[0], 0)
+
+    def test_an_account_left_on_an_unsaved_sign_in_is_offered_as_a_new_sign_in_before_any_tap(self):
+        self.left_unsaved()
+        self.assertEqual(self.token_posts, [], "told from what is kept here: no refresh token is spent")
+        card = self.fake.cards()[-1]
+        row = {i["label"]: i for i in account_menu(card)}["bob@work.io" + acc.DEAD_TAG]
+        self.assertEqual((row["reply"], row["command"]),
+                         (f"{acc.ADD_WORDS}, to sign in to bob@work.io again", ac.reply(acc.KIND, acc.TARGET, acc.ADD)))
+        self.assertIn("bob@work.io", card["text"])
+        self.assertIn("saved sign-in no longer works", card["text"])
+        self.assertNotIn("Use bob@work.io", [i["reply"] for i in account_menu(card)])
+
+    def test_saving_that_account_again_makes_it_a_switch_again(self):
+        self.left_unsaved()
+        self.sign_in(ACCT_B, dict(OAUTH_B, accessToken=SECRET_B + "-again", refreshToken=SECRET_B + "-again-r"))
+        self.profile = lambda access: (200, profile_of(ACCT_B))
+        self.assertEqual([s["dead"] for s in self.sg.saved(self.ws, self.cdir)], [False, True])
+        self.card()                                                        # proven B's: saved again
+        self.assertEqual([s["dead"] for s in self.sg.saved(self.ws, self.cdir)], [False, False])
+
+    def test_a_saved_copy_nothing_is_known_about_is_never_shown_as_needing_a_sign_in(self):
+        self.assertEqual(self.use("Use alice@example.com · Acme", "$t1")[0], 0)   # B was saved as it was left
+        self.assertEqual([s["dead"] for s in self.sg.saved(self.ws, self.cdir)], [False, False])
+        labels = [i["label"] for i in account_menu(self.card())]
+        self.assertIn("bob@work.io", labels)
+
 
 class SelfRunClaudeRefresh(SelfRunBase):
     """A token new to a saved account (a rotated refresh, a write-back, a sign-in elsewhere) is never kept
