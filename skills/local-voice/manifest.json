@@ -1,0 +1,11 @@
+{
+  "name": "local-voice",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "Prototype local cascaded voice backend for the voice agent: webrtcvad endpointing, mlx-whisper STT, a pluggable text LLM and Kokoro TTS, plugged into bodhi's transport and TTS seams. Off unless voice-agent.json sets localPipeline.enabled; its settings live in that block, not here.",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

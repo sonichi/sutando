@@ -57,6 +57,7 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Black-box benchmarks](benchmarking.md)
   - [Comprehensive benchmark: revision `3a73e03`, 2026-08-24](benchmark-reports/2026-08-24-3a73e03.md)
 - [Voice-agent test framework](voice-agent-test-framework.md)
+- [Local voice pipeline (prototype)](local-voice-pipeline.md) — opt-in VAD → Whisper → text LLM → Kokoro backend, measured against Gemini Live.
 
 ## Reference
 
