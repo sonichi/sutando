@@ -16,12 +16,18 @@ sending it, only when all of these hold:
 - the verb matches one of that kind's `in_place` entries (`verbs`: exact names;
   `pattern`: a regular expression over the whole verb), whose `action` names
   what to run;
-- the button does not carry `uses_input`.
+- the button carries neither `uses_input` nor `confirm`.
 
 Everything else is **passed through**: the tap is sent to the agent exactly as
 the card defines it (its `reply` words, as a click on the card). That covers a
 kind not listed, a target not listed, a verb in `pass`, and a verb listed
-nowhere. A verb listed nowhere is never read as a saved account or a model.
+nowhere. A verb listed nowhere is never read as a saved account.
+
+A button with `confirm` is passed through so the card's own question is asked
+and its answer, yes or no, is the card's: a client never acts in its place.
+
+A `model` verb is the engine's own short name for one model on that card, so
+the contract cannot list them: every verb on a listed target is a model pick.
 
 `pass` names the verbs engines send today that a client must not act on. It is
 there so an engine's tests can show every verb it emits was considered; a
@@ -29,8 +35,10 @@ client needs only `in_place`.
 
 **Drawing its own account block in place of a card's controls.** Only when the
 card carries the engine's `account_controls` object, has no `input`, and none of
-its buttons, row actions or menu items carries `uses_input`. Otherwise the card
-is drawn as sent, with every control it has.
+its buttons, row actions or menu items carries `uses_input`, or carries `confirm`
+on a command the client would otherwise act on in place (`in_place_confirm`: the
+block would make that pick without the card's question). Otherwise the card is
+drawn as sent, with every control it has.
 
 - `commands.json`: the kinds, targets and verbs above, and the substitution rule.
 - `cases.json`: commands with the treatment a client gives each, and cards with

@@ -3,9 +3,10 @@
   "grammar": "card:<kind>:<target>:<verb>[:confirmed]",
   "part": "^[A-Za-z0-9._@!$=+-]{1,200}$",
   "otherwise": "pass",
+  "never_in_place_with": ["uses_input", "confirm"],
   "substitute_account_block": {
     "requires": "account_controls",
-    "never_with": ["input", "uses_input"]
+    "never_with": ["input", "uses_input", "in_place_confirm"]
   },
   "kinds": {
     "account": {

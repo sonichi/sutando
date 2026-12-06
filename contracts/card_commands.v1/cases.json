@@ -28,6 +28,10 @@
     {"command": "card:account:worker:add", "expect": "pass"},
     {"command": "card:account:core:add", "uses_input": true, "expect": "pass"},
     {"command": "card:account:core:0123456789abcdef", "uses_input": true, "expect": "pass"},
+    {"command": "card:account:core:0123456789abcdef", "confirm": true, "expect": "pass"},
+    {"command": "card:account:core:add", "confirm": true, "expect": "pass"},
+    {"command": "card:model:core:sonnet-1m", "confirm": true, "expect": "pass"},
+    {"command": "card:runtime:core:codex", "confirm": true, "expect": "pass"},
     {"command": "card:model:core:sonnet-1m", "expect": "model"},
     {"command": "card:model:agent:id.0123456789abcdef01234567", "expect": "model"},
     {"command": "card:model:worker:sonnet-1m", "expect": "pass"},
@@ -86,6 +90,32 @@
                "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
                  {"kind": "reply", "reply": "Submit", "uses_input": true, "command": "card:account:core:add"}]}]}]}]},
       "substitute": false
+    },
+    {
+      "name": "a marked menu with a pick that asks before leaving an unsaved sign-in",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef",
+                  "confirm": "The sign-in in use is not saved. Switch anyway?"},
+                 {"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]}]}]}]},
+      "substitute": false
+    },
+    {
+      "name": "a marked menu whose only question is on a command the client passes through",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef"},
+                 {"kind": "reply", "reply": "Forget bob@example.com", "command": "card:account:core:forget-0123456789abcdef",
+                  "confirm": "Forget bob@example.com?"}]}]}]}]},
+      "substitute": true
+    },
+    {
+      "name": "the same menu once nothing asks",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef"},
+                 {"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]}]}]}]},
+      "substitute": true
     },
     {
       "name": "a card that is only titled Account",

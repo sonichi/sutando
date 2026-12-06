@@ -6,6 +6,10 @@ Run: python3 tests/card-commands-contract.test.py
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 import hashlib
 import importlib.util
 import json
@@ -21,9 +25,9 @@ import agent_card as ac  # noqa: E402
 
 CONTRACT = ROOT / "contracts" / "card_commands.v1"
 HASHES = {
-    "README.md": "13876f3f66cd9ebce583e1722ffdf54de1cbc110f9962efac0e5ae85a712b3e7",
-    "cases.json": "4cf0cf4382e8afbedbac63aad0800fc968e6871eff782a962fe69b50e1c8b1d1",
-    "commands.json": "137fa61b2ec86fe77a907b5d45f207b9070cdb0a696add685e6e0d42a23acce7",
+    "README.md": "3f0d665aeea350a533076c2cce4c2b84af0779781f35249f02ae2a137cac12dc",
+    "cases.json": "d17f2c39a8a0bf911c3233c933e8f5c506b649b741bed3326c483c41ce8be4f4",
+    "commands.json": "3f8e69cd64f5e3ee38e305bceac8709b60cee1d3214a48ce0f1296a1546a217f",
 }
 SPEC = json.loads((CONTRACT / "commands.json").read_text(encoding="utf-8"))
 CASES = json.loads((CONTRACT / "cases.json").read_text(encoding="utf-8"))
@@ -55,7 +59,7 @@ def _names(entries: list, verb: str) -> list:
     return [e for e in entries if verb in e.get("verbs", ()) or ("pattern" in e and re.fullmatch(e["pattern"], verb))]
 
 
-def treatment(command: str, uses_input: bool = False) -> tuple:
+def treatment(command: str, uses_input: bool = False, confirm: bool = False) -> tuple:
     """(what a client does with the tap, whether the contract names its verb): the README's rule."""
     parsed = ac.parse_reply(command)
     kind = SPEC["kinds"].get(parsed.kind) if parsed else None
@@ -63,7 +67,9 @@ def treatment(command: str, uses_input: bool = False) -> tuple:
         return "pass", False
     acts, passes = _names(kind["in_place"], parsed.verb), _names(kind["pass"], parsed.verb)
     named = bool(acts or passes)
-    if uses_input or parsed.target not in kind["targets"] or not acts:
+    barred = (uses_input and "uses_input" in SPEC["never_in_place_with"]) or (
+        confirm and "confirm" in SPEC["never_in_place_with"])
+    if barred or parsed.target not in kind["targets"] or not acts:
         return "pass", named
     return acts[0]["action"], named
 
@@ -83,8 +89,11 @@ def leaves(card: dict) -> list:
 
 def may_substitute(card: dict) -> bool:
     rule = SPEC["substitute_account_block"]
-    barred = ("input" in rule["never_with"] and "input" in card) or (
-        "uses_input" in rule["never_with"] and any(leaf.get("uses_input") for leaf in leaves(card)))
+    never = rule["never_with"]
+    barred = ("input" in never and "input" in card) or any(
+        ("uses_input" in never and leaf.get("uses_input"))
+        or ("in_place_confirm" in never and leaf.get("confirm") and treatment(leaf.get("command") or "")[0] != "pass")
+        for leaf in leaves(card))
     return isinstance(card.get(rule["requires"]), dict) and not barred
 
 
@@ -100,8 +109,9 @@ def engine_cards() -> dict:
     cards = {}
     for rt in ("claude", "codex"):
         cur = {"runtime": rt, "signed_in": True, "shown": "alice@example.com", "email": "alice@example.com", "key": KEY,
-               "local": rt == "claude", "replace": KEY, "note": ""}
+               "local": rt == "claude", "replace": "", "note": ""}
         cards[f"account menu ({rt})"] = account.menu_card(cur, others, names=names)[1]
+        cards[f"account menu, sign-in not saved ({rt})"] = account.menu_card(dict(cur, replace=KEY), others, names=names)[1]
         cards[f"account menu, limit ({rt})"] = account.menu_card(cur, others, retry=True, names=names)[1]
     cards["sign-in code box"] = account.code_card("https://claude.ai/oauth/authorize?x=1", NONCE, SEAL, 2e9)[1]
     cards["Anthropic key box"] = account.key_card(NONCE, SEAL, 2e9)[1]
@@ -144,8 +154,9 @@ class Contract(unittest.TestCase):
 
     def test_every_case_gets_the_treatment_the_rule_gives(self):
         for case in CASES["commands"]:
-            with self.subTest(case["command"], uses_input=case.get("uses_input", False)):
-                self.assertEqual(treatment(case["command"], case.get("uses_input", False))[0], case["expect"])
+            flags = (bool(case.get("uses_input")), bool(case.get("confirm")))
+            with self.subTest(case["command"], flags=flags):
+                self.assertEqual(treatment(case["command"], *flags)[0], case["expect"])
         expected = {c["expect"] for c in CASES["commands"]}
         actions = {e["action"] for k in SPEC["kinds"].values() for e in k["in_place"]}
         self.assertEqual(expected, actions | {"pass"}, "an action has no case")
@@ -163,7 +174,7 @@ class Engine(unittest.TestCase):
                 command = leaf.get("command")
                 if not command:
                     continue
-                does, named = treatment(command, bool(leaf.get("uses_input")))
+                does, named = treatment(command, bool(leaf.get("uses_input")), bool(leaf.get("confirm")))
                 if ac.parse_reply(command).kind not in SPEC["kinds"]:
                     continue    # a kind the contract does not list is passed through by its rule
                 self.assertTrue(named, f"{name}: {command} is a verb the contract does not name")
@@ -186,6 +197,15 @@ class Engine(unittest.TestCase):
         self.assertTrue(may_substitute(marked))
         self.assertFalse(may_substitute({k: v for k, v in marked.items() if k != "account_controls"}))
         self.assertFalse(may_substitute(cards["model menu"]) or may_substitute(cards["runtime menu"]))
+
+    def test_a_menu_that_asks_before_a_pick_is_drawn_as_sent_and_its_pick_is_passed_through(self):
+        card = engine_cards()["account menu, sign-in not saved (claude)"]
+        asking = [leaf for leaf in leaves(card) if leaf.get("confirm") and treatment(leaf["command"])[0] != "pass"]
+        self.assertTrue(asking, "the engine asks before leaving a sign-in that is not saved")
+        self.assertFalse(may_substitute(card))
+        for leaf in asking:
+            self.assertEqual(treatment(leaf["command"], confirm=True)[0], "pass", leaf["command"])
+            self.assertEqual(treatment(leaf["command"])[0], "use", "the same pick without the question")
 
     def test_every_verb_the_local_agent_adapters_build_is_one_the_contract_names(self):
         for command in adapter_commands():
