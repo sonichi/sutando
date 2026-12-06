@@ -3173,6 +3173,9 @@ WID, WDM = "w1", "!worker-dm:s.space"
 WROW = {"instance": "s-space-aaaaaaaa", "worker": WID, "owner_mxid": OWNER, "agent_mxid": "@w.agent:s.space"}
 
 
+REAL_WORKER_SHARES = acc.worker_shares
+
+
 class WorkerAccountCard(SelfRunBase):
     """A pool worker's own account card, in the owner's DM with it: the core's saved sign-ins when it shares
     the core's folder, each asking first; honoured only there, only for the owner's click."""
@@ -3286,6 +3289,31 @@ class WorkerAccountCard(SelfRunBase):
         rc, out = self.tap(self.USE, eid)
         self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}))
         self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+
+    def test_whether_a_worker_shares_the_folder_is_the_pools_answer_and_unknown_when_it_has_none(self):
+        import pool_account_move
+        acc.WORKER = WID
+        for answer, want in ((True, True), (False, False)):
+            with mock.patch.object(pool_account_move, "shares_folder", lambda ws, wid, session: answer):
+                self.assertIs(REAL_WORKER_SHARES(self.ws), want)
+        with mock.patch.object(pool_account_move, "shares_folder", side_effect=RuntimeError("no record")):
+            self.assertIsNone(REAL_WORKER_SHARES(self.ws))
+
+    def test_a_worker_with_no_single_connection_posts_nothing(self):
+        with mock.patch.object(connections, "worker_identities", lambda w, ws=None: []):
+            rc, out = self.run_w(["post", "--room", WDM])
+        self.assertEqual((rc, out["status"]), (1, "failed"), out)
+        with mock.patch.object(connections, "read_rows", side_effect=RuntimeError("unread")):
+            self.assertEqual(acc.worker_of_room(self.ws, WDM), "")
+
+    def test_a_workers_card_is_sent_through_the_workers_own_actions(self):
+        import pool_room_handoff
+        acc.WORKER = WID
+        seen = []
+        with mock.patch.object(pool_room_handoff, "worker_actions",
+                               lambda row: seen.append(row) or mock.Mock(execute="the worker's")):
+            self.assertEqual(acc._execute(self.ws, WROW["instance"]), "the worker's")
+        self.assertEqual(seen, [WROW])
 
     def test_the_cores_own_card_is_unchanged(self):
         rc, out = self.run_(["post", "--room", DM])
