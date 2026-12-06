@@ -602,6 +602,36 @@ class AWorkerWithNoIdentityOfItsOwn(TaskCase):
                         self.assertEqual(self.reason(ROOM, environ), reason)
         self.assertEqual(C.WORKER_ACTS_AS_CORE_REASONS, ("no_identity",))
 
+    def test_a_parked_only_identity_is_refused_like_a_disabled_one_whatever_the_switch_says(self):
+        self.record(rows(parked=True))
+        for value in ("", "1"):
+            with self.subTest(opt_in=value):
+                for room in (ROOM, None):
+                    self.assertEqual(self.reason(room, {**SEAT, OPT_IN: value}), "disabled")
+                with mock.patch.dict("os.environ", {**SEAT, OPT_IN: value}), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(_gateway.RoomConnectionError):
+                        _gateway.gateway(ROOM)
+                    self.assertIsNone(notify._gateway_config("ag2space", ROOM))
+
+    def test_a_parked_row_beside_an_active_one_never_serves(self):
+        beta_own = C.worker_instance_for("beta-fixture.net", W)
+        VAULT[C.token_ref_for(beta_own)] = BETA + "|parked-secret"
+        self.record(rows() + [row("beta-fixture.net", beta_own, BETA, "@helper:beta-fixture.net", worker=W, parked=True)])
+        for value in ("", "1"):
+            with self.subTest(opt_in=value):
+                environ = {**SEAT, OPT_IN: value}
+                self.assertEqual(self.instance(ROOM, environ), OWN)
+                self.assertEqual(self.instance(None, environ), OWN, "the parked row is not a second home")
+                with self.assertRaises(C.NoConnectionForRoom) as cm:
+                    C.connection_for_room(BETA_ROOM, self.ws, environ)
+                self.assertIn("no identity of its own", str(cm.exception))
+
+    def test_a_task_addressed_to_its_parked_agent_is_refused(self):
+        self.record(rows(parked=True))
+        own = write_task(self.ws, f"task-{OWN}~abc123", ROOM, OWN_AGENT)
+        self.assertIn("neither this worker's agent nor the core's", self.refused(ROOM, own))
+
     def test_the_cores_session_is_unchanged_whatever_the_switch_says(self):
         for value in ("", "1"):
             environ = {**CORE_ENV, OPT_IN: value}

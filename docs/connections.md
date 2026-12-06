@@ -603,13 +603,13 @@ answers before the rule above:
   review gap raised on #6760).
   A mismatch is refused, never answered as another identity;
 - a post with no task is the worker's own: its row on the room's server, with the token its vault
-  key holds and its `agent_mxid`; with no room or a domainless one, its only enabled row. A core
+  key holds and its `agent_mxid`; with no room or a domainless one, its only serving row (neither disabled nor parked). A core
   lane's own owner DM (`state/owner-routing[.<instance>].json`, under the row's instance or a
   launch-key alias its bridge runs as) stays the core's. A server the worker has no row on is
   refused, never posted as the core;
 - when nothing serves the room the post is refused (`NoConnectionForRoom`), never sent with the
   shared env or vault token;
-- a worker's session with no enabled row of its own (none, or only disabled ones) is refused
+- a worker's session with no serving row of its own (none, or only disabled or parked ones) is refused
   (`WorkerHasNoIdentity`: `no_identity`, `disabled`, `record_missing`, `record_unreadable`), never
   sent as the core, except that a core task it holds, bound as above, is still answered as that core
   agent. `connections.worker_acts_as_core` is the one exception: with the worker-pool switch

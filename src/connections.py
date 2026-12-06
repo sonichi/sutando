@@ -1760,14 +1760,14 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
     NoConnectionForRoom when the domain has no row, or its row is disconnected.
     In a pool worker's session (`session_worker`) with an identity of its own, `acting_identity`
     decides; a reply to `task_file` posts as the agent `task_reply_agent` binds it to, or is refused.
-    A worker's session with no enabled identity of its own is refused (WorkerHasNoIdentity) unless
+    A worker's session with no serving identity of its own is refused (WorkerHasNoIdentity) unless
     `worker_acts_as_core` allows it; a core task it holds is still answered as that core agent."""
     worker = session_worker(environ)
     try:
         every = _read(record_path(workspace))
     except (SchemaError, OSError):
         every = None
-    if worker and not _enabled_own(every or [], worker):
+    if worker and not _serving_own(every or [], worker):
         try:
             worker_acts_as_core(worker, workspace, environ)
         except WorkerHasNoIdentity as e:
@@ -1778,7 +1778,7 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
     if every is None:
         return None
     agent = ""
-    if task_file is not None and _enabled_own(every, worker):
+    if task_file is not None and _serving_own(every, worker):
         agent = task_reply_agent(task_file, room_id, worker, every, workspace)
     own = acting_identity(every, room_id, worker, workspace, agent)
     if own is not None:
@@ -2672,8 +2672,9 @@ def session_worker(environ: Optional[Mapping[str, str]] = None) -> str:
     return worker if WORKER_RE.match(worker) else ""
 
 
-def _enabled_own(rows: list, worker: str) -> list:
-    return [r for r in rows if worker and r.get("worker") == worker and not r.get("disabled")]
+def _serving_own(rows: list, worker: str) -> list:
+    """`worker`'s own rows a lane serves (`_serving`: neither disabled nor parked), the MCP and note paths' test."""
+    return [r for r in rows if worker and r.get("worker") == worker and _serving(r)]
 
 
 def _agent_of(row: Mapping[str, object]) -> str:
@@ -2682,7 +2683,7 @@ def _agent_of(row: Mapping[str, object]) -> str:
 
 def acting_identity(rows: list, room_id: Optional[str], worker: str,
                     workspace: Optional[Path] = None, task_agent: str = "") -> Optional[dict]:
-    """The row `worker`'s session acts through in `room_id`; None when it has no enabled identity
+    """The row `worker`'s session acts through in `room_id`; None when it has no serving identity
     row of its own (or is the core's session), leaving the install's rule. Identity comes from the
     task, never from which lane once handled the room:
     - answering a task (`task_agent`, as `task_reply_agent` bound it): exactly that agent's row, the
@@ -2691,7 +2692,7 @@ def acting_identity(rows: list, room_id: Optional[str], worker: str,
       WorkerRoomAmbiguous when it holds one on several servers), except a core lane's own owner DM,
       which stays the core's.
     NoConnectionForRoom when nothing serves the room: never the core or the shared token in its place."""
-    own = _enabled_own(rows, worker)
+    own = _serving_own(rows, worker)
     if not own:
         return None
     server = server_of_room(room_id or "")
@@ -2787,7 +2788,7 @@ def task_reply_agent(task_file, room_id: Optional[str], worker: str, rows: list,
     task_room = str(headers.get("channel_id") or headers.get("source_room_id") or "").strip()
     if not task_room or task_room != (room_id or ""):
         refuse("the post's room is not the task's room")
-    if any(agent == _agent_of(r) for r in _enabled_own(rows, worker)):
+    if any(agent == _agent_of(r) for r in _serving_own(rows, worker)):
         return agent
     if not any(agent == _agent_of(r) for r in _core_rows(rows)):
         refuse(f"it is addressed to {agent}, neither this worker's agent nor the core's")
