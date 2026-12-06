@@ -239,6 +239,15 @@ class Show(Base):
             rc, out = self.run_(["show", "apps"], task("show my apps"), execute=fake.execute)
         self.assertEqual(out, {"status": "posted", "event_id": "$card"})
 
+    def test_a_worker_seat_refused_the_core_lane_gets_a_failed_result_not_a_traceback(self):
+        import pool_provision
+        refusal = cards.connections.WorkerSeatNotCore("own_identity", "worker w1 acts as its own agent")
+        with mock.patch.object(cards, "read_connections", lambda ws: (ROWS, BRIDGES)), \
+                mock.patch.object(pool_provision, "core_actions", mock.Mock(side_effect=refusal)):
+            rc, out = self.run_(["show", "connections"], task("show my connections"))
+        self.assertEqual((rc, out), (1, {"status": "failed", "why": "WorkerSeatNotCore: own_identity: worker w1 acts as its own agent"}))
+        self.assertIsNone(cards.issued_cards.live(self.ws, "$card"))
+
     def test_anyone_else_or_any_other_room_is_refused_before_anything_is_read(self):
         fake = Fake()
         read = mock.Mock(side_effect=AssertionError("read"))

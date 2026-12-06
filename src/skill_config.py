@@ -69,6 +69,16 @@ def config_value(key: str, manifest: Optional[Path] = None, cli=None,
     return str(cfg.get(key) or "").strip()
 
 
+def declaring_manifest(key: str, roots=None) -> Optional[Path]:
+    """The manifest under the skill roots (`skill_roots.skill_roots`, in their order) whose `config` block
+    declares `key`, for a core reader that names no skill; None when none does."""
+    import skill_roots
+    for _, manifest in skill_roots._manifests(skill_roots.skill_roots() if roots is None else roots):
+        if key in manifest_config(manifest):
+            return manifest
+    return None
+
+
 def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = None) -> bool:
     """True only when the key reads as true; any fault reads as off."""
     try:

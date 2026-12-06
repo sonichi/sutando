@@ -2888,16 +2888,18 @@ def require_core_seat(workspace: Optional[Path] = None, environ: Optional[Mappin
     worker_acts_as_core(worker, workspace, environ)
 
 
-# The pool's opt-in as the launchers read it (CLI > env > the host's .env); unset is its manifest default, off.
+# The pool's opt-in, read CLI > env > the host's .env > the worker-pool manifest, which ships it off.
 POOL_ACT_AS_CORE_KEY = "WORKER_POOL_ACT_AS_CORE"
 
 
-def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None) -> bool:
+def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None, manifest: Optional[Path] = None) -> bool:
     """Whether a worker seat launched now carries the opt-in (`WORKER_ACT_AS_CORE_ENV`): the one parser both
-    launchers and health-check use. A running seat keeps the value it was launched with until reseated."""
+    launchers and health-check use, read CLI > env > the host's .env > the manifest that declares the key
+    (`manifest`, else `skill_config.declaring_manifest`). A running seat keeps its launch value until reseated."""
     import skill_config
+    manifest = manifest if manifest is not None else skill_config.declaring_manifest(POOL_ACT_AS_CORE_KEY)
     # Exactly the values the launchers have always accepted, case included: widening an authority opt-in is its own change.
-    return skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ) in ("1", "true", "yes", "on")
+    return skill_config.config_value(POOL_ACT_AS_CORE_KEY, manifest, environ=environ) in ("1", "true", "yes", "on")
 
 
 def worker_identity_gap(worker: str, workspace: Optional[Path] = None, opted_in: bool = False) -> str:

@@ -332,6 +332,30 @@ class TheLaunchers(Base):
         self.assertNotIn("case ", (self.HELPER).read_text().split("worker_act_as_core() {")[1].split("}")[0],
                          "the launchers parse the switch through connections, not a shell matcher of their own")
 
+    def test_every_tier_reads_the_same_in_the_launchers_and_the_probe(self):
+        """CLI > env > host .env > the worker-pool manifest, as the launchers always read it."""
+        import skill_config
+        repo = self.root / "tier-repo"
+        (repo / "skills" / "worker-pool").mkdir(parents=True)
+        (repo / "src").symlink_to(ROOT / "src")
+        manifest = repo / "skills" / "worker-pool" / "manifest.json"
+        script = f'. "{self.HELPER}"; printf "[%s]" "$(worker_act_as_core "{repo}" "{sys.executable}")"'
+        for in_manifest, env, on in (("1", None, True), ("on", None, True), ("1", "0", False), ("0", "1", True),
+                                     ("1", "", True), ("TRUE", None, False), ("0", None, False), (None, None, False)):
+            with self.subTest(manifest=in_manifest, env=env):
+                manifest.write_text(json.dumps({"config": {} if in_manifest is None else {C.POOL_ACT_AS_CORE_KEY: in_manifest}}))
+                environ = {} if env is None else {C.POOL_ACT_AS_CORE_KEY: env}
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                                   env=hermetic_env(**environ))
+                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if on else "[]"), r.stderr)
+                self.assertEqual(C.pool_act_as_core_configured(environ, manifest), on)
+                found = skill_config.declaring_manifest(C.POOL_ACT_AS_CORE_KEY, [repo / "skills"])
+                self.assertEqual(found, None if in_manifest is None else manifest)
+                with mock.patch.object(skill_config, "declaring_manifest", return_value=found):
+                    self.assertEqual(C.pool_act_as_core_configured(environ), on, "the probe finds the same manifest")
+        self.assertEqual(skill_config.declaring_manifest(C.POOL_ACT_AS_CORE_KEY),
+                         ROOT / "skills" / "worker-pool" / "manifest.json")
+
     def test_the_switch_is_declared_off_in_the_manifest(self):
         cfg = json.loads((ROOT / "skills" / "worker-pool" / "manifest.json").read_text())["config"]
         self.assertEqual(cfg["WORKER_POOL_ACT_AS_CORE"], "0")
