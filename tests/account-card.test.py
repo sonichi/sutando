@@ -2830,11 +2830,12 @@ class SelfRunClaudeRows(SelfRunBase):
         card = self.card()
         item = next(i for i in account_menu(card) if i["label"].startswith("alice@"))
         self.assertEqual((item["label"], item["reply"], item["command"]),
-                         ("alice@example.com · Acme (sign in again)", "Sign in to alice@example.com · Acme again",
-                          "card:account:core:add"))
+                         ("alice@example.com · Acme (sign in again)",
+                          "Add account, to sign in to alice@example.com · Acme again", "card:account:core:add"))
         self.assertNotIn(f"card:account:core:{self.ka}", [i.get("command") for i in account_menu(card)])
         self.assertIn("alice@example.com · Acme can't be switched to: its saved sign-in no longer works. Pick it in "
-                      "the menu to sign in again.", card["text"])
+                      "the menu to add an account, and sign in to that same account and organisation: the sign-in is "
+                      "saved for whichever one you choose on the sign-in page.", card["text"])
         self.assertEqual(json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))["accessToken"], SECRET_A)  # still kept
 
     def test_a_refusal_that_cannot_be_noted_is_still_answered_as_expired(self):

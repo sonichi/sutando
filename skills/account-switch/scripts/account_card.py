@@ -151,8 +151,9 @@ KEY_VERB_RE = re.compile(r"apikey-(save|cancel)\.([0-9a-f]{16})")
 ENTRY_RE = re.compile(r"(?:%s)?[0-9a-f]{16}" % re.escape(api_keys.PREFIX))
 CURRENT_TAG = " (current)"
 DEAD_TAG = " (sign in again)"
-DEAD_NOTE = ("{names} can't be switched to: {its} saved sign-in no longer works. Pick it in the menu to sign in "
-             "again.")
+DEAD_NOTE = ("{names} can't be switched to: {its} saved sign-in no longer works. Pick it in the menu to add an "
+             "account, and sign in to that same account and organisation: the sign-in is saved for whichever one "
+             "you choose on the sign-in page.")
 UNSAVED_CONFIRM = ("The sign-in in use isn't saved, so going back to it may need a new sign-in. To keep it, cancel "
                    "and tap \"Replace saved sign-in\" first. Switch anyway?")
 IN_USE_WORDS = "In use: "
@@ -763,9 +764,9 @@ def account_items(cur: dict, others: list, names: dict, signed_out: bool = False
         tag = name[len(masked_label(s["label"])):]   # the " #N" kept whole when the label is cut
         mine = in_use and i == 0
         if s.get("dead") and not mine:
-            # A sign-in known not to refresh is not offered as a switch: its item starts a new sign-in.
+            # A sign-in known not to refresh is not offered as a switch: its item is "Add account", so named.
             items.append(ac.button(_fit(name, tag, DEAD_TAG), "reply",
-                                   reply=f"Sign in to {name} again"[: ac.LIMITS["reply"]],
+                                   reply=f"{ADD_WORDS}, to sign in to {name} again"[: ac.LIMITS["reply"]],
                                    command=ac.reply(KIND, TARGET, ADD)))
             continue
         # The account in use is information: no command, and words no "Use …" pick can share, so a pick whose

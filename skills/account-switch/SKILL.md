@@ -96,8 +96,11 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   personal organisation is otherwise left out. Labels that still read alike get " #1", " #2".
 - **A sign-in known not to refresh is not offered as a switch.** When the token endpoint refuses a saved
   sign-in's refresh token (`invalid_grant`), the list notes it (no secret). The card then shows that
-  account as "<label> (sign in again)", whose tap starts "Add account", and says "<label> can't be
-  switched to: its saved sign-in no longer works. Pick it in the menu to sign in again." A check that
+  account as "<label> (sign in again)", whose tap is the ordinary "Add account" (its words say so), and
+  says "<label> can't be switched to: its saved sign-in no longer works. Pick it in the menu to add an
+  account, and sign in to that same account and organisation: the sign-in is saved for whichever one you
+  choose on the sign-in page." The new sign-in is saved under the account it turns out to be, never
+  under the entry tapped. A check that
   could not be made (no answer, a proxy's refusal, another status) never marks it. Saving that account's
   sign-in again clears the note.
 - **Leaving an unsaved sign-in asks first.** While the card says the sign-in in use isn't saved, each
