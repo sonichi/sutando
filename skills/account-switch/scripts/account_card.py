@@ -907,10 +907,10 @@ WORKER_SHARED = ("I use the same sign-in as the core. Switching it here changes 
 WORKER_OWN = "I sign in from a folder of my own, so my account is not changed from this card."
 WORKER_ELSEWHERE = "I use the core's sign-in. Ask the core for its account card to change it."
 WORKER_ADD = "To add an account or an API key, ask the core for its account card."
-WORKER_CONFIRM = "This switches the core and every worker that shares its sign-in to {label}. Switch anyway?"
 # A "Use" on a worker's card only asks: the switch needs a tap on the card this posts, with the nonce kept for it.
+# Its verb is one no client acts on itself, so the tap always reaches the worker.
 WORKER_CONFIRM_ID = "worker-account-switch-confirm"
-WORKER_VERB_RE = re.compile(r"switch-(confirm|cancel)\.([0-9a-f]{16})")
+WORKER_VERB_RE = re.compile(r"switch-(ask|confirm|cancel)\.([0-9a-f]{16})")
 CONFIRM_TTL_S = 300
 CONFIRM_WORDS, KEEP_WORDS = "Switch the core and every worker", "Keep the account in use"
 WORKER_ASK = ("This switches the core and every worker that shares its sign-in to {label}. Nothing has changed yet. "
@@ -963,7 +963,7 @@ def worker_switches(ws: Path) -> bool:
 
 def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
     """(body, card) of a worker's own account card: which sign-in it uses and, when that is the core's own
-    saved-sign-in folder, a "Use" per saved sign-in that asks first. Adding stays on the core's card."""
+    saved-sign-in folder, a "Use" per saved sign-in that only asks. Adding stays on the core's card."""
     shared = worker_shares(ws)
     if shared is False:
         return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=WORKER_OWN,
@@ -977,8 +977,7 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
     cap = ac.LIMITS["label"]
     items = [ac.button(((cur.get("shown") or "In use") + CURRENT_TAG)[-cap:], "reply", reply="In use", disabled=True)]
     items += [ac.button(s["label"][:cap], "reply", reply=f"Use {s['label']}"[:ac.LIMITS["reply"]],
-                        command=ac.reply(KIND, TARGET, s["key"]),
-                        confirm=WORKER_CONFIRM.format(label=s["label"])[:ac.LIMITS["confirm"]])
+                        command=ac.reply(KIND, TARGET, f"switch-ask.{s['key']}"))
               for s in picks[:ac.LIMITS["menu_items"] - 1]]
     menu = ac.button("Change", "menu", items=items)
     body, card = ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words,
@@ -1057,13 +1056,12 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
     confirmation of a switch to the saved sign-in `key`. A "Use" only asks: it never switches."""
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     tap, sender, t = str(headers.get("source_message_id") or ""), str(headers.get("user_id") or ""), now()
-    verb = command.verb
-    answer = WORKER_VERB_RE.fullmatch(verb)
-    if command.kind != KIND or command.target != TARGET or not (answer or KEY_RE.fullmatch(verb)) \
-            or not worker_switches(ws):
+    answer = WORKER_VERB_RE.fullmatch(command.verb)
+    if command.kind != KIND or command.target != TARGET or not answer or not worker_switches(ws):
         return _emit({"status": "refused", "say": GONE}, 2), ""
-    if answer:
-        kind, nonce = answer.groups()
+    kind, verb = answer.groups()
+    if kind != "ask":
+        nonce = verb
         key = take_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender, "event": event}, t)
         if not key or offered_keys(ws, event) != [key]:
             audit(ws, headers, "-", "refused:confirmation", t)

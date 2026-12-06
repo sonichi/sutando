@@ -3262,9 +3262,8 @@ class WorkerAccountCard(WorkerBase):
         items = card["groups"][0]["rows"][0]["actions"][0]["items"]
         picks = [i for i in items if i.get("command")]
         self.assertEqual([(i["reply"], i["command"]) for i in picks],
-                         [(self.USE, ac.reply(acc.KIND, acc.TARGET, acc.signins.account_digest(ACCT_A)))])
-        self.assertIn("the core and every worker", picks[0]["confirm"])
-        self.assertIn("Switch anyway?", picks[0]["confirm"])
+                         [(self.USE, ac.reply(acc.KIND, acc.TARGET, "switch-ask." + acc.signins.account_digest(ACCT_A)))])
+        self.assertNotIn("confirm", picks[0], "the one question is the engine's confirmation card")
         self.assertNotIn(acc.ADD_WORDS, json.dumps(card))
         self.assertFalse(card.get("buttons"))
 
@@ -3291,10 +3290,11 @@ class WorkerAccountCard(WorkerBase):
         self.assertNotEqual(out["status"], "done")
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
 
-    def test_only_a_saved_sign_in_acts_from_a_workers_card(self):
+    def test_nothing_but_its_own_ask_acts_from_a_workers_card_not_even_a_bare_saved_sign_in(self):
         _, eid = self.card()
         entry = acc.issued_cards.live(self.ws, eid)
-        for verb in (acc.ADD, acc.KEY_ADD, acc.FORGET + acc.signins.account_digest(ACCT_A)):
+        for verb in (acc.ADD, acc.KEY_ADD, acc.FORGET + acc.signins.account_digest(ACCT_A),
+                     acc.signins.account_digest(ACCT_A)):
             entry["offers"]["X"] = ac.reply(acc.KIND, acc.TARGET, verb)
             with mock.patch.object(acc.issued_cards, "live", lambda ws, event, now=None: entry if event == eid else None):
                 rc, out = self.tap("X", eid)

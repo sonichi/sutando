@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,8 +27,8 @@ import agent_card as ac  # noqa: E402
 CONTRACT = ROOT / "contracts" / "card_commands.v1"
 HASHES = {
     "README.md": "602724c903e6d26748d213307f672b19f490f621f7cedc0a3c244b1de5a5c221",
-    "cases.json": "a9269bca32ddcfca19c1af03240d54979c6aa06b7686ab85c0a0262a89ba6635",
-    "commands.json": "770d799cb297d056052113094c64d937fb268cb59875266eb62361cc60a9499b",
+    "cases.json": "71539cfbb0e1d0e30000dd67ec4e30e4f332b9dc42595411f01337049ab2a57a",
+    "commands.json": "2ee6cfeeecab862ee13bf5548d4cd447a72aa4cc25414d3d8d5f7408a00d5416",
 }
 SPEC = json.loads((CONTRACT / "commands.json").read_text(encoding="utf-8"))
 CASES = json.loads((CONTRACT / "cases.json").read_text(encoding="utf-8"))
@@ -147,6 +148,10 @@ def engine_cards() -> dict:
     cards["Anthropic key box"] = account.key_card(NONCE, SEAL, 2e9)[1]
     cards["OpenAI key box"] = account.key_card(NONCE, SEAL, 2e9, account.codex_keys.KIND)[1]
     cards["worker switch confirmation"] = account.confirm_card("bob@example.com", NONCE, 2e9)[1]
+    with mock.patch.object(account, "worker_shares", lambda ws: True), \
+            mock.patch.object(account, "worker_switches", lambda ws: True):
+        cur = {"runtime": "claude", "signed_in": True, "shown": "alice@example.com", "email": "alice@example.com", "key": KEY}
+        cards["worker account menu"] = account.worker_card(ROOT, cur, others[:1])[1]
     picks = [("claude-sonnet-5[1m]", "Sonnet 5 (1M)", "sonnet-1m"), ("claude-opus-5", "Opus 5", "opus")]
     cards["model menu"] = model.menu_card("claude-opus-5", picks)[1]
     cards["runtime menu"] = runtime.menu_card("claude")[1]
@@ -225,6 +230,16 @@ class Engine(unittest.TestCase):
             acts = [leaf["command"] for leaf in leaves(card)
                     if leaf.get("command") and of_leaf(card, leaf)[0] != "pass"]
             self.assertEqual(acts, [], f"{name}: a client would run these itself")
+
+    def test_a_workers_account_menu_has_no_pick_a_client_makes_itself_or_asks_about(self):
+        card = engine_cards()["worker account menu"]
+        picks = [leaf for leaf in leaves(card) if leaf.get("command")]
+        self.assertEqual([p["command"] for p in picks], [ac.reply("account", "core", "switch-ask." + OTHER)])
+        for leaf in picks:
+            self.assertEqual(of_leaf(card, leaf), ("pass", True), leaf["command"])
+            self.assertNotIn("confirm", leaf)
+        self.assertEqual([i["label"] for i in kept(card["groups"][0]["rows"][0]["actions"][0]["items"])],
+                         ["bob@example.com"], "a drawn block keeps the pick as the engine sent it")
 
     def test_a_workers_switch_confirmation_is_only_ever_sent_to_the_engine(self):
         card = engine_cards()["worker switch confirmation"]
