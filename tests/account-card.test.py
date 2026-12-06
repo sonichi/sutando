@@ -3169,6 +3169,130 @@ class SelfRunClaudeRows(SelfRunBase):
                       out["say"])
 
 
+WID, WDM = "w1", "!worker-dm:s.space"
+WROW = {"instance": "s-space-aaaaaaaa", "worker": WID, "owner_mxid": OWNER, "agent_mxid": "@w.agent:s.space"}
+
+
+class WorkerAccountCard(SelfRunBase):
+    """A pool worker's own account card, in the owner's DM with it: the core's saved sign-ins when it shares
+    the core's folder, each asking first; honoured only there, only for the owner's click."""
+
+    def setUp(self):
+        super().setUp()
+        self.both_saved()                                                  # on B, A saved (the core's own cards)
+        self.shares = True
+        dms = lambda row, ws=None: WDM if row.get("worker") else DM  # noqa: E731
+        for target, name, value in ((connections, "read_rows", lambda ws=None: [CORE, WROW]),
+                                    (connections, "owner_dm", dms),
+                                    (connections, "worker_identities", lambda w, ws=None: [WROW] if w == WID else []),
+                                    (acc, "_owner_dm", lambda ws, core: dms(core)),
+                                    (acc, "worker_shares", lambda ws: self.shares)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(setattr, acc, "WORKER", "")
+
+    def run_w(self, argv):
+        acc.WORKER = ""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = acc.main(["--workspace", str(self.ws)] + argv, core=None, popen=self.launch, run=self.claude_run,
+                          execute=lambda *a, **k: self.fake.execute(*a, **k), codex_read=codex_read_from(self))
+        self.outputs.append(out.getvalue())
+        return rc, json.loads(out.getvalue())
+
+    def card(self):
+        rc, out = self.run_w(["post", "--room", WDM])
+        self.assertEqual((rc, out["status"]), (0, "posted"), out)
+        return self.fake.cards()[-1], out["event_id"]
+
+    def tap(self, label, event, **kw):
+        kw.setdefault("room", WDM)
+        kw.setdefault("reply_to_event", event)
+        kw.setdefault("card_click", json.dumps({"card_id": acc.WORKER_CARD_ID, "action": label}))
+        path = self.ws / "wtask.txt"
+        path.write_text(task(label, **kw))
+        return self.run_w(["reply", "--task-file", str(path)])
+
+    USE = "Use alice@example.com · Acme"
+
+    def test_the_card_is_the_workers_own_in_its_dm_and_every_pick_asks_first(self):
+        card, _ = self.card()
+        self.assertEqual((card["id"], self.fake.calls[-1][3]), (acc.WORKER_CARD_ID, WDM))
+        self.assertIn(acc.WORKER_SHARED, card["text"])
+        self.assertIn(acc.WORKER_ADD, card["text"])
+        self.assertEqual(card[acc.CONTROLS], {"runtime": "claude"})
+        items = card["groups"][0]["rows"][0]["actions"][0]["items"]
+        picks = [i for i in items if i.get("command")]
+        self.assertEqual([(i["reply"], i["command"]) for i in picks],
+                         [(self.USE, ac.reply(acc.KIND, acc.TARGET, acc.signins.account_digest(ACCT_A)))])
+        self.assertIn("the core and every worker", picks[0]["confirm"])
+        self.assertIn("Switch anyway?", picks[0]["confirm"])
+        self.assertNotIn(acc.ADD_WORDS, json.dumps(card))
+        self.assertFalse(card.get("buttons"))
+
+    def test_a_tap_there_by_the_owner_switches_the_shared_sign_in_once(self):
+        _, eid = self.card()
+        rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        self.assertEqual(self.fake.calls[-1][3], WDM, "its outcome is told in the worker's DM")
+        self.assertEqual(self.fake.cards()[-1]["id"], acc.WORKER_CARD_ID)
+
+    def test_nothing_but_the_owners_click_on_this_card_in_this_dm_acts(self):
+        _, eid = self.card()
+        core_card = json.dumps({"card_id": acc.CARD_ID, "action": self.USE})
+        for name, kw in (("another sender", {"user": "@mallory:s.space"}),
+                         ("a guest", {"user": "@guest:s.space", "tier": "guest"}),
+                         ("a room", {"kind": "group", "room": ROOM}),
+                         ("the core's DM", {"room": DM}),
+                         ("another card's id", {"card_click": core_card}),
+                         ("the words typed", {"card_click": ""}),
+                         ("another event", {"reply_to_event": "$nothing"})):
+            with self.subTest(name):
+                rc, out = self.tap(self.USE, eid, **kw)
+                self.assertNotIn(out["status"], ("done", "say"), out)
+                self.assertEqual(self.identity()["emailAddress"], "bob@work.io", name)
+
+    def test_a_tap_on_a_card_a_newer_one_replaced_is_refused_as_stale(self):
+        _, first = self.card()
+        self.sign_in(ACCT_A, OAUTH_A)
+        self.card()                                                        # on A now: this card offers B, not A
+        rc, out = self.tap(self.USE, first)
+        self.assertNotEqual(out["status"], "done")
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+
+    def test_only_a_saved_sign_in_acts_from_a_workers_card(self):
+        _, eid = self.card()
+        entry = acc.issued_cards.live(self.ws, eid)
+        for verb in (acc.ADD, acc.KEY_ADD, acc.FORGET + acc.signins.account_digest(ACCT_A)):
+            entry["offers"]["X"] = ac.reply(acc.KIND, acc.TARGET, verb)
+            with mock.patch.object(acc.issued_cards, "live", lambda ws, event, now=None: entry if event == eid else None):
+                rc, out = self.tap("X", eid)
+            self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}), verb)
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+
+    def test_a_worker_on_a_folder_of_its_own_or_an_unknown_one_offers_nothing(self):
+        for shares, words in ((False, acc.WORKER_OWN), (None, acc.WORKER_ELSEWHERE)):
+            with self.subTest(shares=shares):
+                self.shares = shares
+                card, eid = self.card()
+                self.assertIn(words, card["text"])
+                self.assertFalse(card.get("groups") or card.get("buttons"))
+                self.assertNotIn(acc.CONTROLS, card)
+        self.shares = True
+        _, eid = self.card()
+        self.shares = None                                                 # no longer known to share: the tap is refused
+        rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}))
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+
+    def test_the_cores_own_card_is_unchanged(self):
+        rc, out = self.run_(["post", "--room", DM])
+        self.assertEqual(self.fake.cards()[-1]["id"], acc.CARD_ID)
+        self.assertEqual(acc.WORKER, "")
+
+
 class SelfRunClaudeRefresh(SelfRunBase):
     """A token new to a saved account (a rotated refresh, a write-back, a sign-in elsewhere) is never kept
     without the owner's Replace, and recovery says success only when both stores read back."""

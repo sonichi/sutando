@@ -215,6 +215,14 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
 
 ## The workers on the same sign-in
 
+A pool worker asked for its account in the owner's DM with it (`/account`, "switch account") posts a card of
+its own there, as itself (`worker-account-switch`). When it signs in from the core's folder, on a self-run
+Claude core, the card says so and lists the core's saved sign-ins; each "Use" asks first ("This switches the
+core and every worker…"), and a confirmed tap runs the same switch as the core's card, on that shared folder.
+Adding an account or an API key stays on the core's card. A worker on a folder of its own, or one whose folder
+cannot be told, gets one line and no picks. Only the owner's click on that card, in that DM, acts; the
+worker's watcher runs it only for a card posted on a worker's own connection.
+
 Claude Code sessions that share one Claude folder pick up a sign-in made there by themselves, on
 their next request, unless the folder holds a stored sign-in file (`.credentials.json`). When the
 desktop's answer says a Claude core's switch is made, `await-core` also starts the worker pool's pass

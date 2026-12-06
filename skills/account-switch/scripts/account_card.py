@@ -899,12 +899,91 @@ def notice_card(state: str, status: str, words: str) -> tuple:
                     text=words, body=words)
 
 
+# The pool worker whose own card this run posts or answers, in the owner's DM with it; "" for the core's.
+WORKER = ""
+WORKER_CARD_ID = "worker-account-switch"
+WORKER_SHARED = ("I use the same sign-in as the core. Switching it here changes the account for the core and every "
+                 "worker that shares it.")
+WORKER_OWN = "I sign in from a folder of my own, so my account is not changed from this card."
+WORKER_ELSEWHERE = "I use the core's sign-in. Ask the core for its account card to change it."
+WORKER_ADD = "To add an account or an API key, ask the core for its account card."
+WORKER_CONFIRM = "This switches the core and every worker that shares its sign-in to {label}. Switch anyway?"
+
+
+def worker_of_room(ws: Path, room: str) -> str:
+    """The pool worker whose checked owner DM `room` is; "" for none (the core's card)."""
+    try:
+        import connections
+        found = {str(r["worker"]) for r in connections.read_rows(ws)
+                 if r.get("worker") and room and connections.owner_dm(r, ws) == room}
+    except Exception:  # noqa: BLE001 - unread: the core's card, whose own DM check refuses another room
+        return ""
+    return found.pop() if len(found) == 1 else ""
+
+
+def _worker_row(ws: Path, lane: Optional[str]) -> dict:
+    """The worker's own connection row: the one on `lane`, else the one with a checked owner DM."""
+    import connections
+    rows = connections.worker_identities(WORKER, ws)
+    rows = [r for r in rows if r.get("instance") == lane] if lane is not None else \
+        [r for r in rows if connections.owner_dm(r, ws)]
+    if len(rows) != 1:
+        raise LookupError(f"worker {WORKER} has no single connection with a DM to its owner")
+    return rows[0]
+
+
+def worker_shares(ws: Path) -> Optional[bool]:
+    """Whether WORKER signs in from the core's folder; None when that cannot be told (nothing is offered)."""
+    try:
+        import pool_account_move
+        import worker_identity
+        return bool(pool_account_move.shares_folder(ws, WORKER, worker_identity.tmux_session_name(WORKER)))
+    except Exception:  # noqa: BLE001 - no pool, no launch record read: unknown, never "shared"
+        return None
+
+
+def worker_switches(ws: Path) -> bool:
+    """A worker's card may switch only a self-run Claude core's sign-in, and only while it shares it."""
+    cdir = claude_core_dir() if runtime() != "codex" else None
+    return cdir is not None and not core_consumer(cdir) and worker_shares(ws) is True
+
+
+def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
+    """(body, card) of a worker's own account card: which sign-in it uses and, when that is the core's own
+    saved-sign-in folder, a "Use" per saved sign-in that asks first. Adding stays on the core's card."""
+    shared = worker_shares(ws)
+    if shared is False:
+        return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=WORKER_OWN,
+                        body=WORKER_OWN)
+    picks = [s for s in others if not s.get("dead") and KEY_RE.fullmatch(s["key"])] if worker_switches(ws) else []
+    using = in_use_words(cur)
+    words = " ".join(w for w in (lead, using, WORKER_SHARED if picks else WORKER_ELSEWHERE, WORKER_ADD if picks else "")
+                     if w)
+    if not picks:
+        return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words, body=words)
+    cap = ac.LIMITS["label"]
+    items = [ac.button(((cur.get("shown") or "In use") + CURRENT_TAG)[-cap:], "reply", reply="In use", disabled=True)]
+    items += [ac.button(s["label"][:cap], "reply", reply=f"Use {s['label']}"[:ac.LIMITS["reply"]],
+                        command=ac.reply(KIND, TARGET, s["key"]),
+                        confirm=WORKER_CONFIRM.format(label=s["label"])[:ac.LIMITS["confirm"]])
+              for s in picks[:ac.LIMITS["menu_items"] - 1]]
+    menu = ac.button("Change", "menu", items=items)
+    body, card = ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words,
+                          groups=[{"rows": [ac.row("Account", actions=[menu])]}], body=words)
+    return body, dict(card, **{CONTROLS: {"runtime": cur["runtime"]}})
+
+
 def _core(ws: Path) -> dict:
+    if WORKER:
+        return _worker_row(ws, None)
     import pool_provision
     return pool_provision.core_lane(ws, None)
 
 
 def _execute(ws: Path, lane: Optional[str]):
+    if WORKER:
+        import pool_room_handoff
+        return pool_room_handoff.worker_actions(_worker_row(ws, lane or "")).execute
     import pool_provision
     return pool_provision.core_actions(ws, lane)[0].execute
 
@@ -1024,11 +1103,14 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
 
 def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=subprocess.run, codex_read=None) -> tuple:
     """(what `post` prints, its exit code): the card built, then printed or posted and recorded."""
+    global WORKER
+    WORKER = WORKER or worker_of_room(ws, args.room or "")
     cur, every = menu_state(ws, run=run, codex_read=codex_read)
     others = [s for s in every if not s["current"]]
     try:
-        body, card = menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "",
-                               retry=args.retry, names=shown_names(every))
+        body, card = worker_card(ws, cur, others, args.lead or "") if WORKER else \
+            menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "",
+                      retry=args.retry, names=shown_names(every))
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}, 1
     if args.print:
@@ -1225,6 +1307,8 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     told = card_tap_outcome.owned_elsewhere(ws, Path(args.task_file).stem)
     if told is not None:    # the task watcher already ran this tap: its outcome, never a second run
         return _emit({"status": "say", "say": told})
+    global WORKER
+    WORKER = WORKER or worker_of_room(ws, str(headers.get("channel_id") or ""))
     try:
         core = core if core is not None else _core(ws)
     except Exception:  # noqa: BLE001 - a card records its own lane; only one without it needs the core's owner
@@ -1236,6 +1320,10 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
                            codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
+    # A worker's card offers only a saved sign-in of the folder it shares with the core: nothing else acts.
+    if WORKER and not (verdict.command.kind == KIND and KEY_RE.fullmatch(verdict.command.verb)
+                       and worker_switches(ws)):
+        return _emit({"status": "refused", "say": GONE}, 2)
     if verdict.command.kind == RUNTIME_KIND:
         # A pick in the "Runs on" row: the core runtime card's own command, acted on by that card's handler.
         return runtime_card().cmd_reply(ws, args, core=core or None, execute=execute, popen=popen, now=now,
