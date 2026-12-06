@@ -2871,6 +2871,45 @@ def worker_acts_as_core(worker: str, workspace: Optional[Path] = None,
                                       "one rather than as the core")
 
 
+class WorkerSeatNotCore(NoWorkerCredential):
+    """A pool worker's seat with an agent of its own asked to act as the core's agent (`own_identity`)."""
+
+
+def require_core_seat(workspace: Optional[Path] = None, environ: Optional[Mapping[str, str]] = None) -> None:
+    """For a caller about to act as the core's own agent with no task to answer: refused in a pool worker's
+    seat unless `worker_acts_as_core` lets that worker act as the core (else WorkerHasNoIdentity); a worker
+    with an agent of its own acts as that agent, never as the core's (WorkerSeatNotCore)."""
+    worker = session_worker(environ)
+    if not worker:
+        return
+    if any(_serving(r) for r in worker_identities(worker, workspace)):
+        raise WorkerSeatNotCore("own_identity", f"worker {worker} acts as its own agent, so a command that acts "
+                                "as the core's is refused in its seat; name the worker, or run it from the core")
+    worker_acts_as_core(worker, workspace, environ)
+
+
+# The pool's opt-in as the launchers read it (CLI > env > the host's .env); unset is its manifest default, off.
+POOL_ACT_AS_CORE_KEY = "WORKER_POOL_ACT_AS_CORE"
+
+
+def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the next launch of a worker seat carries the opt-in (`WORKER_ACT_AS_CORE_ENV`)."""
+    import skill_config
+    return skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ).lower() in skill_config.TRUE
+
+
+def worker_identity_gap(worker: str, workspace: Optional[Path] = None, opted_in: bool = False) -> str:
+    """Why `worker`'s room clients and proactive notes are refused (a WORKER_NO_IDENTITY_DETAIL reason);
+    "" when it has a serving identity of its own, or `opted_in` lets it act as the core."""
+    if any(_serving(r) for r in worker_identities(worker, workspace)):
+        return ""
+    try:
+        worker_acts_as_core(worker, workspace, {WORKER_ACT_AS_CORE_ENV: "1" if opted_in else ""})
+    except WorkerHasNoIdentity as e:
+        return e.reason
+    return ""
+
+
 # The worker seat's s-space MCP proxy runs this argv to learn whose credential to mint with (see
 # `mcp_worker_credential_argv`): a token comes from the vault to the proxy's memory, never a file.
 MCP_WORKER_CREDENTIAL_ENV = "AG2_MCP_WORKER_CREDENTIAL"

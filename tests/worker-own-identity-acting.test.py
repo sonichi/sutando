@@ -672,7 +672,9 @@ class AWorkerWithNoIdentityOfItsOwn(TaskCase):
     def test_every_room_client_refuses_through_the_one_resolver(self):
         import channel_credentials
         import action
-        with mock.patch.dict("os.environ", BARE), contextlib.redirect_stderr(io.StringIO()) as err:
+        # The core's own env chain is present, so a refusal read as "no answer" would send with it.
+        core_chain = {"REMOTE_TASK_URL": ALPHA, "REMOTE_TASK_TOKEN": "core-env-secret", "GATEWAY_TOKEN": "core-env-secret"}
+        with mock.patch.dict("os.environ", {**BARE, **core_chain}), contextlib.redirect_stderr(io.StringIO()) as err:
             with self.assertRaises(_gateway.RoomConnectionError) as cm:
                 _gateway.gateway(ROOM)
             self.assertIn("no_identity", str(cm.exception))
@@ -688,6 +690,30 @@ class AWorkerWithNoIdentityOfItsOwn(TaskCase):
         with mock.patch.dict("os.environ", {**BARE, OPT_IN: "1"}):
             self.assertEqual(_gateway.gateway(ROOM)[1]["Authorization"], "Bearer core-secret")
             self.assertEqual(notify._gateway_config("ag2space", ROOM), (ALPHA, "core-secret"))
+
+    def test_the_core_actions_client_is_refused_in_a_worker_seat_unless_the_opt_in_covers_it(self):
+        sys.path.insert(0, str(ROOT / "skills" / "worker-pool" / "scripts"))
+        import pool_provision
+
+        owner = {"owner_mxid": "@owner:alpha-fixture.net"}
+        self.record(rows(core=owner))
+
+        def core_row(environ):
+            with mock.patch.dict("os.environ", environ, clear=True):
+                return pool_provision.core_actions(self.ws)[1]["instance"]
+        self.assertEqual(core_row(CORE_ENV), "alpha")
+        with self.assertRaises(C.WorkerSeatNotCore) as cm:
+            core_row({**SEAT, OPT_IN: "1"})
+        self.assertEqual(cm.exception.reason, "own_identity")
+        self.assertIn("name the worker, or run it from the core", str(cm.exception))
+        with self.assertRaises(C.WorkerHasNoIdentity) as cm:
+            core_row(BARE)
+        self.assertEqual(cm.exception.reason, "no_identity")
+        self.assertEqual(core_row({**BARE, OPT_IN: "1"}), "alpha")
+        self.record(rows(core=owner, parked=True))
+        with self.assertRaises(C.WorkerHasNoIdentity) as cm:
+            core_row({**SEAT, OPT_IN: "1"})
+        self.assertEqual(cm.exception.reason, "disabled")
 
     def test_both_launchers_carry_the_switch_into_the_seat_always_set(self):
         self.assertEqual(OPT_IN, "SUTANDO_WORKER_ACT_AS_CORE")
