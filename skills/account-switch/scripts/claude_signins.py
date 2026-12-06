@@ -69,6 +69,8 @@ CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, whic
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 REFRESH_TIMEOUT_S = 15
+# The endpoint's edge refuses urllib's default user agent (403, Cloudflare 1010) before the token is read.
+USER_AGENT = "sutando-account-switch/1"
 FRESH_FOR_MS = 5 * 60 * 1000
 EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. Tap \"Add account\" to sign "
            "{label} in again.")
@@ -431,7 +433,8 @@ def _token_post(body: bytes) -> tuple:
     import urllib.error
     import urllib.request
     req = urllib.request.Request(TOKEN_URL, data=body, method="POST",
-                                 headers={"content-type": "application/json", "accept": "application/json"})
+                                 headers={"content-type": "application/json", "accept": "application/json",
+                                          "user-agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=REFRESH_TIMEOUT_S) as r:
             return r.status, r.read(65536)
