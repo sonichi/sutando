@@ -118,6 +118,19 @@ class Probe(unittest.TestCase):
         (self.ws / "state" / "roster.json").write_text("[]")
         self.assertEqual(self.check()["status"], "unknown")
 
+    def test_two_manifests_declaring_the_switch_make_the_row_unknown_never_ok(self):
+        import skill_roots
+        for name in ("worker-pool", "other"):
+            (self.ws / "skills" / name).mkdir(parents=True)
+            cfg = {"config": {C.POOL_ACT_AS_CORE_KEY: "1"}}
+            (self.ws / "skills" / name / "manifest.json").write_text(json.dumps(cfg))
+        self.roster({OWN: {"state": "live"}})
+        with mock.patch.object(skill_roots, "skill_roots", lambda workspace=None: [self.ws / "skills"]):
+            for opt_in in ("", "1"):
+                out = self.check(opt_in)
+                self.assertEqual(out["status"], "unknown", out)
+                self.assertIn("declared by 2 manifests: other, worker-pool", out["detail"])
+
     def test_the_probe_is_registered_beside_the_other_pool_probes(self):
         src = (REPO / "src" / "health-check.py").read_text()
         self.assertIn("    checks.append(check_pool_suspended())\n    checks.append(check_pool_worker_identity())\n", src)

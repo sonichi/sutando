@@ -8900,12 +8900,14 @@ def check_pool_worker_identity() -> dict:
     roster_p = WORKSPACE_DIR / "state" / "roster.json"
     if not roster_p.exists():
         return {"name": name, "status": "ok", "detail": "no pool roster"}
+    import connections  # noqa: PLC0415
     try:
         rows = json.loads(roster_p.read_text(encoding="utf-8")).get("workers") or {}
-        import connections  # noqa: PLC0415
         opted_in = connections.pool_act_as_core_configured()
         gaps = {w: connections.worker_identity_gap(w, WORKSPACE_DIR, opted_in) for w, row in rows.items()
                 if isinstance(row, dict) and row.get("state") != "retired"}
+    except connections.AmbiguousSetting as e:
+        return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
     except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
         return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
     total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}

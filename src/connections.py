@@ -2892,14 +2892,38 @@ def require_core_seat(workspace: Optional[Path] = None, environ: Optional[Mappin
 POOL_ACT_AS_CORE_KEY = "WORKER_POOL_ACT_AS_CORE"
 
 
+class AmbiguousSetting(ValueError):
+    """More than one skill manifest declares a setting, so which one applies is not known."""
+
+
+def _declared_config(key: str, manifest: Optional[Path]) -> dict:
+    """The `config` block declaring `key`: `manifest`'s, else the one manifest under the skill roots that does;
+    {} when none. Read bounded (`skill_roots.read_manifest`); an unreadable manifest declares nothing."""
+    import skill_roots
+    paths = [manifest] if manifest is not None else [m for _, m in skill_roots._manifests(skill_roots.skill_roots())]
+    found = []
+    for path in paths:
+        try:
+            cfg = skill_roots.read_manifest(path).get("config")
+        except Exception:  # noqa: BLE001 — a FIFO, an oversized or a broken manifest declares nothing
+            continue
+        if isinstance(cfg, dict) and key in cfg:
+            found.append((path, cfg))
+    if len(found) > 1:
+        names = ", ".join(p.parent.name for p, _ in found)
+        raise AmbiguousSetting(f"{key} is declared by {len(found)} manifests: {names}")
+    return found[0][1] if found else {}
+
+
 def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None, manifest: Optional[Path] = None) -> bool:
     """Whether a worker seat launched now carries the opt-in (`WORKER_ACT_AS_CORE_ENV`): the one parser both
-    launchers and health-check use, read CLI > env > the host's .env > the manifest that declares the key
-    (`manifest`, else `skill_config.declaring_manifest`). A running seat keeps its launch value until reseated."""
+    launchers and health-check use, read CLI > env > the host's .env > `manifest` (else the one manifest that
+    declares the key; raises AmbiguousSetting for several). A running seat keeps its launch value until reseated."""
     import skill_config
-    manifest = manifest if manifest is not None else skill_config.declaring_manifest(POOL_ACT_AS_CORE_KEY)
+    cfg = _declared_config(POOL_ACT_AS_CORE_KEY, manifest)
     # Exactly the values the launchers have always accepted, case included: widening an authority opt-in is its own change.
-    return skill_config.config_value(POOL_ACT_AS_CORE_KEY, manifest, environ=environ) in ("1", "true", "yes", "on")
+    value = skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ, manifest_cfg=cfg)
+    return value in ("1", "true", "yes", "on")
 
 
 def worker_identity_gap(worker: str, workspace: Optional[Path] = None, opted_in: bool = False) -> str:
