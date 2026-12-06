@@ -643,7 +643,9 @@ seat's `s-space` MCP tools (see below) refuse with the reason rather than act as
 `WORKER_POOL_ACT_AS_CORE` covers it (no row at all, in a record that exists and parses). Its task
 results are unchanged: the lane that queued the task delivers them as that task's agent.
 health-check's `pool-worker-identity` row lists every such roster worker the switch does not cover, with its
-reason (`connections.worker_identity_gap`, the same decision) and the fix; it warns and posts nothing.
+reason (`connections.worker_identity_gap`, the same decision) and the fix; it warns and posts nothing. It
+reads the switch by the launchers' own parser (`connections.pool_act_as_core_configured`), so it describes each
+seat's next launch: a running seat keeps the value it was launched with until reseated.
 A command that acts as the core's own agent with no task to answer (the core Actions client,
 `pool_provision.core_actions`, behind the connections, model, runtime and account cards and the pool's
 room hand-off) is refused in a worker's seat (`connections.require_core_seat`): `own_identity` for a worker

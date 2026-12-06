@@ -315,14 +315,22 @@ class TheLaunchers(Base):
         r = self.run_cli(*self.compose(WORKER_POOL_ACT_AS_CORE="1")[2:])
         self.assertEqual(json.loads(r.stdout)["acts_as"], "core")
 
-    def test_the_seats_room_clients_get_the_same_switch_as_its_proxy(self):
+    def test_the_launchers_and_health_check_read_the_switch_by_one_parser(self):
+        """Same input, same answer: the seat's room clients, its proxy, and health-check's rollout row."""
         script = f'. "{self.HELPER}"; printf "[%s]" "$(worker_act_as_core "{ROOT}" "{sys.executable}")"'
-        for value, opted in (("0", False), ("", False), ("off", False), ("1", True), ("on", True), ("yes", True)):
+        for value in ("0", "", "off", "no", "false", "1", "on", "yes", "true", "TRUE", " On ", "Yes"):
             with self.subTest(value=value):
+                probe = C.pool_act_as_core_configured({C.POOL_ACT_AS_CORE_KEY: value})
                 r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
                                    env=hermetic_env(WORKER_POOL_ACT_AS_CORE=value))
-                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if opted else "[]"), r.stderr)
-                self.assertEqual("--allow-core" in self.compose(WORKER_POOL_ACT_AS_CORE=value), opted)
+                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if probe else "[]"), r.stderr)
+                self.assertEqual("--allow-core" in self.compose(WORKER_POOL_ACT_AS_CORE=value), probe)
+                seat = {C.SESSION_WORKER_ENV: OTHER_W, C.WORKER_ACT_AS_CORE_ENV: "1" if r.stdout == "[1]" else ""}
+                self.assertEqual(probe, value.strip().lower() in ("1", "true", "yes", "on"))
+                self.assertEqual(C.worker_identity_gap(OTHER_W, self.ws, probe) == "",
+                                 C.worker_acts_as_core(OTHER_W, self.ws, seat) if probe else False)
+        self.assertNotIn("case ", (self.HELPER).read_text().split("worker_act_as_core() {")[1].split("}")[0],
+                         "the launchers parse the switch through connections, not a shell matcher of their own")
 
     def test_the_switch_is_declared_off_in_the_manifest(self):
         cfg = json.loads((ROOT / "skills" / "worker-pool" / "manifest.json").read_text())["config"]

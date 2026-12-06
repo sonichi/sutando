@@ -77,8 +77,9 @@ class Probe(unittest.TestCase):
     def test_each_worker_acting_as_no_one_is_named_with_its_reason_and_the_fix(self):
         c = self.check()
         self.assertEqual(c["status"], "warn")
-        self.assertIn(f"3 pool worker(s) act as no one in rooms and proactive notes: {BARE} (no_identity), "
-                      f"{OFF} (disabled), {PARK} (disabled)", c["detail"])
+        self.assertIn(f"3 pool worker(s) will act as no one in rooms and proactive notes from their next launch: "
+                      f"{BARE} (no_identity), {OFF} (disabled), {PARK} (disabled)", c["detail"])
+        self.assertIn("a running seat takes only when reseated", c["detail"])
         self.assertIn("pool_identity.py add <worker> --device-flow", c["detail"])
         self.assertIn("for no_identity only, set WORKER_POOL_ACT_AS_CORE=1", c["detail"])
         self.assertNotIn(OWN, c["detail"])
@@ -95,7 +96,9 @@ class Probe(unittest.TestCase):
 
     def test_every_worker_with_its_own_agent_or_covered_is_ok(self):
         self.roster({OWN: {"state": "live"}, BARE: {"state": "live"}})
-        self.assertEqual(self.check("1")["status"], "ok")
+        ok = self.check("1")
+        self.assertEqual(ok["status"], "ok")
+        self.assertIn("from its next launch", ok["detail"])
         self.assertEqual(self.check()["status"], "warn")
 
     def test_an_unreadable_or_missing_record_names_every_worker(self):

@@ -8888,6 +8888,10 @@ def check_pool_advertisement() -> dict:
             "detail": f"advertisement matches roster v{rv} ({rooms} binding(s))"}
 
 
+_NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a running seat takes only when "
+                "reseated, so a seat started before a change still has its old value")
+
+
 def check_pool_worker_identity() -> dict:
     """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
     its room tools, progress notes, owner questions and proactive notes are refused, and only its task
@@ -8907,7 +8911,8 @@ def check_pool_worker_identity() -> dict:
     total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
     if not gaps:
         return {"name": name, "status": "ok",
-                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in"}
+                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
+                          f"next launch; {_NEXT_LAUNCH}"}
     listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
     fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
     if "no_identity" in gaps.values() and not opted_in:
@@ -8916,8 +8921,8 @@ def check_pool_worker_identity() -> dict:
     elif opted_in:
         fix += "; WORKER_POOL_ACT_AS_CORE is on but never covers a disabled or parked identity or an unreadable record"
     return {"name": name, "status": "warn",
-            "detail": f"{len(gaps)} pool worker(s) act as no one in rooms and proactive notes: {listed}; "
-                      f"repair: {fix}"}
+            "detail": f"{len(gaps)} pool worker(s) will act as no one in rooms and proactive notes from their next "
+                      f"launch: {listed}; {_NEXT_LAUNCH}; repair: {fix}"}
 
 
 def check_task_queue(threshold_count: int = 3, threshold_age_sec: int = 300,

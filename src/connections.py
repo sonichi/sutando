@@ -2893,7 +2893,8 @@ POOL_ACT_AS_CORE_KEY = "WORKER_POOL_ACT_AS_CORE"
 
 
 def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether the next launch of a worker seat carries the opt-in (`WORKER_ACT_AS_CORE_ENV`)."""
+    """Whether a worker seat launched now carries the opt-in (`WORKER_ACT_AS_CORE_ENV`): the one parser both
+    launchers and health-check use. A running seat keeps the value it was launched with until reseated."""
     import skill_config
     return skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ).lower() in skill_config.TRUE
 

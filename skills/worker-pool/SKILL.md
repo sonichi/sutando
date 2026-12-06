@@ -206,7 +206,8 @@ channel was its proactive notes goes quiet. Before updating a host's checkout, a
 disabled or parked, read the `pool-worker-identity` row of `python3 src/health-check.py --json`: it lists each
 pool worker with no serving identity of its own that the switch does not cover, with its reason (`no_identity`,
 `disabled`, `record_missing`, `record_unreadable`) and the fix (give it its own agent; for `no_identity` only, the
-switch plus a reseat). The
+switch plus a reseat). It reads the host's current switch, so it says what each seat gets from its next launch; a
+running seat keeps the value it was launched with until it is reseated. The
 proxy re-runs the resolver at most every 30 s, so a record or checkout change reaches a running seat within 30 s
 with no reseat, while the switch takes effect only after a reseat. With no resolver the proxy refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`
