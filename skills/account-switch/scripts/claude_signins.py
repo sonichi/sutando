@@ -12,11 +12,13 @@ identity, never a token, and a 16-hex fingerprint of each refresh token it has s
 
 Whose token is in the folder is told by its fingerprint, never by `.claude.json` or by time: a token
 whose fingerprint is saved under K is K's (the folder is on K, and `.claude.json` is put back to K). An unknown
-token is saved only as a new entry, for an account `.claude.json` names and nothing is saved for yet; it
-never overwrites a saved copy: a late refresh write-back of the previous account, a refresh that rotated
-the token and a sign-in made elsewhere look the same, and no non-secret fact tells them apart. The owner
-may replace a saved copy with it by an explicit tap ("Replace", bound to the fingerprint the card showed),
-and may always switch away from it; the card says it was not kept.
+token is saved as a new entry, for an account `.claude.json` names and nothing is saved for yet. Over a
+saved copy it is saved only once Anthropic's profile answer for its access token (`_proven`, the request
+Claude Code itself makes) names the very account `.claude.json` names: a late refresh write-back of the
+previous account, a refresh that rotated the token and a sign-in made elsewhere look the same on this
+computer. No answer, or another account's, saves nothing; the owner may still replace the saved copy by an
+explicit tap ("Replace", bound to the fingerprint the card showed), and may always switch away from it;
+the card says it was not kept.
 
 An account added from the card (claude_add.py) is signed in in a folder of its own; `adopt` saves that
 folder's sign-in as its account's saved one (replacing a saved copy: it is known to be the owner's new
@@ -26,6 +28,7 @@ Secrets: the live item is read only by `_live_blob` (from `save_current` and `sw
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
 `security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
+The access token travels only as the bearer of the profile request, to Anthropic's own API over HTTPS.
 
 A saved sign-in is switched to only once it is known to work (`_healthy`): unexpired, or refreshed at
 Claude Code's token endpoint (the refresh token travels only in that HTTPS request's body; the answer's
@@ -237,7 +240,8 @@ def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict) -> None:
 def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
     """{current, kept, label}: the key the folder's token is (its saved owner, else the account
     `.claude.json` names), whether that token is saved now, and that account's label. A known token
-    refreshes its owner's copy; an unknown one is saved only as a new entry, never over a saved copy."""
+    refreshes its owner's copy; an unknown one is saved as a new entry, or over the named account's saved
+    copy once the profile proves it is that account's (_proven)."""
     acct = _identity(oauth_account(str(cdir)))
     named = account_digest(acct) or ""
     oauth = _oauth_of(blob)
@@ -257,7 +261,50 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
     if named and named not in accounts:
         _keep(ws, accounts, named, acct, oauth)
         return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
+    if named and _proven(oauth) == named:
+        _keep(ws, accounts, named, acct, oauth)
+        return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
     return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
+
+
+# The request Claude Code itself makes to learn whose sign-in an access token is.
+PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+PROFILE_TIMEOUT_S = 8
+PROFILE_AGENT = "sutando-account-switch/1"
+
+
+def _profile_get(access: str) -> tuple:
+    """(HTTP status, body) of the profile request for an access token; raises on no answer. A redirect
+    is an answer (its status), never followed: the token goes to PROFILE_URL's host alone."""
+    import urllib.error
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    req = urllib.request.Request(PROFILE_URL, method="GET", headers={
+        "authorization": f"Bearer {access}", "accept": "application/json", "user-agent": PROFILE_AGENT})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=PROFILE_TIMEOUT_S) as r:
+            return r.status, r.read(65536)
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+
+
+def _proven(oauth: dict) -> str:
+    """The key of the account the profile says `oauth`'s access token is; "" unless a 200 answer names the
+    account id, the organisation id and the email (no answer, a refusal and a partial one prove nothing)."""
+    try:
+        status, text = _profile_get(oauth["accessToken"])
+    except Exception:  # noqa: BLE001 — no answer is no proof
+        return ""
+    data = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text) if status == 200 else None
+    who, org = (data.get(k) if isinstance(data, dict) else None for k in ("account", "organization"))
+    if not (isinstance(who, dict) and isinstance(org, dict)):
+        return ""
+    ident = {"accountUuid": who.get("uuid"), "organizationUuid": org.get("uuid"), "emailAddress": who.get("email")}
+    return (account_digest(ident) or "") if all(isinstance(v, str) and v for v in ident.values()) else ""
 
 
 def unsaved_note() -> str:
