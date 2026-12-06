@@ -3104,11 +3104,12 @@ class SelfRunClaudeHealth(SelfRunBase):
                 return b'{"ok":1}'
 
         def opened(req, timeout):
-            sent.append((req.full_url, req.get_method(), req.data, timeout))
+            sent.append((req.full_url, req.get_method(), req.data, timeout, req.get_header("User-agent")))
             return Answer()
         with mock.patch.object(urllib.request, "urlopen", opened):
             self.assertEqual(_REAL_TOKEN_POST(b"{}"), (200, b'{"ok":1}'))
-        self.assertEqual(sent, [(self.sg.TOKEN_URL, "POST", b"{}", self.sg.REFRESH_TIMEOUT_S)])
+        self.assertEqual(sent, [(self.sg.TOKEN_URL, "POST", b"{}", self.sg.REFRESH_TIMEOUT_S, self.sg.USER_AGENT)])
+        self.assertNotIn("urllib", self.sg.USER_AGENT.lower(), "the endpoint's edge refuses urllib's agent")
         refused = urllib.error.HTTPError(self.sg.TOKEN_URL, 400, "Bad Request", {}, None)
         with mock.patch.object(urllib.request, "urlopen", side_effect=refused):
             self.assertEqual(_REAL_TOKEN_POST(b"{}"), (400, b""))
