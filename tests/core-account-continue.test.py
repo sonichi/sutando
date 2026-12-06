@@ -243,6 +243,39 @@ class CoreContinue(unittest.TestCase):
         self.assertEqual(self.unconfirmed_notes(), [], "a switch that worked says nothing more")
         self.assertEqual(len(self.calls), 1)
 
+    def test_a_second_switch_closes_the_firsts_unconfirmed_continue_without_a_word(self):
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        first = self.claim()["key"]
+        self.outcome = None
+        self.sign_in("C")                       # switched again; the pane asks for no new continue
+        self.tick(IDLE)
+        self.assertEqual((self.claim()["key"], self.claim()["state"]), (first, "superseded"))
+        self.long_after()
+        for pane in (IDLE, IDLE, WORKING):
+            self.tick(pane)
+        self.assertEqual(self.unconfirmed_notes(), [], "the first switch's continue is never reported late")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_two_switches_inside_the_wait_give_one_notice_and_only_for_an_unconfirmed_second(self):
+        for second, notes in ((9, 1), (0, 0)):
+            with self.subTest(second=second):
+                self.setUp()
+                self.sign_in("B")
+                self.outcome = 9
+                self.tick(BANNER)
+                self.sign_in("C")
+                self.outcome = second or None
+                self.tick(BANNER)               # the second switch's own continue
+                self.outcome = None
+                with mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+                    self.tick(BANNER)
+                    self.tick(BANNER)
+                self.assertEqual(len(self.unconfirmed_notes()), notes)
+                self.assertEqual(len(self.calls), 2)
+                self.assertTrue(self.claim()["key"].endswith(":2"), "the record on file is the second switch's")
+
     def test_an_unconfirmed_continue_is_told_only_after_the_wait_and_only_while_no_turn_ran(self):
         self.sign_in("B")
         self.outcome = 9

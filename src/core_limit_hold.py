@@ -1070,13 +1070,20 @@ CONTINUE_CONFIRM_S = 120.0
 
 def confirm_account_continue(workspace: Path, resumed: bool, now: Optional[float] = None) -> Optional[str]:
     """Close an unconfirmed continue by what the core's pane shows: "resumed" once a turn runs (nothing
-    is said), "told" when none has after CONTINUE_CONFIRM_S (the owner is told once per switch)."""
+    is said), "told" when none has after CONTINUE_CONFIRM_S (the owner is told once per switch), and
+    "superseded" once its folder's sign-in switched again (nothing is said: only the latest switch reports)."""
     now = time.time() if now is None else now
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
             done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             if not isinstance(done, dict) or done.get("state") != "unknown" or done.get("told"):
                 return None
+            # A switch recorded since is the one that counts: this continue's own is over, and says nothing.
+            with _state_lock(workspace, SWITCH_FILE):
+                current = _current_switch(workspace, str(done.get("key") or ""))
+            if not current:
+                write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "superseded"}, workspace=Path(workspace))
+                return "superseded"
             if resumed:
                 write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "sent"}, workspace=Path(workspace))
                 return "resumed"
