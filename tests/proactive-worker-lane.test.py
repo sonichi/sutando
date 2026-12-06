@@ -334,6 +334,22 @@ class ThePublisher(unittest.TestCase):
         self.C.record_path(self.ws).unlink()
         self.refused("proactive-52.txt", "record_missing")
 
+    def test_the_packages_copy_refuses_the_same_way_and_a_copy_without_connections_knows_no_refusal(self):
+        spec = importlib.util.spec_from_file_location(
+            "vendored_result_publish", ROOT / "packages" / "ag2-sparrow" / "ag2_sparrow" / "result_publish.py")
+        vendored = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vendored)
+        self.record(own=False)
+        err = io.StringIO()
+        with mock.patch.dict("os.environ", {"SUTANDO_WORKER_ID": W}), redirect_stderr(err), \
+                mock.patch.object(sys, "stdin", io.StringIO("[no-send] note\n")):
+            rc = vendored.main(["result_publish.py", str(self.tmp / "results" / "proactive-71.txt")])
+        self.assertEqual(rc, 2)
+        self.assertIn("result_publish: refused, no_identity", err.getvalue())
+        for module in (result_publish, vendored):
+            with mock.patch.dict(sys.modules, {"connections": None}):
+                self.assertEqual(module._identity_refusals(), ())
+
     def test_the_pools_opt_in_covers_only_a_worker_with_no_identity_row_at_all(self):
         on = {"SUTANDO_WORKER_ACT_AS_CORE": "1"}
         self.record(own=False)
