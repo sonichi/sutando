@@ -77,6 +77,8 @@ EXPIRED = ("{label}'s saved sign-in has expired, so I kept the account in use. T
            "{label} in again.")
 IN_USE_UNSAVED = ("You're already on {label}. The sign-in in use isn't saved yet: tap \"Replace saved sign-in\" "
                   "to keep it as {label}'s.")
+MOVED = ("The sign-in in use was refreshed while I was checking it, so I didn't switch to {label}. Nothing changed. "
+         "Tap it again.")
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
 
@@ -262,8 +264,11 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
         _keep(ws, accounts, named, acct, oauth)
         return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
     if named and _proven(oauth) == named:
-        _keep(ws, accounts, named, acct, oauth)
-        return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
+        # Claude Code may have refreshed the item during that request: only the token still in place is saved.
+        if _holds(keychain_service(str(cdir)), oauth):
+            _keep(ws, accounts, named, acct, oauth)
+            return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
+        return {"current": named, "kept": False, "label": label_of(acct), "fp": fp, "moved": True}
     return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
 
 
@@ -410,6 +415,8 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
         account = _account_attr(service)
     except KeychainError as e:
         return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
+    if was.get("moved"):
+        return False, MOVED.format(label=label)
     if was["kept"] and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
     # The folder already holds a sign-in for `key` that no saved copy knows: only Replace may save it.
