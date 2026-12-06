@@ -483,7 +483,7 @@ class BoxKind(AddBase):
         seal = {"alg": ac.SEAL_ALG, "key": "B" + "k" * 86}
         for provider in (None, acc.codex_keys.KIND):
             card = acc.key_card("0123456789abcdef", seal, 2e9, provider)[1]
-            self.assertEqual({ac.parse_reply(b["command"]).kind for b in card["buttons"]}, {acc.INPUT_KIND})
+            self.assertEqual({ac.parse_reply(b["command"]).kind for b in card["buttons"]}, {"account-input"})
 
     def test_a_box_posted_with_the_earlier_kind_still_takes_its_code_and_its_cancel(self):
         for name, finish in (("code", lambda: self.submit()),
