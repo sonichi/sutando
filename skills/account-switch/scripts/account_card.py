@@ -150,6 +150,11 @@ UNKNOWN_CODEX_CREDENTIAL = ("I can't tell which credential the core is using: it
 KEY_VERB_RE = re.compile(r"apikey-(save|cancel)\.([0-9a-f]{16})")
 ENTRY_RE = re.compile(r"(?:%s)?[0-9a-f]{16}" % re.escape(api_keys.PREFIX))
 CURRENT_TAG = " (current)"
+DEAD_TAG = " (sign in again)"
+DEAD_NOTE = ("{names} can't be switched to: {its} saved sign-in no longer works. Pick it in the menu to sign in "
+             "again.")
+UNSAVED_CONFIRM = ("The sign-in in use isn't saved, so going back to it may need a new sign-in. To keep it, cancel "
+                   "and tap \"Replace saved sign-in\" first. Switch anyway?")
 IN_USE_WORDS = "In use: "
 ACCOUNT_ROW, RUNTIME_ROW, MENU_LABEL = "Account", "Runs on", "Change"
 # The core runtime card's own commands and words (skills/runtime-switch/scripts/runtime_card.py), so a pick
@@ -757,11 +762,19 @@ def account_items(cur: dict, others: list, names: dict, signed_out: bool = False
         name = names.get(s["key"]) or masked_label(s["label"])
         tag = name[len(masked_label(s["label"])):]   # the " #N" kept whole when the label is cut
         mine = in_use and i == 0
+        if s.get("dead") and not mine:
+            # A sign-in known not to refresh is not offered as a switch: its item starts a new sign-in.
+            items.append(ac.button(_fit(name, tag, DEAD_TAG), "reply",
+                                   reply=f"Sign in to {name} again"[: ac.LIMITS["reply"]],
+                                   command=ac.reply(KIND, TARGET, ADD)))
+            continue
         # The account in use is information: no command, and words no "Use …" pick can share, so a pick whose
         # cut words would match it never loses its command to it (issued_cards.offered keeps one per text).
         items.append(ac.button(_fit(name, tag, CURRENT_TAG if mine else ""), "reply",
                                reply=((IN_USE_WORDS if mine else "Use ") + name)[: ac.LIMITS["reply"]],
                                command="" if mine else ac.reply(KIND, TARGET, s["key"]),
+                               **({"confirm": UNSAVED_CONFIRM} if cur.get("replace") and not mine
+                                  and not s["key"].startswith(api_keys.PREFIX) else {}),
                                **({"disabled": True} if mine else {})))
     items.append(ac.button(ADD_ITEM, "reply", reply=ADD_WORDS, command=ac.reply(KIND, TARGET, ADD)))
     if keys_here(cur):
@@ -845,6 +858,10 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         _, _, left = listed(cur, others, signed_out)
         more = (" " + signins.CREDENTIALS_BLOCK) if cur.get("blocked") else (LOCAL_PICK if others else LOCAL_NONE)
         more += f" {cur['note']}" if cur.get("note") else ""
+        dead = [names.get(s["key"]) or masked_label(s["label"]) for s in listed(cur, others, signed_out)[1]
+                if s.get("dead")]
+        if dead:
+            more += " " + DEAD_NOTE.format(names=ac.md_escape(", ".join(dead)), its="its" if len(dead) == 1 else "their")
         if left:
             more += f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here."
     elif cur["runtime"] == "codex" or cur.get("remote"):
@@ -991,6 +1008,9 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
                                     api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
                    replace=got["replace"], seen=got["seen"])
+        mine = next((s["label"] for s in every if s["current"]), "")
+        if cur.get("email") and mine.lower().startswith(cur["email"].lower()):
+            cur = dict(cur, shown=mine)  # the saved label names the organisation when two share the email
         if kid != "":
             cur = dict(key_mode(cur, every, kid), replace="", seen="")
     elif rt == "codex":
