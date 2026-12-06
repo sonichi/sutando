@@ -1,0 +1,165 @@
+{
+  "commands": [
+    {"command": "card:account:core:add", "expect": "add"},
+    {"command": "card:account:agent:switch", "expect": "add"},
+    {"command": "card:account:agent:key", "expect": "key"},
+    {"command": "card:account:core:0123456789abcdef", "expect": "use"},
+    {"command": "card:account:agent:0123456789abcdef", "expect": "use"},
+    {"command": "card:account:core:0123456789abcdef:confirmed", "expect": "use"},
+    {"command": "card:account:core:apikey-add", "expect": "pass"},
+    {"command": "card:account:core:apikey-0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:forget-0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:forget-apikey-0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:replace-0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:code.0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:cancel.0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:apikey-save.0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:apikey-cancel.0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:agent:here", "expect": "pass"},
+    {"command": "card:account:agent:use", "expect": "pass"},
+    {"command": "card:account:agent:discard", "expect": "pass"},
+    {"command": "card:account:agent:signout", "expect": "pass"},
+    {"command": "card:account:agent:keep", "expect": "pass"},
+    {"command": "card:account:agent:unkey", "expect": "pass"},
+    {"command": "card:account:agent:all-0123456789abcdef", "expect": "pass"},
+    {"command": "card:account:core:a-verb-nobody-declared", "expect": "pass"},
+    {"command": "card:account:core:0123456789ABCDEF", "expect": "pass"},
+    {"command": "card:account:core:0123456789abcdef0", "expect": "pass"},
+    {"command": "card:account:worker:add", "expect": "pass"},
+    {"command": "card:account:core:add", "uses_input": true, "expect": "pass"},
+    {"command": "card:account:core:0123456789abcdef", "uses_input": true, "expect": "pass"},
+    {"command": "card:account:core:0123456789abcdef", "confirm": true, "expect": "pass"},
+    {"command": "card:account:core:add", "confirm": true, "expect": "pass"},
+    {"command": "card:model:core:sonnet-1m", "offered": ["sonnet-1m"], "confirm": true, "expect": "pass"},
+    {"command": "card:runtime:core:codex", "confirm": true, "expect": "pass"},
+    {"command": "card:model:core:sonnet-1m", "offered": ["opus", "sonnet-1m"], "expect": "model"},
+    {"command": "card:model:agent:id.0123456789abcdef01234567", "offered": ["id.0123456789abcdef01234567"], "expect": "model"},
+    {"command": "card:model:core:sonnet-1m", "offered": ["opus"], "expect": "pass"},
+    {"command": "card:model:core:sonnet-1m", "offered": [], "expect": "pass"},
+    {"command": "card:model:core:sonnet-1m", "expect": "pass"},
+    {"command": "card:model:worker:sonnet-1m", "offered": ["sonnet-1m"], "expect": "pass"},
+    {"command": "card:runtime:core:claude", "expect": "runtime"},
+    {"command": "card:runtime:core:codex", "expect": "runtime"},
+    {"command": "card:runtime:core:gemini", "expect": "pass"},
+    {"command": "card:runtime:agent:codex", "expect": "pass"},
+    {"command": "card:account-input:core:code.0123456789abcdef", "expect": "pass"},
+    {"command": "card:connections:s_one:reconnect", "expect": "pass"},
+    {"command": "card:workers:w1:restart", "expect": "pass"},
+    {"command": "card:apps:gmail:switch", "expect": "pass"},
+    {"command": "card:accounts:core:add", "expect": "pass"},
+    {"command": "not a command", "expect": "pass"},
+    {"command": "card:account:core", "expect": "pass"},
+    {"command": "", "expect": "pass"}
+  ],
+  "rows": [
+    {
+      "name": "a mixed menu keeps the engine's forget and replace, with their questions",
+      "items": [
+        {"kind": "reply", "label": "alice@example.com", "reply": "Use alice@example.com", "disabled": true},
+        {"kind": "reply", "label": "bob@example.com", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef"},
+        {"kind": "reply", "label": "Add account", "reply": "Add account", "command": "card:account:core:add"},
+        {"kind": "reply", "label": "Add API key", "reply": "Add API key", "command": "card:account:core:apikey-add"},
+        {"kind": "reply", "label": "Forget bob@example.com", "reply": "Forget bob@example.com",
+         "command": "card:account:core:forget-0123456789abcdef", "confirm": "Forget bob@example.com?"},
+        {"kind": "reply", "label": "Save alice@example.com", "reply": "Save alice@example.com",
+         "command": "card:account:core:replace-0123456789abcdef"},
+        {"kind": "reply", "label": "Something new", "reply": "Something new", "command": "card:account:core:something-new"}
+      ],
+      "kept": ["Add API key", "Forget bob@example.com", "Save alice@example.com", "Something new"]
+    },
+    {
+      "name": "the card's buttons beside the block: what the client only sends stays",
+      "items": [
+        {"kind": "reply", "label": "Add account", "reply": "Add account", "command": "card:account:core:add"},
+        {"kind": "reply", "label": "Add API key", "reply": "Add API key", "command": "card:account:core:apikey-add"},
+        {"kind": "reply", "label": "Retry", "reply": "Retry"},
+        {"kind": "url", "label": "Usage", "url": "https://example.com/usage"}
+      ],
+      "kept": ["Add API key", "Retry", "Usage"]
+    },
+    {
+      "name": "a menu of picks the client makes itself is replaced whole",
+      "items": [
+        {"kind": "reply", "label": "alice@example.com", "reply": "Use alice@example.com", "disabled": true},
+        {"kind": "reply", "label": "bob@example.com", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef"},
+        {"kind": "reply", "label": "Add account", "reply": "Add account", "command": "card:account:core:add"}
+      ],
+      "kept": []
+    }
+  ],
+  "cards": [
+    {
+      "name": "the account card, marked by the engine",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "buttons": [{"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]},
+      "substitute": true
+    },
+    {
+      "name": "account buttons without the engine's marker",
+      "card": {"header": {"title": "Account"},
+               "buttons": [{"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]},
+      "substitute": false
+    },
+    {
+      "name": "a sign-in code box, whatever its commands",
+      "card": {"header": {"title": "Add account"},
+               "input": {"name": "code", "seal": {"alg": "p256-hkdf-aesgcm-v1", "key": "B"}},
+               "buttons": [{"kind": "reply", "reply": "Submit code", "uses_input": true,
+                            "command": "card:account:core:code.0123456789abcdef"},
+                           {"kind": "reply", "reply": "Cancel", "command": "card:account:core:cancel.0123456789abcdef"}]},
+      "substitute": false
+    },
+    {
+      "name": "a marked card that also has an input",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "input": {"name": "code"},
+               "buttons": [{"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]},
+      "substitute": false
+    },
+    {
+      "name": "a marked card with a button that hands over an input",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "buttons": [{"kind": "reply", "reply": "Save key", "uses_input": true,
+                            "command": "card:account:core:apikey-save.0123456789abcdef"}]},
+      "substitute": false
+    },
+    {
+      "name": "a marked card whose menu item hands over an input",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Submit", "uses_input": true, "command": "card:account:core:add"}]}]}]}]},
+      "substitute": false
+    },
+    {
+      "name": "a marked menu with a pick that asks before leaving an unsaved sign-in",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef",
+                  "confirm": "The sign-in in use is not saved. Switch anyway?"},
+                 {"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]}]}]}]},
+      "substitute": false
+    },
+    {
+      "name": "a marked menu whose only question is on a command the client passes through",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef"},
+                 {"kind": "reply", "reply": "Forget bob@example.com", "command": "card:account:core:forget-0123456789abcdef",
+                  "confirm": "Forget bob@example.com?"}]}]}]}]},
+      "substitute": true
+    },
+    {
+      "name": "the same menu once nothing asks",
+      "card": {"account_controls": {"runtime": "claude", "core": true},
+               "groups": [{"rows": [{"title": "Account", "actions": [{"kind": "menu", "label": "Change", "items": [
+                 {"kind": "reply", "reply": "Use bob@example.com", "command": "card:account:core:0123456789abcdef"},
+                 {"kind": "reply", "reply": "Add account", "command": "card:account:core:add"}]}]}]}]},
+      "substitute": true
+    },
+    {
+      "name": "a card that is only titled Account",
+      "card": {"header": {"title": "Account"}, "text": "Which account?"},
+      "substitute": false
+    }
+  ]
+}
