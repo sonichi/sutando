@@ -109,8 +109,10 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   same account id, organisation id and email as the account `.claude.json` names saves it over that
   account's copy and records its fingerprint, so a sign-in whose token was rotated while in use is still
   there to switch back to. The item is read again after the answer: if Claude Code refreshed it meanwhile,
-  nothing is saved, and a switch under way answers "The sign-in in use was refreshed while I was checking
-  it, so I didn't switch to <label>. Nothing changed. Tap it again." No answer, a refusal, a partial answer or another account's saves nothing:
+  nothing is saved. A switch reads the item once more just before it replaces it, whatever the checks
+  before it answered (this one, or the refresh of the saved sign-in): if it is no longer the item the
+  switch started from, it answers "The sign-in in use changed while I was checking, so I didn't switch to
+  <label>. Nothing changed. Tap it again." No answer, a refusal, a partial answer or another account's saves nothing:
   the card then says "This sign-in isn't saved yet. …" and offers **Replace saved
   sign-in** with a confirm ("Keep this as the saved sign-in for <label>? I can't tell whose it is: choose
   this only if you signed in to <label> again or it was refreshed, not if you just switched away from

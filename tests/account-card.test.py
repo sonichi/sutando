@@ -2668,6 +2668,8 @@ def profile_of(acct, **changed) -> bytes:
 
 
 _REAL_PROFILE_GET = acc.signins._profile_get
+MOVED_WORDS = ("The sign-in in use changed while I was checking, so I didn't switch to alice@example.com · Acme. "
+               "Nothing changed. Tap it again.")
 
 
 class SelfRunClaudeRotation(SelfRunBase):
@@ -2771,8 +2773,7 @@ class SelfRunClaudeRotation(SelfRunBase):
     def test_a_switch_is_not_made_over_a_sign_in_refreshed_during_the_ask(self):
         newer = self.refreshed_during_the_ask()
         ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
-        self.assertEqual((ok, words), (False, "The sign-in in use was refreshed while I was checking it, so I didn't "
-                                              "switch to alice@example.com · Acme. Nothing changed. Tap it again."))
+        self.assertEqual((ok, words), (False, MOVED_WORDS))
         self.assertEqual((self.live_oauth(), self.identity()), (newer, ACCT_B))
         self.assertEqual(self.saved_oauth(self.kb), OAUTH_B)
         self.whose[SECRET_B + "-4"] = ACCT_B
@@ -2781,6 +2782,60 @@ class SelfRunClaudeRotation(SelfRunBase):
         self.assertTrue(ok, words)
         self.assertNotIn("wasn't saved", words)
         self.assertEqual(self.saved_oauth(self.kb), newer)
+
+    def test_a_switch_is_not_made_over_a_sign_in_refreshed_while_no_proof_came(self):
+        newer = dict(OAUTH_B, accessToken=SECRET_B + "-4", refreshToken=SECRET_B + "-4-r")
+        for name, end in (("no answer", OSError("timed out")), ("refused", (401, b"")),
+                          ("another account", (200, profile_of(ACCT_A)))):
+            with self.subTest(name):
+                self.put_raw(json.dumps({"claudeAiOauth": self.rotated, **MCP}))
+
+                def answer(access, end=end):
+                    self.put_raw(json.dumps({"claudeAiOauth": newer, **MCP}))
+                    if isinstance(end, Exception):
+                        raise end
+                    return end
+                self.profile = answer
+                self.assertEqual(self.sg.switch(self.ws, self.cdir, self.ka), (False, MOVED_WORDS))
+                self.assertEqual((self.live_oauth(), self.identity()), (newer, ACCT_B))
+                self.assertEqual((self.saved_oauth(self.kb), self.saved_oauth(self.ka)), (OAUTH_B, OAUTH_A))
+
+    def test_a_switch_is_not_made_over_a_sign_in_refreshed_while_the_saved_one_was_checked(self):
+        self.put_raw(json.dumps({"claudeAiOauth": OAUTH_B, **MCP}))        # B's known token: no profile ask
+        items = self.items()
+        for i in items:                                                    # A's saved copy needs a refresh first
+            if i["s"] == self.sg.SAVED_SERVICE and i["a"] == self.ka:
+                i["p"] = json.dumps(dict(json.loads(i["p"]), expiresAt=1000), separators=(",", ":"), sort_keys=True)
+        self.keychain.write_text(json.dumps(items))
+
+        def post(raw):
+            self.put_raw(json.dumps({"claudeAiOauth": self.rotated, **MCP}))   # Claude Code refreshes B meanwhile
+            return 200, json.dumps({"access_token": SECRET_A + "-5", "refresh_token": SECRET_A + "-5-r",
+                                    "expires_in": 3600}).encode()
+        with mock.patch.object(self.sg, "_token_post", side_effect=post):
+            self.assertEqual(self.sg.switch(self.ws, self.cdir, self.ka), (False, MOVED_WORDS))
+        self.assertEqual((self.live_oauth(), self.identity()), (self.rotated, ACCT_B))
+        self.assertEqual(self.saved_oauth(self.ka)["accessToken"], SECRET_A + "-5")   # A's renewed copy is kept
+        self.assertEqual(self.profile_asks, [])
+
+    def test_a_live_item_that_cannot_be_read_again_is_not_replaced(self):
+        self.profile = self.proves
+        real, reads = self.sg._live_blob, []
+
+        def read(cdir):
+            reads.append(1)
+            if len(reads) > 1:
+                raise self.sg.KeychainError("security exited 1")
+            return real(cdir)
+        write, written = self.sg._write, []
+
+        def only_saved(service, account, secret):
+            written.append(service)
+            write(service, account, secret)
+        with mock.patch.object(self.sg, "_live_blob", read), mock.patch.object(self.sg, "_write", only_saved):
+            self.assertEqual(self.sg.switch(self.ws, self.cdir, self.ka), (False, MOVED_WORDS))
+        self.assertEqual(written, [self.sg.SAVED_SERVICE], "the folder's item was written, or put back")
+        self.assertEqual((self.live_oauth(), self.identity()), (self.rotated, ACCT_B))
 
     def test_a_token_proven_to_be_another_accounts_is_never_saved_under_the_named_one(self):
         self.whose[SECRET_B + "-2"] = ACCT_A                               # the settings name B; the token is A's
