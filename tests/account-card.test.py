@@ -2060,10 +2060,21 @@ class SelfRunBase(Base):
         net = mock.patch.object(acc.signins, "_token_post", side_effect=self.no_network)
         net.start()
         self.addCleanup(net.stop)
+        self.profile, self.profile_asks = None, []
+        who = mock.patch.object(acc.signins, "_profile_get", side_effect=self.profile_answer)
+        who.start()
+        self.addCleanup(who.stop)
         self.sign_in(ACCT_A, OAUTH_A)
 
     def no_network(self, body):
         raise AssertionError("an unexpired saved sign-in was checked over the network")
+
+    def profile_answer(self, access):
+        """The profile endpoint: unreachable unless a test sets `self.profile` (access token -> (status, body))."""
+        self.profile_asks.append(access)
+        if self.profile is None:
+            raise OSError("unreachable")
+        return self.profile(access)
 
     def items(self):
         return json.loads(self.keychain.read_text()) if self.keychain.exists() else []
@@ -2646,6 +2657,273 @@ class SelfRunClaudeProof(SelfRunBase):
         self.assertEqual(out["say"], "Switched to bob@work.io. Sessions follow on their next request. Workers on "
                                      "this sign-in follow too.")
         self.assertEqual([c[0][-1] for c in self.launch.calls], ["follow"])
+
+
+def profile_of(acct, **changed) -> bytes:
+    """The profile endpoint's answer for `acct`, as Claude Code reads it."""
+    who = dict({"uuid": acct["accountUuid"], "email": acct["emailAddress"], "display_name": "X"}, **changed)
+    return json.dumps({"account": {k: v for k, v in who.items() if k != "org"},
+                       "organization": {"uuid": changed.get("org", acct["organizationUuid"]),
+                                        "organization_type": "claude_max"}}).encode()
+
+
+_REAL_PROFILE_GET = acc.signins._profile_get
+MOVED_WORDS = ("The sign-in in use changed while I was checking, so I didn't switch to alice@example.com · Acme. "
+               "Nothing changed. Tap it again.")
+
+
+class SelfRunClaudeRotation(SelfRunBase):
+    """A sign-in whose refresh token Claude Code rotated while in use is saved over its account's stale
+    copy only when the profile proves the token is that account's; anything less saves nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.sg = acc.signins
+        self.both_saved()                                                 # on B, A saved
+        self.ka, self.kb = self.sg.account_digest(ACCT_A), self.sg.account_digest(ACCT_B)
+        self.rotated = dict(OAUTH_B, accessToken=SECRET_B + "-2", refreshToken=SECRET_B + "-2-r")
+        self.put_raw(json.dumps({"claudeAiOauth": self.rotated, **MCP}))  # Claude Code refreshed B in use
+        self.whose = {SECRET_B + "-2": ACCT_B, SECRET_A: ACCT_A, SECRET_B: ACCT_B}
+        self.profile_asks.clear()
+
+    def saved_oauth(self, key):
+        return json.loads(self.item(self.sg.SAVED_SERVICE, key))
+
+    def fps(self, key):
+        return json.loads((self.ws / "state" / "claude-signins.json").read_text())["accounts"][key]["fps"]
+
+    def proves(self, access):
+        return 200, profile_of(self.whose[access])
+
+    def use(self, label, tap):
+        return self.tap(label, event=f"$card{len(self.fake.calls)}", source_message_id=tap)
+
+    def spend_the_saved_copies(self):
+        """The endpoint as it is after a rotation: the old refresh token is refused, the new one works."""
+        def post(raw):
+            asked = json.loads(raw)["refresh_token"]
+            self.token_posts.append(asked)
+            if asked != self.rotated["refreshToken"]:
+                return 400, b'{"error":"invalid_grant"}'
+            return 200, json.dumps({"access_token": SECRET_B + "-3", "refresh_token": SECRET_B + "-3-r",
+                                    "expires_in": 3600}).encode()
+        return mock.patch.object(self.sg, "_token_post", side_effect=post)
+
+    def test_a_rotated_sign_in_is_saved_on_the_switch_away_and_switched_back_to_with_no_new_sign_in(self):
+        self.profile = self.proves
+        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # B (rotated) -> A
+        self.assertEqual((rc, out["say"]), (0, "Switched to alice@example.com · Acme. Sessions follow on their next "
+                                               "request."))
+        self.assertEqual(self.profile_asks, [SECRET_B + "-2"])
+        self.assertEqual(self.saved_oauth(self.kb), self.rotated)
+        self.assertEqual(self.fps(self.kb)[-1], self.sg._fp(self.rotated))
+        self.assertEqual((self.live_oauth(), self.identity()), (OAUTH_A, ACCT_A))
+        items = self.items()
+        for i in items:                                                    # later: B's saved copy has run out
+            if i["s"] == self.sg.SAVED_SERVICE and i["a"] == self.kb:
+                i["p"] = json.dumps(dict(json.loads(i["p"]), expiresAt=1000), separators=(",", ":"), sort_keys=True)
+        self.keychain.write_text(json.dumps(items))
+        with self.spend_the_saved_copies():
+            rc, out = self.use("Use bob@work.io", "$t2")                   # A -> B, by the rotated refresh token
+        self.assertEqual((rc, out["say"]), (0, "Switched to bob@work.io. Sessions follow on their next request."))
+        self.assertEqual(self.token_posts, [SECRET_B + "-2-r"])
+        self.assertEqual((self.live_oauth()["accessToken"], self.identity()), (SECRET_B + "-3", ACCT_B))
+
+    def test_without_the_proof_the_stale_copy_is_what_a_switch_back_finds(self):
+        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # the profile is unreachable
+        self.assertEqual(rc, 0)
+        self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
+                      out["say"])
+        self.assertEqual(self.profile_asks, [SECRET_B + "-2"])
+        self.assertEqual(self.saved_oauth(self.kb), OAUTH_B)
+        self.assertNotIn(self.sg._fp(self.rotated), self.fps(self.kb))
+
+    def test_the_card_saves_a_proven_rotated_sign_in_and_asks_only_once(self):
+        self.profile = self.proves
+        self.post()
+        card = self.fake.cards()[-1]
+        self.assertNotIn("isn't saved", card["text"])
+        self.assertNotIn(acc.REPLACE_WORDS, [b["label"] for b in card["buttons"]])
+        self.assertEqual(self.saved_oauth(self.kb), self.rotated)
+        self.post()                                                        # known by its fingerprint now
+        self.assertEqual(self.profile_asks, [SECRET_B + "-2"])
+
+    def refreshed_during_the_ask(self):
+        """The profile answers for the rotated token, but Claude Code rotates it again before the answer is in."""
+        newer = dict(OAUTH_B, accessToken=SECRET_B + "-4", refreshToken=SECRET_B + "-4-r")
+
+        def answer(access):
+            self.put_raw(json.dumps({"claudeAiOauth": newer, **MCP}))
+            return 200, profile_of(ACCT_B)
+        self.profile = answer
+        return newer
+
+    def test_a_token_refreshed_during_the_ask_is_not_saved_and_the_newer_one_stays_in_place(self):
+        newer = self.refreshed_during_the_ask()
+        got = self.sg.save_current(self.ws, self.cdir)
+        self.assertEqual((got["current"], got["replace"]), (self.kb, self.kb))
+        self.assertEqual(self.saved_oauth(self.kb), OAUTH_B, "the spent token was saved as the account's")
+        self.assertNotIn(self.sg._fp(self.rotated), self.fps(self.kb))
+        self.assertEqual(self.live_oauth(), newer)
+        self.whose[SECRET_B + "-4"] = ACCT_B
+        self.profile = self.proves                                         # the next card proves the newer one
+        self.post()
+        self.assertEqual(self.saved_oauth(self.kb), newer)
+
+    def test_a_switch_is_not_made_over_a_sign_in_refreshed_during_the_ask(self):
+        newer = self.refreshed_during_the_ask()
+        ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual((ok, words), (False, MOVED_WORDS))
+        self.assertEqual((self.live_oauth(), self.identity()), (newer, ACCT_B))
+        self.assertEqual(self.saved_oauth(self.kb), OAUTH_B)
+        self.whose[SECRET_B + "-4"] = ACCT_B
+        self.profile = self.proves
+        ok, words = self.sg.switch(self.ws, self.cdir, self.ka)            # the next tap leaves the newer one saved
+        self.assertTrue(ok, words)
+        self.assertNotIn("wasn't saved", words)
+        self.assertEqual(self.saved_oauth(self.kb), newer)
+
+    def test_a_switch_is_not_made_over_a_sign_in_refreshed_while_no_proof_came(self):
+        newer = dict(OAUTH_B, accessToken=SECRET_B + "-4", refreshToken=SECRET_B + "-4-r")
+        for name, end in (("no answer", OSError("timed out")), ("refused", (401, b"")),
+                          ("another account", (200, profile_of(ACCT_A)))):
+            with self.subTest(name):
+                self.put_raw(json.dumps({"claudeAiOauth": self.rotated, **MCP}))
+
+                def answer(access, end=end):
+                    self.put_raw(json.dumps({"claudeAiOauth": newer, **MCP}))
+                    if isinstance(end, Exception):
+                        raise end
+                    return end
+                self.profile = answer
+                self.assertEqual(self.sg.switch(self.ws, self.cdir, self.ka), (False, MOVED_WORDS))
+                self.assertEqual((self.live_oauth(), self.identity()), (newer, ACCT_B))
+                self.assertEqual((self.saved_oauth(self.kb), self.saved_oauth(self.ka)), (OAUTH_B, OAUTH_A))
+
+    def test_a_switch_is_not_made_over_a_sign_in_refreshed_while_the_saved_one_was_checked(self):
+        self.put_raw(json.dumps({"claudeAiOauth": OAUTH_B, **MCP}))        # B's known token: no profile ask
+        items = self.items()
+        for i in items:                                                    # A's saved copy needs a refresh first
+            if i["s"] == self.sg.SAVED_SERVICE and i["a"] == self.ka:
+                i["p"] = json.dumps(dict(json.loads(i["p"]), expiresAt=1000), separators=(",", ":"), sort_keys=True)
+        self.keychain.write_text(json.dumps(items))
+
+        def post(raw):
+            self.put_raw(json.dumps({"claudeAiOauth": self.rotated, **MCP}))   # Claude Code refreshes B meanwhile
+            return 200, json.dumps({"access_token": SECRET_A + "-5", "refresh_token": SECRET_A + "-5-r",
+                                    "expires_in": 3600}).encode()
+        with mock.patch.object(self.sg, "_token_post", side_effect=post):
+            self.assertEqual(self.sg.switch(self.ws, self.cdir, self.ka), (False, MOVED_WORDS))
+        self.assertEqual((self.live_oauth(), self.identity()), (self.rotated, ACCT_B))
+        self.assertEqual(self.saved_oauth(self.ka)["accessToken"], SECRET_A + "-5")   # A's renewed copy is kept
+        self.assertEqual(self.profile_asks, [])
+
+    def test_a_live_item_that_cannot_be_read_again_is_not_replaced(self):
+        self.profile = self.proves
+        real, reads = self.sg._live_blob, []
+
+        def read(cdir):
+            reads.append(1)
+            if len(reads) > 1:
+                raise self.sg.KeychainError("security exited 1")
+            return real(cdir)
+        write, written = self.sg._write, []
+
+        def only_saved(service, account, secret):
+            written.append(service)
+            write(service, account, secret)
+        with mock.patch.object(self.sg, "_live_blob", read), mock.patch.object(self.sg, "_write", only_saved):
+            self.assertEqual(self.sg.switch(self.ws, self.cdir, self.ka), (False, MOVED_WORDS))
+        self.assertEqual(written, [self.sg.SAVED_SERVICE], "the folder's item was written, or put back")
+        self.assertEqual((self.live_oauth(), self.identity()), (self.rotated, ACCT_B))
+
+    def test_a_token_proven_to_be_another_accounts_is_never_saved_under_the_named_one(self):
+        self.whose[SECRET_B + "-2"] = ACCT_A                               # the settings name B; the token is A's
+        self.profile = self.proves
+        got = self.sg.save_current(self.ws, self.cdir)
+        self.assertEqual((got["current"], got["replace"], got["seen"]), (self.kb, self.kb, self.sg._fp(self.rotated)))
+        self.assertIn("This sign-in isn't saved yet", got["note"])
+        rc, out = self.use("Use alice@example.com · Acme", "$t1")
+        self.assertIn("The sign-in you left wasn't saved", out["say"])
+        self.assertEqual((self.saved_oauth(self.kb), self.saved_oauth(self.ka)), (OAUTH_B, OAUTH_A))
+        for key in (self.ka, self.kb):
+            self.assertNotIn(self.sg._fp(self.rotated), self.fps(key))
+
+    def test_an_answer_that_does_not_name_the_whole_account_proves_nothing(self):
+        other = "99999999-9999-4999-8999-999999999999"
+        answers = [(200, profile_of(ACCT_B, uuid=other)), (200, profile_of(ACCT_B, org=other)),
+                   (200, profile_of(ACCT_B, email="bob@elsewhere.io")), (200, profile_of(ACCT_B, uuid="")),
+                   (200, profile_of(ACCT_B, org="")), (200, profile_of(ACCT_B, email=None)),
+                   (200, json.dumps({"account": {"uuid": ACCT_B["accountUuid"], "email": ACCT_B["emailAddress"]}}).encode()),
+                   (200, b"[]"), (200, b"not json"), (200, b""), (401, profile_of(ACCT_B)), (403, profile_of(ACCT_B)),
+                   (302, profile_of(ACCT_B)), (500, profile_of(ACCT_B)), (204, profile_of(ACCT_B))]
+        for status, body in answers:
+            with self.subTest(status=status, body=body[:60]):
+                self.profile = lambda access: (status, body)
+                got = self.sg.save_current(self.ws, self.cdir)
+                self.assertEqual((got["replace"], got["seen"]), (self.kb, self.sg._fp(self.rotated)))
+                self.assertEqual(self.saved_oauth(self.kb), OAUTH_B)
+        self.assertEqual(len(self.profile_asks), len(answers))
+
+    def test_an_account_saved_without_an_organisation_id_is_never_proven_by_an_answer_without_one(self):
+        bare = {"accountUuid": "77777777-aaaa-4aaa-8aaa-777777777777", "emailAddress": "dana@example.net"}
+        self.sign_in(bare, {"accessToken": SECRET_C, "refreshToken": SECRET_C + "-r"}, other={})
+        self.post()
+        key = self.sg.account_digest(bare)
+        self.put_raw(json.dumps({"claudeAiOauth": {"accessToken": SECRET_C + "-2", "refreshToken": SECRET_C + "-2-r"}}))
+        self.profile = lambda access: (200, json.dumps({"account": {"uuid": bare["accountUuid"], "email":
+                                                                    bare["emailAddress"]}, "organization": {}}).encode())
+        self.assertEqual(self.sg.save_current(self.ws, self.cdir)["replace"], key)
+        self.assertEqual(self.saved_oauth(key)["accessToken"], SECRET_C)
+
+    def test_a_known_token_and_a_first_save_ask_nothing(self):
+        self.put_raw(json.dumps({"claudeAiOauth": OAUTH_B, **MCP}))        # B's saved token: told by fingerprint
+        self.post()
+        acct_c = {"accountUuid": "55555555-eeee", "emailAddress": "carol@example.org",
+                  "organizationUuid": "66666666-ffff", "organizationName": "Co"}
+        self.sign_in(acct_c, {"accessToken": SECRET_C, "refreshToken": SECRET_C + "-r"}, other={})
+        self.post()                                                        # a new account: saved as before
+        self.assertEqual(self.saved_oauth(self.sg.account_digest(acct_c))["accessToken"], SECRET_C)
+        self.assertEqual(self.profile_asks, [])
+
+    def test_the_profile_request_carries_the_token_only_to_its_own_host_and_follows_no_redirect(self):
+        import http.server
+        import threading
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization"), self.headers.get("User-Agent")))
+                status = {"/profile": 200, "/moved": 302, "/refused": 401}.get(self.path, 404)
+                self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", "/profile")
+                body = b'{"ok":1}' if status == 200 else b'{"secret":"echo"}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}):
+            for path, want in (("/profile", (200, b'{"ok":1}')), ("/moved", (302, b"")), ("/refused", (401, b""))):
+                with mock.patch.object(self.sg, "PROFILE_URL", base + path):
+                    self.assertEqual(_REAL_PROFILE_GET("made-up-token"), want)
+            server.shutdown()
+            with mock.patch.object(self.sg, "PROFILE_URL", base + "/profile"), self.assertRaises(OSError):
+                _REAL_PROFILE_GET("made-up-token")                         # no answer raises: never a verdict
+        self.assertEqual(seen, [(p, "Bearer made-up-token", self.sg.PROFILE_AGENT)
+                                for p in ("/profile", "/moved", "/refused")])
+        self.assertTrue(self.sg.PROFILE_URL.startswith("https://api.anthropic.com/"))
+        self.assertNotIn("urllib", self.sg.PROFILE_AGENT.lower())
 
 
 class SelfRunClaudeHolds(SelfRunBase):

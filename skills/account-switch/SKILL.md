@@ -99,11 +99,21 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
 - **Whose sign-in is in the folder** is told by the token, never by `.claude.json` or by time: the index
   keeps a fingerprint (16 hex of a hash) of each refresh token saved. A token saved under K means the
   folder is on K: the card marks K as current, K's copy is refreshed, and `.claude.json` is put back to K
-  if something rewrote it. A token new to this computer is saved only as a new entry, for an account
-  `.claude.json` names that has no saved copy yet. It never overwrites a saved copy: a late refresh
-  write-back of the previous account, a refresh that rotated the token (Claude Code stores the refresh
-  token a refresh answers with) and a sign-in made elsewhere look the same, and no non-secret fact tells
-  them apart. The card then says "This sign-in isn't saved yet. …" and offers **Replace saved
+  if something rewrote it. A token new to this computer is saved as a new entry, for an account
+  `.claude.json` names that has no saved copy yet. Over a saved copy it is saved only with proof: a late
+  refresh write-back of the previous account, a refresh that rotated the token (Claude Code stores the
+  refresh token a refresh answers with) and a sign-in made elsewhere look the same on this computer, so
+  on each card and before each switch the token's access token is asked about at Anthropic's profile
+  endpoint (`GET https://api.anthropic.com/api/oauth/profile`, the request Claude Code itself makes; the
+  token travels only as that request's bearer, a redirect is not followed). Only an answer naming the
+  same account id, organisation id and email as the account `.claude.json` names saves it over that
+  account's copy and records its fingerprint, so a sign-in whose token was rotated while in use is still
+  there to switch back to. The item is read again after the answer: if Claude Code refreshed it meanwhile,
+  nothing is saved. A switch reads the item once more just before it replaces it, whatever the checks
+  before it answered (this one, or the refresh of the saved sign-in): if it is no longer the item the
+  switch started from, it answers "The sign-in in use changed while I was checking, so I didn't switch to
+  <label>. Nothing changed. Tap it again." No answer, a refusal, a partial answer or another account's saves nothing:
+  the card then says "This sign-in isn't saved yet. …" and offers **Replace saved
   sign-in** with a confirm ("Keep this as the saved sign-in for <label>? I can't tell whose it is: choose
   this only if you signed in to <label> again or it was refreshed, not if you just switched away from
   another account."). The tap acts only
