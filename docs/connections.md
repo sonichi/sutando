@@ -725,10 +725,13 @@ worker. The file holds no secret. Nothing is written, any earlier file is remove
 and the session starts with no `ag2-space` server of this kind when: the seat's Claude config
 registers the desktop's `s-space` proxy (that path is used instead, unchanged), already registers an
 `ag2-space` server in user or local scope (kept; its identity is whatever it was registered with),
-cannot be read, the worker has no serving identity of its own on the primary connection's server, or
-that server registers no MCP endpoint. Whether it has one is the same decision the seat's proxy
-resolver makes (`connections.worker_identity_decision`, which reads no secret), with the same reasons
-(`no_identity`, `disabled`, `record_missing`, `record_unreadable`, `ambiguous_server`), and
+cannot be read, there is no primary connection (`no_primary`: the primary's server is the worker's
+only home, and the session's own environment never picks one), the worker has no serving identity
+of its own on the primary connection's server, or that server registers no MCP endpoint. Whether it
+has one is the same decision the seat's proxy resolver makes (`connections.worker_identity_decision`,
+which reads no secret), skipped under that decision's own reason (`no_identity`, `disabled`,
+`record_missing`, `record_unreadable`, `ambiguous_server`, `descriptor_missing`,
+`descriptor_unresolved`), and
 `WORKER_POOL_ACT_AS_CORE` never applies to it: this file is only ever the worker's own agent. The helper refuses (exit 1) for a worker
 with no token of its own and never uses the core's credential. A worker not listed is launched
 exactly as before. A Codex worker does not take this path yet.

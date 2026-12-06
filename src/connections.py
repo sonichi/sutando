@@ -3053,6 +3053,9 @@ WORKER_MCP_CONFIG_REASONS = {
     "record_missing": "there is no connections record to read its identity from",
     "record_unreadable": "the connections record cannot be read",
     "ambiguous_server": "the worker has identities on several servers and no primary connection picks one",
+    "no_primary": "there is no primary connection, so no server is the worker's home",
+    "descriptor_missing": "the seat's MCP descriptor cannot be read",
+    "descriptor_unresolved": "the seat's MCP descriptor names no single server",
     "no_endpoint": "the worker's server registers no MCP endpoint",
 }
 
@@ -3140,12 +3143,16 @@ def worker_mcp_config(worker: str, repo: Path, python: str = "", workspace: Opti
         return skip("desktop_proxy")
     if WORKER_MCP_SERVER_NAME in names:
         return skip("name_taken")
+    # Only the primary connection's server is a worker's home; the session's own environment never picks one.
     primary = primary_row(workspace)
     try:
         row = worker_identity_decision(worker, workspace=workspace, environ={},
                                        server=str(primary["server"]) if primary else None)
     except NoWorkerCredential as e:
-        return skip(e.reason if e.reason in WORKER_MCP_CONFIG_REASONS else "no_identity")
+        unread = e.reason in ("record_missing", "record_unreadable")
+        return skip(e.reason if primary is not None or unread else "no_primary")
+    if primary is None:
+        return skip("no_primary")
     mxid = str(row.get("agent_mxid") or "").strip()
     server = server_of_mxid(mxid) or str(row["server"]).lower()
     mcp_url = str(getattr(_space(server, space_of), "mcp_url", "") or "")
