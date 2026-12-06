@@ -33,7 +33,7 @@ export interface WorkCheckInput {
 
 export type WorkRequestCheck = (input: WorkCheckInput, signal?: AbortSignal) => Promise<WorkCheck>;
 
-/** The default model of the relay checks; voice-agent.json `relayCheck.model` overrides it. */
+/** The model of the opt-in Gemini relay checks (voice-agent.json `relayCheck.judge: "gemini"`); `relayCheck.model` overrides it. */
 export const WORK_CHECK_MODEL = 'gemini-3-flash-preview';
 export const WORK_CHECK_TIMEOUT_MS = 4_000;
 
