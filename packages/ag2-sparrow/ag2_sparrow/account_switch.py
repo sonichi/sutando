@@ -206,8 +206,8 @@ class AccountSwitch:
     def usable(self) -> bool:
         return card_desk.usable(self.bridge_state)
 
-    def post(self, room, built, key: str = "", at_ns: int = 0, edit: str = "", below: bool = False) -> bool:
-        return card_desk.post(self.bridge_state, room, built, self.log, key, at_ns, edit, below)
+    def post(self, room, built, key: str = "", at_ns: int = 0, edit: str = "", below: bool = False, then=None) -> bool:
+        return card_desk.post(self.bridge_state, room, built, self.log, key, at_ns, edit, below, then)
 
     def using(self) -> str:
         """The account in use, in words; a runtime that cannot say reads as unknown, never as signed out."""

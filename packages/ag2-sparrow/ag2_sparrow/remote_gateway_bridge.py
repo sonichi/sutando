@@ -11672,8 +11672,10 @@ def _start_agent_cards() -> None:
     thread of its own: a card that cannot be posted never touches task delivery."""
     try:
         from .connector_cards import Poster
+        # A posted card's allowed follow-up (connector_cards.THEN_ALLOWED) is this lane's own action call.
         poster = Poster(_STATE, lambda payload: _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S),
-                        log=_log)
+                        log=_log, act=lambda payload, timeout: _mcp_tool("room.action.execute", payload,
+                                                                         timeout=int(timeout)))
     except Exception as e:  # noqa: BLE001 - cards are additive
         _log(f"agent-card: sweep not started: {diagnostics.describe(e)}")
         return
