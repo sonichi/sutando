@@ -151,7 +151,9 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   `CLAUDE_CONFIG_DIR` a new folder `<workspace>/state/claude-add/home` (0700), `BROWSER=/usr/bin/true`, stdin a
   private FIFO, and no `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_OAUTH_*`, `ANTHROPIC_BASE_URL`,
   `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. A card ("Add account", its own id) shows "Open sign-in page", a
-  code box sealed to a public key made for this sign-in (`card_seal`), "Submit code" and "Cancel". The client
+  code box sealed to a public key made for this sign-in (`card_seal`), "Submit code" and "Cancel". The buttons of
+  this box and of the API key boxes carry the command kind `account-input`, not `account`, so a client that runs
+  account picks itself sends them to the core; a box posted earlier with `account` works until it expires. The client
   encrypts the pasted `code#state`; the gateway keeps only that ciphertext (`card_input`, `card_click.input_ref`);
   the card opens it once and writes it to the sign-in's stdin. A value that is missing or not sealed for this
   sign-in is dropped unread and ends it. On exit 0, `claude auth status --json` in that folder must say
