@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import sys
 import tempfile
 import types
@@ -315,14 +316,75 @@ class TheLaunchers(Base):
         r = self.run_cli(*self.compose(WORKER_POOL_ACT_AS_CORE="1")[2:])
         self.assertEqual(json.loads(r.stdout)["acts_as"], "core")
 
-    def test_the_seats_room_clients_get_the_same_switch_as_its_proxy(self):
+    def test_the_launchers_and_health_check_read_the_switch_by_one_parser(self):
+        """Same input, same answer: the seat's room clients, its proxy, and health-check's rollout row."""
         script = f'. "{self.HELPER}"; printf "[%s]" "$(worker_act_as_core "{ROOT}" "{sys.executable}")"'
-        for value, opted in (("0", False), ("", False), ("off", False), ("1", True), ("on", True), ("yes", True)):
+        for value in ("0", "", "off", "no", "false", "1", "on", " on ", "yes", "true", "TRUE", " On ", "Yes", "ON"):
             with self.subTest(value=value):
+                probe = C.pool_act_as_core_configured({C.POOL_ACT_AS_CORE_KEY: value})
                 r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
                                    env=hermetic_env(WORKER_POOL_ACT_AS_CORE=value))
-                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if opted else "[]"), r.stderr)
-                self.assertEqual("--allow-core" in self.compose(WORKER_POOL_ACT_AS_CORE=value), opted)
+                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if probe else "[]"), r.stderr)
+                self.assertEqual("--allow-core" in self.compose(WORKER_POOL_ACT_AS_CORE=value), probe)
+                seat = {C.SESSION_WORKER_ENV: OTHER_W, C.WORKER_ACT_AS_CORE_ENV: "1" if r.stdout == "[1]" else ""}
+                self.assertEqual(probe, value.strip() in ("1", "true", "yes", "on"), "the shipped accepted set, case included")
+                self.assertEqual(C.worker_identity_gap(OTHER_W, self.ws, probe) == "",
+                                 C.worker_acts_as_core(OTHER_W, self.ws, seat) if probe else False)
+        self.assertNotIn("case ", (self.HELPER).read_text().split("worker_act_as_core() {")[1].split("}")[0],
+                         "the launchers parse the switch through connections, not a shell matcher of their own")
+
+    def test_every_tier_reads_the_same_in_the_launchers_and_the_probe(self):
+        """CLI > env > host .env > the worker-pool manifest, as the launchers always read it."""
+        import skill_roots
+        repo = self.root / "tier-repo"
+        (repo / "skills" / "worker-pool").mkdir(parents=True)
+        (repo / "src").symlink_to(ROOT / "src")
+        manifest = repo / "skills" / "worker-pool" / "manifest.json"
+        script = f'. "{self.HELPER}"; printf "[%s]" "$(worker_act_as_core "{repo}" "{sys.executable}")"'
+        for in_manifest, env, on in (("1", None, True), ("on", None, True), ("1", "0", False), ("0", "1", True),
+                                     ("1", "", True), ("TRUE", None, False), ("0", None, False), (None, None, False)):
+            with self.subTest(manifest=in_manifest, env=env):
+                manifest.write_text(json.dumps({"config": {} if in_manifest is None else {C.POOL_ACT_AS_CORE_KEY: in_manifest}}))
+                environ = {} if env is None else {C.POOL_ACT_AS_CORE_KEY: env}
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                                   env=hermetic_env(**environ))
+                self.assertEqual((r.returncode, r.stdout), (0, "[1]" if on else "[]"), r.stderr)
+                self.assertEqual(C.pool_act_as_core_configured(environ, manifest), on)
+                with mock.patch.object(skill_roots, "skill_roots", lambda workspace=None: [repo / "skills"]):
+                    self.assertEqual(C.pool_act_as_core_configured(environ), on, "the probe finds the same manifest")
+        self.assertEqual(C._declared_config(C.POOL_ACT_AS_CORE_KEY, None),
+                         json.loads((ROOT / "skills" / "worker-pool" / "manifest.json").read_text())["config"])
+
+    def test_two_declaring_manifests_are_ambiguous_and_never_one_of_them(self):
+        import skill_roots
+        for name, value in (("worker-pool", "0"), ("other", "1")):
+            (self.root / "skills" / name).mkdir(parents=True)
+            (self.root / "skills" / name / "manifest.json").write_text(
+                json.dumps({"config": {C.POOL_ACT_AS_CORE_KEY: value}}))
+        with mock.patch.object(skill_roots, "skill_roots", lambda workspace=None: [self.root / "skills"]):
+            with self.assertRaises(C.AmbiguousSetting) as caught:
+                C.pool_act_as_core_configured({})
+        self.assertIn("other, worker-pool", str(caught.exception))
+        self.assertTrue(C.pool_act_as_core_configured({}, self.root / "skills" / "other" / "manifest.json"),
+                        "a named manifest is never ambiguous")
+
+    def test_a_fifo_or_an_oversized_manifest_is_read_bounded_and_declares_nothing(self):
+        import skill_roots
+        fifo_dir, big_dir = self.root / "skills" / "a-fifo", self.root / "skills" / "b-big"
+        fifo_dir.mkdir(parents=True)
+        big_dir.mkdir()
+        os.mkfifo(fifo_dir / "manifest.json")
+        cfg = json.dumps({"config": {C.POOL_ACT_AS_CORE_KEY: "1"}})
+        (big_dir / "manifest.json").write_text(cfg[:-1] + " " * skill_roots.MANIFEST_MAX_BYTES + "}")
+        done: list = []
+        worker = threading.Thread(target=lambda: done.append((
+            C.pool_act_as_core_configured({}, fifo_dir / "manifest.json"),
+            C.pool_act_as_core_configured({}, big_dir / "manifest.json"),
+            C.pool_act_as_core_configured({}))), daemon=True)
+        with mock.patch.object(skill_roots, "skill_roots", lambda workspace=None: [self.root / "skills"]):
+            worker.start()
+            worker.join(10)
+        self.assertEqual(done, [(False, False, False)], "a read that waits or reads on would hang or count here")
 
     def test_the_switch_is_declared_off_in_the_manifest(self):
         cfg = json.loads((ROOT / "skills" / "worker-pool" / "manifest.json").read_text())["config"]
