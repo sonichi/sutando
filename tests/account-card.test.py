@@ -3495,6 +3495,28 @@ class WorkerSwitchConfirmation(WorkerBase):
         self.assertEqual((rc, out["status"], out["say"]), (1, "failed", acc.WORKER_NOT_ASKED))
         self.assertEqual((self.open_asks(), self.on()), ({}, "bob@work.io"))
 
+    def test_a_use_of_a_sign_in_the_tapped_card_did_not_offer_asks_nothing(self):
+        _, eid = self.card()
+        with mock.patch.object(acc, "offered_keys", lambda ws, event: []):
+            rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out, self.open_asks()), (2, {"status": "refused", "say": acc.GONE}, {}))
+
+    def test_a_confirmation_whose_record_cannot_be_kept_is_never_open(self):
+        _, eid = self.card()
+        with mock.patch.object(acc, "stage_confirm", side_effect=OSError("read-only")), \
+                mock.patch.object(acc, "void_confirm", side_effect=OSError("read-only")):
+            rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out["status"], out["say"]), (1, "failed", acc.WORKER_NOT_ASKED))
+        self.assertEqual((self.open_asks(), self.on()), ({}, "bob@work.io"))
+        self.assertFalse(acc.bind_confirm(self.ws, WID, "ab" * 8, "$e"), "no open confirmation to bind a card to")
+
+    def test_a_card_is_not_posted_when_an_open_confirmation_cannot_be_closed(self):
+        _, event, _ = self.ask()
+        before = len(self.fake.calls)
+        with mock.patch.object(acc, "void_confirm", side_effect=OSError("read-only")):
+            rc, out = self.run_w(["post", "--room", WDM])
+        self.assertEqual((rc, out["status"], len(self.fake.calls)), (1, "failed", before), out)
+
     def test_a_confirmation_is_refused_once_the_worker_no_longer_shares_the_folder(self):
         _, event, _ = self.ask()
         self.shares = None
