@@ -86,13 +86,18 @@ class Probe(unittest.TestCase):
         self.assertNotIn(GONE, c["detail"], "a retired worker is not listed")
 
     def test_the_opt_in_covers_only_a_worker_with_no_identity_row(self):
-        for value in ("1", "on", "TRUE"):
+        for value in ("1", "on", "true", "yes"):
             with self.subTest(value=value):
                 c = self.check(value)
                 self.assertEqual(c["status"], "warn")
                 self.assertNotIn(BARE, c["detail"])
                 self.assertIn(f"{OFF} (disabled), {PARK} (disabled)", c["detail"])
                 self.assertIn("never covers a disabled or parked identity", c["detail"])
+
+    def test_a_value_the_launchers_never_accepted_covers_no_one(self):
+        for value in ("TRUE", "On", "Yes", "enabled"):
+            with self.subTest(value=value):
+                self.assertIn(f"{BARE} (no_identity)", self.check(value)["detail"])
 
     def test_every_worker_with_its_own_agent_or_covered_is_ok(self):
         self.roster({OWN: {"state": "live"}, BARE: {"state": "live"}})

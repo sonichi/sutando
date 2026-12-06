@@ -2896,7 +2896,8 @@ def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None) -> 
     """Whether a worker seat launched now carries the opt-in (`WORKER_ACT_AS_CORE_ENV`): the one parser both
     launchers and health-check use. A running seat keeps the value it was launched with until reseated."""
     import skill_config
-    return skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ).lower() in skill_config.TRUE
+    # Exactly the values the launchers have always accepted, case included: widening an authority opt-in is its own change.
+    return skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ) in ("1", "true", "yes", "on")
 
 
 def worker_identity_gap(worker: str, workspace: Optional[Path] = None, opted_in: bool = False) -> str:
