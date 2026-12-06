@@ -25,8 +25,8 @@ import agent_card as ac  # noqa: E402
 
 CONTRACT = ROOT / "contracts" / "card_commands.v1"
 HASHES = {
-    "README.md": "a894fd4621c8db37e62fdd587378c0925927e1ccf2723ac577b36689c4af9954",
-    "cases.json": "add15725c3d0a71e798cb8908044617345386cd0bd8952927ac62c7f4f3dc59d",
+    "README.md": "602724c903e6d26748d213307f672b19f490f621f7cedc0a3c244b1de5a5c221",
+    "cases.json": "fb90f3265e0c9fd2b770793f32dde9d659fd8f183ed648262a53754ba883adaf",
     "commands.json": "647cad8f361caa75e91d411705918a6087c806c650d505572b4f89bd28a2edec",
 }
 SPEC = json.loads((CONTRACT / "commands.json").read_text(encoding="utf-8"))
@@ -249,6 +249,12 @@ class Engine(unittest.TestCase):
             self.assertEqual(treatment(ac.reply("model", "core", verb), offered=offered)[0], "model")
         self.assertEqual(treatment(ac.reply("model", "core", "haiku"), offered=offered)[0], "pass")
         self.assertEqual(treatment(ac.reply("model", "core", "opus"))[0], "pass", "no card: nothing is offered")
+
+    def test_a_drawn_block_keeps_the_buttons_the_client_only_sends(self):
+        cards = engine_cards()
+        labels = lambda name: [b["label"] for b in kept(cards[name]["buttons"])]  # noqa: E731
+        self.assertEqual(labels("account menu (claude)"), ["Add API key"])
+        self.assertEqual(labels("account menu, limit (claude)"), ["Retry", "Add API key"])
 
     def test_a_drawn_block_keeps_the_engines_forget_and_its_question(self):
         card = engine_cards()["account menu (claude)"]

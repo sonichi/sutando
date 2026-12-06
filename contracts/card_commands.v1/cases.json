@@ -68,6 +68,16 @@
       "kept": ["Add API key", "Forget bob@example.com", "Save alice@example.com", "Something new"]
     },
     {
+      "name": "the card's buttons beside the block: what the client only sends stays",
+      "items": [
+        {"kind": "reply", "label": "Add account", "reply": "Add account", "command": "card:account:core:add"},
+        {"kind": "reply", "label": "Add API key", "reply": "Add API key", "command": "card:account:core:apikey-add"},
+        {"kind": "reply", "label": "Retry", "reply": "Retry"},
+        {"kind": "url", "label": "Usage", "url": "https://example.com/usage"}
+      ],
+      "kept": ["Add API key", "Retry", "Usage"]
+    },
+    {
       "name": "a menu of picks the client makes itself is replaced whole",
       "items": [
         {"kind": "reply", "label": "alice@example.com", "reply": "Use alice@example.com", "disabled": true},

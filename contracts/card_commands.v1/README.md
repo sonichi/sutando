@@ -48,13 +48,14 @@ controls whose commands it would run in place, and the disabled control with no
 command that marks the one in use. Every passed-through control (`keeps`: forget,
 replace, a verb listed nowhere) stays drawn as the engine sent it, with its
 `confirm`, and its tap, its Cancel and its Confirm go to the agent as the card
-defines. A menu keeps its passed-through items; a row whose actions are not all
-menus is not split and stays whole.
+defines. A menu keeps its passed-through items, and so do the card's buttons; a
+row whose actions are not all menus is not split and stays whole.
 
 - `commands.json`: the kinds, targets and verbs above, and the substitution rule.
 - `cases.json`: commands with the treatment a client gives each (`offered`: the
-  model verbs the card offers), menus with the items a drawn block keeps
-  (`rows`), and cards with whether a client may substitute its account block.
+  model verbs the card offers), menus and button lists with the controls a drawn
+  block keeps (`rows`), and cards with whether a client may substitute its
+  account block.
 
 Each repo that copies these files (sonichi/sutando, ag2-space/cinny-webclient)
 pins every file's SHA-256 in its tests, so a change is re-copied to both or its
