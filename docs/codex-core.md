@@ -14,9 +14,17 @@ Save it as `sutando.config.local.json`, then run:
 
 > **Never run `--restart` from inside the sutando-core session** — it kills the core's
 > window, which is the agent running the command. Run it from a terminal outside the core,
-> or have the owner type `restart core` in a **Discord** DM — that is the only adapter wired
-> to it (`src/discord-bridge.py:3032`; slack and telegram do not import
-> `core_restart_intent`), and it needs Sutando.app running to consume the intent.
+> or have the owner type `restart core` (or `stop core`) in a **Discord** DM or in their
+> **s.space** DM with one of their own agents (the core's, or a pool worker's). Those are the two
+> adapters wired to it: `src/discord-bridge.py`, and the gateway bridge through the
+> `OWNER_DM_COMMAND` hook that `src/remote-gateway-bridge.py` installs; slack and telegram do not
+> import `core_restart_intent`. It needs Sutando.app running to consume the intent. In s.space only
+> the owner's own new top-level message in that DM counts, sent within the last 5 minutes: a
+> room, a reply, an edit or a late redelivery stays an ordinary message. Each message is claimed
+> by its own id (`<workspace>/state/core-restart-claims/`, kept 10 minutes) before the intent is
+> written, so a message the bridge handles twice acts at most once and is answered once. If the
+> bridge was interrupted between the claim and the intent, the answer says the request was
+> interrupted and the owner sends the command again as a new message.
 >
 > The intent *policy* itself lives in two places, not one: `src/core_restart_intent.py` and a
 > hand-written Swift mirror in `src/Sutando/main.swift` (`:427`, `:2661` — "mirror
