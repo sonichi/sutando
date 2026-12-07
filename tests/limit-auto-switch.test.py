@@ -191,6 +191,31 @@ class Policy(Base):
 class Scope(Base):
     """Which switch a limit gets (model_only): a model's own limit never moves the shared account."""
 
+    LISTED = [{"key": "fable", "arg": "fable", "label": "Fable", "model": "Fable 1"},
+              {"key": "opus", "arg": "opus", "label": "Opus", "model": "Opus 4.6"}]
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(runtime_models, "entries", lambda ws, rt: [dict(r) for r in self.LISTED])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_limit_word_the_runtime_lists_no_model_for_is_account_wide(self):
+        for current in (None, "default", "fable"):
+            self.assertIsNone(las.model_only(self.ws, "claude", "You've reached your weekly limit · resets 3am",
+                                             current), current)
+        weekly = "❯ task-1\n  ⎿  You've reached your usage limit · resets 3am\n✻ Cooked for 0s\n" + MENU
+        self.assertIsNone(las.model_only(self.ws, "claude", MENU, None, weekly))
+
+    def test_an_account_wide_banner_under_an_earlier_model_refusal_is_account_wide(self):
+        earlier = "❯ task-1\n  ⎿  " + REFUSED + "\n✻ Cooked for 0s\n"
+        banner = "You've hit your usage limit · resets 3am"
+        pane = earlier + "❯ task-2\n  ⎿  " + banner + "\n✻ Cooked for 0s\n"
+        self.assertIsNone(las.model_only(self.ws, "claude", banner, "fable", pane))
+        self.assertIsNone(las.model_only(self.ws, "claude", MENU, "fable",
+                                         earlier + "❯ task-2\n  ⎿  " + banner + "\n" + MENU),
+                          "a menu opened in a later turn does not belong to the earlier refusal")
+
     def test_a_limit_naming_a_model_with_another_offered_is_that_models(self):
         self.assertEqual(las.model_only(self.ws, "claude", REFUSED, "fable"), "Fable")
         self.assertIn("Only Fable is at its limit, so I did not switch accounts", las.model_only_note("Fable"))
