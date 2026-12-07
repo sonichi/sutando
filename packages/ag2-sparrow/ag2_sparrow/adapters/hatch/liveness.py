@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 
-from ... import _dirs
+from ... import _dirs, workspace_lock
 from ...persisted_number import bounded_number
 
 # A healthy bridge's long poll is answered every ~35 s; two missed answers is not serving.
@@ -58,12 +58,14 @@ def auth_refused(status: "dict | None") -> bool:
 
 
 def snapshot(cfg: dict) -> dict:
-    """{pid, record, status}: the live lock holder (None when none), its lock record and the status."""
+    """{pid, record, status}: the live lock holder (None when none), its lock record and the status.
+    A pid now running another process (its start differs from the record's) is no holder, as for the lock."""
     from . import cli
     state, inst = state_dir(cfg), instance(cfg)
     record = cli._lock_record(state, inst)
     pid = (record or {}).get("pid")
-    alive = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not cli.process_gone(pid)
+    alive = (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not cli.process_gone(pid)
+             and not workspace_lock._holder_is_dead(record, workspace_lock._host_label()))
     return {"pid": pid if alive else None, "record": record, "status": read_status(state, inst)}
 
 

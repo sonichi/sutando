@@ -265,14 +265,14 @@ class Locks(unittest.TestCase):
         self.addCleanup(self.holder.wait)
         self.addCleanup(self.holder.kill)
 
-    def hold_lock(self, pid):
+    def hold_lock(self, pid, **extra):
         locks = self.state.parent / "state" / "locks"
         locks.mkdir(parents=True, exist_ok=True)
         now = int(time.time())
         (locks / "gateway-bridge.lock").write_text(json.dumps(
             {"role": "gateway-bridge", "pid": pid, "host": workspace_lock._host_label(),
              "workspace": str(self.base), "acquired_at": now, "heartbeat_at": now,
-             "schema_version": workspace_lock.SCHEMA_VERSION}))
+             "schema_version": workspace_lock.SCHEMA_VERSION, **extra}))
 
     def status(self, pid, connected=True, last_ok_age=5):
         (self.state / "gateway-status.json").write_text(json.dumps(
@@ -307,6 +307,20 @@ class Locks(unittest.TestCase):
         self.status(self.holder.pid)
         out, spawned = self.fetch()
         self.assertEqual((out, len(spawned)), (hook_fetch.RAN, 1))
+
+    def test_a_live_pid_now_running_another_process_is_no_holder_and_the_pass_runs(self):
+        start = workspace_lock.proc_start(self.holder.pid)
+        self.assertTrue(start, "this host reads process start times")
+        boot, _, when = start.rpartition(":")
+        self.hold_lock(self.holder.pid, proc_start=f"{boot}:{float(when) - 1000:.6f}")
+        self.status(self.holder.pid, connected=False, last_ok_age=10_000)
+        snap = liveness.snapshot(self.cfg)
+        self.assertIsNone(snap["pid"])
+        self.assertFalse(liveness.wedged(snap, time.time()))
+        out, spawned = self.fetch()
+        self.assertEqual((out, len(spawned)), (hook_fetch.RAN, 1))
+        self.hold_lock(self.holder.pid, proc_start=start)       # the same process still holds it
+        self.assertEqual(self.fetch(), (hook_fetch.WEDGED, []))
 
     def test_a_pass_that_finds_the_identity_taken_stands_down(self):
         with mock.patch.object(hatch_cli, "_find_console_script", return_value="/x/ag2-sparrow"):
@@ -349,6 +363,14 @@ def req(method, path, body=None, **k):
             fh.write(body["id"] + "\\n")
     return {"ok": True}
 m._req = req
+_holds = m._hook_pass_holds
+def holds():
+    held = _holds()
+    if held and not getattr(holds, "said", False):
+        holds.said = True
+        print("blocked", flush=True)
+    return held
+m._hook_pass_holds = holds
 print("waiting", flush=True)
 t = time.monotonic()
 assert m._take_locks(20), "the bridge could not take the locks after the pass"
@@ -376,7 +398,7 @@ class Race(unittest.TestCase):
         env = dict(ha.py_env(self.base), **bridge_env(self.base, once=""))
         proc = subprocess.Popen([sys.executable, "-c", BRIDGE_AFTER_PASS, str(self.acked),
                                  json.dumps(served_by_broker)], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         self.assertTrue(read_until(proc.stdout, "waiting"))
         return proc
@@ -389,7 +411,7 @@ class Race(unittest.TestCase):
 
         def mid_poll():
             bridge["proc"] = self.start_bridge([served()])
-            time.sleep(1.0)                   # the bridge is now waiting on the pass's lock
+            bridge["blocked"] = read_until(bridge["proc"].stdout, "blocked")   # it found the pass's lock
             bridge["early"] = bridge["proc"].poll()
 
         relay.during_poll = mid_poll
@@ -404,10 +426,13 @@ class Race(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(m._serve_once(5), 0)
         m._release_singleton()
-        out, _ = bridge["proc"].communicate(timeout=30)
-        report = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+        out, err = bridge["proc"].communicate(timeout=30)
+        self.assertEqual(bridge["proc"].returncode, 0, err)
+        reports = [ln for ln in out.splitlines() if ln.startswith("{")]
+        self.assertTrue(reports, f"the bridge printed no report\nstdout: {out}\nstderr: {err}")
+        report = json.loads(reports[-1])
+        self.assertTrue(bridge["blocked"], "the bridge saw the pass holding the lock")
         self.assertIsNone(bridge["early"], "the bridge must not run past the lock while the pass holds it")
-        self.assertGreaterEqual(report["waited"], 0.9)
         self.assertLess(report["waited"], time.monotonic() - started + 1)
         self.assertEqual(report["inflight"], [TID], "the bridge starts from the pass's in-flight set")
         return relay, report
@@ -943,7 +968,7 @@ class Budget(unittest.TestCase):
         self.assertEqual(len(fetched), 1, "the download was really tried, against the hung relay")
         line = next(ln for ln in task.read_text().splitlines() if ln.startswith("task:"))
         self.assertIn(media, line)
-        self.assertIn("Note: an attachment (photo.png) couldn't be downloaded in time; ask the sender to "
+        self.assertIn("Note: an attachment named \"photo.png\" couldn't be downloaded in time; ask the sender to "
                       "resend it if you need it.", line, "in the task text the worker reads")
         self.assertEqual([b["id"] for b in relay.posts("/ack")], [TID])
         m._serve_once(4)
@@ -953,6 +978,8 @@ class Budget(unittest.TestCase):
         m = load_bridge(self.base)
         self.assertEqual(m._cut_media_note(""), "Note: an attachment couldn't be downloaded in time; "
                                                 "ask the sender to resend it if you need it.")
+        self.assertEqual(m._cut_media_note('a" b.png'), 'Note: an attachment named "a\\" b.png" couldn\'t be '
+                                                       "downloaded in time; ask the sender to resend it if you need it.")
         marker = f"[{m.MEDIA_MARKER_TAG}:https://gw.example/relay/v1/media/example.org/abc123]"
 
         def slow(*a, **k):
@@ -1060,7 +1087,7 @@ class WholeDownload(unittest.TestCase):
         line = next(ln for ln in (self.base / "tasks" / f"{TID}.txt").read_text().splitlines()
                     if ln.startswith("task:"))
         self.assertIn(media, line)
-        self.assertIn("Note: an attachment (clip.mp4) couldn't be downloaded in time", line)
+        self.assertIn("Note: an attachment named \"clip.mp4\" couldn't be downloaded in time", line)
         self.assertEqual([b["id"] for b in relay.posts("/ack")], [TID])
 
     def test_the_shared_body_reader_takes_a_size_limit(self):
@@ -1322,8 +1349,8 @@ m.main()
 
 
 class KilledHoldingLocks(unittest.TestCase):
-    """A pass killed while it holds both locks: the next pass reaps them (their holder is dead),
-    proves it holds both and polls."""
+    """A pass killed while it holds both locks: the next pass the hook launches, from a shell that
+    carries another install's GATEWAY_INSTANCE, reaps this install's locks, proves it holds both and polls."""
 
     def test_the_next_pass_reaps_a_dead_passs_locks_and_polls(self):
         base = Path(tempfile.mkdtemp())
@@ -1339,20 +1366,29 @@ class KilledHoldingLocks(unittest.TestCase):
         self.assertTrue(read_until(proc.stdout, "polling"))
         proc.kill()
         proc.wait()
-        m = load_bridge(base)
-        logs = []
-        m._log = logs.append
-        with mock.patch.object(m.gateway_instance, "binding_key_path", lambda: key), \
-                mock.patch.dict(os.environ, {"AGENT_MXID": ha.AGENT}):
-            held = workspace_lock.read_holder(m._LOCK_ROLE, m._LOCK_WS)
-            self.assertEqual(held["pid"], proc.pid, "the dead pass left its poller lock")
+        held = workspace_lock.read_holder("gateway-bridge", base)
+        self.assertEqual(held["pid"], proc.pid, "the dead pass left its poller lock")
+        cfg = {"HOOK_FETCH": "1", "STATE_DIR": str(base / "state"), "TASK_DIR": str(base / "tasks"),
+               "RESULT_DIR": str(base / "results"), "AGENT_MXID": ha.AGENT, "GATEWAY_INSTANCE": ""}
+        launched = {}
+        with mock.patch.dict(os.environ, dict(bridge_env(base), GATEWAY_INSTANCE="dev")), \
+                mock.patch.object(hatch_cli, "_find_console_script", return_value="/x/ag2-sparrow"):
+            out = hook_fetch.fetch(cfg, run=lambda argv, env, **k: launched.update(env)
+                                   or subprocess.CompletedProcess(argv, 0))
+        self.assertEqual(out, hook_fetch.RAN, "a dead holder does not stop the hook")
+        with mock.patch.dict(os.environ, launched, clear=True):
+            m = importlib.reload(importlib.import_module("ag2_sparrow.remote_gateway_bridge"))
+            logs = []
+            m._log = logs.append
             relay = FakeRelay([served()])
             m._req = relay
             self.addCleanup(m._release_singleton)
             self.addCleanup(lambda: m.identity_lock.release(m._IDENTITY_LOCK["name"]))
             self.addCleanup(m._IDENTITY_LOCK.update, name="")
-            self.assertIsNone(m.main(), logs)
-        self.assertTrue(any("(reaped)" in line for line in logs), logs)
+            with mock.patch.object(m.gateway_instance, "binding_key_path", lambda: key):
+                self.assertIsNone(m.main(), logs)
+        self.assertEqual(workspace_lock.read_holder("gateway-bridge", base)["pid"], os.getpid(),
+                         "this install's poller lock was reaped and taken")
         self.assertTrue([c for c in relay.calls if c[1].startswith("/v1/tasks?")], "it polled")
         self.assertTrue((base / "tasks" / f"{TID}.txt").is_file())
 
@@ -1364,9 +1400,10 @@ class KilledHoldingLocks(unittest.TestCase):
         self.addCleanup(m._release_singleton)
         with self.assertRaises(SystemExit):
             m.main()                              # no identity here: no identity lock
-        status = json.loads(m.GATEWAY_STATUS_FILE.read_text())
-        self.assertEqual(status["connected"], False)
+        status = json.loads(m.HOOK_PASS_STATUS_FILE.read_text())
+        self.assertEqual((status["stood_down"], status["pid"]), (True, os.getpid()))
         self.assertIn("hook pass stood down: no identity lock", status["error"])
+        self.assertFalse(m.GATEWAY_STATUS_FILE.exists(), "a pass without the locks leaves the bridge's status alone")
         self.assertEqual(m._ownership_problem(), "no identity lock: this agent's identity is unknown")
 
 

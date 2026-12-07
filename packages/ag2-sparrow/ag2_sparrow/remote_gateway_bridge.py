@@ -513,6 +513,8 @@ _RELAY_ASK_PREFIX = "ask-"
 GATEWAY_STATUS_FILE = _STATE / f"gateway-status{_INST_SUFFIX}.json"
 # When the last stuck-poll recovery exit ran; survives the relaunch it causes.
 STUCK_POLL_RECOVERY_FILE = _STATE / f"gateway-stuck-poll{_INST_SUFFIX}.json"
+# The last hook pass's outcome; kept apart so a pass that holds no lock never writes the bridge's status.
+HOOK_PASS_STATUS_FILE = _STATE / f"gateway-hook-pass{_INST_SUFFIX}.json"
 # The heartbeat reply's pointers to the served setup; read by adapters, never by Sparrow.
 SETUP_HINT_FILE = _STATE / f"setup-hint{_INST_SUFFIX}.json"
 SETUP_HINT_FIELDS = ("setup_revision", "min_version", "target_version")
@@ -6558,7 +6560,8 @@ def _is_timeout(e: BaseException) -> bool:
 
 def _cut_media_note(name: str) -> str:
     """What the worker reads beside the task when a pass ran out of time for an attachment."""
-    what = f"an attachment ({_one_line(name)[:120]})" if name.strip() else "an attachment"
+    quoted = json.dumps(_one_line(name)[:120], ensure_ascii=False)
+    what = f"an attachment named {quoted}" if name.strip() else "an attachment"
     return f"Note: {what} couldn't be downloaded in time; ask the sender to resend it if you need it."
 
 
@@ -12209,6 +12212,16 @@ def _ownership_problem() -> str:
         return f"the locks could not be read ({diagnostics.describe(e)})"
 
 
+def _record_hook_pass(problem: str) -> None:
+    """Write HOOK_PASS_STATUS_FILE: whether this pass stood down and why. Best-effort."""
+    error = _one_line(gateway_credentials.redact_text(f"hook pass stood down: {problem}", URL)) if problem else None
+    try:
+        _durable_write(HOOK_PASS_STATUS_FILE, json.dumps(
+            {"stood_down": bool(problem), "error": error, "ts": int(time.time()), "pid": os.getpid()}))
+    except Exception:  # noqa: BLE001 — a status write never changes what the pass does
+        pass
+
+
 def _owns_both_locks() -> bool:
     return not _ownership_problem()
 
@@ -12371,8 +12384,9 @@ def main() -> int | None:
         problem = _ownership_problem()
         if problem:
             _log(f"hook pass: both locks are not provably held ({problem}) — standing down without polling")
-            _emit_gateway_status(False, error=f"hook pass stood down: {problem}")
+            _record_hook_pass(problem)
             sys.exit(STAND_DOWN_EXIT_CODE)
+        _record_hook_pass("")
         return _serve_once(ONCE_BUDGET_S) or None
     # Heartbeat first: the settle can wait on the connections record lock past the stale window.
     _start_lock_heartbeat()

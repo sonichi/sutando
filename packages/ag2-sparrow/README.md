@@ -902,7 +902,7 @@ not change.
 
 A bridge counts as serving only while its own status file shows a successful poll in the last
 90 s. The pass takes the same poller and identity locks a bridge takes and stands down (exit 75)
-when one is held; a bridge that starts while a pass runs waits up to 15 s for it instead of
+when one is held, writing why to `state/gateway-hook-pass.json` (not the bridge's status); a bridge that starts while a pass runs waits up to 15 s for it instead of
 standing down. The hook never takes a live holder's lock; the keepawake stops a holder with no
 successful poll for 600 s (`listener=wedged`), proves it gone, and then the hook takes over. A
 gateway that refuses the relay token is reported as `token-rejected` (keepalive line, status and
