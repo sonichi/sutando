@@ -716,16 +716,19 @@ class OneMessage(Pool):
         self.assertEqual(ops[0], ("message", None), "posted once")
         self.assertEqual(set(ops[1:]), {("edit", "$m1")}, "every later change edits that one message")
 
-    def test_no_email_or_account_id_anywhere(self):
+    def test_no_account_id_anywhere_and_the_card_names_only_the_new_account(self):
         self.panes[self.session(W2)] = BACKGROUND
         self.sign_in("B")
         self.cycle()
         self.cycle()
         files = "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
         said = files + self.printed + json.dumps(self.sent)
-        for uuid, email in ACCOUNTS.values():
-            for secret in (uuid, email, "org-A", "org-B", "org-C"):
-                self.assertNotIn(secret, said)
+        for uuid, _ in ACCOUNTS.values():
+            self.assertNotIn(uuid, said)
+        self.assertIn(f"is now on {ACCOUNTS['B'][1]}", self.sent[0]["body"])
+        for which, (_, email) in ACCOUNTS.items():
+            if which != "B":
+                self.assertNotIn(email, said)
 
 
 class Edges(Pool):
@@ -1531,6 +1534,12 @@ class CardWording(unittest.TestCase):
         self.assertIn(pam.FALLBACK_WHY, pam.render({"mode": R, "core": None, "workers": {}})[0])
         self.assertNotIn("restart", pam.render({"mode": A, "core": pam.OLD, "workers": {}})[0].replace(
             "nothing restarted", ""))
+
+    def test_the_card_names_the_account_it_moves_to(self):
+        for mode in (pam.ADOPT, pam.RESTART):
+            head = pam.render({"mode": mode, "core": None, "workers": {}, "to_label": "a@x.ai · X"})[0]
+            self.assertIn("is now on a@x.ai · X.", head)
+            self.assertIn("now on another account", pam.render({"mode": mode, "core": None, "workers": {}})[0])
 
 
 class StoredSigninCheck(unittest.TestCase):
