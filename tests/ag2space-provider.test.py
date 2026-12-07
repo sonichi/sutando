@@ -262,6 +262,12 @@ def main() -> int:
     check("...and the window is bounded",
           slept == [0.25, 0.5, 1.0]
           and [c[0] for c in gw.calls].count("GET") == 4)
+    # Within the first window: a readable `responded`, then a failed or malformed read.
+    for later, label in ((_http_error(503), "a read error"), ({"ok": True}, "a malformed read")):
+        r, gw, slept = settle(SENDING, later)
+        check(f"responded, then {label} in the same window -> Indeterminate, not CONFIRMED",
+              isinstance(r, ProviderIndeterminate)
+              and "not posted it to the room yet (responded)" in str(r) and slept == [0.25])
 
     # A retry of the same send reads the delivery state once and does not re-post it.
     def owed_then(*later, key="task-X#0"):

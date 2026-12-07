@@ -10,7 +10,8 @@ and can still dead-letter. When the accept says ``delivery_readable``, the
 provider reads ``GET /v1/results/<id>/delivery`` for a bounded window:
 ``delivered`` confirms (provider_ref ``delivered``), a ``dead`` send failure
 is a refusal (the message never reached the room). A read that is still
-sending when the window closes (a non-terminal status) is not a delivery: the
+sending when the window closes (a non-terminal status), or when a later read
+in the window fails, is not a delivery: the
 attempt is OUTCOME_UNKNOWN, the rid is remembered, and each retry the outbox
 schedules re-reads the state instead of re-posting, so it ends delivered,
 dead-lettered, or parked when the retry window runs out — never retired as
@@ -108,8 +109,9 @@ class AG2SpaceResultProvider:
 
     def _settled(self, rid: str, waits=None) -> Optional[dict]:
         """The broker's latest delivery state for `rid`: terminal, or the last
-        non-terminal one when the window closed first; None when unreadable."""
-        st = None
+        non-terminal one when the window closed or a later read failed first;
+        None when no read in the window was readable."""
+        last = None
         for pause in (0.0, *(self._confirm_waits if waits is None else waits)):
             if pause:
                 self._sleep(pause)
@@ -117,12 +119,13 @@ class AG2SpaceResultProvider:
                 st = self._request(
                     "GET", DELIVERY_PATH.format(quote(rid, safe="")), None)
             except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
-                return None     # includes 404 and a truncated read: nothing readable
+                return last     # includes 404 and a truncated read: nothing new readable
             if not isinstance(st, dict) or not st.get("status"):
-                return None     # not a delivery answer: nothing to wait for
+                return last     # not a delivery answer: nothing to wait for
             if st.get("terminal"):
                 return st
-        return st
+            last = st
+        return last
 
     @staticmethod
     def _remember(memory: OrderedDict, key: str, value) -> None:

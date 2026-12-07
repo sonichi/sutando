@@ -922,7 +922,8 @@ provider. Logs explicitly say `accepted by gateway; Matrix delivery unconfirmed`
 When the accept carries `delivery_readable`, the bridge reads
 `GET /v1/results/<id>/delivery` for about 6 s. `delivered` is logged as delivered;
 a `dead` send failure is a refusal. A status that is still not terminal when that
-window closes (`responded`, say: recorded, not yet in the room) is **not** a success:
+window closes, or before a later read in it fails (`responded`, say: recorded, not
+yet in the room), is **not** a success:
 the attempt counts as outcome-unknown and the result file stays live. Each retry on
 the outbox schedule below reads the delivery state once and does not POST again
 (the first POST is already recorded; a restart's first retry re-POSTs, which the
