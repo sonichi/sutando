@@ -145,6 +145,21 @@ class SetToken(unittest.TestCase):
         self.assertEqual(rc, hatch_cli.SET_TOKEN_REFUSED)
         self.assertEqual(target.read_text(), "X=1\n")
 
+    def test_an_agent_that_is_not_an_mxid_is_refused(self):
+        rc, _out, err = self.run_cli(TOKEN + "\n", "--agent", "not-an-mxid")
+        self.assertEqual(rc, hatch_cli.SET_TOKEN_REFUSED)
+        self.assertIn("not an MXID", err)
+        self.assertFalse(self.env_file.exists())
+
+    def test_an_unreadable_env_file_is_left_untouched(self):
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_bytes(b"X=\xff\n")
+        rc, out, err = self.run_cli(TOKEN + "\n")
+        self.assertEqual(rc, hatch_cli.SET_TOKEN_REFUSED)
+        self.assertIn("cannot read", err)
+        self.assertNotIn(SECRET, out + err)
+        self.assertEqual(self.env_file.read_bytes(), b"X=\xff\n")
+
 
 if __name__ == "__main__":
     unittest.main()
