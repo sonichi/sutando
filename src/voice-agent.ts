@@ -1068,6 +1068,13 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	voiceTaskStore.onChange(() => voiceTaskStatus.changed());
 	voiceTaskStatus.changed();
 
+	// Opt-in local cascade in place of Gemini Live (docs/local-voice-pipeline.md); absent = unchanged.
+	const localVoice = VOICE_AGENT_CONFIG.localPipeline?.enabled
+		? (await import('../skills/local-voice/local-voice-transport.js')).createLocalVoiceBackend(
+				VOICE_AGENT_CONFIG.localPipeline, WORKSPACE_DIR, (m) => console.log(`${ts()} ${m}`))
+		: undefined;
+	if (localVoice) console.log(`${ts()} [local-voice] local pipeline ON: Gemini Live is not dialed for this session`);
+
 	const session = new VoiceSession({
 		sessionId: SESSION_ID,
 		userId: 'user',
@@ -1085,6 +1092,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		model: google(VOICE_MODEL),
 		geminiModel: VOICE_NATIVE_AUDIO_MODEL,
 		speechConfig: { voiceName: VOICE_NAME },
+		...(localVoice ?? {}),
 		inputAudioTranscription: true,
 		whisperProvider: meetingTranscriber,
 		orchestrationMode: 'actor',

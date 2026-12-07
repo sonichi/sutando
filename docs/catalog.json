@@ -639,6 +639,16 @@
    "status": "canonical",
    "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
    "last_verified": "2026-11-30"
+  },
+  "docs/local-voice-pipeline.md": {
+   "title": "Local voice pipeline (prototype)",
+   "audience": [
+    "contributors",
+    "maintainers"
+   ],
+   "status": "draft",
+   "canonical_for": "the opt-in local cascaded voice backend (VAD, Whisper, text LLM, Kokoro) and its measured latency against Gemini Live",
+   "last_verified": "2026-12-02"
   }
  }
 }
