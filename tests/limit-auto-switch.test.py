@@ -165,13 +165,77 @@ class Policy(Base):
         with mock.patch.object(runtime_models, "offer", lambda *a: []):
             self.assertEqual(self.step({}, Runner()), las.NONE)
 
+    def setting(self, repo, env=None):
+        return subprocess.run(["bash", str(repo / "scripts" / "switch-model.sh"), "--auto-on-limit-setting"],
+                              capture_output=True, text=True, timeout=60,
+                              env={"PATH": "/usr/bin:/bin", **(env or {})}).stdout.strip()
+
     def test_the_setting_reads_the_skill_through_the_core_entry(self):
-        self.assertEqual(subprocess.run(["bash", str(REPO / "scripts" / "switch-model.sh"), "--auto-on-limit-setting"],
-                                        capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"}
-                                        ).stdout.strip(), "off")
+        repo = self.ws / "repo"
+        (repo / "skills").mkdir(parents=True)
+        for part in ("src", "scripts", "skills/model-switch"):
+            (repo / part).symlink_to(REPO / part)
+        self.assertEqual(self.setting(repo), "off", "the manifest's default, with no host .env")
         manifest = json.loads((REPO / "skills" / "model-switch" / "manifest.json").read_text())
         self.assertEqual(manifest["config"]["MODEL_SWITCH_AUTO_ON_LIMIT"], "off")
+        (repo / ".env").write_text("OTHER=1\nMODEL_SWITCH_AUTO_ON_LIMIT=on  # the owner's\n")
+        self.assertEqual(self.setting(repo), "on", "the host .env outranks the manifest")
+        self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "off"}), "off", "and env outranks it")
         self.assertFalse(las.setting_on(lambda *a, **k: (_ for _ in ()).throw(OSError())))
+
+    def test_the_setting_is_read_through_skill_config_not_a_copy(self):
+        src = (REPO / "skills" / "model-switch" / "scripts" / "switch-model.sh").read_text()
+        self.assertIn('src/skill_config.py" value MODEL_SWITCH_AUTO_ON_LIMIT', src)
+
+
+class Scope(Base):
+    """Which switch a limit gets (model_only): a model's own limit never moves the shared account."""
+
+    LISTED = [{"key": "fable", "arg": "fable", "label": "Fable", "model": "Fable 1"},
+              {"key": "opus", "arg": "opus", "label": "Opus", "model": "Opus 4.6"}]
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(runtime_models, "entries", lambda ws, rt: [dict(r) for r in self.LISTED])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_limit_word_the_runtime_lists_no_model_for_is_account_wide(self):
+        for current in (None, "default", "fable"):
+            self.assertIsNone(las.model_only(self.ws, "claude", "You've reached your weekly limit · resets 3am",
+                                             current), current)
+        weekly = "❯ task-1\n  ⎿  You've reached your usage limit · resets 3am\n✻ Cooked for 0s\n" + MENU
+        self.assertIsNone(las.model_only(self.ws, "claude", MENU, None, weekly))
+
+    def test_an_account_wide_banner_under_an_earlier_model_refusal_is_account_wide(self):
+        earlier = "❯ task-1\n  ⎿  " + REFUSED + "\n✻ Cooked for 0s\n"
+        banner = "You've hit your usage limit · resets 3am"
+        pane = earlier + "❯ task-2\n  ⎿  " + banner + "\n✻ Cooked for 0s\n"
+        self.assertIsNone(las.model_only(self.ws, "claude", banner, "fable", pane))
+        self.assertIsNone(las.model_only(self.ws, "claude", MENU, "fable",
+                                         earlier + "❯ task-2\n  ⎿  " + banner + "\n" + MENU),
+                          "a menu opened in a later turn does not belong to the earlier refusal")
+
+    def test_a_limit_naming_a_model_with_another_offered_is_that_models(self):
+        self.assertEqual(las.model_only(self.ws, "claude", REFUSED, "fable"), "Fable")
+        self.assertIn("Only Fable is at its limit, so I did not switch accounts", las.model_only_note("Fable"))
+
+    def test_a_limit_menu_under_a_refusal_naming_the_model_in_use_is_that_models(self):
+        pane = "❯ task-1\n  ⎿  " + REFUSED + "\n✻ Cooked for 0s\n" + MENU
+        self.assertEqual(las.model_only(self.ws, "claude", MENU, "fable[1m]", pane), "Fable")
+        self.assertEqual(las.model_only(self.ws, "claude", MENU, None, pane), "Fable")
+        self.assertIsNone(las.model_only(self.ws, "claude", MENU, "opus", pane),
+                          "an older refusal for a model no longer in use says nothing about this limit")
+        far = pane.replace("✻ Cooked", "\n".join(["x"] * las.PANE_TAIL) + "\n✻ Cooked")
+        self.assertIsNone(las.model_only(self.ws, "claude", MENU, "fable", far))
+
+    def test_an_account_wide_limit_or_no_other_model_leaves_the_account_switch(self):
+        self.assertIsNone(las.model_only(self.ws, "claude", "You've hit your usage limit · resets 3am", "fable"))
+        self.assertIsNone(las.model_only(self.ws, "claude", None, "fable"))
+        with mock.patch.object(runtime_models, "offer", lambda *a: []):
+            self.assertIsNone(las.model_only(self.ws, "claude", REFUSED, "fable"))
+        with mock.patch.object(runtime_models, "offer", mock.Mock(side_effect=OSError())):
+            self.assertIsNone(las.model_only(self.ws, "claude", REFUSED, "fable"))
 
 
 class Monitor(Base):

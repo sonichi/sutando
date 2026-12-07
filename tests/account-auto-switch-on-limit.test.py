@@ -58,6 +58,11 @@ DONE = "● Sent a cross-session message.\n✻ Worked for 27s · done 6:54 PM\n"
 BANNER = ("❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
           f"{RULE}❯ \n{RULE}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n{FOOTER}")
 IDLE = f"{DONE}{RULE}❯ \n{RULE}{FOOTER}"
+# A Fable refusal and the limit menu opened under it: the menu itself names no model.
+FABLE_MENU = ("❯ task-1\n  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with "
+              "/model.\n✻ Cooked for 0s\n❯ /rate-limit-options\n  What do you want to do?\n"
+              "  ❯ 1. Stop and wait for limit to reset\n    2. Wait here, then continue automatically at Nov 15 at 6am\n"
+              "    3. Add funds to continue with usage credits\n  Enter to confirm · Esc to cancel\n")
 
 
 def account(which: str) -> dict:
@@ -543,6 +548,15 @@ class Monitor(Base):
         p = mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: None if "relaunch" in cmd else real(cmd, **kw))
         p.start()
         self.addCleanup(p.stop)
+        import limit_auto_switch
+        import runtime_models
+        self.offer = []
+        for target, name, value in ((limit_auto_switch, "setting_on", lambda run=None: False),
+                                    (runtime_models, "offer", lambda *a: list(self.offer)),
+                                    (runtime_models, "entries", lambda *a: [{"key": "fable", "model": "Fable 1"}])):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
 
     def deliver(self, line, session, runtime, **kw):
         stopped = pane_gate.limit_holds(self.pane, pane_gate.CLAUDE) or pane_gate.stopped_by_sign_in(self.pane, pane_gate.CLAUDE)
@@ -597,6 +611,35 @@ class Monitor(Base):
             self.tick(BANNER, extra=())
         cards = [r for r in M._hitl_manager(self.out).active() if (r.subject or {}).get("session") == SESSION]
         self.assertEqual((cards, self.cards, self.switches), ([], [], [key("B")]))
+
+    def test_a_models_own_limit_switches_no_account_while_another_model_can_go_on(self):
+        self.save("A", "B")
+        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.tick(FABLE_MENU)
+        self.tick(FABLE_MENU)
+        self.assertEqual((self.asks, self.switches, self.on(), self.lines()), ([], [], key("A"), []))
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn("Only Fable is at its limit, so I did not switch accounts", self.cards[0])
+
+    def test_a_models_own_limit_with_no_other_model_still_switches_the_account(self):
+        self.save("A", "B")
+        self.tick(FABLE_MENU)
+        self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
+
+    def test_an_account_wide_limit_still_switches_the_account_with_other_models_offered(self):
+        self.save("A", "B")
+        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.tick(BANNER)
+        self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
+
+    def test_a_worker_at_a_models_own_limit_asks_for_no_account_switch(self):
+        settled = ("blocked-human", "usage-limit", "You've reached your Fable limit · resets 3am")
+        asked = []
+        auto = cqn.AutoSwitch(lambda *a: asked.append(a) or {"status": "switched"}, log=lambda *a: None)
+        self.offer = [{"arg": "opus", "label": "Opus"}]
+        M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", now=time.time(), seat=SEAT,
+                           label="worker One", retry_cmd=["true"], auto=auto)
+        self.assertEqual(asked, [])
 
     def test_the_episode_ends_once_the_pane_works_again(self):
         auto = cqn.AutoSwitch(lambda *a: {"status": "switched"}, log=lambda *a: None)
