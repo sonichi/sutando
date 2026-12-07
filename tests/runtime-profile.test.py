@@ -785,6 +785,20 @@ class PoolWorker(unittest.TestCase):
         self.assertEqual(got["plan"]["name"], "Claude Max")
         self.assertEqual(rp.coerce(got), got)
 
+    def test_a_worker_switched_in_place_reports_the_model_it_switched_to(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.launched(self.cfg, "fable[1m]")
+        switch = {"model": "opus[1m]", "accepted": True,
+                  "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))}
+        (self.ws / "state" / "workers" / "w1" / "model-switch.json").write_text(json.dumps(switch))
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-opus-5-5[1m]", "the switched-to model, versioned by the core's")
+        self.assertIs(got["shared_with_core"], True)
+        self.launched(self.cfg, "fable[1m]", run="i1")
+        (self.ws / "state" / "workers" / "w1" / "model-switch.json").write_text(json.dumps(
+            dict(switch, ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)))))
+        self.assertEqual(self.read()["model"]["id"], "fable[1m]", "a switch older than the run's launch: the launch")
+
     def test_an_own_folder_worker_whose_quota_account_is_unknown_sends_no_plan_or_identity(self):
         self.has_own = True
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.own), run="i1",
