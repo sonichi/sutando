@@ -20,7 +20,11 @@ Save it as `sutando.config.local.json`, then run:
 > `OWNER_DM_COMMAND` hook that `src/remote-gateway-bridge.py` installs; slack and telegram do not
 > import `core_restart_intent`. It needs Sutando.app running to consume the intent. In s.space only
 > the owner's own new top-level message in that DM counts, sent within the last 5 minutes: a
-> room, a reply, an edit or a late redelivery stays an ordinary message.
+> room, a reply, an edit or a late redelivery stays an ordinary message. Each message is claimed
+> by its own id (`<workspace>/state/core-restart-claims/`, kept 10 minutes) before the intent is
+> written, so a message the bridge handles twice acts at most once and is answered once. If the
+> bridge was interrupted between the claim and the intent, the answer says the request was
+> interrupted and the owner sends the command again as a new message.
 >
 > The intent *policy* itself lives in two places, not one: `src/core_restart_intent.py` and a
 > hand-written Swift mirror in `src/Sutando/main.swift` (`:427`, `:2661` — "mirror

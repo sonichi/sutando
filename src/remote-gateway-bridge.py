@@ -588,21 +588,29 @@ TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.env
 
 
 def _sutando_owner_dm_command(words: str):
-    """The owner's "restart core" / "stop core": what writes the app's intent and gives the line to
-    answer with (src/core_restart_intent.py), or None for any other words."""
-    import core_restart_intent
-    if not core_restart_intent.parse_restart_command(words):
+    """The owner's "restart core" / "stop core": what claims the message, writes the app's intent and
+    gives the line to answer with (src/core_restart_intent.py), or None for any other words."""
+    import core_restart_intent as intent
+    if not intent.parse_restart_command(words):
         return None
 
-    def act(age_sec: float):
-        done = core_restart_intent.chat_request(str(WS), words, "ag2space", age_sec)
-        return done[1] if done else None
+    def act(message_id: str, eligible):
+        # A message already claimed is only finished: infinity can never pass the age limit.
+        age = float("inf") if intent.is_claimed(str(WS), "ag2space", message_id) else eligible()
+        done = None if age is None else intent.chat_request(str(WS), words, "ag2space", age, message_id)
+        return (done[1] or "") if done else None
     return act
+
+
+def _sutando_owner_dm_command_answered(message_id: str) -> bool:
+    import core_restart_intent as intent
+    return intent.reply_recorded(str(WS), "ag2space", message_id)
 
 
 # The core's lanes and a pool worker's lane share the core's workspace; a seat is another agent's own.
 OWNER_DM_COMMAND = (_sutando_owner_dm_command
                     if not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
+OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
 

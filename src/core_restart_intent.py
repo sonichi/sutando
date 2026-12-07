@@ -23,14 +23,18 @@ restart when the app next boots.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
+from pathlib import Path
 
 # Canonical workspace resolution (state-paths adoption lint): callers may pass
 # an explicit workspace (bridges already hold one; tests pass temp dirs), and
 # omitting it falls back to the resolver — never a hand-rolled path.
 from workspace_default import resolve_workspace
+from atomic_replace import replace_snapshot
+from file_lock import locked_file
 
 INTENT_BASENAME = "core-restart-requested.json"
 STALE_SEC = 600
@@ -70,22 +74,181 @@ _ACKS = {
 }
 
 
-def chat_request(workspace: str | None, text, source: str,
-                 age_sec: float | None = None) -> tuple[str, str] | None:
+# A claim outlives every message that could still pass the age limit, so dropping it reopens nothing.
+CLAIM_KEEP_SEC = COMMAND_MAX_AGE_SEC + _CLOCK_SKEW_SEC + 240
+_CLAIMS_DIRNAME = "core-restart-claims"
+_CLAIMED, _WRITTEN, _FAILED, _ANSWERED = "claimed", "written", "failed", "answered"
+_ENDS = {"restart": "restarted", "stop": "stopped"}
+
+
+def _interrupted(action: str) -> str:
+    return (f"Your {action} request was interrupted before I could confirm it. If the core has not "
+            f"{_ENDS[action]} in a few seconds, send the command again as a new message.")
+
+
+def _not_queued(action: str, why: str) -> str:
+    return f"Couldn't write the {action} request ({why}) — not queued."
+
+
+def claims_dir(workspace: str | None = None) -> str:
+    return os.path.join(os.path.dirname(intent_path(workspace)), _CLAIMS_DIRNAME)
+
+
+def claim_path(workspace: str | None, source: str, message_id: str) -> str:
+    """Where the claim of one chat message lives: named by a digest, so no message id is on disk."""
+    key = hashlib.sha256(f"{source}\n{message_id}".encode("utf-8")).hexdigest()
+    return os.path.join(claims_dir(workspace), key + ".json")
+
+
+def _read_claim(path: str) -> dict | None:
+    """The claim at ``path``; None when there is none. An unreadable one reads as claimed, never as free."""
+    try:
+        with open(path) as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"stage": _CLAIMED}
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return {"stage": _CLAIMED}
+    return d if isinstance(d, dict) else {"stage": _CLAIMED}
+
+
+def _write_claim(path: str, action: str, stage: str, claimed_at: float, why: str = "") -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    record = {"action": action, "stage": stage, "claimed_at": claimed_at}
+    if why:
+        record["why"] = why
+    with open(tmp, "w") as f:
+        json.dump(record, f)
+        f.flush()
+        os.fsync(f.fileno())
+    replace_snapshot(Path(tmp), Path(path))
+
+
+def _prune_claims(directory: str, now: float) -> None:
+    """Drop claims older than CLAIM_KEEP_SEC, by the file's own time: an unreadable one ages out too."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith((".json", ".tmp")):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if now - os.stat(path).st_mtime > CLAIM_KEEP_SEC:
+                os.unlink(path)
+        except OSError:
+            continue
+
+
+def _claimed_request(workspace: str | None, action: str, source: str, age_sec: float | None,
+                     message_id: str) -> tuple[str, str | None] | None:
+    """chat_request for a message with an id: the claim is written before the intent, so a message
+    handled twice writes at most one intent. A crash in between loses the action, never doubles it."""
+    path = claim_path(workspace, source, message_id)
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with locked_file(Path(directory) / ".lock"):
+            return _claim_then_write(workspace, path, action, source, age_sec)
+    except OSError as exc:
+        return (action, _not_queued(action, type(exc).__name__)) if _fresh(age_sec) else None
+
+
+def _claim_then_write(workspace, path: str, action: str, source: str,
+                      age_sec: float | None) -> tuple[str, str | None] | None:
+    now = time.time()
+    _prune_claims(os.path.dirname(path), now)
+    claim = _read_claim(path)
+    if claim is not None:
+        was = claim.get("action") if claim.get("action") in _ACTIONS else action
+        stage = claim.get("stage")
+        if stage == _ANSWERED:
+            return was, None
+        if stage == _WRITTEN:
+            return was, _ACKS[was]
+        if stage == _FAILED:
+            return was, _not_queued(was, str(claim.get("why") or "OSError"))
+        return was, _interrupted(was)
+    if not _fresh(age_sec):
+        return None
+    try:
+        _write_claim(path, action, _CLAIMED, now)
+    except OSError as exc:
+        return action, _not_queued(action, type(exc).__name__)
+    try:
+        write_intent(workspace, action, source)
+    except Exception as exc:
+        _mark(path, action, _FAILED, now, type(exc).__name__)
+        return action, _not_queued(action, type(exc).__name__)
+    _mark(path, action, _WRITTEN, now)
+    return action, _ACKS[action]
+
+
+def _mark(path: str, action: str, stage: str, claimed_at: float, why: str = "") -> None:
+    """Advance a claim's stage; a failure leaves the earlier stage, which only ever says less."""
+    try:
+        _write_claim(path, action, stage, claimed_at, why)
+    except OSError:
+        pass
+
+
+def reply_recorded(workspace: str | None, source: str, message_id) -> bool:
+    """The adapter's word that the answer to this message is durably recorded or sent: the same
+    message seen again is then answered with nothing. False when that could not be written down."""
+    if not message_id:
+        return True
+    path = claim_path(workspace, source, str(message_id))
+    if not os.path.isdir(os.path.dirname(path)):
+        return True  # no claim was ever written here, so there is none to advance
+    try:
+        with locked_file(Path(os.path.dirname(path)) / ".lock"):
+            claim = _read_claim(path)
+            if claim is None or claim.get("stage") == _ANSWERED:
+                return True
+            action = claim.get("action") if claim.get("action") in _ACTIONS else "restart"
+            _write_claim(path, action, _ANSWERED, float(claim.get("claimed_at") or time.time()))
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def is_claimed(workspace: str | None, source: str, message_id) -> bool:
+    """Whether this message was already taken as a command (its claim is still kept)."""
+    return bool(message_id) and os.path.exists(claim_path(workspace, source, str(message_id)))
+
+
+def _fresh(age_sec: float | None) -> bool:
+    return age_sec is None or -_CLOCK_SKEW_SEC <= age_sec <= COMMAND_MAX_AGE_SEC
+
+
+def chat_request(workspace: str | None, text, source: str, age_sec: float | None = None,
+                 message_id=None) -> tuple[str, str | None] | None:
     """Act on the owner's chat command: write the intent, return (action, the one line to answer).
 
     None, with nothing written, when ``text`` is not a command or was sent outside
     COMMAND_MAX_AGE_SEC (``age_sec`` None: the caller received it live). The caller has
-    already established that the sender is the owner; ``source`` names the channel kind only."""
+    already established that the sender is the owner; ``source`` names the channel kind only.
+
+    With ``message_id`` (the channel's stable id of this message) the request is claimed first:
+    seen again, it writes no intent, and its line is the one still owed (None once the caller
+    has called reply_recorded). A claim found without its intent confirmed answers that the
+    request was interrupted; the owner sends a new message."""
     action = parse_restart_command(text)
     if not action:
         return None
-    if age_sec is not None and not -_CLOCK_SKEW_SEC <= age_sec <= COMMAND_MAX_AGE_SEC:
+    if message_id:
+        return _claimed_request(workspace, action, source, age_sec, str(message_id))
+    if not _fresh(age_sec):
         return None
     try:
         write_intent(workspace, action, source)
     except Exception as exc:
-        return action, f"Couldn't write the {action} request ({type(exc).__name__}) — not queued."
+        return action, _not_queued(action, type(exc).__name__)
     return action, _ACKS[action]
 
 

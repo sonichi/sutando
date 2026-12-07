@@ -131,7 +131,7 @@ _calls = []
 _real = db.restart_chat_request
 
 
-def _spy(workspace, text, source, age_sec=None):
+def _spy(workspace, text, source, age_sec=None, message_id=None):
     _calls.append((workspace, text, source, age_sec))
     return "restart", "the shared module's line"
 
@@ -150,6 +150,41 @@ import core_restart_intent as _cri  # noqa: E402
 check("the handler's writer is src/core_restart_intent.chat_request", _real is _cri.chat_request)
 check("the bridge holds no answer text of its own",
       "Restart requested" not in (REPO / "src" / "discord-bridge.py").read_text())
+
+# --- a message with an id is claimed: handled again, one intent, and no second line once it was sent ---
+class _MsgWithId(_Msg):
+    def __init__(self, chan, mid):
+        super().__init__(chan)
+        self.id = mid
+
+
+def _run_id(text, ws, mid, chan=None):
+    chan = chan if chan is not None else _Chan()
+    return asyncio.run(db._handle_restart_command(_MsgWithId(chan, mid), text, "owner", "tester", ws)), chan
+
+
+ws6 = tempfile.mkdtemp()
+handled, chan = _run_id("restart core", ws6, 1234567890)
+intent6 = os.path.join(ws6, "state", "core-restart-requested.json")
+check("a message with an id is handled, its intent written and its line sent",
+      handled is True and os.path.exists(intent6) and len(chan.sent) == 1)
+os.unlink(intent6)
+handled, chan = _run_id("restart core", ws6, 1234567890)
+check("the same message again is handled, writes no intent and sends nothing",
+      handled is True and not os.path.exists(intent6) and chan.sent == [], str(chan.sent))
+handled, chan = _run_id("restart core", ws6, 1234567891)
+check("a new message is a new request", handled is True and os.path.exists(intent6) and len(chan.sent) == 1)
+
+ws7 = tempfile.mkdtemp()
+_run_id("restart core", ws7, 55, chan=_Chan(fail=True))
+intent7 = os.path.join(ws7, "state", "core-restart-requested.json")
+os.unlink(intent7)
+handled, chan = _run_id("restart core", ws7, 55)
+check("a line whose send failed is sent when the message is seen again, with no second intent",
+      handled is True and not os.path.exists(intent7) and len(chan.sent) == 1 and "Restart requested" in chan.sent[0])
+check("the claim's file name and content hold no message id",
+      all("1234567890" not in n + open(os.path.join(ws6, "state", "core-restart-claims", n)).read()
+          for n in os.listdir(os.path.join(ws6, "state", "core-restart-claims"))))
 
 print()
 if failures:

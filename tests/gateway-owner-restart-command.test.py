@@ -8,7 +8,10 @@ queues it; the Sutando loader's hook delegates to src/core_restart_intent.py. Co
   2. anything else writes nothing and stays an ordinary message: another sender, a lower tier, a
      room, a reply, a thread, a forward, a relay, prose, an edit, an event, a voice ask, a re-run,
      and a message that is old, future-dated or carries no readable send time;
-  3. a redelivery never writes a second intent;
+  3. a redelivery never writes a second intent: the message is claimed before the intent is
+     written, so for each point the bridge can be interrupted at, the same task served again
+     writes at most one intent in all and the owner gets exactly one line; an action lost to an
+     interruption is said to be interrupted, never said to have happened;
   4. the loader's hook is the shared module's (words, channel kind, age), a seat gets no hook, a
      standalone bridge offers nothing, and a hook that raises delivers the message.
 
@@ -17,6 +20,7 @@ Run: python3 tests/gateway-owner-restart-command.test.py
 import datetime
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -189,19 +193,168 @@ class EverythingElseIsAnOrdinaryMessage(Base):
         self.assertIsNone(self.intent())
 
 
+class Crash(BaseException):
+    """An interruption: no `except Exception` on the way swallows it, as none survives a killed process."""
+
+
 class ARedelivery(Base):
-    def test_a_task_served_again_before_its_answer_went_out_writes_no_second_intent(self):
+    """Each point the bridge can be interrupted at, then the same task served again: at most one
+    intent is ever written, and the owner gets exactly one line."""
+
+    def setUp(self):
+        super().setUp()
+        self.writes = []
+        real = core_restart_intent.write_intent
+
+        def counted(workspace, action, source):
+            out = real(workspace, action, source)
+            self.writes.append(action)
+            return out
+        patcher = mock.patch.object(core_restart_intent, "write_intent", counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def interrupted(self, task, target, name, nth=1):
+        """Serve `task` with the nth call of `target.name` raising Crash."""
+        real, seen = getattr(target, name), []
+
+        def crashing(*a, **k):
+            seen.append(1)
+            if len(seen) == nth:
+                raise Crash(name)
+            return real(*a, **k)
+        with mock.patch.object(target, name, crashing):
+            with self.assertRaises(Crash):
+                self.take(dict(task))
+
+    def said(self):
+        return [body for body in self.answers() if not body.startswith("[no-send]")]
+
+    def reserve(self, task, times=2):
+        for _ in range(times):
+            self.take(dict(task))
+            rgb._retry_review_control_results()
+
+    def claim(self, task):
+        path = Path(core_restart_intent.claim_path(str(self.ws), "ag2space", task["id"]))
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_before_the_claim_the_next_serve_does_all_of_it_once(self):
         task = self.task()
-        with mock.patch.object(rgb, "_retry_review_control_results"):
-            self.take(task)
-            first = self.intent()
-            Path(core_restart_intent.intent_path(str(self.ws))).unlink()
-            _, _, fates = self.take(dict(task))
-        self.assertEqual(list(fates.values()), ["consumed"])
-        self.assertIsNone(self.intent(), "the app consumed the first; the redelivery wrote nothing")
-        self.assertEqual(first["action"], "restart")
+        self.interrupted(task, core_restart_intent, "_write_claim")
+        self.assertEqual((self.claim(task), self.intent(), self.writes), (None, None, []))
+        self.reserve(task)
+        self.assertEqual(self.writes, ["restart"])
+        self.assertEqual(self.said(), [core_restart_intent._ACKS["restart"]])
+
+    def test_after_the_claim_and_before_the_intent_the_action_is_lost_and_said_so(self):
+        task = self.task()
+        self.interrupted(task, core_restart_intent, "write_intent")
+        self.assertEqual(self.claim(task)["stage"], "claimed")
+        self.reserve(task)
+        self.assertEqual(self.writes, [], "never written: lost, not doubled")
+        self.assertIsNone(self.intent())
+        self.assertEqual(self.said(), [core_restart_intent._interrupted("restart")])
+        self.assertIn("interrupted", self.said()[0])
+        self.assertIn("send the command again as a new message", self.said()[0])
+        self.assertNotIn("Restart requested", self.said()[0])
+
+    def test_after_the_intent_and_before_its_claim_says_so_it_is_not_written_again(self):
+        task = self.task()
+        self.interrupted(task, core_restart_intent, "_write_claim", nth=2)
+        self.assertEqual(self.writes, ["restart"])
+        self.reserve(task)
+        self.assertEqual(self.writes, ["restart"])
+        self.assertEqual(self.said(), [core_restart_intent._interrupted("restart")], "unconfirmed is never confirmed")
+
+    def test_after_the_intent_and_before_the_app_consumes_it(self):
+        task = self.task()
+        self.interrupted(task, rgb, "_queue_review_control_result")
+        self.assertEqual((self.intent()["action"], self.claim(task)["stage"]), ("restart", "written"))
+        self.reserve(task)
+        self.assertEqual(self.writes, ["restart"])
+        self.assertEqual(self.said(), [core_restart_intent._ACKS["restart"]])
+
+    def test_after_the_app_consumed_it_and_before_the_answer_was_recorded(self):
+        task = self.task()
+        self.interrupted(task, rgb, "_queue_review_control_result")
+        self.assertEqual(core_restart_intent.consume_intent(str(self.ws)), "restart")
+        self.reserve(task)
+        self.assertEqual(self.writes, ["restart"])
+        self.assertIsNone(self.intent(), "the app restarted once; nothing asks it again")
+        self.assertEqual(self.said(), [core_restart_intent._ACKS["restart"]])
+
+    def test_after_the_answer_was_recorded_and_before_it_was_marked(self):
+        task = self.task()
+        self.interrupted(task, core_restart_intent, "reply_recorded")
+        self.assertEqual(self.claim(task)["stage"], "written")
+        self.assertEqual(self.posts, [], "recorded, not yet sent: the mark comes before the send")
+        core_restart_intent.consume_intent(str(self.ws))
+        self.reserve(task, times=3)
+        self.assertEqual(self.claim(task)["stage"], "answered")
+        self.assertEqual(self.writes, ["restart"])
+        self.assertEqual(self.said(), [core_restart_intent._ACKS["restart"]])
+
+    def test_an_answer_that_cannot_be_marked_waits_and_is_sent_once_it_can(self):
+        task = self.task()
+        with mock.patch.object(core_restart_intent, "reply_recorded", return_value=False):
+            self.take(dict(task))
+            self.assertEqual(self.posts, [])
+        with mock.patch.object(core_restart_intent, "reply_recorded", side_effect=RuntimeError("no")):
+            rgb._retry_review_control_results()
+            self.assertEqual(self.posts, [])
+        self.reserve(task)
+        self.assertEqual((self.writes, self.said()), (["restart"], [core_restart_intent._ACKS["restart"]]))
+
+    def test_after_the_answer_was_recorded_and_before_it_was_sent(self):
+        task = self.task()
+        self.interrupted(task, rgb, "_req")
+        self.assertEqual(self.claim(task)["stage"], "answered")
+        core_restart_intent.consume_intent(str(self.ws))
+        self.reserve(task)
+        self.assertEqual(self.writes, ["restart"])
+        self.assertEqual(self.said(), [core_restart_intent._ACKS["restart"]])
+
+    def test_after_the_answer_was_sent_a_later_serve_says_nothing_and_writes_nothing(self):
+        task = self.task()
+        self.take(dict(task))
+        core_restart_intent.consume_intent(str(self.ws))
+        self.reserve(task, times=3)
+        self.assertEqual(self.writes, ["restart"])
+        self.assertIsNone(self.intent())
+        self.assertEqual(self.said(), [core_restart_intent._ACKS["restart"]])
+        self.assertEqual(self.queued(), [], "never a task either")
+
+    def test_a_claimed_message_is_finished_even_when_it_is_old_or_its_owner_cannot_be_read(self):
+        task = self.task()
+        self.interrupted(task, rgb, "_queue_review_control_result")
+        core_restart_intent.consume_intent(str(self.ws))
+        late = dict(task, timestamp=stamp(core_restart_intent.COMMAND_MAX_AGE_SEC + 60))
+        with mock.patch.object(rgb, "_hitl_owner", return_value=""):
+            added, _, fates = self.take(late)
+        self.assertEqual((added, list(fates.values())), (False, ["consumed"]), "not handed to the core as chat")
         rgb._retry_review_control_results()
-        self.assertEqual(self.answers(), [core_restart_intent._ACKS["restart"]], "one answer, the first one")
+        self.assertEqual((self.writes, self.said()), (["restart"], [core_restart_intent._ACKS["restart"]]))
+
+    def test_once_its_claim_is_dropped_an_old_message_is_only_ever_an_ordinary_message(self):
+        task = self.task()
+        self.take(dict(task))
+        core_restart_intent.consume_intent(str(self.ws))
+        claim = Path(core_restart_intent.claim_path(str(self.ws), "ag2space", task["id"]))
+        long_ago = claim.stat().st_mtime - core_restart_intent.CLAIM_KEEP_SEC - 5
+        os.utime(claim, (long_ago, long_ago))
+        late = dict(task, timestamp=stamp(core_restart_intent.CLAIM_KEEP_SEC + 5))
+        self.assertIsNone(rgb._handle_owner_dm_command(late))
+        self.assertEqual(self.writes, ["restart"])
+        self.assertIsNone(self.intent())
+
+    def test_a_stop_interrupted_before_its_intent_names_the_stop(self):
+        task = self.task("stop core")
+        self.interrupted(task, core_restart_intent, "write_intent")
+        self.reserve(task)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.said(), [core_restart_intent._interrupted("stop")])
+        self.assertIn("has not stopped", self.said()[0])
 
     def test_a_task_already_queued_or_archived_here_is_never_offered(self):
         for folder in ("tasks", "tasks/archive"):
@@ -218,15 +371,19 @@ class TheHook(Base):
         self.assertIs(rgb.OWNER_DM_COMMAND, rgb._sutando_owner_dm_command)
         calls = []
 
-        def spy(workspace, text, source, age_sec=None):
-            calls.append((workspace, text, source, age_sec))
+        def spy(workspace, text, source, age_sec=None, message_id=None):
+            calls.append((workspace, text, source, age_sec, message_id))
             return "restart", "the shared module's line"
-        with mock.patch.object(core_restart_intent, "chat_request", spy):
-            self.take(self.task("restart core", timestamp=stamp(42)))
+        task = self.task("restart core", timestamp=stamp(42))
+        with mock.patch.object(core_restart_intent, "chat_request", spy), \
+                mock.patch.object(core_restart_intent, "reply_recorded", return_value=True) as recorded:
+            self.take(task)
         self.assertEqual(self.answers(), ["the shared module's line"])
-        (workspace, text, source, age), = calls
+        (workspace, text, source, age, message_id), = calls
         self.assertEqual((workspace, text, source), (str(self.ws), "restart core", "ag2space"))
         self.assertTrue(40 <= age <= 60, age)
+        self.assertEqual(message_id, task["id"], "claimed by the task's own id")
+        recorded.assert_called_once_with(str(self.ws), "ag2space", task["id"])
 
     def test_the_shared_module_declining_leaves_an_ordinary_message(self):
         with mock.patch.object(core_restart_intent, "chat_request", lambda *a, **k: None):
