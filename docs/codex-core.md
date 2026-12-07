@@ -385,6 +385,25 @@ and is not persisted: pass it again on each invocation, including `--restart`.
 Authentication, helper checks, the notifier and core startup remain active.
 The flag does not isolate the Codex home or change helper ownership by itself.
 
+## The core monitor follows the code on disk
+
+The core supervisor's monitor (`src/core-input-watch.py`) runs outside the core's session and
+outlives a core restart. Both runtime launchers start it through `src/agent/core-monitor.sh`,
+which stamps it (`--launch-stamp`) with a version of every file under `src/` it loads in its
+own process (`python3 src/core_monitor_reload.py files` lists them), the interpreter and its
+arguments. A later launcher run that finds the monitor on another stamp stops that one process
+and starts a new one. Reading what runs, stopping and starting happen under one lock per
+socket and session (`<workspace>/state/locks/core-monitor-<key>.lock`, an flock the kernel
+releases when its holder exits), so two launcher runs at once leave one monitor; a run that
+cannot have the lock in 20 seconds starts nothing and says so. A process check that cannot answer
+(`pgrep` failing with anything but "no match", an unreadable command line) is never read as
+"nothing runs": nothing is stopped or started, and one line says why. It is left running, with one line saying why, when it is not this
+socket's and session's core monitor, when it is the process that started the launch, or while
+it holds something open: a gate on the core's pane, an answer it has just typed, a limit hold
+or an account continue. The next launcher run after that replaces it. A worker seat's monitor
+is not covered: it runs in the seat's own companion session and ends with the seat. An
+externally managed monitor (below) is the host's to restart.
+
 ## Blocked-dialog hooks (on by default)
 
 The core supervisor (`src/core-input-watch.py`) decides whether the core is blocked on its

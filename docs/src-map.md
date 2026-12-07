@@ -98,6 +98,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core_limit_hold.py`** — Hold the core's relaunch while its provider refuses it for a limit.
 - **`core_lineage.py`** — Which conversation this host's core is having, and which it had before.
 - **`core_model_pick.py`** — The model the Claude core starts on: `<workspace>/state/core-model`, one line, passed as `--model`.
+- **`core_monitor_reload.py`** — Keep the core's detached input monitor on the code that is on disk.
 - **`core_quota_notice.py`** — The core's quota notice: the account card, unasked, in the owner's DM once the core is out of usage.
 - **`core_recovery_state.py`** — The core's recovery record (`core_recovery.v1`): one derivation, one writer.
 - **`core_restart_intent.py`** — core_restart_intent.py — the owner's easy-restart intent file (sonichi#2401).
@@ -391,6 +392,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 ## `src/agent/`
 
+- **`core-monitor.sh`** — Version-stamp policy shared by the runtime launchers: a helper process is stamped with a version of the files it runs, and a launcher that finds another stamp replaces it.
 - **`core-runtime-record.sh`** — Called only after the adapter confirms its named core is present.
 - **`core-window.sh`** — Core-window policy shared by the runtime launchers: a restart or heal replaces only the core's own window, so sibling windows in the session (gateway lanes, monitor) keep running.
 - **`graceful-restart.sh`** — Graceful core-restart orchestrator.

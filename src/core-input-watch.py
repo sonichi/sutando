@@ -1496,6 +1496,9 @@ def main():
     ap.add_argument("--hold-file", default="",
                     help="send no keys to the pane while this file exists; a host re-launching the core sets "
                          "it with `core_input_hold.py set`, which waits out a key being sent")
+    ap.add_argument("--launch-stamp", default="",
+                    help="the launcher's version of the code this monitor loads; read from this "
+                         "process's arguments by a later launch (core_monitor_reload.py), unused here")
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None

@@ -33,6 +33,7 @@ cd "$REPO"
 . "$REPO/src/agent/restart-guard.sh"
 . "$REPO/src/agent/core-runtime-record.sh"
 . "$REPO/src/agent/core-window.sh"
+. "$REPO/src/agent/core-monitor.sh"
 . "$REPO/src/agent/launch-path.sh"
 sutando_append_launch_path "$REPO"
 # Named check before sourcing: an unexplained "No such file or directory" from
@@ -421,7 +422,7 @@ ensure_task_notifier() {
   # operator pin (if one is already set) and nothing computed.
   # The target window is part of the identity: a heal that lands the core on a
   # new index must replace a watcher still aimed at the old one.
-  expected_version="$(cksum "${version_files[@]}" | cksum | awk '{print $1 "-" $2}')-w${CORE_WINDOW:-0}-p${CORE_PANE:-none}-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-y$(printf '%s' "$notifier_py" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-m${standby_mode}-a${SUTANDO_NOTIFIER_ALERT_GRACE:-}-r${SUTANDO_NOTIFIER_ALERT_REPEAT:-}"
+  expected_version="$(sutando_files_version "${version_files[@]}")-w${CORE_WINDOW:-0}-p${CORE_PANE:-none}-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-y$(printf '%s' "$notifier_py" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-m${standby_mode}-a${SUTANDO_NOTIFIER_ALERT_GRACE:-}-r${SUTANDO_NOTIFIER_ALERT_REPEAT:-}"
   if watcher_session_exists; then
     active_version="$(
       tmux -S "$TMUX_SOCKET" show-environment -t "=$WATCHER_SESSION" \
@@ -493,12 +494,10 @@ ensure_core_monitor() {
   ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
   [ -n "$ws" ] || return 0
   mon_out="$ws/state/core-supervisor.json"
-  # Monitor (PR #2100): launch unless one for this exact socket+out is running.
-  if [ -n "$PY" ] && ! pgrep -f "core-input-watch\.py .*--socket ${TMUX_SOCKET}( |$)" > /dev/null 2>&1; then
-    "$PY" "$REPO/src/core-input-watch.py" \
-      --socket "$TMUX_SOCKET" --session "$SESSION" --out "$mon_out" \
-      --quota-card-script "$REPO/skills/account-switch/scripts/account_card.py" \
-      > /tmp/core-input-watch.log 2>&1 &
+  # One monitor per socket; one started before a change to the code it loads is replaced.
+  if [ -n "$PY" ]; then
+    sutando_ensure_core_monitor "$PY" "$REPO" "$TMUX_SOCKET" "$SESSION" "$mon_out" /tmp/core-input-watch.log \
+      --quota-card-script "$REPO/skills/account-switch/scripts/account_card.py"
   fi
   # Communicator relay (PR #2101): the monitor only WRITES core-supervisor.json;
   # nothing escalated it, so a hard-blocker (blocked-human / logged-out) on a
