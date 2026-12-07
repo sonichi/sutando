@@ -279,7 +279,7 @@ def _pgrep(socket: str) -> Optional[List[int]]:
         return []  # unknown is read as running: nothing is started on a guess
     if r.returncode != 0:
         return None
-    return [int(w) for w in r.stdout.split() if w.isdigit() and int(w) > 1 and int(w) != os.getpid()]
+    return [int(w) for w in r.stdout.split() if w.isdigit() and int(w) > 1]
 
 
 def _spawn(command: List[str], log: str):
@@ -352,7 +352,7 @@ def ensure(socket: str, session: str, out: str, version: str, command: List[str]
             say("  ⚠ core monitor not checked: another launcher holds its lock; nothing started")
             return None
         pids = pgrep(socket)
-        # Another launcher's copy of this command names the monitor's argv too; it is not a monitor.
+        # This command, here or in another launcher, names the monitor's argv too; it is no monitor.
         if pids and not [p for p in pids if not _is_this_command(argv_of(p))]:
             pids = None
         if pids is not None:

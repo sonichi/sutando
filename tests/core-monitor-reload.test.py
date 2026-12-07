@@ -427,6 +427,12 @@ class EnsureUnderTheLock(unittest.TestCase):
         waiting = ["python3", "/repo/src/core_monitor_reload.py", "ensure", "--socket", SOCK, "--"] + self.command
         self.assertEqual(self.run_ensure({300: waiting}), 900)
 
+    def test_a_pgrep_that_reports_this_very_command_is_not_read_as_a_running_monitor(self):
+        """Linux pgrep lists its caller, whose own argv ends with the monitor's command line."""
+        me = ["python3", "/repo/src/core_monitor_reload.py", "ensure", "--socket", SOCK, "--"] + self.command
+        self.assertEqual(self.run_ensure({os.getpid(): me}), 900)
+        self.assertEqual([e[0] for e in self.events], ["spawn"])
+
     def test_without_the_lock_nothing_is_read_stopped_or_started(self):
         import contextlib
 
@@ -536,14 +542,14 @@ class StubMonitors:
                 pids.append(int(word))
         return sorted(pids)
 
-    def ensure(self, session=SESSION):
+    def ensure(self, session=SESSION, path_first=""):
         run = subprocess.run(
             ["bash", "-c", '. "$1/src/agent/core-monitor.sh"; '
                            'sutando_ensure_core_monitor "$2" "$1" "$3" "$4" "$5" "$6" --quota-card-script ""',
              "ensure", str(self.td / "repo"), sys.executable, self.sock, session, self.out,
              str(self.td / "monitor.log")],
             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.td)})
+            env={"PATH": path_first + os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.td)})
         self.assertEqual(run.returncode, 0, run.stderr)
         deadline = time.monotonic() + 10
         while not self.monitors() and time.monotonic() < deadline:
@@ -582,6 +588,18 @@ class LauncherHelperEndToEnd(StubMonitors, unittest.TestCase):
         run = self.ensure()
         self.assertEqual(self.monitors(), [pid], run.stderr)
         self.assertEqual(run.stderr, "")
+
+    def test_a_pgrep_that_lists_its_own_caller_still_gets_one_started_and_kept(self):
+        """As on Linux, where `pgrep -f` reports the calling command, whose argv names the monitor's."""
+        real = shutil.which("pgrep")
+        bind = self.td / "bin"
+        bind.mkdir()
+        (bind / "pgrep").write_text(f'#!/bin/bash\necho "$PPID"\n{real} "$@"\nexit 0\n')
+        (bind / "pgrep").chmod(0o755)
+        self.ensure(path_first=f"{bind}:")
+        [pid] = self.monitors()
+        self.ensure(path_first=f"{bind}:")
+        self.assertEqual(self.monitors(), [pid])
 
     def test_changed_code_replaces_exactly_that_monitor(self):
         self.ensure()
@@ -748,7 +766,6 @@ class TwoLaunchersAtOnce(StubMonitors, unittest.TestCase):
                 self.stop_all()
 
     def test_the_command_line_in_this_process_starts_one_and_then_keeps_it(self):
-        self.assertIsNone(cmr._pgrep(self.sock))
         args = ["ensure", "--socket", self.sock, "--session", SESSION, "--out", self.out,
                 "--log", str(self.td / "monitor.log"), "--version", "v-new", "--",
                 sys.executable, str(self.td / "repo" / "src" / "core-input-watch.py"),
