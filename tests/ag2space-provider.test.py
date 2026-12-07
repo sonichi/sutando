@@ -23,6 +23,7 @@ from ag2_sparrow.delivery_core import (DeliveryAttempt, DeliveryCore,
                                        DrainStatus, ProviderIndeterminate,
                                        ProviderRefused, RetryPolicy)
 from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceResultProvider
+from ag2_sparrow.outbox import read_item
 
 FAILS = []
 
@@ -254,13 +255,48 @@ def main() -> int:
           isinstance(r, ProviderRefused)
           and "send-failed:permanent-masquerade-failure" in str(r))
     check("the read polled until the broker settled", slept == [0.25])
-    r, gw, slept = settle(*([{"status": "responded", "terminal": False}] * 9))
-    check("never settles in the window -> CONFIRMED on the accept, unconfirmed",
-          r.outcome is DeliveryOutcome.CONFIRMED and r.provider_ref == "accepted"
-          and "unconfirmed (unsettled)" in r.detail)
+    SENDING = {"status": "responded", "terminal": False}
+    r, gw, slept = settle(*([SENDING] * 9))
+    check("never settles in the window -> Indeterminate, never CONFIRMED on the accept (#6990)",
+          isinstance(r, ProviderIndeterminate) and "not posted it to the room yet (responded)" in str(r))
     check("...and the window is bounded",
           slept == [0.25, 0.5, 1.0]
           and [c[0] for c in gw.calls].count("GET") == 4)
+
+    # A retry of the same send reads the delivery state once and does not re-post it.
+    def owed_then(*later, key="task-X#0"):
+        gw = ScriptedGateway(READABLE, READABLE, delivery=[SENDING, *later])
+        slept = []
+        p = AG2SpaceResultProvider(gw, confirm_waits=(), sleep=slept.append)
+        first = None
+        try:
+            p.deliver("task-X", ENVELOPE, "task-X#0")
+        except ProviderIndeterminate as e:
+            first = e
+        try:
+            return first, p.deliver("task-X", ENVELOPE, key), gw, p
+        except (ProviderRefused, ProviderIndeterminate) as e:
+            return first, e, gw, p
+
+    first, r, gw, p = owed_then({"status": "delivered", "terminal": True})
+    check("owed, then delivered on the retry -> CONFIRMED/delivered",
+          isinstance(first, ProviderIndeterminate) and r.outcome is DeliveryOutcome.CONFIRMED
+          and r.provider_ref == "delivered" and not p._owed)
+    check("...the retry was one read, no second POST",
+          [c[0] for c in gw.calls] == ["POST", "GET", "GET"])
+    first, r, gw, p = owed_then(SENDING)
+    check("owed, still sending on the retry -> Indeterminate again",
+          isinstance(r, ProviderIndeterminate) and "task-X" in p._owed)
+    first, r, gw, p = owed_then(_http_error(503))
+    check("owed, then an unreadable read -> still Indeterminate, not taken as delivered",
+          isinstance(r, ProviderIndeterminate) and "unreadable, last responded" in str(r))
+    first, r, gw, p = owed_then(DEAD)
+    check("owed, then dead-lettered -> Refused",
+          isinstance(r, ProviderRefused) and "send-failed" in str(r) and not p._owed)
+    first, r, gw, p = owed_then(SENDING, {"status": "delivered", "terminal": True},
+                                key="task-X#1")
+    check("a new resend epoch (an operator requeue) posts again",
+          [c[0] for c in gw.calls] == ["POST", "GET", "POST", "GET"])
     r, _, _ = settle({"status": "dead", "terminal": True, "reason": "expired"})
     check("a dead that is not a send failure is not proof of non-delivery",
           r.outcome is DeliveryOutcome.CONFIRMED and r.provider_ref == "accepted")
@@ -359,6 +395,21 @@ def main() -> int:
         check("re-sends never confirm; the ceiling parks it for the operator",
               [o.outcome for o in outs[:2]] == [DeliveryOutcome.NOT_DELIVERED] * 2
               and outs[2].status is DrainStatus.TERMINAL)
+    # Through the core: accepted but never posted is retried as reads, then parked — never DELIVERED.
+    with tempfile.TemporaryDirectory() as td:
+        gw = ScriptedGateway(READABLE, delivery=[SENDING] * 4)
+        core = DeliveryCore(DesignAClaimBackend(Path(td)),
+                            AG2SpaceResultProvider(gw, confirm_waits=(), sleep=lambda _s: None),
+                            policy=RetryPolicy(max_attempts=3, defer_idempotent_resend=True),
+                            worker="w")
+        core.backend.publish("task-X", ENVELOPE)
+        outs = [core.deliver_one("task-X", ENVELOPE) for _ in range(4)]
+        check("accepted, never posted -> NOT_DELIVERED each pass, then parked (#6990)",
+              [o.outcome for o in outs[:3]] == [DeliveryOutcome.NOT_DELIVERED] * 3
+              and outs[3].status is DrainStatus.TERMINAL
+              and (read_item(Path(td), "task-X") or {}).get("status") == "PARKED")
+        check("...with one POST and a read per pass",
+              [c[0] for c in gw.calls] == ["POST", "GET", "GET", "GET"])
     with tempfile.TemporaryDirectory() as td:
         gw = ScriptedGateway(READABLE,
                              delivery=[{"status": "delivered", "terminal": True}])

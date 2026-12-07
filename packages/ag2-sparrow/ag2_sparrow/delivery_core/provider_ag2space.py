@@ -9,14 +9,18 @@ A 2xx means the broker RECORDED the result; its Matrix send is asynchronous
 and can still dead-letter. When the accept says ``delivery_readable``, the
 provider reads ``GET /v1/results/<id>/delivery`` for a bounded window:
 ``delivered`` confirms (provider_ref ``delivered``), a ``dead`` send failure
-is a refusal (the message never reached the room), and anything else — still
-sending, no delivery state, an unreadable answer — stays CONFIRMED on the
-accept with provider_ref ``accepted``/``duplicate``: recorded, delivery
-unconfirmed. An accept without the flag (an older broker) is exactly that,
-with no read at all. A provider built with ``read_back=False`` reads nothing
-either: the lane that builds it owns the send downstream (a relay ask's
-result, posted to the room by the broker with its own dead letter), so the
-accept is final for it.
+is a refusal (the message never reached the room). A read that is still
+sending when the window closes (a non-terminal status) is not a delivery: the
+attempt is OUTCOME_UNKNOWN, the rid is remembered, and each retry the outbox
+schedules re-reads the state instead of re-posting, so it ends delivered,
+dead-lettered, or parked when the retry window runs out — never retired as
+answered on the accept alone. No delivery state, an unreadable first read, or
+another terminal status stays CONFIRMED on the accept with provider_ref
+``accepted``/``duplicate``: recorded, delivery unconfirmed. An accept without
+the flag (an older broker) is exactly that, with no read at all. A provider
+built with ``read_back=False`` reads nothing either: the lane that builds it
+owns the send downstream (a relay ask's result, posted to the room by the
+broker with its own dead letter), so the accept is final for it.
 
 idempotent_send is licensed by the gateway's rid-keyed done-window dedup,
 live-verified on prod 2026-08-18: re-POSTing an already-recorded result id
@@ -99,11 +103,14 @@ class AG2SpaceResultProvider:
         # rid -> reason for each readable send failure seen here, newest last, capped:
         # an unreadable later poll must not turn a known dead-letter into a delivery.
         self._dead: OrderedDict = OrderedDict()
+        # item -> (rid, idempotency key, last status) of a send the broker recorded but had not posted.
+        self._owed: OrderedDict = OrderedDict()
 
-    def _settled(self, rid: str) -> Optional[dict]:
-        """The broker's terminal delivery state for `rid`, or None when it
-        did not settle in the window or cannot be read."""
-        for pause in (0.0, *self._confirm_waits):
+    def _settled(self, rid: str, waits=None) -> Optional[dict]:
+        """The broker's latest delivery state for `rid`: terminal, or the last
+        non-terminal one when the window closed first; None when unreadable."""
+        st = None
+        for pause in (0.0, *(self._confirm_waits if waits is None else waits)):
             if pause:
                 self._sleep(pause)
             try:
@@ -115,7 +122,14 @@ class AG2SpaceResultProvider:
                 return None     # not a delivery answer: nothing to wait for
             if st.get("terminal"):
                 return st
-        return None
+        return st
+
+    @staticmethod
+    def _remember(memory: OrderedDict, key: str, value) -> None:
+        memory[key] = value
+        memory.move_to_end(key)
+        while len(memory) > DEAD_MEMORY_LIMIT:
+            memory.popitem(last=False)
 
     def deliver(self, item_id: str, payload: bytes,
                 idempotency_key: str) -> DeliveryReceipt:
@@ -127,6 +141,11 @@ class AG2SpaceResultProvider:
             raise ProviderPermanentRefused(f"malformed envelope for {item_id}: {e}") from e
         if not isinstance(envelope, dict) or not envelope.get("id"):
             raise ProviderPermanentRefused(f"envelope for {item_id} lacks a result id")
+        rid = str(envelope["id"])
+        if self._owed.get(item_id, ())[:2] == (rid, idempotency_key):
+            # Recorded by an earlier POST of this same send, which a re-POST would only dedupe.
+            return self._classify(item_id, rid, idempotency_key, "accepted",
+                                  self._settled(rid, waits=()))
         try:
             resp = self._request("POST", RESULTS_PATH, envelope) or {}
         except urllib.error.HTTPError as e:
@@ -159,16 +178,17 @@ class AG2SpaceResultProvider:
                 else "delivery unconfirmed (this lane takes the accept as final)"
                 if not self.read_back
                 else "delivery unconfirmed (broker exposes no delivery read)")
-        rid = str(envelope["id"])
-        st = self._settled(rid)
+        return self._classify(item_id, rid, idempotency_key, ref, self._settled(rid))
+
+    def _classify(self, item_id: str, rid: str, key: str, ref: str,
+                  st: Optional[dict]) -> DeliveryReceipt:
+        """The receipt for an accepted result, from the broker's delivery read `st`."""
+        owed = self._owed.pop(item_id, None)
         status = str((st or {}).get("status") or "")
         reason = str((st or {}).get("reason") or "")
         if status == "dead" and reason.startswith("send-failed"):
             # Re-posting is deduped by rid, so the retries this earns end in a park.
-            self._dead[rid] = reason
-            self._dead.move_to_end(rid)
-            while len(self._dead) > DEAD_MEMORY_LIMIT:
-                self._dead.popitem(last=False)
+            self._remember(self._dead, rid, reason)
             raise ProviderRefused(
                 f"broker dead-lettered {item_id} after accepting it: {reason}")
         if status == "delivered":
@@ -182,6 +202,12 @@ class AG2SpaceResultProvider:
                 f"broker dead-lettered {item_id} earlier and has not reported it delivered "
                 f"since: {self._dead[rid]} (latest read: "
                 f"{(status + ('/' + reason if reason else '')) or 'unreadable'})")
+        if (st is not None and not st.get("terminal")) or (st is None and owed):
+            # Still owed to the room: retried (as reads) until it settles or the window parks it.
+            seen = status or f"unreadable, last {owed[2]}"
+            self._remember(self._owed, item_id, (rid, key, status or owed[2]))
+            raise ProviderIndeterminate(
+                f"broker recorded {item_id} but has not posted it to the room yet ({seen})")
         return DeliveryReceipt(
             outcome=DeliveryOutcome.CONFIRMED, provider_ref=ref,
             detail=(f"delivery unconfirmed ({status or 'unsettled'})"
