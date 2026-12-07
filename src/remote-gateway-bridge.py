@@ -585,6 +585,24 @@ def _ag2space_task_status(local_tid: str):
 
 TASK_STATUS = _ag2space_task_status
 TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.environ) else None  # noqa: F821
+
+
+def _sutando_owner_dm_command(words: str):
+    """The owner's "restart core" / "stop core": what writes the app's intent and gives the line to
+    answer with (src/core_restart_intent.py), or None for any other words."""
+    import core_restart_intent
+    if not core_restart_intent.parse_restart_command(words):
+        return None
+
+    def act(age_sec: float):
+        done = core_restart_intent.chat_request(str(WS), words, "s.space", age_sec)
+        return done[1] if done else None
+    return act
+
+
+# The core's lanes and a pool worker's lane share the core's workspace; a seat is another agent's own.
+OWNER_DM_COMMAND = (_sutando_owner_dm_command
+                    if not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
 

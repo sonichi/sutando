@@ -57,6 +57,38 @@ def parse_restart_command(text) -> str | None:
     return _COMMANDS.get(t)
 
 
+# A command sent longer ago than this is not acted on: a message a bridge only receives late
+# (after its own outage) must not restart a core the owner has since moved on from.
+COMMAND_MAX_AGE_SEC = 300
+_CLOCK_SKEW_SEC = 60
+
+_ACKS = {
+    "restart": ("Restart requested — the app will relaunch the core in a few "
+                "seconds (authenticated, GUI session). I'll be back once it's up."),
+    "stop": ("Stop requested — the app will stop the core in a few seconds. "
+             "It stays stopped until you say `restart core`."),
+}
+
+
+def chat_request(workspace: str | None, text, source: str,
+                 age_sec: float | None = None) -> tuple[str, str] | None:
+    """Act on the owner's chat command: write the intent, return (action, the one line to answer).
+
+    None, with nothing written, when ``text`` is not a command or was sent outside
+    COMMAND_MAX_AGE_SEC (``age_sec`` None: the caller received it live). The caller has
+    already established that the sender is the owner; ``source`` names the channel kind only."""
+    action = parse_restart_command(text)
+    if not action:
+        return None
+    if age_sec is not None and not -_CLOCK_SKEW_SEC <= age_sec <= COMMAND_MAX_AGE_SEC:
+        return None
+    try:
+        write_intent(workspace, action, source)
+    except Exception as exc:
+        return action, f"Couldn't write the {action} request ({type(exc).__name__}) — not queued."
+    return action, _ACKS[action]
+
+
 def intent_path(workspace: str | None = None) -> str:
     ws = workspace if workspace is not None else str(resolve_workspace())
     return os.path.join(ws, "state", INTENT_BASENAME)

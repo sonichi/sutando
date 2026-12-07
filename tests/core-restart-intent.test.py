@@ -39,6 +39,60 @@ class TestParseRestartCommand(unittest.TestCase):
             self.assertIsNone(_mod.parse_restart_command(text), repr(text))
 
 
+class TestChatRequest(unittest.TestCase):
+    """The one place a chat command becomes an intent and its answer, for every bridge."""
+
+    def _intent(self, ws):
+        path = _mod.intent_path(ws)
+        return json.load(open(path)) if os.path.exists(path) else None
+
+    def test_restart_writes_the_intent_and_answers_with_the_relaunch_line(self):
+        with tempfile.TemporaryDirectory() as ws:
+            action, ack = _mod.chat_request(ws, "Restart core", "discord")
+            self.assertEqual(action, "restart")
+            self.assertEqual(ack, "Restart requested — the app will relaunch the core in a few "
+                                  "seconds (authenticated, GUI session). I'll be back once it's up.")
+            got = self._intent(ws)
+            self.assertEqual((got["action"], got["source"]), ("restart", "discord"))
+
+    def test_stop_answers_that_it_stays_stopped(self):
+        with tempfile.TemporaryDirectory() as ws:
+            action, ack = _mod.chat_request(ws, "stop core", "s.space")
+            self.assertEqual(action, "stop")
+            self.assertEqual(ack, "Stop requested — the app will stop the core in a few seconds. "
+                                  "It stays stopped until you say `restart core`.")
+            self.assertEqual(self._intent(ws)["action"], "stop")
+
+    def test_other_words_write_nothing(self):
+        with tempfile.TemporaryDirectory() as ws:
+            for text in ("please restart core now", "restart", "", None):
+                self.assertIsNone(_mod.chat_request(ws, text, "discord"), repr(text))
+            self.assertIsNone(self._intent(ws))
+
+    def test_a_command_sent_too_long_ago_or_dated_ahead_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as ws:
+            for age in (_mod.COMMAND_MAX_AGE_SEC + 1, 86400.0, -_mod._CLOCK_SKEW_SEC - 1, float("nan")):
+                self.assertIsNone(_mod.chat_request(ws, "restart core", "s.space", age), age)
+            self.assertIsNone(self._intent(ws))
+
+    def test_a_command_inside_the_window_is_acted_on(self):
+        for age in (0.0, 4.5, float(_mod.COMMAND_MAX_AGE_SEC), -5.0):
+            with tempfile.TemporaryDirectory() as ws:
+                self.assertEqual(_mod.chat_request(ws, "restart core", "s.space", age)[0], "restart", age)
+                self.assertEqual(self._intent(ws)["action"], "restart")
+
+    def test_the_window_is_shorter_than_the_intents_own_staleness_drop(self):
+        self.assertLess(_mod.COMMAND_MAX_AGE_SEC, _mod.STALE_SEC)
+
+    def test_a_failed_write_is_answered_as_not_queued(self):
+        with tempfile.TemporaryDirectory() as ws:
+            open(os.path.join(ws, "state"), "w").close()
+            action, ack = _mod.chat_request(ws, "stop core", "discord")
+            self.assertEqual(action, "stop")
+            self.assertIn("Couldn't write the stop request", ack)
+            self.assertIn("not queued", ack)
+
+
 class TestWriteConsume(unittest.TestCase):
     def test_roundtrip_restart(self):
         with tempfile.TemporaryDirectory() as ws:

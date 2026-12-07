@@ -126,6 +126,31 @@ handled, chan = _run("restart core", ws=ws4, chan=_Chan(fail=True))
 check("ack send failure swallowed, still handled + intent written",
       handled is True and os.path.exists(os.path.join(ws4, "state", "core-restart-requested.json")))
 
+# --- delegation: the answer and the write are the shared module's, the channel kind is "discord" ---
+_calls = []
+_real = db.restart_chat_request
+
+
+def _spy(workspace, text, source, age_sec=None):
+    _calls.append((workspace, text, source, age_sec))
+    return "restart", "the shared module's line"
+
+
+db.restart_chat_request = _spy
+try:
+    ws5 = tempfile.mkdtemp()
+    handled, chan = _run("restart core", ws=ws5)
+finally:
+    db.restart_chat_request = _real
+check("the handler sends the shared module's answer, unchanged",
+      handled is True and chan.sent == ["the shared module's line"], str(chan.sent))
+check("the handler passes its workspace, the words and the channel kind only",
+      _calls == [(ws5, "restart core", "discord", None)], str(_calls))
+import core_restart_intent as _cri  # noqa: E402
+check("the handler's writer is src/core_restart_intent.chat_request", _real is _cri.chat_request)
+check("the bridge holds no answer text of its own",
+      "Restart requested" not in (REPO / "src" / "discord-bridge.py").read_text())
+
 print()
 if failures:
     print(f"{len(failures)} check(s) FAILED: {failures}")

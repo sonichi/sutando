@@ -86,6 +86,7 @@ import sys
 import tempfile
 import select
 import threading
+import datetime
 import time
 import urllib.error
 import urllib.parse
@@ -2119,6 +2120,53 @@ def _owner_dm_text(task: dict) -> bool:
     return bool(stripped) and local_task_protocol.reply_action_text(text) == stripped and not stripped.startswith("[")
 
 
+# What a served task carries when it is not a person's own new message: a trigger, a click, a relay, a re-run.
+_NOT_A_NEW_MESSAGE = ("replaces_event_id", "wake", "hitl_action", "hitl_click", "card_click", "picker_command",
+                      "event_type", "agent_trigger_id", "playbook", "hook", "summon", "asked_by")
+
+
+def _task_age_s(task: dict) -> "float | None":
+    """Seconds since a served task's message was sent, by its `timestamp`; None when that cannot be read."""
+    stamp = str(task.get("timestamp") or "").strip()
+    try:
+        sent = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return time.time() - sent.timestamp() if sent.tzinfo is not None else None
+
+
+def _handle_owner_dm_command(task: dict) -> "str | None":
+    """OWNER_DM_COMMAND's answer to the owner's own new plain message in the owner DM, which is then
+    never queued; None leaves it an ordinary message. A redelivery, an edit, an event or a message
+    with no readable send time is never offered."""
+    if OWNER_DM_COMMAND is None or task.get("ack_first") is True:
+        return None
+    if any(task.get(key) not in (None, "", False) for key in _NOT_A_NEW_MESSAGE):
+        return None
+    if str(task.get("interaction_type") or "message") != "message" or task.get("source") == _VOICE_ASK_SOURCE:
+        return None
+    if type(task.get("execution_generation")) is int and task["execution_generation"] > 0:
+        return None
+    broker_tid = str(task.get("id") or "").strip()
+    if not broker_tid or not _valid_tid(broker_tid):
+        return None
+    words = str(task.get("task") or "").strip()
+    try:
+        act = OWNER_DM_COMMAND(words)
+        if act is None:
+            return None
+        tid = _local_tid(broker_tid)
+        if _task_pending(tid) or _task_archived(tid) or _delivered_copy_exists(tid):
+            return None
+        age = _task_age_s(task)
+        if age is None or not _owner_dm_text(task):
+            return None
+        return act(age) or None
+    except Exception as exc:  # noqa: BLE001 — a broken command must never drop a message
+        _log(f"owner DM command failed for {broker_tid}: {diagnostics.describe(exc)}; delivering")
+        return None
+
+
 def _handle_claude_local(task: dict):
     """A click on a claude-local card (id namespaced hitl_cl_) or the owner's bare `/exit` in the owner
     DM: both go to the adapter's one accepter; the outcome closes the task [no-send]. False = not ours."""
@@ -2350,6 +2398,9 @@ PROACTIVE_ROUTE_GATE: Callable[[str, str, "str | None"], "str | None"] | None = 
 # Host-injected task -> reason or None, asked before a fresh task is queued: a reason settles it
 # as a redelivery instead. None (standalone default) queues every fresh task.
 TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = None
+# Host-injected words -> None, or a callable (seconds since sent) -> the line to answer with, or None:
+# offered the owner's own plain message in their DM before it is queued. None (standalone default) offers nothing.
+OWNER_DM_COMMAND: Callable[[str], "Callable[[float], str | None] | None"] | None = None
 # The Stop interrupt's switch, set by the loader from the skill's config; off, a stalled attempt
 # owes no control task, as before the interrupt existed.
 STOP_INTERRUPT = False
@@ -8242,6 +8293,13 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _queue_review_control_result(task)
         _retry_review_control_results()
         _log(f"consumed private review decision {task.get('id')}")
+        _set_fate(fates, task, "consumed")
+        return False
+    answer = _handle_owner_dm_command(task)
+    if answer:
+        _queue_review_control_result(task, body=answer)
+        _retry_review_control_results()
+        _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
     try:
