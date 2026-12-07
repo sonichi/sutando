@@ -386,6 +386,25 @@ def write_seat_credentials(seat, *, agent_id: str, instance: str, tier: str, rel
     return ""
 
 
+
+def relay_env_with_token(old: str, relay_url: str, bearer: str) -> str:
+    """`old` relay.env text with its token lines (both token keys, both URL keys and a bare token line)
+    replaced by one REMOTE_TASK_TOKEN=<relay_url>|<bearer> line; every other line kept, in order."""
+    keys = TOKEN_KEYS + URL_KEYS
+    kept = []
+    for line in old.splitlines():
+        s = line.strip()
+        bare = s[len("export "):].lstrip() if s.startswith("export ") else s
+        if (s and not s.startswith("#") and "=" not in s) or bare.partition("=")[0].strip() in keys:
+            continue
+        kept.append(line)
+    return "".join(f"{line}\n" for line in kept) + f"{TOKEN_KEYS[0]}={relay_url}|{bearer}\n"
+
+
+def write_relay_token(path: str, old: str, *, relay_url: str, bearer: str) -> None:
+    """relay_env_with_token(old, ...) at `path`, 0600 through temp + rename; the caller read `old`."""
+    _replace_file(path, relay_env_with_token(old, relay_url, bearer), 0o600)
+
 def _clamp_tier(tier: str, cap: str) -> str:
     return SEAT_TIERS[max(SEAT_TIERS.index(tier), SEAT_TIERS.index(cap))] if cap in SEAT_TIERS else tier
 

@@ -1,0 +1,7 @@
+{
+  "name": "egress-public-digest",
+  "description": "Config-only manifest, present to DECLARE config per skills/MANIFEST.md. SUTANDO_VERIFIED_DIGEST_SOURCES is the owner's allowlist of GitHub check runs that can prove a 64-hex digest public for the Team result guard: a JSON array of {\"repo\": \"owner/name\", \"check_name\": \"...\"}. Read by public_digest.py, env > this config > sutando config egress.verified_digest_sources. Empty (the default) releases nothing; a set value that does not parse releases nothing.",
+  "config": {
+    "SUTANDO_VERIFIED_DIGEST_SOURCES": ""
+  }
+}

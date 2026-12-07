@@ -545,6 +545,18 @@ whitespace, a quote, a backslash, `$` or `;` cannot go in the unit unquoted, so
 `install` skips the service and says which; other characters, non-ASCII
 included, are written as they are (`%` doubled).
 
+To put the token in that file, pipe it into `ag2-sparrow-hatch set-token`
+(on a terminal it asks for it without echo); it is never an argument. The
+token is the bare `<relay_url>|<secret>` or its `REMOTE_TASK_TOKEN=` line, as
+`relay.token.issue` returns it. `set-token` replaces the file's token lines
+(`REMOTE_TASK_TOKEN`, `AG2_REMOTE_TOKEN` and their URL keys) with one
+`REMOTE_TASK_TOKEN=` line, keeps every other line, and writes the file mode 600
+through a temp file and a rename; it prints only that the token was saved.
+With `--agent <mxid>` it refuses, before reading the token, when the install
+config or the file names a different agent, so another agent's listener keeps
+its token; `--replace` writes anyway. Sparrow reads the token at startup, so
+restart it afterwards (`systemctl --user restart ag2-sparrow`).
+
 Then `install` runs `systemctl --user daemon-reload` (only when the unit
 changed), `systemctl --user enable --now ag2-sparrow.service`, and
 `loginctl enable-linger "$USER"` so Sparrow runs while you are logged out
