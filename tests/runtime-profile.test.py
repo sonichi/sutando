@@ -371,6 +371,14 @@ class Gather(unittest.TestCase):
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
 
+    def test_a_team_seat_with_no_plan_display_name_reports_its_org_type(self):
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationType": "claude_team"}}))
+        self.assertEqual(rp.read(self.ws)["plan"]["name"], "Team")
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationType": "claude_unknown"}}))
+        self.assertIsNone(rp.read(self.ws)["plan"], "an org type with no known plan stays unreported")
+
     def test_the_identity_is_the_signed_in_accounts_and_absent_when_it_names_none(self):
         self.model_list()
         (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
