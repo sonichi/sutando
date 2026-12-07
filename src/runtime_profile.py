@@ -379,8 +379,8 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
 def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
                   now: Optional[float] = None) -> Optional[dict]:
     """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run on
-    its own account whose launch record names no model. The model and folder are the ones its run was
-    launched on; the plan and identity only while the folder is still signed in to the account its
+    its own account whose launch record names no model. The model is the one it runs now (an accepted
+    switch, else its launch), a bare alias nothing versions named by its family; the folder is its launch's; the plan and identity only while the folder is still signed in to the account its
     quota is read for. A run on the core's sign-in with no recorded model carries the core's plan
     and identity, marked shared, and `model: null`: nothing says which model it started on."""
     import claude_account
@@ -396,7 +396,8 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
     seat = (quota_status.worker_run(workspace, worker) or {}).get("seat")
     if run is None or runtime != "claude" or not seat:
         return None
-    _launched, folder, value = core_limit_hold.seat_launch_run(workspace, seat, run)
+    _launched, folder, _value = core_limit_hold.seat_launch_run(workspace, seat, run)
+    value = core_limit_hold.worker_model_in_use(workspace, worker)[0]
     if not value:
         core = gather(workspace, at) if shared else None
         # Sharing the core's Claude folder says nothing of the runtime the core runs now.
@@ -413,7 +414,7 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
         record = qa.read_quota_record(workspace, at)
         hint = seen if seen and core_session_model.family(seen) == core_session_model.family(value) \
             else qa.record_model(_own_record(record.payload if record else None, digest))
-        model = claude_model(value, runtime_models.entries(workspace, "claude"), hint)
+        model = claude_model(value, runtime_models.entries(workspace, "claude"), hint) or alias_model(value)
     else:  # its own account: a full id as launched, a bare alias by its family alone
         model = claude_model(value, [], None) or alias_model(value)
     block = derive(runtime="claude", model=model,
