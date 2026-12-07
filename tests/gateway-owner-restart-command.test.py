@@ -12,6 +12,8 @@ queues it; the Sutando loader's hook delegates to src/core_restart_intent.py. Co
      written, so for each point the bridge can be interrupted at, the same task served again
      writes at most one intent in all and the owner gets exactly one line; an action lost to an
      interruption is said to be interrupted, never said to have happened;
+  3b. the task exactly as the live gateway serves it (execution_generation 1 on its first serve,
+     task_layout, ui_origin, source_message_id) is taken; a refused command logs why;
   4. the loader's hook is the shared module's (words, channel kind, age), a seat gets no hook, a
      standalone bridge offers nothing, and a hook that raises delivers the message.
 
@@ -110,6 +112,57 @@ class TheCommand(Base):
         self.assertEqual(self.answers(), [core_restart_intent._ACKS["restart"]])
         self.assertEqual([p[2]["id"] for p in self.posts], [task["id"]], "answered on the task it came as")
 
+    def live_task(self, **over):
+        """A served task with the fields the live gateway sends for the owner's typed DM message."""
+        tid = "task-9f3c2a7d5b1e4c60"
+        return dict({"id": tid, "timestamp": stamp(0), "task": "restart core", "user_id": OWNER,
+                     "access_tier": "owner", "channel_id": DM, "source_room_id": DM, "source": "ag2space",
+                     "interaction_type": "message", "execution_generation": 1, "task_layout": "mid",
+                     "ui_origin": tid, "source_message_id": "$msg1", "channel_kind": "dm",
+                     "room_member_count": 2, "lease_id": "lease-1"}, **over)
+
+    def test_the_task_as_the_live_gateway_serves_it_is_taken(self):
+        added, acks, fates = self.take(self.live_task())
+        self.assertEqual((added, acks, list(fates.values())), (False, [], ["consumed"]))
+        self.assertEqual(self.intent()["action"], "restart")
+        self.assertEqual(self.queued(), [], "never a task: the core does not see it, so it cannot act on it too")
+        self.assertEqual(self.answers(), [core_restart_intent._ACKS["restart"]])
+        self.assertTrue(os.path.isfile(core_restart_intent.claim_path(str(self.ws), "ag2space", "task-9f3c2a7d5b1e4c60")))
+
+    def test_every_generation_the_broker_numbers_a_first_serve_with_is_taken(self):
+        for generation in (None, 0, 1, 2):
+            with self.subTest(generation):
+                self.n += 1
+                task = self.live_task(id=f"task-G{self.n}", execution_generation=generation)
+                self.assertIsNotNone(rgb._handle_owner_dm_command(task), generation)
+
+    def test_a_later_generation_of_a_message_already_taken_writes_nothing_more(self):
+        self.take(self.live_task())
+        core_restart_intent.consume_intent(str(self.ws))
+        for generation in (1, 2, 3):
+            self.take(self.live_task(execution_generation=generation, lease_id=f"lease-{generation + 1}"))
+        self.assertIsNone(self.intent())
+        self.assertEqual([b for b in self.answers() if not b.startswith("[no-send]")],
+                         [core_restart_intent._ACKS["restart"]])
+        self.assertEqual(self.queued(), [])
+
+    def test_a_refused_command_says_why_in_the_log_and_names_no_room_or_person(self):
+        cases = (({"timestamp": None}, "no readable send time"),
+                 ({"user_id": "@guest:example.org"}, "not the owner's own top-level message in the owner DM"),
+                 ({"channel_id": "!team:example.org"}, "not the owner's own top-level message in the owner DM"))
+        for over, why in cases:
+            with self.subTest(why=why, over=over):
+                self.logs.clear()
+                self.n += 1
+                self.assertIsNone(rgb._handle_owner_dm_command(self.live_task(id=f"task-W{self.n}", **over)))
+                line, = [ln for ln in self.logs if "owner DM command" in ln]
+                self.assertIn(why, line)
+                for private in (OWNER, DM, "@guest", "!team"):
+                    self.assertNotIn(private, line)
+        self.logs.clear()
+        rgb._handle_owner_dm_command(self.live_task(id="task-W0", task="hello"))
+        self.assertEqual(self.logs, [], "other words are refused silently")
+
     def test_stop_core_says_it_stays_stopped(self):
         self.take(self.task("stop the core."))
         self.assertEqual(self.intent()["action"], "stop")
@@ -152,7 +205,6 @@ class EverythingElseIsAnOrdinaryMessage(Base):
         ("a recorded click", {"hitl_click": True}),
         ("a relay ask for someone", {"asked_by": "@someone:example.org"}),
         ("a wake", {"wake": {"episode": "e1"}}),
-        ("a later run of the same task", {"execution_generation": 1}),
         ("a voice ask", {"source": "matrixrtc-voice"}),
         ("an ack-first task", {"ack_first": True}),
         ("sent ten minutes ago", {"timestamp": stamp(600)}),

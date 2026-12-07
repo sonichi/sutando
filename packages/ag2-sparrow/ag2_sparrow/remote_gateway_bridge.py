@@ -2141,14 +2141,13 @@ def _handle_owner_dm_command(task: dict) -> "tuple[str, str] | None":
     """(OWNER_DM_COMMAND's answer, the id the host took the message under) for a message that is
     then never queued; None leaves it an ordinary message. The host asks `eligible` (seconds since
     the owner's own new plain message in the owner DM was sent, else None) only for a message it
-    has not taken before."""
+    has not taken before. A task's execution generation says nothing here: the first serve is
+    generation 1, and a later one of the same task is the host's to recognise by the id."""
     if OWNER_DM_COMMAND is None or task.get("ack_first") is True:
         return None
     if any(task.get(key) not in (None, "", False) for key in _NOT_A_NEW_MESSAGE):
         return None
     if str(task.get("interaction_type") or "message") != "message" or task.get("source") == _VOICE_ASK_SOURCE:
-        return None
-    if type(task.get("execution_generation")) is int and task["execution_generation"] > 0:
         return None
     broker_tid = str(task.get("id") or "").strip()
     if not broker_tid or not _valid_tid(broker_tid):
@@ -2156,10 +2155,17 @@ def _handle_owner_dm_command(task: dict) -> "tuple[str, str] | None":
     tid = _local_tid(broker_tid)
 
     def eligible() -> "float | None":
+        # Asked only for words the host knows, so each refusal is worth one line in the log.
+        age, why = _task_age_s(task), ""
         if _task_pending(tid) or _task_archived(tid) or _delivered_copy_exists(tid):
-            return None
-        age = _task_age_s(task)
-        return age if age is not None and _owner_dm_text(task) else None
+            why = "already queued or handled here"
+        elif age is None:
+            why = "no readable send time"
+        elif not _owner_dm_text(task):
+            why = "not the owner's own top-level message in the owner DM"
+        if why:
+            _log(f"owner DM command {broker_tid} left an ordinary message: {why}")
+        return None if why else age
     try:
         act = OWNER_DM_COMMAND(str(task.get("task") or "").strip())
         answer = act(tid, eligible) if act is not None else None
