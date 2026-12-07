@@ -528,12 +528,13 @@ def render(state: dict) -> tuple:
         if mode != ADOPT and offers_move_now(w):
             actions.append({"id": MOVE + wid, "label": f"Move {w['label']} now"[:LABEL_MAX + 9],
                             "kind": "confirmation"})
+    now_on = f"now on {state['to_label']}" if state.get("to_label") else "now on another account"
     if mode == ADOPT:
-        head = ("The sign-in folder these sessions share is now on another account. Each session picks it "
+        head = (f"The sign-in folder these sessions share is {now_on}. Each session picks it "
                 "up by itself from its next request, with nothing restarted; one stopped at its usage limit "
                 "is sent \"continue\" once.")
     else:
-        head = ("The sign-in folder these sessions share is now on another account. " + FALLBACK_WHY + " A "
+        head = (f"The sign-in folder these sessions share is {now_on}. " + FALLBACK_WHY + " A "
                 "worker restarts by itself once its turn and background work have ended.")
     actions.append({"id": CHECK, "label": "Check again", "kind": "confirmation"})
     return head + "\n\n" + "\n".join(rows), actions
@@ -654,6 +655,14 @@ def _remind(workspace, waiting: list) -> bool:
         return False
 
 
+def _label(to: str) -> str:
+    """"email · organisation" of the account `to` names, read while the folder still holds it; else ""."""
+    import core_limit_hold as clh
+    from claude_account import LABEL_SEPARATOR, identity_for
+    who = identity_for(str(clh.launch_config_dir() or ""), to) or {}
+    return LABEL_SEPARATOR.join(p for p in (who.get("email", ""), who.get("organization", "")) if p)
+
+
 def _adopted(workspace) -> str:
     """The switch whose adoption card already closed, "" when none."""
     import core_limit_hold as clh
@@ -688,6 +697,7 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     seen = look(workspace, to, runner)
     fresh = clh.switch_due(switch, now)
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
+    subj.setdefault("to_label", _label(to))
     continued = dict(subj.get("continued") or {})
     sent = []
     for wid, w in seen["workers"].items():
@@ -767,6 +777,7 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     if card is None and settled(seen):
         return {"result": "settled", "to": to}
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "started": now}
+    subj.setdefault("to_label", _label(to))
     tries, asked, since, notes = (dict(subj.get(k) or {}) for k in ("tries", "asked", "since", "notes"))
     pressed = card.chosen_action if card is not None and card.status == STATUS_IN_PROGRESS else None
     moved = []
