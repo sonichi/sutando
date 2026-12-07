@@ -1687,20 +1687,6 @@ def _named_agents(device_env: Path) -> "list[tuple[str, str]]":
     return named
 
 
-def relay_env_text(old: str, token: str) -> str:
-    """`old` relay.env text with its token lines (REMOTE_TASK_TOKEN, the legacy alias, their URL keys and a
-    bare token line) replaced by one REMOTE_TASK_TOKEN=`token` line; every other line kept, in order."""
-    keys = gateway_credential_sources.TOKEN_KEYS + gateway_credential_sources.URL_KEYS
-    kept = []
-    for line in old.splitlines():
-        s = line.strip()
-        bare = s[len("export "):].lstrip() if s.startswith("export ") else s
-        if (s and not s.startswith("#") and "=" not in s) or bare.partition("=")[0].strip() in keys:
-            continue
-        kept.append(line)
-    return "".join(f"{line}\n" for line in kept) + f"REMOTE_TASK_TOKEN={token}\n"
-
-
 def set_token(args) -> int:
     """Save the relay token piped on stdin (asked for without echo on a terminal) as relay.env's
     REMOTE_TASK_TOKEN: 0600, through a temp file and a rename, other lines kept; the value is never printed."""
@@ -1723,14 +1709,13 @@ def set_token(args) -> int:
     if problem:
         print(f"error: {problem}; nothing was written", file=sys.stderr)
         return SET_TOKEN_REFUSED
-    try:
-        old = device_env.read_text(encoding="utf-8") if device_env.exists() else ""
-    except (OSError, UnicodeDecodeError) as e:
-        print(f"error: cannot read {device_env} ({type(e).__name__}); nothing was written", file=sys.stderr)
+    old, why = gateway_credential_io.read_file(str(device_env))
+    if why:
+        print(f"error: cannot read {device_env} ({why}); nothing was written", file=sys.stderr)
         return SET_TOKEN_REFUSED
     device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    gateway_credential_sources._replace_file(
-        str(device_env), relay_env_text(old, f"{token['relay_url']}|{token['bearer']}"), 0o600)
+    gateway_credential_sources.write_relay_token(
+        str(device_env), old or "", relay_url=token["relay_url"], bearer=token["bearer"])
     print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
           f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
     for where, a in other:
