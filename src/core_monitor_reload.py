@@ -12,6 +12,10 @@ process, and on each later run retire one whose stamp differs, then start a new 
         one monitor for this socket, on version V: starts it when none runs, replaces one on
         another version, else leaves what runs (the reason is on stderr). Always exits 0.
 
+A process probe that cannot answer (pgrep failing with anything but "no match", an unreadable
+command line, an unreadable ancestor) is never read as "absent" or "not ours": nothing is
+stopped and nothing is started, and one line says why.
+
 `ensure` reads what is running, decides, stops, starts and confirms under one lock per socket
 and session (an flock on <workspace>/state/locks/, released when its holder dies), so two
 launchers racing never both start one, and neither stops the other's new monitor. A caller that
@@ -185,16 +189,25 @@ def busy(out: str, hold=None) -> Optional[str]:
     return None
 
 
-def _parent(pid: int) -> Optional[int]:
+class Indeterminate(Exception):
+    """A process probe that could not answer. Never read as "absent" or "not ours": the caller
+    stops nothing and starts nothing."""
+
+
+def _parent(pid: int) -> int:
     import subprocess
     try:
         r = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-        return int(r.stdout.strip())
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Indeterminate(f"ps could not run ({type(e).__name__})")
+    word = r.stdout.strip()
+    if r.returncode != 0 or not word.isdigit():
+        raise Indeterminate(f"ps did not name the parent of {pid}")
+    return int(word)
 
 
-def ancestors(pid: Optional[int] = None, parent: Callable[[int], Optional[int]] = _parent) -> set:
+def ancestors(pid: Optional[int] = None, parent: Callable[[int], int] = _parent) -> set:
+    """This process and every process above it. Raises Indeterminate when one cannot be read."""
     found, at = set(), os.getpid() if pid is None else pid
     while at and at > 1 and at not in found:
         found.add(at)
@@ -202,14 +215,42 @@ def ancestors(pid: Optional[int] = None, parent: Callable[[int], Optional[int]] 
     return found
 
 
-def _argv(pid: int) -> Optional[List[str]]:
-    from watcher_identity import proc_argv_vector
-    return proc_argv_vector(pid)
+def _exited(pid: int) -> bool:
+    """A pid that still exists but has no argv: True when ps says it is a zombie."""
+    import subprocess
+    try:
+        r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Indeterminate(f"ps could not run ({type(e).__name__})")
+    if r.returncode == 1 and not r.stdout.strip():
+        return True
+    if r.returncode != 0 or not r.stdout.strip():
+        raise Indeterminate(f"ps could not read process {pid}")
+    return r.stdout.strip().startswith("Z")
+
+
+def _argv(pid: int, exists=None, read=None, exited=_exited) -> Optional[List[str]]:
+    """The argv of `pid`; None only when it is confirmed gone. Raises Indeterminate otherwise."""
+    if read is None:
+        from watcher_identity import proc_argv_vector as read
+    argv = read(pid)
+    if argv:
+        return argv
+    try:
+        (exists or (lambda p: os.kill(p, 0)))(pid)
+    except ProcessLookupError:
+        return None
+    except OSError as e:
+        raise Indeterminate(f"process {pid} could not be read ({type(e).__name__})")
+    if exited(pid):
+        return None
+    raise Indeterminate(f"the command line of process {pid} could not be read")
 
 
 def stop(pid: int, same: Callable[[int], bool], kill=os.kill, wait_s: float = STOP_WAIT_S,
          sleep=time.sleep) -> bool:
-    """SIGTERM `pid` if it is still the process `same` accepts, and wait for it to be gone."""
+    """SIGTERM `pid` if it is still the process `same` accepts, and wait for it to be gone.
+    Raises Indeterminate, with nothing signalled, when the read before the signal cannot answer."""
     if not same(pid):
         return True
     try:
@@ -219,11 +260,15 @@ def stop(pid: int, same: Callable[[int], bool], kill=os.kill, wait_s: float = ST
     except OSError:
         return False
     deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
-        if not same(pid):
-            return True
+    while True:
+        try:
+            if not same(pid):
+                return True
+        except Indeterminate:
+            pass  # not known to be gone: keep waiting, and at the deadline it counts as still there
+        if time.monotonic() >= deadline:
+            return False
         sleep(0.1)
-    return not same(pid)
 
 
 def retire(socket: str, session: str, out: str, version: str, pids: Iterable[int], *,
@@ -231,6 +276,14 @@ def retire(socket: str, session: str, out: str, version: str, pids: Iterable[int
            lineage: Optional[set] = None, wait_s: float = STOP_WAIT_S,
            say: Callable[[str], None] = lambda line: print(line, file=sys.stderr)) -> int:
     """START when a monitor on another version was stopped and none is left, else STAY."""
+    try:
+        return _retire(socket, session, out, version, pids, argv_of, kill, hold, lineage, wait_s, say)
+    except Indeterminate as e:
+        say(f"  ⚠ core monitor not checked: {e}; nothing stopped, nothing started")
+        return STAY
+
+
+def _retire(socket, session, out, version, pids, argv_of, kill, hold, lineage, wait_s, say) -> int:
     stale, current = [], []
     for pid in pids:
         argv = argv_of(pid)
@@ -271,15 +324,21 @@ def liveness_pattern(socket: str) -> str:
 
 
 def _pgrep(socket: str) -> Optional[List[int]]:
-    """Pids matching the pattern; [] when something matched but named no pid; None when nothing did."""
+    """Pids matching the pattern; None when pgrep says nothing matches (exit 1). Any other
+    exit, a pgrep that cannot run and output that is not a list of pids raise Indeterminate."""
     import subprocess
     try:
         r = subprocess.run(["pgrep", "-f", liveness_pattern(socket)], capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return []  # unknown is read as running: nothing is started on a guess
-    if r.returncode != 0:
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Indeterminate(f"pgrep could not run ({type(e).__name__})")
+    if r.returncode == 1 and not r.stdout.strip():
         return None
-    return [int(w) for w in r.stdout.split() if w.isdigit() and int(w) > 1]
+    words = r.stdout.split()
+    if r.returncode != 0:
+        raise Indeterminate(f"pgrep failed (exit {r.returncode})")
+    if not words or not all(w.isdigit() and int(w) > 1 for w in words):
+        raise Indeterminate("pgrep did not answer with a list of processes")
+    return [int(w) for w in words]
 
 
 def _spawn(command: List[str], log: str):
@@ -332,8 +391,11 @@ def _confirm(proc, argv_of, wait_s: float, sleep=time.sleep) -> Optional[int]:
         code = proc.poll()
         if code is not None:
             return code
-        if is_monitor(argv_of(proc.pid)):
-            return None
+        try:
+            if is_monitor(argv_of(proc.pid)):
+                return None
+        except Indeterminate:
+            pass
         if time.monotonic() >= deadline:
             return -1
         sleep(0.05)
@@ -351,12 +413,16 @@ def ensure(socket: str, session: str, out: str, version: str, command: List[str]
         if not mine:
             say("  ⚠ core monitor not checked: another launcher holds its lock; nothing started")
             return None
-        pids = pgrep(socket)
-        # This command, here or in another launcher, names the monitor's argv too; it is no monitor.
-        if pids and not [p for p in pids if not _is_this_command(argv_of(p))]:
-            pids = None
+        try:
+            pids = pgrep(socket)
+            # This command, here or in another launcher, names the monitor's argv too; it is no monitor.
+            if pids and not [p for p in pids if not _is_this_command(argv_of(p))]:
+                pids = None
+        except Indeterminate as e:
+            say(f"  ⚠ core monitor not checked: {e}; nothing stopped, nothing started")
+            return None
         if pids is not None:
-            if not pids or not version:
+            if not version:
                 return None  # running, and nothing to compare it by
             if retire(socket, session, out, version, pids, argv_of=argv_of, kill=kill, hold=hold,
                       lineage=lineage, wait_s=wait_s, say=say) != START:
@@ -367,7 +433,9 @@ def ensure(socket: str, session: str, out: str, version: str, command: List[str]
             say(f"  ⚠ core monitor not started: {type(e).__name__}")
             return None
         code = _confirm(proc, argv_of, confirm_s)
-        if code:
+        if code == -1:
+            say(f"  ⚠ core monitor {proc.pid} started but could not be confirmed running; its log: {log}")
+        elif code:
             say(f"  ⚠ core monitor did not stay up (exit {code}); its log: {log}")
         return proc.pid
 

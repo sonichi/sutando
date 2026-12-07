@@ -175,6 +175,11 @@ class Retire(unittest.TestCase):
         self.assertEqual(t.retire(), cmr.STAY)
         self.assertEqual(t.killed, [])
 
+    def test_a_stale_one_beside_a_current_one_is_stopped_and_no_third_is_started(self):
+        t = Table({100: monitor_argv("v1"), 200: monitor_argv()})
+        self.assertEqual(t.retire(), cmr.STAY)
+        self.assertEqual(t.killed, [(100, signal.SIGTERM)])
+
     def test_a_pid_that_is_no_monitor_is_ignored_and_never_signalled(self):
         t = Table({100: ["bash", "-c", f"tail -f log # core-input-watch.py --socket {SOCK}"],
                    200: monitor_argv("v1")})
@@ -334,7 +339,8 @@ class TheSmallParts(unittest.TestCase):
         mine = cmr.ancestors()
         self.assertIn(os.getpid(), mine)
         self.assertIn(os.getppid(), mine)
-        self.assertIsNone(cmr._parent(2 ** 30))
+        with self.assertRaises(cmr.Indeterminate):
+            cmr._parent(2 ** 30)
 
     def test_the_argv_of_a_real_process_is_read(self):
         self.assertIn(sys.argv[0], cmr._argv(os.getpid()) or [sys.argv[0]])
@@ -356,6 +362,165 @@ class TheSmallParts(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cmr.main(["files"]), 0)
         self.assertIn(str(SRC / "core-input-watch.py"), out.getvalue().split("\n"))
+
+
+class Unreadable:
+    """An argv reader that answers from a table, then cannot answer from its Nth call on."""
+
+    def __init__(self, table, after):
+        self.table, self.after, self.calls = table, after, 0
+
+    def __call__(self, pid):
+        self.calls += 1
+        if self.calls > self.after:
+            raise cmr.Indeterminate(f"the command line of process {pid} could not be read")
+        return self.table.procs.get(pid)
+
+
+def completed(code, out=""):
+    return subprocess.CompletedProcess(["pgrep"], code, out, "")
+
+
+class ProbesFailClosed(unittest.TestCase):
+    """A probe that cannot answer is never "absent" or "not ours": nothing is stopped or started."""
+
+    PGREP_FAILURES = {
+        "exit 2 (bad arguments)": completed(2),
+        "exit 3 (fatal)": completed(3),
+        "killed by a signal": completed(-9),
+        "exit 1 with output": completed(1, "100\n"),
+        "garbage": completed(0, "no such thing\n"),
+        "a pid and a word": completed(0, "424242 claude\n"),
+        "a match that names nothing": completed(0, ""),
+        "absent from PATH": FileNotFoundError("pgrep"),
+        "timed out": subprocess.TimeoutExpired("pgrep", 15),
+    }
+
+    def pgrep(self, answer):
+        from unittest import mock
+        kw = {"side_effect": answer} if isinstance(answer, Exception) else {"return_value": answer}
+        with mock.patch.object(subprocess, "run", **kw):
+            return cmr._pgrep(SOCK)
+
+    def test_pgrep_exit_1_is_no_match_and_exit_0_is_its_pids(self):
+        self.assertIsNone(self.pgrep(completed(1)))
+        self.assertEqual(self.pgrep(completed(0, "100\n200\n")), [100, 200])
+
+    def test_any_other_pgrep_answer_is_could_not_check(self):
+        for what, answer in self.PGREP_FAILURES.items():
+            with self.subTest(what):
+                with self.assertRaises(cmr.Indeterminate):
+                    self.pgrep(answer)
+
+    def ensure(self, pgrep, procs=None, argv_of=None):
+        td = Path(tempfile.mkdtemp(prefix="cmr-probe-")).resolve()
+        self.addCleanup(shutil.rmtree, td, True)
+        (td / "state").mkdir()
+        out = str(td / "state" / "core-supervisor.json")
+        table, events, said = Table(procs or {}), [], []
+
+        def spawn(command, log):
+            events.append("spawn")
+            return Proc(900, code=0)
+        got = cmr.ensure(SOCK, SESSION, out, V, ["python3", "core-input-watch.py"], str(td / "log"),
+                         pgrep=pgrep, spawn=spawn, argv_of=argv_of or table.argv_of,
+                         kill=lambda pid, sig: events.append(("kill", pid)), hold=NoHold, lineage=set(),
+                         wait_s=0.2, confirm_s=0.2, say=said.append)
+        return got, events, said
+
+    def test_no_match_starts_one(self):
+        got, events, said = self.ensure(lambda socket: self.pgrep(completed(1)))
+        self.assertEqual((got, events, said), (900, ["spawn"], []))
+
+    def test_a_pgrep_that_could_not_check_stops_nothing_starts_nothing_and_says_why(self):
+        for what, answer in self.PGREP_FAILURES.items():
+            with self.subTest(what):
+                got, events, said = self.ensure(lambda socket, answer=answer: self.pgrep(answer),
+                                                procs={100: monitor_argv("v1")})
+                self.assertEqual((got, events), (None, []))
+                self.assertEqual(len(said), 1)
+                self.assertIn("core monitor not checked: pgrep", said[0])
+                self.assertIn("nothing stopped, nothing started", said[0])
+
+    def test_an_unreadable_command_line_while_sorting_the_matches_stops_and_starts_nothing(self):
+        got, events, said = self.ensure(lambda socket: [100], argv_of=Unreadable(Table({}), 0))
+        self.assertEqual((got, events), (None, []))
+        self.assertIn("could not be read; nothing stopped, nothing started", said[0])
+
+    def stale(self, after, dies=True):
+        t = Table({100: monitor_argv("v1")}, dies=dies)
+        t.argv_of = Unreadable(t, after)
+        return t, t.retire()
+
+    def test_an_unreadable_command_line_on_the_re_read_before_the_stop_sends_no_signal(self):
+        for after in (1, 2):  # the read that fixes its identity, then the re-read before the signal
+            with self.subTest(after=after):
+                t, verdict = self.stale(after)
+                self.assertEqual((verdict, t.killed), (cmr.STAY, []))
+                self.assertIn("nothing stopped, nothing started", t.said[0])
+
+    def test_an_unreadable_command_line_while_waiting_for_the_exit_is_not_read_as_gone(self):
+        t, verdict = self.stale(3)
+        self.assertEqual(t.killed, [(100, signal.SIGTERM)])
+        self.assertEqual(verdict, cmr.STAY, "an exit nobody confirmed must not lead to a second monitor")
+        self.assertIn("did not stop", t.said[0])
+
+    def test_unreadable_ancestors_stop_nothing(self):
+        from unittest import mock
+        t = Table({100: monitor_argv("v1")})
+        with mock.patch.object(cmr, "ancestors", side_effect=cmr.Indeterminate("ps could not run")):
+            verdict = cmr.retire(SOCK, SESSION, OUT, V, [100], argv_of=t.argv_of, kill=t.kill, hold=NoHold,
+                                 wait_s=0.2, say=t.said.append)
+        self.assertEqual((verdict, t.killed), (cmr.STAY, []))
+        self.assertIn("ps could not run; nothing stopped, nothing started", t.said[0])
+
+    def test_a_parent_ps_cannot_name_is_indeterminate_not_the_top_of_the_tree(self):
+        def parent(pid):
+            raise cmr.Indeterminate("ps")
+        with self.assertRaises(cmr.Indeterminate):
+            cmr.ancestors(30, parent)
+        from unittest import mock
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("ps")):
+            with self.assertRaises(cmr.Indeterminate):
+                cmr._parent(30)
+
+    def test_a_pid_is_gone_only_when_that_is_confirmed(self):
+        def gone(pid):
+            raise ProcessLookupError()
+
+        def refused(pid):
+            raise PermissionError()
+        none = lambda pid: None  # noqa: E731
+        self.assertEqual(cmr._argv(5, read=lambda pid: ["x"]), ["x"])
+        self.assertIsNone(cmr._argv(5, exists=gone, read=none))
+        self.assertIsNone(cmr._argv(5, exists=none, read=none, exited=lambda pid: True))
+        with self.assertRaises(cmr.Indeterminate):
+            cmr._argv(5, exists=refused, read=none)
+        with self.assertRaises(cmr.Indeterminate):
+            cmr._argv(5, exists=none, read=none, exited=lambda pid: False)
+        self.assertIsNone(cmr._argv(2 ** 30))
+
+    def test_a_process_with_no_command_line_has_exited_only_if_ps_says_zombie_or_gone(self):
+        from unittest import mock
+        for answer, want in ((completed(0, "Z+\n"), True), (completed(1, ""), True), (completed(0, "S\n"), False)):
+            with mock.patch.object(subprocess, "run", return_value=answer):
+                self.assertEqual(cmr._exited(5), want)
+        for answer in (completed(2, ""), completed(0, ""), FileNotFoundError("ps")):
+            kw = {"side_effect": answer} if isinstance(answer, Exception) else {"return_value": answer}
+            with mock.patch.object(subprocess, "run", **kw):
+                with self.assertRaises(cmr.Indeterminate):
+                    cmr._exited(5)
+
+    def test_a_start_whose_process_cannot_be_read_is_reported_as_unconfirmed(self):
+        def unreadable(pid):
+            raise cmr.Indeterminate("x")
+        self.assertEqual(cmr._confirm(Proc(4242), unreadable, 0.2), -1)
+        td = Path(tempfile.mkdtemp(prefix="cmr-unconf-")).resolve()
+        self.addCleanup(shutil.rmtree, td, True)
+        said = []
+        cmr.ensure(SOCK, SESSION, str(td / "state" / "s.json"), V, ["x"], "log", pgrep=lambda socket: None,
+                   spawn=lambda command, log: Proc(4242), argv_of=lambda pid: None, confirm_s=0.2, say=said.append)
+        self.assertIn("started but could not be confirmed running", said[0])
 
 
 class Proc:
@@ -542,16 +707,16 @@ class StubMonitors:
                 pids.append(int(word))
         return sorted(pids)
 
-    def ensure(self, session=SESSION, path_first=""):
+    def ensure(self, session=SESSION, path_first="", path=None, wait=True):
         run = subprocess.run(
             ["bash", "-c", '. "$1/src/agent/core-monitor.sh"; '
                            'sutando_ensure_core_monitor "$2" "$1" "$3" "$4" "$5" "$6" --quota-card-script ""',
              "ensure", str(self.td / "repo"), sys.executable, self.sock, session, self.out,
              str(self.td / "monitor.log")],
             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
-            env={"PATH": path_first + os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.td)})
+            env={"PATH": path or (path_first + os.environ.get("PATH", "/usr/bin:/bin")), "HOME": str(self.td)})
         self.assertEqual(run.returncode, 0, run.stderr)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + (10 if wait else 0)
         while not self.monitors() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.spawned += self.monitors()
@@ -600,6 +765,42 @@ class LauncherHelperEndToEnd(StubMonitors, unittest.TestCase):
         [pid] = self.monitors()
         self.ensure(path_first=f"{bind}:")
         self.assertEqual(self.monitors(), [pid])
+
+    def bad_pgrep(self, body):
+        bind = self.td / f"bin-{time.monotonic_ns()}"
+        bind.mkdir()
+        if body is not None:
+            (bind / "pgrep").write_text("#!/bin/bash\n" + body)
+            (bind / "pgrep").chmod(0o755)
+            return f"{bind}:"
+        for tool in ("cksum", "awk", "ps", "bash"):
+            (bind / tool).symlink_to(shutil.which(tool))
+        return None, str(bind)
+
+    def test_a_pgrep_that_cannot_check_leaves_the_old_monitor_and_adds_none(self):
+        legacy = self.spawn("--socket", self.sock, "--session", SESSION, "--out", self.out)
+        bodies = {"exit 2": "exit 2\n", "exit 3": "exit 3\n", "killed by a signal": "kill -9 $$\n",
+                  "garbage": "echo not-a-pid\nexit 0\n"}
+        for what, body in bodies.items():
+            with self.subTest(what):
+                run = self.ensure(path_first=self.bad_pgrep(body), wait=False)
+                self.assertIsNone(legacy.poll(), run.stderr)
+                self.assertEqual(self.monitors(), [legacy.pid], run.stderr)
+                self.assertIn("core monitor not checked: pgrep", run.stderr)
+                self.assertIn("nothing stopped, nothing started", run.stderr)
+
+    def test_a_pgrep_that_cannot_check_starts_none_when_none_may_be_running(self):
+        run = self.ensure(path_first=self.bad_pgrep("exit 3\n"), wait=False)
+        self.assertEqual(self.monitors(), [], run.stderr)
+        self.assertIn("pgrep failed (exit 3); nothing stopped, nothing started", run.stderr)
+
+    def test_with_pgrep_absent_from_path_nothing_is_stopped_or_started(self):
+        legacy = self.spawn("--socket", self.sock, "--session", SESSION, "--out", self.out)
+        _, only = self.bad_pgrep(None)
+        run = self.ensure(path=only, wait=False)
+        self.assertIsNone(legacy.poll(), run.stderr)
+        self.assertEqual(self.monitors(), [legacy.pid], run.stderr)
+        self.assertIn("pgrep could not run", run.stderr)
 
     def test_changed_code_replaces_exactly_that_monitor(self):
         self.ensure()
@@ -778,11 +979,6 @@ class TwoLaunchersAtOnce(StubMonitors, unittest.TestCase):
         self.assertEqual(self.monitors(), [pid])
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
-
-    def test_a_pgrep_that_cannot_run_is_read_as_running(self):
-        from unittest import mock
-        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()):
-            self.assertEqual(cmr._pgrep(self.sock), [])
 
     def holder(self):
         path = cmr.lock_path(self.sock, SESSION, self.out)
