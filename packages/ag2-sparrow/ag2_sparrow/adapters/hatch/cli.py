@@ -320,8 +320,12 @@ def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Pa
 
 
 def read_config(path: Path) -> dict:
+    return parse_config(path.read_text(encoding="utf-8"))
+
+
+def parse_config(text: str) -> dict:
     out = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -1674,17 +1678,39 @@ def _register_device_secrets() -> None:
 SET_TOKEN_REFUSED = 2
 
 
-def _named_agents(device_env: Path) -> "list[tuple[str, str]]":
-    """(where, agent id) for each agent the install config or relay.env names, unreadable files skipped."""
+def _named_agents(device_env: Path, env_text: str) -> "tuple[list[tuple[str, str]], str]":
+    """(where, agent id) for each agent the install config or relay.env text names, and a refusal
+    reason when the install config exists but cannot be read: it may be all that names the listener."""
+    cfg = config_path()
+    text, why = bounded_file_read.read_regular(str(cfg))
+    if why:
+        return [], f"cannot read {cfg} ({why}) to check which agent it names"
     named = []
-    with contextlib.suppress(OSError, UnicodeDecodeError):
-        mxid = read_config(config_path()).get("AGENT_MXID", "").strip()
-        if mxid:
-            named.append((str(config_path()), mxid))
-    with contextlib.suppress(OSError, UnicodeDecodeError):
-        pairs = gateway_credential_sources.parse_env_pairs(device_env.read_text(encoding="utf-8"))
-        named += [(str(device_env), v.strip()) for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()]
-    return named
+    mxid = parse_config(text or "").get("AGENT_MXID", "").strip()
+    if mxid:
+        named.append((str(cfg), mxid))
+    pairs = gateway_credential_sources.parse_env_pairs(env_text)
+    named += [(str(device_env), v.strip()) for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()]
+    return named, ""
+
+
+def _set_token_target(device_env: Path, agent: str, replace: bool) -> "tuple[str, list, str]":
+    """relay.env's current text, the other agents named and a refusal message ('' when it may be written)."""
+    if device_env.is_symlink() or (device_env.exists() and not device_env.is_file()):
+        return "", [], f"{device_env} is not a regular file; nothing was written"
+    old, why = gateway_credential_io.read_file(str(device_env))
+    if why:
+        return "", [], f"cannot read {device_env} ({why}); nothing was written"
+    if not agent:
+        return old or "", [], ""
+    named, why = _named_agents(device_env, old or "")
+    if why:
+        return "", [], f"{why}; nothing was written"
+    other = [(where, a) for where, a in named if a.lower() != agent.lower()]
+    if other and not replace:
+        return "", other, (f"{other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
+                           "for that agent may use this token file: pass --replace to give it to this agent")
+    return old or "", other, ""
 
 
 def set_token(args) -> int:
@@ -1696,26 +1722,22 @@ def set_token(args) -> int:
     if agent and not valid_mxid(agent):
         print("error: --agent is not an MXID (@name:server)", file=sys.stderr)
         return SET_TOKEN_REFUSED
-    other = [(where, a) for where, a in _named_agents(device_env) if a.lower() != agent.lower()] if agent else []
-    if other and not args.replace:
-        print(f"error: {other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
-              "for that agent may use this token file: pass --replace to give it to this agent",
-              file=sys.stderr)
-        return SET_TOKEN_REFUSED
-    if device_env.is_symlink() or (device_env.exists() and not device_env.is_file()):
-        print(f"error: {device_env} is not a regular file; nothing was written", file=sys.stderr)
+    _old, _other, why = _set_token_target(device_env, agent, args.replace)
+    if why:
+        print(f"error: {why}", file=sys.stderr)
         return SET_TOKEN_REFUSED
     token, problem = connect_common.read_token(sys.stdin)
     if problem:
         print(f"error: {problem}; nothing was written", file=sys.stderr)
         return SET_TOKEN_REFUSED
-    old, why = gateway_credential_io.read_file(str(device_env))
+    # The file or the config may have changed while stdin was read: check both again at the write.
+    old, other, why = _set_token_target(device_env, agent, args.replace)
     if why:
-        print(f"error: cannot read {device_env} ({why}); nothing was written", file=sys.stderr)
+        print(f"error: {why}", file=sys.stderr)
         return SET_TOKEN_REFUSED
     device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     gateway_credential_sources.write_relay_token(
-        str(device_env), old or "", relay_url=token["relay_url"], bearer=token["bearer"])
+        str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
     print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
           f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
     for where, a in other:

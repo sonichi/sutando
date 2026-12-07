@@ -161,5 +161,55 @@ class SetToken(unittest.TestCase):
         self.assertEqual(self.env_file.read_bytes(), b"X=\xff\n")
 
 
+    def run_with_agent(self, *extra: str):
+        stdin = _Stdin(TOKEN + "\n")
+        with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = hatch_cli.main(["set-token", "--agent", AGENT, *extra])
+        return rc, err.getvalue(), stdin
+
+    def test_non_regular_destination_refused_before_it_is_read(self):
+        self.env_file.parent.mkdir(parents=True)
+        target = self.home / "elsewhere"
+        target.write_text(f"AGENT_MXID={OTHER}\n")
+        self.env_file.symlink_to(target)
+        rc, err, stdin = self.run_with_agent()
+        self.assertEqual(rc, hatch_cli.SET_TOKEN_REFUSED)
+        self.assertIn("not a regular file", err)
+        self.assertNotIn(OTHER, err)
+        self.assertEqual(stdin.tell(), 0)
+        self.assertEqual(target.read_text(), f"AGENT_MXID={OTHER}\n")
+
+    def test_unreadable_install_config_keeps_the_existing_token(self):
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text("REMOTE_TASK_TOKEN=https://o.test/r|keep\n")
+        self.config.parent.mkdir(parents=True)
+        for make in (lambda: self.config.write_bytes(b"AGENT_MXID=\xff\n"), self.config.mkdir):
+            with self.subTest(make=make):
+                make()
+                rc, err, stdin = self.run_with_agent("--replace")
+                self.assertEqual(rc, hatch_cli.SET_TOKEN_REFUSED)
+                self.assertIn(f"cannot read {self.config}", err)
+                self.assertEqual(stdin.tell(), 0)
+                self.assertEqual(self.env_file.read_text(), "REMOTE_TASK_TOKEN=https://o.test/r|keep\n")
+                shutil.rmtree(self.config) if self.config.is_dir() else self.config.unlink()
+
+    def test_identity_is_checked_again_after_stdin(self):
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text("REMOTE_TASK_TOKEN=https://o.test/r|keep\n")
+        read_token = connect_common.read_token
+
+        def other_agent_installs_meanwhile(stream):
+            self.config.parent.mkdir(parents=True, exist_ok=True)
+            self.config.write_text(f"AGENT_MXID={OTHER}\n")
+            return read_token(stream)
+
+        with mock.patch.object(connect_common, "read_token", other_agent_installs_meanwhile):
+            rc, err, _stdin = self.run_with_agent()
+        self.assertEqual(rc, hatch_cli.SET_TOKEN_REFUSED)
+        self.assertIn(OTHER, err)
+        self.assertEqual(self.env_file.read_text(), "REMOTE_TASK_TOKEN=https://o.test/r|keep\n")
+        self.assertNotIn(SECRET, err)
+
 if __name__ == "__main__":
     unittest.main()
