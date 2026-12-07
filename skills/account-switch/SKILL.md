@@ -262,8 +262,12 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   "A hit its usage limit (resets 5:50 PM), so I switched to B." No card and no question. The core is
   sent its one "continue" by the monitor, as after a tap.
 - **Which account.** `ACCOUNT_SWITCH_AUTO_ORDER` (comma-separated starts of account labels) first,
-  then the most recently used. Never the account in use, one marked "(sign in again)", or one whose
-  own limit is remembered as still standing. Nothing is checked beforehand: a saved sign-in the token
+  then the account whose usage window resets soonest, so quota about to expire is spent first: its
+  weekly reset as the quota record last kept it for that login, else its 5-hour one, and only a
+  reset still ahead. An account with no known reset comes after those with one; ties go to the most
+  recently used. Never the account in use, one marked "(sign in again)", one whose own limit is
+  remembered as still standing, or one the quota record shows refused or used up until a reset still
+  ahead. Nothing is checked beforehand: a saved sign-in the token
   service refuses is found by the switch, skipped, and named in that one line.
   A switch that fails without confirming
   that nothing changed stops there: no other account is tried, and the account card follows.
