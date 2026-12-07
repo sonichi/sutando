@@ -95,6 +95,16 @@ def _plan_label(value: Any) -> Optional[str]:
     return None
 
 
+_ORG_PLANS = {"claude_team": "Team", "claude_enterprise": "Enterprise"}
+
+
+def plan_name(acct: Optional[dict]) -> Optional[str]:
+    """The plan a sign-in is on; a Team or Enterprise seat has no planDisplayName, only its org type."""
+    if not isinstance(acct, dict):
+        return None
+    return acct.get("planDisplayName") or _ORG_PLANS.get(acct.get("organizationType"))
+
+
 def _model_id(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and len(value) <= 64 and _MODEL_ID.fullmatch(value) else None
 
@@ -372,7 +382,7 @@ def gather(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     running = core_session_model.in_use(workspace, value)["model"]
     return derive(runtime=runtime, model=claude_model(running, rows, hint),
                   offered=[by_key[k] for k in keys if k in by_key],
-                  plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest, now=at,
+                  plan_name=plan_name(acct), account_digest=digest, now=at,
                   signed_in=claude_account.account_identity(acct))
 
 
@@ -418,7 +428,7 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
     else:  # its own account: a full id as launched, a bare alias by its family alone
         model = claude_model(value, [], None) or alias_model(value)
     block = derive(runtime="claude", model=model,
-                   offered=[], plan_name=acct.get("planDisplayName") if acct else None, account_digest=digest,
+                   offered=[], plan_name=plan_name(acct), account_digest=digest,
                    now=at, signed_in=claude_account.account_identity(acct), shared_with_core=shared)
     return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
 
