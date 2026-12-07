@@ -380,7 +380,7 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
                   now: Optional[float] = None) -> Optional[dict]:
     """Pool worker `worker`'s block, or None for a Codex worker, one with no current run, or a run on
     its own account whose launch record names no model. The model and folder are the ones its run was
-    launched on; the plan and identity only while the folder is still signed in to the account its
+    launched on, a bare alias nothing versions named by its family alone; the plan and identity only while the folder is still signed in to the account its
     quota is read for. A run on the core's sign-in with no recorded model carries the core's plan
     and identity, marked shared, and `model: null`: nothing says which model it started on."""
     import claude_account
@@ -413,7 +413,7 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
         record = qa.read_quota_record(workspace, at)
         hint = seen if seen and core_session_model.family(seen) == core_session_model.family(value) \
             else qa.record_model(_own_record(record.payload if record else None, digest))
-        model = claude_model(value, runtime_models.entries(workspace, "claude"), hint)
+        model = claude_model(value, runtime_models.entries(workspace, "claude"), hint) or alias_model(value)
     else:  # its own account: a full id as launched, a bare alias by its family alone
         model = claude_model(value, [], None) or alias_model(value)
     block = derive(runtime="claude", model=model,

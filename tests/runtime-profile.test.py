@@ -775,6 +775,16 @@ class PoolWorker(unittest.TestCase):
             self.launched(self.own, bad)
             self.assertIsNone(self.read(), bad)
 
+    def test_a_shared_worker_on_an_alias_nothing_versions_reports_it_by_family(self):
+        """The core runs another family and lists no models: the alias still names the worker's model."""
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.launched(self.cfg, "fable[1m]")
+        got = self.read()
+        self.assertEqual(got["model"], {"id": "fable[1m]", "display_name": "Claude Fable", "runtime": "claude"})
+        self.assertIs(got["shared_with_core"], True)
+        self.assertEqual(got["plan"]["name"], "Claude Max")
+        self.assertEqual(rp.coerce(got), got)
+
     def test_an_own_folder_worker_whose_quota_account_is_unknown_sends_no_plan_or_identity(self):
         self.has_own = True
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.own), run="i1",
@@ -829,11 +839,11 @@ class PoolWorker(unittest.TestCase):
                                               seat=self.SEAT, config_dir=str(self.own), run="i1")
         self.assertIsNone(self.read(), "its own folder recorded with no model: nothing either")
 
-    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
+    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_no_version(self):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertIsNone(self.read(), "no recorded model, and the core's own model unknown")
         self.launched(self.cfg, "opus")
-        self.assertIsNone(self.read(), "a bare alias with nothing to version it is unknown")
+        self.assertEqual(self.read()["model"]["id"], "opus", "a bare alias nothing versions: named by family")
         self.launched(self.cfg, "claude-opus-5-5", run="i0")
         self.assertIsNone(self.read(), "another run's record never speaks for this one")
         self.run_record("i2", runtime="codex")
