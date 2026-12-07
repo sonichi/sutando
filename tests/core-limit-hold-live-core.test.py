@@ -376,8 +376,8 @@ class WorkerSeat(_Base):
         gateway_reply(self.ws, "task-42", "switch to sonnet")
         self.wtick(FABLE_REFUSED)
         self.assertEqual(self.spawned, [])
-        from hitl.recovery import SEAT_MODEL_LOCKED
-        self.assertIn(SEAT_MODEL_LOCKED, (self.ws / "results" / "task-42.txt").read_text(),
+        from hitl.recovery import SEAT_MODEL_SWITCH
+        self.assertIn(SEAT_MODEL_SWITCH, (self.ws / "results" / "task-42.txt").read_text(),
                       "the reply says what the card and the notice say")
         self.assertIsNotNone(clh.active_hold(self.ws, seat=WORKER))
         self.assertEqual(self.audit()[-1]["result"], "refused: unsupported")

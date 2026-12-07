@@ -942,9 +942,9 @@ def _name_seat(req, session, seat):
     req.device = {"id": session, "name": seat}
     req.subject = {**(req.subject or {}), "seat": seat}
     if (req.subject or {}).get("recovery"):
-        from hitl.recovery import SEAT_MODEL_LOCKED
+        from hitl.recovery import SEAT_MODEL_SWITCH
         from hitl.tui_gate import RETRY_LINE, RETRY_SEAT_LINE
-        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_LOCKED}"
+        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_SWITCH}"
     req.actions = [Action(id=a.id, kind=a.kind, label=f"Open terminal ({session})")
                    if a.kind == "open_terminal" else a for a in req.actions]
     return req
@@ -954,6 +954,15 @@ def _name_seat(req, session, seat):
 AUTO_SWITCH_KEEP_S = 120.0
 #: A pool worker's tmux session is this prefix and its worker id.
 WORKER_SESSION = "sutando-worker-"
+
+
+def session_model(workspace, seat=None):
+    """The model the core (`seat` None) or the worker in tmux session `seat` runs, or None."""
+    if seat:
+        worker = seat[len(WORKER_SESSION):] if seat.startswith(WORKER_SESSION) else ""
+        return core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
+    import recovery_actions
+    return recovery_actions.current_model(workspace)
 
 
 def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
@@ -972,12 +981,7 @@ def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kin
         return None, memo
     import limit_auto_switch
     from hitl import tui_gate
-    if seat:
-        worker = session[len(WORKER_SESSION):] if session.startswith(WORKER_SESSION) else ""
-        current = core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
-    else:
-        import recovery_actions
-        current = recovery_actions.current_model(workspace)
+    current = session_model(workspace, session if seat else None)
     env = dict(os.environ, SUTANDO_TMUX_SOCKET=socket, SUTANDO_TMUX_SESSION=session)
     env.pop("SUTANDO_CORE_SESSION", None)
     env.pop("SUTANDO_CORE_RUNTIME", None)
@@ -1391,7 +1395,8 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
     account than the one it runs on is restarted with the `account_cmd` argv its pool injected
     (core_limit_hold.restart_seat_on_account_change). With `auto` (core_quota_notice.AutoSwitch), a
     usage limit is first offered to the account command's own switch: while that deals with it, nothing
-    is held or carded. Returns the reply ids acted on."""
+    is held or carded. A model's own limit (limit_auto_switch.model_only) is never offered to it.
+    Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1408,9 +1413,15 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
             limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
             usage = limit is None or limit.kind == "usage-limit"
             if auto is not None and usage:
-                held, note = auto.step(*limit_reset(prompt, now), now=now)
-                if held:
-                    return []
+                import limit_auto_switch
+                model = limit_auto_switch.model_only(workspace, runtime, prompt, session_model(workspace, seat),
+                                                     pane)
+                if model:
+                    note = limit_auto_switch.model_only_note(model)
+                else:
+                    held, note = auto.step(*limit_reset(prompt, now), now=now)
+                    if held:
+                        return []
             if not seat and quota is not None and usage:
                 quota_step(quota, True, prompt, now, note=note)
                 carded = card_replaces_notice(quota, kind, prompt, now)

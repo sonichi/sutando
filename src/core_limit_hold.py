@@ -620,9 +620,9 @@ def _when_line(hold: dict) -> str:
             else f"It tries again {_when(hold['until'])}")
 
 
-def _seat_model_locked() -> str:
-    from hitl.recovery import SEAT_MODEL_LOCKED
-    return SEAT_MODEL_LOCKED
+def _seat_model_switch() -> str:
+    from hitl.recovery import SEAT_MODEL_SWITCH
+    return SEAT_MODEL_SWITCH
 
 
 def _notice_body(hold: dict, card: bool = False) -> str:
@@ -632,7 +632,7 @@ def _notice_body(hold: dict, card: bool = False) -> str:
         return "[dm-only]\n" + neutralize_markers(
             f"Your worker {who} is paused: {hold['reason'].split(': ', 1)[-1]} (pause {_incident_ref(hold)}).\n\n"
             f"{_when_line(hold)}, and it continues by itself after that.\n\n"
-            f'To restart it now, reply to this message with "retry now". {_seat_model_locked()}\n')
+            f'To restart it now, reply to this message with "retry now". {_seat_model_switch()}\n')
     where = ('pick a model on the "Your agent\'s model" card I left you, or under Agent Settings, Runtime, Model'
              if card else "pick a model in the core-model card under Agent Settings, Runtime, Model")
     return "[dm-only]\n" + neutralize_markers(
@@ -1762,7 +1762,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
         if relaunch and seat:
             ok = kind == "retry" and bool(relaunch.get("command"))
             reply = (f"Retrying now: I am restarting {who}. If the limit is still in force it pauses again and I will tell you."
-                     if ok else f'{_seat_model_locked()} Send "retry now" to restart {who}.')
+                     if ok else f'{_seat_model_switch()} Send "retry now" to restart {who}.')
         elif relaunch:
             ok = kind == "retry" or bool(relaunch.get("switch"))
             reply = ("Retrying now: I am restarting the core. If the limit is still in force it pauses again and I will tell you."

@@ -18,6 +18,10 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
 - The core is switched with `switch-model.sh <model> --confirm`, a pool worker with `--target worker
   --shared-folder` (a worker in the core's Claude folder too: the core starts on its own pick). The
   owner is told in one line what happened and how to switch back; the refused turn gets `continue`.
+
+Which switch a limit gets is decided here (`model_only`): a limit that names a model while the runtime
+offers another is that model's, so the shared sign-in's account is not switched for it, setting on or
+off; the account switch is for a limit naming no model, or one no other model can go on from.
 """
 from __future__ import annotations
 
@@ -33,6 +37,8 @@ LEDGER = "limit-auto-switch.json"
 WINDOW_S = 5 * 3600.0
 SWITCH_TIMEOUT_S = 240
 SETTING_TIMEOUT_S = 20
+#: How many of the pane's last lines may hold the refusal a limit menu opened under.
+PANE_TAIL = 30
 _CAP = re.compile(r"\breached your ([A-Za-z][\w.-]{0,24}) limit\b", re.I)
 
 #: What `step` did this tick.
@@ -82,6 +88,25 @@ def pick(workspace: Path, runtime: Optional[str], current: Optional[str], limite
     import runtime_models
     rows = runtime_models.offer(Path(workspace), runtime, current, limited)
     return rows[0] if rows else None
+
+
+def model_only(workspace: Path, runtime: Optional[str], prompt: Optional[str], current: Optional[str],
+               pane: Optional[str] = None) -> Optional[str]:
+    """The model a limit names (its screen, else the refusal just above a limit menu) when that is the model
+    in use, or it is unknown, and another offered model can go on: no account switch for it. Else None."""
+    tail = "\n".join([ln for ln in (pane or "").splitlines() if ln.strip()][-PANE_TAIL:])
+    limited = capped(prompt) or next((m.group(1) for m in reversed(list(_CAP.finditer(tail)))), None)
+    if not limited or (current and current != "default" and limited.lower() not in current.lower()):
+        return None
+    try:
+        return limited if pick(workspace, runtime, current, limited) else None
+    except Exception:  # noqa: BLE001 - an unread offer leaves the account switch as before
+        return None
+
+
+def model_only_note(limited: str) -> str:
+    """What leads the limit card when the account was left alone for a model's own limit."""
+    return f"Only {limited} is at its limit, so I did not switch accounts; another model can go on now."
 
 
 def setting_on(run=subprocess.run) -> bool:

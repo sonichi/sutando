@@ -276,8 +276,10 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   (default 10) of the last automatic switch, a switch from the card under way, or the core's
   "continue" from an earlier switch still unconfirmed: the account card follows as before. It also
   stays out where a tap would not switch in place (a core the desktop switches, an API key in use, a
-  stored sign-in file, a worker on a folder of its own). An account whose limit reset is never
-  switched back to by itself.
+  stored sign-in file, a worker on a folder of its own). Nor for one model's own limit (it, or the
+  refusal just above a limit menu, names the model in use) while the runtime offers another model:
+  that is the model switch's (`src/limit_auto_switch.py` `model_only`), and the card says only that
+  model is at its limit. An account whose limit reset is never switched back to by itself.
 - **Once.** Every monitor asks the one command, which holds one lock and keeps
   `<workspace>/state/account-limit-switch.json` (which accounts hit a limit and until when, and the
   last automatic switch). A limit shown by a session that is not yet on the folder's account is the

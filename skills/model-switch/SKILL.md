@@ -238,10 +238,12 @@ detached, then `settle --worker <id>`. Its records are under `<workspace>/state/
 
 ## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
 
-When on (`on`/`off`; an env value overrides the manifest), a core or worker that stands at a usage
+When on (`on`/`off`; an env or host `.env` value overrides the manifest), a core or worker that stands at a usage
 limit is switched once to the next model its runtime offers that is neither in use nor limited
 (`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
 limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
 switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
 fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
-gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting.
+gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+model's own, while another model is offered, never moves the shared sign-in to another account
+(`model_only`), whether this setting is on or off.

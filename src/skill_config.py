@@ -56,14 +56,15 @@ def _dotenv_scalar(val: str) -> str:
 
 
 def config_value(key: str, manifest: Optional[Path] = None, cli=None,
-                 environ: Optional[Mapping[str, str]] = None, manifest_cfg: Optional[Mapping] = None) -> str:
-    """CLI > env > host .env > manifest config; an empty value counts as unset."""
+                 environ: Optional[Mapping[str, str]] = None, manifest_cfg: Optional[Mapping] = None,
+                 repo_root: Optional[Path] = None) -> str:
+    """CLI > env > host .env (of `repo_root`, else this checkout) > manifest config; empty counts as unset."""
     if cli is not None and str(cli).strip():
         return str(cli).strip()
     env = os.environ if environ is None else environ
     if str(env.get(key) or "").strip():
         return str(env[key]).strip()
-    if environ is None and (host := dotenv_value(key)):
+    if environ is None and (host := dotenv_value(key, repo_root)):
         return host
     cfg = (manifest_config(manifest) if manifest is not None else {}) if manifest_cfg is None else manifest_cfg
     return str(cfg.get(key) or "").strip()
@@ -77,8 +78,11 @@ def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = Non
         return False
 
 
-if __name__ == "__main__":  # `skill_config.py dotenv KEY [REPO]`: the shell launchers' lookup
+if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]`: the shell scripts' lookups
     import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     if len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         sys.stdout.write(dotenv_value(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None))
+    elif len(sys.argv) >= 4 and sys.argv[1] == "value":
+        sys.stdout.write(config_value(sys.argv[2], Path(sys.argv[3]),
+                                      repo_root=Path(sys.argv[4]) if len(sys.argv) > 4 else None))
