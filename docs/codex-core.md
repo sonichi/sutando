@@ -384,7 +384,10 @@ outlives a core restart. Both runtime launchers start it through `src/agent/core
 which stamps it (`--launch-stamp`) with a version of every file under `src/` it loads in its
 own process (`python3 src/core_monitor_reload.py files` lists them), the interpreter and its
 arguments. A later launcher run that finds the monitor on another stamp stops that one process
-and starts a new one. It is left running, with one line saying why, when it is not this
+and starts a new one. Reading what runs, stopping and starting happen under one lock per
+socket and session (`<workspace>/state/locks/core-monitor-<key>.lock`, an flock the kernel
+releases when its holder exits), so two launcher runs at once leave one monitor; a run that
+cannot have the lock in 20 seconds starts nothing and says so. It is left running, with one line saying why, when it is not this
 socket's and session's core monitor, when it is the process that started the launch, or while
 it holds something open: a gate on the core's pane, an answer it has just typed, a limit hold
 or an account continue. The next launcher run after that replaces it. A worker seat's monitor

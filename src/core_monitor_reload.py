@@ -8,9 +8,14 @@ process, and on each later run retire one whose stamp differs, then start a new 
 
     core_monitor_reload.py files
         the repo files the monitor loads in its own process, one per line
-    core_monitor_reload.py retire --socket S --session N --out F --version V --pids "P ..."
-        exit 0: the monitor on another version was stopped, start one
-        exit 10: what is running stays (current, not ours to stop, or busy); the reason is on stderr
+    core_monitor_reload.py ensure --socket S --session N --out F --log L --version V -- <monitor argv>
+        one monitor for this socket, on version V: starts it when none runs, replaces one on
+        another version, else leaves what runs (the reason is on stderr). Always exits 0.
+
+`ensure` reads what is running, decides, stops, starts and confirms under one lock per socket
+and session (an flock on <workspace>/state/locks/, released when its holder dies), so two
+launchers racing never both start one, and neither stops the other's new monitor. A caller that
+cannot have the lock in LOCK_WAIT_S starts nothing.
 
 `files` is read from the monitor's source: its imports, followed through every module under
 src/ they reach (imports inside functions too), plus any sibling script a module names by file
@@ -25,6 +30,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import hashlib
 import json
 import os
 import signal
@@ -39,6 +46,9 @@ STAMP_FLAG = "--launch-stamp"
 DEFAULT_SESSION = "sutando-core"
 START, STAY = 0, 10
 STOP_WAIT_S = 10.0
+START_CONFIRM_S = 5.0
+# Longer than one holder's whole turn (a stop, then a start), so a waiter outlasts a normal one.
+LOCK_WAIT_S = STOP_WAIT_S + START_CONFIRM_S + 5.0
 # Supervisor states in which the monitor has typed at, or raised a card for, what is on the pane.
 GATE_STATES = ("blocked-known", "blocked-human")
 
@@ -254,22 +264,129 @@ def retire(socket: str, session: str, out: str, version: str, pids: Iterable[int
     return STAY if current else START
 
 
+def liveness_pattern(socket: str) -> str:
+    """The `pgrep -f` pattern for a core monitor on this socket. Socket only: a host's own copy
+    may spell --out differently. A worker seat's monitor spells `--socket=` and never matches."""
+    return f"core-input-watch\\.py .*--socket {socket}( |$)"
+
+
+def _pgrep(socket: str) -> Optional[List[int]]:
+    """Pids matching the pattern; [] when something matched but named no pid; None when nothing did."""
+    import subprocess
+    try:
+        r = subprocess.run(["pgrep", "-f", liveness_pattern(socket)], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return []  # unknown is read as running: nothing is started on a guess
+    if r.returncode != 0:
+        return None
+    return [int(w) for w in r.stdout.split() if w.isdigit() and int(w) > 1 and int(w) != os.getpid()]
+
+
+def _spawn(command: List[str], log: str):
+    import subprocess
+    with open(log, "wb") as out:
+        return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+
+
+def _is_this_command(argv: Optional[List[str]]) -> bool:
+    return bool(argv) and any(os.path.basename(word) == os.path.basename(__file__) for word in argv[:3])
+
+
+def lock_path(socket: str, session: str, out: str) -> Path:
+    key = hashlib.sha256(f"{socket}\0{session}".encode("utf-8")).hexdigest()[:16]
+    return Path(os.path.dirname(os.path.abspath(out))) / "locks" / f"core-monitor-{key}.lock"
+
+
+@contextlib.contextmanager
+def locked(path: Path, wait_s: float, sleep=time.sleep):
+    """True inside while this process holds the exclusive flock on `path`, False when it could
+    not be had in `wait_s`. The kernel drops it when the holder exits, however it exits."""
+    from file_lock import try_lock_fd, unlock_fd
+    fd, mine = None, False
+    try:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+            deadline = time.monotonic() + wait_s
+            while True:
+                mine = try_lock_fd(fd)
+                if mine or time.monotonic() >= deadline:
+                    break
+                sleep(0.1)
+        except OSError:
+            mine = False
+        yield mine
+    finally:
+        if fd is not None:
+            try:
+                if mine:
+                    unlock_fd(fd)
+            finally:
+                os.close(fd)
+
+
+def _confirm(proc, argv_of, wait_s: float, sleep=time.sleep) -> Optional[int]:
+    """None once the started monitor is a running monitor process, else its exit code (-1: not seen)."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        code = proc.poll()
+        if code is not None:
+            return code
+        if is_monitor(argv_of(proc.pid)):
+            return None
+        if time.monotonic() >= deadline:
+            return -1
+        sleep(0.05)
+
+
+def ensure(socket: str, session: str, out: str, version: str, command: List[str], log: str, *,
+           pgrep: Callable[[str], Optional[List[int]]] = _pgrep, spawn=_spawn,
+           argv_of: Callable[[int], Optional[List[str]]] = _argv, kill=os.kill, hold=None,
+           lineage: Optional[set] = None, lock_wait_s: float = LOCK_WAIT_S, wait_s: float = STOP_WAIT_S,
+           confirm_s: float = START_CONFIRM_S, lock=locked,
+           say: Callable[[str], None] = lambda line: print(line, file=sys.stderr)) -> Optional[int]:
+    """The pid of the monitor this call started, else None. Everything from the first read of
+    what runs to the confirmed start happens while this process holds the socket's lock."""
+    with lock(lock_path(socket, session, out), lock_wait_s) as mine:
+        if not mine:
+            say("  ⚠ core monitor not checked: another launcher holds its lock; nothing started")
+            return None
+        pids = pgrep(socket)
+        # Another launcher's copy of this command names the monitor's argv too; it is not a monitor.
+        if pids and not [p for p in pids if not _is_this_command(argv_of(p))]:
+            pids = None
+        if pids is not None:
+            if not pids or not version:
+                return None  # running, and nothing to compare it by
+            if retire(socket, session, out, version, pids, argv_of=argv_of, kill=kill, hold=hold,
+                      lineage=lineage, wait_s=wait_s, say=say) != START:
+                return None
+        try:
+            proc = spawn(list(command) + ([STAMP_FLAG, version] if version else []), log)
+        except OSError as e:
+            say(f"  ⚠ core monitor not started: {type(e).__name__}")
+            return None
+        code = _confirm(proc, argv_of, confirm_s)
+        if code:
+            say(f"  ⚠ core monitor did not stay up (exit {code}); its log: {log}")
+        return proc.pid
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("files")
-    r = sub.add_parser("retire")
-    for name in ("--socket", "--session", "--out", "--version"):
-        r.add_argument(name, required=True)
-    r.add_argument("--pids", default="")
+    e = sub.add_parser("ensure")
+    for name in ("--socket", "--session", "--out", "--log"):
+        e.add_argument(name, required=True)
+    e.add_argument("--version", default="")
+    e.add_argument("command", nargs="+")
     a = ap.parse_args(argv)
     if a.cmd == "files":
         print("\n".join(str(p) for p in monitor_files()))
         return 0
-    pids = [int(word) for word in a.pids.split() if word.isdigit() and int(word) > 1]
-    if not pids:
-        return STAY  # something matched but no pid is known: nothing can be confirmed
-    return retire(a.socket, a.session, a.out, a.version, pids)
+    ensure(a.socket, a.session, a.out, a.version, a.command, a.log)
+    return 0
 
 
 if __name__ == "__main__":

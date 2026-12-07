@@ -349,20 +349,141 @@ class TheSmallParts(unittest.TestCase):
         self.assertFalse(cmr.stop(100, lambda p: True, kill=refused))
         self.assertTrue(cmr.stop(100, lambda p: False, kill=refused))
 
-    def test_the_command_line(self):
+    def test_the_command_line_lists_the_files(self):
         import contextlib
         import io
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(cmr.main(["files"]), 0)
         self.assertIn(str(SRC / "core-input-watch.py"), out.getvalue().split("\n"))
-        args = ["retire", "--socket", SOCK, "--session", SESSION, "--out", OUT, "--version", V]
-        self.assertEqual(cmr.main(args + ["--pids", "claude 1 x"]), cmr.STAY)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            # This test's own pid: a live process that is no monitor, so nothing is signalled.
-            self.assertEqual(cmr.main(args + ["--pids", str(os.getpid())]), cmr.STAY)
-        self.assertEqual(err.getvalue(), "")
+
+
+class Proc:
+    def __init__(self, pid, code=None):
+        self.pid, self.code = pid, code
+
+    def poll(self):
+        return self.code
+
+
+class EnsureUnderTheLock(unittest.TestCase):
+    """`ensure` with a stand-in process table: what it starts, and that it starts nothing unlocked."""
+
+    def setUp(self):
+        self.td = Path(tempfile.mkdtemp(prefix="cmr-ensure-")).resolve()
+        self.addCleanup(shutil.rmtree, self.td, True)
+        (self.td / "state").mkdir()
+        self.out = str(self.td / "state" / "core-supervisor.json")
+        self.command = ["python3", "/repo/src/core-input-watch.py", "--socket", SOCK, "--session", SESSION,
+                        "--out", self.out]
+        self.events, self.said = [], []
+
+    def run_ensure(self, procs, matched="table", version=V, started=None, **kw):
+        table = Table(procs)
+
+        def spawn(command, log):
+            self.events.append(("spawn", command))
+            if isinstance(started, Exception):
+                raise started
+            table.procs[900] = command
+            return started or Proc(900)
+
+        def kill(pid, sig):
+            self.events.append(("kill", pid))
+            table.kill(pid, sig)
+        pgrep = (lambda socket: (list(table.procs) or None)) if matched == "table" else (lambda socket: matched)
+        got = cmr.ensure(SOCK, SESSION, self.out, version, self.command, str(self.td / "log"), pgrep=pgrep,
+                         spawn=spawn, argv_of=table.argv_of, kill=kill, hold=NoHold, lineage=set(),
+                         wait_s=0.3, confirm_s=0.3, say=self.said.append, **kw)
+        return got
+
+    def mine(self, stamp=V):
+        return monitor_argv(stamp, out=self.out)
+
+    def test_none_running_starts_one_with_the_stamp(self):
+        self.assertEqual(self.run_ensure({}), 900)
+        self.assertEqual(self.events, [("spawn", self.command + ["--launch-stamp", V])])
+
+    def test_a_current_one_is_kept(self):
+        self.assertIsNone(self.run_ensure({100: self.mine()}))
+        self.assertEqual(self.events, [])
+
+    def test_a_stale_one_is_stopped_before_the_new_one_is_started(self):
+        self.assertEqual(self.run_ensure({100: self.mine("v1")}), 900)
+        self.assertEqual([e[0] for e in self.events], ["kill", "spawn"])
+        self.assertEqual(self.events[0], ("kill", 100))
+
+    def test_a_match_that_names_no_pid_starts_nothing(self):
+        self.assertIsNone(self.run_ensure({}, matched=[]))
+        self.assertEqual(self.events, [])
+
+    def test_without_a_version_a_running_one_stays_and_none_gets_an_unstamped_start(self):
+        self.assertIsNone(self.run_ensure({100: self.mine("v1")}, version=""))
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.run_ensure({}, version=""), 900)
+        self.assertEqual(self.events, [("spawn", self.command)])
+
+    def test_another_launchers_copy_of_this_command_is_not_read_as_a_running_monitor(self):
+        waiting = ["python3", "/repo/src/core_monitor_reload.py", "ensure", "--socket", SOCK, "--"] + self.command
+        self.assertEqual(self.run_ensure({300: waiting}), 900)
+
+    def test_without_the_lock_nothing_is_read_stopped_or_started(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def refused(path, wait_s):
+            yield False
+        self.assertIsNone(self.run_ensure({100: self.mine("v1")}, lock=refused))
+        self.assertEqual(self.events, [])
+        self.assertIn("another launcher holds its lock; nothing started", self.said[0])
+
+    def test_everything_happens_inside_the_lock(self):
+        import contextlib
+        inside = []
+
+        @contextlib.contextmanager
+        def watched(path, wait_s):
+            inside.append("in")
+            yield True
+            inside.append(("out", list(self.events)))
+        self.run_ensure({100: self.mine("v1")}, lock=watched)
+        self.assertEqual(inside[0], "in")
+        self.assertEqual([e[0] for e in inside[1][1]], ["kill", "spawn"])
+
+    def test_a_start_that_fails_or_does_not_stay_up_says_so(self):
+        self.assertIsNone(self.run_ensure({}, started=FileNotFoundError()))
+        self.assertIn("core monitor not started", self.said[0])
+        self.assertEqual(self.run_ensure({}, started=Proc(901, code=3)), 901)
+        self.assertIn("did not stay up (exit 3)", self.said[1])
+
+    def test_a_start_never_seen_as_a_monitor_is_reported(self):
+        class Silent(Proc):
+            pass
+        self.assertEqual(cmr._confirm(Silent(4242), lambda pid: None, 0.2), -1)
+
+    def test_the_lock_is_one_per_socket_and_session_under_the_monitors_workspace(self):
+        a = cmr.lock_path(SOCK, SESSION, self.out)
+        self.assertEqual(a.parent, self.td / "state" / "locks")
+        self.assertEqual(a, cmr.lock_path(SOCK, SESSION, self.out))
+        self.assertNotEqual(a, cmr.lock_path(SOCK, "sutando-witness", self.out))
+        self.assertNotEqual(a, cmr.lock_path(SOCK + ".other", SESSION, self.out))
+
+    def test_a_lock_folder_that_cannot_be_made_is_no_lock(self):
+        (self.td / "state" / "locks").write_text("a file where the folder goes")
+        with cmr.locked(cmr.lock_path(SOCK, SESSION, self.out), 0.1) as mine:
+            self.assertFalse(mine)
+
+
+HOLDER = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from file_lock import lock_fd\n"
+    "import os\n"
+    "os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)\n"
+    "fd = os.open(sys.argv[2], os.O_CREAT | os.O_RDWR, 0o644)\n"
+    "lock_fd(fd)\n"
+    "print('held', flush=True)\n"
+    "time.sleep(600)\n")
 
 
 STUB_MONITOR = "import time\n\ndef later():\n    import stub_dep\n\ntime.sleep(600)\n"
@@ -374,9 +495,8 @@ STUB_HOLD = (
     "    return False\n")
 
 
-@unittest.skipUnless(shutil.which("pgrep") and shutil.which("bash"), "needs pgrep and bash")
-class LauncherHelperEndToEnd(unittest.TestCase):
-    """src/agent/core-monitor.sh, as both launchers call it, against stub monitor processes."""
+class StubMonitors:
+    """A temp repo whose monitor is a stub that sleeps, and the stub processes started in it."""
 
     def setUp(self):
         self.td = Path(tempfile.mkdtemp(prefix="cmr-e2e-")).resolve()
@@ -384,7 +504,7 @@ class LauncherHelperEndToEnd(unittest.TestCase):
         src = self.td / "repo" / "src"
         (src / "agent").mkdir(parents=True)
         shutil.copy2(SRC / "agent" / "core-monitor.sh", src / "agent" / "core-monitor.sh")
-        for name in ("core_monitor_reload.py", "watcher_identity.py"):
+        for name in ("core_monitor_reload.py", "watcher_identity.py", "file_lock.py"):
             shutil.copy2(SRC / name, src / name)
         (src / "core-input-watch.py").write_text(STUB_MONITOR)
         (src / "core_limit_hold.py").write_text(STUB_HOLD)
@@ -447,6 +567,11 @@ class LauncherHelperEndToEnd(unittest.TestCase):
         while proc.pid not in self.monitors() and time.monotonic() < deadline:
             time.sleep(0.05)
         return proc
+
+
+@unittest.skipUnless(shutil.which("pgrep") and shutil.which("bash"), "needs pgrep and bash")
+class LauncherHelperEndToEnd(StubMonitors, unittest.TestCase):
+    """src/agent/core-monitor.sh, as both launchers call it, against stub monitor processes."""
 
     def test_first_run_starts_one_stamped_monitor_and_a_rerun_keeps_it(self):
         self.ensure()
@@ -520,6 +645,160 @@ class LauncherHelperEndToEnd(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIsNone(legacy.poll())
         self.assertEqual(self.monitors(), [legacy.pid])
+
+
+DRIVER = (
+    "import json, os, sys, time\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "sys.path.insert(0, cfg['src'])\n"
+    "import core_monitor_reload as cmr\n"
+    "def kill(pid, sig):\n"
+    "    fd = os.open(cfg['kills'], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)\n"
+    "    os.write(fd, (str(pid) + '\\n').encode()); os.close(fd)\n"
+    "    os.kill(pid, sig)\n"
+    "def pgrep(socket):\n"
+    "    found = cmr._pgrep(socket)\n"
+    "    time.sleep(cfg['pause'])\n"
+    "    return found\n"
+    "while not os.path.exists(cfg['go']):\n"
+    "    time.sleep(0.002)\n"
+    "cmr.ensure(cfg['sock'], cfg['session'], cfg['out'], cfg['version'], cfg['command'], cfg['log'],\n"
+    "           kill=kill, pgrep=pgrep, lock_wait_s=cfg['lock_wait'])\n")
+
+
+@unittest.skipUnless(shutil.which("pgrep") and shutil.which("bash"), "needs pgrep and bash")
+class TwoLaunchersAtOnce(StubMonitors, unittest.TestCase):
+    """Two real processes run `ensure` together. Each pauses after reading what runs, inside the
+    critical section, so without the lock both have read the same state before either acts."""
+
+    ROUNDS = 5
+
+    def callers(self, n=2, version="v-new", lock_wait=30.0, pause=0.4):
+        go = self.td / f"go-{len(self.spawned)}-{time.monotonic_ns()}"
+        kills = self.td / "kills.log"
+        cfg = {"src": str(self.td / "repo" / "src"), "kills": str(kills), "go": str(go), "sock": self.sock,
+               "session": SESSION, "out": self.out, "version": version, "lock_wait": lock_wait, "pause": pause,
+               "log": str(self.td / "monitor.log"),
+               "command": [sys.executable, str(self.td / "repo" / "src" / "core-input-watch.py"),
+                           "--socket", self.sock, "--session", SESSION, "--out", self.out]}
+        driver = self.td / "driver.py"
+        driver.write_text(DRIVER)
+        procs = [subprocess.Popen([sys.executable, str(driver), json.dumps(cfg)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(n)]
+        time.sleep(0.5)  # both imported and waiting at the gate
+        go.write_text("")
+        errs = [p.communicate(timeout=90)[1] for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0] * n, errs)
+        self.spawned += self.monitors()
+        return errs
+
+    def kills(self):
+        log = self.td / "kills.log"
+        return [int(w) for w in log.read_text().split()] if log.exists() else []
+
+    def stop_all(self):
+        for pid in self.monitors():
+            os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while self.monitors() and time.monotonic() < deadline:
+            for proc in getattr(self, "children", []):
+                proc.poll()
+            time.sleep(0.05)
+        (self.td / "kills.log").unlink(missing_ok=True)
+
+    def test_with_none_running_exactly_one_is_started(self):
+        for round_ in range(self.ROUNDS):
+            with self.subTest(round=round_):
+                errs = self.callers()
+                [pid] = self.monitors()
+                self.assertEqual(self.stamp(pid), "v-new", errs)
+                self.assertEqual(self.kills(), [])
+                self.stop_all()
+
+    def test_with_a_stale_one_it_is_signalled_once_and_exactly_one_new_one_runs(self):
+        for round_ in range(self.ROUNDS):
+            with self.subTest(round=round_):
+                old = self.spawn("--socket", self.sock, "--session", SESSION, "--out", self.out,
+                                 "--launch-stamp", "v-old")
+                errs = self.callers()
+                self.assertEqual(old.wait(timeout=10), -signal.SIGTERM)
+                [new] = self.monitors()
+                self.assertEqual(self.stamp(new), "v-new", errs)
+                self.assertEqual(self.kills(), [old.pid], "the old pid once, and no new monitor")
+                self.stop_all()
+
+    def test_three_callers_still_leave_one(self):
+        self.callers(n=3, pause=0.2)
+        self.assertEqual(len(self.monitors()), 1)
+        self.assertEqual(self.kills(), [])
+
+    def test_two_launcher_helpers_started_together_leave_one_monitor(self):
+        for round_ in range(3):
+            with self.subTest(round=round_):
+                cmd = ["bash", "-c", '. "$1/src/agent/core-monitor.sh"; '
+                                     'sutando_ensure_core_monitor "$2" "$1" "$3" "$4" "$5" "$6"',
+                       "ensure", str(self.td / "repo"), sys.executable, self.sock, SESSION, self.out,
+                       str(self.td / "monitor.log")]
+                procs = [subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.PIPE, text=True) for _ in range(2)]
+                errs = [p.communicate(timeout=90)[1] for p in procs]
+                self.assertEqual([p.returncode for p in procs], [0, 0], errs)
+                self.spawned += self.monitors()
+                self.assertEqual(len(self.monitors()), 1, errs)
+                self.stop_all()
+
+    def test_the_command_line_in_this_process_starts_one_and_then_keeps_it(self):
+        self.assertIsNone(cmr._pgrep(self.sock))
+        args = ["ensure", "--socket", self.sock, "--session", SESSION, "--out", self.out,
+                "--log", str(self.td / "monitor.log"), "--version", "v-new", "--",
+                sys.executable, str(self.td / "repo" / "src" / "core-input-watch.py"),
+                "--socket", self.sock, "--session", SESSION, "--out", self.out]
+        self.assertEqual(cmr.main(args), 0)
+        [pid] = self.monitors()
+        self.spawned.append(pid)
+        self.assertEqual(cmr._pgrep(self.sock), [pid])
+        self.assertEqual(cmr.main(args), 0)
+        self.assertEqual(self.monitors(), [pid])
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+
+    def test_a_pgrep_that_cannot_run_is_read_as_running(self):
+        from unittest import mock
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()):
+            self.assertEqual(cmr._pgrep(self.sock), [])
+
+    def holder(self):
+        path = cmr.lock_path(self.sock, SESSION, self.out)
+        proc = subprocess.Popen([sys.executable, "-c", HOLDER, str(self.td / "repo" / "src"), str(path)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        self.assertEqual(proc.stdout.readline().strip(), "held")
+        return proc
+
+    def test_while_another_process_holds_the_lock_nothing_is_started_and_the_step_still_exits_0(self):
+        holder = self.holder()
+        try:
+            [err] = self.callers(n=1, lock_wait=0.5, pause=0)
+            self.assertEqual(self.monitors(), [])
+            self.assertIn("another launcher holds its lock; nothing started", err)
+        finally:
+            holder.kill()
+            holder.wait(timeout=10)
+            holder.stdout.close()
+
+    def test_a_holder_that_dies_leaves_no_lock_behind(self):
+        holder = self.holder()
+        holder.kill()  # SIGKILL: no cleanup of its own runs
+        holder.wait(timeout=10)
+        holder.stdout.close()
+        [err] = self.callers(n=1, lock_wait=2.0, pause=0)
+        self.assertEqual(len(self.monitors()), 1, err)
+        self.assertEqual(err, "")
+
+    def test_the_started_monitor_does_not_keep_the_lock(self):
+        self.callers(n=1, pause=0)
+        self.assertEqual(len(self.monitors()), 1)
+        with cmr.locked(cmr.lock_path(self.sock, SESSION, self.out), 0.5) as mine:
+            self.assertTrue(mine, "the running monitor inherited the lock")
 
 
 class BothLaunchersUseTheOneHelper(unittest.TestCase):

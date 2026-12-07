@@ -80,12 +80,10 @@ def scratch():
 
 
 def core_liveness_patterns():
-    """The launchers' shared `pgrep -f` regex, read from their helper, with the socket filled in."""
-    out = []
-    for f in ("src/agent/core-monitor.sh",):
-        for m in re.finditer(r'pgrep -f "(core-input-watch[^"]*)"', (REPO / f).read_text()):
-            out.append(m.group(1).replace("${socket}", re.escape(SOCK)).replace("\\\\", "\\"))
-    return out
+    """The launchers' shared liveness pattern for the core's monitor, with the socket filled in."""
+    sys.path.insert(0, str(REPO / "src"))
+    import core_monitor_reload
+    return [core_monitor_reload.liveness_pattern(re.escape(SOCK))]
 
 
 class EnsurePerSeat(unittest.TestCase):
