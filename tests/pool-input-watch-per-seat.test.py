@@ -80,11 +80,11 @@ def scratch():
 
 
 def core_liveness_patterns():
-    """The launchers' own `pgrep -f` regexes, read from the scripts, with the socket filled in."""
+    """The launchers' shared `pgrep -f` regex, read from their helper, with the socket filled in."""
     out = []
-    for f in ("src/agent/claude/cli/start-cli.sh", "src/agent/codex/cli/start-cli.sh"):
+    for f in ("src/agent/core-monitor.sh",):
         for m in re.finditer(r'pgrep -f "(core-input-watch[^"]*)"', (REPO / f).read_text()):
-            out.append(m.group(1).replace("${TMUX_SOCKET}", re.escape(SOCK)).replace("\\\\", "\\"))
+            out.append(m.group(1).replace("${socket}", re.escape(SOCK)).replace("\\\\", "\\"))
     return out
 
 
@@ -124,7 +124,7 @@ class EnsurePerSeat(unittest.TestCase):
 
     def test_the_core_launchers_never_read_it_as_the_core_watcher(self):
         pats = core_liveness_patterns()
-        self.assertEqual(len(pats), 2, pats)
+        self.assertEqual(len(pats), 1, pats)
         cmd = rem.input_watch_command(self.ws, REPO, WID, SOCK, "worker comm")
         argv = " ".join(cmd)
         for p in pats:
