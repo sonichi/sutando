@@ -13,6 +13,7 @@ an unlimited cgroup) `run` only runs CMD and returns its exit status.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -21,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-SKILL_DIR = Path(__file__).resolve().parent.parent
+SKILL_DIR = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 MANIFEST = SKILL_DIR / "manifest.json"
 sys.path.insert(0, str(SKILL_DIR.parent.parent / "src"))  # lint-workspace-resolution: allow-repo-root
 
@@ -106,36 +107,73 @@ def fraction(cli: "str | None") -> float:
     return value
 
 
-def _stop_group(proc: subprocess.Popen, grace_s: float) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            proc.wait(timeout=grace_s)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+def _group_alive(proc: subprocess.Popen) -> bool:
+    proc.poll()  # reap the leader, or its zombie keeps the group alive
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _stop_group(proc: subprocess.Popen, grace_s: float, first: int = signal.SIGTERM) -> None:
+    """Signal the whole group, then SIGKILL whatever in it outlives the grace."""
+    try:
+        os.killpg(proc.pid, first)
+    except ProcessLookupError:
+        proc.wait()
+        return
+    deadline = time.monotonic() + grace_s
+    while _group_alive(proc):
+        if time.monotonic() >= deadline:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            break
+        time.sleep(0.05)
+    proc.wait()
+
+
+def _exit_status(returncode: int) -> int:
+    """A command killed by signal N exits 128+N, as a shell reports it."""
+    return 128 - returncode if returncode < 0 else returncode
+
+
+class _Cancelled(Exception):
+    pass
 
 
 def run(cmd: "list[str]", cg: Path, max_fraction: float, interval_s: float = 0.25,
         grace_s: float = 5.0) -> int:
     limit = limit_bytes(cg)
     proc = subprocess.Popen(cmd, start_new_session=True)
-    if limit is None:
-        return proc.wait()
-    threshold = int(limit * max_fraction)
+    cancelled: "list[int]" = []
 
     def forward(signum, _frame):
-        _stop_group(proc, grace_s)
-        raise SystemExit(128 + signum)
+        if not cancelled:  # Popen's own wait may hold its lock here, so stop the group outside
+            cancelled.append(signum)
+            raise _Cancelled
 
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, forward)
+    # The command has its own session, so the wrapper forwards cancellation on every path.
+    sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    previous = {sig: signal.signal(sig, forward) for sig in sigs}
+    try:
+        if limit is None:
+            return _exit_status(proc.wait())
+        return _watch(proc, cmd, cg, limit, max_fraction, interval_s, grace_s)
+    except _Cancelled:
+        _stop_group(proc, grace_s, cancelled[0])
+        return 128 + cancelled[0]
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_fraction: float,
+           interval_s: float, grace_s: float) -> int:
+    threshold = int(limit * max_fraction)
     while True:
         try:
-            return proc.wait(timeout=interval_s)
+            return _exit_status(proc.wait(timeout=interval_s))
         except subprocess.TimeoutExpired:
             pass
         used = working_set(cg)

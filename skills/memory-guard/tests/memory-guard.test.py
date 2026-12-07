@@ -10,12 +10,16 @@ import contextlib
 import io
 import json
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "memory_guard.py"  # lint-workspace-resolution: allow-repo-root
@@ -46,6 +50,30 @@ def alive(pid: int) -> bool:
     return True
 
 
+def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while alive(pid) and time.time() < deadline:
+        time.sleep(0.05)
+    return not alive(pid)
+
+
+def wait_for(path: Path, timeout: float = 10.0) -> int:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        text = path.read_text().strip() if path.exists() else ""
+        if text:
+            return int(text)
+        time.sleep(0.05)
+    raise AssertionError(f"{path.name} never appeared")
+
+
+# A child that ignores SIGTERM and records its pid, under a shell leader that exits on SIGTERM.
+def stubborn_child_script(pidfile: Path) -> str:
+    child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+             f"open({str(pidfile)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
+    return f"{shlex.join([sys.executable, '-c', child])} & wait"
+
+
 class ReadTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -74,6 +102,16 @@ class ReadTests(unittest.TestCase):
         self.assertIn("no container memory limit",
                       mg.status_line(mg.snapshot(fake_cgroup(self.tmp, limit="max"))))
 
+    def test_unreadable_figures_read_as_unknown(self):
+        cg = fake_cgroup(self.tmp)
+        (cg / "memory.current").unlink()
+        (cg / "memory.events").write_text("low 0\n")
+        snap = mg.snapshot(cg)
+        self.assertIsNone(snap["working_set_bytes"])
+        self.assertIsNone(snap["headroom_bytes"])
+        self.assertIsNone(snap["oom_kills"])
+        self.assertIn("limit 3072 MiB; current use unreadable", mg.status_line(snap))
+
     def test_status_cli_json(self):
         cg = fake_cgroup(self.tmp)
         out = io.StringIO()
@@ -83,28 +121,41 @@ class ReadTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    """`run` called in-process, so the guard's own code is what the assertions exercise."""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
 
-    def guard(self, cg: Path, *cmd: str, fraction="0.85"):
-        return subprocess.run([sys.executable, str(SCRIPT), "--cgroup-dir", str(cg), "run",
-                               "--max-fraction", fraction, "--interval", "0.05", "--grace", "1",
-                               "--", *cmd], capture_output=True, text=True, timeout=60)
+    def run_guard(self, cg: Path, *cmd: str, fraction=0.85, grace=1.0):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = mg.run(list(cmd), cg, fraction, interval_s=0.05, grace_s=grace)
+        return code, err.getvalue()
 
     def test_command_exit_status_passes_through_under_the_limit(self):
         cg = fake_cgroup(self.tmp)
-        r = self.guard(cg, sys.executable, "-c", "import sys; print('hi'); sys.exit(7)")
-        self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (7, "hi", ""))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = mg.main(["--cgroup-dir", str(cg), "run", "--max-fraction", "0.85",
+                            "--interval", "0.05", "--", sys.executable, "-c", "import sys; sys.exit(7)"])
+        self.assertEqual(code, 7)
 
     def test_without_a_limit_the_command_only_runs(self):
         cg = fake_cgroup(self.tmp, limit="max", current=str(100 * GIB))
-        r = self.guard(cg, sys.executable, "-c", "import sys; sys.exit(5)")
-        self.assertEqual((r.returncode, r.stderr), (5, ""))
+        self.assertEqual(self.run_guard(cg, sys.executable, "-c", "import sys; sys.exit(5)"), (5, ""))
+
+    def test_a_command_killed_by_a_signal_exits_128_plus_the_signal(self):
+        kill_self = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
+        for limit in ("3221225472", "max"):
+            with self.subTest(limit=limit):
+                cg = fake_cgroup(self.tmp, limit=limit)
+                self.assertEqual(self.run_guard(cg, sys.executable, "-c", kill_self)[0],
+                                 128 + signal.SIGTERM)
 
     def test_reclaimable_cache_does_not_stop_a_run(self):
         cg = fake_cgroup(self.tmp, current=str(3 * GIB), inactive_file=GIB)
-        r = self.guard(cg, sys.executable, "-c", "import time; time.sleep(0.4)")
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.run_guard(cg, sys.executable, "-c", "import time; time.sleep(0.4)"),
+                         (0, ""))
 
     def test_crossing_the_threshold_stops_the_whole_process_group(self):
         cg = fake_cgroup(self.tmp)
@@ -113,45 +164,101 @@ class RunTests(unittest.TestCase):
         script = f"sleep 60 & echo $! > {pidfile}; wait"
 
         def climb():
-            deadline = time.time() + 10
-            while not pidfile.exists() and time.time() < deadline:
-                time.sleep(0.05)
+            wait_for(pidfile)
             (cg / "memory.current").write_text(f"{int(2.9 * GIB)}\n")
 
         t = threading.Thread(target=climb)
         t.start()
         started = time.monotonic()
-        r = self.guard(cg, "sh", "-c", script)
+        code, err = self.run_guard(cg, "sh", "-c", script)
         t.join()
-        self.assertEqual(r.returncode, mg.STOPPED_EXIT)
+        self.assertEqual(code, mg.STOPPED_EXIT)
         self.assertLess(time.monotonic() - started, 15)
-        self.assertIn("memory-guard: stopped sh -c", r.stderr)
-        self.assertIn("reached 85% of the 3072 MiB limit", r.stderr)
-        grandchild = int(pidfile.read_text().strip())
-        deadline = time.time() + 5
-        while alive(grandchild) and time.time() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(alive(grandchild), "the guard left the command's background child running")
+        self.assertIn("memory-guard: stopped sh -c", err)
+        self.assertIn("reached 85% of the 3072 MiB limit", err)
+        self.assertTrue(wait_gone(int(pidfile.read_text().strip())),
+                        "the guard left the command's background child running")
 
-    def test_a_child_that_ignores_sigterm_is_killed_after_the_grace(self):
+    def test_a_command_that_ignores_sigterm_is_killed_after_the_grace(self):
         cg = fake_cgroup(self.tmp, current=str(3 * GIB))
         code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
         started = time.monotonic()
-        r = self.guard(cg, sys.executable, "-c", code)
-        self.assertEqual(r.returncode, mg.STOPPED_EXIT)
+        self.assertEqual(self.run_guard(cg, sys.executable, "-c", code)[0], mg.STOPPED_EXIT)
         self.assertLess(time.monotonic() - started, 15)
 
-    def test_fraction_is_bounded(self):
+    def test_a_worker_that_outlives_its_launcher_is_killed(self):
+        # The leader exits on SIGTERM at once; the worker in its group ignores it.
         cg = fake_cgroup(self.tmp)
+        pidfile = self.tmp / "worker.pid"
+
+        def climb():
+            wait_for(pidfile)
+            (cg / "memory.current").write_text(f"{int(2.9 * GIB)}\n")
+
+        t = threading.Thread(target=climb)
+        t.start()
+        code, _ = self.run_guard(cg, "sh", "-c", stubborn_child_script(pidfile))
+        t.join()
+        self.assertEqual(code, mg.STOPPED_EXIT)
+        self.assertTrue(wait_gone(int(pidfile.read_text().strip())),
+                        "the guard reported stopped while a worker in the group survived")
+
+    def test_stopping_a_command_that_already_finished_is_a_no_op(self):
+        proc = subprocess.Popen(["true"], start_new_session=True)
+        proc.wait()
+        mg._stop_group(proc, 1.0)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_cancelling_the_guard_without_a_limit_stops_the_command(self):
+        cg = fake_cgroup(self.tmp, limit="max")
+        pidfile = self.tmp / "worker.pid"
+        before = signal.getsignal(signal.SIGINT)
+
+        def cancel():
+            wait_for(pidfile)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        t = threading.Thread(target=cancel)
+        t.start()
+        code, _ = self.run_guard(cg, "sh", "-c", stubborn_child_script(pidfile))
+        t.join()
+        self.assertEqual(code, 128 + signal.SIGINT)
+        self.assertTrue(wait_gone(int(pidfile.read_text().strip())), "cancel left the command running")
+        self.assertIs(signal.getsignal(signal.SIGINT), before, "run left its signal handlers installed")
+
+    def test_sigterm_to_the_guard_process_stops_the_command(self):
+        cg = fake_cgroup(self.tmp, limit="max")
+        pidfile = self.tmp / "worker.pid"
+        guard = subprocess.Popen([sys.executable, str(SCRIPT), "--cgroup-dir", str(cg), "run",
+                                  "--grace", "1", "--", "sh", "-c", stubborn_child_script(pidfile)])
+        worker = wait_for(pidfile)
+        guard.send_signal(signal.SIGTERM)
+        self.assertEqual(guard.wait(timeout=15), 128 + signal.SIGTERM)
+        self.assertTrue(wait_gone(worker), "SIGTERM to the guard left the command running")
+
+
+class ConfigTests(unittest.TestCase):
+    def test_fraction_is_bounded(self):
         for bad in ("0.99", "0", "lots"):
-            with self.subTest(bad=bad):
-                r = self.guard(cg, "true", fraction=bad)
-                self.assertNotEqual(r.returncode, 0)
-                self.assertIn("--max-fraction", r.stderr)
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
+                mg.fraction(bad)
+            self.assertIn("--max-fraction", str(cm.exception.code))
+
+    def test_fraction_reads_cli_then_env_then_manifest(self):
+        with mock.patch.dict(os.environ, {"MEMORY_GUARD_MAX_FRACTION": "0.5"}):
+            self.assertEqual(mg.fraction("0.6"), 0.6)
+            self.assertEqual(mg.fraction(None), 0.5)
+
+    def test_an_unreadable_setting_falls_back_to_the_cli_or_default(self):
+        broken = types.ModuleType("skill_config")
+        with mock.patch.dict(sys.modules, {"skill_config": broken}):
+            self.assertEqual(mg.fraction("0.6"), 0.6)
+            self.assertEqual(mg.fraction(None), mg.DEFAULT_FRACTION)
 
     def test_run_needs_a_command(self):
-        r = subprocess.run([sys.executable, str(SCRIPT), "run", "--"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            mg.main(["run", "--"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_manifest_declares_the_default(self):
         cfg = json.loads((SCRIPT.parent.parent / "manifest.json").read_text())["config"]

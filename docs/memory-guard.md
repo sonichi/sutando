@@ -33,15 +33,18 @@ an earlier restart's cause.
 `run` starts the command in its own process group and checks the container's working set
 every 0.25 s. The working set is `memory.current` minus `inactive_file` from `memory.stat`:
 reclaimable file cache does not count, the same figure the kubelet uses for eviction. When
-it reaches the threshold, the guard sends the group SIGTERM, then SIGKILL after 5 s, prints
-one line on stderr and exits 3:
+it reaches the threshold, the guard sends the group SIGTERM, then SIGKILL to anything in the
+group still alive after 5 s (a worker that outlives its launcher included), prints one line
+on stderr and exits 3:
 
 ```
 memory-guard: stopped npm test: container memory 2611 MiB reached 85% of the 3072 MiB limit. ...
 ```
 
-Otherwise `run` returns the command's own exit status. SIGTERM, SIGINT or SIGHUP sent to the
-guard stops the group as well, so a cancelled run leaves no orphans.
+Otherwise `run` returns the command's own exit status, or 128 plus the signal number when a
+signal killed it, as a shell reports it. SIGTERM, SIGINT or SIGHUP sent to the guard is passed
+to the group the same way (SIGKILL after 5 s) and the guard exits 128 plus the signal number,
+with or without a limit, so a cancelled run leaves no orphans.
 
 ## Threshold
 
