@@ -123,7 +123,8 @@ def quota_resets(ws: Path, keys: list, now: float) -> tuple:
     try:
         import quota_record
         import quota_status
-        payload = quota_record.read(quota_record.quota_path(ws))
+        from workspace_default import status_read_path
+        payload = quota_record.read(status_read_path(quota_record.QUOTA_FILE, ws))
         blocks = {k: quota_status.project(quota_status.record_for_seat(payload, k), now) for k in keys}
     except Exception:  # noqa: BLE001 - no reading: the order without it
         return {}, {}

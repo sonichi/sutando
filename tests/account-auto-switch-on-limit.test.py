@@ -400,6 +400,13 @@ class NearestReset(Base):
         self.assertIn(f"the earliest, {label('B')}, resets {cqn.reset_from_epoch(T0 + 86400, T0)}", out["note"])
         self.assertEqual(self.switches, [])
 
+    def test_a_record_still_at_the_workspace_root_is_read_as_the_account_card_reads_it(self):
+        import quota_record as qr
+        self.save("A", "B", "C")
+        self.quota("C", weekly=3600)
+        qr.quota_path(self.ws).rename(self.ws / qr.QUOTA_FILE)
+        self.assertEqual(self.tried(), [label("C"), label("B")])
+
     def test_a_record_that_cannot_be_read_keeps_todays_order(self):
         import quota_record as qr
         self.save("A", "B", "C")
