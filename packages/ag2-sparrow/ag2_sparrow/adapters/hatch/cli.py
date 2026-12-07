@@ -1,4 +1,4 @@
-"""`ag2-sparrow-hatch install|uninstall|verify|sparrow|reply|no-reply|keepalive|wake-context`: set up, check and answer through the Hatch hook.
+"""`ag2-sparrow-hatch install|uninstall|verify|sparrow|reply|no-reply|keepalive|wake-context|set-token`: set up, check and answer through the Hatch hook.
 
 install writes the hook script to ~/hooks/scripts/ (a registered hook's script is never
 rewritten: a changed one goes beside it), stages the hook definition for the agent's hooks
@@ -9,7 +9,8 @@ sparrow checks only that Sparrow is running (the hook's heartbeat runs it); repl
 writes a worker's answer to its result_file and waits until Sparrow has sent it; no-reply
 ends an item with nothing posted and waits until Sparrow has settled it;
 keepalive runs the scheduled task, prints Sparrow's health row, and reports on its log;
-wake-context prints the text a woken worker follows (served by the backend, else built in)."""
+wake-context prints the text a woken worker follows (served by the backend, else built in);
+set-token saves the relay token piped on stdin into Sparrow's relay.env."""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +33,7 @@ from importlib import resources
 from pathlib import Path
 
 from ... import (_dirs, agent_identity, bounded_file_read, delivery_destination, diagnostics,
-                 gateway_credential_io,
+                 gateway_credential_io, gateway_credential_sources,
                  gateway_credentials, gateway_instance, outbox, result_labels, result_ready,
                  task_attempts,
                  task_hold, workspace_lock)
@@ -1670,6 +1671,73 @@ def _register_device_secrets() -> None:
         dict(os.environ, AG2_DEVICE_ENV=str(device_env_path())), diagnostics.REGISTRY)
 
 
+SET_TOKEN_REFUSED = 2
+
+
+def _named_agents(device_env: Path) -> "list[tuple[str, str]]":
+    """(where, agent id) for each agent the install config or relay.env names, unreadable files skipped."""
+    named = []
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        mxid = read_config(config_path()).get("AGENT_MXID", "").strip()
+        if mxid:
+            named.append((str(config_path()), mxid))
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        pairs = gateway_credential_sources.parse_env_pairs(device_env.read_text(encoding="utf-8"))
+        named += [(str(device_env), v.strip()) for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()]
+    return named
+
+
+def relay_env_text(old: str, token: str) -> str:
+    """`old` relay.env text with its token lines (REMOTE_TASK_TOKEN, the legacy alias, their URL keys and a
+    bare token line) replaced by one REMOTE_TASK_TOKEN=`token` line; every other line kept, in order."""
+    keys = gateway_credential_sources.TOKEN_KEYS + gateway_credential_sources.URL_KEYS
+    kept = []
+    for line in old.splitlines():
+        s = line.strip()
+        bare = s[len("export "):].lstrip() if s.startswith("export ") else s
+        if (s and not s.startswith("#") and "=" not in s) or bare.partition("=")[0].strip() in keys:
+            continue
+        kept.append(line)
+    return "".join(f"{line}\n" for line in kept) + f"REMOTE_TASK_TOKEN={token}\n"
+
+
+def set_token(args) -> int:
+    """Save the relay token piped on stdin (asked for without echo on a terminal) as relay.env's
+    REMOTE_TASK_TOKEN: 0600, through a temp file and a rename, other lines kept; the value is never printed."""
+    from ... import connect_common
+    device_env = device_env_path()
+    agent = (args.agent or "").strip()
+    if agent and not valid_mxid(agent):
+        print("error: --agent is not an MXID (@name:server)", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    other = [(where, a) for where, a in _named_agents(device_env) if a.lower() != agent.lower()] if agent else []
+    if other and not args.replace:
+        print(f"error: {other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
+              "for that agent may use this token file: pass --replace to give it to this agent",
+              file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    if device_env.is_symlink() or (device_env.exists() and not device_env.is_file()):
+        print(f"error: {device_env} is not a regular file; nothing was written", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    token, problem = connect_common.read_token(sys.stdin)
+    if problem:
+        print(f"error: {problem}; nothing was written", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    try:
+        old = device_env.read_text(encoding="utf-8") if device_env.exists() else ""
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"error: cannot read {device_env} ({type(e).__name__}); nothing was written", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    gateway_credential_sources._replace_file(
+        str(device_env), relay_env_text(old, f"{token['relay_url']}|{token['bearer']}"), 0o600)
+    print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
+          f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
+    for where, a in other:
+        print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
+    return 0
+
+
 def wake_context(_args) -> int:
     from . import runtime_text
     _register_device_secrets()
@@ -1785,6 +1853,13 @@ def main(argv=None) -> int:
     w = sub.add_parser("wake-context", help="print the prompt and worker note a woken worker "
                        "follows (the backend's served copy when valid, else the built-in one)")
     w.set_defaults(func=wake_context)
+    t = sub.add_parser("set-token", help="save the agent's relay token, read from stdin (asked for without "
+                       "echo on a terminal), as REMOTE_TASK_TOKEN in Sparrow's relay.env (mode 600); the "
+                       "file's other lines are kept and the token is never printed")
+    t.add_argument("--agent", help="the agent's MXID: refuse when the install config or relay.env names "
+                   "another agent")
+    t.add_argument("--replace", action="store_true", help="with --agent: write even when another agent is named")
+    t.set_defaults(func=set_token)
     args = ap.parse_args(argv)
     return args.func(args)
 
