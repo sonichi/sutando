@@ -300,6 +300,71 @@ class OpenHoldDefersTheReplace(unittest.TestCase):
         self.assertEqual((verdict, t.killed), (cmr.STAY, []))
 
 
+class TheSmallParts(unittest.TestCase):
+    def test_a_file_that_does_not_parse_is_still_in_the_list(self):
+        td = Path(tempfile.mkdtemp(prefix="cmr-parse-"))
+        self.addCleanup(shutil.rmtree, td, True)
+        (td / "core-input-watch.py").write_text("import broken\n")
+        (td / "broken.py").write_text("def (:\n")
+        self.assertEqual([p.name for p in cmr.monitor_files(td)], ["broken.py", "core-input-watch.py"])
+
+    def test_a_process_with_no_socket_or_no_monitor_script_is_not_ours(self):
+        self.assertEqual(cmr.not_ours(["sleep", "5"], SOCK, SESSION, OUT), "it is not a core monitor process")
+        self.assertEqual(cmr.not_ours(["python3", "core-input-watch.py"], SOCK, SESSION, OUT),
+                         "it watches another tmux socket")
+        self.assertIsNone(cmr.not_ours(["python3", "core-input-watch.py", f"--socket={SOCK}", f"--out={OUT}"],
+                                       SOCK, SESSION, OUT))
+
+    def test_a_state_file_that_is_a_folder_or_not_a_record_counts_as_open(self):
+        td = Path(tempfile.mkdtemp(prefix="cmr-busy-"))
+        self.addCleanup(shutil.rmtree, td, True)
+        (td / "state" / "dir.json").mkdir(parents=True)
+        self.assertEqual(cmr.busy(str(td / "state" / "dir.json"), NoHold), "its state file is unreadable")
+        (td / "state" / "list.json").write_text("[1]")
+        self.assertEqual(cmr.busy(str(td / "state" / "list.json"), NoHold), "its state file is unreadable")
+
+    def test_with_no_hold_given_the_real_limit_hold_is_read(self):
+        td = Path(tempfile.mkdtemp(prefix="cmr-real-"))
+        self.addCleanup(shutil.rmtree, td, True)
+        (td / "state").mkdir()
+        self.assertIsNone(cmr.busy(str(td / "state" / "core-supervisor.json")))
+
+    def test_ancestors_are_this_process_and_its_parents(self):
+        self.assertEqual(cmr.ancestors(30, {30: 20, 20: 10, 10: 1}.get), {30, 20, 10})
+        mine = cmr.ancestors()
+        self.assertIn(os.getpid(), mine)
+        self.assertIn(os.getppid(), mine)
+        self.assertIsNone(cmr._parent(2 ** 30))
+
+    def test_the_argv_of_a_real_process_is_read(self):
+        self.assertIn(sys.argv[0], cmr._argv(os.getpid()) or [sys.argv[0]])
+
+    def test_stop_reads_a_process_already_gone_as_stopped_and_a_refused_signal_as_not(self):
+        def gone(pid, sig):
+            raise ProcessLookupError()
+
+        def refused(pid, sig):
+            raise PermissionError()
+        self.assertTrue(cmr.stop(100, lambda p: True, kill=gone))
+        self.assertFalse(cmr.stop(100, lambda p: True, kill=refused))
+        self.assertTrue(cmr.stop(100, lambda p: False, kill=refused))
+
+    def test_the_command_line(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cmr.main(["files"]), 0)
+        self.assertIn(str(SRC / "core-input-watch.py"), out.getvalue().split("\n"))
+        args = ["retire", "--socket", SOCK, "--session", SESSION, "--out", OUT, "--version", V]
+        self.assertEqual(cmr.main(args + ["--pids", "claude 1 x"]), cmr.STAY)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            # This test's own pid: a live process that is no monitor, so nothing is signalled.
+            self.assertEqual(cmr.main(args + ["--pids", str(os.getpid())]), cmr.STAY)
+        self.assertEqual(err.getvalue(), "")
+
+
 STUB_MONITOR = "import time\n\ndef later():\n    import stub_dep\n\ntime.sleep(600)\n"
 STUB_HOLD = (
     "from pathlib import Path\n"
