@@ -58,12 +58,24 @@
                                one pass of the primary gateway wrapper: start each launch-plan lane
                                no bridge holds, backing off a lane that does not start; one line per try.
                                A pass still running after N seconds (default 300) says so and exits 3
-  worker-mcp-credential [--worker ID]
+  worker-mcp-credential [--worker ID] [--allow-core]
                                one JSON line for a worker seat's MCP proxy: the worker's own identity
-                               and vault token, or acts_as=core for a worker with no enabled identity
-                               (stdout only; exit 1 refused; the core's token never)
-  worker-mcp-credential-argv --worker ID --repo DIR [--python PY]
+                               and vault token; a worker with no serving identity of its own is refused
+                               (exit 1, the reason on stderr), or with --allow-core answered acts_as=core
+                               (stdout only; the core's token never)
+  worker-mcp-credential-argv --worker ID --repo DIR [--python PY] [--allow-core]
                                the JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL
+  worker-mcp-config --worker ID --repo DIR [--python PY] [--claude-config FILE]
+                               write the worker's own 0600 --mcp-config file (an ag2-space HTTP entry
+                               whose headers helper mints as the worker's agent; no secret) and print
+                               its path; nothing printed, any old file removed, and the reason on
+                               stderr when the seat has the desktop proxy, already registers ag2-space,
+                               or the worker has no identity of its own (exit 0 either way)
+  worker-mcp-headers --worker ID --server NAME --endpoint URL
+                               the headers helper: {"Authorization": "Bearer <short-lived token>"}
+                               minted as the worker's own agent, only when discovery names URL, the
+                               endpoint the session loaded (stdout only; exit 1 refused without URL or
+                               on any disagreement, never the core's credential)
   moved-mcp-servers [--mcp-config PATH]
                                one line per Claude Code MCP entry that connects straight to a server
                                that moved, naming the entry, the successor and the remove command
@@ -357,11 +369,12 @@ def cmd_enabled(args) -> int:
 
 def cmd_worker_mcp_credential(args) -> int:
     """One JSON line telling a worker seat's MCP proxy whose credential to mint with
-    (`connections.worker_mcp_credential`): the worker's own, with its secret, or `acts_as: core`. The only
+    (`connections.worker_mcp_credential`): the worker's own, with its secret, or with --allow-core `acts_as: core`. The only
     command here that prints a secret, to stdout alone, for the proxy's memory. Exit 1 refused."""
     worker = args.worker or connections.session_worker()
     try:
-        cred = connections.worker_mcp_credential(worker, workspace=args.workspace, server=args.server or None)
+        cred = connections.worker_mcp_credential(worker, workspace=args.workspace, server=args.server or None,
+                                                 allow_core=args.allow_core)
     except connections.NoWorkerCredential as e:
         print(f"worker-mcp-credential: refused, {e.reason}: {e.detail}", file=sys.stderr)
         return 1
@@ -386,7 +399,34 @@ def cmd_lane_mcp_credential(args) -> int:
 def cmd_worker_mcp_credential_argv(args) -> int:
     """The JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL (no secret, no vault read)."""
     print(json.dumps(connections.mcp_worker_credential_argv(args.worker, args.repo, args.python, args.workspace,
-                                                        args.server)))
+                                                        args.server, allow_core=args.allow_core)))
+    return 0
+
+
+def cmd_worker_mcp_config(args) -> int:
+    out = connections.worker_mcp_config(args.worker, args.repo, args.python, args.workspace,
+                                        claude_config=args.claude_config)
+    if out["path"]:
+        print(out["path"])
+    else:
+        why = connections.WORKER_MCP_CONFIG_REASONS.get(out["reason"], "")
+        print(f"worker-mcp-config: none written, {out['reason']}: {why}", file=sys.stderr)
+    return 0
+
+
+def cmd_worker_mcp_headers(args) -> int:
+    """The only output is the header line, to stdout; a refusal names its reason on stderr, never a secret."""
+    os.environ.setdefault("SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER", "1")
+    try:
+        headers = connections.worker_mcp_headers(args.worker, args.server, args.endpoint, workspace=args.workspace)
+    except (connections.NoWorkerCredential, connections.WorkerMcpEndpointRefused) as e:
+        print(f"worker-mcp-headers: refused, {e.reason}: {e.detail}", file=sys.stderr)
+        return 1
+    except Exception as e:  # noqa: BLE001 - only the mint's own errors are redacted, so only they are quoted
+        why = str(e) if type(e).__name__ == "McpAuthError" else type(e).__name__
+        print(f"worker-mcp-headers: failed, {why}", file=sys.stderr)
+        return 1
+    print(json.dumps(headers))
     return 0
 
 
@@ -482,11 +522,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-s", type=float, default=connections.LANE_PASS_MAX_S)
     s = sub.add_parser("worker-mcp-credential"); s.add_argument("--worker", default="")
     s.add_argument("--server", default="", help="the identity on this server, for a worker with several")
+    s.add_argument("--allow-core", action="store_true",
+                   help="a worker with no serving identity of its own acts through the core's agent (opt-in)")
     s.set_defaults(fn=cmd_worker_mcp_credential)
     s = sub.add_parser("worker-mcp-credential-argv"); s.add_argument("--worker", required=True)
     s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
     s.add_argument("--server", default="", help="pin the identity the seat's proxy mints with to this server")
+    s.add_argument("--allow-core", action="store_true", help="carry the pool's act-as-core opt-in into the argv")
     s.set_defaults(fn=cmd_worker_mcp_credential_argv)
+    s = sub.add_parser("worker-mcp-config"); s.add_argument("--worker", required=True)
+    s.add_argument("--repo", type=Path, required=True); s.add_argument("--python", default="")
+    s.add_argument("--claude-config", type=Path, default=None,
+                   help="the seat's Claude config file (default: $CLAUDE_CONFIG_DIR/.claude.json)")
+    s.set_defaults(fn=cmd_worker_mcp_config)
+    s = sub.add_parser("worker-mcp-headers"); s.add_argument("--worker", required=True)
+    s.add_argument("--server", required=True)
+    s.add_argument("--endpoint", default="", help="the MCP url the session loaded; without it nothing is minted")
+    s.set_defaults(fn=cmd_worker_mcp_headers)
     s = sub.add_parser("lane-mcp-credential"); s.add_argument("--lane", required=True)
     s.set_defaults(fn=cmd_lane_mcp_credential)
     s = sub.add_parser("moved-mcp-servers")

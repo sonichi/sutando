@@ -460,7 +460,24 @@ def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
 
 
 def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
-    return qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+    """The model a launch in `config_dir` passes: in the core's folder the core's own pick (core_model_pick,
+    its --model), else what the folder resolves; a worker's own folder is its own."""
+    import core_model_pick
+    pick = core_model_pick.get(workspace) if _is_core_folder(config_dir) else ""
+    return pick or qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+
+
+def _core_folder() -> Optional[str]:
+    try:
+        from sutando_config import resolve_claude_sutando_config_dir
+        return str(resolve_claude_sutando_config_dir())
+    except Exception:  # noqa: BLE001 - unresolved: only the launcher's own export says
+        return os.environ.get("CLAUDE_CONFIG_DIR") or None
+
+
+def _is_core_folder(config_dir: Optional[str]) -> bool:
+    core = _core_folder()
+    return config_dir is None or (core is not None and os.path.realpath(config_dir) == os.path.realpath(core))
 
 
 # The account the running core was launched with, recorded when the gate lets it launch: a limit its
@@ -528,6 +545,38 @@ def seat_launch_run(workspace: Path, seat: str, run: str) -> tuple:
     return _record_account(record), _record_folder(record, seat), model
 
 
+def seat_launch_at(workspace: Path, seat: str, run: str) -> Optional[float]:
+    """When worker `seat`'s run `run` was launched, as its launch record says; None for another run's or none."""
+    record = _launch_record(workspace, seat)
+    at = record.get("at")
+    if not run or record.get("run") != run or not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    return float(at)
+
+
+def worker_model_in_use(workspace: Path, worker: str) -> tuple:
+    """(model, source, ts) pool worker `worker` runs now: its last accepted switch (the model-switch
+    record under state/workers/<id>/) when newer than its current run's launch, else the model that run
+    was launched on; (None, None, None) when neither says."""
+    import calendar
+    import quota_status
+    run = quota_status.worker_run(Path(workspace), worker) or {}
+    seat, rid = str(run.get("seat") or ""), str(run.get("id") or "")
+    if not seat or not rid:
+        return None, None, None
+    launched = seat_launch_at(workspace, seat, rid)
+    try:
+        rec = json.loads((Path(workspace) / "state" / "workers" / worker / "model-switch.json").read_text(encoding="utf-8"))
+        at = float(calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ")))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        rec, at = {}, None
+    if rec.get("accepted") and isinstance(rec.get("model"), str) and at is not None \
+            and launched is not None and at >= launched:
+        return rec["model"], "model-switch.json", rec.get("ts")
+    model = seat_launch_run(workspace, seat, rid)[2]
+    return model, ("launch" if model else None), None
+
+
 def binding_hold(workspace: Path, now: Optional[float] = None,
                  identity: Optional[tuple] = None) -> Optional[dict]:
     """The hold in force that would stop the next launch, else None. Read-only.
@@ -571,9 +620,9 @@ def _when_line(hold: dict) -> str:
             else f"It tries again {_when(hold['until'])}")
 
 
-def _seat_model_locked() -> str:
-    from hitl.recovery import SEAT_MODEL_LOCKED
-    return SEAT_MODEL_LOCKED
+def _seat_model_switch() -> str:
+    from hitl.recovery import SEAT_MODEL_SWITCH
+    return SEAT_MODEL_SWITCH
 
 
 def _notice_body(hold: dict, card: bool = False) -> str:
@@ -583,7 +632,7 @@ def _notice_body(hold: dict, card: bool = False) -> str:
         return "[dm-only]\n" + neutralize_markers(
             f"Your worker {who} is paused: {hold['reason'].split(': ', 1)[-1]} (pause {_incident_ref(hold)}).\n\n"
             f"{_when_line(hold)}, and it continues by itself after that.\n\n"
-            f'To restart it now, reply to this message with "retry now". {_seat_model_locked()}\n')
+            f'To restart it now, reply to this message with "retry now". {_seat_model_switch()}\n')
     where = ('pick a model on the "Your agent\'s model" card I left you, or under Agent Settings, Runtime, Model'
              if card else "pick a model in the core-model card under Agent Settings, Runtime, Model")
     return "[dm-only]\n" + neutralize_markers(
@@ -997,20 +1046,70 @@ def _newer_switch(held, key: str) -> bool:
         return False
 
 
-def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
+def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
     "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
-    next pass may try. The owner is told of an unknown one once per switch. Never raises."""
+    next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
             done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             if isinstance(done, dict) and done.get("key") == key:
-                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
-                             workspace=Path(workspace))
-                if verdict == "unknown" and done.get("state") != "unknown":
-                    _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                if verdict == "unknown" and done.get("state") == "unknown":
+                    return
+                kept = {**done, "state": verdict}
+                if verdict == "unknown":
+                    kept["unknown_at"] = time.time() if now is None else now
+                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else kept, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
+
+
+# How long a core whose continue was not confirmed may take to show a turn before the owner is told.
+CONTINUE_CONFIRM_S = 120.0
+
+
+def confirm_account_continue(workspace: Path, resumed: bool, now: Optional[float] = None) -> Optional[str]:
+    """Close an unconfirmed continue by what the core's pane shows: "resumed" once a turn runs (nothing
+    is said), "told" when none has after CONTINUE_CONFIRM_S (the owner is told once per switch), and
+    "superseded" once its folder's sign-in switched again (nothing is said: only the latest switch reports)."""
+    now = time.time() if now is None else now
+    try:
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            if not isinstance(done, dict) or done.get("state") != "unknown" or done.get("told"):
+                return None
+            # Held to the end, as the claim does: no switch is recorded between this check and the notice.
+            with _state_lock(workspace, SWITCH_FILE):
+                if not _current_switch(workspace, str(done.get("key") or "")):
+                    # A switch recorded since is the one that counts: this one's continue says nothing.
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "superseded"}, workspace=Path(workspace))
+                    return "superseded"
+                if resumed:
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "sent"}, workspace=Path(workspace))
+                    return "resumed"
+                if now - float(done.get("unknown_at") or done.get("at") or now) < CONTINUE_CONFIRM_S:
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {**done, "told": True}, workspace=Path(workspace))
+                _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                return "told"
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def account_continue_open(workspace: Path, now: Optional[float] = None) -> bool:
+    """Whether the continue claimed for the latest switch of the core's folder is still open: claimed
+    within CONTINUE_CONFIRM_S and not settled, or sent with its arrival unknown and the owner not told."""
+    now = time.time() if now is None else now
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        if not isinstance(done, dict) or done.get("state") not in ("claimed", "unknown") or done.get("told"):
+            return False
+        with _state_lock(workspace, SWITCH_FILE):
+            if not _current_switch(workspace, str(done.get("key") or "")):
+                return False
+        return done["state"] == "unknown" or now - float(done.get("at") or 0) < CONTINUE_CONFIRM_S
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 # A seat held on one account while its folder is signed in to another is restarted, at most this
@@ -1235,6 +1334,13 @@ def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]
     with (running_account) until a reading proved it moved to its folder's. Digests only."""
     launched = running_account(workspace, seat)
     return _signin_use(workspace, seat)[0] or launched
+
+
+def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
+    once the session is on it or LIKELY there, else the one it still makes its requests on. Digests only."""
+    on, now_on, how = _signin_use(workspace, seat)
+    return now_on if now_on and how in (None, LIKELY) else on
 
 
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
@@ -1656,7 +1762,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
         if relaunch and seat:
             ok = kind == "retry" and bool(relaunch.get("command"))
             reply = (f"Retrying now: I am restarting {who}. If the limit is still in force it pauses again and I will tell you."
-                     if ok else f'{_seat_model_locked()} Send "retry now" to restart {who}.')
+                     if ok else f'{_seat_model_switch()} Send "retry now" to restart {who}.')
         elif relaunch:
             ok = kind == "retry" or bool(relaunch.get("switch"))
             reply = ("Retrying now: I am restarting the core. If the limit is still in force it pauses again and I will tell you."

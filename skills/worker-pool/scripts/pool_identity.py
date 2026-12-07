@@ -121,7 +121,7 @@ def reseat_after_add(ws: Path, repo, wid: str) -> dict:
     except Exception as e:  # noqa: BLE001 — the identity is saved; the restart is reported, never raised
         out = {"result": "failed", "why": f"{type(e).__name__}: {e}"}
     if out.get("result") not in ("reseated", "skipped"):
-        print(f"worker {wid}'s seat still acts as the core's agent: {out.get('why') or out.get('result')}; "
+        print(f"worker {wid}'s seat has not restarted onto its own agent: {out.get('why') or out.get('result')}; "
               f"restart it with: pool_manage.py reseat {wid}", file=sys.stderr)
     return out
 

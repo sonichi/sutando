@@ -8888,6 +8888,45 @@ def check_pool_advertisement() -> dict:
             "detail": f"advertisement matches roster v{rv} ({rooms} binding(s))"}
 
 
+_NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a running seat takes only when "
+                "reseated, so a seat started before a change still has its old value")
+
+
+def check_pool_worker_identity() -> dict:
+    """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
+    its room tools, progress notes, owner questions and proactive notes are refused, and only its task
+    results say so. Lists each with its reason and the fix."""
+    name = "pool-worker-identity"
+    roster_p = WORKSPACE_DIR / "state" / "roster.json"
+    if not roster_p.exists():
+        return {"name": name, "status": "ok", "detail": "no pool roster"}
+    import connections  # noqa: PLC0415
+    try:
+        rows = json.loads(roster_p.read_text(encoding="utf-8")).get("workers") or {}
+        opted_in = connections.pool_act_as_core_configured()
+        gaps = {w: connections.worker_identity_gap(w, WORKSPACE_DIR, opted_in) for w, row in rows.items()
+                if isinstance(row, dict) and row.get("state") != "retired"}
+    except connections.AmbiguousSetting as e:
+        return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
+    except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
+        return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
+    total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
+    if not gaps:
+        return {"name": name, "status": "ok",
+                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
+                          f"next launch; {_NEXT_LAUNCH}"}
+    listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
+    fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
+    if "no_identity" in gaps.values() and not opted_in:
+        fix += ("; or, for no_identity only, set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and reseat "
+                "(pool_manage.py reseat <worker>)")
+    elif opted_in:
+        fix += "; WORKER_POOL_ACT_AS_CORE is on but never covers a disabled or parked identity or an unreadable record"
+    return {"name": name, "status": "warn",
+            "detail": f"{len(gaps)} pool worker(s) will act as no one in rooms and proactive notes from their next "
+                      f"launch: {listed}; {_NEXT_LAUNCH}; repair: {fix}"}
+
+
 def check_task_queue(threshold_count: int = 3, threshold_age_sec: int = 300,
                      stuck_age_sec: int = 900) -> dict:
     """Detect a task-queue pileup, independent of which watcher or loop is dying.
@@ -14160,6 +14199,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_task_queue(threshold_count=queue_count, threshold_age_sec=queue_age_sec))
     checks.append(check_pool_advertisement())
     checks.append(check_pool_suspended())
+    checks.append(check_pool_worker_identity())
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())

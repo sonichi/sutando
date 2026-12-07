@@ -86,6 +86,7 @@ import sys
 import tempfile
 import select
 import threading
+import datetime
 import time
 import urllib.error
 import urllib.parse
@@ -1594,14 +1595,14 @@ def _control_result_path(task_id: str) -> Path:
     return _WITHHELD_CONTROL_DIR / f"{safe}.json"
 
 
-def _queue_review_control_result(task: dict, body: str = "[no-send]") -> None:
+def _queue_review_control_result(task: dict, body: str = "[no-send]", extra: "dict | None" = None) -> None:
     task_id = str(task.get("id") or "")
     if not task_id:
         return
     path = _control_result_path(task_id)
     try:
         if not path.is_file():
-            _atomic_private_json(path, {"id": task_id, "body": body})
+            _atomic_private_json(path, {**(extra or {}), "id": task_id, "body": body})
     except Exception as exc:  # noqa: BLE001 — the reply is redelivered and answered then
         _log(f"review control result {task_id} not saved: {diagnostics.describe(exc)}")
 
@@ -1614,6 +1615,8 @@ def _retry_review_control_results() -> None:
     for path in paths:
         record = _read_private_json(path)
         if not record or not record.get("id"):
+            continue
+        if not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
             continue
         try:
             _req("POST", "/v1/results", {
@@ -2119,6 +2122,71 @@ def _owner_dm_text(task: dict) -> bool:
     return bool(stripped) and local_task_protocol.reply_action_text(text) == stripped and not stripped.startswith("[")
 
 
+# What a served task carries when it is not a person's own new message: a trigger, a click, a relay, a re-run.
+_NOT_A_NEW_MESSAGE = ("replaces_event_id", "wake", "hitl_action", "hitl_click", "card_click", "picker_command",
+                      "event_type", "agent_trigger_id", "playbook", "hook", "summon", "asked_by")
+
+
+def _task_age_s(task: dict) -> "float | None":
+    """Seconds since a served task's message was sent, by its `timestamp`; None when that cannot be read."""
+    stamp = str(task.get("timestamp") or "").strip()
+    try:
+        sent = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return time.time() - sent.timestamp() if sent.tzinfo is not None else None
+
+
+def _handle_owner_dm_command(task: dict) -> "tuple[str, str] | None":
+    """(OWNER_DM_COMMAND's answer, the id the host took the message under) for a message that is
+    then never queued; None leaves it an ordinary message. The host asks `eligible` (seconds since
+    the owner's own new plain message in the owner DM was sent, else None) only for a message it
+    has not taken before. A task's execution generation says nothing here: the first serve is
+    generation 1, and a later one of the same task is the host's to recognise by the id."""
+    if OWNER_DM_COMMAND is None or task.get("ack_first") is True:
+        return None
+    if any(task.get(key) not in (None, "", False) for key in _NOT_A_NEW_MESSAGE):
+        return None
+    if str(task.get("interaction_type") or "message") != "message" or task.get("source") == _VOICE_ASK_SOURCE:
+        return None
+    broker_tid = str(task.get("id") or "").strip()
+    if not broker_tid or not _valid_tid(broker_tid):
+        return None
+    tid = _local_tid(broker_tid)
+
+    def eligible() -> "float | None":
+        # Asked only for words the host knows, so each refusal is worth one line in the log.
+        age, why = _task_age_s(task), ""
+        if _task_pending(tid) or _task_archived(tid) or _delivered_copy_exists(tid):
+            why = "already queued or handled here"
+        elif age is None:
+            why = "no readable send time"
+        elif not _owner_dm_text(task):
+            why = "not the owner's own top-level message in the owner DM"
+        if why:
+            _log(f"owner DM command {broker_tid} left an ordinary message: {why}")
+        return None if why else age
+    try:
+        act = OWNER_DM_COMMAND(str(task.get("task") or "").strip())
+        answer = act(tid, eligible) if act is not None else None
+        return None if answer is None else ((answer or "[no-send]"), tid)
+    except Exception as exc:  # noqa: BLE001 — a broken command must never drop a message
+        _log(f"owner DM command failed for {broker_tid}: {diagnostics.describe(exc)}; delivering")
+        return None
+
+
+def _owner_dm_command_answered(message_id) -> bool:
+    """Whether a recorded control result may be sent: any but an owner DM command's always, that one
+    once the host holds it as answered. A host that cannot say keeps it for the next pass."""
+    if not isinstance(message_id, str) or not message_id or OWNER_DM_COMMAND_ANSWERED is None:
+        return True
+    try:
+        return OWNER_DM_COMMAND_ANSWERED(message_id) is True
+    except Exception as exc:  # noqa: BLE001 — the answer stays recorded and is retried
+        _log(f"owner DM command answer not marked, kept for the next pass: {diagnostics.describe(exc)}")
+        return False
+
+
 def _handle_claude_local(task: dict):
     """A click on a claude-local card (id namespaced hitl_cl_) or the owner's bare `/exit` in the owner
     DM: both go to the adapter's one accepter; the outcome closes the task [no-send]. False = not ours."""
@@ -2350,6 +2418,13 @@ PROACTIVE_ROUTE_GATE: Callable[[str, str, "str | None"], "str | None"] | None = 
 # Host-injected task -> reason or None, asked before a fresh task is queued: a reason settles it
 # as a redelivery instead. None (standalone default) queues every fresh task.
 TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = None
+# Host-injected words -> None, or act(message id, eligible) -> None (an ordinary message) or the
+# line to answer with ("" for none). None (standalone default) offers nothing.
+OWNER_DM_COMMAND: Callable[[str], "Callable | None"] | None = None
+# Host-injected message id -> whether the host now holds that its answer is recorded; asked before
+# that answer is sent, so a message served again after the send is answered with nothing.
+OWNER_DM_COMMAND_ANSWERED: Callable[[str], bool] | None = None
+_OWNER_DM_COMMAND_KEY = "owner_dm_command"
 # The Stop interrupt's switch, set by the loader from the skill's config; off, a stalled attempt
 # owes no control task, as before the interrupt existed.
 STOP_INTERRUPT = False
@@ -8246,6 +8321,13 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _queue_review_control_result(task)
         _retry_review_control_results()
         _log(f"consumed private review decision {task.get('id')}")
+        _set_fate(fates, task, "consumed")
+        return False
+    taken = _handle_owner_dm_command(task)
+    if taken:
+        _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
+        _retry_review_control_results()
+        _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
     try:

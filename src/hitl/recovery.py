@@ -54,8 +54,8 @@ NOT_OWNER = "not_owner"
 #: What audit_not_owner did: wrote the row, found it already there, or could not write.
 RECORDED, DUPLICATE, NOT_RECORDED = "recorded", "duplicate", "not_recorded"
 
-# The one sentence every surface uses about a worker's model (card, notice, reply, refusal).
-SEAT_MODEL_LOCKED = "Its model can't be switched yet: workers share the core's model setting."
+# The one sentence every surface uses about switching a worker's model (card, notice, reply, refusal).
+SEAT_MODEL_SWITCH = "To switch its model, use Change on its Model row in its profile."
 
 _LABELS = {REFRESH_OPTIONS: "Refresh options", RETRY_NOW: "Retry now", RESTART_CORE: "Restart core", ESCAPE_PROMPT: "Escape and retry",
            BUY_CREDITS: "Add usage credits", ADD_ACCOUNT: "Add another account"}

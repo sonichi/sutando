@@ -13,7 +13,10 @@ The card is sent by a command the adapter injects (the account card's `post --ow
 posts it to the owner's checked DM only. A card that could not be posted is tried again no sooner
 than RETRY_S, unless the caller tells the limit with a notice of its own instead (`yield_to_notice`):
 the Claude Code monitor's card replaces its paused notice, so the owner gets one message per limit.
-Nothing here changes an account. English only.
+
+Before its card, a monitor may ask the same injected command to switch accounts by itself (`AutoSwitch`,
+the command's `auto-switch`): whether and to which account is that command's to decide. While its answer
+says the limit is being dealt with, no card is sent, for at most AUTO_SETTLE_S. English only.
 """
 from __future__ import annotations
 
@@ -92,12 +95,76 @@ def credits_offered(pane: str = "", workspace=None) -> bool:
     return "overage" in [p.strip().lower() for p in paths.split(",")]
 
 
-def words(name: str, reset: str, why: str = "quota", credits: bool = False) -> str:
+def words(name: str, reset: str, why: str = "quota", credits: bool = False, note: str = "") -> str:
     if why == SIGNED_OUT:
         return "%s is signed out, so I can't answer until it's signed in again. Sign in or pick an account below." % name
     said = "%s has reached its usage limit%s, so I can't answer until then. Switch to another account to go on now." % (
         name, " (resets %s)" % reset if reset else " (it does not say when that resets)")
-    return said + (" " + CREDITS_LINE if credits else "")
+    return said + (" " + note if note else "") + (" " + CREDITS_LINE if credits else "")
+
+
+# How long an automatic switch gets to move the stopped session before its limit is carded after all.
+AUTO_SETTLE_S = 180.0
+# A switch that could not be tried yet (another is under way) is asked for again this much later.
+AUTO_RETRY_S = 20.0
+AUTO_TIMEOUT_S = 150.0
+AUTO_HANDLED, AUTO_WAIT = ("switched", "already"), "busy"
+NOTE_MAX = 240
+
+
+def auto_asker(argv: Sequence[str], workspace, seat: str = "", log: Callable[..., None] = print,
+               run=subprocess.run) -> Callable[..., dict]:
+    """ask(reset, reset_at) -> the injected account command's answer to `auto-switch` for the limit of
+    the core, or of the worker session `seat`; {} when it gave none."""
+    def ask(reset: str = "", reset_at=None) -> dict:
+        cmd = [*argv, "--workspace", str(workspace), "auto-switch"]
+        cmd += (["--seat", seat] if seat else []) + (["--reset", reset] if reset else [])
+        cmd += ["--reset-at", str(float(reset_at))] if reset_at else []
+        try:
+            r = run(cmd, capture_output=True, text=True, timeout=AUTO_TIMEOUT_S, stdin=subprocess.DEVNULL)
+            out = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError) as e:
+            log("account auto-switch not asked:", type(e).__name__)
+            return {}
+        return out if isinstance(out, dict) else {}
+    return ask
+
+
+class AutoSwitch:
+    """One limit episode's ask to switch accounts without the owner: asked once (again while the answer
+    is AUTO_WAIT), kept until `clear`. `ask(reset, reset_at) -> {"status", "note"}`."""
+
+    def __init__(self, ask: Callable[..., dict], log: Callable[..., None] = print):
+        self.ask, self.log, self.memo = ask, log, {}
+
+    def step(self, reset: str = "", reset_at=None, now: Optional[float] = None) -> tuple:
+        """(held, note): `held` while the limit is being dealt with and its card must wait; `note` leads
+        the card that follows otherwise. Never raises."""
+        now = time.time() if now is None else now
+        memo = self.memo
+        first, status = memo.setdefault("first", now), memo.get("status")
+        waiting = status == AUTO_WAIT and now - first < AUTO_SETTLE_S and now - memo.get("at", now) >= AUTO_RETRY_S
+        if status is None or waiting:
+            try:
+                out = self.ask(reset, reset_at) or {}
+            except Exception as e:  # noqa: BLE001 - the card follows as before
+                self.log("account auto-switch failed:", type(e).__name__)
+                out = {}
+            memo.update(status=str(out.get("status") or "none"), at=now, note=str(out.get("note") or "")[:NOTE_MAX])
+            self.log("account auto-switch:", memo["status"])
+        return self.held(now), memo.get("note", "")
+
+    def held(self, now: Optional[float] = None) -> bool:
+        """Whether this episode's card waits: a switch was made for it (or one is under way) and has
+        had less than AUTO_SETTLE_S."""
+        now = time.time() if now is None else now
+        status = self.memo.get("status")
+        since = self.memo.get("at") if status in AUTO_HANDLED else self.memo.get("first") if status == AUTO_WAIT else None
+        return since is not None and now - since < AUTO_SETTLE_S
+
+    def clear(self) -> None:
+        """The limit screen is gone: a later limit is a new episode."""
+        self.memo = {}
 
 
 NO_RESET_S = 900.0  # a limit that named no reset time is over this long after it was last seen
@@ -247,11 +314,11 @@ class QuotaNotice:
 
     def _send(self, rec: dict) -> bool:
         why = rec.get("why") or "quota"
-        text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")))
+        text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")), str(rec.get("note") or ""))
         return bool(self.send(text, signed_out=True) if why == SIGNED_OUT else self.send(text))
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
-            credits: bool = False) -> str:
+            credits: bool = False, note: str = "") -> str:
         """The runtime said it is out of usage (`why` SIGNED_OUT: it is signed out, told the same way). 'quota-card' (posted to the owner's DM), 'quota-not-posted'
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
         owner's messages now waiting on the limit; each gets the card once ('quota-card-again')."""
@@ -274,6 +341,8 @@ class QuotaNotice:
             rec["reset"] = reset[:60]
         if credits:
             rec["credits"] = True        # the account can go on with usage credits: the card says how
+        if note and why != SIGNED_OUT:
+            rec["note"] = note[:NOTE_MAX]
         self.health(SIGNED_OUT if why == SIGNED_OUT else "quota", rec.get("reset_at"))
         if why != SIGNED_OUT:
             rec = self.tell_rooms(rec)
