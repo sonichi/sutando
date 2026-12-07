@@ -8,9 +8,13 @@ session monitor that sees the limit runs the account card's `auto-switch`, which
 - The switch is the account card's own (`claude_signins.switch`), and the workers follow by the pool's
   own move, as after a tap. Nothing is probed beforehand: a saved sign-in the token service refuses is
   found by the switch itself, skipped, and named in the owner's one line.
-- Order: ACCOUNT_SWITCH_AUTO_ORDER (comma-separated starts of account labels) first, then the most
-  recently used. Never the account in use, one marked as needing a new sign-in, or one whose own limit
-  is remembered as still standing.
+- Order: ACCOUNT_SWITCH_AUTO_ORDER (comma-separated starts of account labels) first; then the account
+  whose usage window resets soonest, so quota about to expire is spent first: its weekly reset as the
+  quota record last kept it for that login (src/quota_record.py, read through quota_status), else its
+  5-hour one, and only a reset still ahead. An account with no such reset comes after those with one;
+  ties go to the most recently used. Never the account in use, one marked as needing a new sign-in,
+  one whose own limit is remembered as still standing, or one the quota record shows refused or used
+  up until a reset still ahead.
 - One owner of the action: every monitor (the core's and each worker's) asks here, under one lock, and
   the ledger `<workspace>/state/account-limit-switch.json` holds which accounts hit a limit and until
   when, and the last automatic switch. A limit shown by a session that is not yet on the folder's
@@ -108,18 +112,51 @@ def limited(ws: Path, now: Optional[float] = None) -> dict:
     return {k: v for k, v in _ledger(ws)["limited"].items() if v > now}
 
 
-def ordered(rows: list, used: dict, order: list) -> list:
-    """`rows` in the order they are tried: the owner's order first, then the most recently used."""
+# The window whose reset orders the accounts, first known wins: the weekly one stays put while an
+# account is not in use, the 5-hour one has usually passed and starts again on its first request.
+RESET_WINDOWS = ("seven_day", "five_hour")
+
+
+def quota_resets(ws: Path, keys: list, now: float) -> tuple:
+    """({key: its next reset}, {key: refused or used up until}) for the saved sign-ins `keys`, from the
+    entry the quota record keeps for each login (the key is that login's digest). Unread is ({}, {})."""
+    try:
+        import quota_record
+        import quota_status
+        payload = quota_record.read(quota_record.quota_path(ws))
+        blocks = {k: quota_status.project(quota_status.record_for_seat(payload, k), now) for k in keys}
+    except Exception:  # noqa: BLE001 - no reading: the order without it
+        return {}, {}
+    soonest, full = {}, {}
+    for key, block in blocks.items():
+        wins = [block[w] for w in RESET_WINDOWS if isinstance((block or {}).get(w), dict)]
+        ahead = [w for w in wins if isinstance(w.get("resets_at"), int) and w["resets_at"] > now]
+        if ahead:
+            soonest[key] = float(ahead[0]["resets_at"])
+        until = [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100]
+        resumes = block.get("resumes_at") if block and block.get("limit_state") == "rejected" else None
+        until += [float(resumes)] if isinstance(resumes, int) and resumes > now else []
+        if until:
+            full[key] = max(until)
+    return soonest, full
+
+
+def ordered(rows: list, used: dict, order: list, resets: Optional[dict] = None) -> list:
+    """`rows` in the order they are tried: the owner's order first, then the soonest reset among those
+    with one known (`resets`), then the most recently used."""
+    resets = resets or {}
+
     def rank(row):
         label = row["label"].lower()
         named = next((i for i, start in enumerate(order) if label.startswith(start)), len(order))
-        return named, -int(used.get(row["key"]) or 0), label
+        return named, row["key"] not in resets, resets.get(row["key"], 0.0), -int(used.get(row["key"]) or 0), label
     return sorted(rows, key=rank)
 
 
-def candidates(rows: list, held: dict, used: dict, order: list) -> list:
+def candidates(rows: list, held: dict, used: dict, order: list, resets: Optional[dict] = None) -> list:
     """The saved sign-ins a switch may try: not in use, not needing a new sign-in, not at a limit."""
-    return ordered([r for r in rows if not r["current"] and not r["dead"] and r["key"] not in held], used, order)
+    return ordered([r for r in rows if not r["current"] and not r["dead"] and r["key"] not in held], used, order,
+                   resets)
 
 
 def _when(at: float, now: float) -> str:
@@ -195,7 +232,10 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             _keep(ws, led, now)
             return {"status": RECENT, "at": last["at"]}
         rows = signins.saved(ws, cdir, current)
-        tries = candidates(rows, held, signins.used_at(ws), cfg["order"])
+        resets, full = quota_resets(ws, [r["key"] for r in rows if not r["current"]], now)
+        # Not kept on the ledger: the quota record is its own memory of those.
+        held = {**full, **held}
+        tries = candidates(rows, held, signins.used_at(ws), cfg["order"], resets)
         if not tries:
             _keep(ws, led, now)
             note = all_limited_note(rows, held, now)

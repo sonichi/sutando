@@ -168,6 +168,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Changed
 
+- account-switch: the automatic switch on a usage limit tries first the saved account whose usage window resets soonest (its weekly reset as the quota record last kept it, else its 5-hour one, only a reset still ahead), so quota about to expire is spent first. An account with no known reset comes after, most recently used first as before; `ACCOUNT_SWITCH_AUTO_ORDER` still comes first when set. An account the quota record shows refused or used up is not tried before its reset. ([#NNN])
 <!-- refactor(), perf(), docs() changes visible to operators go here -->
 - Text-to-speech now defaults to local Kokoro-82M (`skills/local-tts`, Apple Silicon) for make-viral-video and the voice-agent test harness. After upgrading, the first call starts a background install (about 1.3 GB plus about 350 MB of weights) and exits at once, so callers fall back (the harness to `say`; make-viral-video stops with an error naming `--tts-provider`) until it finishes; `local_tts.py --setup` installs up front. Gemini or OpenAI TTS runs only when chosen with `--tts-provider GEMINI` or `OPENAI`. ([#7046])
 - Sutando core account card, shorter on a phone: one line naming the account ("I'm using <email>."), or the lead alone when the card opens with one; a personal organisation is no longer repeated after the email; the switch answer is "Switched to <account>. Sessions follow on their next request."; the buttons read "Add account" and "Add API key"; the footer is "Never send sign-in codes or tokens here."

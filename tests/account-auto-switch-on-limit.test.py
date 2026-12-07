@@ -324,6 +324,96 @@ class Policy(Base):
         self.assertEqual(self.run_limit(env={**ON, ls.ORDER: "B@example.test"})["to"], key("B"))
 
 
+class NearestReset(Base):
+    """Among the accounts a switch may try, the one whose usage window resets soonest goes first, read
+    from the entry the quota record keeps per login (written here by its own writer)."""
+
+    def quota(self, which, weekly=None, session=None, used=10.0, refused_at=None):
+        """`which`'s entry: its weekly and 5-hour resets (seconds after T0), and a refusal seen at `refused_at`."""
+        import quota_record as qr
+        limits = {name: {"used_percentage": used, "resets_at": T0 + at}
+                  for name, at in (("seven_day", weekly), ("five_hour", session)) if at is not None}
+
+        def build(seed):
+            rec = qr.record_from_statusline(seed, {"rate_limits": limits}, T0 - 60)
+            return qr.record_with_rate_limit(rec, T0 + refused_at) if refused_at is not None else rec
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def tried(self, env=ON, now=T0):
+        cfg = ls.settings(env)
+        rows = signins.saved(self.ws, self.cfg, key("A"))
+        resets, full = ls.quota_resets(self.ws, [r["key"] for r in rows if not r["current"]], now)
+        return [r["label"] for r in ls.candidates(rows, full, signins.used_at(self.ws), cfg["order"], resets)]
+
+    def test_the_account_whose_weekly_window_resets_soonest_is_tried_first(self):
+        self.save("A", "B", "C", "D")              # by last use alone: B, C, D
+        self.quota("B", weekly=5 * 86400)
+        self.quota("C", weekly=3 * 86400)
+        self.quota("D", weekly=86400)
+        self.assertEqual(self.tried(), [label("D"), label("C"), label("B")])
+        self.assertEqual(self.run_limit()["to"], key("D"))
+
+    def test_the_weekly_reset_decides_before_the_five_hour_one(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=4 * 86400, session=600)
+        self.quota("C", weekly=2 * 86400, session=3 * 3600)
+        self.assertEqual(self.tried(), [label("C"), label("B")])
+        self.quota("B", session=7200)              # no weekly window on record: its 5-hour one stands in
+        self.assertEqual(self.tried(), [label("B"), label("C")])
+
+    def test_an_account_with_no_known_reset_comes_after_those_with_one_in_todays_order(self):
+        self.save("A", "B", "C", "D")
+        self.quota("D", weekly=6 * 86400)
+        self.assertEqual(self.tried(), [label("D"), label("B"), label("C")])
+
+    def test_a_reset_that_has_passed_does_not_count(self):
+        self.save("A", "B", "C")
+        self.quota("C", weekly=3600, session=600)
+        self.assertEqual(self.tried(), [label("C"), label("B")])
+        self.assertEqual(self.tried(now=T0 + 3601), [label("B"), label("C")], "past both: today's order")
+        self.quota("B", weekly=-60, session=1800)  # its weekly reset passed, its 5-hour one is ahead
+        self.assertEqual(self.tried(), [label("B"), label("C")])
+
+    def test_the_owners_order_still_comes_first_and_last_use_breaks_a_tie(self):
+        self.save("A", "B", "C", "D")
+        self.quota("C", weekly=86400)
+        self.quota("D", weekly=86400)
+        self.quota("B", weekly=9 * 86400)
+        self.assertEqual(self.tried(), [label("C"), label("D"), label("B")], "C and D tie: C was used last")
+        self.assertEqual(self.tried({**ON, ls.ORDER: "b@example.test"}), [label("B"), label("C"), label("D")])
+
+    def test_an_account_the_record_shows_refused_or_used_up_is_not_tried_before_its_reset(self):
+        self.save("A", "B", "C", "D")
+        self.quota("B", weekly=86400, used=100.0)
+        self.quota("C", weekly=2 * 86400, session=3600, refused_at=-30)
+        self.assertEqual(self.tried(), [label("D")])
+        self.assertEqual(self.run_limit()["to"], key("D"))
+        self.assertEqual(ls.limited(self.ws, T0), {key("A"): T0 + ls.UNKNOWN_RESET_S}, "not copied to the ledger")
+        self.assertIn(label("B"), self.tried(now=T0 + 86401), "B's window reset")
+
+    def test_every_other_account_used_up_names_the_earliest_reset(self):
+        self.save("A", "B")
+        self.quota("B", weekly=86400, used=100.0)
+        out = self.run_limit()
+        self.assertEqual(out["status"], ls.ALL_LIMITED)
+        self.assertIn(f"the earliest, {label('B')}, resets {cqn.reset_from_epoch(T0 + 86400, T0)}", out["note"])
+        self.assertEqual(self.switches, [])
+
+    def test_a_record_that_cannot_be_read_keeps_todays_order(self):
+        import quota_record as qr
+        self.save("A", "B", "C")
+        qr.quota_path(self.ws).write_text("{not json")
+        self.assertEqual(self.tried(), [label("B"), label("C")])
+        qr.quota_path(self.ws).write_text(json.dumps({"accounts": {key("C"): "x", key("B"): {"headers": 3}}}))
+        self.assertEqual(self.tried(), [label("B"), label("C")])
+        self.quota("C", weekly=3600)
+        import quota_status
+        with mock.patch.object(quota_status, "project", side_effect=RuntimeError("reader broke")):
+            self.assertEqual(self.tried(), [label("B"), label("C")])
+        self.assertEqual(self.tried(), [label("C"), label("B")])
+
+
 class Command(Base):
     """account_card.py's `auto-switch`: the tap's own switch and worker move, and its refusals."""
 
