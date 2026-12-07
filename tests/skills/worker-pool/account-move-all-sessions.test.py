@@ -1541,6 +1541,18 @@ class CardWording(unittest.TestCase):
             self.assertIn("is now on a@x.ai · X.", head)
             self.assertIn("now on another account", pam.render({"mode": mode, "core": None, "workers": {}})[0])
 
+    def test_the_label_never_carries_an_organisation_id(self):
+        acct = {"accountUuid": "u-1", "emailAddress": "a@x.ai", "organizationUuid": "0f1e2d3c-4b5a-6978"}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+            import claude_account
+            key = claude_account.account_digest(acct)
+            with patch("core_limit_hold.launch_config_dir", return_value=td):
+                self.assertEqual(pam._label(key), "a@x.ai")
+                acct["organizationName"] = "X"
+                (Path(td) / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+                self.assertEqual(pam._label(key), "a@x.ai \u00b7 X")
+
 
 class StoredSigninCheck(unittest.TestCase):
     def test_the_check_reads_existence_and_never_opens_the_file(self):

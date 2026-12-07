@@ -658,8 +658,9 @@ def _remind(workspace, waiting: list) -> bool:
 def _label(to: str) -> str:
     """"email · organisation" of the account `to` names, read while the folder still holds it; else ""."""
     import core_limit_hold as clh
-    from claude_account import identity_for
-    return (identity_for(str(clh.launch_config_dir() or ""), to) or {}).get("label", "")
+    from claude_account import LABEL_SEPARATOR, identity_for
+    who = identity_for(str(clh.launch_config_dir() or ""), to) or {}
+    return LABEL_SEPARATOR.join(p for p in (who.get("email", ""), who.get("organization", "")) if p)
 
 
 def _adopted(workspace) -> str:
