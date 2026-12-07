@@ -4,8 +4,13 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "The core's account card in the owner's DM: names the account the core (Codex or Claude) is signed in to, switches a Codex core to an account the desktop saved on this Mac (restoring its sign-in and restarting the core), and points to Settings to add another account. Contributes no tools; never handles a sign-in code or token in chat.",
+  "description": "The core's account card in the owner's DM: names the account the core (Codex or Claude) is signed in to, switches a Codex core to an account the desktop saved on this Mac (restoring its sign-in and restarting the core), and points to Settings to add another account. Contributes no tools; never handles a sign-in code or token in chat. Manifest also DECLARES config per skills/MANIFEST.md: ACCOUNT_SWITCH_AUTO_ON_LIMIT (on by default; on/off, an env value overrides it) moves a self-run Claude core and the workers on its sign-in to the next saved account when one hits its usage limit, and tells the owner in one line; off keeps the account card and waits for a tap. ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN is the least time between two automatic switches, in minutes. ACCOUNT_SWITCH_AUTO_ORDER is an optional comma-separated order of account label starts to try first (empty: the most recently used first).",
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
+  },
+  "config": {
+    "ACCOUNT_SWITCH_AUTO_ON_LIMIT": "on",
+    "ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN": "10",
+    "ACCOUNT_SWITCH_AUTO_ORDER": ""
   }
 }

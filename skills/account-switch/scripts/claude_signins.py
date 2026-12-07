@@ -205,6 +205,11 @@ def saved(ws: Path, cdir: Optional[Path], current: Optional[str] = None) -> list
                    for k, v in _index(ws).items()), key=lambda s: s["label"])
 
 
+def used_at(ws: Path) -> dict:
+    """{key: when its sign-in was last saved or switched to (epoch seconds, 0 when not kept)}; no Keychain read."""
+    return {k: v["at"] if isinstance(v.get("at"), int) else 0 for k, v in _index(ws).items()}
+
+
 def blocked(cdir: Path) -> bool:
     """A plain-text sign-in file in the folder: sessions read it, not the Keychain, so a switch would not move them."""
     return os.path.lexists(cdir / CREDENTIALS_FILE)
@@ -387,12 +392,14 @@ def _put_identity(cdir: Path, acct: dict) -> None:
     write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def switch(ws: Path, cdir: Path, key: str) -> tuple:
+def switch(ws: Path, cdir: Path, key: str, expect: str = "") -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
     it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
-    identity into `.claude.json`."""
+    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED)."""
     try:
         with _locked(ws):
+            if expect and current_key(cdir) != expect:
+                return False, MOVED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
             return _switch(ws, cdir, key)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
@@ -472,6 +479,17 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except OSError:
         pass  # only the saved time is missed; the switch is made
     return True, f"Switched to {label}. {ADOPT}{left}"
+
+
+def left_unchanged(ok, words: str) -> bool:
+    """Whether a `switch` answer says the folder is as it was: already there, or refused in words that
+    say nothing changed. A failed switch that could not confirm its own undo is not."""
+    return ok is None or (ok is False and ("Nothing changed." in words or "so I kept the account in use" in words))
+
+
+def said_moved(words: str) -> bool:
+    """Whether a `switch` answer is the one for a sign-in that changed under it (MOVED)."""
+    return str(words).startswith(MOVED.split("{")[0])
 
 
 def _mark_dead(ws: Path, key: str) -> None:

@@ -1096,6 +1096,22 @@ def confirm_account_continue(workspace: Path, resumed: bool, now: Optional[float
         return None
 
 
+def account_continue_open(workspace: Path, now: Optional[float] = None) -> bool:
+    """Whether the continue claimed for the latest switch of the core's folder is still open: claimed
+    within CONTINUE_CONFIRM_S and not settled, or sent with its arrival unknown and the owner not told."""
+    now = time.time() if now is None else now
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        if not isinstance(done, dict) or done.get("state") not in ("claimed", "unknown") or done.get("told"):
+            return False
+        with _state_lock(workspace, SWITCH_FILE):
+            if not _current_switch(workspace, str(done.get("key") or "")):
+                return False
+        return done["state"] == "unknown" or now - float(done.get("at") or 0) < CONTINUE_CONFIRM_S
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 # A seat held on one account while its folder is signed in to another is restarted, at most this
 # many times per new account, each try this much later than the last (doubling).
 SEAT_RESTART_FILE = "core-seat-account-restart.json"
@@ -1318,6 +1334,13 @@ def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]
     with (running_account) until a reading proved it moved to its folder's. Digests only."""
     launched = running_account(workspace, seat)
     return _signin_use(workspace, seat)[0] or launched
+
+
+def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
+    once the session is on it or LIKELY there, else the one it still makes its requests on. Digests only."""
+    on, now_on, how = _signin_use(workspace, seat)
+    return now_on if now_on and how in (None, LIKELY) else on
 
 
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:

@@ -251,6 +251,38 @@ their own Claude folder are not part of it. No sign-in is copied or stored for t
 sign-in file is only checked for, never opened: a core with no desktop store moves its workers onto
 whatever account the folder is signed in to.
 
+## A usage limit switches by itself
+
+On a self-run Claude core, a usage limit no longer waits for a tap. The monitor that sees the limit
+(the core's, or a pool worker's whose session signs in from the core's folder) runs
+`account_card.py auto-switch` before any card, and `scripts/limit_switch.py` decides:
+
+- **What it does.** Switches the core's folder to the next saved account through the same switch a
+  "Use" tap makes, starts the same worker move, and posts one line in the owner's DM, for example
+  "A hit its usage limit (resets 5:50 PM), so I switched to B." No card and no question. The core is
+  sent its one "continue" by the monitor, as after a tap.
+- **Which account.** `ACCOUNT_SWITCH_AUTO_ORDER` (comma-separated starts of account labels) first,
+  then the most recently used. Never the account in use, one marked "(sign in again)", or one whose
+  own limit is remembered as still standing. Nothing is checked beforehand: a saved sign-in the token
+  service refuses is found by the switch, skipped, and named in that one line.
+  A switch that fails without confirming
+  that nothing changed stops there: no other account is tried, and the account card follows.
+- **When it does not.** No other usable account, every other one at its own limit (the card's words
+  then name the earliest reset), a second limit within `ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN` minutes
+  (default 10) of the last automatic switch, a switch from the card under way, or the core's
+  "continue" from an earlier switch still unconfirmed: the account card follows as before. It also
+  stays out where a tap would not switch in place (a core the desktop switches, an API key in use, a
+  stored sign-in file, a worker on a folder of its own). An account whose limit reset is never
+  switched back to by itself.
+- **Once.** Every monitor asks the one command, which holds one lock and keeps
+  `<workspace>/state/account-limit-switch.json` (which accounts hit a limit and until when, and the
+  last automatic switch). A limit shown by a session that is not yet on the folder's account is the
+  account already left, so a second session reporting the same limit changes nothing. If the session
+  still shows its limit three minutes after a switch, the account card follows after all.
+- **The setting.** `ACCOUNT_SWITCH_AUTO_ON_LIMIT` in this skill's `manifest.json` `config`, on by
+  default; it belongs to the core agent, and only the owner (the host's environment or `.env`)
+  changes it. `off` is the behaviour before this: the card, and a wait for the tap.
+
 ## A tap
 
 `src/agent_card.py click` routes a tap to `account_card.py reply` (the recorded handler). A "Runs on"
