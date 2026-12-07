@@ -595,7 +595,7 @@ def _sutando_owner_dm_command(words: str):
         return None
 
     def act(age_sec: float):
-        done = core_restart_intent.chat_request(str(WS), words, "s.space", age_sec)
+        done = core_restart_intent.chat_request(str(WS), words, "ag2space", age_sec)
         return done[1] if done else None
     return act
 

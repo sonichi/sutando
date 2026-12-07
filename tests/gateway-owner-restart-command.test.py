@@ -101,7 +101,7 @@ class TheCommand(Base):
         added, acks, fates = self.take(task)
         self.assertEqual((added, acks, list(fates.values())), (False, [], ["consumed"]))
         got = self.intent()
-        self.assertEqual((got["action"], got["source"]), ("restart", "s.space"))
+        self.assertEqual((got["action"], got["source"]), ("restart", "ag2space"))
         self.assertEqual(self.queued(), [])
         self.assertEqual(self.answers(), [core_restart_intent._ACKS["restart"]])
         self.assertEqual([p[2]["id"] for p in self.posts], [task["id"]], "answered on the task it came as")
@@ -225,7 +225,7 @@ class TheHook(Base):
             self.take(self.task("restart core", timestamp=stamp(42)))
         self.assertEqual(self.answers(), ["the shared module's line"])
         (workspace, text, source, age), = calls
-        self.assertEqual((workspace, text, source), (str(self.ws), "restart core", "s.space"))
+        self.assertEqual((workspace, text, source), (str(self.ws), "restart core", "ag2space"))
         self.assertTrue(40 <= age <= 60, age)
 
     def test_the_shared_module_declining_leaves_an_ordinary_message(self):
