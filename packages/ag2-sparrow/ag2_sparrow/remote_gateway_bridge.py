@@ -3816,9 +3816,9 @@ def _wait_for_new_credential(code: int, credential: str) -> bool:
     """The server retired this key (`credential`): wait for a new one in the token file, or for this
     one to be accepted again; no relink claim. False only where nothing could ever replace it."""
     _reenroll_state["credential"] = {"state": credential, "at": int(time.time())}
-    _log(f"AUTH REJECTED — the server {credential} this agent's key (its s.space sign-in was "
+    _log(f"AUTH REJECTED — the server {credential} this agent's key (the sign-in that issued it was "
          "revoked or a newer key was issued). Its registration is intact, so no relink is needed: "
-         "sign the agent in to s.space again for a new relay token and save it"
+         "sign the agent in again for a new relay token and save it"
          + (f" in {TOKEN_FILE}" if TOKEN_FILE else " where this bridge reads it, then restart it"))
     if not TOKEN_FILE and not REENROLL_ENABLED:
         return False

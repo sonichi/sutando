@@ -1483,7 +1483,7 @@ class _ReplacedKey(unittest.TestCase):
         self.assertTrue(gw._recover_auth(401))
         self.assertEqual(self._claims(), [], "claimed a relink for a key the server replaced")
         self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
-        self.assertTrue([m for m in self.logs if "sign the agent in to s.space again" in m], self.logs)
+        self.assertTrue([m for m in self.logs if "sign the agent in again" in m], self.logs)
         waiting = [b for b in self.blocks if b]
         self.assertTrue(waiting, "no reenroll block published while waiting")
         self.assertEqual({k: waiting[-1].get(k) for k in ("pending", "credential")},
