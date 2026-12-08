@@ -127,7 +127,7 @@ with tempfile.TemporaryDirectory() as td:
     m._reenroll_identity = lambda: "@agent-one:ag2.space"
     m._route_withheld_review = lambda _path: True
     orig_owner = m._gateway_owner
-    m._gateway_owner = lambda: "@owner-one:ag2.space"
+    m._gateway_owner = lambda timeout=None: "@owner-one:ag2.space"
     m._WITHHELD_TASK_OUTPUT.clear()
 
     # --- owner result is untouched: the guard must not become a general filter
