@@ -397,6 +397,25 @@ def version_field(value: Any, registry: "SecretRegistry | None" = None) -> "str 
     return None if registry is not None and registry.contains(value) else value
 
 
+_MXID_RE = re.compile(r"@([a-z0-9._=\-/]+):[A-Za-z0-9.\-]+(:\d+)?")
+
+
+def mxid_field(value: Any, registry: "SecretRegistry | None" = None, gateway_url: str = "") -> "str | None":
+    """A gateway-supplied Matrix user id shown as a structured field (the concierge to DM). The
+    one exception to code_field: its server part may be the gateway's own host. Its localpart
+    must still pass code_field's URL check, and the whole id holds no registered secret."""
+    if not isinstance(value, str) or len(value) > 255 or not _MXID_RE.fullmatch(value):
+        return None
+    local = _MXID_RE.fullmatch(value).group(1)
+    url = str(gateway_url or "")
+    url_forms = {url, urllib.parse.unquote(url), urllib.parse.unquote(urllib.parse.unquote(url))}
+    if any(fold(local) in fold(form) for form in url_forms if form):
+        return None
+    if registry is not None and (registry.contains(value) or registry.holds_or_is_piece(local)):
+        return None
+    return value
+
+
 def revision_field(value: Any, registry: "SecretRegistry | None" = None, gateway_url: str = "") -> "str | None":
     """A gateway-supplied setup revision as a structured field: an integer (never a bool) is its
     decimal text, and the text must pass code_field. None otherwise. The heartbeat hint and the

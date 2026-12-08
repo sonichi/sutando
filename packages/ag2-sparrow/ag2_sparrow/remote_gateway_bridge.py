@@ -2787,7 +2787,25 @@ _reenroll_state: dict = {"last_attempt_at": None, "code": None, "claimed_at": No
 # The provision API's answer to a claim for an id its owner deleted (a tombstone): final, never a retry.
 AGENT_DELETED_ERROR = "agent_deleted"
 # The owner cannot find the concierge by searching, so the relink line names its full id.
-CONCIERGE_ID = "@sutando-concierge:s.space"
+CONCIERGE_LOCALPART = "sutando-concierge"
+# Provision endpoints whose concierge is known without asking: endpoint host -> homeserver.
+KNOWN_PROVISION_HOMESERVERS = {"chat.s.space": "s.space"}
+_HOMESERVER_RE = re.compile(r"[A-Za-z0-9.\-]+(:\d+)?")
+
+
+def _concierge_id(body: dict, agent_id: str) -> str:
+    """The concierge the claim's answer names; else, only for a provision endpoint known to serve
+    this lane's homeserver, that homeserver's concierge; else "" (the line names none)."""
+    named = diagnostics.mxid_field(body.get("concierge"), URL)
+    if named:
+        return named
+    host = (urllib.parse.urlsplit(URL).hostname or "").lower()
+    server = _lane_server() or _delivery_destination.homeserver_of(agent_id)
+    name = server.rpartition(":")[0] if re.search(r":\d+$", server) else server
+    if host and _HOMESERVER_RE.fullmatch(server) and (host == name.lower() or host.endswith("." + name.lower())):
+        return f"@{CONCIERGE_LOCALPART}:{server}"
+    known = KNOWN_PROVISION_HOMESERVERS.get(host)
+    return f"@{CONCIERGE_LOCALPART}:{known}" if known else ""
 
 
 def _provision_base() -> str:
@@ -2891,9 +2909,11 @@ def _reenroll_claim() -> None:
             _reenroll_state["code"] = code
             _reenroll_state["claimed_at"] = int(time.time())
             _reenroll_state.pop("refused", None)
+            concierge = _concierge_id(body, agent_id)
+            who = f"concierge {concierge}" if concierge else "concierge"
             _log("RELINK PENDING — this agent's server-side registration was "
                  f"lost. RELINK CODE: {code} — the owner approves by DMing the "
-                 f"concierge {CONCIERGE_ID}: relink approve {code}")
+                 f"{who}: relink approve {code}")
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
