@@ -721,6 +721,17 @@ class TestAskFirst(unittest.TestCase):
                 self._run(["--apply"])
             self.assertEqual(m.get(rid).status, "cancelled")
 
+    def test_the_approval_card_lists_also_notify_and_is_unchanged_without_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._ws(td)
+            m = self._hitl(ws)
+            plain = report_feedback.register_ask(ws, "d-plain", "t", "host")
+            listed = report_feedback.register_ask(ws, "d-list", "t", "host", ["pat@example.com", "sam@example.org"])
+            self.assertNotIn("updates", m.get(plain).message)
+            msg = m.get(listed).message
+            self.assertIn("pat@example.com, sam@example.org", msg)
+            self.assertIn("future updates", msg)
+
     def test_decide_by_hand_resolves_the_card(self):
         with tempfile.TemporaryDirectory() as td:
             ws = self._ws(td)

@@ -404,14 +404,18 @@ def hitl_manager(ws: Path):
     return manager_for(ws)
 
 
-def register_ask(ws: Path, draft_id: str, title: str, device: str) -> str:
+def register_ask(ws: Path, draft_id: str, title: str, device: str, also_notify: list[str] | None = None) -> str:
     """One HumanRequirement per draft: the card the owner sees, keyed to the draft by guard."""
     _engine_modules()
     from hitl.cards import create_choice  # type: ignore
 
     # turn_on_action (the helper's default): the click reaches the core as a task, so the Stop hook runs at once
+    question = f"I hit what looks like a Sutando/AG2 Space defect: {title}. File it to the team?"
+    if also_notify:
+        question += (f" These people will also receive future updates on its ticket: "
+                     f"{', '.join(also_notify)}.")
     return create_choice(
-        f"I hit what looks like a Sutando/AG2 Space defect: {title}. File it to the team?",
+        question,
         ASK_ACTIONS, draft_id, {"draft_id": draft_id, "title": title},
         runtime=HITL_RUNTIME, title="File a bug report?",
         device={"id": f"{HITL_RUNTIME}:{draft_id}", "name": device}, manager=hitl_manager(ws),
@@ -481,7 +485,8 @@ def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool 
                     out["kept"].append(rec["id"])
                 continue
         if requirement_for_draft(manager, rec["id"]) is None:
-            out["registered"].append(register_ask(ws, rec["id"], rec["payload"]["title"], device))
+            out["registered"].append(register_ask(ws, rec["id"], rec["payload"]["title"], device,
+                                                  rec["payload"].get("also_notify")))
     for rec in list_drafts(ws, state="posting"):
         if rec["payload"].get("recovery") and requirement_for_draft(manager, rec["id"]) is None:
             register_held(ws, manager, rec["id"], rec["payload"]["title"], device)
@@ -917,7 +922,7 @@ def _main() -> None:
         # counts toward the dedupe window and the daily cap whether or not it is later filed.
         record_auto_report(ws, draft["title"])
         try:
-            req_id = register_ask(ws, draft_id, draft["title"], device)
+            req_id = register_ask(ws, draft_id, draft["title"], device, also_notify)
         except Exception as e:  # noqa: BLE001
             print(f"PARKED: draft {draft_id} kept, card not registered yet ({e}); --apply retries it.")
             sys.exit(3)
