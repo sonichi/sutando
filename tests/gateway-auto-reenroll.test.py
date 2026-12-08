@@ -97,12 +97,31 @@ class _Claim(unittest.TestCase):
         [line] = [m for m in self.logs if "RELINK PENDING" in m]
         return line
 
-    def test_relink_line_names_the_concierge_the_server_gives(self):
+    def test_relink_line_names_the_concierge_the_server_gives_on_the_lane_homeserver(self):
         # The concierge has no searchable name, so "DM the concierge" alone left owners stuck.
-        gw.URL = "https://chat.s.space/relay"
+        saved = gw.LANE_SERVER
+        self.addCleanup(setattr, gw, "LANE_SERVER", saved)
+        gw.URL = "https://chat.dev.s.space/relay"
+        gw.LANE_SERVER = lambda: "dev.s.space"
         line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234",
-                                  "concierge": "@sutando-concierge:dev.s.space"})
-        self.assertIn("concierge @sutando-concierge:dev.s.space: relink approve beef1234", line)
+                                  "concierge": "@relink-desk:dev.s.space"})
+        self.assertIn("concierge @relink-desk:dev.s.space: relink approve beef1234", line)
+
+    def test_a_concierge_on_a_foreign_server_is_ignored_for_the_fallback(self):
+        # A compromised gateway must not name another server's account as the code's recipient.
+        gw.URL = "https://chat.s.space/relay"
+        for foreign in ("@sutando-concierge:evil.example", "@sutando-concierge:dev.s.space",
+                        "@sutando-concierge:s.space:8448"):
+            with self.subTest(foreign=foreign):
+                self.logs.clear()
+                _reset()
+                line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234",
+                                          "concierge": foreign})
+                self.assertIn("concierge @sutando-concierge:s.space: relink approve beef1234", line)
+                self.assertNotIn(foreign, line)
+        gw.URL = "https://chat.example/relay"
+        self.assertEqual(gw._concierge_id({"concierge": "@sutando-concierge:chat.example"},
+                                          "@probe.agent:ag2.space"), "")
 
     def test_a_malformed_concierge_falls_back_to_the_lane_homeserver(self):
         gw.URL = "https://chat.ag2.space/relay"

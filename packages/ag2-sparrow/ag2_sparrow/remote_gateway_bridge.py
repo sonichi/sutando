@@ -2793,19 +2793,27 @@ KNOWN_PROVISION_HOMESERVERS = {"chat.s.space": "s.space"}
 _HOMESERVER_RE = re.compile(r"[A-Za-z0-9.\-]+(:\d+)?")
 
 
-def _concierge_id(body: dict, agent_id: str) -> str:
-    """The concierge the claim's answer names; else, only for a provision endpoint known to serve
-    this lane's homeserver, that homeserver's concierge; else "" (the line names none)."""
-    named = diagnostics.mxid_field(body.get("concierge"), URL)
-    if named:
-        return named
+def _concierge_home(agent_id: str) -> str:
+    """The homeserver whose concierge approves this lane: the lane's own, only when the provision
+    endpoint is that homeserver's; else the known endpoint's; else "" (none is named)."""
     host = (urllib.parse.urlsplit(URL).hostname or "").lower()
     server = _lane_server() or _delivery_destination.homeserver_of(agent_id)
     name = server.rpartition(":")[0] if re.search(r":\d+$", server) else server
     if host and _HOMESERVER_RE.fullmatch(server) and (host == name.lower() or host.endswith("." + name.lower())):
-        return f"@{CONCIERGE_LOCALPART}:{server}"
-    known = KNOWN_PROVISION_HOMESERVERS.get(host)
-    return f"@{CONCIERGE_LOCALPART}:{known}" if known else ""
+        return server
+    return KNOWN_PROVISION_HOMESERVERS.get(host, "")
+
+
+def _concierge_id(body: dict, agent_id: str) -> str:
+    """The concierge the claim's answer names when it is on this lane's homeserver (a gateway
+    cannot send the code elsewhere); else that homeserver's concierge; else ""."""
+    home = _concierge_home(agent_id)
+    if not home:
+        return ""
+    named = diagnostics.mxid_field(body.get("concierge"), URL)
+    if named and named.partition(":")[2].lower() == home.lower():
+        return named
+    return f"@{CONCIERGE_LOCALPART}:{home}"
 
 
 def _provision_base() -> str:
