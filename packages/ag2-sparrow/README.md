@@ -628,6 +628,13 @@ when Sparrow is not running and 11 when it is running but not connected. The
   connected`, and the wake carries `sparrow_not_connected` with Sparrow's error
   and tells the worker to report it to you rather than restart. A rejected
   token needs a new relay token in `REMOTE_TASK_TOKEN`, then a restart.
+  Before anything else Sparrow asks the server why it refused the key (the MCP
+  access-token mint's 401 code). A key the server retired, because a newer one
+  was issued or the sign-in that issued it was revoked, is written to the
+  status file as `"reenroll": {"pending": false, "credential": "replaced"}`
+  (or `"revoked"`) and needs a new sign-in; no re-link claim is made. Only a
+  key the server cannot place starts a re-link claim, shown as
+  `"pending": true` with its approval code.
 - Any other result (the check itself failed) logs `ag2-sparrow-hatch sparrow
   check failed` with its exit code and leaves the heartbeat as it is.
 

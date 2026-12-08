@@ -2918,6 +2918,7 @@ def _reenroll_clear(recovered: bool = False) -> None:
     _reenroll_state.update({"last_attempt_at": None, "code": None, "claimed_at": None})
     _reenroll_state.pop("refused", None)
     _reenroll_state.pop("deleted", None)
+    _reenroll_state.pop("credential", None)
     if not was_pending:
         # No claim was granted this episode — preserve its cadence, or a
         # probe-only resume lets every future episode re-claim immediately.
@@ -3688,10 +3689,14 @@ def _recover_auth(code: int) -> bool:
     # A new rejection episode invalidates any prior recovered or refused terminal.
     _reenroll_state.pop("recovered_at", None)
     _reenroll_state.pop("refused", None)
+    _reenroll_state.pop("credential", None)
     if _reload_rotated_token():
         _log("auth rejected but token file already rotated — resuming with new token")
         _reenroll_clear()
         return True
+    credential = _credential_verdict()
+    if credential:
+        return _wait_for_new_credential(code, credential)
     _reenroll_claim()
     if _reenroll_state.get("deleted"):
         return _wait_after_deletion(code)
@@ -3781,6 +3786,58 @@ def _forget_deleted_identity(agent_id: str) -> None:
         sys.exit(POLL_STALL_EXIT_CODE)
     for k in named:
         os.environ.pop(k, None)
+
+
+# The mint's 401 codes for a bearer the registry retired: the agent's record is intact and holds
+# another key, so a fresh sign-in is the remedy; a relink is only for a record that is gone.
+_RETIRED_CREDENTIAL = {"AGENT_CREDENTIAL_STALE": "replaced", "AGENT_CREDENTIAL_REVOKED": "revoked"}
+
+
+def _credential_verdict() -> "str | None":
+    """Why the server refuses this bearer, asked of the MCP access-token mint: "replaced" or
+    "revoked" when the registry retired it, None when it cannot say (a bearer it never knew, any
+    other answer, or no answer)."""
+    try:
+        _req("POST", AGENT_ACCESS_MINT_PATH, None, timeout=10, origin=True)
+        return None
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            return None
+        try:
+            code = json.loads(_http_error_body(e) or "{}").get("code")
+        except (ValueError, AttributeError):
+            return None
+        return _RETIRED_CREDENTIAL.get(code) if isinstance(code, str) else None
+    except Exception:  # noqa: BLE001 - no answer is no verdict
+        return None
+
+
+def _wait_for_new_credential(code: int, credential: str) -> bool:
+    """The server retired this key (`credential`): wait for a new one in the token file, or for this
+    one to be accepted again; no relink claim. False only where nothing could ever replace it."""
+    _reenroll_state["credential"] = {"state": credential, "at": int(time.time())}
+    _log(f"AUTH REJECTED — the server {credential} this agent's key (its s.space sign-in was "
+         "revoked or a newer key was issued). Its registration is intact, so no relink is needed: "
+         "sign the agent in to s.space again for a new relay token and save it"
+         + (f" in {TOKEN_FILE}" if TOKEN_FILE else " where this bridge reads it, then restart it"))
+    if not TOKEN_FILE and not REENROLL_ENABLED:
+        return False
+    cycle = 0
+    while True:
+        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — key {credential} on the "
+                                          "server: sign in again for a new relay token")
+        time.sleep(AUTH_RECHECK_INTERVAL)
+        if not _heartbeat_singleton():
+            sys.exit("FATAL: lost poller singleton while waiting for a new credential")
+        if _reload_rotated_token():
+            _log("rotated token detected — resuming")
+            _reenroll_clear()
+            return True
+        cycle += 1
+        if cycle % REENROLL_PROBE_EVERY == 0 and _auth_probe():
+            _log("token accepted again — resuming")
+            _reenroll_clear()
+            return True
 
 
 def _bearer_check() -> str:
@@ -6322,6 +6379,10 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
                 "deleted_at": deleted["at"],
                 "credential_retired": bool(deleted.get("retired")),
             }
+        elif _reenroll_state.get("credential"):
+            # The key was retired, not the registration: readers offer a new sign-in, never a relink.
+            c = _reenroll_state["credential"]
+            payload["reenroll"] = {"pending": False, "credential": c["state"], "credential_at": c["at"]}
         elif _reenroll_state.get("code"):
             payload["reenroll"] = {
                 "pending": True,

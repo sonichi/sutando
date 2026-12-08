@@ -972,7 +972,8 @@ class _Deleted(unittest.TestCase):
 
     def _answer(self, status, body):
         def opener(req, timeout=0):
-            self.claims.append(req.full_url)
+            if req.full_url.endswith("/connect/reenroll"):
+                self.claims.append(req.full_url)
             raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(body))
         real = gw.urllib.request.urlopen
         gw.urllib.request.urlopen = opener
@@ -1410,6 +1411,115 @@ class _Deleted(unittest.TestCase):
         self.addCleanup(gw._AUTH_HEADERS.__setitem__, "Authorization", f"Bearer {self._saved['TOKEN']}")
         self.assertEqual(gw._bearer_check(), "accepted")
         self.assertEqual(sent, [f"Bearer {self.SECRET}"])
+
+class _ReplacedKey(unittest.TestCase):
+    """A 401 for a key the server replaced (a newer one issued, or the sign-in that issued it
+    revoked) is not a lost registration: no relink claim, and the owner is told to sign in again."""
+
+    def setUp(self):
+        names = ("URL", "TOKEN", "TOKEN_FILE", "REENROLL_ENABLED", "AUTH_RECHECK_INTERVAL",
+                 "REENROLL_PROBE_EVERY", "GATEWAY_STATUS_FILE", "_log", "_heartbeat_singleton",
+                 "_auth_probe", "_reload_rotated_token")
+        self._saved = {n: getattr(gw, n) for n in names}
+        self._env = gw.os.environ.get("AGENT_MXID")
+        gw.os.environ["AGENT_MXID"] = "@probe.agent:ag2.space"
+        self.dir = Path(tempfile.mkdtemp())
+        gw.URL = "https://chat.example/relay"
+        gw.TOKEN = "ab" * 24
+        gw.TOKEN_FILE = str(self.dir / ".env")
+        gw.REENROLL_ENABLED = True
+        gw.AUTH_RECHECK_INTERVAL = 0
+        gw.REENROLL_PROBE_EVERY = 1
+        gw.GATEWAY_STATUS_FILE = self.dir / "gateway-status.json"
+        self.logs = []
+        gw._log = lambda m: self.logs.append(str(m))
+        gw._heartbeat_singleton = lambda: True
+        gw._auth_probe = lambda: False
+        self.calls = []
+        self.blocks = []
+        rotations = iter([False, False, False, True])
+
+        def reload():
+            if gw.GATEWAY_STATUS_FILE.exists():
+                self.blocks.append(json.loads(gw.GATEWAY_STATUS_FILE.read_text()).get("reenroll"))
+            return next(rotations)
+        gw._reload_rotated_token = reload
+        _reset()
+
+    def tearDown(self):
+        for n, v in self._saved.items():
+            setattr(gw, n, v)
+        if self._env is None:
+            gw.os.environ.pop("AGENT_MXID", None)
+        else:
+            gw.os.environ["AGENT_MXID"] = self._env
+        _reset()
+
+    def _serve(self, mint):
+        """The mint answers `mint` (an exception or a body); a relink claim parks a code."""
+        def opener(req, timeout=0):
+            self.calls.append(req.full_url)
+            if req.full_url.endswith(gw.AGENT_ACCESS_MINT_PATH):
+                if isinstance(mint, Exception):
+                    raise mint
+                resp = io.BytesIO(json.dumps(mint).encode())
+            else:
+                resp = io.BytesIO(json.dumps({"pending": True, "approval_code": "c0de1234"}).encode())
+            resp.status = 202
+            resp.__enter__ = lambda *a: resp
+            resp.__exit__ = lambda *a: False
+            return resp
+        real = gw.urllib.request.urlopen
+        gw.urllib.request.urlopen = opener
+        self.addCleanup(setattr, gw.urllib.request, "urlopen", real)
+
+    def _refused(self, code):
+        return urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(json.dumps({"code": code}).encode()))
+
+    def _claims(self):
+        return [u for u in self.calls if u.endswith("/connect/reenroll")]
+
+    def _assert_no_relink(self, credential):
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [], "claimed a relink for a key the server replaced")
+        self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+        self.assertTrue([m for m in self.logs if "sign the agent in to s.space again" in m], self.logs)
+        waiting = [b for b in self.blocks if b]
+        self.assertTrue(waiting, "no reenroll block published while waiting")
+        self.assertEqual({k: waiting[-1].get(k) for k in ("pending", "credential")},
+                         {"pending": False, "credential": credential})
+        self.assertNotIn("approval_code", waiting[-1])
+
+    def test_a_rotated_key_asks_for_a_new_sign_in_not_a_relink(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self._assert_no_relink("replaced")
+
+    def test_a_revoked_key_asks_for_a_new_sign_in_not_a_relink(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_REVOKED"))
+        self._assert_no_relink("revoked")
+
+    def test_an_unknown_key_still_claims_a_relink(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_UNKNOWN"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._claims()), 1)
+        self.assertEqual(gw._reenroll_state.get("credential"), None)
+
+    def test_an_unreachable_mint_still_claims_a_relink(self):
+        for mint in (OSError("down"), urllib.error.HTTPError("u", 502, "x", {}, io.BytesIO(b"")),
+                     urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(
+                         b'{"code":"AGENT_CREDENTIAL_STALE"}'))):
+            self.calls.clear()
+            _reset()
+            self.setUp()
+            self._serve(mint)
+            self.assertTrue(gw._recover_auth(401))
+            self.assertEqual(len(self._claims()), 1, mint)
+
+    def test_a_new_episode_asks_the_server_again(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(gw._reenroll_state.get("credential"), None, "a rotation ends the episode")
+
 
 if __name__ == "__main__":
     import urllib.request  # noqa: F401 — used via gw.urllib in fixtures
