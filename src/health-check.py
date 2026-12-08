@@ -61,7 +61,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 # breaks that substring check — which guards 27 other call sites, so the import
 # bends here rather than the guard.
 from git_binary import git_argv  # noqa: E402
-from sutando_platform import screen_capture_permission  # noqa: E402
 from git_binary import GitUnavailable  # noqa: E402
 from git_binary import developer_tools_installed  # noqa: E402
 from channel_token import token_from_vault  # noqa: E402
@@ -76,6 +75,7 @@ from sutando_platform import (  # noqa: E402
     probe_pids,
     process_executable as _platform_process_executable,
     process_snapshot as _platform_process_snapshot,
+    screen_capture_permission,
 )
 from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
