@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from local_task_protocol import canonical_access_tier  # noqa: E402
-from task_envelope import attested_task_headers  # noqa: E402
+from task_envelope import attested_task_headers, verify_text  # noqa: E402
 
 # The channels a person types or speaks into. Machine writers (cron, health-check, the runtime API,
 # connectors, workstream grouping) use other sources and keep the turn-end path.
@@ -54,6 +54,9 @@ def is_human_owner(text: str, workspace: Path) -> bool:
 def is_owner_schedule_run(text: str, workspace: Path) -> bool:
     """Owner tier, an s.space `schedule.fired` run, and an account that is a person or this agent itself,
     from headers a body cannot forge."""
+    # Only a file the bridge signed: task-last headers above `task:` are otherwise anyone's text.
+    if verify_text(text, workspace).get("verdict") != "verified":
+        return False
     headers = attested_task_headers(text, workspace).headers
     if canonical_access_tier(headers.get("access_tier")) != "owner":
         return False

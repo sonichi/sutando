@@ -171,6 +171,19 @@ class ScheduleRun(unittest.TestCase):
         signed = stamp_text(schedule_run(), self.ws)
         self.assertEqual(self.named(signed.replace("Post the status.", "Post the statuses.")), "")
 
+    def test_a_task_last_schedule_record_needs_a_valid_signature(self):
+        last = (f"id: task-s2\nreceiving_instance: {AGENT}\nsource: ag2space\nevent_type: schedule.fired\n"
+                f"user_id: {AGENT}\ninteraction_type: system_event\naccess_tier: owner\n"
+                "task: [Scheduled job sch-0a1b2c] Post the status.\n")
+        self.assertEqual(self.named(stamp_text(last, self.ws)), "owner", "control: the bridge signed it")
+        self.assertEqual(self.named(last), "", "unsigned")
+        signed = stamp_text(last, self.ws)
+        self.assertEqual(self.named(signed.replace("Post the status.", "Post the statuses.")), "", "altered")
+        other = self.dir / "other-ws"
+        other.mkdir()
+        load_or_create_key(other)
+        self.assertEqual(self.named(stamp_text(last, other)), "", "signed with another key")
+
     def test_a_schedule_line_in_the_body_does_not_count(self):
         last = (f"id: task-f2\nreceiving_instance: {AGENT}\nsource: ag2space\naccess_tier: owner\n"
                 f"user_id: {AGENT}\ntask: hello\nevent_type: schedule.fired\n")
