@@ -250,6 +250,12 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
 
 3. **Check system health.** Run `python3 src/health-check.py`. If issues found, fix what you can (`--fix` flag), note what you can't.
 
+   **A `voice-*` line is about Gemini Live voice only.** It is never a reason to change the core's
+   or the desktop's provider, account, runtime or model settings. A close with 1007 "User location
+   is not supported" is Google refusing the network's region: report it; nothing on this machine
+   fixes it, and voice reconnects once the network reaches a supported region. A Codex failure in
+   `sandbox-delegation` goes to the owner too: provider and model settings are theirs to change.
+
    **⚠ A WARN IS A POINTER INTO THE RECORD, NOT NEW INFORMATION. Grep the PQ before investigating one.** Health-check warns are chronic by construction: they re-fire every pass until an owner decision lands, so the ones that survive are precisely the ones already investigated and parked. The warn text looks new every time and carries no memory of having been read — that mismatch is the whole trap.
 
    **Grep the SUBJECT, not the probe name.** A warn is named for its *detector*
