@@ -21,10 +21,11 @@ python3 skills/report-feedback/report-feedback.py \
   [--body "<what happened, steps to reproduce, what was expected>"] \
   [--kind bug|feature|other] \
   [--severity low|medium|high|critical] \
-  [--no-logs] [--auto]
+  [--no-logs] [--auto] [--also-notify "a@x.com,b@y.com"]
 ```
 
 - Ask the user for a short **title** and a **description** if they're not already clear from the conversation. Infer `kind` (default `bug`) and `severity` (default `medium`) from context.
+- `--also-notify`: only emails the owner gave you, for people they want told about the report (up to 10). They become followers of the report's helpdesk ticket and get its updates, including the resolution. Not with `--auto`.
 - **Announce the log attachment before sending, then honor an opt-out.** Recent diagnostic logs are attached by default. Since there's no visible checkbox on voice/chat (unlike the desktop form), *say so first* — e.g. "I'll attach recent diagnostic logs to help debug, unless you'd rather I didn't." If the user declines, pass `--no-logs`. This makes it an informed opt-out rather than a silent default (especially important on voice, where the user can't see what's being sent). Log excerpts are redaction-scrubbed (Bearer tokens, `token=`/`api_key=`/`secret=` values, common key formats, and the home-dir username are masked) as a backstop, but announcing is still required.
 
 ## Ask first (`--ask`, or `askFirst` in the owner's prefs)

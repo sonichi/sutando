@@ -656,6 +656,25 @@ def logs_excerpt(ws: Path):
         return None, []
 
 
+ALSO_NOTIFY_MAX = 10
+_EMAIL_RE = re.compile(r"^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$")
+
+
+def parse_also_notify(raw: str) -> list[str]:
+    """Emails to follow the report's helpdesk ticket: split on commas, spaces or semicolons,
+    lowercased, deduplicated. ValueError names the position, never the value."""
+    out: list[str] = []
+    for i, part in enumerate(p for p in re.split(r"[\s,;]+", raw or "") if p):
+        email = part.strip().lower()
+        if not _EMAIL_RE.match(email):
+            raise ValueError(f"--also-notify entry {i + 1} is not an email address")
+        if email not in out:
+            out.append(email)
+    if len(out) > ALSO_NOTIFY_MAX:
+        raise ValueError(f"--also-notify takes at most {ALSO_NOTIFY_MAX} addresses")
+    return out
+
+
 def reference_id(resp) -> str | None:
     """The report's id from the feedback API's `{"ok": true, "id": ...}` answer, or None:
     a 2xx whose body is unreadable or names no id is still a filed report."""
@@ -777,6 +796,8 @@ def decide(ws: Path, prefs: dict, draft_id: str, choice: str, *, owner_approved:
     else:
         ctx["logs_opted_out"] = True
     payload = {"kind": d["kind"], "severity": d["severity"], "title": d["title"], "body": body_with_versions(body, ctx["versions"]), "context": ctx}
+    if d.get("also_notify"):
+        payload["alsoNotify"] = list(d["also_notify"])
     mark_posting(ws, draft_id)
     receipt: dict = {}
     try:
@@ -806,6 +827,9 @@ def _main() -> None:
     ap.add_argument("--kind", choices=["bug", "feature", "other"], default="bug")
     ap.add_argument("--severity", choices=["low", "medium", "high", "critical"], default="medium")
     ap.add_argument("--no-logs", action="store_true", help="Omit the diagnostic log excerpt.")
+    ap.add_argument("--also-notify", default="",
+                    help="Emails (comma separated, up to 10) of people the owner wants told about "
+                    "the report; they follow its helpdesk ticket. Never with --auto.")
     ap.add_argument(
         "--auto",
         action="store_true",
@@ -860,6 +884,12 @@ def _main() -> None:
     if not a.title.strip():
         print("ERROR: --title is required (a short one-line summary).")
         sys.exit(1)
+    try:
+        also_notify = parse_also_notify(a.also_notify)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if also_notify and a.auto:
+        ap.error("--also-notify is for a report the owner asked for, not an automatic one")
     if a.auto or a.ask:
         if not prefs["autoReport"]:
             print("SKIPPED: automatic bug reports are disabled (Settings → Bug reports).")
@@ -880,6 +910,8 @@ def _main() -> None:
     if a.ask or (a.auto and prefs["askFirst"]):
         draft = {"kind": a.kind, "severity": a.severity, "title": a.title.strip(),
                  "body": a.body.strip() or a.title.strip(), "auto": bool(a.auto), "no_logs": bool(a.no_logs)}
+        if also_notify:
+            draft["also_notify"] = also_notify
         draft_id = write_draft(ws, draft)
         # The ask is the throttled event: a card is the more intrusive channel, so it
         # counts toward the dedupe window and the daily cap whether or not it is later filed.
@@ -931,6 +963,8 @@ def _main() -> None:
         "body": body_with_versions(a.body.strip() or a.title.strip(), ctx["versions"]),
         "context": ctx,
     }
+    if also_notify:
+        payload["alsoNotify"] = also_notify
     receipt: dict = {}
     try:
         status = post_feedback(f"{base.rstrip('/')}/api/feedback", payload, token, receipt=receipt)

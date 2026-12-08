@@ -1154,6 +1154,51 @@ class TestMain(unittest.TestCase):
                 self._run(["--decide", did, "file"])
         self.assertIn(f"from draft {did}. Reference: 0b9c7e1a-feedback.", out.getvalue())
 
+    def test_also_notify_is_sent_normalized_and_deduplicated(self):
+        posted = []
+
+        def _capture(req, timeout=None):
+            posted.append(json.loads(req.data.decode()))
+            return _FakeRespWithId()
+        with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
+                mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self._run(["--title", "hello", "--no-logs", "--also-notify", " Pat@Example.com, pat@example.com sam@example.org"])
+            self._run(["--title", "plain", "--no-logs"])
+        self.assertEqual(posted[0]["alsoNotify"], ["pat@example.com", "sam@example.org"])
+        self.assertNotIn("alsoNotify", posted[1])
+
+    def test_also_notify_refuses_a_bad_address_too_many_or_an_automatic_report_without_echoing(self):
+        err = io.StringIO()
+        for argv in (["--also-notify", "pat@example.com,secret-value"],
+                     ["--also-notify", ",".join(f"p{i}@example.com" for i in range(11))],
+                     ["--auto", "--also-notify", "pat@example.com"]):
+            with mock.patch.object(report_feedback, "post_feedback") as post, \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                self._run(["--title", "hello", *argv])
+            self.assertEqual(cm.exception.code, 2)
+            post.assert_not_called()
+        self.assertIn("entry 2 is not an email address", err.getvalue())
+        self.assertNotIn("secret-value", err.getvalue())
+
+    def test_a_parked_draft_keeps_also_notify_for_its_filing(self):
+        posted = []
+
+        def _capture(req, timeout=None):
+            posted.append(json.loads(req.data.decode()))
+            return _FakeRespWithId()
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "state").mkdir()
+            did = report_feedback.write_draft(ws, {"kind": "bug", "severity": "low", "title": "t", "body": "b",
+                                                   "also_notify": ["pat@example.com"]})
+            with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
+                    mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
+                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self._run(["--decide", did, "file"])
+        self.assertEqual(posted[0]["alsoNotify"], ["pat@example.com"])
+
     def test_blank_title_exits_1(self):
         with self.assertRaises(SystemExit) as cm:
             self._run(["--title", "   "])
