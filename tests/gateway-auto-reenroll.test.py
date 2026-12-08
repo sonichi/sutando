@@ -223,8 +223,10 @@ class _Claim(unittest.TestCase):
         self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:chat.s.space", url, ("s.space",)))
         self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:s.space:8448",
                                                  "https://chat.s.space:8448/relay", ("s.space",)))
-        self.assertIsNone(diagnostics.mxid_field("@a:127.0.0.1", "https://127.0.0.1/relay", ("127.0.0.1",)))
-        self.assertIsNone(diagnostics.mxid_field("@a:localhost", "https://localhost/relay", ("localhost",)))
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:127.0.0.1", "https://127.0.0.1/relay",
+                                                 ("127.0.0.1",)))
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:localhost", "https://localhost/relay",
+                                                 ("localhost",)))
         self.assertEqual(diagnostics.mxid_field("@sutando-concierge:s.space:8448", "https://chat.s.space:8448/relay",
                                                 ("s.space:8448",)), "@sutando-concierge:s.space:8448")
         # The localpart never gets the exception.
