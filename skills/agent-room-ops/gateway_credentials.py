@@ -409,8 +409,8 @@ def mxid_field(value: Any, registry: "SecretRegistry | None" = None, gateway_url
     """A gateway-supplied Matrix user id shown as a structured field (the concierge to DM).
     The one exception to code_field: a server part that is exactly one of `trusted_servers` (a
     caller's verified endpoint map) and a public hostname may occur in the gateway URL. Any
-    other server part, and every localpart, must pass code_field's URL check; the whole id holds
-    no registered secret."""
+    other server part, and every localpart, must pass code_field's URL and secret-piece checks;
+    the whole id holds no registered secret."""
     m = _MXID_RE.fullmatch(value) if isinstance(value, str) and len(value) <= 255 else None
     if not m:
         return None
@@ -422,7 +422,8 @@ def mxid_field(value: Any, registry: "SecretRegistry | None" = None, gateway_url
     for part in (local,) if trusted else (local, server):
         if any(fold(part) in fold(form) for form in url_forms if form):
             return None
-    if registry is not None and (registry.contains(value) or registry.holds_or_is_piece(local)):
+    if registry is not None and (registry.contains(value)
+                                 or any(registry.holds_or_is_piece(p) for p in ((local,) if trusted else (local, server)))):
         return None
     return value
 

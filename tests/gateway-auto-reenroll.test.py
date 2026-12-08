@@ -190,6 +190,19 @@ class _Claim(unittest.TestCase):
         self.assertEqual(block["approval_code"], "beef1234")
         self.assertNotIn("concierge_mxid", block)
 
+    def test_a_server_part_that_is_a_piece_of_a_registered_secret_is_refused(self):
+        from ag2_sparrow import diagnostics
+        url = "https://chat.s.space/relay"
+        secret = "tok-zq7xk9p2.example-s.space-tail"
+        diagnostics.REGISTRY.register(secret)
+        self.addCleanup(diagnostics.REGISTRY._secrets.pop, secret, None)
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:zq7xk9p2.example", url))
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:zq7xk9p2.example", url, ("s.space",)))
+        # The trusted exempt host still passes, though it too is a piece of that secret.
+        self.assertEqual(diagnostics.mxid_field("@sutando-concierge:s.space", url, ("s.space",)),
+                         "@sutando-concierge:s.space")
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:s.space", url))
+
     def test_a_capitalised_registry_entry_still_pins_the_concierge(self):
         self._lane("https://chat.s.space/relay", "s.space")
         from ag2_sparrow import dotspace
