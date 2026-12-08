@@ -7,8 +7,8 @@
 `status` prints the limit, what is in use and the headroom. `run` starts CMD in its own
 process group and stops that group when the container's working set (memory.current minus
 inactive file cache, the figure the kubelet evicts on) reaches F of memory.max; it then
-prints one `memory-guard: stopped ...` line on stderr and exits 3. With no limit (a Mac,
-an unlimited cgroup) `run` only runs CMD and returns its exit status.
+prints one `memory-guard: stopped ...` line on stderr and exits 3. With no cgroup v2 limit
+found (a Mac, cgroup v1, an unlimited cgroup) `run` only runs CMD and returns its exit status.
 """
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def snapshot(cg: Path) -> dict:
 def status_line(snap: dict) -> str:
     limit, used = snap["limit_bytes"], snap["working_set_bytes"]
     if limit is None:
-        return "memory-guard: no container memory limit here; nothing to guard."
+        return "memory-guard: found no cgroup v2 memory limit (memory.max) here; nothing to guard."
     if used is None:
         return f"memory-guard: limit {limit // MIB} MiB; current use unreadable."
     line = (f"memory-guard: limit {limit // MIB} MiB, in use {used // MIB} MiB "
@@ -111,7 +111,7 @@ def _group_alive(proc: subprocess.Popen) -> bool:
     proc.poll()  # reap the leader, or its zombie keeps the group alive
     try:
         os.killpg(proc.pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS: EPERM when only a zombie is left
         return False
     return True
 
@@ -120,13 +120,13 @@ def _stop_group(proc: subprocess.Popen, grace_s: float, first: int = signal.SIGT
     """Signal the whole group, then SIGKILL whatever in it outlives the grace."""
     try:
         os.killpg(proc.pid, first)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         proc.wait()
         return
     deadline = time.monotonic() + grace_s
     while _group_alive(proc):
         if time.monotonic() >= deadline:
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             break
         time.sleep(0.05)
@@ -145,7 +145,12 @@ class _Cancelled(Exception):
 def run(cmd: "list[str]", cg: Path, max_fraction: float, interval_s: float = 0.25,
         grace_s: float = 5.0) -> int:
     limit = limit_bytes(cg)
-    proc = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        proc = subprocess.Popen(cmd, start_new_session=True)
+    except OSError as exc:
+        print(f"memory-guard: cannot run {os.path.basename(cmd[0])}: {exc.strerror}",
+              file=sys.stderr, flush=True)
+        return 127 if isinstance(exc, FileNotFoundError) else 126
     cancelled: "list[int]" = []
 
     def forward(signum, _frame):
@@ -177,12 +182,21 @@ def _describe(cmd: "list[str]") -> str:
 def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_fraction: float,
            interval_s: float, grace_s: float) -> int:
     threshold = int(limit * max_fraction)
+    warned = False
     while True:
-        try:
-            return _exit_status(proc.wait(timeout=interval_s))
-        except subprocess.TimeoutExpired:
-            pass
+        if proc.returncode is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=interval_s)
+        else:
+            time.sleep(interval_s)
+        # Workers left behind by an exited leader are still guarded until the group is empty.
+        if proc.returncode is not None and not _group_alive(proc):
+            return _exit_status(proc.returncode)
         used = working_set(cg)
+        if used is None and not warned:
+            warned = True
+            print(f"memory-guard: cannot read memory.current; {_describe(cmd)} is running "
+                  f"unguarded until it can be read.", file=sys.stderr, flush=True)
         if used is not None and used >= threshold:
             _stop_group(proc, grace_s)
             print(f"memory-guard: stopped {_describe(cmd)}: container memory "

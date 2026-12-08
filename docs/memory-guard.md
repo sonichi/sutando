@@ -45,7 +45,11 @@ memory-guard: stopped npm (1 argument): container memory 2611 MiB reached 85% of
 Otherwise `run` returns the command's own exit status, or 128 plus the signal number when a
 signal killed it, as a shell reports it. SIGTERM, SIGINT or SIGHUP sent to the guard is passed
 to the group the same way (SIGKILL after 5 s) and the guard exits 128 plus the signal number,
-with or without a limit, so a cancelled run leaves no orphans.
+with or without a limit, so a cancelled run leaves no orphans. Under a limit, workers that
+outlive the command's own process stay guarded: `run` returns only once the whole group has
+exited. If `memory.current` cannot be read during a run, the guard says so once on stderr and
+keeps running the command unguarded until it can. A command that cannot start exits 127 (not
+found) or 126 (not executable), with one stderr line.
 
 ## Threshold
 
@@ -56,8 +60,10 @@ for the whole container, not the command alone, so the session's own use counts 
 
 ## Where there is no limit
 
-On a Mac, or a cgroup whose `memory.max` is `max`, `status` says there is no limit and `run`
-only runs the command and returns its status. Wrapping a command is safe on every host.
+The guard reads cgroup v2 only. On a Mac, under cgroup v1, in a cgroup namespace that hides
+the container's own cgroup, or where `memory.max` is `max`, `status` says it found no cgroup v2
+memory limit and `run` only runs the command and returns its status. Wrapping a command is
+safe on every host, but it guards nothing there.
 
 ## Limits of the guard
 
@@ -65,5 +71,10 @@ only runs the command and returns its status. Wrapping a command is safe on ever
   than that can still reach the limit.
 - Several guarded runs at once share one limit, and each one stops only its own command.
   Start heavy runs one at a time.
+- A process that leaves the command's process group (for example with `setsid`) is outside
+  the guard and is not stopped.
+- Between SIGTERM and SIGKILL (5 s) a process that ignores SIGTERM can keep allocating.
+- Exit 3 is also what a command's own `exit 3` returns; the `memory-guard: stopped` line on
+  stderr is what tells them apart.
 - It cannot read why an earlier container restarted. The platform's record of the last
   termination (for example `OOMKilled`) is outside the container.

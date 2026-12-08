@@ -99,7 +99,7 @@ class ReadTests(unittest.TestCase):
         self.assertIn("restarts the whole container", line)
         line = mg.status_line(mg.snapshot(fake_cgroup(self.tmp, oom_group="0")))
         self.assertNotIn("whole container", line)
-        self.assertIn("no container memory limit",
+        self.assertIn("found no cgroup v2 memory limit",
                       mg.status_line(mg.snapshot(fake_cgroup(self.tmp, limit="max"))))
 
     def test_unreadable_figures_read_as_unknown(self):
@@ -247,6 +247,75 @@ class RunTests(unittest.TestCase):
         guard.send_signal(signal.SIGTERM)
         self.assertEqual(guard.wait(timeout=15), 128 + signal.SIGTERM)
         self.assertTrue(wait_gone(worker), "SIGTERM to the guard left the command running")
+
+
+    def test_cancelling_a_plain_command_exits_128_plus_the_signal(self):
+        # A TERM-honouring command leaves only a zombie leader, which macOS reports as EPERM.
+        cg = fake_cgroup(self.tmp, limit="max")
+        for attempt in range(5):
+            with self.subTest(attempt=attempt):
+                guard = subprocess.Popen([sys.executable, str(SCRIPT), "--cgroup-dir", str(cg),
+                                          "run", "--grace", "1", "--", "sleep", "20"],
+                                         stderr=subprocess.PIPE, text=True)
+                time.sleep(0.6)
+                guard.send_signal(signal.SIGTERM)
+                _, err = guard.communicate(timeout=15)
+                self.assertEqual((guard.returncode, err), (128 + signal.SIGTERM, ""))
+
+    def test_cancelling_in_process_stops_a_plain_command(self):
+        cg = fake_cgroup(self.tmp, limit="max")
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        self.assertEqual(self.run_guard(cg, "sleep", "20"), (128 + signal.SIGTERM, ""))
+
+    def test_a_plain_command_over_the_threshold_is_stopped(self):
+        cg = fake_cgroup(self.tmp, current=str(3 * GIB))
+        code, err = self.run_guard(cg, "sleep", "20")
+        self.assertEqual(code, mg.STOPPED_EXIT)
+        self.assertIn("memory-guard: stopped sleep (1 argument):", err)
+
+    def test_workers_left_by_an_exited_leader_stay_guarded(self):
+        cg = fake_cgroup(self.tmp)
+        pidfile = self.tmp / "worker.pid"
+        script = f"sleep 60 & echo $! > {pidfile}; exit 0"
+
+        def climb():
+            wait_for(pidfile)
+            time.sleep(0.3)  # the leader has exited by now; only the worker is left
+            (cg / "memory.current").write_text(f"{int(2.9 * GIB)}\n")
+
+        t = threading.Thread(target=climb)
+        t.start()
+        code, err = self.run_guard(cg, "sh", "-c", script)
+        t.join()
+        self.assertEqual(code, mg.STOPPED_EXIT)
+        self.assertIn("memory-guard: stopped sh", err)
+        self.assertTrue(wait_gone(int(pidfile.read_text().strip())), "the worker was left unguarded")
+
+    def test_the_leader_status_returns_once_its_workers_finish(self):
+        cg = fake_cgroup(self.tmp)
+        started = time.monotonic()
+        code, err = self.run_guard(cg, "sh", "-c", "sleep 0.6 & exit 4")
+        self.assertEqual((code, err), (4, ""))
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+
+    def test_an_unreadable_memory_current_is_reported_once(self):
+        cg = fake_cgroup(self.tmp)
+        (cg / "memory.current").unlink()
+        code, err = self.run_guard(cg, "sh", "-c", "sleep 0.3", "secret-arg")
+        self.assertEqual(code, 0)
+        self.assertEqual(err.count("cannot read memory.current"), 1)
+        self.assertIn("sh (3 arguments) is running unguarded", err)
+        self.assertNotIn("secret-arg", err)
+
+    def test_a_command_that_cannot_start_exits_127_or_126(self):
+        cg = fake_cgroup(self.tmp)
+        code, err = self.run_guard(cg, str(self.tmp / "no-such-tool"), "--token=SECRET")
+        self.assertEqual(code, 127)
+        self.assertIn("memory-guard: cannot run no-such-tool:", err)
+        self.assertNotIn("SECRET", err)
+        script = self.tmp / "not-executable.sh"
+        script.write_text("echo hi\n")
+        self.assertEqual(self.run_guard(cg, str(script))[0], 126)
 
 
 class ConfigTests(unittest.TestCase):
