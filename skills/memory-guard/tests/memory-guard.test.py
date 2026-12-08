@@ -174,10 +174,22 @@ class RunTests(unittest.TestCase):
         t.join()
         self.assertEqual(code, mg.STOPPED_EXIT)
         self.assertLess(time.monotonic() - started, 15)
-        self.assertIn("memory-guard: stopped sh -c", err)
+        self.assertIn("memory-guard: stopped sh (2 arguments):", err)
+        self.assertNotIn("sleep", err)
         self.assertIn("reached 85% of the 3072 MiB limit", err)
         self.assertTrue(wait_gone(int(pidfile.read_text().strip())),
                         "the guard left the command's background child running")
+
+    def test_the_stop_line_never_prints_the_command_arguments(self):
+        cg = fake_cgroup(self.tmp, current=str(3 * GIB))
+        secret = "--token=sk-live-SECRET123"
+        url = "https://example.test/x?X-Amz-Signature=SIGNED456"
+        code, err = self.run_guard(cg, sys.executable, "-c", "import time; time.sleep(60)", secret, url)
+        self.assertEqual(code, mg.STOPPED_EXIT)
+        self.assertIn(f"stopped {Path(sys.executable).name} (4 arguments):", err)
+        for leaked in ("SECRET123", "SIGNED456", "time.sleep", "Signature"):
+            self.assertNotIn(leaked, err)
+        self.assertEqual(mg._describe(["/usr/bin/make"]), "make (0 arguments)")
 
     def test_a_command_that_ignores_sigterm_is_killed_after_the_grace(self):
         cg = fake_cgroup(self.tmp, current=str(3 * GIB))

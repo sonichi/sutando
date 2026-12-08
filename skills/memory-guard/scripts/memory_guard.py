@@ -168,6 +168,12 @@ def run(cmd: "list[str]", cg: Path, max_fraction: float, interval_s: float = 0.2
             signal.signal(sig, handler)
 
 
+def _describe(cmd: "list[str]") -> str:
+    """The program and how many arguments it had; arguments can carry secrets, so never them."""
+    n = len(cmd) - 1
+    return f"{os.path.basename(cmd[0])} ({n} argument{'' if n == 1 else 's'})"
+
+
 def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_fraction: float,
            interval_s: float, grace_s: float) -> int:
     threshold = int(limit * max_fraction)
@@ -179,7 +185,7 @@ def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_f
         used = working_set(cg)
         if used is not None and used >= threshold:
             _stop_group(proc, grace_s)
-            print(f"memory-guard: stopped {' '.join(cmd)[:200]}: container memory "
+            print(f"memory-guard: stopped {_describe(cmd)}: container memory "
                   f"{used // MIB} MiB reached {int(max_fraction * 100)}% of the "
                   f"{limit // MIB} MiB limit. Run less at once (fewer workers, one suite "
                   f"at a time) or leave this suite to CI.", file=sys.stderr, flush=True)

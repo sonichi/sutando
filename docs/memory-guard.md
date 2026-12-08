@@ -35,10 +35,11 @@ every 0.25 s. The working set is `memory.current` minus `inactive_file` from `me
 reclaimable file cache does not count, the same figure the kubelet uses for eviction. When
 it reaches the threshold, the guard sends the group SIGTERM, then SIGKILL to anything in the
 group still alive after 5 s (a worker that outlives its launcher included), prints one line
-on stderr and exits 3:
+on stderr and exits 3. The line names only the program and how many arguments it had, never
+the arguments, which can carry a token or a signed URL:
 
 ```
-memory-guard: stopped npm test: container memory 2611 MiB reached 85% of the 3072 MiB limit. ...
+memory-guard: stopped npm (1 argument): container memory 2611 MiB reached 85% of the 3072 MiB limit. ...
 ```
 
 Otherwise `run` returns the command's own exit status, or 128 plus the signal number when a
