@@ -359,6 +359,9 @@ preflight() {
   if [ "$permcheck_ok" -eq 0 ]; then
     log "  ⚠ Screen Recording not granted (System Settings → Privacy → Screen Recording → grant the app running this terminal, then quit + relaunch it)"
     perms_warn=1
+  elif [ "$screen_perm" != "granted" ]; then
+    log "  ⚠ Screen Recording UNKNOWN — could not check"
+    perms_warn=1
   fi
   # $REPO is overridable (tests point it at a scratch dir), so fall back to
   # alongside this script — an unguarded source under `set -e` aborts the run.
