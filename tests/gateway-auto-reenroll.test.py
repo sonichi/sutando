@@ -1420,8 +1420,9 @@ class _ReplacedKey(unittest.TestCase):
         names = ("URL", "TOKEN", "TOKEN_FILE", "REENROLL_ENABLED", "AUTH_RECHECK_INTERVAL",
                  "REENROLL_PROBE_EVERY", "GATEWAY_STATUS_FILE", "_log", "_heartbeat_singleton",
                  "_auth_probe", "_reload_rotated_token")
-        self._saved = {n: getattr(gw, n) for n in names}
-        self._env = gw.os.environ.get("AGENT_MXID")
+        if not hasattr(self, "_saved"):  # a test that calls setUp again must not save its own patches
+            self._saved = {n: getattr(gw, n) for n in names}
+            self._env = gw.os.environ.get("AGENT_MXID")
         gw.os.environ["AGENT_MXID"] = "@probe.agent:ag2.space"
         self.dir = Path(tempfile.mkdtemp())
         gw.URL = "https://chat.example/relay"
@@ -1519,6 +1520,39 @@ class _ReplacedKey(unittest.TestCase):
         self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
         self.assertTrue(gw._recover_auth(401))
         self.assertEqual(gw._reenroll_state.get("credential"), None, "a rotation ends the episode")
+
+    def test_an_unreadable_401_still_claims_a_relink(self):
+        for body in (b"not json", b"[]", b'{"code": 7}'):
+            self.calls.clear()
+            _reset()
+            self.setUp()
+            self._serve(urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(body)))
+            self.assertTrue(gw._recover_auth(401))
+            self.assertEqual(len(self._claims()), 1, body)
+
+    def test_a_key_accepted_again_resumes_without_a_new_one(self):
+        gw._reload_rotated_token = lambda: False
+        gw._auth_probe = lambda: True
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertTrue([m for m in self.logs if "accepted again" in m], self.logs)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(gw._reenroll_state.get("credential"), None)
+
+    def test_nowhere_for_a_new_key_keeps_the_fatal_exit(self):
+        gw.TOKEN_FILE = ""
+        gw.REENROLL_ENABLED = False
+        self._serve(self._refused("AGENT_CREDENTIAL_REVOKED"))
+        self.assertFalse(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertTrue([m for m in self.logs if "then restart it" in m], self.logs)
+
+    def test_a_lost_singleton_stops_the_wait(self):
+        gw._heartbeat_singleton = lambda: False
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        self.assertEqual(self._claims(), [])
 
 
 if __name__ == "__main__":
