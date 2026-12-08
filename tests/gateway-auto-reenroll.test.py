@@ -179,6 +179,26 @@ class _Claim(unittest.TestCase):
         gw._reenroll_clear()
         self.assertNotIn("concierge_mxid", gw._reenroll_state)
 
+    def test_the_pending_status_has_no_concierge_mxid_when_none_is_named(self):
+        saved = gw.GATEWAY_STATUS_FILE
+        self.addCleanup(setattr, gw, "GATEWAY_STATUS_FILE", saved)
+        gw.GATEWAY_STATUS_FILE = Path(tempfile.mkdtemp()) / "gateway-status.json"
+        line = self._relink_line(self._claim(concierge_mxid="@sutando-concierge:chat.example"))
+        self.assertNotIn("@sutando-concierge", line)
+        gw._emit_gateway_status(False, error="auth rejected")
+        block = json.loads(gw.GATEWAY_STATUS_FILE.read_text())["reenroll"]
+        self.assertEqual(block["approval_code"], "beef1234")
+        self.assertNotIn("concierge_mxid", block)
+
+    def test_a_capitalised_registry_entry_still_pins_the_concierge(self):
+        self._lane("https://chat.s.space/relay", "s.space")
+        from ag2_sparrow import dotspace
+        with mock.patch.object(gw, "_registered_instances",
+                               return_value=[dotspace.DotSpace(server="S.Space", gateway_host="Chat.S.Space")]):
+            self.assertEqual(gw._concierge_id({"concierge_mxid": "@relink-desk:s.space"}, ""),
+                             "@relink-desk:s.space")
+            self.assertEqual(gw._concierge_id({}, ""), "@sutando-concierge:s.space")
+
     def test_only_a_trusted_public_server_may_be_the_gateways_own_host(self):
         from ag2_sparrow import diagnostics
         url = "https://chat.s.space/relay?token=" + "cd" * 20

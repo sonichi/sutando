@@ -2794,7 +2794,7 @@ def _concierge_home(agent_id: str) -> str:
     """The homeserver whose concierge approves this lane: the one the DotSpace registry maps this
     gateway endpoint to, unless the lane names another; "" (none is named) for any other endpoint."""
     host = (urllib.parse.urlsplit(URL).hostname or "").lower()
-    mapped = {d.gateway_host: d.server for d in _registered_instances() if d.gateway_host}.get(host, "")
+    mapped = {d.gateway_host.lower(): d.server.lower() for d in _registered_instances() if d.gateway_host}.get(host, "")
     lane = _lane_server() or _delivery_destination.homeserver_of(agent_id)
     return mapped if mapped and (not lane or lane.lower() == mapped) else ""
 
