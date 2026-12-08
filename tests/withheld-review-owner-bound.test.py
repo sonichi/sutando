@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as td:
     m._GATEWAY_OWNER_DM_HINT = ""
     m._reenroll_identity = lambda: AGENT
     owner = [OWNER]
-    m._gateway_owner = lambda: owner[0]
+    m._gateway_owner = lambda timeout=None: owner[0]
     m._WITHHELD_TASK_OUTPUT.clear()
     m._STATE.mkdir(parents=True)
 
@@ -154,10 +154,10 @@ with tempfile.TemporaryDirectory() as td:
 
             # --- (a) a failed or empty owner lookup at withhold time: held visibly, no owner bound, nothing
             # sent, and no later lookup releases it, whether it returns the same owner or another one
-            def lookup_fails():
+            def lookup_fails(timeout=None):
                 raise OSError("registry down")
 
-            for label, lookup in (("failed", lookup_fails), ("empty", lambda: "")):
+            for label, lookup in (("failed", lookup_fails), ("empty", lambda timeout=None: "")):
                 for later in (OWNER, NEW_OWNER):
                     tid = f"task-unverified-{label}-{later[1:].split(':')[0]}"
                     start(tid)
@@ -173,7 +173,7 @@ with tempfile.TemporaryDirectory() as td:
                           and record_of(tid).get("status") == "pending_dm",
                           f"a) {label} lookup: the hold is on disk with no owner bound ({held})")
                     owner[0] = later
-                    m._gateway_owner = lambda: owner[0]
+                    m._gateway_owner = lambda timeout=None: owner[0]
                     m._WITHHELD_TASK_OUTPUT.clear()  # a fresh process: nothing remembered in memory
                     got = scan_for_a_minute(tid)
                     check(not sent and not creates and got[-1][0] == "[no-send]" and "held" in (got[-1][1] or ""),
@@ -189,7 +189,7 @@ with tempfile.TemporaryDirectory() as td:
             got = m._guarded_result_body("task-bound-then-outage", BODY)
             check(got[0] is None and not sent and record_of("task-bound-then-outage").get("review_owner") == OWNER,
                   f"a) an outage after the owner was bound leaves it for the next pass ({got})")
-            m._gateway_owner = lambda: owner[0]
+            m._gateway_owner = lambda timeout=None: owner[0]
             got = m._guarded_result_body("task-bound-then-outage", BODY)
             check(got[0] == "[no-send]" and record_of("task-bound-then-outage").get("status") == "awaiting_owner",
                   "a) and it is delivered once the bound owner reads again")
@@ -214,7 +214,7 @@ with tempfile.TemporaryDirectory() as td:
                 check(any("UNBINDABLE" in ln and tid in ln for ln in logged)
                       and not any("routed output" in ln for ln in logged),
                       f"d) {label}: logged loudly with the task id, never the body")
-                m._gateway_owner = lambda: owner[0]  # storage and lookup recover
+                m._gateway_owner = lambda timeout=None: owner[0]  # storage and lookup recover
                 if not marker_fails:  # and the bridge restarted: only the mark on disk remains
                     m._UNBINDABLE.clear()
                     m._WITHHELD_TASK_OUTPUT.clear()
@@ -265,7 +265,7 @@ with tempfile.TemporaryDirectory() as td:
                 restart()
                 when = m.time.time() + skew  # skew > 0: the old file now looks newer than the new bridge
                 m.os.utime(queued, (when, when))
-                m._gateway_owner = lambda: owner[0]
+                m._gateway_owner = lambda timeout=None: owner[0]
                 logged.clear()
                 got = [guard_queued(tid, queued) for _ in range(3)]
                 bound = [n for n in record_paths(tid)
@@ -294,12 +294,12 @@ with tempfile.TemporaryDirectory() as td:
                 m._gateway_owner = lookup
                 done = m._write_task({"id": tid, "task": "hello", "source": "ag2space",
                                       "channel_id": "!shared:ag2.space", "access_tier": "team"})
-                m._gateway_owner = lambda: owner[0]
+                m._gateway_owner = lambda timeout=None: owner[0]
                 path = root / "results" / f"{tid}.txt"
                 path.write_text(BODY, encoding="utf-8")
                 return done, path
 
-            done, path = accept("task-relinked-intake", lambda: owner[0])
+            done, path = accept("task-relinked-intake", lambda timeout=None: owner[0])
             owner[0] = NEW_OWNER
             logged.clear()
             got = guard_queued("task-relinked-intake", path)

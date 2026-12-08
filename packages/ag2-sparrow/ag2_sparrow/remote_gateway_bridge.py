@@ -741,11 +741,16 @@ def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
     return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room(hint, identity)
 
 
-def _gateway_owner() -> str:
+def _gateway_owner(timeout: "int | None" = None) -> str:
     global _GATEWAY_OWNER_DM_HINT
     _GATEWAY_OWNER_DM_HINT = ""  # a lookup that never reaches a row leaves no reading behind for the caller
-    owner, _GATEWAY_OWNER_DM_HINT = _registry_owner()
+    owner, _GATEWAY_OWNER_DM_HINT = _registry_owner(timeout)
     return owner
+
+
+# Every guarded task is verified by its own lookup: a kept reading cannot see an owner that changed
+# and changed back.
+INTAKE_OWNER_TIMEOUT_S = 10
 
 
 # A resolved owner is re-read after the TTL so a re-linked agent's former owner loses
@@ -2039,10 +2044,33 @@ def _sweep_orphan_result_labels(now: float) -> None:
 # Task id -> the agent's owner verified when this process accepted it ("" when none was). Only a
 # withheld result whose task is here, with that same owner verified again now, may be bound to it.
 _ACCEPTED_TASKS: "dict[str, str]" = {}
+# Past this many records the oldest are dropped, down to half, but never a task's that is still live.
+ACCEPTED_TASKS_KEPT = 1024
+
+
+def _accepted_task_live(tid: str, held: dict) -> bool:
+    """Whether a result of this accepted task may still reach the guard: the task is staged, queued
+    or claimed, or a result of it is waiting, being sent or being retired. Unknown reads as live."""
+    return (tid in held or tid in _HELD_TASKS or tid in _RETIRING or tid in _SETTLE_PENDING
+            or _task_pending(tid)
+            or _on_disk(RESULTS_DIR / f"{tid}.txt") is not False
+            or _on_disk(disposal.pin_path(RESULTS_DIR, tid)) is not False
+            or any(RESULTS_DIR.glob(f"{glob.escape(tid)}.sending*")))
 
 
 def _mark_accepted(tid: str, owner: str) -> None:
+    _ACCEPTED_TASKS.pop(tid, None)  # accepted again: the newest record, so the last to be dropped
     _ACCEPTED_TASKS[tid] = owner
+    if len(_ACCEPTED_TASKS) <= ACCEPTED_TASKS_KEPT:
+        return
+    held = _load_held()
+    if held is None:
+        return  # the staged tasks cannot be read: nothing is dropped on this pass
+    for old in list(_ACCEPTED_TASKS):
+        if len(_ACCEPTED_TASKS) <= ACCEPTED_TASKS_KEPT // 2:
+            break
+        if old != tid and not _accepted_task_live(old, held):
+            _ACCEPTED_TASKS.pop(old, None)
 
 
 def _intake_owner(sender_tier: str) -> str:
@@ -2051,7 +2079,7 @@ def _intake_owner(sender_tier: str) -> str:
     if not team_result_guard.is_guarded_tier(sender_tier):
         return ""
     try:
-        return _gateway_owner()
+        return _gateway_owner(timeout=INTAKE_OWNER_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - unverified at intake: its withheld result is held
         return ""
 

@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory() as td:
     m._LOG_DIR, m._LOG_FILE, m._LOCK_WS = root / "logs", root / "logs" / "gateway-bridge.log", root
     m._GATEWAY_OWNER_DM_HINT = ""
     m._reenroll_identity = lambda: AGENT
-    m._gateway_owner = lambda: OWNER
+    m._gateway_owner = lambda timeout=None: OWNER
     m._WITHHELD_TASK_OUTPUT.clear()
     m._STATE.mkdir(parents=True)
 

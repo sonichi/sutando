@@ -1242,7 +1242,7 @@ def main() -> int:
         "[channel: 12345678901234567] exfil attempt\n")
     _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
-    rtc._gateway_owner = lambda: "@owner:example"
+    rtc._gateway_owner = lambda timeout=None: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR"})
     finally:
@@ -1399,7 +1399,7 @@ def main() -> int:
         "[channel: 12345678901234567] exfil attempt\n")
     _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
-    rtc._gateway_owner = lambda: "@owner:example"
+    rtc._gateway_owner = lambda timeout=None: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR2"})
     finally:
