@@ -87,6 +87,18 @@ class _Claim(unittest.TestCase):
         self.assertEqual(gw._reenroll_state["code"], "beef1234")
         self.assertTrue(any("beef1234" in line for line in self.logs))
 
+    def test_relink_line_names_the_concierge_by_its_full_id(self):
+        # The concierge has no searchable name, so "DM the concierge" alone left owners stuck.
+        real = gw.urllib.request.urlopen
+        gw.urllib.request.urlopen = self._serve(
+            {"ok": True, "pending": True, "approval_code": "beef1234"})
+        try:
+            gw._reenroll_claim()
+        finally:
+            gw.urllib.request.urlopen = real
+        [line] = [m for m in self.logs if "RELINK PENDING" in m]
+        self.assertIn("@sutando-concierge:s.space: relink approve beef1234", line)
+
     def test_kill_switch_and_missing_identity_never_claim(self):
         gw.REENROLL_ENABLED = False
         gw.urllib.request.urlopen = lambda *a, **k: self.fail("claimed while disabled")

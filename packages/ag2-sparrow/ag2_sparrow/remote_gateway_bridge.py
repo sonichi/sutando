@@ -2786,6 +2786,8 @@ REENROLL_CLAIM_RETRY_S = int(os.environ.get("REMOTE_REENROLL_CLAIM_RETRY_S") or 
 _reenroll_state: dict = {"last_attempt_at": None, "code": None, "claimed_at": None}
 # The provision API's answer to a claim for an id its owner deleted (a tombstone): final, never a retry.
 AGENT_DELETED_ERROR = "agent_deleted"
+# The owner cannot find the concierge by searching, so the relink line names its full id.
+CONCIERGE_ID = "@sutando-concierge:s.space"
 
 
 def _provision_base() -> str:
@@ -2891,7 +2893,7 @@ def _reenroll_claim() -> None:
             _reenroll_state.pop("refused", None)
             _log("RELINK PENDING — this agent's server-side registration was "
                  f"lost. RELINK CODE: {code} — the owner approves by DMing the "
-                 f"concierge: relink approve {code}")
+                 f"concierge {CONCIERGE_ID}: relink approve {code}")
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
