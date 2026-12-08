@@ -5519,8 +5519,8 @@ def check_voice_transport(voice_check: dict) -> dict:
                 check["detail"] = (
                     f"{VOICE_TRANSPORT_SOURCE}: Google refused this network's region "
                     f"(code={code}, location_unsupported). Not a core or desktop API error; "
-                    "nothing to fix locally, and a restart does not help: voice reconnects by "
-                    "itself once the network reaches a supported region.")
+                    "nothing to fix locally, and a restart does not help. Once the route reaches "
+                    "a supported region, voice can recover on the next connection attempt.")
             else:
                 check["status"] = "fail"
                 check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: unrecovered transport close "
