@@ -291,7 +291,6 @@ with tempfile.TemporaryDirectory() as td:
                 start(tid)
                 refusing.clear()
                 (tasks / f"{tid}.txt").unlink()
-                m._INTAKE_OWNER["mxid"] = ""  # each acceptance here verifies anew
                 m._gateway_owner = lookup
                 done = m._write_task({"id": tid, "task": "hello", "source": "ag2space",
                                       "channel_id": "!shared:ag2.space", "access_tier": "team"})

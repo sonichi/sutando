@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""The owner lookup made when a non-owner task is accepted is short and shared: it carries a short
-timeout, and the owner it verified serves the tasks accepted within a short TTL, so they do not
-each wait on the registry. That reuse never sends a review to an owner this process did not verify
-for it: a result is still bound only after a fresh lookup agrees with the owner recorded at
-acceptance, and every send looks the owner up again. The record of accepted tasks is bounded, and
-a task that is still live never loses its record.
+"""The owner lookup made when a non-owner task is accepted carries a short timeout, and every such
+task is verified by its own lookup: no reading is kept between tasks, so an owner that changed and
+changed back cannot pass for the owner a task was accepted under. The record of accepted tasks is
+bounded, and a task that is still live never loses its record.
 
 Run: python3 tests/withheld-review-intake-owner-bounded.test.py
 """
@@ -30,7 +28,6 @@ AGENT, OTHER_AGENT = "@agent:ag2.space", "@agent-two:ag2.space"
 OWNER, NEW_OWNER = "@owner:ag2.space", "@new-owner:ag2.space"
 ROOM = "!review:ag2.space"
 BODY = "[channel: !elsewhere:ag2.space]\nrouted output\n"
-TTL = getattr(m, "INTAKE_OWNER_TTL_S", 30.0)
 CAP = 8
 
 
@@ -85,7 +82,6 @@ with tempfile.TemporaryDirectory() as td:
         for name in ("lookups", "sent", "creates", "down"):
             globals()[name].clear()
         failing.clear()
-        getattr(m, "_INTAKE_OWNER", {}).update(mxid="", agent="", at=0.0)
         m._ACCEPTED_TASKS.clear()
         m._WITHHELD_TASK_OUTPUT.clear()
         m._REVIEW_ROOM_REFUSALS.clear()
@@ -105,7 +101,6 @@ with tempfile.TemporaryDirectory() as td:
 
     logged = []
     with mock.patch.object(m, "_log", logged.append), \
-            mock.patch.object(m, "_intake_owner_clock", lambda: clock[0], create=True), \
             mock.patch.object(m, "ACCEPTED_TASKS_KEPT", CAP, create=True):
         # --- the lookup is short
         reset()
@@ -117,94 +112,67 @@ with tempfile.TemporaryDirectory() as td:
         check(m._gateway_owner() == OWNER and lookups == [m._REQ_TIMEOUT_S],
               f"(unchanged) the lookup made when a result is withheld or sent keeps its timeout ({lookups})")
 
-        # --- one lookup serves the tasks accepted within the TTL
+        # --- every guarded task is verified by its own lookup
         reset()
-        first = accept("task-one")
-        clock[0] += TTL - 1
-        second = accept("task-two")
-        check(first and second and len(lookups) == 1
+        first, second = accept("task-one"), accept("task-two")
+        check(first and second and len(lookups) == 2
               and [m._ACCEPTED_TASKS.get(t) for t in ("task-one", "task-two")] == [OWNER, OWNER],
-              f"a second task accepted within the TTL makes no second lookup ({len(lookups)} lookups)")
-        clock[0] += 2  # TTL + 1 after the reading was taken
-        third = accept("task-three")
-        check(third and len(lookups) == 2 and m._ACCEPTED_TASKS.get("task-three") == OWNER,
-              f"a task accepted after the TTL is verified by a new lookup ({len(lookups)} lookups)")
-        check(TTL <= 30.0, f"the TTL is short ({TTL} s)")
+              f"two tasks accepted back to back make two lookups: no reading is kept ({len(lookups)} lookups)")
+        check(not hasattr(m, "_INTAKE_OWNER") and not hasattr(m, "INTAKE_OWNER_TTL_S"),
+              "the bridge keeps no owner reading between tasks")
         got = answer("task-two")
         check(got[0] == "[no-send]" and status("task-two") == "awaiting_owner"
-              and sent and all(r == ROOM for r, _ in sent) and sent[-1][1] == [OWNER] and len(lookups) == 4,
-              f"a task accepted on the kept reading is reviewed by its owner, after two fresh lookups ({sent}, {len(lookups)})")
+              and sent and all(r == ROOM for r, _ in sent) and sent[-1][1] == [OWNER],
+              f"a task accepted under the owner is reviewed by that owner ({sent})")
 
-        # --- a failed or empty reading is never kept
+        # --- a failed or empty lookup verifies no owner
         reset()
         down.append(1)
         check(m._intake_owner("team") == "" and len(lookups) == 1, "(unchanged) a failed lookup verifies no owner")
         down.clear()
         check(m._intake_owner("team") == OWNER and len(lookups) == 2,
-              f"(unchanged) a failed reading is not kept: the next task looks the owner up ({len(lookups)})")
+              f"(unchanged) the next task looks the owner up again ({len(lookups)})")
         reset()
         owner[0] = ""
         empty = m._intake_owner("team")
         owner[0] = OWNER
         check(empty == "" and m._intake_owner("team") == OWNER and len(lookups) == 2,
-              f"(unchanged) an empty reading is not kept either ({len(lookups)})")
+              f"(unchanged) an empty reading verifies no owner either ({len(lookups)})")
         check(m._intake_owner("owner") == "" and len(lookups) == 2, "(unchanged) an owner-tier task makes no lookup")
 
-        # --- a kept reading belongs to one agent identity
-        reset()
-        m._intake_owner("team")
-        agent[0] = OTHER_AGENT
-        m._intake_owner("team")
-        check(len(lookups) == 2, f"a changed agent identity is verified anew, within the TTL ({len(lookups)})")
-        agent[0] = AGENT
-        m._intake_owner("team")
-        m._intake_owner("team")
-        check(len(lookups) == 3, f"and its own reading is then kept ({len(lookups)})")
-
-        # --- the owner changes within the TTL, before the task's result: held, nothing sent
+        # --- the owner changes and changes back: a task accepted in between is not the first owner's
         reset()
         accept("task-before")                       # verified: OWNER
-        owner[0] = NEW_OWNER                        # relinked
-        clock[0] += 1
-        accept("task-stale")                        # within the TTL: the kept reading, OWNER
-        check(len(lookups) == 1 and m._ACCEPTED_TASKS.get("task-stale") == OWNER,
-              f"(setup) the task accepted just after the relink used the kept reading ({len(lookups)})")
+        owner[0] = NEW_OWNER                        # relinked to another account
+        accept("task-between")                      # accepted under NEW_OWNER, seconds later
+        check(m._ACCEPTED_TASKS.get("task-between") == NEW_OWNER and len(lookups) == 2,
+              f"a task accepted just after a relink is recorded under the owner at that moment "
+              f"({m._ACCEPTED_TASKS.get('task-between')}, {len(lookups)} lookups)")
+        owner[0] = OWNER                            # relinked back before the result arrives
         logged.clear()
-        got = answer("task-stale")
-        check(len(lookups) == 2 and not sent and not creates and got[0] == "[no-send]"
-              and "held" in (got[1] or "") and any("HELD" in ln for ln in logged),
-              f"its result is held and sent to no one: the fresh lookup at withhold time disagrees ({sent}, {got})")
-        clock[0] += 1
-        accept("task-after")
-        check(len(lookups) == 3 and m._ACCEPTED_TASKS.get("task-after") == NEW_OWNER,
-              f"that fresh lookup drops the kept reading: the next task is verified anew, still within the TTL "
-              f"({len(lookups)}, {m._ACCEPTED_TASKS.get('task-after')})")
-        got = answer("task-after")
-        check(got[0] == "[no-send]" and status("task-after") == "awaiting_owner" and creates
-              and creates[0][1] == [NEW_OWNER] and sent and all(m_ == [NEW_OWNER] for _, m_ in sent[-1:])
-              and all(r == creates[0][0] for r, _ in sent),
-              f"and its review goes to the new owner only ({sent}, {creates})")
+        got = answer("task-between")
+        check(not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or "")
+              and any("HELD" in ln for ln in logged),
+              f"its result is held and sent to no one, though the final owner equals the first ({sent}, {got})")
+        got = answer("task-before")
+        check(got[0] == "[no-send]" and status("task-before") == "awaiting_owner"
+              and sent and sent[-1][1] == [OWNER],
+              f"while the task accepted under the first owner is still reviewed by that owner ({sent})")
 
-        # --- the owner changes within the TTL, after the record is bound: the send still catches it
+        # --- the owner changes after the record is bound: the send still catches it
         reset()
-        accept("task-warm")                         # the reading is kept from here
-        clock[0] += 1
         accept("task-bound")
         failing.add(ROOM)
         got = answer("task-bound")                  # bound to OWNER; the first send fails
-        check(len(lookups) == 3 and got[0] is None and status("task-bound") == "pending_dm" and len(sent) == 1,
+        check(got[0] is None and status("task-bound") == "pending_dm" and len(sent) == 1,
               f"(setup) the review is bound to the owner and its send failed once ({got}, {len(lookups)})")
         owner[0] = NEW_OWNER
         sent.clear()
         logged.clear()
-        kept = dict(getattr(m, "_INTAKE_OWNER", {}))
         got = answer("task-bound")
-        check(kept.get("mxid") == OWNER and clock[0] - kept.get("at", 0) < TTL
-              and not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or "")
+        check(not sent and not creates and got[0] == "[no-send]" and "held" in (got[1] or "")
               and any("HELD" in ln for ln in logged) and status("task-bound") == "pending_dm",
-              f"with the old owner still kept for acceptance, the send is held and reaches no one ({sent}, {got})")
-        check(getattr(m, "_INTAKE_OWNER", {}).get("mxid") == "",
-              "and the kept reading is dropped by the lookup that saw the change")
+              f"(unchanged) the send is held and reaches no one ({sent}, {got})")
 
         # --- the record of accepted tasks is bounded; a live task keeps its record
         reset()

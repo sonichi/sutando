@@ -744,17 +744,12 @@ def _gateway_owner(timeout: "int | None" = None) -> str:
     global _GATEWAY_OWNER_DM_HINT
     _GATEWAY_OWNER_DM_HINT = ""  # a lookup that never reaches a row leaves no reading behind for the caller
     owner, _GATEWAY_OWNER_DM_HINT = _registry_owner(timeout)
-    if owner != _INTAKE_OWNER["mxid"]:
-        _INTAKE_OWNER["mxid"] = ""  # a newer reading disagrees: the next accepted task verifies again
     return owner
 
 
-# The owner verified for an accepted task serves the tasks accepted within the TTL, for the same
-# agent identity; a failed or empty reading is never kept.
+# Every guarded task is verified by its own lookup: a kept reading cannot see an owner that changed
+# and changed back.
 INTAKE_OWNER_TIMEOUT_S = 10
-INTAKE_OWNER_TTL_S = 30.0
-_INTAKE_OWNER = {"mxid": "", "agent": "", "at": 0.0}
-_intake_owner_clock = time.monotonic
 
 
 # A resolved owner is re-read after the TTL so a re-linked agent's former owner loses
@@ -1900,15 +1895,9 @@ def _intake_owner(sender_tier: str) -> str:
     if not team_result_guard.is_guarded_tier(sender_tier):
         return ""
     try:
-        agent, now = _reenroll_identity(), _intake_owner_clock()
-        kept = dict(_INTAKE_OWNER)
-        if kept["mxid"] and kept["agent"] == agent and 0 <= now - kept["at"] < INTAKE_OWNER_TTL_S:
-            return kept["mxid"]
-        owner = _gateway_owner(timeout=INTAKE_OWNER_TIMEOUT_S)
+        return _gateway_owner(timeout=INTAKE_OWNER_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - unverified at intake: its withheld result is held
         return ""
-    _INTAKE_OWNER.update(mxid=owner, agent=agent, at=now)  # aged from before the request was sent
-    return owner
 
 
 def _guarded_result_body(tid: str, body: str, queued: bool = False):
