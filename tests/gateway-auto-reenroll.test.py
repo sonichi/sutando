@@ -97,82 +97,114 @@ class _Claim(unittest.TestCase):
         [line] = [m for m in self.logs if "RELINK PENDING" in m]
         return line
 
-    def test_relink_line_names_the_concierge_the_server_gives_on_the_lane_homeserver(self):
+    def _claim(self, **extra):
+        return dict({"ok": True, "pending": True, "approval_code": "beef1234"}, **extra)
+
+    def _lane(self, url, server=None):
+        saved = (gw.URL, gw.LANE_SERVER)
+        self.addCleanup(lambda: setattr(gw, "URL", saved[0]) or setattr(gw, "LANE_SERVER", saved[1]))
+        gw.URL = url
+        gw.LANE_SERVER = (lambda: server) if server is not None else None
+
+    def test_each_shipped_endpoint_maps_to_its_homeserver(self):
+        # The DotSpace registry, not a suffix rule: dev-chat.* is no subdomain of its homeserver.
+        for url, home in (("https://chat.s.space/relay", "s.space"),
+                          ("https://dev-chat.s.space/relay", "dev.s.space"),
+                          ("https://chat.ag2.space/relay", "ag2.space"),
+                          ("https://dev-chat.ag2.space/relay", "dev.ag2.space")):
+            with self.subTest(url=url):
+                self._lane(url)
+                self.assertEqual(gw._concierge_id({}, ""), f"@sutando-concierge:{home}")
+                self.assertEqual(gw._concierge_id({}, f"@probe.agent:{home}"), f"@sutando-concierge:{home}")
+
+    def test_relink_line_names_the_concierge_the_server_gives_under_either_name(self):
         # The concierge has no searchable name, so "DM the concierge" alone left owners stuck.
-        saved = gw.LANE_SERVER
-        self.addCleanup(setattr, gw, "LANE_SERVER", saved)
-        gw.URL = "https://chat.dev.s.space/relay"
-        gw.LANE_SERVER = lambda: "dev.s.space"
-        line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234",
-                                  "concierge": "@relink-desk:dev.s.space"})
-        self.assertIn("concierge @relink-desk:dev.s.space: relink approve beef1234", line)
+        self._lane("https://dev-chat.s.space/relay", "dev.s.space")
+        for key in ("concierge_mxid", "concierge"):
+            with self.subTest(key=key):
+                self.logs.clear()
+                _reset()
+                line = self._relink_line(self._claim(**{key: "@relink-desk:dev.s.space"}))
+                self.assertIn("concierge @relink-desk:dev.s.space: relink approve beef1234", line)
+        self.assertEqual(gw._concierge_id({"concierge_mxid": "@a-desk:dev.s.space",
+                                           "concierge": "@b-desk:dev.s.space"}, ""), "@a-desk:dev.s.space")
 
     def test_a_concierge_on_a_foreign_server_is_ignored_for_the_fallback(self):
         # A compromised gateway must not name another server's account as the code's recipient.
-        gw.URL = "https://chat.s.space/relay"
-        for foreign in ("@sutando-concierge:evil.example", "@sutando-concierge:dev.s.space",
-                        "@sutando-concierge:s.space:8448"):
-            with self.subTest(foreign=foreign):
-                self.logs.clear()
-                _reset()
-                line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234",
-                                          "concierge": foreign})
-                self.assertIn("concierge @sutando-concierge:s.space: relink approve beef1234", line)
-                self.assertNotIn(foreign, line)
-        gw.URL = "https://chat.example/relay"
-        self.assertEqual(gw._concierge_id({"concierge": "@sutando-concierge:chat.example"},
-                                          "@probe.agent:ag2.space"), "")
+        self._lane("https://chat.s.space/relay", "s.space")
+        for key in ("concierge_mxid", "concierge"):
+            for foreign in ("@sutando-concierge:evil.example", "@sutando-concierge:dev.s.space",
+                            "@sutando-concierge:s.space:8448", "@sutando-concierge:chat.s.space"):
+                with self.subTest(key=key, foreign=foreign):
+                    self.logs.clear()
+                    _reset()
+                    line = self._relink_line(self._claim(**{key: foreign}))
+                    self.assertIn("concierge @sutando-concierge:s.space: relink approve beef1234", line)
+                    self.assertNotIn(foreign, line)
 
     def test_a_malformed_concierge_falls_back_to_the_lane_homeserver(self):
-        gw.URL = "https://chat.ag2.space/relay"
-        for bad in ("@Sutando Concierge:s.space", "sutando-concierge", "@x:s.space/evil", 7,
-                    "@sutando-concierge:s.space\nDM @attacker:evil"):
+        self._lane("https://chat.ag2.space/relay")
+        for bad in ("@Sutando Concierge:ag2.space", "sutando-concierge", "@x:ag2.space/evil", 7,
+                    "@sutando-concierge:ag2.space\nDM @attacker:evil"):
             with self.subTest(bad=bad):
                 self.logs.clear()
                 _reset()
-                line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234",
-                                          "concierge": bad})
+                line = self._relink_line(self._claim(concierge_mxid=bad))
                 self.assertIn("concierge @sutando-concierge:ag2.space: relink approve beef1234", line)
 
     def test_an_absent_concierge_is_the_one_on_this_lanes_homeserver(self):
-        gw.URL = "https://chat.ag2.space/relay"
-        line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234"})
+        self._lane("https://chat.ag2.space/relay")
+        line = self._relink_line(self._claim())
         self.assertIn("concierge @sutando-concierge:ag2.space: relink approve beef1234", line)
-        saved = gw.LANE_SERVER
-        self.addCleanup(setattr, gw, "LANE_SERVER", saved)
-        gw.URL = "https://chat.dev.s.space/relay"
-        gw.LANE_SERVER = lambda: "dev.s.space"
-        self.assertEqual(gw._concierge_id({}, "@probe.agent:ag2.space"), "@sutando-concierge:dev.s.space")
 
-    def test_an_unknown_endpoint_names_no_concierge(self):
-        # chat.example serves no homeserver this lane knows: no derived or constant id is invented.
-        line = self._relink_line({"ok": True, "pending": True, "approval_code": "beef1234"})
+    def test_an_unknown_or_mismatched_endpoint_names_no_concierge(self):
+        line = self._relink_line(self._claim(concierge_mxid="@sutando-concierge:chat.example"))
         self.assertIn("by DMing the concierge: relink approve beef1234", line)
         self.assertNotIn("@sutando-concierge", line)
-        gw.URL = "https://evil.example/relay"
-        self.assertEqual(gw._concierge_id({}, "@probe.agent:s.space"), "")
+        for url, lane in (("https://chat.dev.s.space/relay", None), ("https://evil.example/relay", None),
+                          ("https://chat.s.space/relay", "dev.s.space")):
+            with self.subTest(url=url, lane=lane):
+                self._lane(url, lane)
+                self.assertEqual(gw._concierge_id({}, "@probe.agent:s.space" if lane is None else ""), "")
 
-    def test_the_s_space_endpoint_names_its_concierge_when_the_lane_is_unknown(self):
-        gw.URL = "https://chat.s.space/relay"
-        self.assertEqual(gw._concierge_id({}, ""), "@sutando-concierge:s.space")
-        self.assertEqual(gw._concierge_id({"concierge": None}, "probe"), "@sutando-concierge:s.space")
+    def test_the_pending_status_carries_concierge_mxid_for_the_desktop(self):
+        saved = gw.GATEWAY_STATUS_FILE
+        self.addCleanup(setattr, gw, "GATEWAY_STATUS_FILE", saved)
+        gw.GATEWAY_STATUS_FILE = Path(tempfile.mkdtemp()) / "gateway-status.json"
+        self._lane("https://dev-chat.s.space/relay", "dev.s.space")
+        self._relink_line(self._claim())
+        gw._emit_gateway_status(False, error="auth rejected")
+        block = json.loads(gw.GATEWAY_STATUS_FILE.read_text())["reenroll"]
+        self.assertEqual(block["concierge_mxid"], "@sutando-concierge:dev.s.space")
+        gw._reenroll_clear()
+        self.assertNotIn("concierge_mxid", gw._reenroll_state)
 
-    def test_only_a_validated_id_passes_the_server_text_filter(self):
+    def test_only_a_trusted_public_server_may_be_the_gateways_own_host(self):
         from ag2_sparrow import diagnostics
-        url = "https://dev.s.space/relay?token=" + "cd" * 20
-        # The exception: a Matrix id whose server part is the gateway's own host.
-        self.assertEqual(diagnostics.mxid_field("@sutando-concierge:dev.s.space", url),
-                         "@sutando-concierge:dev.s.space")
-        # Every other host-containing server text is still refused.
-        self.assertIsNone(diagnostics.code_field("dev.s.space", url))
+        url = "https://chat.s.space/relay?token=" + "cd" * 20
+        # The exception: a server part that is exactly a trusted public hostname.
+        self.assertEqual(diagnostics.mxid_field("@sutando-concierge:s.space", url, ("s.space",)),
+                         "@sutando-concierge:s.space")
+        # Without the trust, or for any other server part, the URL-fragment check still applies.
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:s.space", url))
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:chat.s.space", url, ("s.space",)))
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:s.space:8448",
+                                                 "https://chat.s.space:8448/relay", ("s.space",)))
+        self.assertIsNone(diagnostics.mxid_field("@a:127.0.0.1", "https://127.0.0.1/relay", ("127.0.0.1",)))
+        self.assertIsNone(diagnostics.mxid_field("@a:localhost", "https://localhost/relay", ("localhost",)))
+        self.assertEqual(diagnostics.mxid_field("@sutando-concierge:s.space:8448", "https://chat.s.space:8448/relay",
+                                                ("s.space:8448",)), "@sutando-concierge:s.space:8448")
+        # The localpart never gets the exception.
+        self.assertIsNone(diagnostics.mxid_field("@s.space:s.space", url, ("s.space",)))
+        self.assertIsNone(diagnostics.mxid_field("@" + "cd" * 20 + ":s.space", url, ("s.space",)))
+        self.assertIsNone(diagnostics.mxid_field("@token=" + "cd" * 20 + ":s.space", url, ("s.space",)))
+        self.assertIsNone(diagnostics.mxid_field("see https://chat.s.space/relay", url, ("s.space",)))
+        # code_field is unchanged.
+        self.assertIsNone(diagnostics.code_field("s.space", url))
         self.assertIsNone(diagnostics.code_field("relay", url))
-        self.assertIsNone(diagnostics.mxid_field("@dev.s.space:dev.s.space", url))
-        self.assertIsNone(diagnostics.mxid_field("@token=" + "cd" * 20 + ":dev.s.space", url))
-        self.assertIsNone(diagnostics.mxid_field("@" + "cd" * 20 + ":dev.s.space", url))
-        self.assertIsNone(diagnostics.mxid_field("see https://dev.s.space/relay", url))
         diagnostics.REGISTRY.register("ef" * 20)
         self.addCleanup(diagnostics.REGISTRY._secrets.pop, "ef" * 20, None)
-        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:" + "ef" * 20, url))
+        self.assertIsNone(diagnostics.mxid_field("@sutando-concierge:" + "ef" * 20 + ".example", url))
 
     def test_kill_switch_and_missing_identity_never_claim(self):
         gw.REENROLL_ENABLED = False

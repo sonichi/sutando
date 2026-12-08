@@ -42,8 +42,8 @@ def code_field(value: Any, gateway_url: str = "") -> "str | None":
     return gateway_credentials.code_field(value, REGISTRY, gateway_url)
 
 
-def mxid_field(value: Any, gateway_url: str = "") -> "str | None":
-    return gateway_credentials.mxid_field(value, REGISTRY, gateway_url)
+def mxid_field(value: Any, gateway_url: str = "", trusted_servers: "tuple[str, ...]" = ()) -> "str | None":
+    return gateway_credentials.mxid_field(value, REGISTRY, gateway_url, trusted_servers)
 
 
 def version_field(value: Any) -> "str | None":

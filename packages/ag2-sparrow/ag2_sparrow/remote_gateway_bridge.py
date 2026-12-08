@@ -94,7 +94,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from .dotspace import NO_FETCH as _NO_FETCH, dotspace_for as _dotspace_for
+from .dotspace import NO_FETCH as _NO_FETCH, dotspace_for as _dotspace_for, registered_instances as _registered_instances
 
 # Prefer IPv4 for connections to any DotSpace gateway/relay (e.g. chat.ag2.space): they
 # publish AAAA records, but some hosts have IPv6 black-holed at the network
@@ -2788,31 +2788,28 @@ _reenroll_state: dict = {"last_attempt_at": None, "code": None, "claimed_at": No
 AGENT_DELETED_ERROR = "agent_deleted"
 # The owner cannot find the concierge by searching, so the relink line names its full id.
 CONCIERGE_LOCALPART = "sutando-concierge"
-# Provision endpoints whose concierge is known without asking: endpoint host -> homeserver.
-KNOWN_PROVISION_HOMESERVERS = {"chat.s.space": "s.space"}
-_HOMESERVER_RE = re.compile(r"[A-Za-z0-9.\-]+(:\d+)?")
 
 
 def _concierge_home(agent_id: str) -> str:
-    """The homeserver whose concierge approves this lane: the lane's own, only when the provision
-    endpoint is that homeserver's; else the known endpoint's; else "" (none is named)."""
+    """The homeserver whose concierge approves this lane: the one the DotSpace registry maps this
+    gateway endpoint to, unless the lane names another; "" (none is named) for any other endpoint."""
     host = (urllib.parse.urlsplit(URL).hostname or "").lower()
-    server = _lane_server() or _delivery_destination.homeserver_of(agent_id)
-    name = server.rpartition(":")[0] if re.search(r":\d+$", server) else server
-    if host and _HOMESERVER_RE.fullmatch(server) and (host == name.lower() or host.endswith("." + name.lower())):
-        return server
-    return KNOWN_PROVISION_HOMESERVERS.get(host, "")
+    mapped = {d.gateway_host: d.server for d in _registered_instances() if d.gateway_host}.get(host, "")
+    lane = _lane_server() or _delivery_destination.homeserver_of(agent_id)
+    return mapped if mapped and (not lane or lane.lower() == mapped) else ""
 
 
 def _concierge_id(body: dict, agent_id: str) -> str:
-    """The concierge the claim's answer names when it is on this lane's homeserver (a gateway
-    cannot send the code elsewhere); else that homeserver's concierge; else ""."""
+    """The concierge the claim's answer names (`concierge_mxid`, older backends `concierge`) when
+    it is on this lane's homeserver (a gateway cannot send the code elsewhere); else that
+    homeserver's concierge; else ""."""
     home = _concierge_home(agent_id)
     if not home:
         return ""
-    named = diagnostics.mxid_field(body.get("concierge"), URL)
-    if named and named.partition(":")[2].lower() == home.lower():
-        return named
+    for key in ("concierge_mxid", "concierge"):
+        named = diagnostics.mxid_field(body.get(key), URL, (home,))
+        if named and named.partition(":")[2].lower() == home:
+            return named
     return f"@{CONCIERGE_LOCALPART}:{home}"
 
 
@@ -2918,6 +2915,7 @@ def _reenroll_claim() -> None:
             _reenroll_state["claimed_at"] = int(time.time())
             _reenroll_state.pop("refused", None)
             concierge = _concierge_id(body, agent_id)
+            _reenroll_state["concierge_mxid"] = concierge
             who = f"concierge {concierge}" if concierge else "concierge"
             _log("RELINK PENDING — this agent's server-side registration was "
                  f"lost. RELINK CODE: {code} — the owner approves by DMing the "
@@ -2947,6 +2945,7 @@ def _reenroll_clear(recovered: bool = False) -> None:
     prior_attempt = _reenroll_state.get("last_attempt_at")
     _reenroll_state.update({"last_attempt_at": None, "code": None, "claimed_at": None})
     _reenroll_state.pop("refused", None)
+    _reenroll_state.pop("concierge_mxid", None)
     _reenroll_state.pop("deleted", None)
     if not was_pending:
         # No claim was granted this episode — preserve its cadence, or a
@@ -6358,6 +6357,8 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
                 "approval_code": _reenroll_state["code"],
                 "claimed_at": _reenroll_state["claimed_at"],
             }
+            if _reenroll_state.get("concierge_mxid"):
+                payload["reenroll"]["concierge_mxid"] = _reenroll_state["concierge_mxid"]
         elif _reenroll_state.get("recovered_at"):
             payload["reenroll"] = {
                 "pending": False,
