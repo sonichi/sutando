@@ -199,15 +199,15 @@ class PureContractCases:
         cid = "@sutando-concierge:s.space"
         # (value, gateway url, trusted servers) -> passes
         rows = [
-            (cid, url, ("s.space",), True),                          # the one exception
-            (cid, url, (), False),                                   # untrusted: the URL check applies
-            ("@sutando-concierge:chat.s.space", url, ("s.space",), False),  # only the exact server
+            (cid, url, ("s.space",), True),
+            (cid, url, (), False),
+            ("@sutando-concierge:chat.s.space", url, ("s.space",), False),
             ("@sutando-concierge:s.space:8448", "https://chat.s.space:8448/relay", ("s.space",), False),
             ("@sutando-concierge:s.space:8448", "https://chat.s.space:8448/relay", ("s.space:8448",), True),
-            ("@sutando-concierge:127.0.0.1", "https://127.0.0.1/relay", ("127.0.0.1",), False),  # no IP
-            ("@sutando-concierge:localhost", "https://localhost/relay", ("localhost",), False),  # no single label
-            ("@sutando-concierge:evil.example", url, (), True),      # not in the URL: no exception needed
-            ("@s.space:s.space", url, ("s.space",), False),          # a localpart never gets it
+            ("@sutando-concierge:127.0.0.1", "https://127.0.0.1/relay", ("127.0.0.1",), False),
+            ("@sutando-concierge:localhost", "https://localhost/relay", ("localhost",), False),
+            ("@sutando-concierge:evil.example", url, (), True),
+            ("@s.space:s.space", url, ("s.space",), False),
             ("@" + "cd" * 20 + ":s.space", url, ("s.space",), False),
             ("@token=" + "cd" * 20 + ":s.space", url, ("s.space",), False),
             ("see https://chat.s.space/relay", url, ("s.space",), False),
