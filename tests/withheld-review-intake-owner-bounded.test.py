@@ -142,9 +142,9 @@ with tempfile.TemporaryDirectory() as td:
 
         # --- the owner changes and changes back: a task accepted in between is not the first owner's
         reset()
-        accept("task-before")                       # verified: OWNER
+        accept("task-before")
         owner[0] = NEW_OWNER                        # relinked to another account
-        accept("task-between")                      # accepted under NEW_OWNER, seconds later
+        accept("task-between")
         check(m._ACCEPTED_TASKS.get("task-between") == NEW_OWNER and len(lookups) == 2,
               f"a task accepted just after a relink is recorded under the owner at that moment "
               f"({m._ACCEPTED_TASKS.get('task-between')}, {len(lookups)} lookups)")
