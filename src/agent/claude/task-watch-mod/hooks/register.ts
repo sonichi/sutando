@@ -33,6 +33,9 @@ const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plug
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
+// Types one line into this session's own tmux pane through the one guarded sender, as the person would.
+// $1 the sender, $2 the line. Always exits 0 and prints `rc=<exit>`; rc=3 also when no pane is known.
+const PANE_SEND_SH = 'sock="${TMUX%%,*}"; t="$(command -v tmux)"; s=""; [ -n "$sock" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$t" ] && s="$("$t" -S "$sock" display-message -p -t "$TMUX_PANE" \'#{session_name}\' 2>/dev/null)"; [ -n "$s" ] || { echo "rc=3"; exit 0; }; bash "$1" "$s" "$2" --socket "$sock" --refuse-if-pending; echo "rc=$?"'
 // $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin). Always exits 0 and prints
 // `rc=<publisher's exit>`, so a missing line means the run itself failed and its outcome is unknown.
 const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
@@ -146,8 +149,14 @@ export function holdNotice(n: number): string {
   return [
     `${n} new message${n === 1 ? ' is' : 's are'} waiting for me: my core session was stopped at its terminal (Esc or Stop),`,
     'and it takes no new work until someone types there.',
-    'To fix it, type anything (for example "go on") into my core terminal; the waiting messages then go out in order.',
+    'To fix it, type anything (for example "go on") into my core terminal, or send "go on" in our DM;',
+    'the waiting messages then go out in order.',
   ].join(' ')
+}
+
+/** The line typed into the core's own terminal for the owner's release from their DM: the person's input, by proxy. */
+export function releaseLine(name: string): string {
+  return `(task-watch) The owner released the Stop from their DM (${name}); the held messages follow in order.`
 }
 
 /**
@@ -288,6 +297,9 @@ export class TaskWatch {
   private probing = false
   private bounced = false
   private stillNoted = false
+  // Held tasks already asked whether they release the Stop, and whether a release is being typed now.
+  private releaseAsked = new Set<string>()
+  private releasing = false
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -334,6 +346,39 @@ export class TaskWatch {
     if (this.holdOn) return
     this.holdOn = true
     detach(this.watchHold(++this.holdId))
+  }
+
+  // A held owner's-DM "go on" (task_watch_owner.py --stop-release) is typed into this session's terminal: the
+  // turn it starts ends the Stop through lift, as a keystroke does, and every held task then goes out in order.
+  private async checkRelease(): Promise<void> {
+    const py = this.py
+    const ws = this.ws
+    const inbox = this.inbox
+    if (!this.paused || this.releasing || this.stopped || !py || !ws || !inbox) return
+    this.releasing = true
+    try {
+      let name: string | undefined
+      while (!name && this.paused && !this.stopped) {
+        const held = this.ann.names()
+        for (const n of [...this.releaseAsked]) if (!held.includes(n)) this.releaseAsked.delete(n)
+        const fresh = held.filter((n) => !this.releaseAsked.has(n))
+        if (!fresh.length) return
+        for (const n of fresh) this.releaseAsked.add(n)
+        const paths = fresh.map((n) => (n.startsWith('/') ? n : `${inbox}/${n}`))
+        const out = await this.host.run([py, `${this.repo}/src/task_watch_owner.py`, '--stop-release', '--workspace', ws, '--', ...paths])
+        const lines = (out ?? '').split('\n')
+        name = fresh.find((_, i) => lines[i]?.trim() === 'release')
+      }
+      if (!name || !this.paused || this.stopped) return
+      this.note(`the owner asked to release the Stop from their DM (${name}): typing it into the core terminal`)
+      const sent = await this.host.run(['bash', '-c', PANE_SEND_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, releaseLine(name)])
+      const rc = sent === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(sent)?.[1] ?? null
+      if (rc === '0') return void this.note(`typed the owner's release into the core terminal; the Stop ends when its turn starts`)
+      this.note(`could not type the owner's release into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
+      await this.host.log(`could not type the owner's release from their DM into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
+    } finally {
+      this.releasing = false
+    }
   }
 
   /**
@@ -766,6 +811,7 @@ export class TaskWatch {
             this.note(`submit #${id} did not start a turn; held, not resent`)
             this.ann.unshift(text)
             this.showWaiting()
+            detach(this.checkRelease())
             continue
           }
           const again = Math.min(backoffMs(++this.unstarted), RESEND_MAX_MS)
@@ -877,6 +923,7 @@ export class TaskWatch {
         }
         // Not awaited: a submit that does not settle must not stop this loop reading the watcher.
         detach(this.classify())
+        detach(this.checkRelease())
         detach(this.deliver())
       }
     } catch (err) {

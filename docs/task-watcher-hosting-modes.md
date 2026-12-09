@@ -145,8 +145,15 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   make it resubmit and re-hold on every fire. A hold that keeps tasks waiting for more than 5 minutes
   (`SUTANDO_TASK_WATCH_HOLD_NOTICE_S` sets another number of seconds) writes one owner message,
   `results/proactive-<ms>.txt` through `result_publish.py`, saying messages are held and that typing
-  anything into the core terminal releases them; nothing more is sent for that hold, and nothing
-  once it ends. The notice is sent at most once per hold per Mod process; a plugin reload or
+  anything into the core terminal, or sending "go on" in the owner's DM, releases them; nothing more
+  is sent for that hold, and nothing once it ends. While a Stop stands, a held task that is the
+  owner's own message in their DM (attested `access_tier: owner`, `channel_kind: dm`) reading
+  exactly "go on", "resume" or "continue" (any case, an optional trailing `.` or `!`, after any
+  quoted reply context; `task_watch_owner.py --stop-release` decides) ends it the way a keystroke
+  does: the Mod types one line into its own tmux pane through `scripts/tmux-send-line.sh
+  --refuse-if-pending`, that turn ends the hold, and every held task, the "go on" one included, is
+  then submitted in order. A room message, any other sender or any other words never release it;
+  a refused or failed send leaves the Stop standing and is logged. The notice is sent at most once per hold per Mod process; a plugin reload or
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
