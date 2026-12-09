@@ -480,7 +480,10 @@ only if that beat is refused too are `health.recovery` and `health.quota` droppe
 the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
 the core's when the worker shares the core's Claude folder, else the account its current run was
 launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
-block and no capability.
+block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default off), the block may also carry
+`weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
+report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
+`contracts/quota_status.v1/heartbeat-scoped.json`.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

@@ -41,7 +41,7 @@
    ],
    "status": "draft",
    "canonical_for": "proposed core, enterprise, and extension architecture boundaries",
-   "last_verified": "2026-08-02"
+   "last_verified": "2026-12-03"
   },
   "docs/benchmarking.md": {
    "title": "Sutando black-box benchmarks",
@@ -106,7 +106,7 @@
    ],
    "status": "active",
    "canonical_for": "Codex core setup, earned-reset policy, and rollback",
-   "last_verified": "2026-11-24"
+   "last_verified": "2026-12-06"
   },
   "docs/claude-setup-token.md": {
    "title": "Claude core on per-account setup tokens",
@@ -145,7 +145,7 @@
    ],
    "status": "active",
    "canonical_for": "the state/connections.json record, preview-then-confirm add, primary and state semantics, and the startup launch plan for multi-gateway bridges",
-   "last_verified": "2026-11-23"
+   "last_verified": "2026-12-05"
   },
   "docs/delivery-protocol.md": {
    "title": "The file delivery protocol as a formal state machine",
@@ -277,7 +277,7 @@
    ],
    "status": "canonical",
    "canonical_for": "remote gateway wire protocol",
-   "last_verified": "2026-12-02"
+   "last_verified": "2026-12-05"
   },
   "docs/runtime-dependencies.md": {
    "title": "External runtime dependencies",
@@ -309,7 +309,7 @@
    ],
    "status": "active",
    "canonical_for": "Slack bridge setup and behavior",
-   "last_verified": null
+   "last_verified": "2026-12-03"
   },
   "docs/sparrow-delivery-identity.md": {
    "title": "Sparrow delivery identity — frozen definitions (B, slice 1)",
@@ -390,7 +390,7 @@
    ],
    "status": "active",
    "canonical_for": "voice-agent test framework",
-   "last_verified": null
+   "last_verified": "2026-12-02"
   },
   "docs/workspace-config.md": {
    "title": "Workspace configuration",
@@ -401,7 +401,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace configuration and resolver APIs",
-   "last_verified": "2026-11-22"
+   "last_verified": "2026-12-04"
   },
   "docs/workspace-contract.md": {
    "title": "Workspace contract",
@@ -524,7 +524,7 @@
    ],
    "status": "draft",
    "canonical_for": "the v1 worker pool: durable worker identities and run history, zero-byte delivery sentinels under deliveries/<recipient>/ with the payload immutable in tasks/, the router as the core watcher's task-event handler over an owner-declared, core-compiled roster (unknown targets go to the core; liveness never routes), residue-based recovery, and the Phase 1 / Phase 2 split",
-   "last_verified": "2026-11-30"
+   "last_verified": "2026-12-03"
   },
   "docs/worker-pool-design-notes.md": {
    "title": "Worker pool — design notes",
@@ -535,6 +535,17 @@
    "status": "draft",
    "canonical_for": "the record behind the v1 worker-pool design: rejected alternatives, the failure model inherited from the #3860 draft, and the owner decisions it encodes",
    "last_verified": "2026-09-08"
+  },
+  "docs/task-sequencing.md": {
+   "title": "Task dependency planning",
+   "audience": [
+    "agents",
+    "operators",
+    "contributors"
+   ],
+   "status": "canonical",
+   "canonical_for": "optional task-sequencing skill: validated dependency plans and outcome-driven readiness frontiers",
+   "last_verified": "2026-12-05"
   },
   "docs/task-watcher-hosting-modes.md": {
    "title": "Task watcher hosting modes — session watcher, standby, supervisor",
@@ -627,7 +638,7 @@
    ],
    "status": "canonical",
    "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
-   "last_verified": "2026-11-30"
+   "last_verified": "2026-12-07"
   }
  }
 }

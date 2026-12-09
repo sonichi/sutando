@@ -603,14 +603,20 @@ answers before the rule above:
   review gap raised on #6760).
   A mismatch is refused, never answered as another identity;
 - a post with no task is the worker's own: its row on the room's server, with the token its vault
-  key holds and its `agent_mxid`; with no room or a domainless one, its only enabled row. A core
+  key holds and its `agent_mxid`; with no room or a domainless one, its only serving row (neither disabled nor parked). A core
   lane's own owner DM (`state/owner-routing[.<instance>].json`, under the row's instance or a
   launch-key alias its bridge runs as) stays the core's. A server the worker has no row on is
   refused, never posted as the core;
 - when nothing serves the room the post is refused (`NoConnectionForRoom`), never sent with the
   shared env or vault token;
-- a disconnected worker row, another worker's session and the core's session fall through to the
-  rule above. The core never acts as a worker's agent.
+- a worker's session with no serving row of its own (none, or only disabled or parked ones) is refused
+  (`WorkerHasNoIdentity`: `no_identity`, `disabled`, `record_missing`, `record_unreadable`), never
+  sent as the core, except that a core task it holds, bound as above, is still answered as that core
+  agent. `connections.worker_acts_as_core` is the one exception: with the worker-pool switch
+  `WORKER_POOL_ACT_AS_CORE` on (the launchers carry it into the seat as `SUTANDO_WORKER_ACT_AS_CORE`), a
+  worker with no row at all in a record that exists and parses falls through to the rule above, as
+  every worker did before workers had identities. The core's session falls through to that rule
+  always; the core never acts as a worker's agent.
 
 A worker's lane delivers each task it queues to its worker itself, before the core can see it. The
 lane stages the task file, runs the core's declared task-event handler (the pool router, from
@@ -632,8 +638,20 @@ A worker's row has no channel env file: its token is in the vault alone, so
 
 Whether a worker acts as its own agent on a server is one test, `connections.worker_enabled_identity`
 (`server=`): its row on that server exists and is neither disabled nor parked, so a lane serves it. A
-worker with no row there, or a disabled or parked one, acts through the core's agent in everything
-below, as every worker did before it had an identity.
+worker with no serving row anywhere acts as no one: its room clients, its proactive notes and its
+seat's `s-space` MCP tools (see below) refuse with the reason rather than act as the core, unless
+`WORKER_POOL_ACT_AS_CORE` covers it (no row at all, in a record that exists and parses). Its task
+results are unchanged: the lane that queued the task delivers them as that task's agent.
+health-check's `pool-worker-identity` row lists every such roster worker the switch does not cover, with its
+reason (`connections.worker_identity_gap`, the same decision) and the fix; it warns and posts nothing. It
+reads the switch by the launchers' own parser (`connections.pool_act_as_core_configured`, CLI > env > the host's
+.env > the manifest that declares it, read bounded; two declaring manifests make the row unknown), so it
+describes each seat's next launch: a running seat keeps the value it was launched with until reseated.
+A command that acts as the core's own agent with no task to answer (the core Actions client,
+`pool_provision.core_actions`, behind the connections, model, runtime and account cards and the pool's
+room hand-off) is refused in a worker's seat (`connections.require_core_seat`): `own_identity` for a worker
+with an agent of its own, else the reasons above, with the same opt-in. The cards answer that refusal as a failed result naming the reason; nothing is posted.
+Naming the worker (`--worker`) is the worker's own path and is unchanged.
 
 A worker holds at most one identity per server, so it can have one on each homeserver the core is
 connected to (`require_no_worker_identity` is the one check, on the server of the `--lane` it is
@@ -652,7 +670,9 @@ A proactive file such a worker's session writes is the worker's lane's to delive
 publishes it through `result_publish.py`, which stamps the name
 (`proactive-<ts>.by-<worker>[.to-<channel>].txt`; `connections.session_proactive_name`, over
 `proactive_routing.stamp_worker`); a session that writes the file by hand uses the same name. A
-worker acting through the core publishes the name unchanged, and a core lane sends it as before.
+worker `worker_acts_as_core` lets act through the core publishes the name unchanged, and a core lane
+sends it as before; any other worker with no serving identity is refused at publish
+(`WorkerHasNoIdentity`, exit 2 from `result_publish.py`, nothing written).
 The one claim rule is `proactive_routing.lane_claims_proactive(name, lane_worker)`: a stamped file
 is claimed only by the lane running as that worker (with an identity on several servers, by one of
 them, `worker_lane.is_worker_note_lane`: the lane serving the worker on the server of the room the note
@@ -683,13 +703,57 @@ from the worker's own credential when the worker acts as its own agent. The laun
 --worker <id>` (`connections.worker_mcp_credential`): one JSON line, either `acts_as: "worker"`
 with the worker's `lane`, `server`, `agent_id`, `relay` and `bearer` (resolved as every room
 client resolves a token, `connection_credential`, the vault's, and handed to the proxy's memory,
-never a file), or `acts_as: "core"` with a `reason` (`no_identity`, `disabled`) for a worker that
-acts through the core, whose proxy then reads the core's lane env as before. The proxy runs it
-when `SUTANDO_WORKER_ID` is set, uses a worker's bearer only when its relay is the descriptor's,
-loads none of the core's extra lanes for a worker acting as itself, and with no resolver, or an
-enabled identity whose token cannot be read (`no_token`, exit 1), answers every Action with a
-refusal rather than mint as the core. A Codex worker's proxy inherits no environment, so it does
+never a file). A worker with no serving identity of its own is refused (exit 1, nothing on
+stdout) with a reason on stderr: `record_missing` (there is no connections record) or
+`record_unreadable` (it cannot be read or parsed; both checked first), `disabled` (its row here is disabled or parked) or `no_identity` (no row on the
+seat's server); its seat still starts, and its `s-space` tools answer every Action with a refusal,
+so it has no s.space session. The worker-pool manifest's `WORKER_POOL_ACT_AS_CORE` (default `0`)
+covers one case only, a pool without per-worker identities: on, both worker launchers add
+`--allow-core` to the argv, and a worker with no identity row at all in a record that exists and
+parses answers
+`acts_as: "core"` (`reason: "no_identity"`) and acts through the core's agent, whose proxy then
+reads the core's lane env, as every worker did before workers had identities. Even then a missing
+or unreadable record, a disabled or parked identity, or an identity only on another server is
+refused. A worker that holds a serving identity always acts as itself. The
+proxy runs it when `SUTANDO_WORKER_ID` is set, uses a worker's bearer only when its relay is the
+descriptor's, loads none of the core's extra lanes for a worker acting as itself, and with no
+resolver, a refusal, or an enabled identity whose token cannot be read (`no_token`, exit 1),
+answers every Action with a refusal rather than mint as the core. The core's own seat runs no
+resolver and acts as the core. A Codex worker's proxy inherits no environment, so it does
 not yet take this path.
+
+A seat with no desktop proxy can be given the same reach, one worker at a time. When the worker-pool
+manifest's `WORKER_POOL_OWN_MCP_WORKERS` (comma-separated worker ids; empty by default, so off; set it
+in the host's `.env` to survive an update) lists the worker, the Claude worker launcher runs
+`scripts/connections.py worker-mcp-config --worker <id>` (`connections.worker_mcp_config`) once the
+seat's Claude folder is final, and starts the session with `--mcp-config` naming the file it wrote:
+`<workspace>/state/worker-mcp/<id>.json`, 0600, one `ag2-space` HTTP server at the MCP endpoint of
+the worker's server (its DotSpace, read from config) whose `headersHelper` is `scripts/connections.py
+worker-mcp-headers --worker <id> --server <server> --endpoint <that url>`
+(`connections.worker_mcp_headers`). The helper command carries the very URL its entry names, so a
+session's helper is bound to the endpoint that session loaded; a later launch that rewrites the file
+does not move it. At each connect the helper reads the worker's own token from the vault
+(`worker_mcp_credential`, pinned to that server), runs the relay's discovery with it, and mints and
+prints only the short-lived `Authorization` header when the MCP endpoint discovery returns is
+`--endpoint` (`connections.mcp_endpoint_key`: https only, with no query, fragment or credentials;
+the host compared case-insensitively, port 443 made explicit, an empty path read as `/`; the path
+otherwise exact, a trailing slash included). Discovery follows no redirect. Otherwise it prints
+nothing and exits 1 with the reason (`endpoint_missing`, `endpoint_not_https`, `discovery_failed`,
+`endpoint_mismatch`), and no other credential is tried; a mismatch is fixed by relaunching the
+worker. The file holds no secret. Nothing is written, any earlier file is removed,
+and the session starts with no `ag2-space` server of this kind when: the seat's Claude config
+registers the desktop's `s-space` proxy (that path is used instead, unchanged), already registers an
+`ag2-space` server in user or local scope (kept; its identity is whatever it was registered with),
+cannot be read, there is no primary connection (`no_primary`: the primary's server is the worker's
+only home, and the session's own environment never picks one), the worker has no serving identity
+of its own on the primary connection's server, or that server registers no MCP endpoint. Whether it
+has one is the same decision the seat's proxy resolver makes (`connections.worker_identity_decision`,
+which reads no secret), skipped under that decision's own reason (`no_identity`, `disabled`,
+`record_missing`, `record_unreadable`; the server is always the primary's, so its server-picking
+refusals cannot arise here), and
+`WORKER_POOL_ACT_AS_CORE` never applies to it: this file is only ever the worker's own agent. The helper refuses (exit 1) for a worker
+with no token of its own and never uses the core's credential. A worker not listed is launched
+exactly as before. A Codex worker does not take this path yet.
 
 A seat's Claude config can also hold an MCP entry that connects straight to a server (`url`, no
 proxy). When that server has moved, the entry is refused on every connect, and the move re-points
@@ -705,8 +769,11 @@ lookup and the lane lookup share one default file (`connections.claude_config_fi
 `$CLAUDE_CONFIG_DIR/.claude.json`, else `.claude.json` in the home folder. The Claude worker launcher prints one warning per entry when the seat
 starts, and never edits the config.
 
-The proxy decides whom it acts as once, when the seat starts. A worker given its own agent while
-its seat runs keeps acting as the core's, and once the worker's credential exists every call
+The resolver's argv, `--allow-core` included, is fixed when the seat starts; the proxy runs it
+again at most every 30 seconds (and at once after an auth rejection), so a change to the record or
+to the checkout's resolver reaches a running seat within about 30 seconds, while turning
+`WORKER_POOL_ACT_AS_CORE` on or off takes effect only when the seat is restarted. A worker given
+its own agent while its seat runs: once the worker's credential exists every call
 fails with "descriptor changed during the call": the identity changed under the seat, and the fix
 is to restart the seat. `pool_identity.py` does that after any add that creates the identity
 (`pool_manage.py reseat <worker>`); a seat that owes work is left running and the command prints

@@ -538,9 +538,12 @@ watcher holds the inbox; a seat whose Mod was enabled but whose boot still fell 
 Monitor waits until "Move now". A worker started
 before launch accounts were recorded is never moved and the card says so. A core with
 no desktop account store can only move onto whatever account the folder is signed in
-to now; nothing here stores or copies a sign-in. Until it has moved, the worker's status
-line names the account it launched on and "restart to use <new>" (or "previous account ·
-restart to switch"), never the folder's new account. The adoption relies on Claude Code's
+to now; nothing here stores or copies a sign-in. With a stored sign-in file, until it
+has moved the worker's status line names the account it launched on and "restart to use
+<new>" (or "previous account · restart to switch"), never the folder's new account. With
+none, it reads "next request uses <new>" until two requests have finished since the change,
+then names the new account; its usage is filed under the new account only once a reading
+shows that account's own usage windows. The adoption relies on Claude Code's
 behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
 otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
 next task.

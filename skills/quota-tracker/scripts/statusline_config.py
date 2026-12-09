@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The status line recorder's config and its install into a Claude config dir.
 
-Config (skills/MANIFEST.md precedence, env > manifest `config` > state file):
+Config (skills/MANIFEST.md precedence, env > host .env > manifest `config` > state file):
 - QUOTA_STATUSLINE_ENABLED: install the recorder (default on); off removes what it installed.
 - QUOTA_STATUSLINE_PASSTHROUGH: a status line command to pipe the input to and print.
   Unset, the foreign status line the installer replaced, kept beside that config dir's
@@ -44,7 +44,8 @@ def config(key: str, manifest: Path = MANIFEST) -> Any:
     env = os.environ.get(key)
     if env not in (None, ""):
         return env
-    return manifest_config(key, manifest)
+    from skill_config import dotenv_value
+    return dotenv_value(key, REPO) or manifest_config(key, manifest)
 
 
 def enabled(manifest: Path = MANIFEST) -> bool:
