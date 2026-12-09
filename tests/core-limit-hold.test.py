@@ -209,7 +209,8 @@ class Decide(unittest.TestCase):
     def test_a_checked_clear_lifts_only_the_pause_it_was_given_while_it_binds(self):
         now = 1_800_000_000.0
         later = limited_record(now + 30)
-        for case in ("same", "newer pause", "released", "another account", "unknown account"):
+        for case in ("same", "newer pause", "released", "another account", "unknown account", "expired",
+                     "expired, no launch named"):
             with self.subTest(case):
                 (self.ws / "state" / clh.HOLD_FILE).unlink(missing_ok=True)
                 clh.decide(self.ws, now, quota=limited_record(now), launch_account="acct-a")
@@ -225,9 +226,12 @@ class Decide(unittest.TestCase):
                     identity = (None, "acct-b")
                 elif case == "unknown account":
                     identity = (None, None)
+                at = checked["until"] + 1 if case.startswith("expired") else now + 60
+                if case == "expired, no launch named":
+                    identity = None  # an account change or the screen: a held record is theirs to lift
                 before = clh.read_hold(self.ws)
-                got = clh.clear(self.ws, now + 60, by="switch", expect=checked, identity=identity)
-                if case in ("same", "unknown account"):
+                got = clh.clear(self.ws, at, by="switch", expect=checked, identity=identity)
+                if case in ("same", "unknown account", "expired, no launch named"):
                     self.assertEqual((got["status"], got["cleared_by"]), ("cleared", "switch"))
                 else:
                     self.assertIsNone(got)
@@ -883,6 +887,29 @@ class AccountChange(unittest.TestCase):
             self.sign_in("acct-b", "b@example.com")
             released = clh.release_on_account_change(self.ws, self.now + 2)
         self.assertEqual((released["status"], released["cleared_by"]), ("cleared", "account-change"))
+
+    def test_a_pause_for_the_account_signed_in_meanwhile_is_not_released_in_the_old_ones_name(self):
+        # Review: the release read A's hold, resolved the account in use, then cleared whatever stood by
+        # then; a pause for B written in between was lifted as an account change.
+        import os
+        from unittest import mock
+        self.sign_in("acct-a", "a@example.com")
+        real = clh.launch_identity
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
+            self.sign_in("acct-b", "b@example.com")
+            b = real(self.ws)[1]
+            newer = dict(clh.read_hold(self.ws), account=b, started_at=self.now + 1, set_at=self.now + 1,
+                         evidence_at=self.now + 1)
+
+            def launch_identity(*a, **kw):
+                clh._write_hold(self.ws, newer)
+                return real(*a, **kw)
+            with mock.patch.object(clh, "launch_identity", launch_identity):
+                released = clh.release_on_account_change(self.ws, self.now + 2)
+        hold = clh.read_hold(self.ws)
+        self.assertIsNone(released)
+        self.assertEqual((hold["status"], hold["account"], hold["set_at"]), ("held", b, self.now + 1))
 
     def test_a_limit_on_screen_is_the_running_cores_account_not_the_config_switched_to(self):
         """VM 2026-11-24: the desktop wrote account B into the config (no restart yet); the core still

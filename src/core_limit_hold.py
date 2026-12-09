@@ -833,13 +833,12 @@ def clear(workspace: Path, now: Optional[float] = None, by: Optional[str] = None
           identity: Optional[tuple] = None) -> Optional[dict]:
     """Lift the hold. Its evidence stays recorded, so only a new refusal re-arms it.
     `mirror` False leaves core-status alone, for a core that is running and writes its own.
-    With `expect` (the hold as the caller read it) only that pause is lifted, and with `identity` (model,
-    account) only while it binds that launch; else None, and nothing is written."""
+    With `expect` (the hold as the caller read it) only that pause is lifted while still held, and with
+    `identity` (model, account) only while it is in force and binds that launch; else None, nothing written."""
     at = time.time() if now is None else now
     with _hold_guard(workspace, seat):
         hold = read_hold(workspace, seat)
-        if expect is not None and not (same_pause(active_hold(workspace, at, seat), expect)
-                                       and (identity is None or _binds(hold, *identity))):
+        if expect is not None and not _still_paused(hold, expect, at, identity):
             return None
         if not hold or hold.get("status") != "held":
             return hold
@@ -850,6 +849,14 @@ def clear(workspace: Path, now: Optional[float] = None, by: Optional[str] = None
     if mirror and not seat:
         _mirror_core_status(workspace, "starting", "resuming after a provider limit", hold["released_at"])
     return hold
+
+
+def _still_paused(hold: Optional[dict], expect: dict, at: float, identity: Optional[tuple]) -> bool:
+    if not (hold and hold.get("status") == "held" and same_pause(hold, expect)):
+        return False
+    if identity is None:
+        return True
+    return isinstance(hold.get("until"), (int, float)) and at < hold["until"] and _binds(hold, *identity)
 
 
 def reinstate(workspace: Path, now: Optional[float] = None, by: Optional[str] = None,
@@ -923,7 +930,7 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
     now_on = account
     if not held or not now_on or held == now_on:
         return None
-    return clear(workspace, now, by="account-change", seat=seat)
+    return clear(workspace, now, by="account-change", seat=seat, expect=hold)
 
 
 # A sign-in file Claude Code keeps in plain text: while it is there, a running session does not pick
@@ -1444,7 +1451,7 @@ def release_pane_hold(workspace: Path, now: Optional[float] = None,
     hold = read_hold(workspace, seat)
     if not hold or hold.get("status") != "held" or hold.get("source") != PANE_SOURCE:
         return None
-    return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat)
+    return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat, expect=hold)
 
 
 # ---- the owner's way out while the core is down -----------------------------

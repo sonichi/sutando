@@ -1219,6 +1219,29 @@ class AccountSwitch(SeatCase):
                 self.assertEqual(core_limit_hold.read_hold(self.ws)["status"], "cleared" if lifted else "held")
                 s.close_server()
 
+    def test_a_hold_written_after_the_seat_read_one_is_not_lifted_for_the_login_change(self):
+        # Review: the seat read a held record, then cleared whatever stood by then.
+        import core_limit_hold
+        held = {"status": "held", "kind": "usage-limit", "model": None, "evidence_at": 1, "set_at": 1,
+                "until": 4102444800, "strikes": 1, "reason": "paused"}
+        newer = dict(held, evidence_at=2, set_at=2, started_at=2)
+        core_limit_hold._write_hold(self.ws, held)
+        s = self.make()
+        s.worker = ""
+        real, reads = core_limit_hold.read_hold, []
+
+        def read_hold(ws, seat=None):
+            got = real(ws, seat)
+            if not reads:
+                core_limit_hold._write_hold(self.ws, newer)
+            reads.append(got)
+            return got
+        with mock.patch.object(core_limit_hold, "read_hold", read_hold):
+            s.release_limit_hold()
+        hold = core_limit_hold.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold["set_at"]), ("held", 2))
+        self.assertNotIn("limit hold lifted", self.out.getvalue())
+
     def test_a_sign_in_while_idle_puts_the_health_back_to_ok_without_a_task(self):
         self.sign_in("tok-a", revoke="tok-a")
         self.task("task-1.txt")
