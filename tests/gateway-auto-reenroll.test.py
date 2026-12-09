@@ -1547,6 +1547,26 @@ class _ReplacedKey(unittest.TestCase):
         self.assertEqual(self._claims(), [])
         self.assertTrue([m for m in self.logs if "then restart it" in m], self.logs)
 
+    def test_no_token_file_with_reenroll_on_exits_for_a_restart(self):
+        gw.TOKEN_FILE = ""
+        gw.REENROLL_ENABLED = True
+        gw._reload_rotated_token = lambda: False
+        cycles = []
+
+        def heartbeat():
+            cycles.append(1)
+            if len(cycles) > 3:
+                raise AssertionError("kept waiting for a key that can only arrive through a restart")
+            return True
+        gw._heartbeat_singleton = heartbeat
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self.assertFalse(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        block = json.loads(gw.GATEWAY_STATUS_FILE.read_text()).get("reenroll")
+        self.assertEqual({k: block.get(k) for k in ("pending", "credential")},
+                         {"pending": False, "credential": "replaced"})
+        self.assertTrue([m for m in self.logs if "then restart it" in m], self.logs)
+
     def test_a_lost_singleton_stops_the_wait(self):
         gw._heartbeat_singleton = lambda: False
         self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
