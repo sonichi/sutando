@@ -371,6 +371,53 @@ class TestLocalDefault(unittest.TestCase):
         self.assertTrue(self.mod.local_ready(engine, self.mod.local_model(engine), fake.venv))
         self.assertFalse(self.mod.local_ready(engine, "some/other-model", fake.venv))
 
+    def test_a_new_interpreter_version_makes_the_venv_stale_and_rebuilds_it_clear(self):
+        fake = _FakeVenv(self, self.mod)
+        engine = self.mod.local_engine()
+        model = self.mod.local_model(engine)
+        self.assertTrue(self.mod.local_ready(engine, model, fake.venv))
+        newer = self.mod._interpreter_id().rsplit(" ", 1)[0] + " 9.99"
+        with patch.object(self.mod, "_interpreter_id", return_value=newer):
+            self.assertFalse(self.mod.local_ready(engine, model, fake.venv))
+            ok = MagicMock(returncode=0)
+            with patch.object(self.mod.subprocess, "run", return_value=ok) as run, \
+                 redirect_stderr(io.StringIO()):
+                self.assertTrue(self.mod.setup_local(engine, model, fake.venv))
+            self.assertEqual(run.call_args_list[0].args[0][1:4], ["-m", "venv", "--clear"])
+            self.assertTrue(self.mod.local_ready(engine, model, fake.venv))
+
+    def test_a_dangling_venv_python_fails_setup_with_a_stamp_instead_of_raising(self):
+        fake = _FakeVenv(self, self.mod)
+        engine = self.mod.local_engine()
+        model = self.mod.local_model(engine)
+        py = self.mod._venv_python(fake.venv)
+        py.unlink()
+        py.symlink_to(fake.workspace / "gone" / "python3")
+        self.assertFalse(self.mod.local_ready(engine, model, fake.venv))
+        calls = []
+
+        def run(argv, timeout):
+            calls.append(argv)
+            if argv[0] == str(py):
+                raise FileNotFoundError(2, "No such file or directory", str(py))
+            return MagicMock(returncode=0)
+
+        err = io.StringIO()
+        with patch.object(self.mod.subprocess, "run", side_effect=run), redirect_stderr(err):
+            self.assertFalse(self.mod.setup_local(engine, model, fake.venv))
+        self.assertIn("--clear", calls[0])
+        self.assertIn("FileNotFoundError", err.getvalue())
+        self.assertTrue(self.mod._setup_failed_stamp(fake.venv).exists())
+
+    def test_a_model_change_on_the_same_interpreter_keeps_the_venv(self):
+        fake = _FakeVenv(self, self.mod)
+        engine = self.mod.local_engine()
+        ok = MagicMock(returncode=0)
+        with patch.object(self.mod.subprocess, "run", return_value=ok) as run, \
+             redirect_stderr(io.StringIO()):
+            self.assertTrue(self.mod.setup_local(engine, "some/other-model", fake.venv))
+        self.assertNotIn("venv", [a for c in run.call_args_list for a in c.args[0][1:3]])
+
     def test_unknown_backend_returns_none(self):
         os.environ["AUDIO_TRANSCRIBE_BACKEND"] = "cloud-magic"
         with redirect_stderr(io.StringIO()):

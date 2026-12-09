@@ -29,6 +29,9 @@ with the reason on stderr.
   `<workspace>/venvs/stt`, never under the engine checkout (which an app update
   replaces). `transcribe.py` itself stays standard-library only and runs the
   worker `scripts/local_whisper.py` with that venv's python.
+  The ready marker records the base Python the venv was built from (path and
+  version). When an app update moves or upgrades that Python, the venv counts as
+  not ready and the next setup rebuilds it with `-m venv --clear`.
 - **First run.** The first voice note finds no venv, starts the install in the
   background and gets no transcript (the bridge falls back to
   `[File attached: …]`). The install creates the venv, installs the engine

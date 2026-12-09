@@ -172,17 +172,32 @@ def _venv_python(venv: Path) -> Path:
     return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def _interpreter_id() -> str:
+    """The base interpreter the venv is built from; an app update can move or upgrade it."""
+    base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable)
+    return f"python {base} {sys.version_info[0]}.{sys.version_info[1]}"
+
+
 def _ready_tag(engine: str, model: str) -> str:
-    return f"{engine} {model}"
+    return f"{engine} {model} | {_interpreter_id()}"
+
+
+def _read_ready_tag(venv: Path) -> str:
+    try:
+        return (venv / READY_MARKER).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _venv_interpreter_current(venv: Path) -> bool:
+    """The venv's python resolves and was built from the interpreter running now."""
+    tag = _read_ready_tag(venv)
+    return _venv_python(venv).exists() and tag.endswith(f" | {_interpreter_id()}")
 
 
 def local_ready(engine: str, model: str, venv: Optional[Path] = None) -> bool:
     venv = venv or stt_venv()
-    try:
-        tag = (venv / READY_MARKER).read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    return tag == _ready_tag(engine, model) and _venv_python(venv).exists()
+    return _read_ready_tag(venv) == _ready_tag(engine, model) and _venv_python(venv).exists()
 
 
 def _setup_lock(venv: Path) -> Path:
@@ -260,8 +275,9 @@ def _install(engine: str, model: str, venv: Path) -> bool:
     """Create the venv, install the engine, warm the model; every step is time-bounded."""
     py = _venv_python(venv)
     steps = []
-    if not py.exists():
-        steps.append([sys.executable, "-m", "venv", str(venv)])
+    if not _venv_interpreter_current(venv):
+        # --clear: `-m venv` over a venv whose python dangles exits 0 and leaves it dangling.
+        steps.append([sys.executable, "-m", "venv", "--clear", str(venv)])
     steps.append([str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q",
                   *ENGINE_PACKAGES[engine]])
     steps.append([str(py), str(WORKER), "warm", engine, model])
@@ -271,8 +287,11 @@ def _install(engine: str, model: str, venv: Path) -> bool:
             rc = subprocess.run(argv, timeout=SETUP_STEP_TIMEOUT_S).returncode
         except subprocess.TimeoutExpired:
             rc = "timeout"
+        except OSError as e:
+            rc = f"{type(e).__name__}: {e}"
         if rc != 0:
             print(f"[audio-transcribe] setup failed at: {' '.join(argv)} ({rc})", file=sys.stderr)
+            venv.parent.mkdir(parents=True, exist_ok=True)
             _setup_failed_stamp(venv).write_text(f"{int(time.time())}\n", encoding="utf-8")
             return False
     (venv / READY_MARKER).write_text(_ready_tag(engine, model) + "\n", encoding="utf-8")
