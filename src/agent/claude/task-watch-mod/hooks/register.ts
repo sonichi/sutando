@@ -36,9 +36,10 @@ const HOLD_RECHECK_MS = 60_000
 // After a release whose outcome is unknown, how long to wait for its turn before trying the next one.
 export const RELEASE_SETTLE_MS = 60_000
 const RELEASE_SETTLE_POLL_MS = 1_000
-// tmux-send-line.sh exits after which no Enter was pressed, so no turn can start from that send.
-// 0 is sent; anything else (125 may have applied, a signal, no answer) is unknown.
-const RELEASE_REFUSED = new Set(['1', '2', '3', '4', '5', '6', '7', '8', '9', '75', '124'])
+// tmux-send-line.sh exits after which nothing was typed. 9 typed the line but withheld Enter (RELEASE_LEFT);
+// 0 is sent; anything else (125 may have applied, 1 a shell error, a signal, no answer) is unknown.
+const RELEASE_REFUSED = new Set(['2', '3', '4', '5', '6', '7', '8', '75', '124'])
+const RELEASE_LEFT = '9'
 // Types one line into this session's own tmux pane ($TMUX_PANE, never the session's selected one) through the
 // one guarded sender. $1 the sender, $2 the line. Always exits 0 and prints `rc=<exit>`; rc=3 when no pane is known.
 const PANE_SEND_SH = 'sock="${TMUX%%,*}"; t="$(command -v tmux)"; s=""; [ -n "$sock" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$t" ] && s="$("$t" -S "$sock" display-message -p -t "$TMUX_PANE" \'#{session_name}\' 2>/dev/null)"; [ -n "$s" ] || { echo "rc=3"; exit 0; }; bash "$1" "$s" "$2" --socket "$sock" --pane "$TMUX_PANE" --refuse-if-pending; echo "rc=$?"'
@@ -174,6 +175,7 @@ export function releaseUnclearNotice(): string {
 }
 
 export function releaseFailedNotice(rc: string | null): string {
+  if (rc === RELEASE_LEFT) return 'Your "go on" left a line in my terminal without sending it; type Enter there or clear it, then send "go on" again.'
   const why = rc === '5' ? 'something is already typed in my terminal\'s input box'
     : rc === '3' ? 'I could not find my terminal'
     : `my terminal did not take it (${rc === null ? 'no answer' : `exit ${rc}`})`
@@ -423,10 +425,18 @@ export class TaskWatch {
         }
         this.releaseAsked.add(name)
         const outcome = await this.typeRelease(name)
-        if (outcome === 'sent') return
         if (outcome === 'refused') continue
-        // Unknown: the Enter may have landed. Nothing more is typed until a turn ends the Stop, the engine shows it
-        // still stands, or the window ends; then only a "go on" that arrives after the window is tried.
+        if (outcome === 'left') {
+          // The line waits in the input box, where the guard refuses any other: only a "go on" written after now is
+          // tried, and an engine refusal does not lift this.
+          this.releaseParked.push(...this.releaseQueue)
+          this.releaseQueue = []
+          this.releaseGuard = { hold: this.holdId, refusals: Number.POSITIVE_INFINITY }
+          this.releaseExpiredAt = await this.host.now()
+          continue
+        }
+        // Sent or unknown: its turn may yet start. Nothing more is typed until a turn ends the Stop, the engine shows
+        // it still stands, or the window ends; then only a "go on" that arrives after the window is tried.
         this.releaseParked.push(...this.releaseQueue)
         this.releaseQueue = []
         this.releaseExpiredAt = null
@@ -461,7 +471,7 @@ export class TaskWatch {
   }
 
   /** Types one owner release into this session's own pane. Only a definite refusal is told to the owner here. */
-  private async typeRelease(name: string): Promise<'sent' | 'refused' | 'unknown'> {
+  private async typeRelease(name: string): Promise<'sent' | 'refused' | 'left' | 'unknown'> {
     this.note(`the owner asked to release the Stop from their DM (${name}): typing it into the core terminal`)
     const sent = await this.host.run(['bash', '-c', PANE_SEND_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, releaseLine(name)])
     const rc = sent === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(sent)?.[1] ?? null
@@ -469,6 +479,12 @@ export class TaskWatch {
     if (rc === '0') {
       this.note(`typed the owner's release into the core terminal; the Stop ends when its turn starts`)
       return 'sent'
+    }
+    if (rc === RELEASE_LEFT) {
+      this.note(`the owner's release was typed into the core terminal but not sent (exit 9); the Stop still stands, nothing more is typed`)
+      await this.host.log(`the owner's release from their DM was left unsent in the core terminal's input box (exit 9); the Stop still stands`)
+      await this.tellRelease(releaseFailedNotice(rc))
+      return 'left'
     }
     if (rc === null || !RELEASE_REFUSED.has(rc)) {
       this.note(`the owner's release may or may not have reached the core terminal (${what}); waiting for its turn before anything else is typed`)

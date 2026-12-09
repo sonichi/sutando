@@ -153,9 +153,12 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   does: the Mod types one line into its own tmux pane (`$TMUX_PANE`, passed as `--pane`, never the
   session's selected pane) through `scripts/tmux-send-line.sh --refuse-if-pending`, that turn ends the hold, and every held task, the "go on" one included, is
   then submitted in order. A room message, any other sender or any other words never release it;
-  a definitely refused send (a sender exit after which no Enter was pressed) leaves the Stop standing,
-  is logged, tells the owner in their DM why, and the next held "go on", if any, is tried. An unknown
-  outcome (exit 125, a signal, no answer) may have landed: nothing more is typed until a turn ends the
+  a definitely refused send (a sender exit after which nothing was typed) leaves the Stop standing,
+  is logged, tells the owner in their DM why, and the next held "go on", if any, is tried. Exit 9 (the
+  line typed, Enter withheld) leaves it in the input box: the owner is told to press Enter there or
+  clear it, and only a "go on" written after that is tried. A typed release (exit 0) waits for its
+  turn, and an unknown outcome (exit 125 or 1, a signal, no answer) may have landed: in both, nothing
+  more is typed until a turn ends the
   Stop, the engine refuses input again (the Stop still stands), or 60 s pass; then the owner is told
   once that it may not have reached the terminal, and only a "go on" whose task file was written after
   that may be tried. A session cron's turn changes none of this. The notice is sent at most once per hold per Mod process; a plugin reload or
