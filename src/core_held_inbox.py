@@ -242,15 +242,12 @@ def reserve_launch(workspace: Path, wait_s: float = 0.0, *, sleep: Callable[[flo
         sleep(RESERVE_POLL_S)
 
 
-def stand_down(workspace: Path, *, clock: Callable[[], float] = time.time) -> bool:
-    """For a caller whose own launch brought the core up: the loops watching this inbox end at their next
-    tick without launching, unless a hold binds by then; a loop started later is not asked. True when
-    one was asked."""
-    if not watching(workspace):
-        return False
+def stand_down(workspace: Path, *, clock: Callable[[], float] = time.time) -> None:
+    """For a caller whose own launch brought the core up: every loop made before now ends at its next tick
+    without launching, unless a hold binds by then. Written whether or not one watches yet: a loop
+    claiming the inbox at this instant was made before it."""
     from local_record import write_text_whole
     write_text_whole(Path(workspace).joinpath(*STAND_DOWN), json.dumps({"at": clock()}))
-    return True
 
 
 def main(argv=None) -> int:
@@ -265,11 +262,12 @@ def main(argv=None) -> int:
     else:
         from workspace_default import resolve_workspace
         ws = Path(resolve_workspace())
+    # Made first: a stand-down asked once the inbox is seen watched is dated after this loop started.
+    inbox = HeldInbox(ws, Path(a.repo))
     lock = claim(ws)
     if lock is None:
         _log("another loop already watches this inbox")
         return 0
-    inbox = HeldInbox(ws, Path(a.repo))
     _log(f"watching {ws / 'tasks'} while the core is held")
     while True:
         try:
