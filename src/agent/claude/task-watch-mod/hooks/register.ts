@@ -33,11 +33,19 @@ const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plug
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
+// After a release whose outcome is unknown, how long to wait for its turn before trying the next one.
+export const RELEASE_SETTLE_MS = 60_000
+const RELEASE_SETTLE_POLL_MS = 1_000
+// tmux-send-line.sh exits after which no Enter was pressed, so no turn can start from that send.
+// 0 is sent; anything else (125 may have applied, a signal, no answer) is unknown.
+const RELEASE_REFUSED = new Set(['1', '2', '3', '4', '5', '6', '7', '8', '9', '75', '124'])
 // Types one line into this session's own tmux pane ($TMUX_PANE, never the session's selected one) through the
 // one guarded sender. $1 the sender, $2 the line. Always exits 0 and prints `rc=<exit>`; rc=3 when no pane is known.
 const PANE_SEND_SH = 'sock="${TMUX%%,*}"; t="$(command -v tmux)"; s=""; [ -n "$sock" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$t" ] && s="$("$t" -S "$sock" display-message -p -t "$TMUX_PANE" \'#{session_name}\' 2>/dev/null)"; [ -n "$s" ] || { echo "rc=3"; exit 0; }; bash "$1" "$s" "$2" --socket "$sock" --pane "$TMUX_PANE" --refuse-if-pending; echo "rc=$?"'
 // $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin). Always exits 0 and prints
 // `rc=<publisher's exit>`, so a missing line means the run itself failed and its outcome is unknown.
+// Each argument's mtime in epoch ms, one per line; an unreadable file prints an empty line.
+const MTIMES_PY = 'import os, sys\nfor p in sys.argv[1:]:\n    try: print(int(os.stat(p).st_mtime * 1000))\n    except OSError: print()'
 const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
 // result_publish.py's exit when the file was renamed into place but its directory sync failed: it is visible.
 const PUBLISHED_UNCONFIRMED = 3
@@ -160,6 +168,11 @@ export function releaseLine(name: string): string {
 }
 
 /** The owner's DM line when their "go on" could not be typed into the core terminal; `rc` is the sender's exit. */
+/** The owner's DM line when the terminal's answer to their "go on" was unclear and no turn started in the window. */
+export function releaseUnclearNotice(): string {
+  return 'Your "go on" may not have reached my terminal. If I\'m still stopped, send "go on" again.'
+}
+
 export function releaseFailedNotice(rc: string | null): string {
   const why = rc === '5' ? 'something is already typed in my terminal\'s input box'
     : rc === '3' ? 'I could not find my terminal'
@@ -311,6 +324,12 @@ export class TaskWatch {
   // Held owner releases not yet typed, in arrival order; and whether a check was asked for while one ran.
   private releaseQueue: string[] = []
   private releaseRecheck = false
+  // After a release with an unknown outcome: releases held back from typing, the hold and engine-refusal count it
+  // began at, and when its settle window ended (only a "go on" whose file is newer than that may then be tried).
+  private releaseParked: string[] = []
+  private releaseGuard: { hold: number; refusals: number } | null = null
+  private releaseExpiredAt: number | null = null
+  private stopRefusals = 0
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -372,16 +391,29 @@ export class TaskWatch {
       // Each release is typed at most once; a refused one leaves the rest, and anything that arrived meanwhile, to try.
       for (;;) {
         this.releaseRecheck = false
-        if (!this.paused || this.stopped) return
+        if (!this.paused || this.stopped) return void this.clearReleaseGuard()
+        const guard = this.releaseGuard
+        if (guard && guard.hold !== this.holdId) this.clearReleaseGuard()
+        else if (guard && this.stopRefusals > guard.refusals) {
+          // The engine refused input after that send, so the Stop still stands: the held-back releases may go.
+          this.note('the engine still refuses input: the release did not land; trying the held-back releases')
+          this.releaseQueue = [...this.releaseParked, ...this.releaseQueue]
+          this.releaseParked = []
+          this.clearReleaseGuard()
+        }
         const held = this.ann.names()
         for (const n of [...this.releaseAsked]) if (!held.includes(n)) this.releaseAsked.delete(n)
         this.releaseQueue = this.releaseQueue.filter((n) => held.includes(n))
-        const fresh = held.filter((n) => !this.releaseAsked.has(n) && !this.releaseQueue.includes(n))
+        this.releaseParked = this.releaseParked.filter((n) => held.includes(n))
+        const fresh = held.filter((n) => !this.releaseAsked.has(n) && !this.releaseQueue.includes(n) && !this.releaseParked.includes(n))
         if (fresh.length) {
           const paths = fresh.map((n) => (n.startsWith('/') ? n : `${inbox}/${n}`))
           const out = await this.host.run([py, `${this.repo}/src/task_watch_owner.py`, '--stop-release', '--workspace', ws, '--', ...paths])
           const lines = (out ?? '').split('\n')
-          fresh.forEach((n, i) => (lines[i]?.trim() === 'release' ? this.releaseQueue.push(n) : this.releaseAsked.add(n)))
+          const releases = fresh.filter((n, i) => lines[i]?.trim() === 'release')
+          for (const n of fresh) if (!releases.includes(n)) this.releaseAsked.add(n)
+          const fromNow = this.releaseGuard ? await this.arrivedAfter(releases.map((n) => paths[fresh.indexOf(n)]), this.releaseExpiredAt) : releases.map(() => true)
+          releases.forEach((n, i) => (fromNow[i] ? this.releaseQueue : this.releaseParked).push(n))
           continue
         }
         const name = this.releaseQueue.shift()
@@ -390,27 +422,82 @@ export class TaskWatch {
           return
         }
         this.releaseAsked.add(name)
-        if (await this.typeRelease(name)) return
+        const outcome = await this.typeRelease(name)
+        if (outcome === 'sent') return
+        if (outcome === 'refused') continue
+        // Unknown: the Enter may have landed. Nothing more is typed until a turn ends the Stop, the engine shows it
+        // still stands, or the window ends; then only a "go on" that arrives after the window is tried.
+        this.releaseParked.push(...this.releaseQueue)
+        this.releaseQueue = []
+        this.releaseExpiredAt = null
+        this.releaseGuard = { hold: this.holdId, refusals: this.stopRefusals }
+        const settled = await this.settleRelease(this.releaseGuard)
+        if (settled === 'ended') return void this.clearReleaseGuard()
+        if (settled === 'expired') {
+          this.releaseExpiredAt = await this.host.now()
+          await this.tellRelease(releaseUnclearNotice())
+        }
       }
     } finally {
       this.releasing = false
     }
   }
 
-  /** Types one owner release into this session's own pane; true when it went in, else the owner is told why not. */
-  private async typeRelease(name: string): Promise<boolean> {
+  private clearReleaseGuard(): void {
+    this.releaseGuard = null
+    this.releaseExpiredAt = null
+    if (!this.paused || this.stopped) this.releaseParked = []
+  }
+
+  /** For each task file, whether it was written after `since`; before the window ends, or unreadable, it was not. */
+  private async arrivedAfter(paths: string[], since: number | null): Promise<boolean[]> {
+    const py = this.py
+    if (since === null || !py || !paths.length) return paths.map(() => false)
+    const lines = ((await this.host.run([py, '-c', MTIMES_PY, ...paths])) ?? '').split('\n')
+    return paths.map((_, i) => {
+      const ms = Number(lines[i]?.trim() || NaN)
+      return Number.isFinite(ms) && ms > since
+    })
+  }
+
+  /** Types one owner release into this session's own pane. Only a definite refusal is told to the owner here. */
+  private async typeRelease(name: string): Promise<'sent' | 'refused' | 'unknown'> {
     this.note(`the owner asked to release the Stop from their DM (${name}): typing it into the core terminal`)
     const sent = await this.host.run(['bash', '-c', PANE_SEND_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, releaseLine(name)])
     const rc = sent === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(sent)?.[1] ?? null
+    const what = rc === null ? 'no answer' : `exit ${rc}`
     if (rc === '0') {
       this.note(`typed the owner's release into the core terminal; the Stop ends when its turn starts`)
-      return true
+      return 'sent'
     }
-    this.note(`could not type the owner's release into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
-    await this.host.log(`could not type the owner's release from their DM into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
-    const told = await this.publishToOwner(releaseFailedNotice(rc))
-    this.note(told === '0' || told === String(PUBLISHED_UNCONFIRMED) ? 'told the owner their release did not take' : `could not tell the owner their release did not take (${told === null ? 'no answer' : `exit ${told}`})`)
-    return false
+    if (rc === null || !RELEASE_REFUSED.has(rc)) {
+      this.note(`the owner's release may or may not have reached the core terminal (${what}); waiting for its turn before anything else is typed`)
+      await this.host.log(`the owner's release from their DM has an unknown outcome (${what}); not typing another until its turn starts or ${RELEASE_SETTLE_MS / 1000} s pass`)
+      return 'unknown'
+    }
+    this.note(`could not type the owner's release into the core terminal (${what}); the Stop still stands`)
+    await this.host.log(`could not type the owner's release from their DM into the core terminal (${what}); the Stop still stands`)
+    await this.tellRelease(releaseFailedNotice(rc))
+    return 'refused'
+  }
+
+  /**
+   * After an unknown outcome, until RELEASE_SETTLE_MS pass: `ended` when that hold ends (a person's or the release's
+   * turn; a machine turn never ends it) or the watch stops, `confirmed` when the engine refuses input again.
+   */
+  private async settleRelease(guard: { hold: number; refusals: number }): Promise<'ended' | 'confirmed' | 'expired'> {
+    const until = (await this.host.now()) + RELEASE_SETTLE_MS
+    while ((await this.host.now()) < until) {
+      await this.host.sleep(RELEASE_SETTLE_POLL_MS)
+      if (this.stopped || !this.paused || this.holdId !== guard.hold) return 'ended'
+      if (this.stopRefusals > guard.refusals) return 'confirmed'
+    }
+    return 'expired'
+  }
+
+  private async tellRelease(text: string): Promise<void> {
+    const told = await this.publishToOwner(text)
+    this.note(told === '0' || told === String(PUBLISHED_UNCONFIRMED) ? 'told the owner about their release' : `could not tell the owner about their release (${told === null ? 'no answer' : `exit ${told}`})`)
   }
 
   /**
@@ -836,6 +923,7 @@ export class TaskWatch {
           if (result.dropped !== null && STOP_DROP_RE.test(result.dropped)) {
             if (this.probing) this.bounced = true
             this.probing = false
+            this.stopRefusals++
             this.stopStands(`the engine refused submit #${id}: ${result.dropped}`)
           }
           if (result.dropped === null) {

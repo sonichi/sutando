@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, TaskWatch, backoffMs, holdNotice, isTaskLine, midTurnNotice, ownerTasks, releaseFailedNotice, releaseLine, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { Announcements, TaskWatch, backoffMs, RELEASE_SETTLE_MS, holdNotice, isTaskLine, midTurnNotice, ownerTasks, releaseFailedNotice, releaseLine, releaseUnclearNotice, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -74,9 +74,10 @@ function fakeChild() {
 // tierDelay: it answers after that long.
 // releases: what task_watch_owner.py --stop-release prints for a task path (default: an empty line);
 // paneRc: the guarded sender's exit for a typed release (default 0, which the fake engine takes as the person's input);
-// paneDelay: it answers after that long.
+// paneRcs: per send, ahead of paneRc ('none': no output at all); paneDelay: it answers after that long.
+// mtimes: each task file's mtime in ms (default: unreadable).
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[]; releases?: Record<string, string>; paneRc?: string; paneDelay?: number } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[]; releases?: Record<string, string>; paneRc?: string; paneRcs?: string[]; paneDelay?: number; mtimes?: Record<string, number> } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -99,6 +100,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   const outcomes = [...(opts.publishOutcomes ?? [])]
   const releaseAsks: string[][] = []
   const paneSends: string[][] = []
+  const paneRcs = [...(opts.paneRcs ?? [])]
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const hang = () => opts.hookCallsHang === true && hook.on
@@ -115,6 +117,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
         const [ts, channel, worker] = argv.slice(4)
         return `proactive-${ts}${worker ? `.by-${worker}` : ''}${channel ? `.to-${channel}` : ''}.txt\n`
       }
+      if (argv[0] === '/py' && argv[1] === '-c' && argv[2].includes('st_mtime')) return argv.slice(3).map((p) => `${opts.mtimes?.[p] ?? ''}\n`).join('')
       if (argv[2] === 'workspace') return '/ws\n'
       if (argv[2] === 'watch-argv') return WATCH_ARGV.join('\n') + '\n'
       if (argv[2] === 'role-present') return `${held.length ? held.shift() : 'no'}\n`
@@ -127,7 +130,8 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
       if (argv[0] === 'bash' && argv[4] === '/repo/scripts/tmux-send-line.sh') {
         paneSends.push(argv.slice(5))
         if (opts.paneDelay) await clock.sleep(opts.paneDelay)
-        const rc = opts.paneRc ?? '0'
+        const rc = paneRcs.length ? paneRcs.shift()! : opts.paneRc ?? '0'
+        if (rc === 'none') return null
         // A line the sender typed is the person's own input to the engine: it ends the Stop and starts a turn.
         if (rc === '0') void Promise.resolve().then(() => { w.promptSubmitted('composer'); w.turnStart(undefined, argv[5]); w.turnIdle(); void w.flush() })
         return `rc=${rc}\n`
@@ -759,6 +763,92 @@ test('a "go on" that arrives while an earlier release is being typed is tried on
   expect(h.publishes.length).toBe(2)
   await h.clock.advance(3_600_000)
   expect(h.paneSends.length).toBe(2)
+})
+
+const TWO_GO_ONS = { [`${INBOX}/task-2.txt`]: 'release', [`${INBOX}/task-3.txt`]: 'release' }
+const twoGoOns = 'TASK_FILE: task-2.txt\nQUEUE: 1 pending after this\nTASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n'
+const allThree = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\nTASK_FILE: task-2.txt\nQUEUE: 1 pending after this\nTASK_FILE: task-3.txt\nQUEUE: 0 pending after this'
+
+test('a release whose outcome is unknown (exit 125, a signal, no output, no rc line) types nothing more while its turn could still start; when a main turn starts, every held task drains once, in order', async () => {
+  for (const rc of ['125', '137', 'none', 'x']) {
+    const h = setup({ dropSubmits: 1, paneRcs: [rc], releases: TWO_GO_ONS })
+    await holdOne(h)
+    h.children[0].out(twoGoOns)
+    await h.clock.advance(RELEASE_SETTLE_MS - 5_000)
+    expect(h.paneSends).toEqual([[releaseLine('task-2.txt')]])
+    expect(h.publishes).toEqual([])
+    expect(trailOf(h).some((l) => l.includes("the owner's release may or may not have reached the core terminal"))).toBe(true)
+    personResumes(h)
+    await h.clock.advance(3_600_000)
+    expect(h.paneSends.length).toBe(1)
+    expect(h.publishes).toEqual([])
+    expect(h.submitted).toEqual([allThree])
+  }
+})
+
+test('the settle window ends with the Stop still standing: the queued release stays held, and the owner is told once it may not have reached the terminal', async () => {
+  const h = setup({ dropSubmits: 1, paneRcs: ['125'], releases: TWO_GO_ONS })
+  await holdOne(h)
+  h.children[0].out(twoGoOns)
+  await h.clock.advance(RELEASE_SETTLE_MS + 5_000)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')]])
+  expect(h.publishes.map((p) => p[1])).toEqual([releaseUnclearNotice()])
+  await h.clock.advance(3_600_000)
+  expect(h.paneSends.length).toBe(1)
+  expect(h.publishes.filter((p) => p[1] === releaseUnclearNotice()).length).toBe(1)
+  personResumes(h)
+  await h.clock.advance(60_000)
+  expect(h.submitted).toEqual([allThree])
+})
+
+test('a session cron\'s turn after an unknown release neither ends the Stop nor clears the hold-back: nothing more is typed', async () => {
+  const h = setup({ dropSubmits: 1, paneRcs: ['125'], releases: TWO_GO_ONS })
+  await holdOne(h)
+  h.children[0].out(twoGoOns)
+  await h.clock.advance(5_000)
+  await cronTurn(h, 'scheduled-trigger')
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')]])
+  expect(h.submitted).toEqual([])
+})
+
+test('the engine refusing input again after an unknown release shows the Stop still stands: the held-back release is then tried', async () => {
+  const h = setup({ dropSubmits: 2, paneRcs: ['125', '5'], releases: TWO_GO_ONS })
+  await holdOne(h)
+  h.children[0].out(twoGoOns)
+  await h.clock.advance(5_000)
+  // A turn with no attested origin tries the held tasks once; the engine refuses it for the Stop.
+  await cronTurn(h, undefined)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')], [releaseLine('task-3.txt')]])
+  expect(h.publishes.map((p) => p[1])).not.toContain(releaseUnclearNotice())
+})
+
+test('after the window, a "go on" written after it ends is tried; one already in the inbox before it ended stays held, even when announced later', async () => {
+  const late = `${INBOX}/task-5.txt`
+  const early = `${INBOX}/task-4.txt`
+  const h = setup({ dropSubmits: 1, paneRcs: ['125', '5'], releases: { ...TWO_GO_ONS, [early]: 'release', [late]: 'release' }, mtimes: { [early]: 30_000, [late]: 10 * 60_000 } })
+  await holdOne(h)
+  h.children[0].out(twoGoOns)
+  await h.clock.advance(RELEASE_SETTLE_MS + 5_000)
+  h.children[0].out('TASK_FILE: task-4.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')]])
+  await h.clock.advance(10 * 60_000)
+  h.children[0].out('TASK_FILE: task-5.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')], [releaseLine('task-5.txt')]])
+  const send = h.runs.filter((a) => a[0] === 'bash' && a[4] === '/repo/scripts/tmux-send-line.sh').pop()!
+  expect(send[2]).toContain('--pane "$TMUX_PANE" --refuse-if-pending')
+})
+
+test('each definite refusal of the sender moves on to the next release at once', async () => {
+  for (const rc of ['1', '2', '3', '4', '5', '6', '7', '8', '9', '75', '124']) {
+    const h = setup({ dropSubmits: 1, paneRcs: [rc], releases: { [`${INBOX}/task-2.txt`]: 'release', [`${INBOX}/task-3.txt`]: 'release' } })
+    await holdOne(h)
+    h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 1 pending after this\nTASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
+    await h.clock.advance(5_000)
+    expect(h.paneSends.length).toBe(2)
+    expect(h.publishes.map((p) => p[1])).toEqual([releaseFailedNotice(rc)])
+  }
 })
 
 test('a failed release tells the owner why, in one line', () => {
