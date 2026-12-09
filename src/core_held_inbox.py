@@ -15,7 +15,8 @@ core's place until the core is up again, started by start-cli.sh on that refusal
 - a loop launches only while it holds the inbox's launch (`reserve_launch`). An owner's runtime switch
   holds it from before it lifts the hold until it settles, so the core is never launched from here
   beside the switch's own restart; the switch then asks the loops to end (`stand_down`) when its core
-  came up, and leaves them serving when the hold is back in force.
+  came up, and leaves them serving when the hold is back in force. A loop that finds a hold binding
+  when it reads the request keeps serving it.
 
 One loop per workspace (a lock under state/); it holds no task and writes no hold of its own.
 CLI: core_held_inbox.py [--workspace W] [--repo R] [--interval S] [--once]
@@ -85,7 +86,7 @@ class HeldInbox:
             return []
 
     def asked_to_stand_down(self) -> bool:
-        """A stand-down asked since this loop started; an older one was meant for an earlier loop."""
+        """A stand-down asked since this loop started, taken once; an older one was for an earlier loop."""
         path = self.ws.joinpath(*STAND_DOWN)
         try:
             at = float(json.loads(path.read_text(encoding="utf-8")).get("at"))
@@ -101,13 +102,14 @@ class HeldInbox:
         (either ends the loop), else what it did."""
         import core_limit_hold as clh
         import core_quota_notice
-        if self.asked_to_stand_down():
-            self.log("standing down: the core is being launched elsewhere")
-            return "stood-down"
         at = self.now()
         lifted = clh.release_on_account_change(self.ws, at)
         # The launcher's own predicate: a hold another model family or account set does not stop it.
         hold = clh.binding_hold(self.ws, at, clh.launch_identity(self.ws))
+        # Asked because the caller's core came up; a hold binding again since is this loop's to serve.
+        if self.asked_to_stand_down() and hold is None:
+            self.log("standing down: the core is being launched elsewhere")
+            return "stood-down"
         if hold:
             for path in self.pending():
                 if path.name in self.seen:
@@ -186,8 +188,9 @@ def reserve_launch(workspace: Path, wait_s: float = 0.0, *, sleep: Callable[[flo
 
 
 def stand_down(workspace: Path, *, clock: Callable[[], float] = time.time) -> bool:
-    """For a caller whose own launch brought the core up: the loops watching this inbox now end at their
-    next tick without launching; a loop started later is not asked. True when one was asked."""
+    """For a caller whose own launch brought the core up: the loops watching this inbox end at their next
+    tick without launching, unless a hold binds by then; a loop started later is not asked. True when
+    one was asked."""
     if not watching(workspace):
         return False
     from local_record import write_text_whole

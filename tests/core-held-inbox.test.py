@@ -256,7 +256,7 @@ class HandOver(HeldInbox):
         self.assertFalse(self.request().exists())
 
     def test_a_loop_running_when_asked_ends_at_its_next_tick_without_acting(self):
-        self.hold()
+        self.hold(status="cleared")
         self.task("task-a")
         box, held = self.inbox(), chi._lock(self.ws)
         self.addCleanup(held.close)
@@ -264,6 +264,17 @@ class HandOver(HeldInbox):
         self.assertEqual(box.step(), "stood-down")
         self.assertEqual((self.intercepted, self.quota.hits, self.launches), ([], [], []))
         self.assertFalse(self.request().exists())
+
+    def test_a_hold_binding_again_before_the_loop_reads_the_request_keeps_it_serving(self):
+        # Review: a newer hold's own watcher exits on this loop's lock, so this loop must not leave it.
+        box, held = self.inbox(), chi._lock(self.ws)
+        self.addCleanup(held.close)
+        self.assertTrue(chi.stand_down(self.ws, clock=lambda: self.t))
+        self.hold(started_at=self.t + 1)
+        self.assertEqual(box.step(), "held")
+        self.assertFalse(self.request().exists(), "taken: the core it was asked for is not the one held now")
+        self.hold(status="cleared")
+        self.assertEqual((box.step(), self.launches), ("launched", [REPO]))
 
     def test_a_loop_asked_while_it_waited_for_the_launch_stands_down_without_launching(self):
         box, real = self.inbox(), chi.reserve_launch
