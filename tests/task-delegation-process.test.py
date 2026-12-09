@@ -225,13 +225,16 @@ class DelegationProcessTests(unittest.TestCase):
             self.assertEqual(self.marker.read_bytes(), expected)
 
         successor = self.child(operation="acquire", ttl=30, now=expiry)
-        self.assertEqual(self.finish(successor), expiry)
+        token = self.finish(successor)
+        self.assertIsInstance(token, str)
+        self.assertEqual(json.loads(self.marker.read_text())["delegated_at"], expiry)
         self.assert_lease(expiry, expiry + 30)
         renewed = self.marker.read_bytes()
-        stale = self.child(operation="release", token=110 if phase == "after_replace" else 100)
+        old = json.loads(expected)["lease_token"] if expected is not None else 100
+        stale = self.child(operation="release", token=old)
         self.assertFalse(self.finish(stale), "obsolete holder deleted its successor's lease")
         self.assertEqual(self.marker.read_bytes(), renewed)
-        owner = self.child(operation="release", token=expiry)
+        owner = self.child(operation="release", token=token)
         self.assertTrue(self.finish(owner))
         self.assertFalse(self.marker.exists())
         self.assertIsNone(delegation.holder(self.workspace, TASK_ID, now=expiry))
@@ -250,16 +253,41 @@ class DelegationProcessTests(unittest.TestCase):
 
     def test_waiting_old_holder_cannot_release_replacement_after_writer_death(self):
         delegation.mark(self.workspace, TASK_ID, 60, now=100)
-        writer = self.child(operation="mark", phase="after_replace", ttl=120, now=110)
+        old_token = json.loads(self.marker.read_text())["lease_token"]
+        writer = self.child(operation="mark", phase="after_replace", ttl=120, now=100)
         writer.expect(self, "boundary")
         committed = self.marker.read_bytes()
-        old_holder = self.child(operation="release", token=100, probe_lock=True)
+        old_holder = self.child(operation="release", token=old_token, probe_lock=True)
         self.assertTrue(old_holder.expect(self, "lock_probe")["blocked"])
         old_holder.send("lock")
         self.kill(writer)
         self.assertFalse(self.finish(old_holder))
         self.assertEqual(self.marker.read_bytes(), committed)
-        self.assert_lease(111, 230)
+        self.assert_lease(101, 220)
+
+    def test_same_timestamp_reacquisition_rejects_a_previous_process_token(self):
+        first = self.finish(self.child(operation="acquire", ttl=60, now=100))
+        self.assertTrue(self.finish(self.child(operation="release", token=first)))
+        current = self.finish(self.child(operation="acquire", ttl=60, now=100))
+        self.assertNotEqual(first, current, "separate leases need separate release tokens")
+        committed = self.marker.read_bytes()
+        self.assertFalse(self.finish(self.child(operation="release", token=first)))
+        self.assertEqual(self.marker.read_bytes(), committed)
+        self.assert_lease(101, 160)
+        self.assertTrue(self.finish(self.child(operation="release", token=current)))
+        self.assertFalse(self.marker.exists())
+
+    def test_legacy_process_token_cannot_release_a_new_same_timestamp_marker(self):
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text(json.dumps({"task_id": TASK_ID, "delegated_at": 100, "ttl_s": 60}))
+        self.assert_lease(101, 160)
+        self.finish(self.child(operation="mark", ttl=60, now=100))
+        committed = self.marker.read_bytes()
+        self.assertFalse(self.finish(self.child(operation="release", token=100)))
+        self.assertEqual(self.marker.read_bytes(), committed)
+        self.assert_lease(101, 160)
+        current = json.loads(committed)["lease_token"]
+        self.assertTrue(self.finish(self.child(operation="release", token=current)))
 
 
 if __name__ == "__main__":
