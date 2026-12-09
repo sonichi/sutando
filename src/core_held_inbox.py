@@ -45,6 +45,7 @@ LAUNCH = ("state", "core-held-inbox.launch.lock")
 CURRENT = ("state", "core-held-inbox.current.lock")
 STAND_DOWN = ("state", "core-held-inbox.stand-down")
 RESERVE_POLL_S = 1.0
+CLAIM_POLL_S = 0.05
 
 
 def _log(*parts) -> None:
@@ -195,10 +196,18 @@ class Claim:
         self.lock.close()
 
 
-def claim(workspace: Path) -> Optional[Claim]:
+def claim(workspace: Path, *, sleep: Callable[[float], None] = time.sleep, tries: int = 100) -> Optional[Claim]:
     """The inbox for this loop, else None when another loop watches it."""
     lock = _lock(workspace)
-    return Claim(lock, _lock(workspace, CURRENT)) if lock is not None else None
+    if lock is None:
+        return None
+    # Only a probe (older_loop_watching) holds CURRENT apart from LOCK's holder, and only for an instant.
+    for _ in range(tries):
+        current = _lock(workspace, CURRENT)
+        if current is not None:
+            break
+        sleep(CLAIM_POLL_S)
+    return Claim(lock, current)
 
 
 def older_loop_watching(workspace: Path) -> bool:

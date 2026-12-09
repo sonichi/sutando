@@ -323,6 +323,28 @@ class HandOver(HeldInbox):
                 states.append(box.step())
         self.assertEqual((states[-1], self.launches), ("stood-down", []), states)
 
+    def test_a_loop_claiming_the_inbox_while_a_switch_probes_it_is_still_current(self):
+        # Review: the probe holds CURRENT for an instant; a loop claiming then must not come up without it.
+        probe, slept = chi._lock(self.ws, chi.CURRENT), []
+
+        def sleep(s):
+            slept.append(s)
+            probe.close()
+        got = chi.claim(self.ws, sleep=sleep)
+        self.addCleanup(got.close)
+        self.assertIsNotNone(got.current)
+        self.assertEqual(len(slept), 1)
+        self.assertFalse(chi.older_loop_watching(self.ws))
+
+    def test_a_loop_holding_only_the_inbox_lock_is_an_older_one(self):
+        older = chi._lock(self.ws)
+        self.addCleanup(older.close)
+        self.assertTrue(chi.older_loop_watching(self.ws))
+        older.close()
+        current = chi.claim(self.ws)
+        self.addCleanup(current.close)
+        self.assertFalse(chi.older_loop_watching(self.ws))
+
     def test_a_request_from_before_the_loop_started_is_not_for_it(self):
         self.hold()
         self.request().write_text(json.dumps({"at": self.t - 10}))
