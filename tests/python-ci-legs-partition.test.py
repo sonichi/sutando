@@ -75,10 +75,15 @@ def matrix_legs() -> int:
     return len(m.group(1).split(","))
 
 
-# The leg layout ci.yml encodes: cost-sharded legs, then the load-sensitive pair as the last two.
+# The leg layout ci.yml encodes: cost-sharded legs, then the load-sensitive legs, then the serial leg last.
 SERIAL_LEG = matrix_legs()
-LOAD_LEG = SERIAL_LEG - 1
-SHARED_LEGS = range(1, LOAD_LEG)
+_job = CI.read_text().split("\n  python-standalone-tests:\n", 1)[1]
+N_SHARED = int(re.search(r"^ {10}SHARED_LEGS=(\d+)$", _job, re.M).group(1))
+N_LOAD = int(re.search(r"^ {10}LOAD_LEGS=(\d+)$", _job, re.M).group(1))
+assert N_SHARED + N_LOAD + 1 == SERIAL_LEG, "ci.yml's SHARED_LEGS + LOAD_LEGS + 1 must equal the matrix size"
+LOAD_LEG = N_SHARED + 1
+LOAD_RANGE = range(LOAD_LEG, SERIAL_LEG)
+SHARED_LEGS = range(1, N_SHARED + 1)
 ALL_LEGS = range(1, SERIAL_LEG + 1)
 
 
@@ -137,15 +142,19 @@ def main() -> int:
     shared = sorted(set(listed) & {f for s in SHARED_LEGS for f in legs[s][1]})
     if shared:
         fails.append(f"load-sensitive suite(s) in legs 1-{SHARED_LEGS[-1]}: {shared[:3]}")
-    leg6, leg7 = legs[LOAD_LEG][1], legs[SERIAL_LEG][1]
+    leg6 = [f for s in LOAD_RANGE for f in legs[s][1]]
+    leg7 = legs[SERIAL_LEG][1]
     if not serial:
         fails.append(f"the list tags no suite `serial`, so leg {SERIAL_LEG} has nothing to run")
     if sorted(leg6) != sorted(paired):
-        fails.append(f"leg {LOAD_LEG} runs {len(leg6)} suites, not exactly the {len(paired)} listed without `serial`")
+        fails.append(f"legs {LOAD_LEG}-{SERIAL_LEG - 1} run {len(leg6)} suites, not exactly the {len(paired)} listed without `serial`")
+    for s_ in LOAD_RANGE:
+        if not legs[s_][1]:
+            fails.append(f"load leg {s_} runs no suite")
+        elif [cost.get(f, 1) for f in legs[s_][1]] != sorted((cost.get(f, 1) for f in legs[s_][1]), reverse=True):
+            fails.append(f"leg {s_} is not ordered heaviest first")
     if sorted(leg7) != sorted(serial):
         fails.append(f"leg {SERIAL_LEG} runs {leg7}, not exactly the `serial` suites {serial}")
-    if [cost.get(f, 1) for f in leg6] != sorted((cost.get(f, 1) for f in leg6), reverse=True):
-        fails.append(f"leg {LOAD_LEG} is not ordered heaviest first")
     # The step's rule: shared legs take the host's core count, the load leg two, the serial leg one. Checked
     # on a 2-core and an 8-core host so a valid 2-core value is never read as hardcoding.
     for nproc in (2, 8):
@@ -153,8 +162,9 @@ def main() -> int:
         shared = {s: got[s][2] for s in SHARED_LEGS}
         if set(shared.values()) != {str(nproc)}:
             fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc}")
-        if got[LOAD_LEG][2] != "2":
-            fails.append(f"on a {nproc}-core host leg {LOAD_LEG} runs with {got[LOAD_LEG][2]} workers, not 2")
+        for s_ in LOAD_RANGE:
+            if got[s_][2] != "2":
+                fails.append(f"on a {nproc}-core host leg {s_} runs with {got[s_][2]} workers, not 2")
         if got[SERIAL_LEG][2] != "1":
             fails.append(f"on a {nproc}-core host leg {SERIAL_LEG} runs with {got[SERIAL_LEG][2]} workers, not 1")
 
@@ -183,7 +193,7 @@ def main() -> int:
     if fails:
         return 1
     print(f"PASS: ci.yml's {len(legs)} legs run all {len(gated)} discovered suites exactly once "
-          f"({'/'.join(str(len(legs[s][1])) for s in legs)}); {len(paired)} listed in leg {LOAD_LEG} (heaviest first, two "
+          f"({'/'.join(str(len(legs[s][1])) for s in legs)}); {len(paired)} listed across legs {LOAD_LEG}-{SERIAL_LEG - 1} (heaviest first, two "
           f"workers), {len(serial)} `serial` alone in leg {SERIAL_LEG}, on 2- and 8-core hosts; a stale, duplicate or "
           f"badly tagged list entry stops every leg with exit 3; an untagged list stops leg {SERIAL_LEG} with its reason")
     return 0

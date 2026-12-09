@@ -91,15 +91,12 @@ if [ -n "${COVERAGE_GATE_PRECOMPUTED:-}" ]; then
 if [ ! -f .coverage ] && ls .coverage.* >/dev/null 2>&1; then
     python3 -m coverage combine --quiet
 fi
-if [ -f .coverage ] && [ ! -f coverage.xml ]; then
-    python3 -m coverage xml --quiet
-fi
-if [ ! -f .coverage ] || [ ! -f coverage.xml ]; then
-    echo "coverage-gate: COVERAGE_GATE_PRECOMPUTED is set but neither .coverage / coverage.xml nor any .coverage.* fragment is present." >&2
+if [ ! -f .coverage ]; then
+    echo "coverage-gate: COVERAGE_GATE_PRECOMPUTED is set but neither .coverage nor any .coverage.* fragment is present." >&2
     echo "  The instrumented suite run must produce and hand over its data." >&2
     exit 2
 fi
-echo "coverage-gate: using precomputed coverage data (.coverage, coverage.xml)."
+echo "coverage-gate: using precomputed coverage data (.coverage)."
 rm -f diff-cover.md
 else
 echo "coverage-gate: running Python suite under instrumentation..."
@@ -213,13 +210,27 @@ if [ "$failed" -ne 0 ]; then
 fi
 
 python3 -m coverage combine --quiet
-python3 -m coverage xml --quiet
 fi
+
+# One data file, three independent readers, run side by side. The XML is what
+# diff-cover gates on (a failure is fatal); the JSON is advisory; the report is informational.
+if [ ! -f coverage.xml ]; then
+    python3 -m coverage xml --quiet & xml_pid=$!
+else
+    xml_pid=""
+fi
+python3 -m coverage json --quiet -o coverage.json & json_pid=$!
+python3 -m coverage report --skip-covered --sort=cover > coverage-report.txt || true
+if [ -n "$xml_pid" ]; then wait "$xml_pid"; fi
+json_rc=0
+wait "$json_pid" || json_rc=$?
 
 echo
 echo "── whole-tree coverage (informational) ─────────────────────────"
-python3 -m coverage report --skip-covered --sort=cover | tail -15
-total="$(python3 -m coverage report --format=total 2>/dev/null || echo '?')"
+tail -15 coverage-report.txt
+total="$(awk '/^TOTAL/ { t = $NF } END { sub(/%$/, "", t); print t }' coverage-report.txt)"
+[ -n "$total" ] || total='?'
+rm -f coverage-report.txt
 echo "TOTAL: ${total}%"
 echo "─────────────────────────────────────────────────────────────────"
 echo
@@ -241,7 +252,7 @@ fi
 # JSON retains each file's source root; XML class filenames can alias paths.
 # This diagnostic is advisory and must not change diff-cover's verdict.
 report="diff-cover.md"
-if ! python3 -m coverage json --quiet -o coverage.json; then
+if [ "$json_rc" -ne 0 ]; then
     echo "coverage-gate: unmeasured-file diagnostic unavailable (JSON report failed)." >&2
 elif unmeasured="$(python3 scripts/coverage_unmeasured.py "$BASE" coverage.json)" \
    && [ -n "$unmeasured" ]; then

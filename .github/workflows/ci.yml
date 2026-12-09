@@ -443,16 +443,16 @@ jobs:
         run: bash packages/ag2-sparrow/tools/publish_gate.sh 3 ${{ matrix.shard }}
 
   python-standalone-tests:
-    name: python standalone tests (${{ matrix.shard }}/18)
+    name: python standalone tests (${{ matrix.shard }}/22)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Legs 1-16 share the files by measured cost; legs 17-18 run the load-sensitive
+    # Legs 1-18 share the files by measured cost; legs 19-22 run the load-sensitive
     # suites (see the step). The coverage-gate job combines every leg's data.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
     # Split out of `tsc + tests` so the three suites run beside each other rather
     # than one after another. Same environment, same commands — only sequencing.
     # 20, not 15: the suite now runs under coverage instrumentation (the only
@@ -525,8 +525,9 @@ jobs:
         run: |
           # Records are collected per file and replayed below in the leg's own
           # order (heaviest first), so `failed_files` keeps that order.
-          # Cost-shared legs; the matrix is these plus the load-sensitive pair after them.
-          SHARED_LEGS=16
+          # Cost-shared legs; the matrix is these plus the load-sensitive legs and the serial leg after them.
+          SHARED_LEGS=18
+          LOAD_LEGS=3
           failed=0
           failed_files=()
           WORKERS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
@@ -541,8 +542,8 @@ jobs:
           LIST=tests/python-load-sensitive-suites.txt
           if [ "${SHARD:-1}" -gt "$SHARED_LEGS" ]; then
             # The last leg runs the list's `serial` suites alone, so they never share a runner's CPU.
-            KIND=only; WORKERS=2; [ "${SHARD:-1}" = $((SHARED_LEGS + 2)) ] && { KIND=serial; WORKERS=1; }
-            bash scripts/select-load-sensitive-suites.sh "$KIND" "$LIST" "$RECDIR" < "$RECDIR/all" > "$RECDIR/sensitive"
+            KIND=only; WORKERS=2; [ "${SHARD:-1}" = $((SHARED_LEGS + LOAD_LEGS + 1)) ] && { KIND=serial; WORKERS=1; }
+            bash scripts/select-load-sensitive-suites.sh "$KIND" "$LIST" "$RECDIR" "$LOAD_LEGS" "$((SHARD - SHARED_LEGS))" tests/python-suite-costs.txt < "$RECDIR/all" > "$RECDIR/sensitive"
             bash scripts/shard-by-cost.sh 1 1 tests/python-suite-costs.txt < "$RECDIR/sensitive" > "$RECDIR/files"
             SELECTED="$RECDIR/sensitive"
           else
@@ -646,6 +647,8 @@ jobs:
         with:
           # diff-cover needs the base branch locally to compute changed lines.
           fetch-depth: 0
+          # History without blobs: diff-cover reads only the changed files, fetched on demand.
+          filter: blob:none
 
       - name: Install coverage tooling
         run: python3 -m pip install coverage diff-cover
