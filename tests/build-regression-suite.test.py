@@ -98,27 +98,30 @@ class RegressionSuiteTests(unittest.TestCase):
     def test_changed_or_unverifiable_case_definitions_are_rejected(self):
         suite, run = source_suite(), recorded_run()
         invalid = []
+        definition_mismatch = "case definitions do not match"
         changed = copy.deepcopy(suite)
         changed["cases"][1]["prompt"] += " now"
-        invalid.append((changed, run))
+        invalid.append(("changed prompt", changed, run, definition_mismatch))
         changed = copy.deepcopy(suite)
         changed["cases"][1]["expect"]["json_equals"] = False
-        invalid.append((changed, run))
+        invalid.append(("changed expectation", changed, run, definition_mismatch))
         changed = copy.deepcopy(suite)
         changed["cases"].pop()
-        invalid.append((changed, run))
+        invalid.append(("removed case", changed, run, definition_mismatch))
         changed = copy.deepcopy(run)
         del changed["suite"]["case_fingerprints"]
-        invalid.append((suite, changed))
-        for fingerprints in ([], {}, {"stable": "sha256:" + "g" * 64}):
+        invalid.append(("missing fingerprints", suite, changed, definition_mismatch))
+        malformed_hash = {**run["suite"]["case_fingerprints"], "stable": "sha256:" + "g" * 64}
+        for name, fingerprints in (("fingerprint list", []), ("empty fingerprints", {}),
+                                   ("malformed fingerprint", malformed_hash)):
             changed = copy.deepcopy(run)
             changed["suite"]["case_fingerprints"] = fingerprints
-            invalid.append((suite, changed))
+            invalid.append((name, suite, changed, r"invalid suite\.case_fingerprints"))
         changed = copy.deepcopy(run)
         changed["suite"]["name"] = "other"
-        invalid.append((suite, changed))
-        for original, saved in invalid:
-            with self.subTest(suite=original, run=saved), self.assertRaises(ValueError):
+        invalid.append(("changed suite name", suite, changed, "source suite names differ"))
+        for name, original, saved, message in invalid:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
                 builder.build_regression_suite(original, saved)
 
     def test_incomplete_duplicate_and_unsupported_runs_are_rejected(self):
@@ -127,46 +130,50 @@ class RegressionSuiteTests(unittest.TestCase):
         changed = copy.deepcopy(run)
         changed["cases"].pop()
         changed["summary"] = bench.summarize(changed["cases"])
-        invalid.append(changed)
+        invalid.append(("missing result", changed, "saved run is incomplete"))
         changed = copy.deepcopy(run)
         changed["cases"].append(copy.deepcopy(changed["cases"][0]))
         changed["summary"] = bench.summarize(changed["cases"])
-        invalid.append(changed)
+        invalid.append(("duplicate result", changed, "repeats a case/repetition pair"))
         changed = copy.deepcopy(run)
         changed["cases"][0]["repetition"] = 3
-        invalid.append(changed)
+        invalid.append(("out-of-range repetition", changed, r"repetition exceeds configuration\.repeat"))
         changed = copy.deepcopy(run)
         changed["cases"][0]["status"] = "unknown"
-        invalid.append(changed)
+        invalid.append(("unknown result status", changed, "unsupported result status"))
         changed = copy.deepcopy(run)
         changed["cases"][2]["passed"] = True
-        invalid.append(changed)
+        invalid.append(("passing timeout", changed, "inconsistent timeout result"))
         changed = copy.deepcopy(run)
         changed["cases"][2]["response"] = "unexpected"
-        invalid.append(changed)
+        invalid.append(("timeout with a response", changed, "inconsistent timeout result"))
         changed = copy.deepcopy(run)
         del changed["cases"][0]["response"]
-        invalid.append(changed)
-        for configuration in ({}, None, {"repeat": 0}, {"repeat": True}, {"repeat": 10 ** 30}):
+        invalid.append(("completed result without a response", changed, "must retain their response"))
+        for name, configuration in (("missing repeat", {}), ("null configuration", None),
+                                    ("zero repeat", {"repeat": 0}), ("boolean repeat", {"repeat": True})):
             changed = copy.deepcopy(run)
             changed["configuration"] = configuration
-            invalid.append(changed)
+            invalid.append((name, changed, r"positive integer configuration\.repeat"))
+        changed = copy.deepcopy(run)
+        changed["configuration"]["repeat"] = 10 ** 30
+        invalid.append(("huge repeat", changed, "saved run is incomplete"))
         for schema in (None, True, 2):
             changed = copy.deepcopy(run)
             changed["schema"] = schema
-            invalid.append(changed)
+            invalid.append((f"schema {schema!r}", changed, "saved run must have schema=1"))
         changed = copy.deepcopy(run)
         changed["run_id"] = ""
-        invalid.append(changed)
+        invalid.append(("empty run id", changed, "must have a nonempty run_id"))
         for field in ("attempts", "passed", "failed", "pass_rate", "no_response"):
             changed = copy.deepcopy(run)
             changed["summary"][field] = 0
-            invalid.append(changed)
+            invalid.append((f"wrong summary {field}", changed, f"summary disagrees with result rows: {field}"))
         changed = copy.deepcopy(run)
         changed["summary"]["failed"] = True
-        invalid.append(changed)
-        for saved in invalid:
-            with self.subTest(run=saved), self.assertRaises(ValueError):
+        invalid.append(("boolean failed count", changed, r"summary\.failed must be an integer"))
+        for name, saved, message in invalid:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
                 builder.build_regression_suite(suite, saved)
 
     def test_optional_failed_summary_and_omitted_empty_expect_are_compatible(self):
@@ -179,10 +186,10 @@ class RegressionSuiteTests(unittest.TestCase):
         self.assertEqual(builder.build_regression_suite(suite, run)["cases"], suite["cases"])
 
     def test_output_rejects_non_json_case_metadata(self):
-        suite = source_suite()
+        suite, run = source_suite(), recorded_run()
         suite["cases"][1]["metadata"] = float("nan")
-        with self.assertRaises(ValueError):
-            builder.build_regression_suite(suite, recorded_run(suite))
+        with self.assertRaisesRegex(ValueError, "numbers must be finite"):
+            builder.build_regression_suite(suite, run)
 
     def test_writer_refuses_an_existing_destination(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -211,13 +218,13 @@ class RegressionCliTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=10)
 
     def test_cli_exports_a_loadable_suite_without_modifying_inputs(self):
-        original = (self.suite.read_bytes(), self.run.read_bytes())
+        suite_bytes, run_bytes = self.suite.read_bytes(), self.run.read_bytes()
+        expected = builder.build_regression_suite(json.loads(suite_bytes), json.loads(run_bytes))
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        selected = bench.load_suite(self.output)
-        self.assertEqual([case["id"] for case in selected["cases"]], ["retry", "late"])
+        self.assertEqual(bench.load_suite(self.output), expected)
         self.assertIn("2 failed-at-least-once", result.stdout)
-        self.assertEqual((self.suite.read_bytes(), self.run.read_bytes()), original)
+        self.assertEqual((self.suite.read_bytes(), self.run.read_bytes()), (suite_bytes, run_bytes))
         self.assertEqual(list(self.output.parent.glob(".regression-*")), [])
         if os.name == "posix":
             self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
@@ -234,13 +241,19 @@ class RegressionCliTests(unittest.TestCase):
     def test_cli_invalid_input_preserves_existing_artifacts(self):
         self.output.parent.mkdir()
         self.output.write_text("preserve")
-        invalid = ("[]", "{", self.run.read_text().replace('"schema": 1', '"schema": 1, "schema": 1', 1))
-        for raw in invalid:
-            with self.subTest(raw=raw):
+        duplicate_key = self.run.read_text().replace('"schema": 1', '"schema": 1, "schema": 1', 1)
+        invalid = (
+            ("non-object run", "[]", "expected a Sutando benchmark run object"),
+            ("malformed JSON", "{", "Expecting property name"),
+            ("duplicate schema key", duplicate_key, "duplicate JSON object key"),
+        )
+        for name, raw, message in invalid:
+            with self.subTest(name=name):
                 self.run.write_text(raw)
                 result = self.invoke()
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("build-regression-suite:", result.stderr)
+                self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.output.read_text(), "preserve")
 
@@ -262,7 +275,7 @@ class RegressionCliTests(unittest.TestCase):
     def test_cli_never_publishes_over_either_input(self):
         before = (self.suite.read_bytes(), self.run.read_bytes())
         for path in (self.suite, self.run):
-            with self.subTest(path=path):
+            with self.subTest(input_file=path.name):
                 self.output = path
                 result = self.invoke()
                 self.assertEqual(result.returncode, 2)
