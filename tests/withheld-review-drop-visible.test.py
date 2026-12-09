@@ -667,6 +667,73 @@ with tempfile.TemporaryDirectory() as td:
                 retried()
                 check(told(tid) == [OWNER_DM],
                       f"r) (delivered first: {delivered_first}) the owner is told exactly once ({told(tid)})")
+            # --- (s) the bridge restarted: a queued result whose task this process never accepted is held,
+            # marked dropped and listed by the probe; its notice names no owner, so it is never sent
+            def restart():
+                for memory in (m._ACCEPTED_TASKS, m._UNBINDABLE, m._WITHHELD_TASK_OUTPUT, m._REVIEW_ROOM_REFUSALS):
+                    memory.clear()
+
+            marks, real_mark = [], m.team_result_guard.mark_review_dropped
+
+            def marking(*args, **kw):
+                marks.append(real_mark(*args, **kw))
+                return marks[-1]
+
+            for recorded in (True, False):
+                tid = f"task-restart-{'recorded' if recorded else 'unrecorded'}"
+                text = f"[channel: !elsewhere:ag2.space]\n{tid} output\n"
+                clean = lambda s: f"{tid} output" not in s and "!elsewhere" not in s  # noqa: E731
+                lane("", AGENT, OWNER, OWNER_DM)
+                if recorded:
+                    pending_record(tid, owner="")
+                else:
+                    write_task(tid)
+                review = m.team_result_guard.withheld_review_artifact(m._STATE, tid, text)
+                check(review.is_file() == recorded, f"s) ({tid}: its review record is on disk first: {recorded})")
+                restart()
+                sent.clear()
+                logged.clear()
+                marks.clear()
+                # marked at the epoch: the probe names only the four oldest drops
+                with mock.patch.object(m.time, "time", lambda: 0.0), \
+                        mock.patch.object(m.team_result_guard, "mark_review_dropped", marking):
+                    got = m._guarded_result_body(tid, text, queued=True)
+                review = m.team_result_guard.withheld_review_artifact(m._STATE, tid, text)
+                record = json.loads(review.read_text())
+                why = (record.get("dropped") or {}).get("why", "")
+                check(got[0] == "[no-send]" and "held" in (got[1] or "") and not sent,
+                      f"s) {tid}: the result is held and nothing is sent to any room ({got}, {sent})")
+                check("held:" in why and "this bridge did not accept its task" in why
+                      and not record.get("review_owner"),
+                      f"s) {tid}: its record is marked dropped with the restart reason, no owner bound ({why!r})")
+                check(tid in [d["task_id"] for d in m.team_result_guard.dropped_reviews(m._STATE)],
+                      f"s) {tid}: the dropped reviews list it")
+                result = load_health_check().check_withheld_reviews_dropped(root)
+                check(result["status"] == "warn" and tid in result["detail"] and clean(result["detail"]),
+                      f"s) {tid}: the health-check probe warns and names the task, not its content ({result})")
+                entry_path = m._drop_notice_ledger(review.stem)
+                entry = json.loads(entry_path.read_text())
+                check((entry.get("owner"), entry.get("room"), entry.get("queued")) == ("", "", False)
+                      and entry.get("task") == tid and clean(entry_path.read_text()),
+                      f"s) {tid}: its notice is entered held, bound to no owner or room ({entry})")
+                check(any("HELD" in ln and "did not accept its task" in ln for ln in logged)
+                      and any(f"task {tid} is held: no verified owner DM" in ln for ln in logged)
+                      and all(clean(ln) for ln in logged),
+                      f"s) {tid}: the hold and the held notice are logged, without the content")
+                before = (review.read_text(), entry_path.read_text(), sorted(p.name for p in ledgers.iterdir()))
+                with mock.patch.object(m.team_result_guard, "mark_review_dropped", marking):
+                    same = m._guarded_result_body(tid, text, queued=True)  # the next pass of this process
+                    restart()
+                    again = m._guarded_result_body(tid, text, queued=True)  # and after another restart
+                check(marks == [True, False] and same == got and again[0] == "[no-send]" and "held" in again[1]
+                      and before == (review.read_text(), entry_path.read_text(),
+                                     sorted(p.name for p in ledgers.iterdir())),
+                      f"s) {tid}: later passes mark nothing again and enter no second notice ({marks})")
+                retried()
+                check(not list(m.RESULTS_DIR.rglob(f"*withheld-dropped-{review.stem}*"))
+                      and not [(r, b) for r, b in sent if tid in b]
+                      and any(f"{review.stem}: the dropped notice stays held" in ln for ln in logged),
+                      f"s) {tid}: no notice is queued or sent, even with the owner and DM verified ({sent})")
     finally:
         for n, v in saved.items():
             setattr(m, n, v)
