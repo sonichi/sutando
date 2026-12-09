@@ -287,6 +287,22 @@ class HandOver(HeldInbox):
             self.assertEqual(box.step(), "stood-down")
         self.assertEqual(self.launches, [])
 
+    def test_a_hold_set_while_the_loop_waited_for_the_launch_keeps_it_serving(self):
+        # Review: the request and a fresh refusal's hold can both land between the loop's first read
+        # and its launch; that hold's own watcher exits on this loop's lock.
+        box, real = self.inbox(), chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            self.request().write_text(json.dumps({"at": self.t}))
+            self.hold(started_at=self.t + 1)
+            return real(ws, wait_s, **kw)
+        from unittest import mock
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            self.assertEqual(box.step(), "held")
+        self.assertEqual(self.launches, [])
+        self.assertFalse(self.request().exists())
+        self.assertEqual(box.step(), "held")
+
     def test_a_request_from_before_the_loop_started_is_not_for_it(self):
         self.hold()
         self.request().write_text(json.dumps({"at": self.t - 10}))

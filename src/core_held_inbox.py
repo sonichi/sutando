@@ -97,6 +97,14 @@ class HeldInbox:
         path.unlink(missing_ok=True)
         return True
 
+    def stands_down(self, hold: Optional[dict]) -> bool:
+        """Whether a stand-down asked of this loop ends it, given the hold binding now: asked because the
+        caller's core came up, a hold binding again since is this loop's to serve."""
+        if not self.asked_to_stand_down() or hold is not None:
+            return False
+        self.log("standing down: the core is being launched elsewhere")
+        return True
+
     def step(self) -> str:
         """One tick. 'launched' when the core came up, 'stood-down' when a caller launched it instead
         (either ends the loop), else what it did."""
@@ -106,9 +114,7 @@ class HeldInbox:
         lifted = clh.release_on_account_change(self.ws, at)
         # The launcher's own predicate: a hold another model family or account set does not stop it.
         hold = clh.binding_hold(self.ws, at, clh.launch_identity(self.ws))
-        # Asked because the caller's core came up; a hold binding again since is this loop's to serve.
-        if self.asked_to_stand_down() and hold is None:
-            self.log("standing down: the core is being launched elsewhere")
+        if self.stands_down(hold):
             return "stood-down"
         if hold:
             for path in self.pending():
@@ -138,10 +144,12 @@ class HeldInbox:
         if launch is None:
             return "reserved"
         try:
-            # Asked while this loop waited for the launch: the core came up through the caller.
-            if self.asked_to_stand_down():
-                self.log("standing down: the core is being launched elsewhere")
+            # Read again: the caller may have launched the core, or a hold been set, while this loop waited.
+            hold = clh.binding_hold(self.ws, self.now(), clh.launch_identity(self.ws))
+            if self.stands_down(hold):
                 return "stood-down"
+            if hold:
+                return "held"
             self.last_launch = at
             self.log("the hold is lifted" + (" (another account)" if lifted else "") + "; launching the core")
             rc = self.launch(self.repo)
