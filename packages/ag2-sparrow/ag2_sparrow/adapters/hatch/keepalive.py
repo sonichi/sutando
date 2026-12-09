@@ -24,14 +24,14 @@ import datetime
 import math
 import json
 import os
-import shlex
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from ... import _dirs, agent_identity, delivery_destination, diagnostics, task_hold, workspace_lock
+from ... import (_dirs, agent_identity, delivery_destination, diagnostics, gateway_instance, task_hold,
+                 workspace_lock)
 from ...persisted_number import bounded_number
 from . import cli as _cli, liveness, task_fields
 
@@ -60,7 +60,11 @@ NO_HEALTH_COMMAND, UNKNOWN_ENV = "no-health-command", "unknown-env"
 OLD_DRAIN = "drain-predates-send-lock"
 # How long a live drain may go without its lane record before it counts as an older drain.
 LANE_GRACE_S = 120
+# Another install's upgrade of this Python environment is unsettled: nothing is restarted.
+UPGRADE_HELD = "upgrade-held"
 REASON_HINTS = {
+    UPGRADE_HELD: "another install's ag2-sparrow upgrade of this Python environment is not settled, "
+                  "so its files are unverified and Sparrow is not restarted until it settles",
     HOOK_NOT_RUNNING: f"the hook has not run in the last {HOOK_STALE_S // 60} minutes; see "
                       "the hook run line above",
     TASK_NOT_PICKED_UP: f"an s.space task has been open over {TASK_PICKUP_S // 60} minutes: "
@@ -98,6 +102,15 @@ STOP_WAIT_S = 20.0
 START_WAIT_S = 30.0
 
 
+def task_name() -> str:
+    """The keepawake task of this install (cli.instance): a named instance's carries its name."""
+    return f"{TASK}{gateway_instance.suffix(_cli.instance())}"
+
+
+def log_name() -> str:
+    return LOG_NAME.replace(".log", f"{gateway_instance.suffix(_cli.instance())}.log")
+
+
 def default_cron_dir() -> Path:
     return _cli._home() / "workspace" / "cron.d" / "minutely"
 
@@ -109,7 +122,7 @@ def cron_dir(cfg: dict) -> Path:
 def log_path(cfg: dict, override: str | None = None) -> Path:
     if override:
         return Path(override).expanduser()
-    return Path(cfg["KEEPALIVE_LOG"]) if cfg.get("KEEPALIVE_LOG") else _cli._home() / LOG_NAME
+    return Path(cfg["KEEPALIVE_LOG"]) if cfg.get("KEEPALIVE_LOG") else _cli._home() / log_name()
 
 
 def _state_dir(cfg: dict) -> Path:
@@ -120,29 +133,29 @@ def _activity_file(cfg: dict) -> Path:
     return Path(cfg.get("ACTIVITY_FILE") or _cli._home() / ".muse" / "last_active")
 
 
-def task_file(name: str = TASK, minutes: int = INTERVAL_MIN) -> str:
-    return f"{name}__interval@{minutes}m.md"
+def task_file(name: "str | None" = None, minutes: int = INTERVAL_MIN) -> str:
+    return f"{name or task_name()}__interval@{minutes}m.md"
 
 
 def health_command(command: str) -> str:
     """REMOTE_HEALTH_COMMAND for Sparrow: this adapter's health row."""
-    return shlex.join([command, "keepalive", "health"])
+    return _cli.command_line(command, "keepalive", "health")
 
 
 def keepawake_command(command: str) -> str:
-    return f"timeout {RUN_TIMEOUT_S} {shlex.join([command, 'keepalive', 'keepawake'])}"
+    return f"timeout {RUN_TIMEOUT_S} {_cli.command_line(command, 'keepalive', 'keepawake')}"
 
 
 def register_step(cfg: dict) -> str:
     """What the agent must do: Hatch's scheduler does not run task files dropped on disk."""
     return (f"create a scheduled task through your scheduler (a file on disk is not enough): "
-            f"name {TASK}, every {INTERVAL_MIN} minutes, running exactly: "
+            f"name {task_name()}, every {INTERVAL_MIN} minutes, running exactly: "
             f"{keepawake_command(_command(cfg))} ; then confirm it appears in your scheduled "
             "task list")
 
 
 def render_task(command: str) -> str:
-    return (f"{TASK_MARKER}\n# {TASK} (every {INTERVAL_MIN} minutes)\n\n"
+    return (f"{TASK_MARKER}\n# {task_name()} (every {INTERVAL_MIN} minutes)\n\n"
             "Run this command once, then stop. It keeps this agent awake, restarts the AG2 "
             "Space listener (Sparrow) only if it is down, and appends one line to the "
             "keepalive log. Change nothing else, retry nothing, and post nothing anywhere.\n\n"
@@ -238,11 +251,11 @@ def _install_task(directory: Path, text: str, force: bool) -> bool:
     """Write the task; a same-named task install did not write is kept unless `force`.
     False = kept, ours not installed."""
     target = directory / task_file()
-    others = [p for p in _found(directory, TASK) if p != target]
+    others = [p for p in _found(directory, task_name()) if p != target]
     foreign = [p for p in [target, *others] if p.exists() and not _ours(p)]
     if foreign and not force:
         for p in foreign:
-            print(f"NOTE keepalive: {p} was not written by install (a hand-made {TASK}?), so "
+            print(f"NOTE keepalive: {p} was not written by install (a hand-made {task_name()}?), so "
                   f"it was kept and {target.name} was not installed; re-run with --force to "
                   "replace it")
         return False
@@ -262,10 +275,10 @@ def _remove_old_tasks(directory: Path, force: bool) -> None:
             ours = _ours(p)
             if ours or force:
                 p.unlink()
-                print(f"removed: {p} (replaced by {TASK})" + ("" if ours else " (hand-made)"))
+                print(f"removed: {p} (replaced by {task_name()})" + ("" if ours else " (hand-made)"))
             else:
                 print(f"NOTE keepalive: {p} was not written by install, so it was kept; "
-                      f"{TASK} replaces it, so remove it, or re-run with --force")
+                      f"{task_name()} replaces it, so remove it, or re-run with --force")
 
 
 def install_tasks(cfg: dict, force: bool) -> None:
@@ -273,16 +286,18 @@ def install_tasks(cfg: dict, force: bool) -> None:
     directory = cron_dir(cfg)
     if _install_task(directory, render_task(_command(cfg)), force):
         print(f"keepalive: {directory / task_file()} (install record), log {log_path(cfg)}")
-    _remove_old_tasks(directory, force)
-    print(f"REQUIRED keepalive: {TASK} every {INTERVAL_MIN} minutes: "
+    if not _cli.instance():
+        _remove_old_tasks(directory, force)
+    print(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
           f"{keepawake_command(_command(cfg))} (register it through your scheduler)")
 
 
 def uninstall_tasks(cfg: dict) -> int:
     directory, rc = cron_dir(cfg), 0
-    found = [p for name in (TASK, *OLD_TASKS) for p in _found(directory, name)]
+    old = () if _cli.instance() else OLD_TASKS
+    found = [p for name in (task_name(), *old) for p in _found(directory, name)]
     if not found:
-        print(f"nothing to remove: no {TASK} task in {directory}")
+        print(f"nothing to remove: no {task_name()} task in {directory}")
     for p in found:
         if _ours(p):
             p.unlink()
@@ -350,12 +365,12 @@ def restart_listener(cfg: dict, bound: "tuple | None" = None) -> "tuple[bool | N
         return False, (f"{_cli.service_path()} is installed but systemctl --user did not answer; "
                        "no detached Sparrow is started beside that service")
     if bound is not None and owner != "ours":
-        return False, f"{_cli.SERVICE_NAME} is no longer this install's unit; nothing was restarted"
+        return False, f"{_cli.service_name()} is no longer this install's unit; nothing was restarted"
     if owner == "ours":
         # A unit left failed by its start limit stays down until reset.
         props = _cli._unit_props()
         if props is None:
-            return False, (f"systemctl --user show {_cli.SERVICE_NAME} did not give a well-formed state; "
+            return False, (f"systemctl --user show {_cli.service_name()} did not give a well-formed state; "
                            "it was neither reset nor restarted")
         if bound is not None:
             why = _generation_moved(cfg, props, *bound[1:]) if bound[0] == "running" \
@@ -365,15 +380,15 @@ def restart_listener(cfg: dict, bound: "tuple | None" = None) -> "tuple[bool | N
         if bound is not None and bound[0] == "stopped":
             # Only `start`, a no-op for a unit that came up after the check; a failed unit that
             # needs reset-failed is left to the next pass's down-listener restart.
-            r = _cli._systemctl(("--user", "start", "ag2-sparrow.service"))
+            r = _cli._systemctl(("--user", "start"), unit=_cli.service_name())
             if _cli._ok(r):
-                return True, f"systemctl --user start {_cli.SERVICE_NAME}"
-            return False, f"systemctl --user start {_cli.SERVICE_NAME} failed ({_cli._why(r)})"
-        _cli._systemctl(("--user", "reset-failed", "ag2-sparrow.service"))
-        r = _cli._systemctl(("--user", "restart", "ag2-sparrow.service"))
+                return True, f"systemctl --user start {_cli.service_name()}"
+            return False, f"systemctl --user start {_cli.service_name()} failed ({_cli._why(r)})"
+        _cli._systemctl(("--user", "reset-failed"), unit=_cli.service_name())
+        r = _cli._systemctl(("--user", "restart"), unit=_cli.service_name())
         if _cli._ok(r):
-            return True, f"systemctl --user restart {_cli.SERVICE_NAME}"
-        return False, f"systemctl --user restart {_cli.SERVICE_NAME} failed ({_cli._why(r)})"
+            return True, f"systemctl --user restart {_cli.service_name()}"
+        return False, f"systemctl --user restart {_cli.service_name()} failed ({_cli._why(r)})"
     return _spawn_sparrow(cfg)
 
 
@@ -384,7 +399,7 @@ def _generation_moved(cfg: dict, props: dict, old: int, lock: dict) -> "str | No
     """Why the unit or the lock no longer runs the legacy generation `old` took as `lock`; None
     while the unit is exactly active with it as MainPID and the lock still proves that drain."""
     if props["ActiveState"] != "active" or props["MainPID"] != old:
-        return (f"{_cli.SERVICE_NAME} no longer runs the old Sparrow (pid {old}): "
+        return (f"{_cli.service_name()} no longer runs the old Sparrow (pid {old}): "
                 f"ActiveState={props['ActiveState']}, MainPID={props['MainPID']}")
     now = _cli._lock_record(_state_dir(cfg), _instance(cfg)) or {}
     if any(now.get(k) != lock.get(k) for k in _IDENTITY) or drain_predates_send_lock(cfg) != old:
@@ -396,7 +411,7 @@ def _not_stopped(cfg: dict, props: dict, old: int) -> "str | None":
     """Why the unit may not be started after `old` stopped: it is not down, or a live Sparrow
     holds the lock (a current generation came up meanwhile). None while both are clear."""
     if props["ActiveState"] not in ("inactive", "failed") or props["MainPID"] != 0:
-        return (f"{_cli.SERVICE_NAME} came up while the old Sparrow (pid {old}) stopped: "
+        return (f"{_cli.service_name()} came up while the old Sparrow (pid {old}) stopped: "
                 f"ActiveState={props['ActiveState']}, MainPID={props['MainPID']}")
     holder = _cli.live_lock_holder(_cli._lock_record(_state_dir(cfg), _instance(cfg)))
     if holder is not None:
@@ -742,14 +757,14 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
     if owner == "ours":
         props = _cli._unit_props()
         if props is None:
-            return False, f"systemctl --user show {_cli.SERVICE_NAME} did not give a well-formed state", None
+            return False, f"systemctl --user show {_cli.service_name()} did not give a well-formed state", None
         main_pid = props["MainPID"]
         outside = holder if holder is not None and holder != main_pid else None
         unproven = unproven_holder(record, outside) if outside is not None else None
         if unproven:
-            return False, f"{unproven}, beside {_cli.SERVICE_NAME}; nothing was signalled", None
-        r = _cli._systemctl(("--user", "stop", "ag2-sparrow.service"))
-        how = f"systemctl --user stop {_cli.SERVICE_NAME}"
+            return False, f"{unproven}, beside {_cli.service_name()}; nothing was signalled", None
+        r = _cli._systemctl(("--user", "stop"), unit=_cli.service_name())
+        how = f"systemctl --user stop {_cli.service_name()}"
         if not _cli._ok(r):
             return False, f"{how} failed ({_cli._why(r)})", "unit"
         if main_pid and not _wait_gone(main_pid):
@@ -759,7 +774,7 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
             if unproven:
                 return False, f"{how}; {unproven}; it was not signalled", "unit"
             if not stopped:
-                return False, f"the Sparrow outside {_cli.SERVICE_NAME} (pid {outside}) did not stop", "unit"
+                return False, f"the Sparrow outside {_cli.service_name()} (pid {outside}) did not stop", "unit"
             how += f"; stopped the Sparrow outside it (pid {outside})"
         manager = "unit"
     elif holder is None:
@@ -796,7 +811,7 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
     if owner == "ours":
         props = _cli._unit_props()
         if props is None:
-            return _unit_state_unknown(cfg, holder, f"systemctl --user show {_cli.SERVICE_NAME} did not "
+            return _unit_state_unknown(cfg, holder, f"systemctl --user show {_cli.service_name()} did not "
                                        "give a well-formed state")
         active = props["ActiveState"] in ("active", "reloading")
         if active:
@@ -811,17 +826,17 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
             device_env = _cli.device_env_path()
             if not device_env.is_file():
                 print(f"error: Sparrow was not started: {device_env} is missing, so "
-                      f"{_cli.SERVICE_NAME} was left stopped. Put your relay token in it as one "
+                      f"{_cli.service_name()} was left stopped. Put your relay token in it as one "
                       "line REMOTE_TASK_TOKEN=<token>, chmod 600 it, then run: systemctl --user "
-                      f"start {_cli.SERVICE_NAME}", file=sys.stderr)
+                      f"start {_cli.service_name()}", file=sys.stderr)
                 return 1
             if holder is not None and holder != props["MainPID"]:
                 if not is_sparrow_pid(holder):
                     _left_running(holder)
-                    print(f"error: {_cli.SERVICE_NAME} was not started while pid {holder} holds "
+                    print(f"error: {_cli.service_name()} was not started while pid {holder} holds "
                           "Sparrow's lock; run install again once it exits", file=sys.stderr)
                     return 1
-                print(f"replacing: the Sparrow outside {_cli.SERVICE_NAME} (pid {holder})")
+                print(f"replacing: the Sparrow outside {_cli.service_name()} (pid {holder})")
                 if not stop_holder(cfg, holder):
                     return 1
                 stopped = holder
@@ -948,7 +963,7 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
         return False, f"{_cli.service_path()} is installed but systemctl --user did not answer; nothing was restarted"
     props = _cli._unit_props() if owner == "ours" else None
     if owner == "ours" and props is None:
-        return False, (f"systemctl --user show {_cli.SERVICE_NAME} did not give a well-formed state; "
+        return False, (f"systemctl --user show {_cli.service_name()} did not give a well-formed state; "
                        "nothing was restarted")
     since = time.time()
     lock = _cli._lock_record(_state_dir(cfg), _instance(cfg))
@@ -961,7 +976,7 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
         ok, how = restart_listener(cfg, bound=("running", old, lock or {}))
     elif owner == "ours":
         print(f"replacing: Sparrow (pid {old}) predates the hold-line send lock and runs outside "
-              f"{_cli.SERVICE_NAME} (ActiveState={props['ActiveState']}, MainPID={props['MainPID']})")
+              f"{_cli.service_name()} (ActiveState={props['ActiveState']}, MainPID={props['MainPID']})")
         if not stop_holder(cfg, old):
             return False, f"the old Sparrow (pid {old}) was not stopped; the unit was not restarted"
         ok, how = restart_listener(cfg, bound=("stopped", old))
@@ -979,13 +994,16 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
 def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     from . import self_upgrade
     now = time.time() if now is None else now
-    settled, blocked = None, None
+    settled, blocked, fence = None, None, None
     # Held across the probe and the restart, so an upgrade cannot start in between.
     with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
         if free:
-            # A dead upgrade is settled first: a restart must never run its unverified target.
-            settled, blocked = _settle_upgrade(cfg, now)
-        if free and not blocked:
+            # First another install's unsettled attempt: settling may restart or roll back.
+            fence = self_upgrade.env_hold(_state_dir(cfg))
+            # A dead upgrade is settled next: a restart must never run its unverified target.
+            settled, blocked = (None, self_upgrade.recovery_blocked(_state_dir(cfg))) if fence \
+                else _settle_upgrade(cfg, now)
+        if free and not blocked and not fence:
             up, restarted, rc, reason = _keep_listener(cfg, now)
         else:
             up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
@@ -996,7 +1014,11 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
         rc, reason = 1, UPGRADE_FAILED
         print(f"error: Sparrow is not restarted: {blocked}; run ag2-sparrow-hatch install to "
               "put a verified version back", file=sys.stderr)
-    upgrade = _served_setup(cfg, settled, blocked) if free else "running"
+    elif fence:
+        rc, reason = 1, UPGRADE_HELD
+        print(f"error: Sparrow is not restarted: {fence}", file=sys.stderr)
+    upgrade = _served_setup(cfg, settled, blocked) if free and not fence else (
+        "running" if not free else "env-held")
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
         + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "")
     _log_line(log, line)
@@ -1181,7 +1203,7 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     `alive` also counts the hook's activity marker."""
     from . import runtime_text, self_upgrade
     now = time.time() if now is None else now
-    tasks = _found(cron_dir(cfg), TASK)
+    tasks = _found(cron_dir(cfg), task_name())
     if not tasks:
         return None
     tune = runtime_text.tunables(runtime_text.current_cache(_state_dir(cfg), _instance(cfg)))
