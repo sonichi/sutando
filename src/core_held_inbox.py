@@ -129,6 +129,15 @@ def _lock(workspace: Path):
     return fh
 
 
+def watching(workspace: Path) -> bool:
+    """Whether a loop watches this workspace's inbox now: one holds LOCK for as long as it runs."""
+    fh = _lock(workspace)
+    if fh is None:
+        return True
+    fh.close()
+    return False
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workspace", default="")

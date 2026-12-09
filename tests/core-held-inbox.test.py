@@ -202,6 +202,16 @@ class Edges(HeldInbox):
         sleep.assert_called_once()
         self.assertTrue(any("tick failed:" in c.args for c in log.call_args_list))
 
+    def test_watching_says_whether_a_loop_holds_the_inbox(self):
+        self.assertFalse(chi.watching(self.ws))
+        held = chi._lock(self.ws)
+        try:
+            self.assertTrue(chi.watching(self.ws))
+        finally:
+            held.close()
+        self.assertFalse(chi.watching(self.ws))
+        self.assertIsNotNone(chi._lock(self.ws), "a probe leaves the lock free for the next loop")
+
 
 class Launcher(unittest.TestCase):
     def test_start_cli_starts_it_on_a_held_refusal(self):
