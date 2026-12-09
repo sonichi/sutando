@@ -308,7 +308,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
 def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Path,
                   python: str, state_dir: Path, gateway_instance: str = "",
                   reply_command: str = "", cron_dir: str = "", keepalive_log: str = "",
-                  auto_upgrade: str = "") -> str:
+                  auto_upgrade: str = "", hook_fetch: str = "") -> str:
     rows = (("AGENT_MXID", mxid), ("TASK_DIR", str(task_dir)), ("RESULT_DIR", str(result_dir)),
             ("ACTIVITY_FILE", str(activity_file)), ("SPARROW_PYTHON", python),
             ("STATE_DIR", str(state_dir)), ("GATEWAY_INSTANCE", gateway_instance),
@@ -316,6 +316,7 @@ def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Pa
             ("KEEPALIVE_LOG", keepalive_log))
     # Written only when set, so an owner's AUTO_UPGRADE=0 survives a re-install.
     rows += (("AUTO_UPGRADE", auto_upgrade),) if auto_upgrade else ()
+    rows += (("HOOK_FETCH", hook_fetch),) if hook_fetch else ()
     return "".join(f"{k}={shlex.quote(v)}\n" for k, v in rows)
 
 
@@ -806,7 +807,8 @@ def _install(args) -> int:
     config = render_config(args.mxid, task_dir.resolve(), result_dir.resolve(),
                            activity, sys.executable, state_dir.resolve(), instance,
                            reply_command, cron, keepalive_log,
-                           _installed_config().get("AUTO_UPGRADE", ""))
+                           _installed_config().get("AUTO_UPGRADE", ""),
+                           _hook_fetch_value(args))
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
@@ -849,6 +851,14 @@ def _install(args) -> int:
     else:
         rc = keepalive.ensure_sparrow(read_config(config_path()), not args.no_keepalive)
     return rc
+
+
+def _hook_fetch_value(args) -> str:
+    """HOOK_FETCH as install writes it: the flag when given, else what the config already says."""
+    flag = getattr(args, "hook_fetch", None)
+    if flag is None:
+        return _installed_config().get("HOOK_FETCH", "")
+    return "1" if flag else "0"
 
 
 def _check(results: list, ok: bool, name: str, detail: str) -> None:
@@ -1794,6 +1804,9 @@ def main(argv=None) -> int:
                    "~/workspace/cron.d/minutely)")
     p.add_argument("--keepalive-log", help="the keepalive log (default: "
                    "~/keepalive-probe.log)")
+    p.add_argument("--hook-fetch", action=argparse.BooleanOptionalAction, default=None,
+                   help="prototype: the hook itself fetches tasks from the relay when no Sparrow "
+                   "is running (default: as the config already says, else off)")
     p.set_defaults(func=install)
     u = sub.add_parser("uninstall", help="remove what install set up")
     u.add_argument("--service", action="store_true", help="stop, disable and remove the "

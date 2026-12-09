@@ -1618,7 +1618,7 @@ def main() -> int:
     check(rtc.PROACTIVE_ROOM_KEEP is rtc._legacy_keeps_proactive_room, "the unsuffixed bridge asks whether it keeps the room")
     _main_src = (SRC_DIR.parent / "packages" / "ag2-sparrow" / "ag2_sparrow" / "remote_gateway_bridge.py").read_text()
     _main_src = _main_src[re.search(r"^def main\(", _main_src, re.M).start():]
-    check(_main_src.index("_acquire_singleton()") < _main_src.index("_start_lock_heartbeat()")
+    check(_main_src.index("_take_locks()") < _main_src.index("_start_lock_heartbeat()")
           < _main_src.index("_settle_proactive_room()"), "the room is settled right after the lease heartbeats")
     _saved_room = (rtc.PROACTIVE_ROOM, rtc.PROACTIVE_ROOM_KEEP)
     for _keep, _want, _label in ((lambda: True, "!r:example.org", "kept while no named row is primary"),
@@ -2672,6 +2672,22 @@ def main() -> int:
           "a body as long as its Content-Length is returned whole")
     _over = _fetch_outcome("/full", 100)
     check("raised" in _over and "cap" in _over, f"an over-cap body still fails on the cap ({_over})")
+    # 6c-3. the same holds on a one-pass bridge, whose download runs against the pass's deadline
+    rtc._PASS.update(media_deadline=time.monotonic() + 20)
+    try:
+        try:
+            _cut_by = "returned %d bytes" % len(rtc._download_bytes(_base + "/short", {"User-Agent": "t"}, 100000))
+        except Exception as e:
+            _cut_by = "raised: %s" % type(e).__name__
+        check(_cut_by == "raised: IncompleteRead",
+              f"under a pass deadline a body shorter than its Content-Length raises ({_cut_by})")
+        check(_fetch_outcome("/full", 100000) == "returned 18000 bytes",
+              "under a pass deadline a body as long as its Content-Length is returned whole")
+        _over_by = _fetch_outcome("/full", 100)
+        check("raised" in _over_by and "cap" in _over_by,
+              f"under a pass deadline an over-cap body still fails on the cap ({_over_by})")
+    finally:
+        rtc._PASS.update(media_deadline=None)
     _srv.shutdown(); _srv.server_close()
     STATE["force_media_redirect"] = False
 
