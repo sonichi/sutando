@@ -2350,6 +2350,31 @@ class SwitchUnderALimitHold(Base):
         self.assertTrue(chi.watching(self.ws), "the paused core's inbox is still served")
         self.assertEqual((self.tick(loops), launched), (["held"], []))
 
+    def test_the_rollback_point_is_read_after_waiting_for_the_held_inbox(self):
+        # Review: another restart can bring Codex up while the switch waits for the inbox's launch; a
+        # rollback point read before that wait knows no runtime to go back to.
+        import core_held_inbox as chi
+        self.panes = ()
+        self.ws.joinpath(*rtc.RECORD).unlink()
+        real = chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            self.record("codex", self.clock.t)
+            self.panes = ("codex",)
+            return real(ws, wait_s, **kw)
+
+        def restart(rt, handoff=""):
+            if rt == "claude":
+                self.restarts.append(rt)
+                self.clock.t += 30
+                return 1
+            return Base.restart(self, rt, handoff)
+        self.restart = restart
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            rc, out = self.switch()
+        self.assertEqual((rc, self.restarts, out.get("fell_back")), (1, ["claude", "codex"], "codex"), out["say"])
+        self.assertEqual((self.hold()["status"], out["limit_hold"]), ("held", "put-back"))
+
     def test_a_hold_that_does_not_bind_the_launch_is_left_alone(self):
         held = dict(self.hold(), account="acct-a")
         self.hold_file.write_text(json.dumps(held))

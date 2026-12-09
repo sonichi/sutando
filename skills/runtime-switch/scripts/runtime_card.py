@@ -1132,10 +1132,11 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             if not is_recorded(ws, rec):
                 return _emit({"status": "refused", "why": "that attempt is not the one under way"}, 2)
             import core_limit_hold
-            was = configured_runtime()
-            ran, before = rollback_point(ws)
             lift = f"runtime-switch:{args.attempt}"
             outcome, launch = lift_limit_hold(ws, args.runtime, lift, sleep=sleep, clock=clock)
+            # After the lift: it may wait for the held inbox, and another restart may land meanwhile.
+            was = configured_runtime()
+            ran, before = rollback_point(ws)
             lifted = outcome == "lifted"
             if outcome in ("busy", "paused-again"):
                 cause, how = (("it was paused again for a provider limit", " while I switched")
