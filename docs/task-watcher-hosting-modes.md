@@ -150,10 +150,11 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   owner's own message in their DM (attested `access_tier: owner`, `channel_kind: dm`) reading
   exactly "go on", "resume" or "continue" (any case, an optional trailing `.` or `!`, after any
   quoted reply context; `task_watch_owner.py --stop-release` decides) ends it the way a keystroke
-  does: the Mod types one line into its own tmux pane through `scripts/tmux-send-line.sh
-  --refuse-if-pending`, that turn ends the hold, and every held task, the "go on" one included, is
+  does: the Mod types one line into its own tmux pane (`$TMUX_PANE`, passed as `--pane`, never the
+  session's selected pane) through `scripts/tmux-send-line.sh --refuse-if-pending`, that turn ends the hold, and every held task, the "go on" one included, is
   then submitted in order. A room message, any other sender or any other words never release it;
-  a refused or failed send leaves the Stop standing and is logged. The notice is sent at most once per hold per Mod process; a plugin reload or
+  a refused or failed send leaves the Stop standing, is logged, and tells the owner in their DM, once,
+  why their "go on" did not take. The notice is sent at most once per hold per Mod process; a plugin reload or
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
