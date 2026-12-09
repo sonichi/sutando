@@ -70,6 +70,11 @@ token, which callers pass unchanged to `release`. `delegated_at` remains the
 wall-clock timestamp used for TTL and task-rewrite checks. Repeating that timestamp
 does not give a previous holder permission to remove a replacement marker.
 
+The replacement-preservation guarantee requires compare-and-unlink serialization
+with `fcntl.flock`. Without `fcntl`, including on Windows, writers are not
+serialized: tokens remain unique, but a concurrent replacement can still land
+between a release's comparison and removal.
+
 Legacy markers without `lease_token` keep their TTL and holder behavior, and a
 finite numeric timestamp token can still release such a marker. Once the field
 is present, only its matching valid token can release it; a malformed field never
