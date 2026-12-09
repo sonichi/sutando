@@ -349,15 +349,15 @@ jobs:
           timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test task-watch-mod
 
   shell-standalone-tests:
-    name: shell tests (lanes ${{ matrix.shard }}/2)
+    name: shell tests (lanes ${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Two runners, each a cost-balanced half of the lanes, run as a parallel pool.
+    # Three runners, each a cost-balanced third of the lanes, run as a parallel pool.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -392,7 +392,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          bash scripts/run-shell-suites.sh lanes 2 "$SHARD"
+          bash scripts/run-shell-suites.sh lanes 3 "$SHARD"
 
   shell-tail-tests:
     name: shell tests (serial tail ${{ matrix.shard }}/6)
