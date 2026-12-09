@@ -41,6 +41,8 @@ HELD = "switch-card-held"     # switch_card_intercept.HELD
 LAUNCH_EVERY_S = 60
 LOCK = ("state", "core-held-inbox.lock")
 LAUNCH = ("state", "core-held-inbox.launch.lock")
+# Held for its life by a loop that launches only under LAUNCH; a loop holding LOCK without it predates that.
+CURRENT = ("state", "core-held-inbox.current.lock")
 STAND_DOWN = ("state", "core-held-inbox.stand-down")
 RESERVE_POLL_S = 1.0
 
@@ -102,10 +104,10 @@ class HeldInbox:
         import core_limit_hold as clh
         return clh.binding_hold(self.ws, self.now() if at is None else at, clh.launch_identity(self.ws))
 
-    def stands_down(self, hold: Optional[dict]) -> bool:
-        """Whether a stand-down asked of this loop ends it, given the hold binding now: asked because the
-        caller's core came up, a hold binding again since is this loop's to serve."""
-        if not self.asked_to_stand_down() or hold is not None:
+    def stands_down(self) -> bool:
+        """Whether a stand-down asked of this loop ends it. The hold is read after the request is taken:
+        asked once the caller's core came up, a hold binding by then is this loop's to serve."""
+        if not self.asked_to_stand_down() or self.binding() is not None:
             return False
         self.log("standing down: the core is being launched elsewhere")
         return True
@@ -117,9 +119,9 @@ class HeldInbox:
         import core_quota_notice
         at = self.now()
         lifted = clh.release_on_account_change(self.ws, at)
-        hold = self.binding(at)
-        if self.stands_down(hold):
+        if self.stands_down():
             return "stood-down"
+        hold = self.binding(at)
         if hold:
             for path in self.pending():
                 if path.name in self.seen:
@@ -149,10 +151,9 @@ class HeldInbox:
             return "reserved"
         try:
             # Read again: the caller may have launched the core, or a hold been set, while this loop waited.
-            hold = self.binding()
-            if self.stands_down(hold):
+            if self.stands_down():
                 return "stood-down"
-            if hold:
+            if self.binding() is not None:
                 return "held"
             self.last_launch = at
             self.log("the hold is lifted" + (" (another account)" if lifted else "") + "; launching the core")
@@ -176,6 +177,39 @@ def _lock(workspace: Path, which: tuple = LOCK):
         fh.close()
         return None
     return fh
+
+
+class Claim:
+    """This workspace's inbox, watched by the loop holding it: LOCK, then CURRENT."""
+
+    def __init__(self, lock, current):
+        self.lock, self.current = lock, current
+
+    @property
+    def closed(self) -> bool:
+        return self.lock.closed
+
+    def close(self) -> None:
+        if self.current is not None:
+            self.current.close()
+        self.lock.close()
+
+
+def claim(workspace: Path) -> Optional[Claim]:
+    """The inbox for this loop, else None when another loop watches it."""
+    lock = _lock(workspace)
+    return Claim(lock, _lock(workspace, CURRENT)) if lock is not None else None
+
+
+def older_loop_watching(workspace: Path) -> bool:
+    """Whether the loop watching this inbox predates LAUNCH, so it would launch beside a switch's restart."""
+    if not watching(workspace):
+        return False
+    fh = _lock(workspace, CURRENT)
+    if fh is None:
+        return False
+    fh.close()
+    return True
 
 
 def watching(workspace: Path) -> bool:
@@ -222,7 +256,7 @@ def main(argv=None) -> int:
     else:
         from workspace_default import resolve_workspace
         ws = Path(resolve_workspace())
-    lock = _lock(ws)
+    lock = claim(ws)
     if lock is None:
         _log("another loop already watches this inbox")
         return 0
@@ -245,7 +279,7 @@ def main(argv=None) -> int:
                 held = inbox.binding() is not None
             except Exception:  # noqa: BLE001 - unreadable: end, as before
                 held = False
-            lock = _lock(ws) if held else None
+            lock = claim(ws) if held else None
             if lock is None:
                 return 0
             _log("a hold binds again; still watching")

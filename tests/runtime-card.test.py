@@ -2212,7 +2212,7 @@ class SwitchUnderALimitHold(Base):
     def watcher(self, launched):
         """What core_held_inbox.main does when started: one loop per inbox, else it exits."""
         import core_held_inbox as chi
-        lock = chi._lock(self.ws)
+        lock = chi.claim(self.ws)
         if lock is None:
             return None
         self.addCleanup(lock.close)
@@ -2374,6 +2374,26 @@ class SwitchUnderALimitHold(Base):
             rc, out = self.switch()
         self.assertEqual((rc, self.restarts, out.get("fell_back")), (1, ["claude", "codex"], "codex"), out["say"])
         self.assertEqual((self.hold()["status"], out["limit_hold"]), ("held", "put-back"))
+
+    def test_a_loop_from_before_an_update_is_never_launched_around(self):
+        # Review: a loop started by an older revision holds the inbox but never waits for the switch's
+        # launch reservation, so lifting the hold lets it launch beside the drained restart.
+        import core_held_inbox as chi
+        older, launched = chi._lock(self.ws), []
+        self.addCleanup(older.close)
+
+        def tick():
+            if self.clh.binding_hold(self.ws, self.clock.t) is None:
+                launched.append(self.clock.t)
+
+        def restart(rt, handoff=""):
+            tick()
+            return self.gated(rt, handoff)
+        self.restart = restart
+        with mock.patch.object(self.clock, "sleep", lambda s, real=self.clock.sleep: (real(s), tick())):
+            rc, out = self.switch()
+        self.assertEqual((rc, self.restarts, launched, self.hold()["status"]), (1, [], [], "held"))
+        self.assertEqual((out["restart"], out["reason"], out["limit_hold"]), ("not-restarted", "limit-held", "held"))
 
     def test_a_hold_that_does_not_bind_the_launch_is_left_alone(self):
         held = dict(self.hold(), account="acct-a")

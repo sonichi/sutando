@@ -1058,8 +1058,8 @@ def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.
     """The owner's switch onto a runtime whose launch a provider-limit hold stops is their "retry now":
     lift that hold as the retry does (core_limit_hold.clear), only the pause checked here.
     Returns (outcome, launch). Outcome: None when no hold stops the launch, "lifted", "busy" when the held
-    inbox's launch was not free in time, "paused-again" when a newer pause binds by then. `launch` is that
-    inbox's launch, held by the switch until `hand_back`."""
+    inbox's launch cannot be taken over (not free in time, or its loop predates the reservation),
+    "paused-again" when a newer pause binds by then. `launch` is held by the switch until `hand_back`."""
     if rt != HELD_RUNTIME:
         return None, None
     import core_held_inbox
@@ -1069,6 +1069,10 @@ def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.
         return None, None
     launch = core_held_inbox.reserve_launch(ws, HELD_INBOX_WAIT_S, sleep=sleep, clock=clock)
     if launch is None:
+        return "busy", None
+    if core_held_inbox.older_loop_watching(ws):
+        # Started before an update: it does not wait for this reservation, so nothing is lifted under it.
+        launch.close()
         return "busy", None
     if core_limit_hold.clear(ws, clock(), by=by, mirror=False, expect=checked,
                              identity=core_limit_hold.launch_identity(ws)):
@@ -1142,7 +1146,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                 cause, how = (("it was paused again for a provider limit", " while I switched")
                               if outcome == "paused-again" else
                               ("it is paused for a provider limit",
-                               ", and I could not take over its paused launch in time"))
+                               ", and I could not take over its paused launch"))
                 words = (f"Couldn't switch to {name(args.runtime)}: {cause}{limit_words(ws, clock())}{how}, so I "
                          f"restarted nothing. The core is still on {name(was)}. "
                          "Ask me for the runtime card to try again.")

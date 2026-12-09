@@ -303,6 +303,26 @@ class HandOver(HeldInbox):
         self.assertFalse(self.request().exists())
         self.assertEqual(box.step(), "held")
 
+    def test_a_request_landing_after_a_stale_read_of_the_hold_still_ends_the_loop(self):
+        # Review: the switch clears the hold and asks the loop to end between the loop's read of the hold
+        # and its taking the request; judged by that stale read, the request was dropped and the loop launched.
+        self.hold()
+        box, real, reads = self.inbox(), chi.HeldInbox.binding, []
+
+        def binding(inbox, at=None):
+            found = real(inbox, at)
+            if not reads:
+                self.hold(status="cleared")
+                self.request().write_text(json.dumps({"at": self.t}))
+            reads.append(found)
+            return found
+        from unittest import mock
+        states = []
+        with mock.patch.object(chi.HeldInbox, "binding", binding):
+            while len(states) < 3 and states[-1:] not in (["stood-down"], ["launched"]):
+                states.append(box.step())
+        self.assertEqual((states[-1], self.launches), ("stood-down", []), states)
+
     def test_a_request_from_before_the_loop_started_is_not_for_it(self):
         self.hold()
         self.request().write_text(json.dumps({"at": self.t - 10}))

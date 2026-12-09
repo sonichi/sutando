@@ -59,8 +59,9 @@ when the switch settles. If the core comes up, the card adds that a limit still 
 again, with its own notice, and the paused core's inbox stops. If the launcher refuses again (a
 newer refusal from the provider), the card names the limit and when it resets, and the switch goes
 back to the previous runtime. A restart that does not happen, or a core that does not come up, puts
-the hold back and the inbox keeps serving it. A launch it cannot take over in time, or a newer pause
-written while it took over, lifts nothing and restarts nothing.
+the hold back and the inbox keeps serving it. A launch it cannot take over (not free in time, or
+held by an inbox loop started before an update), or a newer pause written while it took over, lifts
+nothing and restarts nothing.
 
 One card, updated in place: the "switching" answer edits the tapped card's own event
 (`room.message.edit`, so it then shows "Runtime: Switching…" in place of the card), and the
