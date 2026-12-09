@@ -118,6 +118,17 @@ class Responder:
             time.sleep(0.001)
 
 
+class BenchmarkClock:
+    def __init__(self):
+        self.elapsed_s = 0.0
+
+    def perf_counter(self):
+        return self.elapsed_s
+
+    def sleep(self, seconds):
+        self.elapsed_s += seconds
+
+
 class LatencyBudgetTests(unittest.TestCase):
     def test_latency_budget_checks_answer_and_inclusive_measured_boundary(self):
         expected = {"equals": "OK", "max_latency_ms": 125}
@@ -179,8 +190,14 @@ class LatencyBudgetTests(unittest.TestCase):
             ws = workspace(Path(td) / "ws")
             suite = {"schema": 1, "name": "latency", "cases": [
                 {"id": "one", "prompt": "reply", "expect": {"equals": "OK", "max_latency_ms": 0.04}}]}
-            with mock.patch.object(bench, "_wait_for_result", return_value=("OK", None, 0.01)), \
-                    mock.patch.object(bench.time, "perf_counter", side_effect=[1.0, 1.000049]):
+            clock = BenchmarkClock()
+
+            def ready(*_args):
+                clock.sleep(0.000049)
+                return "OK", None, 0.01
+
+            with mock.patch.object(bench, "_wait_for_result", side_effect=ready), \
+                    mock.patch.object(bench, "time", clock):
                 run = bench.run_suite(ws, suite, 1, 1, 0.001, "unrounded")
             row = run["cases"][0]
             self.assertEqual(row["latency_ms"], 0.0)
@@ -189,6 +206,34 @@ class LatencyBudgetTests(unittest.TestCase):
             self.assertEqual(row["response"], "OK")
             self.assertGreater(row["checks"][-1]["actual"], 0.04)
             self.assertEqual(run["summary"]["failed"], 1)
+
+    def test_latency_budget_includes_task_publication_and_ten_ms_result_settle(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = workspace(Path(td))
+            suite = {"schema": 1, "name": "latency", "cases": [
+                {"id": "floor", "prompt": "reply", "expect": {"equals": "OK", "max_latency_ms": 10}},
+                {"id": "above", "prompt": "reply", "expect": {"equals": "OK", "max_latency_ms": 15}}]}
+            clock = BenchmarkClock()
+            publish_task = bench._submit
+
+            def publish_and_respond(tasks, task_id, prompt):
+                clock.sleep(0.002)
+                task = publish_task(tasks, task_id, prompt)
+                (ws / "results" / task.name).write_text("OK")
+                return task
+
+            with mock.patch.object(bench, "time", clock), \
+                    mock.patch.object(bench, "_submit", side_effect=publish_and_respond):
+                run = bench.run_suite(ws, suite, 1, 1, 0.001, "publication-and-settle")
+
+            floor, above = run["cases"]
+            for row in (floor, above):
+                with self.subTest(case=row["case_id"]):
+                    self.assertEqual((row["status"], row["response"]), ("completed", "OK"))
+                    self.assertEqual(row["wait_ms"], 10.0)
+                    self.assertEqual(row["latency_ms"], 12.0)
+            self.assertFalse(floor["passed"])
+            self.assertTrue(above["passed"])
 
     def test_main_records_late_correct_response_and_separate_response_failure(self):
         with tempfile.TemporaryDirectory() as td:
