@@ -53,11 +53,12 @@ is under way is refused.
 
 **Claude Code paused for a provider limit.** While a usage or rate limit holds the Claude core
 down (`src/core_limit_hold.py`), its launcher refuses to start it. A switch onto Claude Code counts as
-the owner's "retry now": `switch` lifts the hold the way that reply does, then restarts. If the core
-comes up, the card adds that a limit still in force pauses it again, with its own notice. If the
-launcher refuses again (a newer refusal from the provider), the card names the limit and when it
-resets, and the switch goes back to the previous runtime. A restart that does not happen puts the
-hold back.
+the owner's "retry now": `switch` has the paused core's inbox hand its own launch over, lifts the
+hold the way that reply does, then restarts. If the core comes up, the card adds that a limit still
+in force pauses it again, with its own notice. If the launcher refuses again (a newer refusal from
+the provider), the card names the limit and when it resets, and the switch goes back to the previous
+runtime. A restart that does not happen puts the hold back; an inbox that does not hand over in time
+leaves the hold and restarts nothing.
 
 One card, updated in place: the "switching" answer edits the tapped card's own event
 (`room.message.edit`, so it then shows "Runtime: Switching…" in place of the card), and the

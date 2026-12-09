@@ -2133,7 +2133,8 @@ class SwitchUnderALimitHold(Base):
         rc, out = self.carded()
         self.assertEqual(self.restarts, ["claude"], "no bounce back to Codex")
         self.assertEqual((rc, out["outcome"]), (0, "done"), out["say"])
-        self.assertEqual((self.hold()["status"], self.hold()["cleared_by"]), ("cleared", f"runtime-switch:{self.attempt}"))
+        self.assertEqual((self.hold()["status"], self.hold()["cleared_by"]),
+                         ("cleared", f"runtime-switch:{self.attempt}"))
         self.assertEqual(out["limit_hold"], "lifted")
         self.assertTrue(out["say"].endswith("If its limit is still in force, it pauses again and I'll tell you."),
                         out["say"])
@@ -2171,21 +2172,65 @@ class SwitchUnderALimitHold(Base):
             return Base.restart(self, rt, handoff)
         self.restart = restart
         rc, out = self.carded()
-        self.assertEqual((self.restarts, out["fell_back"], out["limit_hold"]), (["claude", "codex"], "codex", "put-back"))
+        self.assertEqual((self.restarts, out["fell_back"], out["limit_hold"]),
+                         (["claude", "codex"], "codex", "put-back"))
         self.assertEqual(self.hold()["status"], "held")
         self.assertIn("the restart did not finish cleanly (exit 1)", out["say"])
 
-    def test_a_held_inbox_launches_first_and_the_restart_waits_for_it(self):
+    def test_the_held_inbox_hands_over_before_the_hold_is_lifted(self):
+        # Review: an inbox left by an earlier refusal launches Claude Code as soon as the hold lifts,
+        # killing the running core before this switch's drained restart.
         import core_held_inbox
         seen = []
 
-        def watching(ws):
+        def stand_down(ws, wait_s, sleep=None, clock=None):
             seen.append((self.hold()["status"], list(self.restarts)))
-            return len(seen) < 3
-        with mock.patch.object(core_held_inbox, "watching", watching):
+            return True
+        with mock.patch.object(core_held_inbox, "stand_down", stand_down):
             rc, out = self.carded()
-        self.assertEqual(seen, [("cleared", [])] * 3, "lifted first; no restart while the inbox still runs")
-        self.assertEqual((rc, self.restarts), (0, ["claude"]))
+        self.assertEqual(seen, [("held", [])], "asked while the hold still stands, before any restart")
+        self.assertEqual((rc, self.restarts, self.hold()["status"]), (0, ["claude"], "cleared"))
+
+    def test_a_live_held_inbox_never_launches_around_the_switch(self):
+        # The inbox ticks while the switch waits and during its restart's drain. Control: an inbox
+        # never asked to hand over launches the moment the hold is lifted.
+        import core_held_inbox as chi
+        quota = mock.Mock(hit=lambda *a, **k: "")
+        for asked in (True, False):
+            with self.subTest(asked=asked):
+                self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
+                    {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": self.clock.t}))
+                self.hold_file.write_text(json.dumps(dict(self.hold(), status="held", until=self.clock.t + 3600)))
+                self.restarts.clear()
+                launched, lock = [], chi._lock(self.ws)
+                box = chi.HeldInbox(self.ws, ROOT, now=self.clock, launch=lambda repo: launched.append(repo) or 0,
+                                    quota=quota, intercept=lambda p: None, log=lambda *a: None)
+
+                def tick(box=box, lock=lock):
+                    if not lock.closed and box.step() in ("stood-down", "launched"):
+                        lock.close()
+
+                def restart(rt, handoff="", tick=tick):
+                    tick()
+                    return self.gated(rt, handoff)
+                self.restart = restart
+                with mock.patch.object(self.clock, "sleep", lambda s, tick=tick: tick()), \
+                        (contextlib.nullcontext() if asked else
+                         mock.patch.object(chi, "stand_down", lambda *a, **k: True)):
+                    rc, out = self.carded()
+                lock.close()
+                self.assertEqual(self.restarts, ["claude"])
+                self.assertEqual(launched, [] if asked else [ROOT])
+
+    def test_an_inbox_that_does_not_hand_over_leaves_the_hold_and_restarts_nothing(self):
+        import core_held_inbox
+        with mock.patch.object(core_held_inbox, "stand_down", lambda ws, wait_s, sleep=None, clock=None: False):
+            rc, out = self.carded()
+        self.assertEqual((rc, self.restarts, self.hold()["status"]), (1, [], "held"))
+        self.assertEqual((out["restart"], out["reason"], out["limit_hold"]), ("not-restarted", "limit-held", "held"))
+        self.assertTrue(out["say"].startswith("Couldn't switch to Claude Code: it is paused for a provider limit "
+                                              "(usage limit on its model, resets "), out["say"])
+        self.assertIn("The core is still on Codex.", out["say"])
 
     def test_a_hold_that_does_not_bind_the_launch_is_left_alone(self):
         held = dict(self.hold(), account="acct-a")

@@ -36,8 +36,10 @@ conversation does not carry over, and the cards say so.
 
 A switch onto Claude Code while a provider-limit hold keeps its launcher from starting it
 (src/core_limit_hold.py) is the owner's "retry now": the hold is lifted the way that retry lifts it,
-and put back when the restart does not happen. A launcher that refuses again (exit 75, fresh limit
-evidence) is told on the card by the limit it is still at, and the switch goes back to the previous runtime.
+and put back when the restart does not happen. The held inbox (src/core_held_inbox.py) hands its launch
+over first, so only this switch's drained restart launches the core. A launcher that refuses again
+(exit 75, fresh limit evidence) is told on the card by the limit it is still at, and the switch goes
+back to the previous runtime.
 
 One card, updated in place (owner 2026-11-23): the "switching" answer is an edit of the tapped card's
 own event (`room.message.edit`), and the outcome edits that same event again (the detached `switch`
@@ -130,10 +132,9 @@ BUSY = "A runtime switch is already under way. I'll confirm here when it has fin
 # admit()'s answer when the attempt on record had lost its worker: that record is replaced.
 RECOVERED = "recovered"
 STOPPED = "The previous switch stopped before it finished."
-# The Claude Code launcher passes src/core_limit_hold.py's gate; a hold lifted for a switch onto it
-# lets a held inbox (src/core_held_inbox.py) launch the configured core first, which this waits out.
+# The runtime whose launcher passes src/core_limit_hold.py's gate.
 HELD_RUNTIME = "claude"
-HELD_INBOX_WAIT_S, HELD_INBOX_POLL_S = 90, 2
+HELD_INBOX_WAIT_S = 60
 RETRY_NOTE = "If its limit is still in force, it pauses again and I'll tell you."
 
 
@@ -1052,19 +1053,20 @@ def fall_back(ws: Path, room: str, rt: str, was: str, attempt: str, got: dict, r
             "fell_back": was, "fell_back_rc": back_rc, "fell_back_confirmed": back["core"]}
 
 
-def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.time) -> bool:
+def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.time) -> Optional[bool]:
     """The owner's switch onto a runtime whose launch a provider-limit hold stops is their "retry now":
-    lift that hold as the retry does (core_limit_hold.clear). True when one was lifted."""
+    lift that hold as the retry does (core_limit_hold.clear). None when no hold stops the launch, True
+    once lifted, False when the held inbox did not hand its launch over and nothing was lifted."""
     if rt != HELD_RUNTIME:
-        return False
+        return None
     import core_held_inbox
     import core_limit_hold
     if core_limit_hold.binding_hold(ws, clock()) is None:
+        return None
+    # The held inbox launches the core as soon as the hold lifts; only this switch's drained restart may.
+    if not core_held_inbox.stand_down(ws, HELD_INBOX_WAIT_S, sleep=sleep, clock=clock):
         return False
     core_limit_hold.clear(ws, clock(), by=by, mirror=False)
-    deadline = clock() + HELD_INBOX_WAIT_S
-    while core_held_inbox.watching(ws) and clock() < deadline:
-        sleep(HELD_INBOX_POLL_S)
     return True
 
 
@@ -1077,12 +1079,11 @@ def put_back_limit_hold(ws: Path, by: str, clock=time.time) -> dict:
     return {"limit_hold": "put-back" if back and back.get("reinstated_at") == at else "lifted"}
 
 
-def still_limited(ws: Path, rt: str, now: float) -> str:
-    """Why `rt`'s launcher refused under a provider-limit hold, in the hold's own words when it has one."""
+def limit_words(ws: Path, now: float) -> str:
+    """The hold in force as ' (usage limit on <model>, resets <when>)', else ''."""
     import core_limit_hold
     hold = core_limit_hold.active_hold(ws, now)
-    detail = core_limit_hold.status_line(hold).split(": ", 1)[-1] if hold else ""
-    return f"{name(rt)} is still at its provider limit" + (f" ({detail})" if detail else "")
+    return f" ({core_limit_hold.status_line(hold).split(': ', 1)[-1]})" if hold else ""
 
 
 def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core, sleep=time.sleep,
@@ -1111,6 +1112,16 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             ran, before = rollback_point(ws)
             lift = f"runtime-switch:{args.attempt}"
             lifted = lift_limit_hold(ws, args.runtime, lift, sleep=sleep, clock=clock)
+            if lifted is False:
+                words = (f"Couldn't switch to {name(args.runtime)}: it is paused for a provider limit"
+                         f"{limit_words(ws, clock())}, and I could not take over its paused launch in time, so I "
+                         f"restarted nothing. The core is still on {name(was)}. "
+                         "Ask me for the runtime card to try again.")
+                out = _answer(ws, args.room, args.card, "error", "Not switched", words,
+                              f"runtime-card:{args.attempt}:outcome", core=core, execute=execute,
+                              tries=POST_TRIES, sleep=sleep)
+                return _emit({**out, "outcome": "error", "say": words, "restart": "not-restarted",
+                              "reason": "limit-held", "limit_hold": "held"}, 1)
             held = {"limit_hold": "lifted"} if lifted else {}
             started = clock()
             rc = restart_here()
@@ -1149,7 +1160,8 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             # The launcher's own exit 3 is a restart that ran and failed, told by its real reason.
             code, why = launcher_failure(args.runtime, rc, marks[-1])
             if rc == core_limit_hold.HOLD_EXIT and args.runtime == HELD_RUNTIME and not why:
-                code, why = "limit-held", still_limited(ws, args.runtime, clock())
+                code, why = "limit-held", (f"{name(args.runtime)} is still at its provider limit"
+                                           f"{limit_words(ws, clock())}")
             if rc == 3 and not why and not (ran in NAMES and running_runtimes() == {ran}):
                 # No mark (it could not be written) and the old core is not seen running: never "still on it".
                 code, why = "unverified", (f"the restart stopped (exit 3) and I could not see the "

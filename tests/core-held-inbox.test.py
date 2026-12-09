@@ -213,6 +213,51 @@ class Edges(HeldInbox):
         self.assertIsNotNone(chi._lock(self.ws), "a probe leaves the lock free for the next loop")
 
 
+class StandDown(HeldInbox):
+    """A caller about to launch the core itself (an owner's runtime switch) takes the launch over."""
+
+    def request(self):
+        return self.ws.joinpath(*chi.STAND_DOWN)
+
+    def test_with_no_loop_it_returns_at_once_and_leaves_no_request(self):
+        self.assertTrue(chi.stand_down(self.ws, 30, sleep=lambda s: self.fail("no wait"), clock=lambda: self.t))
+        self.assertFalse(self.request().exists())
+
+    def test_a_held_loop_stands_down_before_it_acts_and_the_caller_sees_it_go(self):
+        self.hold()
+        self.task("task-a")
+        box, held, steps = self.inbox(), chi._lock(self.ws), []
+
+        def tick(_s):
+            steps.append(box.step())
+            if steps[-1] == "stood-down":
+                held.close()
+        self.assertTrue(chi.stand_down(self.ws, 30, sleep=tick, clock=lambda: self.t))
+        self.assertEqual(steps, ["stood-down"])
+        self.assertEqual((self.intercepted, self.quota.hits, self.launches), ([], [], []))
+        self.assertFalse(self.request().exists())
+
+    def test_a_request_from_before_the_loop_started_is_not_for_it(self):
+        self.hold()
+        self.request().write_text(json.dumps({"at": self.t - 10}))
+        self.assertEqual(self.inbox().step(), "held")
+        self.assertTrue(self.request().exists())
+
+    def test_a_loop_that_does_not_go_in_time_is_reported_and_the_request_is_removed(self):
+        held = chi._lock(self.ws)
+        self.addCleanup(held.close)
+        clock = [self.t]
+        self.assertFalse(chi.stand_down(self.ws, 5, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                                        clock=lambda: clock[0]))
+        self.assertFalse(self.request().exists())
+
+    def test_main_ends_when_the_loop_stands_down(self):
+        from unittest import mock
+        with mock.patch.object(chi.HeldInbox, "step", return_value="stood-down"), mock.patch.object(chi, "_log"), \
+                mock.patch.object(chi.time, "sleep") as sleep:
+            self.assertEqual(chi.main(["--workspace", str(self.ws)]), 0)
+        sleep.assert_not_called()
+
 class Launcher(unittest.TestCase):
     def test_start_cli_starts_it_on_a_held_refusal(self):
         src = (REPO / "src" / "agent" / "claude" / "cli" / "start-cli.sh").read_text()

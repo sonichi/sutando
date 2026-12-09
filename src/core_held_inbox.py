@@ -12,6 +12,8 @@ core's place until the core is up again, started by start-cli.sh on that refusal
 - once the hold is lifted (by those, by an account change, or by its own time), the core is launched
   through start-cli.sh, at most once a minute. A launch refused again keeps the loop running; a launch
   that starts the core ends it.
+- a caller about to launch the core itself (an owner's runtime switch) asks it to stand down first
+  (`stand_down`), so the hold it then lifts is not also launched from here.
 
 One loop per workspace (a lock under state/); it holds no task and writes no hold of its own.
 CLI: core_held_inbox.py [--workspace W] [--repo R] [--interval S] [--once]
@@ -19,6 +21,7 @@ CLI: core_held_inbox.py [--workspace W] [--repo R] [--interval S] [--once]
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -34,6 +37,8 @@ HOLD_EXIT = 75
 HELD = "switch-card-held"     # switch_card_intercept.HELD
 LAUNCH_EVERY_S = 60
 LOCK = ("state", "core-held-inbox.lock")
+STAND_DOWN = ("state", "core-held-inbox.stand-down")
+STAND_DOWN_POLL_S = 1.0
 
 
 def _log(*parts) -> None:
@@ -59,6 +64,7 @@ class HeldInbox:
         self.launch = launch or launch_core
         self.seen: set = set()
         self.last_launch = 0.0
+        self.started = self.now()
         script = self.repo / "skills" / "account-switch" / "scripts" / "account_card.py"
         self.quota = quota if quota is not None else core_quota_notice.QuotaNotice(
             self.ws, "Claude Code", core_quota_notice.card_sender([sys.executable, str(script)], self.ws, log),
@@ -75,10 +81,26 @@ class HeldInbox:
         except Exception:  # noqa: BLE001 - no queue read: nothing to do this tick
             return []
 
+    def asked_to_stand_down(self) -> bool:
+        """A stand-down asked since this loop started; an older one was meant for an earlier loop."""
+        path = self.ws.joinpath(*STAND_DOWN)
+        try:
+            at = float(json.loads(path.read_text(encoding="utf-8")).get("at"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+        if at < self.started:
+            return False
+        path.unlink(missing_ok=True)
+        return True
+
     def step(self) -> str:
-        """One tick. 'launched' when the core came up (the loop ends), else what it did."""
+        """One tick. 'launched' when the core came up, 'stood-down' when a caller took the launch over
+        (either ends the loop), else what it did."""
         import core_limit_hold as clh
         import core_quota_notice
+        if self.asked_to_stand_down():
+            self.log("standing down: the core is being launched elsewhere")
+            return "stood-down"
         at = self.now()
         lifted = clh.release_on_account_change(self.ws, at)
         # The launcher's own predicate: a hold another model family or account set does not stop it.
@@ -138,6 +160,26 @@ def watching(workspace: Path) -> bool:
     return False
 
 
+def stand_down(workspace: Path, wait_s: float, *, sleep: Callable[[float], None] = time.sleep,
+               clock: Callable[[], float] = time.time) -> bool:
+    """For a caller about to launch the core itself: ask the loop watching this inbox to end, and wait
+    up to `wait_s` for it. True once no loop watches; the request never outlives the wait."""
+    if not watching(workspace):
+        return True
+    from local_record import write_text_whole
+    path = Path(workspace).joinpath(*STAND_DOWN)
+    write_text_whole(path, json.dumps({"at": clock()}))
+    deadline = clock() + wait_s
+    try:
+        while watching(workspace):
+            if clock() >= deadline:
+                return False
+            sleep(STAND_DOWN_POLL_S)
+        return True
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workspace", default="")
@@ -162,7 +204,7 @@ def main(argv=None) -> int:
         except Exception as exc:  # noqa: BLE001 - the loop outlives a bad tick
             _log("tick failed:", type(exc).__name__, exc)
             state = "failed"
-        if state == "launched" or a.once:
+        if state in ("launched", "stood-down") or a.once:
             return 0
         time.sleep(a.interval)
 
