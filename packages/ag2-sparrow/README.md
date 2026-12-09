@@ -637,7 +637,8 @@ when Sparrow is not running and 11 when it is running but not connected. The
   MCP connection) saved in the token file, which Sparrow picks up without a
   restart. With no token file Sparrow waits 60 seconds, then exits for a
   restart with the new `REMOTE_TASK_TOKEN`. A 429 from the mint is no answer:
-  Sparrow asks again every re-check and makes no claim meanwhile. Only a key
+  Sparrow asks again every re-check, makes no claim meanwhile, and resumes once
+  the gateway accepts the key again. Only a key
   the server cannot place starts a re-link claim, shown as `"pending": true`
   with its approval code. The server is asked once per rejection episode, so a
   record that is lost later in the same episode is not noticed until the next

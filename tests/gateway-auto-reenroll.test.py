@@ -1545,6 +1545,38 @@ class _ReplacedKey(unittest.TestCase):
         self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
         self.assertEqual(len([m for m in self.logs if "rate-limited" in m]), 1, self.logs)
 
+    def test_a_rate_limited_check_resumes_when_the_gateway_accepts_the_key(self):
+        gw._reload_rotated_token = lambda: False
+        gw._auth_probe = lambda: True
+        cycles = []
+
+        def heartbeat():
+            cycles.append(1)
+            if len(cycles) > 3:
+                raise AssertionError("kept waiting on a throttled key check after the gateway accepted the key")
+            return True
+        gw._heartbeat_singleton = heartbeat
+        self._serve(lambda: urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._mints()), 1, "asked the throttled mint again after the gateway accepted the key")
+        self.assertTrue([m for m in self.logs if "accepted again" in m], self.logs)
+
+    def test_a_rate_limited_check_resumes_on_a_rotated_token(self):
+        gw._reload_rotated_token = iter([False, False, True]).__next__
+        self._serve(lambda: urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._mints()), 2)
+        self.assertTrue([m for m in self.logs if "rotated token detected" in m], self.logs)
+
+    def test_a_lost_singleton_stops_a_rate_limited_check(self):
+        gw._heartbeat_singleton = lambda: False
+        self._serve(lambda: urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")))
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        self.assertEqual(self._claims(), [])
+
     def test_a_rate_limited_check_then_unknown_claims_once(self):
         answers = iter([urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")),
                         self._refused("AGENT_CREDENTIAL_UNKNOWN")])

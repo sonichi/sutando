@@ -3751,14 +3751,9 @@ def _recover_auth(code: int) -> bool:
             _log(f"gateway auth rejected (HTTP {code}) — the key check is rate-limited; asking the "
                  f"server again in {AUTH_RECHECK_INTERVAL}s before any relink claim")
         _emit_gateway_status(False, error=f"auth rejected HTTP {code} — checking the key with the server")
-        time.sleep(AUTH_RECHECK_INTERVAL)
-        if not _heartbeat_singleton():
-            sys.exit("FATAL: lost poller singleton while checking the key")
-        if _reload_rotated_token():
-            _log("rotated token detected — resuming")
-            _reenroll_clear()
-            return True
         cycle += 1
+        if _recheck_refused_key(cycle, "checking the key"):
+            return True
         credential = _credential_verdict()
     if credential:
         return _wait_for_new_credential(code, credential)
@@ -3905,18 +3900,25 @@ def _wait_for_new_credential(code: int, credential: str) -> bool:
     cycle = 0
     while True:
         _emit_gateway_status(False, error=error)
-        time.sleep(AUTH_RECHECK_INTERVAL)
-        if not _heartbeat_singleton():
-            sys.exit("FATAL: lost poller singleton while waiting for a new credential")
-        if _reload_rotated_token():
-            _log("rotated token detected — resuming")
-            _reenroll_clear()
-            return True
         cycle += 1
-        if cycle % REENROLL_PROBE_EVERY == 0 and _auth_probe():
-            _log("token accepted again — resuming")
-            _reenroll_clear()
+        if _recheck_refused_key(cycle, "waiting for a new credential"):
             return True
+
+
+def _recheck_refused_key(cycle: int, waiting: str) -> bool:
+    """One re-check of a refused key after AUTH_RECHECK_INTERVAL: True once a rotated token is live or,
+    every REENROLL_PROBE_EVERY cycles, the gateway accepts this key again."""
+    time.sleep(AUTH_RECHECK_INTERVAL)
+    if not _heartbeat_singleton():
+        sys.exit(f"FATAL: lost poller singleton while {waiting}")
+    if _reload_rotated_token():
+        _log("rotated token detected — resuming")
+    elif cycle % REENROLL_PROBE_EVERY == 0 and _auth_probe():
+        _log("token accepted again — resuming")
+    else:
+        return False
+    _reenroll_clear()
+    return True
 
 
 def _bearer_check() -> str:
