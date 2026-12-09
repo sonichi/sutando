@@ -129,10 +129,10 @@ class HealthCommand:
                 self._thread.start()
             return self._row
 
-    def refresh(self) -> "dict | None":
+    def refresh(self, timeout: float = TIMEOUT_S) -> "dict | None":
         """Run the command now and cache what it gave; any error clears the row."""
         try:
-            row, error = run(self.command, env=self.env() if self.env else None)
+            row, error = run(self.command, timeout, env=self.env() if self.env else None)
         except Exception as e:  # noqa: BLE001 — a dead refresh would pin the old row
             row, error = None, f"{type(e).__name__}: {e}"
         with self._lock:
