@@ -309,6 +309,26 @@ class HandOver(HeldInbox):
         self.assertEqual(self.inbox().step(), "held")
         self.assertTrue(self.request().exists())
 
+    def test_a_hold_set_as_the_loop_stands_down_is_served_by_it(self):
+        # Review: a fresh refusal's own watcher exits while this loop still holds the lock, so the loop
+        # reads the hold again once it has let the lock go.
+        from unittest import mock
+        steps, probes = [], []
+
+        def step(box):
+            steps.append(box)
+            if len(steps) == 1:
+                self.hold()
+                probes.append(chi._lock(self.ws))
+            else:
+                self.hold(status="cleared")
+            return "stood-down"
+        with mock.patch.object(chi.HeldInbox, "step", step), mock.patch.object(chi, "_log"), \
+                mock.patch.object(chi.time, "sleep"):
+            self.assertEqual(chi.main(["--workspace", str(self.ws), "--repo", str(REPO)]), 0)
+        self.assertEqual((len(steps), probes), (2, [None]), "served the hold its own watcher could not")
+        self.assertFalse(chi.watching(self.ws))
+
     def test_main_ends_when_the_loop_stands_down(self):
         from unittest import mock
         with mock.patch.object(chi.HeldInbox, "step", return_value="stood-down"), mock.patch.object(chi, "_log"), \

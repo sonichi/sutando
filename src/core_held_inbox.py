@@ -97,6 +97,11 @@ class HeldInbox:
         path.unlink(missing_ok=True)
         return True
 
+    def binding(self, at: Optional[float] = None) -> Optional[dict]:
+        """The launcher's own predicate: a hold another model family or account set does not stop it."""
+        import core_limit_hold as clh
+        return clh.binding_hold(self.ws, self.now() if at is None else at, clh.launch_identity(self.ws))
+
     def stands_down(self, hold: Optional[dict]) -> bool:
         """Whether a stand-down asked of this loop ends it, given the hold binding now: asked because the
         caller's core came up, a hold binding again since is this loop's to serve."""
@@ -112,8 +117,7 @@ class HeldInbox:
         import core_quota_notice
         at = self.now()
         lifted = clh.release_on_account_change(self.ws, at)
-        # The launcher's own predicate: a hold another model family or account set does not stop it.
-        hold = clh.binding_hold(self.ws, at, clh.launch_identity(self.ws))
+        hold = self.binding(at)
         if self.stands_down(hold):
             return "stood-down"
         if hold:
@@ -135,7 +139,7 @@ class HeldInbox:
                     self.log(f"quota: {done}")
             switch = self.repo / "scripts" / "switch-model.sh"
             clh.handle_owner_actions(self.ws, at, switch_cmd=str(switch) if switch.is_file() else None)
-            hold = clh.binding_hold(self.ws, at, clh.launch_identity(self.ws))
+            hold = self.binding(at)
         if hold:
             return "held"
         if at - self.last_launch < LAUNCH_EVERY_S:
@@ -145,7 +149,7 @@ class HeldInbox:
             return "reserved"
         try:
             # Read again: the caller may have launched the core, or a hold been set, while this loop waited.
-            hold = clh.binding_hold(self.ws, self.now(), clh.launch_identity(self.ws))
+            hold = self.binding()
             if self.stands_down(hold):
                 return "stood-down"
             if hold:
@@ -230,8 +234,21 @@ def main(argv=None) -> int:
         except Exception as exc:  # noqa: BLE001 - the loop outlives a bad tick
             _log("tick failed:", type(exc).__name__, exc)
             state = "failed"
-        if state in ("launched", "stood-down") or a.once:
+        if a.once:
             return 0
+        if state == "launched":
+            return 0
+        if state == "stood-down":
+            lock.close()
+            # A refusal's watcher exits while this loop holds the lock: a hold it set by then is served here.
+            try:
+                held = inbox.binding() is not None
+            except Exception:  # noqa: BLE001 - unreadable: end, as before
+                held = False
+            lock = _lock(ws) if held else None
+            if lock is None:
+                return 0
+            _log("a hold binds again; still watching")
         time.sleep(a.interval)
 
 
