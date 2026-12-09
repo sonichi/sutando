@@ -213,29 +213,68 @@ class Edges(HeldInbox):
         self.assertIsNotNone(chi._lock(self.ws), "a probe leaves the lock free for the next loop")
 
 
-class StandDown(HeldInbox):
-    """A caller about to launch the core itself (an owner's runtime switch) takes the launch over."""
+class HandOver(HeldInbox):
+    """An owner's runtime switch holds the inbox's launch while it lifts the hold and restarts the core,
+    then hands it back: the loops end when its core came up, and serve the hold again when not."""
 
     def request(self):
         return self.ws.joinpath(*chi.STAND_DOWN)
 
-    def test_with_no_loop_it_returns_at_once_and_leaves_no_request(self):
-        self.assertTrue(chi.stand_down(self.ws, 30, sleep=lambda s: self.fail("no wait"), clock=lambda: self.t))
-        self.assertFalse(self.request().exists())
+    def test_while_the_launch_is_held_elsewhere_a_lifted_hold_is_not_launched_from_here(self):
+        box, reserved = self.inbox(), chi.reserve_launch(self.ws)
+        self.assertEqual((box.step(), self.launches), ("reserved", []))
+        reserved.close()
+        self.assertEqual((box.step(), self.launches), ("launched", [REPO]))
+        free = chi.reserve_launch(self.ws)
+        self.assertIsNotNone(free, "a loop holds the launch only while it launches")
+        free.close()
 
-    def test_a_held_loop_stands_down_before_it_acts_and_the_caller_sees_it_go(self):
+    def test_a_held_loop_goes_on_serving_while_the_launch_is_held_elsewhere(self):
         self.hold()
         self.task("task-a")
-        box, held, steps = self.inbox(), chi._lock(self.ws), []
+        reserved = chi.reserve_launch(self.ws)
+        self.addCleanup(reserved.close)
+        self.assertEqual(self.inbox().step(), "held")
+        self.assertEqual(self.intercepted, ["task-a.txt"])
 
-        def tick(_s):
-            steps.append(box.step())
-            if steps[-1] == "stood-down":
-                held.close()
-        self.assertTrue(chi.stand_down(self.ws, 30, sleep=tick, clock=lambda: self.t))
-        self.assertEqual(steps, ["stood-down"])
+    def test_reserving_waits_for_a_loop_mid_launch_and_gives_up_in_time(self):
+        launching = chi._lock(self.ws, chi.LAUNCH)
+        clock, slept = [self.t], []
+
+        def sleep(s):
+            slept.append(s)
+            clock[0] += s
+        self.assertIsNone(chi.reserve_launch(self.ws, 5, sleep=sleep, clock=lambda: clock[0]))
+        self.assertEqual(sum(slept), 5)
+        launching.close()
+        got = chi.reserve_launch(self.ws, 5, sleep=lambda s: self.fail("free: no wait"), clock=lambda: clock[0])
+        self.assertIsNotNone(got)
+        got.close()
+
+    def test_with_no_loop_nobody_is_asked_to_stand_down(self):
+        self.assertFalse(chi.stand_down(self.ws, clock=lambda: self.t))
+        self.assertFalse(self.request().exists())
+
+    def test_a_loop_running_when_asked_ends_at_its_next_tick_without_acting(self):
+        self.hold()
+        self.task("task-a")
+        box, held = self.inbox(), chi._lock(self.ws)
+        self.addCleanup(held.close)
+        self.assertTrue(chi.stand_down(self.ws, clock=lambda: self.t))
+        self.assertEqual(box.step(), "stood-down")
         self.assertEqual((self.intercepted, self.quota.hits, self.launches), ([], [], []))
         self.assertFalse(self.request().exists())
+
+    def test_a_loop_asked_while_it_waited_for_the_launch_stands_down_without_launching(self):
+        box, real = self.inbox(), chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            self.request().write_text(json.dumps({"at": self.t}))   # asked as the launch is handed back
+            return real(ws, wait_s, **kw)
+        from unittest import mock
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            self.assertEqual(box.step(), "stood-down")
+        self.assertEqual(self.launches, [])
 
     def test_a_request_from_before_the_loop_started_is_not_for_it(self):
         self.hold()
@@ -243,20 +282,13 @@ class StandDown(HeldInbox):
         self.assertEqual(self.inbox().step(), "held")
         self.assertTrue(self.request().exists())
 
-    def test_a_loop_that_does_not_go_in_time_is_reported_and_the_request_is_removed(self):
-        held = chi._lock(self.ws)
-        self.addCleanup(held.close)
-        clock = [self.t]
-        self.assertFalse(chi.stand_down(self.ws, 5, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
-                                        clock=lambda: clock[0]))
-        self.assertFalse(self.request().exists())
-
     def test_main_ends_when_the_loop_stands_down(self):
         from unittest import mock
         with mock.patch.object(chi.HeldInbox, "step", return_value="stood-down"), mock.patch.object(chi, "_log"), \
                 mock.patch.object(chi.time, "sleep") as sleep:
             self.assertEqual(chi.main(["--workspace", str(self.ws)]), 0)
         sleep.assert_not_called()
+
 
 class Launcher(unittest.TestCase):
     def test_start_cli_starts_it_on_a_held_refusal(self):

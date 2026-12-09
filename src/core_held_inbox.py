@@ -12,8 +12,10 @@ core's place until the core is up again, started by start-cli.sh on that refusal
 - once the hold is lifted (by those, by an account change, or by its own time), the core is launched
   through start-cli.sh, at most once a minute. A launch refused again keeps the loop running; a launch
   that starts the core ends it.
-- a caller about to launch the core itself (an owner's runtime switch) asks it to stand down first
-  (`stand_down`), so the hold it then lifts is not also launched from here.
+- a loop launches only while it holds the inbox's launch (`reserve_launch`). An owner's runtime switch
+  holds it from before it lifts the hold until it settles, so the core is never launched from here
+  beside the switch's own restart; the switch then asks the loops to end (`stand_down`) when its core
+  came up, and leaves them serving when the hold is back in force.
 
 One loop per workspace (a lock under state/); it holds no task and writes no hold of its own.
 CLI: core_held_inbox.py [--workspace W] [--repo R] [--interval S] [--once]
@@ -37,8 +39,9 @@ HOLD_EXIT = 75
 HELD = "switch-card-held"     # switch_card_intercept.HELD
 LAUNCH_EVERY_S = 60
 LOCK = ("state", "core-held-inbox.lock")
+LAUNCH = ("state", "core-held-inbox.launch.lock")
 STAND_DOWN = ("state", "core-held-inbox.stand-down")
-STAND_DOWN_POLL_S = 1.0
+RESERVE_POLL_S = 1.0
 
 
 def _log(*parts) -> None:
@@ -94,7 +97,7 @@ class HeldInbox:
         return True
 
     def step(self) -> str:
-        """One tick. 'launched' when the core came up, 'stood-down' when a caller took the launch over
+        """One tick. 'launched' when the core came up, 'stood-down' when a caller launched it instead
         (either ends the loop), else what it did."""
         import core_limit_hold as clh
         import core_quota_notice
@@ -129,18 +132,28 @@ class HeldInbox:
             return "held"
         if at - self.last_launch < LAUNCH_EVERY_S:
             return "waiting"
-        self.last_launch = at
-        self.log("the hold is lifted" + (" (another account)" if lifted else "") + "; launching the core")
-        rc = self.launch(self.repo)
+        launch = reserve_launch(self.ws)
+        if launch is None:
+            return "reserved"
+        try:
+            # Asked while this loop waited for the launch: the core came up through the caller.
+            if self.asked_to_stand_down():
+                self.log("standing down: the core is being launched elsewhere")
+                return "stood-down"
+            self.last_launch = at
+            self.log("the hold is lifted" + (" (another account)" if lifted else "") + "; launching the core")
+            rc = self.launch(self.repo)
+        finally:
+            launch.close()
         if rc == 0:
             return "launched"
         self.log(f"the core did not launch (rc={rc}); still watching its inbox")
         return "held" if rc == HOLD_EXIT else "failed"
 
 
-def _lock(workspace: Path):
+def _lock(workspace: Path, which: tuple = LOCK):
     import fcntl
-    path = Path(workspace).joinpath(*LOCK)
+    path = Path(workspace).joinpath(*which)
     path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(path, "a+")
     try:
@@ -160,24 +173,26 @@ def watching(workspace: Path) -> bool:
     return False
 
 
-def stand_down(workspace: Path, wait_s: float, *, sleep: Callable[[float], None] = time.sleep,
-               clock: Callable[[], float] = time.time) -> bool:
-    """For a caller about to launch the core itself: ask the loop watching this inbox to end, and wait
-    up to `wait_s` for it. True once no loop watches; the request never outlives the wait."""
-    if not watching(workspace):
-        return True
-    from local_record import write_text_whole
-    path = Path(workspace).joinpath(*STAND_DOWN)
-    write_text_whole(path, json.dumps({"at": clock()}))
+def reserve_launch(workspace: Path, wait_s: float = 0.0, *, sleep: Callable[[float], None] = time.sleep,
+                   clock: Callable[[], float] = time.time):
+    """This inbox's launch of the core, held until the returned handle is closed, else None when it is
+    not free within `wait_s`. A loop launches only while it holds it."""
     deadline = clock() + wait_s
-    try:
-        while watching(workspace):
-            if clock() >= deadline:
-                return False
-            sleep(STAND_DOWN_POLL_S)
-        return True
-    finally:
-        path.unlink(missing_ok=True)
+    while True:
+        fh = _lock(workspace, LAUNCH)
+        if fh is not None or clock() >= deadline:
+            return fh
+        sleep(RESERVE_POLL_S)
+
+
+def stand_down(workspace: Path, *, clock: Callable[[], float] = time.time) -> bool:
+    """For a caller whose own launch brought the core up: the loops watching this inbox now end at their
+    next tick without launching; a loop started later is not asked. True when one was asked."""
+    if not watching(workspace):
+        return False
+    from local_record import write_text_whole
+    write_text_whole(Path(workspace).joinpath(*STAND_DOWN), json.dumps({"at": clock()}))
+    return True
 
 
 def main(argv=None) -> int:

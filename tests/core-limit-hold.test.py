@@ -206,6 +206,52 @@ class Decide(unittest.TestCase):
         clh.clear(self.ws, now + 1)
         self.assertTrue(clh.decide(self.ws, now + 2, quota=rec).launch)
 
+    def test_a_checked_clear_lifts_only_the_pause_it_was_given_while_it_binds(self):
+        now = 1_800_000_000.0
+        later = limited_record(now + 30)
+        for case in ("same", "newer pause", "released", "another account", "unknown account"):
+            with self.subTest(case):
+                (self.ws / "state" / clh.HOLD_FILE).unlink(missing_ok=True)
+                clh.decide(self.ws, now, quota=limited_record(now), launch_account="acct-a")
+                checked = clh.read_hold(self.ws)
+                identity = (None, "acct-a")
+                if case == "newer pause":
+                    clh.clear(self.ws, now + 20, by="retry")
+                    clh.decide(self.ws, now + 30, quota=later, launch_account="acct-a")
+                    self.assertEqual(clh.read_hold(self.ws)["status"], "held")
+                elif case == "released":
+                    clh.clear(self.ws, now + 30, by="account-change")
+                elif case == "another account":
+                    identity = (None, "acct-b")
+                elif case == "unknown account":
+                    identity = (None, None)
+                before = clh.read_hold(self.ws)
+                got = clh.clear(self.ws, now + 60, by="switch", expect=checked, identity=identity)
+                if case in ("same", "unknown account"):
+                    self.assertEqual((got["status"], got["cleared_by"]), ("cleared", "switch"))
+                else:
+                    self.assertIsNone(got)
+                    self.assertEqual(clh.read_hold(self.ws), before, "nothing written")
+
+    def test_hold_writers_wait_for_the_guard(self):
+        import threading
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        for name, write in (("clear", lambda: clh.clear(self.ws, now + 1, by="x")),
+                            ("reinstate", lambda: clh.reinstate(self.ws, now + 2, by="x")),
+                            ("decide", lambda: clh.decide(self.ws, now + 7200, quota={}))):
+            with self.subTest(name):
+                before = clh.read_hold(self.ws)
+                with clh._hold_guard(self.ws):
+                    worker = threading.Thread(target=write)
+                    worker.start()
+                    worker.join(0.3)
+                    self.assertTrue(worker.is_alive(), "blocked while another process holds the guard")
+                    self.assertEqual(clh.read_hold(self.ws), before)
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertNotEqual(clh.read_hold(self.ws), before)
+
     def test_cli_transcript_evidence(self):
         now = time.time()
         proj = self.ws / "projects"

@@ -366,6 +366,20 @@ def _write_hold(workspace: Path, hold: dict, seat: Optional[str] = None) -> None
     write_status(_hold_file(seat), hold, workspace=Path(workspace))
 
 
+def _hold_guard(workspace: Path, seat: Optional[str] = None):
+    """The write guard every read-then-write of a hold record takes (decide, clear, reinstate)."""
+    return _state_lock(workspace, _hold_file(seat))
+
+
+# What tells one pause from another: a decision written since (newer evidence, another account) differs.
+PAUSE_KEYS = ("started_at", "set_at", "evidence_at", "model", "account")
+
+
+def same_pause(a: Optional[dict], b: Optional[dict]) -> bool:
+    """Whether two reads of a hold record are the same pause."""
+    return bool(a and b) and all(a.get(k) == b.get(k) for k in PAUSE_KEYS)
+
+
 def _active_holds(workspace: Path, now: float) -> list:
     """Every hold in force, the core's and each seat's, as (seat, hold); the core's seat is None."""
     from workspace_default import status_path
@@ -704,14 +718,19 @@ class Decision:
     line: str
 
 
-def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
-           projects_dir: Optional[Path] = None, launch_model: Optional[str] = None,
-           launch_account: Optional[str] = None, card_entry: Optional[str] = None,
-           evidence: tuple = (), seat: Optional[str] = None, seat_label: Optional[str] = None,
-           card_surface: bool = False, account_card: bool = False) -> Decision:
+def decide(workspace: Path, now: Optional[float] = None, *, seat: Optional[str] = None, **kw) -> Decision:
     """Launch, or hold and say why. The one writer of the hold record.
     `evidence` adds limits the caller observed itself, such as a live core's limit screen. A worker
     `seat` has its own record, and only that evidence: the provider record and status are the core's."""
+    with _hold_guard(workspace, seat):
+        return _decide(workspace, now, seat=seat, **kw)
+
+
+def _decide(workspace: Path, now: Optional[float] = None, *, quota=None,
+            projects_dir: Optional[Path] = None, launch_model: Optional[str] = None,
+            launch_account: Optional[str] = None, card_entry: Optional[str] = None,
+            evidence: tuple = (), seat: Optional[str] = None, seat_label: Optional[str] = None,
+            card_surface: bool = False, account_card: bool = False) -> Decision:
     now = time.time() if now is None else now
     workspace = Path(workspace)
     hold = read_hold(workspace, seat)
@@ -798,16 +817,24 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
 
 
 def clear(workspace: Path, now: Optional[float] = None, by: Optional[str] = None,
-          mirror: bool = True, seat: Optional[str] = None) -> Optional[dict]:
+          mirror: bool = True, seat: Optional[str] = None, expect: Optional[dict] = None,
+          identity: Optional[tuple] = None) -> Optional[dict]:
     """Lift the hold. Its evidence stays recorded, so only a new refusal re-arms it.
-    `mirror` False leaves core-status alone, for a core that is running and writes its own."""
-    hold = read_hold(workspace, seat)
-    if not hold or hold.get("status") != "held":
-        return hold
-    hold = dict(_admit_arrivals(workspace, hold), status="cleared", released_at=time.time() if now is None else now)
-    if by:
-        hold["cleared_by"] = by
-    _write_hold(workspace, hold, seat)
+    `mirror` False leaves core-status alone, for a core that is running and writes its own.
+    With `expect` (the hold as the caller read it) only that pause is lifted, and with `identity` (model,
+    account) only while it binds that launch; else None, and nothing is written."""
+    at = time.time() if now is None else now
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if expect is not None and not (same_pause(active_hold(workspace, at, seat), expect)
+                                       and (identity is None or _binds(hold, *identity))):
+            return None
+        if not hold or hold.get("status") != "held":
+            return hold
+        hold = dict(_admit_arrivals(workspace, hold), status="cleared", released_at=at)
+        if by:
+            hold["cleared_by"] = by
+        _write_hold(workspace, hold, seat)
     if mirror and not seat:
         _mirror_core_status(workspace, "starting", "resuming after a provider limit", hold["released_at"])
     return hold
@@ -818,13 +845,14 @@ def reinstate(workspace: Path, now: Optional[float] = None, by: Optional[str] = 
     """Put back the hold `clear(by=by)` lifted for a restart that did not happen, in force long
     enough for the owner's next "retry now" to count. Any other record is left as it is."""
     at = time.time() if now is None else now
-    hold = read_hold(workspace, seat)
-    if not hold or hold.get("status") != "cleared" or hold.get("cleared_by") != by:
-        return hold
-    back = {k: v for k, v in hold.items() if k not in ("released_at", "cleared_by")}
-    until = hold.get("until") if isinstance(hold.get("until"), (int, float)) else 0.0
-    back.update(status="held", until=max(float(until), at + BACKOFF_BASE_S), reinstated_at=at)
-    _write_hold(workspace, back, seat)
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if not hold or hold.get("status") != "cleared" or hold.get("cleared_by") != by:
+            return hold
+        back = {k: v for k, v in hold.items() if k not in ("released_at", "cleared_by")}
+        until = hold.get("until") if isinstance(hold.get("until"), (int, float)) else 0.0
+        back.update(status="held", until=max(float(until), at + BACKOFF_BASE_S), reinstated_at=at)
+        _write_hold(workspace, back, seat)
     if mirror and not seat:
         _mirror_core_status(workspace, "paused", back.get("reason") or status_line(back), at)
     return back

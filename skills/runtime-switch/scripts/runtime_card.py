@@ -36,10 +36,11 @@ conversation does not carry over, and the cards say so.
 
 A switch onto Claude Code while a provider-limit hold keeps its launcher from starting it
 (src/core_limit_hold.py) is the owner's "retry now": the hold is lifted the way that retry lifts it,
-and put back when the restart does not happen. The held inbox (src/core_held_inbox.py) hands its launch
-over first, so only this switch's drained restart launches the core. A launcher that refuses again
-(exit 75, fresh limit evidence) is told on the card by the limit it is still at, and the switch goes
-back to the previous runtime.
+and put back when the restart does not happen. Only the pause the switch checked is lifted, and the
+switch holds the held inbox's launch (src/core_held_inbox.py) until it settles, so only its drained
+restart launches the core; the inbox's loops then end if the core came up, or keep serving the hold.
+A launcher that refuses again (exit 75, fresh limit evidence) is told on the card by the limit it is
+still at, and the switch goes back to the previous runtime.
 
 One card, updated in place (owner 2026-11-23): the "switching" answer is an edit of the tapped card's
 own event (`room.message.edit`), and the outcome edits that same event again (the detached `switch`
@@ -1053,21 +1054,43 @@ def fall_back(ws: Path, room: str, rt: str, was: str, attempt: str, got: dict, r
             "fell_back": was, "fell_back_rc": back_rc, "fell_back_confirmed": back["core"]}
 
 
-def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.time) -> Optional[bool]:
+def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.time) -> tuple:
     """The owner's switch onto a runtime whose launch a provider-limit hold stops is their "retry now":
-    lift that hold as the retry does (core_limit_hold.clear). None when no hold stops the launch, True
-    once lifted, False when the held inbox did not hand its launch over and nothing was lifted."""
+    lift that hold as the retry does (core_limit_hold.clear), only the pause checked here.
+    Returns (outcome, launch). Outcome: None when no hold stops the launch, "lifted", "busy" when the held
+    inbox's launch was not free in time, "paused-again" when a newer pause binds by then. `launch` is that
+    inbox's launch, held by the switch until `hand_back`."""
     if rt != HELD_RUNTIME:
-        return None
+        return None, None
     import core_held_inbox
     import core_limit_hold
-    if core_limit_hold.binding_hold(ws, clock()) is None:
-        return None
-    # The held inbox launches the core as soon as the hold lifts; only this switch's drained restart may.
-    if not core_held_inbox.stand_down(ws, HELD_INBOX_WAIT_S, sleep=sleep, clock=clock):
-        return False
-    core_limit_hold.clear(ws, clock(), by=by, mirror=False)
-    return True
+    checked = core_limit_hold.binding_hold(ws, clock())
+    if checked is None:
+        return None, None
+    launch = core_held_inbox.reserve_launch(ws, HELD_INBOX_WAIT_S, sleep=sleep, clock=clock)
+    if launch is None:
+        return "busy", None
+    if core_limit_hold.clear(ws, clock(), by=by, mirror=False, expect=checked,
+                             identity=core_limit_hold.launch_identity(ws)):
+        return "lifted", launch
+    if core_limit_hold.binding_hold(ws, clock()) is not None:
+        launch.close()
+        return "paused-again", None
+    return None, launch
+
+
+def hand_back(ws: Path, launch, clock=time.time) -> None:
+    """The held inbox's launch back, once the switch settled: its loops end when no hold stops the core
+    any more (the core came up), and go on serving the hold when one is in force again."""
+    if launch is None:
+        return
+    import core_held_inbox
+    import core_limit_hold
+    try:
+        if core_limit_hold.binding_hold(ws, clock()) is None:
+            core_held_inbox.stand_down(ws, clock=clock)
+    finally:
+        launch.close()
 
 
 def put_back_limit_hold(ws: Path, by: str, clock=time.time) -> dict:
@@ -1101,6 +1124,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
         marks[-1].parent.mkdir(parents=True, exist_ok=True)
         return restart(args.runtime, handoff=str(marks[-1]))
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    launch = None
     try:
         if not try_lock_fd(fd):
             return _emit({"status": "refused", "why": "another switch is running"}, 2)
@@ -1111,10 +1135,14 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             was = configured_runtime()
             ran, before = rollback_point(ws)
             lift = f"runtime-switch:{args.attempt}"
-            lifted = lift_limit_hold(ws, args.runtime, lift, sleep=sleep, clock=clock)
-            if lifted is False:
-                words = (f"Couldn't switch to {name(args.runtime)}: it is paused for a provider limit"
-                         f"{limit_words(ws, clock())}, and I could not take over its paused launch in time, so I "
+            outcome, launch = lift_limit_hold(ws, args.runtime, lift, sleep=sleep, clock=clock)
+            lifted = outcome == "lifted"
+            if outcome in ("busy", "paused-again"):
+                cause, how = (("it was paused again for a provider limit", " while I switched")
+                              if outcome == "paused-again" else
+                              ("it is paused for a provider limit",
+                               ", and I could not take over its paused launch in time"))
+                words = (f"Couldn't switch to {name(args.runtime)}: {cause}{limit_words(ws, clock())}{how}, so I "
                          f"restarted nothing. The core is still on {name(was)}. "
                          "Ask me for the runtime card to try again.")
                 out = _answer(ws, args.room, args.card, "error", "Not switched", words,
@@ -1201,6 +1229,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                                        gateway=gateway, got=got, why=why, note=RETRY_NOTE if lifted else "")
             told = dict(told, **({"gateway": gateway} if gateway else {}), **({"reason": code} if code else {}), **held)
         finally:
+            hand_back(ws, launch, clock)
             for mark in marks:
                 mark.unlink(missing_ok=True)
             release(ws, rec)
