@@ -2329,6 +2329,27 @@ class SwitchUnderALimitHold(Base):
                 for lock, _box in loops:
                     lock.close()
 
+    def test_a_failed_launch_with_no_runtime_to_go_back_to_puts_the_hold_back_for_the_watcher(self):
+        # Review: with no previous runtime known there is no rollback, so the hold stayed lifted and the
+        # watcher was told to stop though no core started.
+        import core_held_inbox as chi
+        self.panes = ()
+        self.ws.joinpath(*rtc.RECORD).unlink()
+
+        def restart(rt, handoff=""):
+            self.restarts.append(rt)
+            self.clock.t += 30
+            return 1
+        self.restart = restart
+        launched = []
+        loops = [self.watcher(launched)]
+        with mock.patch.object(self.clock, "sleep", self.ticking(loops)):
+            rc, out = self.switch()
+        self.assertEqual((rc, self.restarts, out["outcome"]), (1, ["claude"], "error"), out.get("say"))
+        self.assertEqual((self.hold()["status"], out["limit_hold"]), ("held", "put-back"))
+        self.assertTrue(chi.watching(self.ws), "the paused core's inbox is still served")
+        self.assertEqual((self.tick(loops), launched), (["held"], []))
+
     def test_a_hold_that_does_not_bind_the_launch_is_left_alone(self):
         held = dict(self.hold(), account="acct-a")
         self.hold_file.write_text(json.dumps(held))

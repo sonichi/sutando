@@ -252,6 +252,39 @@ class Decide(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertNotEqual(clh.read_hold(self.ws), before)
 
+    def test_a_recorded_action_step_waits_for_the_guard_and_keeps_the_status_it_finds(self):
+        import threading
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        clh._write_hold(self.ws, dict(clh.read_hold(self.ws), actions=[{"task": "task-a"}]))
+        with clh._hold_guard(self.ws):
+            worker = threading.Thread(target=clh._mark, args=(self.ws, "task-a", "answered"))
+            worker.start()
+            worker.join(0.3)
+            self.assertTrue(worker.is_alive(), "blocked while another writer holds the guard")
+            clh._write_hold(self.ws, dict(clh.read_hold(self.ws), status="cleared"))
+        worker.join(5)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold["actions"][0].get("answered")), ("cleared", True))
+
+    def test_an_owner_action_pass_never_writes_back_a_hold_cleared_meanwhile(self):
+        # Review: a write built on the pass's earlier read put a cleared hold back in force.
+        from unittest import mock
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        (self.ws / "tasks").mkdir(exist_ok=True)
+        (self.ws / "tasks" / "task-a.txt").write_text(f"id: task-a\ntimestamp: {iso(now + 60)}\ntask: retry now\n")
+
+        def refusal(path, workspace, hold, sole):
+            clh.clear(self.ws, now + 61, by="runtime-switch:x")
+            return "not-owner"
+        with mock.patch.object(clh, "_owner_action", return_value=None), mock.patch.object(clh, "_refusal", refusal), \
+                mock.patch.object(clh, "_audit"):
+            clh.handle_owner_actions(self.ws, now + 61)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold.get("cleared_by")), ("cleared", "runtime-switch:x"))
+        self.assertEqual(hold["refused"], ["task-a"])
+
     def test_cli_transcript_evidence(self):
         now = time.time()
         proj = self.ws / "projects"

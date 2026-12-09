@@ -51,16 +51,16 @@ is under way is refused.
    back on Y, `switch` puts X's record back, restarts onto X the same way, and says on the card
    whether X is running again or what to do outside chat: a core that is down cannot answer.
 
-**Claude Code paused for a provider limit.** While a usage or rate limit holds the Claude core
-down (`src/core_limit_hold.py`), its launcher refuses to start it. A switch onto Claude Code counts as
+**Claude Code paused for a provider limit.** While a usage or rate limit holds the Claude core down
+(`src/core_limit_hold.py`), its launcher refuses to start it. A switch onto Claude Code counts as
 the owner's "retry now": `switch` takes over the paused core's inbox launch, lifts the pause it
-checked the way that reply does (only that pause), then restarts; the inbox gets its launch back when
-the switch settles. If the core comes up, the card adds that a limit still in force pauses it again,
-with its own notice, and the paused core's inbox stops. If the launcher refuses again (a newer refusal
-from the provider), the card names the limit and when it resets, and the switch goes back to the
-previous runtime. A restart that does not happen puts the hold back and the inbox keeps serving it. A
-launch it cannot take over in time, or a newer pause written while it took over, lifts nothing and
-restarts nothing.
+checked the way that reply does (only that pause), then restarts; the inbox gets its launch back
+when the switch settles. If the core comes up, the card adds that a limit still in force pauses it
+again, with its own notice, and the paused core's inbox stops. If the launcher refuses again (a
+newer refusal from the provider), the card names the limit and when it resets, and the switch goes
+back to the previous runtime. A restart that does not happen, or a core that does not come up, puts
+the hold back and the inbox keeps serving it. A launch it cannot take over in time, or a newer pause
+written while it took over, lifts nothing and restarts nothing.
 
 One card, updated in place: the "switching" answer edits the tapped card's own event
 (`room.message.edit`, so it then shows "Runtime: Switching…" in place of the card), and the

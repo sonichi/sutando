@@ -55,7 +55,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_wedge  # noqa: E402
@@ -367,8 +367,20 @@ def _write_hold(workspace: Path, hold: dict, seat: Optional[str] = None) -> None
 
 
 def _hold_guard(workspace: Path, seat: Optional[str] = None):
-    """The write guard every read-then-write of a hold record takes (decide, clear, reinstate)."""
+    """The write guard every read-then-write of a hold record takes."""
     return _state_lock(workspace, _hold_file(seat))
+
+
+def _amend_hold(workspace: Path, seat: Optional[str], change: Callable[[dict], dict]) -> Optional[dict]:
+    """`change` applied to the record as it stands now, under the guard: never to an earlier read of it,
+    which would write back a status another writer has changed since."""
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if hold is None:
+            return None
+        hold = change(hold)
+        _write_hold(workspace, hold, seat)
+        return hold
 
 
 # What tells one pause from another: a decision written since (newer evidence, another account) differs.
@@ -1597,13 +1609,13 @@ def _done(entry: dict) -> bool:
 
 def _mark(workspace: Path, task: str, step: str, seat: Optional[str] = None, value=True) -> None:
     """Persist one finished step of a recorded action; the record, not a file, says it is done."""
-    hold = read_hold(workspace, seat)
-    acts = _recorded_actions(hold)
-    for act in acts:
-        if act["task"] == task:
-            act[step] = value
-    if hold is not None:
-        _write_hold(workspace, dict(hold, actions=acts), seat)
+    def marked(hold: dict) -> dict:
+        acts = _recorded_actions(hold)
+        for act in acts:
+            if act["task"] == task:
+                act[step] = value
+        return dict(hold, actions=acts)
+    _amend_hold(workspace, seat, marked)
 
 
 def _finish(workspace: Path, entry: dict, now: float, relaunch: Optional[dict] = None,
@@ -1766,7 +1778,8 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
             why = _refusal(path, workspace, hold, sole)
             if why and path.stem not in (hold.get("refused") or []):
                 _audit(workspace, path, seat, None, f"refused: {why}", now)
-                _write_hold(workspace, dict(hold, refused=((hold.get("refused") or []) + [path.stem])[-HELD_TASKS_MAX:]), seat)
+                _amend_hold(workspace, seat, lambda h, t=path.stem: dict(
+                    h, refused=((h.get("refused") or []) + [t])[-HELD_TASKS_MAX:]))
                 if why == "ambiguous" and _find_result_for(workspace, path.stem) is None:
                     _answer_and_archive(workspace, path, "Several of my seats are paused, so I did not act on that. "
                                         "Reply to the pause message of the one you mean.")
@@ -1811,7 +1824,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
         entry = {"task": path.stem, "kind": kind, "model": model, "ok": ok, "reply": reply, "at": now}
         if relaunch and ok:
             entry["relaunch"] = {"model": model}
-        _write_hold(workspace, dict(hold, actions=_recorded_actions(hold) + [entry]), seat)
+        _amend_hold(workspace, seat, lambda h, e=entry: dict(h, actions=_recorded_actions(h) + [e]))
         _record_acted(workspace, path.stem)
         _audit(workspace, path, seat, action, "done" if ok else "refused: unsupported", now)
         _finish(workspace, entry, now, relaunch, seat)

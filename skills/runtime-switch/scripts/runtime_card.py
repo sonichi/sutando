@@ -36,11 +36,11 @@ conversation does not carry over, and the cards say so.
 
 A switch onto Claude Code while a provider-limit hold keeps its launcher from starting it
 (src/core_limit_hold.py) is the owner's "retry now": the hold is lifted the way that retry lifts it,
-and put back when the restart does not happen. Only the pause the switch checked is lifted, and the
-switch holds the held inbox's launch (src/core_held_inbox.py) until it settles, so only its drained
-restart launches the core; the inbox's loops then end if the core came up, or keep serving the hold.
-A launcher that refuses again (exit 75, fresh limit evidence) is told on the card by the limit it is
-still at, and the switch goes back to the previous runtime.
+and put back when the restart does not happen or no core comes up. Only the pause the switch checked is
+lifted, and the switch holds the held inbox's launch (src/core_held_inbox.py) until it settles, so only
+its drained restart launches the core; the inbox's loops then end if the core came up, or keep serving
+the hold. A launcher that refuses again (exit 75, fresh limit evidence) is told on the card by the
+limit it is still at, and the switch goes back to the previous runtime.
 
 One card, updated in place (owner 2026-11-23): the "switching" answer is an edit of the tapped card's
 own event (`room.message.edit`), and the outcome edits that same event again (the detached `switch`
@@ -1079,15 +1079,15 @@ def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.
     return None, launch
 
 
-def hand_back(ws: Path, launch, clock=time.time) -> None:
-    """The held inbox's launch back, once the switch settled: its loops end when no hold stops the core
-    any more (the core came up), and go on serving the hold when one is in force again."""
+def hand_back(ws: Path, launch, up: bool, clock=time.time) -> None:
+    """The held inbox's launch back, once the switch settled: its loops end when the core came `up` and no
+    hold stops it any more, and otherwise go on serving the inbox."""
     if launch is None:
         return
     import core_held_inbox
     import core_limit_hold
     try:
-        if core_limit_hold.binding_hold(ws, clock()) is None:
+        if up and core_limit_hold.binding_hold(ws, clock()) is None:
             core_held_inbox.stand_down(ws, clock=clock)
     finally:
         launch.close()
@@ -1124,7 +1124,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
         marks[-1].parent.mkdir(parents=True, exist_ok=True)
         return restart(args.runtime, handoff=str(marks[-1]))
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
-    launch = None
+    launch, up = None, False
     try:
         if not try_lock_fd(fd):
             return _emit({"status": "refused", "why": "another switch is running"}, 2)
@@ -1217,9 +1217,10 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             import account_card
             # Rolled back only on a failed restart or a core seen gone: an unconfirmed but beating core is kept.
             gone = rc != 0 or not account_card.fresh_beat(ws, started)
+            up = bool(got["core"]) or not gone
+            if lifted and not up:
+                held = put_back_limit_hold(ws, lift, clock)
             if not got["core"] and restarted and gone and ran in NAMES and ran != args.runtime:
-                if lifted:
-                    held = put_back_limit_hold(ws, lift, clock)
                 told = fall_back(ws, args.room, args.runtime, ran, args.attempt, got, rc, before, card=args.card,
                                  restart=restart, run=run, core=core, execute=execute, sleep=sleep, clock=clock,
                                  why=why)
@@ -1229,7 +1230,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                                        gateway=gateway, got=got, why=why, note=RETRY_NOTE if lifted else "")
             told = dict(told, **({"gateway": gateway} if gateway else {}), **({"reason": code} if code else {}), **held)
         finally:
-            hand_back(ws, launch, clock)
+            hand_back(ws, launch, up, clock)
             for mark in marks:
                 mark.unlink(missing_ok=True)
             release(ws, rec)
