@@ -73,9 +73,10 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // releases: what task_watch_owner.py --stop-release prints for a task path (default: an empty line);
-// paneRc: the guarded sender's exit for a typed release (default 0, which the fake engine takes as the person's input).
+// paneRc: the guarded sender's exit for a typed release (default 0, which the fake engine takes as the person's input);
+// paneDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[]; releases?: Record<string, string>; paneRc?: string } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[]; releases?: Record<string, string>; paneRc?: string; paneDelay?: number } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -125,6 +126,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
       }
       if (argv[0] === 'bash' && argv[4] === '/repo/scripts/tmux-send-line.sh') {
         paneSends.push(argv.slice(5))
+        if (opts.paneDelay) await clock.sleep(opts.paneDelay)
         const rc = opts.paneRc ?? '0'
         // A line the sender typed is the person's own input to the engine: it ends the Stop and starts a turn.
         if (rc === '0') void Promise.resolve().then(() => { w.promptSubmitted('composer'); w.turnStart(undefined, argv[5]); w.turnIdle(); void w.flush() })
@@ -731,6 +733,32 @@ test('a release the terminal refuses (text in its input box) leaves the Stop sta
   personResumes(h)
   await h.clock.advance(3_600_000)
   expect(h.submitted).toEqual(['TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\nTASK_FILE: task-2.txt\nQUEUE: 0 pending after this'])
+})
+
+test('two owner releases in one batch, the first refused: the second is still typed, once, and each refusal is told', async () => {
+  const h = setup({ dropSubmits: 1, paneRc: '5', releases: { [`${INBOX}/task-2.txt`]: 'release', [`${INBOX}/task-3.txt`]: 'release' } })
+  await holdOne(h)
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 1 pending after this\nTASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')], [releaseLine('task-3.txt')]])
+  expect(h.publishes.map((p) => p[1])).toEqual([releaseFailedNotice('5'), releaseFailedNotice('5')])
+  await h.clock.advance(3_600_000)
+  expect(h.paneSends.length).toBe(2)
+  expect(h.submitted).toEqual([])
+})
+
+test('a "go on" that arrives while an earlier release is being typed is tried once that one settles', async () => {
+  const h = setup({ dropSubmits: 1, paneRc: '5', paneDelay: 5_000, releases: { [`${INBOX}/task-2.txt`]: 'release', [`${INBOX}/task-3.txt`]: 'release' } })
+  await holdOne(h)
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')]])
+  h.children[0].out('TASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  expect(h.paneSends).toEqual([[releaseLine('task-2.txt')], [releaseLine('task-3.txt')]])
+  expect(h.publishes.length).toBe(2)
+  await h.clock.advance(3_600_000)
+  expect(h.paneSends.length).toBe(2)
 })
 
 test('a failed release tells the owner why, in one line', () => {

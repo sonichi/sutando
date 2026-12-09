@@ -308,6 +308,9 @@ export class TaskWatch {
   // Held tasks already asked whether they release the Stop, and whether a release is being typed now.
   private releaseAsked = new Set<string>()
   private releasing = false
+  // Held owner releases not yet typed, in arrival order; and whether a check was asked for while one ran.
+  private releaseQueue: string[] = []
+  private releaseRecheck = false
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -362,33 +365,52 @@ export class TaskWatch {
     const py = this.py
     const ws = this.ws
     const inbox = this.inbox
-    if (!this.paused || this.releasing || this.stopped || !py || !ws || !inbox) return
+    if (!py || !ws || !inbox) return
+    if (this.releasing) return void (this.releaseRecheck = true)
     this.releasing = true
     try {
-      let name: string | undefined
-      while (!name && this.paused && !this.stopped) {
+      // Each release is typed at most once; a refused one leaves the rest, and anything that arrived meanwhile, to try.
+      for (;;) {
+        this.releaseRecheck = false
+        if (!this.paused || this.stopped) return
         const held = this.ann.names()
         for (const n of [...this.releaseAsked]) if (!held.includes(n)) this.releaseAsked.delete(n)
-        const fresh = held.filter((n) => !this.releaseAsked.has(n))
-        if (!fresh.length) return
-        for (const n of fresh) this.releaseAsked.add(n)
-        const paths = fresh.map((n) => (n.startsWith('/') ? n : `${inbox}/${n}`))
-        const out = await this.host.run([py, `${this.repo}/src/task_watch_owner.py`, '--stop-release', '--workspace', ws, '--', ...paths])
-        const lines = (out ?? '').split('\n')
-        name = fresh.find((_, i) => lines[i]?.trim() === 'release')
+        this.releaseQueue = this.releaseQueue.filter((n) => held.includes(n))
+        const fresh = held.filter((n) => !this.releaseAsked.has(n) && !this.releaseQueue.includes(n))
+        if (fresh.length) {
+          const paths = fresh.map((n) => (n.startsWith('/') ? n : `${inbox}/${n}`))
+          const out = await this.host.run([py, `${this.repo}/src/task_watch_owner.py`, '--stop-release', '--workspace', ws, '--', ...paths])
+          const lines = (out ?? '').split('\n')
+          fresh.forEach((n, i) => (lines[i]?.trim() === 'release' ? this.releaseQueue.push(n) : this.releaseAsked.add(n)))
+          continue
+        }
+        const name = this.releaseQueue.shift()
+        if (!name) {
+          if (this.releaseRecheck) continue
+          return
+        }
+        this.releaseAsked.add(name)
+        if (await this.typeRelease(name)) return
       }
-      if (!name || !this.paused || this.stopped) return
-      this.note(`the owner asked to release the Stop from their DM (${name}): typing it into the core terminal`)
-      const sent = await this.host.run(['bash', '-c', PANE_SEND_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, releaseLine(name)])
-      const rc = sent === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(sent)?.[1] ?? null
-      if (rc === '0') return void this.note(`typed the owner's release into the core terminal; the Stop ends when its turn starts`)
-      this.note(`could not type the owner's release into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
-      await this.host.log(`could not type the owner's release from their DM into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
-      const told = await this.publishToOwner(releaseFailedNotice(rc))
-      this.note(told === '0' || told === String(PUBLISHED_UNCONFIRMED) ? 'told the owner their release did not take' : `could not tell the owner their release did not take (${told === null ? 'no answer' : `exit ${told}`})`)
     } finally {
       this.releasing = false
     }
+  }
+
+  /** Types one owner release into this session's own pane; true when it went in, else the owner is told why not. */
+  private async typeRelease(name: string): Promise<boolean> {
+    this.note(`the owner asked to release the Stop from their DM (${name}): typing it into the core terminal`)
+    const sent = await this.host.run(['bash', '-c', PANE_SEND_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, releaseLine(name)])
+    const rc = sent === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(sent)?.[1] ?? null
+    if (rc === '0') {
+      this.note(`typed the owner's release into the core terminal; the Stop ends when its turn starts`)
+      return true
+    }
+    this.note(`could not type the owner's release into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
+    await this.host.log(`could not type the owner's release from their DM into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
+    const told = await this.publishToOwner(releaseFailedNotice(rc))
+    this.note(told === '0' || told === String(PUBLISHED_UNCONFIRMED) ? 'told the owner their release did not take' : `could not tell the owner their release did not take (${told === null ? 'no answer' : `exit ${told}`})`)
+    return false
   }
 
   /**
