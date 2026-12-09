@@ -64,10 +64,11 @@ from git_binary import git_argv  # noqa: E402
 from git_binary import GitUnavailable  # noqa: E402
 from git_binary import developer_tools_installed  # noqa: E402
 from channel_token import token_from_vault  # noqa: E402
-from channel_env_resolve import resolve_channel_env  # noqa: E402
+from channel_env_resolve import channel_configured  # noqa: E402
 from util_paths import _host_label, actor_env_names, channel_access_path, claude_home_path, default_memory_dir, legacy_dotted_workspace, shared_personal_path, stated_default_identity, watcher_sentinel_path, watcher_sentinel_paths  # noqa: E402
 import slack_access  # noqa: E402
 import session_runtime  # noqa: E402
+import wedge_probes  # noqa: E402
 from workspace_default import resolve_workspace, status_read_path  # noqa: E402
 from sutando_platform import (  # noqa: E402
     find_pids,
@@ -86,10 +87,12 @@ import process_pins  # noqa: E402
 import pool_suspension  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 import watcher_identity  # noqa: E402
+import bridge_engine  # noqa: E402
 from cron_entry_digest import digest_map, drifted  # noqa: E402
 from cron_ownership import CORE as CRON_CORE, entry_owner  # noqa: E402
 from gateway_serving import (  # noqa: E402
     read_verdict as read_gateway_verdict,
+    status_path as _gateway_lane_status_path,
     safe_num as _gateway_num,
     verdict_from_record as _gateway_verdict_from_record,
 )
@@ -574,6 +577,22 @@ def resolve_web_client_port(
     return {"port": port}
 
 
+DISCORD_FLAP_SESSIONS_PER_HOUR = 6
+
+
+def _discord_flap_detail(state_dir: Path, now: "float | None" = None) -> "str | None":
+    """The warn detail when the Discord bridge opened too many new gateway sessions in the last
+    hour, read from the record the bridge alone writes; None when it did not."""
+    import time
+    import gateway_sessions
+    now = time.time() if now is None else now
+    n = gateway_sessions.count_recent(state_dir / "discord-bridge.sessions.json", now)
+    if n < DISCORD_FLAP_SESSIONS_PER_HOUR:
+        return None
+    return (f"running but gateway flapping ({n} new sessions in the last hour; "
+            f"see the [discord.gateway] lines in its log)")
+
+
 def check_voice_stack(
     env: Optional[dict] = None,
     env_path: Optional[Path] = None,
@@ -797,6 +816,44 @@ def _live_bridge_interpreters(script: str, ps_output: "str | None" = None,
             found.add(exe)
     return sorted(found)
 
+
+
+PROACTIVE_STUCK_S = 600
+
+
+def check_proactive_undelivered(results_dir: "Path | None" = None, now: "float | None" = None) -> dict:
+    """An undestined proactive message (results/proactive-*.txt with no `.to-<channel>` tag) no
+    bridge has claimed for 10 minutes: an owner message stranded silently. Destined files are
+    check_stranded_destined_proactive's; presenter mode holds every delivery on purpose. Names
+    only the count and the oldest age, never a file's content."""
+    check = {"name": "proactive-undelivered", "status": "ok", "detail": ""}
+    results_dir = WORKSPACE_DIR / "results" if results_dir is None else results_dir
+    now = time.time() if now is None else now
+    try:
+        sys.path.insert(0, str(REPO_DIR / "src"))
+        from presenter_mode import presenter_mode_active
+        from proactive_routing import proactive_destination
+    except ImportError as e:
+        check["detail"] = f"could not load proactive_routing: {e} — no reading"
+        return check
+    if presenter_mode_active(results_dir.parent):
+        check["detail"] = "presenter mode active — deliveries intentionally held"
+        return check
+    try:
+        ages = [now - p.stat().st_mtime for p in results_dir.glob("proactive-*.txt")
+                if proactive_destination(p.name) is None]
+    except OSError as e:
+        check["detail"] = f"results/ not readable ({type(e).__name__}) — no reading"
+        return check
+    stuck = [a for a in ages if a >= PROACTIVE_STUCK_S]
+    if stuck:
+        check["status"] = "warn"
+        check["detail"] = (f"{len(stuck)} proactive message(s) unclaimed for over {PROACTIVE_STUCK_S // 60} min "
+                           f"(oldest {int(max(stuck) // 60)} min): no bridge is delivering them; see the bridge "
+                           "logs' 'proactive … held' / 'left for another lane' lines")
+    else:
+        check["detail"] = f"{len(ages)} pending, none older than {PROACTIVE_STUCK_S // 60} min"
+    return check
 
 
 def check_cli_wedge() -> dict:
@@ -1629,6 +1686,40 @@ def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | 
                        "`hitl_click: true` task (CLAUDE.md, Pending decisions)")}
 
 
+def check_task_event_handler(workspace_dir: Optional[Path] = None) -> "dict | None":
+    """DOWN when core's watcher would hold every task; mirrors read_handler_config_now's order."""
+    from util_paths import task_event_handler_config_path  # noqa: PLC0415
+    cfg = task_event_handler_config_path((Path(workspace_dir) if workspace_dir else WORKSPACE_DIR) / "state")
+    if not cfg.exists() and not cfg.is_symlink():
+        return None  # no declaration: the core takes every task, pin or not
+
+    def usable(path) -> bool:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    try:
+        raw = cfg.read_bytes()
+    except OSError as exc:
+        why = f"{cfg.name} exists but cannot be read ({type(exc).__name__})"
+    else:
+        pin = os.environ.get("SUTANDO_TASK_EVENT_HANDLER", "")
+        if pin:
+            if usable(pin):
+                return None
+            why = f"the SUTANDO_TASK_EVENT_HANDLER override {pin!r} is not an executable file"
+        else:
+            try:
+                handler = (json.loads(raw) or {}).get("handler")
+            except (ValueError, AttributeError):
+                handler = None
+            if isinstance(handler, str) and usable(handler):
+                return None
+            why = f"{cfg.name} names a handler that is missing or not an executable file ({handler!r})"
+    return {"name": "task-event-handler", "status": "down",
+            "detail": (f"{why}; the core watcher holds every new task until it is fixed. Re-publish the "
+                       "handler from the checkout that should route, or remove the file to let the core "
+                       "take every task")}
+
+
 def check_connections_primary(workspace_dir: Optional[Path] = None) -> "dict | None":
     """WARN when the connections record has rows but no primary, or a primary whose bridge has no
     proactive room yet; otherwise say so when the legacy row is not primary. None when all is plain."""
@@ -1880,6 +1971,21 @@ def _carrier_representatives(workspace: Path, entry: str) -> "list[Path]":
         matches = [candidate] if candidate.exists() else []
     return [m for m in matches if not _reaches_through_symlink(workspace, m)]
 
+
+def _stale_with_culprits(stale, culprits, workspace) -> str:
+    """`entry (-> the match git ignores)` so the reader sees which path is dropped."""
+    out = []
+    for entry in stale[:4]:
+        rep = culprits.get(entry)
+        if rep is None or str(rep).rstrip("/").endswith(entry.rstrip("/")):
+            out.append(entry)
+        else:
+            try:
+                shown = rep.relative_to(workspace).as_posix()
+            except ValueError:
+                shown = str(rep)
+            out.append(f"{entry} -> {shown}")
+    return ", ".join(out) + ("…" if len(stale) > 4 else "")
 
 def _reaches_through_symlink(workspace: Path, p: Path) -> bool:
     """True when every file the probe would derive from `p` is "beyond a
@@ -2161,6 +2267,7 @@ def check_carrier_set_enforced(workspace_dir=None) -> "dict | None":
         return None
 
     stale: "list[str]" = []
+    stale_culprit: "dict[str, Path]" = {}
     unmeasured: "list[str]" = []
     for entry in resolved:
         # EVERY materialized match, not one. `_carrier_representative()` (singular)
@@ -2190,13 +2297,19 @@ def check_carrier_set_enforced(workspace_dir=None) -> "dict | None":
         # probe still say OK. Both that and the directory/contents distinction now
         # live in `_carrier_target_verdict` so the two branches cannot drift.
         verdict = "carried"
+        culprit = None
         for rep in reps:
             got = _carrier_target_verdict(workspace, rep)
             if got != "carried":
                 verdict = got
+                culprit = rep
                 break
         if verdict == "dropped":
             stale.append(entry)
+            # Name the MATCH, not just the entry: a glob entry resolves to several
+            # paths and the reader cannot tell which one git is ignoring.
+            if culprit is not None:
+                stale_culprit[entry] = culprit
         elif verdict == "unmeasured":
             # Could not run the measurement at all. NOT the same as "carried".
             unmeasured.append(entry)
@@ -2346,9 +2459,11 @@ def check_carrier_set_enforced(workspace_dir=None) -> "dict | None":
     if stale:
         parts.append(
             f"{len(stale)} configured carrier path(s) are STILL GIT-IGNORED so the vault is not "
-            f"backing them up ({', '.join(stale[:4])}{'…' if len(stale) > 4 else ''}) — the exclude "
-            f"file is stale and sync refused to regenerate it; fix with "
-            f"`bash scripts/sync-workspace.sh --force-gitignore` (diff it first)"
+            f"backing them up ({_stale_with_culprits(stale, stale_culprit, workspace)}) — usually a "
+            f"stale exclude file, fixed with `bash scripts/sync-workspace.sh --force-gitignore` "
+            f"(diff it first). For a glob-directory entry `<dir>/*/`, a FILE directly in "
+            f"`<dir>/` is outside the `!<dir>/*/**` carve-out; regenerating cannot reach "
+            f"that file — deal with it instead"
         )
     if safe:
         parts.append(
@@ -3234,6 +3349,7 @@ _SERVICE_SOURCES = (
     # wrapper that `exec`s is gone from the table, so its payload's row covers it.
     ("src/launchd/channel-bridge-wrapper.sh", "channel-bridge-wrapper.sh"),
     ("src/launchd/gateway-bridge-wrapper.sh", "gateway-bridge-wrapper.sh"),
+    ("src/launchd/gateway-bridge-lib.sh", "gateway-bridge-wrapper.sh"),
     ("src/Sutando/", "Sutando.app/Contents/MacOS/Sutando"),
 )
 
@@ -3498,6 +3614,112 @@ def check_skills_driver_code_drift(workspace: "Path | None" = None) -> dict:
             "detail": (f"content-driver is running {running} but skills HEAD is {head} — the pull did not reach "
                        f"the process, which froze its code at launch. Merged skill fixes are NOT in effect. "
                        f"Re-arm the driver (TaskStop + Monitor) and confirm the stamp moves to {head}.")}
+
+
+# A git write holds index.lock for well under a second; five minutes is ~300x
+# the slowest legitimate case measured here and 113x below the incident's 9.4h.
+GIT_LOCK_STALE_S = 300.0
+
+# `git rev-parse --local-env-vars` (git 2.50) plus the two discovery bounds. Any
+# of these inherited makes git answer for ANOTHER repository despite `-C`.
+GIT_REPO_SELECTION_ENV = frozenset({
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+})
+
+
+def _git_dir(repo: Path) -> "Path | None":
+    """The real .git directory, as GIT resolves it.
+
+    Asking git is what proves the answer belongs to THIS checkout. A
+    hand-parsed `gitdir:` pointer can name any existing directory, and the
+    probe would then advise removing an unrelated repository's lock; git's own
+    resolver also sidesteps `Path.resolve()`, whose symlink-loop RuntimeError
+    would escape an always-on sweep. Unresolvable means no remedy, not a guess.
+    """
+    import subprocess as _sp
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_SELECTION_ENV}
+    try:
+        r = _sp.run(git_argv("-C", str(repo), "rev-parse", "--absolute-git-dir"),
+                    capture_output=True, timeout=20, env=env)
+    except (OSError, ValueError, _sp.SubprocessError):
+        return None
+    # Bytes, not text: universal newlines would fold a CR in the NAME into
+    # "\n", and only the record terminator comes off — a trailing space stays.
+    raw = r.stdout.removesuffix(b"\n")
+    if r.returncode != 0 or not raw:
+        return None
+    try:
+        g = Path(os.fsdecode(raw))
+        return g if g.is_dir() else None
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def check_git_index_lock(repo_dir: "Path | None" = None,
+                         now: "float | None" = None) -> dict:
+    """Warn when `.git/index.lock` has outlived any plausible git operation.
+
+    A crashed or killed git leaves the lock behind, and from then on EVERY
+    write in that checkout fails with "Another git process seems to be
+    running" — add, checkout, commit, stash, rebase. Nothing else surfaces it:
+    the failure is per-command, so a seat that does not happen to write sees a
+    healthy repo, and a seat that does write reads the message as a transient
+    collision and retries later. Measured on the live checkout 2026-09-04: a
+    ZERO-byte lock, 9.4 hours old, with no process holding it, had been
+    silently failing git writes for the whole night.
+
+    Read-only and warn-only: a lock younger than the threshold is an ordinary
+    in-flight write, and an unreadable repo is not this probe's business.
+    """
+    name = "git-index-lock"
+    repo = Path(repo_dir) if repo_dir is not None else REPO_DIR
+    gitdir = _git_dir(repo)
+    if gitdir is None:
+        return {"name": name, "status": "ok",
+                "detail": f"{repo} is not a git checkout — nothing to lock"}
+    lock = gitdir / "index.lock"
+    try:
+        # lstat, not stat: a DANGLING symlink named index.lock still occupies the
+        # directory entry, so git's exclusive create fails while stat() says absent.
+        st = lock.lstat()
+    except FileNotFoundError:
+        return {"name": name, "status": "ok", "detail": "no index.lock — git writes are unblocked"}
+    except (OSError, ValueError, RuntimeError) as e:
+        # Only a missing file is an absence; any other stat error leaves the
+        # question unanswered, and "unblocked" would state an unmade measurement.
+        return {"name": name, "status": "warn",
+                "detail": (f"cannot tell whether {lock} exists "
+                           f"({type(e).__name__}: {getattr(e, 'strerror', None) or e}) "
+                           f"— this is UNMEASURED, not a clean checkout")}
+    age = (now if now is not None else time.time()) - st.st_mtime
+    if age < 0:
+        # A future mtime makes every age comparison meaningless, and "in flight"
+        # would report an in-progress write this probe never observed.
+        return {"name": name, "status": "warn",
+                "detail": (f"{lock} is dated {-age:.0f}s in the FUTURE — its age is UNMEASURED, "
+                           f"not young; git writes may be blocked. Check the clock, then inspect "
+                           f"the lock by hand")}
+    if age < GIT_LOCK_STALE_S:
+        return {"name": name, "status": "ok",
+                "detail": f"index.lock present but only {age:.0f}s old — a git write is in flight"}
+    hrs = age / 3600.0
+    when = f"{hrs:.1f}h" if hrs >= 1 else f"{age / 60:.0f}m"
+    # A path with spaces splits into separate argv words, so an unquoted
+    # command would probe — and remove — operands that are not the lock.
+    q = shlex.quote(str(lock))
+    return {
+        "name": name,
+        "status": "warn",
+        "detail": (f"{lock} is {when} old ({st.st_size} bytes) — every git write in this checkout "
+                   f"is failing with \"Another git process seems to be running\". Confirm nothing "
+                   f"holds it (`lsof {q}`; a real writer also keeps a git process in `ps`), "
+                   f"then `rm {q}`"),
+    }
 
 
 def check_live_checkout_branch(repo_dir: "Path | None" = None) -> dict:
@@ -4017,6 +4239,9 @@ ALERT_UNDELIVERED_MARKER = "ALERT-UNDELIVERED"
 def _default_local_notifier(msg: str) -> bool:
     """Owner surface that does not depend on any Sutando bridge. True only on a
     zero exit, so a missing osascript reads as undelivered rather than success."""
+    from sutando_config import resolve_macos_notifications  # noqa: PLC0415
+    if not resolve_macos_notifications():
+        return False  # off unless the owner opted in: reported as undelivered
     safe = str(msg).replace('"', "").replace("\\", "")
     try:
         return subprocess.run(
@@ -5606,6 +5831,36 @@ def _agent_activity_age() -> "float | None":
         return None
 
 
+def _statusline_quota_freshness(check: dict) -> dict:
+    """A status line record is current only while replies land: warn when the core has
+    worked more than the gate's freshness window after the record's `last_checked`."""
+    from quota_availability import FRESH_SEC, read_quota_record  # src/ is on sys.path
+    rec = read_quota_record(WORKSPACE_DIR)
+    age = None if rec is None else rec.age_s
+    if age is None:
+        check["detail"] = "quota state from the Claude status line recorder (age unknown)"
+        return check
+    check["detail"] = f"quota state from the Claude status line recorder (updated {int(age / 60)}m ago)"
+    agent_age = _agent_activity_age()
+    if age > FRESH_SEC and agent_age is not None and agent_age < age - FRESH_SEC:
+        check["status"] = "warn"
+        check["detail"] = (
+            f"quota state from the Claude status line recorder is {int(age / 60)}m old while the "
+            f"core worked {int(agent_age / 60)}m ago — the core's replies are not reaching the "
+            "recorder. Check that the core's config-dir settings.json has the quota-tracker "
+            "statusLine (it is reinstalled at launch) and that a project statusLine does not hide it."
+        )
+    return check
+
+
+def check_claude_sign_in() -> dict:
+    """FAIL when the core's config dir is not signed in on its own while sessions go direct, and
+    queue one owner message per day with the sign-in step (src/claude_signed_in.py)."""
+    import claude_signed_in  # src/ is on sys.path
+    from claude_account import core_config_dir
+    return claude_signed_in.check(WORKSPACE_DIR, core_config_dir(), socket=_local_core_socket())
+
+
 def check_quota_telemetry(proxy_status: str, core_env_prober=None) -> dict:
     """Warn when the credential proxy is up but producing no quota state.
 
@@ -5655,6 +5910,8 @@ def check_quota_telemetry(proxy_status: str, core_env_prober=None) -> dict:
     # result depends on ambient host state is worse than the bug it guards -- and CI,
     # having no live core, would have stayed green while developer hosts failed.
     check = {"name": "quota-telemetry", "status": "ok"}
+    if _quota_record_from_statusline():
+        return _statusline_quota_freshness(check)
     # "stale" means listening but executing pre-deploy code -- still routing,
     # so gating it out here would mute this check exactly during a redeploy.
     if proxy_status not in ("ok", "stale"):
@@ -5806,6 +6063,10 @@ def check_core_request_rejections(window_sec: int = 900, sustained: int = 5,
         check["status"] = "warn"
         check["detail"] = "quota-state.json present but unreadable"
         return check
+    from quota_availability import trusted_record  # src/ is on sys.path
+    if isinstance(data, dict) and trusted_record(data, workspace=WORKSPACE_DIR) is None:
+        check["detail"] = "quota record is another login's status line record — not this core's"
+        return check
     ledger = data.get("recent_rejections") if isinstance(data, dict) else None
     if not isinstance(ledger, list) or not ledger:
         check["detail"] = "no upstream rejections recorded by the proxy"
@@ -5817,10 +6078,14 @@ def check_core_request_rejections(window_sec: int = 900, sustained: int = 5,
         check["detail"] = f"{len(ledger)} ledger entr(y/ies) but none carry a parsable ts"
         return check
 
+    from quota_availability import models_match  # src/ is on sys.path
     own = _own_core_model()
+    # `default` names no model, so no rejection could ever be attributed to it.
+    if own and own.strip().lower() == "default":
+        own = None
     if own:
-        mine = [p for p in dated if p[0].get("model") == own]
-        others = [p for p in dated if p[0].get("model") != own]
+        mine = [p for p in dated if models_match(own, p[0].get("model"))]
+        others = [p for p in dated if not models_match(own, p[0].get("model"))]
         attribution = f"counting model={own}"
     else:
         mine, others = dated, []
@@ -5900,6 +6165,10 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
     if not isinstance(data, dict):
         check["status"] = "warn"
         check["detail"] = "quota-state.json is not a JSON object"
+        return check
+    from quota_availability import trusted_record  # src/ is on sys.path
+    if trusted_record(data, workspace=WORKSPACE_DIR) is None:
+        check["detail"] = "quota record is another login's status line record — not this core's"
         return check
     headers = data.get("headers")
     if not isinstance(headers, dict):
@@ -6001,16 +6270,9 @@ def _window_summary(windows: dict) -> str:
 
 
 def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`.
-
-    Empty/whitespace -> None, so the caller falls back to the vanilla item —
-    the same contract the proxy implements.
-    """
-    dir_ = (config_dir or "").strip()
-    if not dir_:
-        return None
-    digest = hashlib.sha256(dir_.encode()).hexdigest()[:8]
-    return f"Claude Code-credentials-{digest}"
+    """Mirror of credential-proxy.ts `scopedKeychainService`; the rule is claude_account's."""
+    from claude_account import keychain_service
+    return keychain_service(config_dir)
 
 
 def _keychain_service_exists(service: str) -> bool:
@@ -6701,21 +6963,21 @@ def check_core_proactive_loop(threshold_sec: int = 600) -> dict:
         # half-written file caught between os.write() syscalls. Fall through
         # to ok so the next tick sees a (re-)written status.
         return {"name": name, "status": "ok", "detail": f"core-status.json unreadable: {str(e)[:60]}"}
-    state = data.get("status")
-    ts = data.get("ts")
+    state = data.get("status") if isinstance(data, dict) else None
+    ts = data.get("ts") if isinstance(data, dict) else None
     if state != "running":
         return {"name": name, "status": "ok", "detail": f"status={state}"}
-    if not isinstance(ts, (int, float)):
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
         return {"name": name, "status": "ok", "detail": "running, no ts"}
-    age = int(time.time() - ts)
-    if age > threshold_sec:
-        step = data.get("step", "?")
+    now = time.time()
+    stale = wedge_probes.core_status_verdict(data, now, threshold_sec)  # the wedge detector's rule too
+    if stale:
         return {
             "name": name,
             "status": "warn",
-            "detail": f"running for {age}s on '{step}' — last heartbeat > {threshold_sec}s ago",
+            "detail": f"running for {stale['age']}s on '{stale['step']}' — last heartbeat > {threshold_sec}s ago",
         }
-    return {"name": name, "status": "ok", "detail": f"running ({age}s ago)"}
+    return {"name": name, "status": "ok", "detail": f"running ({int(now - ts)}s ago)"}
 
 
 def check_core_supervisor() -> dict:
@@ -6752,7 +7014,7 @@ def check_core_supervisor() -> dict:
     prompt = data.get("prompt")
     if prompt:
         detail = f"{state} — {str(prompt).splitlines()[0][:60]}"
-    needs_user = {"blocked-human", "logged-out"}
+    needs_user = wedge_probes.NEEDS_USER
     degraded = {"crashed", "hung", "gateway-down"}
     # `gateway-down` means "core up, relay gateway not running". On a host with no
     # gateway configured that is the DESIGNED state — startup.sh never launches the
@@ -6786,7 +7048,7 @@ def _gateway_configured() -> bool:
             return True
         # Which file defines the token is content, not filename, and the same
         # owner answers it for startup and for runtime-health.
-        return resolve_channel_env(claude_home_path("channels"), "ag2space") is not None
+        return channel_configured(claude_home_path("channels"), "ag2space")
     except OSError:
         # EXPECTED failures only: the env file is unreadable / the path is bad.
         # Those genuinely mean "cannot confirm a gateway here" -> unconfigured.
@@ -6849,6 +7111,21 @@ def check_sspace_migration(workspace_dir: Optional[Path] = None) -> "dict | None
                        f'"Moving a terminal-run core to {target}"))')}
 
 
+GATEWAY_CORE_HELD_DETAIL = (
+    "sparrowd's core gateway bridge is held: it stood down to another holder of its lease, so this "
+    "install's own bridge is not serving; it starts again once that lease is free (docs/connections.md, "
+    '"The core bridge under sparrowd")')
+
+
+def _sparrowd_core_held() -> bool:
+    """Whether a running sparrowd reports its core gateway bridge held; False when none answers."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_worker_state(WORKSPACE_DIR) == "held"
+    except Exception:  # noqa: BLE001 - a probe that cannot run reports nothing
+        return False
+
+
 def check_gateway_bridge() -> "dict | None":
     """Health of the gateway bridge (remote-gateway-bridge.py) of the primary connection — the
     process that carries MOBILE-app messages from the cloud gateway down to the
@@ -6867,6 +7144,8 @@ def check_gateway_bridge() -> "dict | None":
     configured = _gateway_configured()
     if not configured:
         return None
+    if _sparrowd_core_held():
+        return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_HELD_DETAIL}
     try:
         # pgrep exits 1 for no-match but 2/3 when broken; probe_pids keeps those
         # apart. The relay name is a compat stub, so it is a real duplicate.
@@ -6987,6 +7266,102 @@ def check_gateway_bridge() -> "dict | None":
     return _gateway_ok_unless_lane_stalled("running")
 
 
+OWNER_DM_STALE_MIN_AGE_S = 1800.0
+# Grace for float/JSON round-trip imprecision only — not a real clock-skew budget.
+OWNER_DM_CLOCK_SKEW_TOLERANCE_S = 5.0
+
+
+def check_owner_dm_routing_stale(min_age_sec: float = OWNER_DM_STALE_MIN_AGE_S,
+                                  now: "float | None" = None) -> "dict | None":
+    """WARN once the owner/gateway DM-room mismatch has itself persisted past
+    `min_age_sec` — not how recently the owner spoke, which refreshes every message."""
+    name = "owner-dm-routing-stale"
+    state_file = WORKSPACE_DIR / "state" / "owner-dm-routing-stale.json"
+
+    def _clear_divergence():
+        try:
+            state_file.unlink()
+        except OSError:
+            pass
+
+    if not _gateway_configured():
+        # Not-configured is unobservable, same as every "ok" case below — clear
+        # the clock so it can't resume a stale duration once reconfigured.
+        _clear_divergence()
+        return None
+    import owner_room_access  # noqa: PLC0415
+    routing = owner_room_access.owner_routing(WORKSPACE_DIR)
+    current_dm = owner_room_access.owner_dm(routing)
+
+    if not current_dm:
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "no owner DM routing reading yet"}
+    try:
+        activity = json.loads(status_read_path("last-owner-activity.json", WORKSPACE_DIR)
+                              .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "no owner activity recorded yet"}
+    if not isinstance(activity, dict) or activity.get("channel") != "ag2space":
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "owner's last recorded activity is not on ag2space"}
+    last_room = str(activity.get("channel_id") or "").strip()
+    if not last_room or last_room == current_dm:
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "owner's last-active room matches proactive routing"}
+
+    now = time.time() if now is None else now
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    first_seen = _gateway_num(state.get("first_seen"), nonneg=True)
+    # A first_seen beyond now (clock skew, a tampered/corrupted file) can never age — discard it.
+    if first_seen is not None and first_seen > now + OWNER_DM_CLOCK_SKEW_TOLERANCE_S:
+        first_seen = None
+    measured = True
+    # A new or changed pair starts its own clock; the same pair keeps the one already running.
+    if state.get("last_room") != last_room or state.get("current_dm") != current_dm or not first_seen:
+        first_seen = now
+        tmp = None
+        try:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=state_file.parent,
+                                             prefix=".owner-dm-routing-stale-", delete=False) as out:
+                tmp = Path(out.name)
+                json.dump({"last_room": last_room, "current_dm": current_dm, "first_seen": first_seen}, out)
+            os.replace(tmp, state_file)
+        except OSError:
+            measured = False
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+    if not measured:
+        # Nothing was persisted, so first_seen is only in memory — reporting its
+        # age would lie ("0s old") forever. Say the divergence is real but unmeasured.
+        return {
+            "name": name,
+            "status": "warn",
+            "detail": (f"routing mismatch ({last_room} vs {current_dm}) is real, but its duration "
+                       "could not be measured — the clock file could not be written"),
+        }
+    age = max(0.0, now - first_seen)
+    if age < min_age_sec:
+        return {"name": name, "status": "ok",
+                "detail": f"routing mismatch ({last_room} vs {current_dm}) is {int(age)}s old, within "
+                          f"the {int(min_age_sec)}s settle window — not yet sustained"}
+    return {
+        "name": name,
+        "status": "warn",
+        "detail": (f"owner's last {_gateway_where()} messages (for {int(age // 60)}m) still come from "
+                   f"{last_room}, but proactive messages keep routing to {current_dm} — the gateway's "
+                   "owner_dm_room may be stuck stale, and no agent/owner Action exists yet to redesignate "
+                   "it; this signal is heuristic, a shared-room message reads the same as a moved DM"),
+    }
+
+
 def _gateway_rows(workspace: "Path | None" = None) -> "list[dict]":
     """Every row as stored (no sidecar read, no lease probe); [] with no connections record."""
     import connections  # noqa: PLC0415
@@ -6994,9 +7369,9 @@ def _gateway_rows(workspace: "Path | None" = None) -> "list[dict]":
 
 
 def _gateway_primary_sidecar() -> Path:
-    """The primary connection's status sidecar; the unsuffixed one when no row is primary."""
-    import connections  # noqa: PLC0415
-    return Path(status_read_path(connections.primary_sidecar_name(WORKSPACE_DIR / "state"), WORKSPACE_DIR))
+    """The desktop's active lane's sidecar when it exists, else the primary connection's: the
+    unsuffixed one, read legacy-aware, when no row is primary."""
+    return Path(status_read_path(_gateway_lane_status_path(WORKSPACE_DIR / "state").name, WORKSPACE_DIR))
 
 
 def _gateway_where() -> str:
@@ -7035,7 +7410,7 @@ def _gateway_lane_label(lane: str, rows: "list[dict] | None" = None) -> str:
 GATEWAY_STATUS_MAX_AGE_S = 180.0
 # Mirrors POLL_TIMEOUT_GRACE_S in ag2_sparrow/remote_gateway_bridge.py — the same
 # env read, so a host that retunes POLL_WAIT moves both together.
-GATEWAY_TRANSIENT_OUTAGE_S = 3 * (float(os.environ.get("REMOTE_TASK_POLL_WAIT") or 25) + 10)
+GATEWAY_TRANSIENT_OUTAGE_S = 3 * (max(float(os.environ.get("REMOTE_TASK_POLL_WAIT") or 25), 35) + 25)
 
 
 def _gateway_last_ok_age_h(path: "Path | None" = None,
@@ -8513,6 +8888,45 @@ def check_pool_advertisement() -> dict:
             "detail": f"advertisement matches roster v{rv} ({rooms} binding(s))"}
 
 
+_NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a running seat takes only when "
+                "reseated, so a seat started before a change still has its old value")
+
+
+def check_pool_worker_identity() -> dict:
+    """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
+    its room tools, progress notes, owner questions and proactive notes are refused, and only its task
+    results say so. Lists each with its reason and the fix."""
+    name = "pool-worker-identity"
+    roster_p = WORKSPACE_DIR / "state" / "roster.json"
+    if not roster_p.exists():
+        return {"name": name, "status": "ok", "detail": "no pool roster"}
+    import connections  # noqa: PLC0415
+    try:
+        rows = json.loads(roster_p.read_text(encoding="utf-8")).get("workers") or {}
+        opted_in = connections.pool_act_as_core_configured()
+        gaps = {w: connections.worker_identity_gap(w, WORKSPACE_DIR, opted_in) for w, row in rows.items()
+                if isinstance(row, dict) and row.get("state") != "retired"}
+    except connections.AmbiguousSetting as e:
+        return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
+    except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
+        return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
+    total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
+    if not gaps:
+        return {"name": name, "status": "ok",
+                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
+                          f"next launch; {_NEXT_LAUNCH}"}
+    listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
+    fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
+    if "no_identity" in gaps.values() and not opted_in:
+        fix += ("; or, for no_identity only, set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and reseat "
+                "(pool_manage.py reseat <worker>)")
+    elif opted_in:
+        fix += "; WORKER_POOL_ACT_AS_CORE is on but never covers a disabled or parked identity or an unreadable record"
+    return {"name": name, "status": "warn",
+            "detail": f"{len(gaps)} pool worker(s) will act as no one in rooms and proactive notes from their next "
+                      f"launch: {listed}; {_NEXT_LAUNCH}; repair: {fix}"}
+
+
 def check_task_queue(threshold_count: int = 3, threshold_age_sec: int = 300,
                      stuck_age_sec: int = 900) -> dict:
     """Detect a task-queue pileup, independent of which watcher or loop is dying.
@@ -8707,7 +9121,7 @@ def check_orphaned_results(threshold_age_sec: int = 900) -> dict:
     except OSError as e:  # noqa: BLE001 — a probe failure must not fail the check
         return {"name": name, "status": "warn", "detail": f"could not scan results/: {e}"}
     orphans: list[tuple[str, int]] = []
-    unreadable = 0
+    unreadable = unretired = 0
     for path in entries:
         # Per-file isolation on purpose. One unreadable entry must not decide
         # the answer for the whole directory: with the guard around the loop
@@ -8765,11 +9179,15 @@ def check_orphaned_results(threshold_age_sec: int = 900) -> dict:
         except (OSError, ValueError, ImportError):
             skips = set()          # unreadable -> judge it as before, never silently clear
         if skips & {"no-send", "REPLIED"}:
+            unretired += 1
             continue
         orphans.append((path.name, int(age)))
     # Coverage is part of the verdict: say what could not be measured rather
     # than let it round down into a clean result.
     partial = f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)" if unreadable else ""
+    # A skip was never a lost reply, but a consumer should still have retired it from results/.
+    if unretired:
+        partial += f"; {unretired} skip-marked result(s) still live past the threshold, unretired"
     if not orphans:
         status = "warn" if unreadable else "ok"
         return {"name": name, "status": status,
@@ -9290,6 +9708,19 @@ def _watcher_runtime(sentinel: Path, inbox: "str | None") -> str:
     return "claude" if _claude_runtime_selected() else "other"
 
 
+def check_bridge_engine_match() -> dict:
+    """A bridge running from another install's engine may write tasks this core never reads."""
+    def _pids(script: str) -> tuple:
+        # Not end-anchored: a bridge launched with trailing arguments must still be found.
+        pids, scanned = probe_pids(re.escape(script) + "([[:space:]]|$)")
+        return _drop_launcher_parents(pids), scanned
+    try:
+        return bridge_engine.check_bridge_engine_match(REPO_DIR, _pids)
+    except Exception as exc:  # noqa: BLE001 — a probe failure is not a finding
+        return {"name": bridge_engine.CHECK_NAME, "status": "unknown",
+                "detail": f"probe failed ({type(exc).__name__})"}
+
+
 def check_task_watcher() -> dict:
     """Direct liveness of the streaming task watcher (src/watch-tasks-stream.sh).
 
@@ -9700,6 +10131,16 @@ def _worker_hard_timeout_s() -> float:
     return hard if hard > 0 else _TASK_CLAIM_HARD_TIMEOUT_DEFAULT_S
 
 
+def _bridge_auth_held(channel: str) -> bool:
+    """True while channel-bridge-wrapper.sh holds this bridge on a rejected token (stamp: epoch, wrapper pid)."""
+    stamp = WORKSPACE_DIR / "state" / "channel-bridge-supervisor" / f"{channel}.auth-held"
+    try:
+        lines = stamp.read_text().split()
+        return len(lines) >= 2 and _pid_alive(int(lines[1]))
+    except (OSError, ValueError):
+        return False
+
+
 def _task_claim_thresholds() -> tuple[float, float]:
     """(warn, down) seconds from the handler's configured hard timeout."""
     hard = _worker_hard_timeout_s()
@@ -9911,10 +10352,12 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
                 "detail": "no outbox root — nothing to park (this 0 is untestable)"}
     try:
         import outbox  # noqa: PLC0415 - src-local, imported only when a root exists
+        import outbox_cli  # noqa: PLC0415 - its body_gone is the requeue refusal's own rule
     except ImportError as exc:
         return {"name": name, "status": "warn",
                 "detail": f"cannot read the outbox ({exc}) — parked replies unjudged"}
     parked: list[tuple[str, str, str]] = []  # (root.name, item_id, reason) -- roots differ, see below
+    stranded: list[tuple[str, str, str]] = []  # QUEUED with nothing left to send
     unreadable: list[str] = []
     for root in roots:
         # An unreadable ROOT reaches here too, and a raise would abort every
@@ -9928,32 +10371,49 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
             unreadable.append(f"{root.name} ({exc})")
             continue
         for d in outbox.list_items(root, status="PARKED"):
-            parked.append((root.name, str(d.get("item_id") or "?"), str(d.get("reason") or "")))
+            iid = str(d.get("item_id") or "?")
+            gone = d.get("item_id") and outbox_cli.body_gone(root, iid, results)
+            parked.append((root.name, iid, "body-gone" if gone else str(d.get("reason") or "")))
+        for d in outbox.list_items(root, status="QUEUED"):
+            iid = str(d.get("item_id") or "")
+            # Unclaimed and with no body anywhere: nothing will ever pick it up.
+            if iid and outbox.read_delivery_claim(root, iid) is None and outbox_cli.body_gone(root, iid, results):
+                stranded.append((root.name, iid, "queued-no-body"))
     if unreadable:
         return {"name": name, "status": "warn",
                 "detail": "outbox root(s) unreadable, so parked replies are unjudged: "
                           + "; ".join(unreadable)}
-    if parked:
+    if parked or stranded:
         parked.sort()
+        stranded.sort()
 
         def listing(items):
             shown = ", ".join(f"{item_id} (--root <ws>/results/{root_name})"
                                for root_name, item_id, _reason in items[:4])
             return shown + (f" (+{len(items) - 4} more)" if len(items) > 4 else "")
         # An outcome-unknown park may have landed: a requeue sends again and can post twice.
+        gone = [p for p in parked if p[2] == "body-gone"]
         unknown = [p for p in parked if p[2] == "outcome-unknown"]
-        undelivered = [p for p in parked if p[2] != "outcome-unknown"]
+        undelivered = [p for p in parked if p[2] not in ("outcome-unknown", "body-gone")]
         parts = []
+        if gone:
+            parts.append(f"{len(gone)} cannot be requeued, their body is gone (archived under "
+                         f"results/archive/) — re-send manually: {listing(gone)}")
+        if stranded:
+            parts.append(f"{len(stranded)} QUEUED with nothing to send (an earlier requeue of a "
+                         f"body-less reply) — re-send manually: {listing(stranded)}")
         if undelivered:
             parts.append(f"{len(undelivered)} never delivered — nothing retries them: "
                          f"{listing(undelivered)}")
         if unknown:
             parts.append(f"{len(unknown)} may have been delivered — do not requeue without "
                          f"checking the room: {listing(unknown)}")
+        recover = (f" Recover with `python3 src/outbox_cli.py --root <shown-above> requeue <id>` "
+                   f"(the root varies per item; a single hardcoded root under-reports)"
+                   if undelivered or unknown else "")
         return {"name": name, "status": "warn",
-                "detail": f"{len(parked)} reply/replies PARKED; " + "; ".join(parts) + ". "
-                          f"Recover with `python3 src/outbox_cli.py --root <shown-above> requeue <id>` "
-                          f"(the root varies per item; a single hardcoded root under-reports)"}
+                "detail": (f"{len(parked)} reply/replies PARKED; " if parked else "")
+                          + "; ".join(parts) + "." + recover}
     return {"name": name, "status": "ok",
             "detail": f"no parked replies across {len(roots)} outbox root(s)"}
 
@@ -10541,6 +11001,89 @@ def check_codex_presence(which=shutil.which, consumer=None) -> dict:
     return {"name": name, "status": "warn", "detail": detail}
 
 
+# The bridge writes this verbatim when the sandbox could not produce a reply.
+SANDBOX_UNAVAILABLE_MARK = "Sandbox unavailable"
+
+
+def check_sandbox_delegation(window_sec: int = 86400) -> dict:
+    """Report guest/team tasks that got the fallback sentinel instead of an answer.
+
+    Resolving on PATH is not drivability: `codex-presence` stayed ok for two days
+    while every `codex exec` exited 1 on an unsupported model pin. Keying on the
+    sentinel is cause-agnostic — pin, login, quota or wiped binary all land here —
+    and it fires only when a real sender was actually denied a reply.
+    """
+    name = "sandbox-delegation"
+    results_dir = WORKSPACE_DIR / "results"
+    if not results_dir.exists():
+        return {"name": name, "status": "ok", "detail": "results/ not yet created"}
+    now = time.time()
+    # results/ is drained fast, so the evidence is usually already in the
+    # month-partitioned archive; scan both or a same-day outage reads as clean.
+    roots = [results_dir]
+    # archive-stale-results.py sweeps into results/archive-<date>/, a SIBLING of
+    # archive/, on a retention tunable below this probe's fixed 24h window.
+    try:
+        roots += [results_dir / e.name for e in os.scandir(results_dir)
+                  if e.is_dir() and e.name.startswith("archive-")]
+    except OSError as exc:
+        return {"name": name, "status": "warn",
+                "detail": f"could not scan results/: {exc}"}
+    archive = results_dir / "archive"
+    if archive.is_dir():
+        # archive/ ITSELF holds results too, not only its month subdirectories;
+        # omitting it hid the majority of recent files from this probe.
+        roots.append(archive)
+        try:
+            roots += [archive / e.name for e in os.scandir(archive) if e.is_dir()]
+        except OSError as exc:
+            return {"name": name, "status": "warn",
+                    "detail": f"could not scan results/archive/: {exc}"}
+    hits, unreadable = [], 0
+    for root in roots:
+        try:
+            # scandir, not glob: glob swallows a directory-level EACCES and
+            # yields nothing, so an unscannable dir would report a clean one.
+            entries = list(os.scandir(root))
+        except OSError as exc:
+            return {"name": name, "status": "warn",
+                    "detail": f"could not scan {root.name}/: {exc}"}
+        for e in entries:
+            if not e.name.endswith(".txt") or not e.name.startswith("task-"):
+                continue
+            try:
+                if now - e.stat().st_mtime > window_sec:
+                    continue
+                with open(e.path, "r", encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(200)
+            except OSError:
+                # Per-file isolation: one unreadable entry must not decide the
+                # answer for the directory.
+                unreadable += 1
+                continue
+            if SANDBOX_UNAVAILABLE_MARK in head:
+                hits.append(e.name)
+    if not hits:
+        detail = (f"no sandboxed delegation failed in the last {window_sec // 3600}h "
+                  "(0 fallback sentinels written)")
+        if unreadable:
+            detail += f"; {unreadable} result file(s) unreadable"
+        return {"name": name, "status": "ok", "detail": detail}
+    shown = ", ".join(sorted(hits)[:3])
+    detail = (
+        f"{len(hits)} guest/team task(s) in the last {window_sec // 3600}h got "
+        f"'{SANDBOX_UNAVAILABLE_MARK}' instead of a reply ({shown}"
+        f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
+        "for a non-owner task, so those senders were answered by nobody. "
+        "Isolation held; the capability behind it did not. Run "
+        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason "
+        "— a model pin in ~/.codex/config.toml the installed CLI rejects is one."
+    )
+    if unreadable:
+        detail += f" ({unreadable} result file(s) unreadable.)"
+    return {"name": name, "status": "warn", "detail": detail}
+
+
 def check_codex_task_notifier() -> dict:
     """Detect a missing managed notifier even when a bare watcher looks alive."""
     if not _codex_runtime_selected():
@@ -10573,7 +11116,12 @@ def check_codex_task_notifier() -> dict:
                 "session could not be verified"
             ),
         }
-    return _probe_codex_task_notifier(target)
+    probe = _probe_codex_task_notifier(target)
+    from delivery.codex_pickup import warning
+    stalled = warning(WORKSPACE_DIR)
+    if stalled and probe["status"] == "ok":
+        return {"name": "codex-task-notifier", "status": "warn", "detail": stalled}
+    return probe
 
 
 def _claude_runtime_selected() -> bool:
@@ -10617,7 +11165,44 @@ def check_claude_task_notifier() -> dict:
                 "detail": "fresh local Claude heartbeat, but its live tmux session could not be verified"}
     supervisor = REPO_DIR / "src" / "agent" / "codex" / "cli" / "task-notifier-supervisor.sh"
     notifier = REPO_DIR / "src" / "agent" / "claude" / "cli" / "task-notifier.sh"
-    return _probe_task_notifier(target, name=name, expected=supervisor, script=notifier)
+    probe = _probe_task_notifier(target, name=name, expected=supervisor, script=notifier)
+    if probe["status"] != "ok" or _claude_standby_mode(target) != "alert":
+        return probe
+    return _mod_watcher_verdict(name, WORKSPACE_DIR / "tasks", WORKSPACE_DIR / "state")
+
+
+def _claude_standby_mode(target: dict) -> str:
+    """The launcher's choice for the core's supervisor: "alert" when the task-watch Mod hosts its watcher."""
+    env = _run_tmux(target["socket"], "show-environment", "-t", f"={target['session']}-watcher",
+                    "SUTANDO_STANDBY_MODE")
+    if env is None or env.returncode != 0:
+        return ""
+    return env.stdout.strip().partition("=")[2]
+
+
+def _mod_watcher_verdict(name: str, inbox: Path, state_dir: Path, role_present=None) -> dict:
+    """A Mod-hosted seat is covered only by a ready session watcher: its standby never types."""
+    role_present = role_present or watcher_identity.role_present
+    verdict = role_present("session", str(inbox), ready=True, state_dir=str(state_dir))
+    if verdict:
+        return {"name": name, "status": "ok",
+                "detail": "the task-watch Mod's session watcher holds the core's inbox; the standby is alert-only"}
+    why = ("the process table could not be read" if verdict is None
+           else "no ready session watcher holds its inbox")
+    return {"name": name, "status": "warn", "mod_watcher_absent": True,
+            "detail": (f"the core's watcher is hosted by the task-watch Mod, but {why}; "
+                       f"{_waiting_phrase(inbox)}, and the alert-only standby types nothing. "
+                       "Restarting the core session restarts the Mod's watcher")}
+
+
+def _waiting_phrase(inbox: Path) -> str:
+    """How many tasks wait in the core's inbox, counted by the queue's owner."""
+    import task_queue
+    try:
+        n = len(task_queue.pending_files(inbox.parent))
+    except Exception:  # noqa: BLE001 - an uncounted queue is said so, never read as zero
+        return "an unknown number of tasks are waiting"
+    return "1 task is waiting" if n == 1 else f"{n} tasks are waiting"
 
 
 def _process_alive(pid: int) -> bool:
@@ -10656,8 +11241,11 @@ def fix_claude_task_notifier() -> str:
     core_pid = heartbeat.get("pid")
     if not isinstance(core_pid, int) or isinstance(core_pid, bool) or not _process_alive(core_pid):
         return f"not repaired — the heartbeat's core process (pid {core_pid}) is not running"
-    if check_claude_task_notifier()["status"] == "ok":
+    current = check_claude_task_notifier()
+    if current["status"] == "ok":
         return "already healthy"
+    if current.get("mod_watcher_absent"):
+        return "not repaired — the supervisor is healthy; the missing watcher is the core session's own"
     launcher = REPO_DIR / "src" / "agent" / "start-cli.sh"
     if not launcher.is_file():
         return "not repaired — canonical launcher is missing"
@@ -11462,28 +12050,9 @@ def _drop_launcher_parents(pids: list) -> list:
 
 
 def _should_skip_bridge(channel_name: str, env_path: Path) -> bool:
-    """True if SKIP_<CHANNEL>=1 is set in the main .env or as an env var.
-
-    Lets operators silence a bridge on a specific host without removing its
-    token from the shared config (issue #1916). The flag is per-host: set it
-    in the main .env on the host where the bridge should NOT run. Both the
-    health-check (no warn) and --fix (no restart) honor it.
-    """
-    var = f"SKIP_{channel_name.upper()}"
-    if os.environ.get(var) == "1":
-        return True
-    if env_path.exists():
-        try:
-            for line in env_path.read_text().splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                key, sep, val = line.partition("=")
-                if sep and key.strip() == var and val.strip().strip('"').strip("'") == "1":
-                    return True
-        except Exception:
-            pass
-    return False
+    """True if SKIP_<CHANNEL>=1 is set in the main .env or as an env var (issue #1916; chat_bridges.skipped)."""
+    import chat_bridges
+    return chat_bridges.skipped(channel_name, env_path)
 
 
 def sutando_app_hotkey_detail(workspace_dir) -> str:
@@ -12080,6 +12649,33 @@ def check_vault_manifest_integrity(
     }
 
 
+def _hook_settings_target(repo: Path) -> Optional[Path]:
+    """Where install-claude-hooks.sh writes: the core's launch dir when overridden, else the repo.
+
+    Mirrors scripts/core-working-dir.sh (the launcher and every installer source it) shape for
+    shape — unset → repo; absolute or `~/…` → that path; anything else is REFUSED there, and
+    here it is None: the installer wrote nothing for that launch, so no file can stand for it.
+    tests/core-working-dir.test.sh runs both implementations over one input table.
+    """
+    # No .strip(): the bash resolver this mirrors does not strip, so stripping here
+    # made "  " refused there and the repo default here — the one shape the contract forbids.
+    override = os.environ.get("SUTANDO_CLAUDE_WORKING_DIR", "")
+    if not override:
+        return repo
+    if override.startswith("~/"):
+        override = os.path.join(os.path.expanduser("~"), override[2:])
+    elif not override.startswith("/"):
+        return None
+    # Strict resolution detects symlink loops on every Python version; a missing
+    # target is valid because the installer creates it.
+    try:
+        try:
+            return Path(override).resolve(strict=True)
+        except FileNotFoundError:
+            return Path(override).resolve()
+    except (OSError, RuntimeError):
+        return None
+
 def _hook_script_path(command: str) -> Optional[str]:
     """The script a hook command runs; the installer module owns the parse, this is a fallback."""
     try:
@@ -12189,7 +12785,18 @@ def check_claude_hook_registration(
                           f"cannot verify skill-declared hooks"}
 
     sm = re.search(r'^SETTINGS="([^"]+)"', src, re.M)
-    settings = Path(sm.group(1).replace("$REPO_DIR", str(repo))) if sm else repo / ".claude" / "settings.json"
+    # The installer targets the directory the core launches from (SUTANDO_CLAUDE_WORKING_DIR,
+    # else the repo); the probe must read the same file or it reports the wrong tree.
+    target = _hook_settings_target(repo)
+    if target is None:
+        # A refused override is not "no override": the launcher installs nothing for it, and a
+        # settings.json left at the repo from an earlier launch must not read as this one's.
+        return {"name": name, "status": "warn",
+                "detail": f"SUTANDO_CLAUDE_WORKING_DIR={os.environ.get('SUTANDO_CLAUDE_WORKING_DIR', '')!r} "
+                          f"is neither absolute nor ~/… (or cannot be resolved) — the installer refuses it, "
+                          f"so no hooks were installed for this launch; target unknown, {len(owned)} hook(s) unverified"}
+    settings = (Path(sm.group(1).replace("$TARGET_DIR", str(target)).replace("$REPO_DIR", str(repo)))
+                if sm else target / ".claude" / "settings.json")
     if not settings.is_file():
         return {"name": name, "status": "warn",
                 "detail": f"{settings} missing — install-claude-hooks.sh has never run here; "
@@ -12834,6 +13441,16 @@ def _credential_proxy_wedge_from_quota_state(check: dict) -> None:
     )
 
 
+def _quota_record_from_statusline() -> bool:
+    """quota-state.json was last written by the status line recorder, which needs no proxy."""
+    try:
+        data = json.loads(status_read_path("quota-state.json", WORKSPACE_DIR).read_text())
+    except (OSError, ValueError):
+        return False
+    from quota_availability import from_statusline  # src/ is on sys.path
+    return from_statusline(data, workspace=WORKSPACE_DIR)
+
+
 def check_credential_proxy() -> dict:
     """Credential proxy (port 7846). probe=False: a forwarding proxy has no
     liveness endpoint, so an HTTP probe is forwarded and misread as wedged."""
@@ -12841,7 +13458,10 @@ def check_credential_proxy() -> dict:
     # Liveness, captured before staleness/pin rewrite `status`: a pinned proxy
     # still routes, so its consumers must not read the pin as "down".
     check["live"] = check["status"] == "ok"
-    if check["status"] == "down":
+    if check["status"] == "down" and _quota_record_from_statusline():
+        check["status"] = "ok"
+        check["detail"] = "not running — quota comes from the Claude status line recorder"
+    elif check["status"] == "down":
         check["status"] = "warn"
         check["detail"] = "not running (optional)"
     elif check["status"] == "ok":
@@ -12855,6 +13475,12 @@ def check_credential_proxy() -> dict:
                          else None),
         )
         _credential_proxy_wedge_from_quota_state(check)
+        import claude_signed_in  # src/ is on sys.path
+        if (check["status"] != "ok" and claude_signed_in.direct_routing_on() is True
+                and claude_signed_in.proxy_in_use() is False):
+            # Nothing routes through it, so its code or credential state affects no one.
+            check["status"] = "ok"
+            check["detail"] = f"unused, sessions route direct (info: {check.get('detail', '')})"
     # Pin verdicts resolve on EVERY branch: a healthy replacement or a down
     # service still owes any ORPHAN/MISMATCH/EXPIRED finding to the report.
     _, _pls = _proc_lstarts("credential-proxy")
@@ -13061,6 +13687,7 @@ def run_all_checks() -> list[dict]:
     # NOT carry_proxy_veto: this check's remedy relaunches the CORE, and a pin on
     # the proxy must not veto a different process's remedy.
     checks.append(check_quota_telemetry(proxy_live))
+    checks.append(check_claude_sign_in())
     # ...and WHOSE account those numbers describe. The check above answers
     # "fresh?"; this one answers "ours?" — a fresh file for a foreign account
     # passes every branch above (observed 2026-08-03).
@@ -13091,6 +13718,7 @@ def run_all_checks() -> list[dict]:
     # loop); reads the pane, never the process, and drives no recovery.
     checks.append(check_cli_wedge())
     checks.append(check_pane_key_fence())
+    checks.append(check_proactive_undelivered())
 
     # macOS TCC — must come before critical-file checks so if TCC is blocking
     # everything, the operator sees the root cause before the downstream failures.
@@ -13134,6 +13762,10 @@ def run_all_checks() -> list[dict]:
     if _card_clicks:
         checks.append(_card_clicks)
 
+    _handler = check_task_event_handler()
+    if _handler:
+        checks.append(_handler)
+
     _no_primary = check_connections_primary()
     if _no_primary:
         checks.append(_no_primary)
@@ -13175,6 +13807,7 @@ def run_all_checks() -> list[dict]:
     # Per-host channel access.json backup drift (live vs vault-carried copy)
     checks.append(check_per_host_config_backup())
     # Live checkout on its expected branch (PR-branch drift, 2026-07-29 incident)
+    checks.append(check_git_index_lock())
     checks.append(check_live_checkout_branch())
     checks.append(check_skills_driver_code_drift())
     checks.append(check_sync_conflicts_unmerged())
@@ -13264,10 +13897,8 @@ def run_all_checks() -> list[dict]:
         channel_name = name.replace("-bridge", "")
         if _should_skip_bridge(channel_name, env_path):
             continue
-        env_file = channels_dir / channel_name / ".env"
-        access_file = channels_dir / channel_name / "access.json"
-        # Check if configured via either .env or access.json
-        if not env_file.exists() and not access_file.exists():
+        import chat_bridges
+        if not chat_bridges.configured(channels_dir, channel_name):
             continue
         try:
             # Anchor to the script suffix; find_pids preserves anchors on every OS.
@@ -13286,6 +13917,10 @@ def run_all_checks() -> list[dict]:
                         "detail": "process probe failed — bridge state unknown"}
                 _apply_pin_findings(_row, _pin_verdicts(name, None))
                 checks.append(_row)
+                continue
+            if _bridge_auth_held(channel_name):
+                checks.append({"name": name, "status": "fail", "detail": (
+                    "held: credential rejected — vault set the token, then bash src/restart.sh")})
                 continue
             # This exact detail string is a contract: fix_down_bridges()
             # matches it as a PREFIX to pick restart candidates (and the
@@ -13328,6 +13963,12 @@ def run_all_checks() -> list[dict]:
             else:
                 status = "warn"
                 detail = f"running but heartbeat stale ({int(hb_age)}s old)"
+
+        # Check 3b: gateway flapping. A heartbeat stays fresh through a loop of fresh sessions.
+        if name == "discord-bridge" and status == "ok":
+            flap = _discord_flap_detail(WORKSPACE_DIR / "state")
+            if flap:
+                status, detail = "warn", flap
 
         # Check 4: Stale code — process started before the source file's last
         # modification. This catches the case where a fix is on disk but the
@@ -13462,6 +14103,7 @@ def run_all_checks() -> list[dict]:
     # branches are unit-tested in tests/health-check-gateway-bridge.test.py; this
     # call site is exercised by the running health check, not that unit test.)
     checks += [c for c in (check_gateway_bridge(),) if c is not None]  # pragma: no cover
+    checks += [c for c in (check_owner_dm_routing_stale(),) if c is not None]  # pragma: no cover
     checks += [c for c in (check_sspace_migration(),) if c is not None]  # pragma: no cover
 
     # (External plugin probes moved out with their plugins in #1427 round ④ —
@@ -13557,12 +14199,14 @@ def run_all_checks() -> list[dict]:
     checks.append(check_task_queue(threshold_count=queue_count, threshold_age_sec=queue_age_sec))
     checks.append(check_pool_advertisement())
     checks.append(check_pool_suspended())
+    checks.append(check_pool_worker_identity())
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
     checks.append(check_stranded_destined_proactive())
     checks.append(check_stale_proactive_backlog())
     checks.append(check_task_watcher())
+    checks.append(check_bridge_engine_match())
     checks.append(check_task_claim_age())
     checks.append(check_a_fallback_hits())
     checks.append(check_outbox_parked())
@@ -13570,6 +14214,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_codex_task_notifier())
     checks.append(check_claude_task_notifier())
     checks.append(check_codex_presence())
+    checks.append(check_sandbox_delegation())
     checks.append(check_skill_symlinks())
     checks.append(check_core_model_pin())
     checks.append(check_daily_cron_punctuality())
@@ -13808,6 +14453,10 @@ def notify_for_failures(
     defaults to `osascript` driving `display notification`. Tests inject a
     fake to avoid spamming the developer's own notification center.
     """
+    if notify_cmd is None:
+        from sutando_config import resolve_macos_notifications  # noqa: PLC0415
+        if not resolve_macos_notifications():
+            return
     failures = [c for c in checks
                 if c["status"] in ("down", "missing", "not_loaded", "fail", "stale", "warn")
                 and not _alerts_suppressed(c)]
@@ -14013,7 +14662,7 @@ def _primary_channel_source(source: str = "ag2space") -> str:
     """The channel dir of the primary connection's bridge; `source` for the legacy row or none."""
     import connections
     row = connections.primary_row(WORKSPACE_DIR)
-    return connections.channel_dir_for(row["instance"]) if row and row.get("instance") else source
+    return connections.lane_channel_dir(row["instance"]) if row and row.get("instance") else source
 
 
 def _gateway_creds(source: str = "ag2space", room: "str | None" = None) -> "tuple[str, str] | None":
@@ -14349,32 +14998,26 @@ def _local_core_started_within(seconds: float, workspace: Optional[Path] = None,
 
 
 def _resolve_launch_env() -> dict:
-    """Environment for out-of-process core restarts (start-cli.sh --restart).
-
-    launchd's minimal PATH (``/usr/bin:/bin:/usr/sbin:/sbin``) cannot find the
-    tools start-cli.sh needs — homebrew ``tmux``, ``claude`` in ``~/.local/bin``,
-    or the Sutando.app-bundled ``node`` runtime — so the restart exits rc=127
-    (``node unavailable`` / ``exec: claude: not found``) and silently falls
-    through to the legacy fallback. Prepend all of them.
-
-    Extends the existing tmux-only PATH fix to node + claude. Incident
-    2026-07-10: the watchdog restart path was broken under launchd for ~70 min
-    (queue backlog) because every canonical restart hit rc=127. Same PATH-
-    narrowing class as _resolve_tmux_bin (2026-06-09), applied here.
-    """
+    """Env for out-of-process core probes and restarts: homebrew dirs prepended for tmux.
+    Node and ``claude`` dirs are the launchers' (src/agent/launch-path.sh), after any override."""
     env = dict(os.environ)
     extra = [
         "/opt/homebrew/bin",                        # homebrew (Apple Silicon) — tmux
         "/usr/local/bin",                           # homebrew (Intel) / misc
-        str(Path.home() / ".local" / "bin"),        # `claude` install location
     ]
-    # Sutando.app-bundled node runtime: sibling of the repo inside the app bundle
-    # (Contents/Resources/{repo,runtime}). Absent in a plain dev checkout → skipped.
-    bundled_bin = REPO_DIR.parent / "runtime" / "bin"
-    if bundled_bin.is_dir():  # pragma: no cover — only present inside the app bundle
-        extra.append(str(bundled_bin))
     env["PATH"] = ":".join(extra) + ":" + env.get("PATH", "/usr/bin:/bin")
     return env
+
+
+def _core_limit_hold(now: float) -> "dict | None":
+    """The launcher's provider-limit hold that would stop a relaunch now, else None; unreadable
+    is None. A hold the owner switched away from does not bind, so the core is revived."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import core_limit_hold
+        return core_limit_hold.binding_hold(WORKSPACE_DIR, now)
+    except Exception:
+        return None
 
 
 def _default_core_restart() -> bool:
@@ -14482,6 +15125,7 @@ def recover_core_if_wedged(
     restart_fn=None,
     stopped_fn=None,
     sender=None,
+    limit_hold_fn=None,
 ) -> "dict | None":
     """Auto-restart the core when it is alive-but-wedged. Returns a dict
     describing the action taken (for tests / observability), or None when no
@@ -14510,6 +15154,7 @@ def recover_core_if_wedged(
         lambda: _local_core_started_within(RECOVER_WEDGE_SEC, now=now))
     restart_fn = restart_fn or _default_core_restart
     send = sender or _default_slack_sender
+    limit_hold_fn = limit_hold_fn or (lambda: _core_limit_hold(now))
 
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -14600,6 +15245,15 @@ def recover_core_if_wedged(
                 _reset_observation()
                 _save()
             return None
+
+        # The launcher holds a core its provider refused for a limit; relaunching here
+        # would only DM "auto-relaunching" and meet the same hold.
+        hold = limit_hold_fn() if dead else None
+        if hold:
+            if state.get("wedge_first_seen") or state.get("wedge_task") is not None:
+                _reset_observation()
+                _save()
+            return {"action": "limit-hold", "until": hold.get("until"), "reason": hold.get("reason")}
 
         # Age alone cannot separate a wedge from one legitimately long task: reset the
         # window when the oldest task changes, the core advances, or the mode flips.
@@ -14826,11 +15480,15 @@ def _live_core_socket(workspace: Optional[Path] = None) -> str:
     return best_socket or default
 
 
-def _resolve_tmux_bin(candidates: "tuple[str, ...]" = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux")) -> str:
-    """Absolute tmux path when a known install location exists, else a bare
-    PATH lookup (run with _resolve_launch_env's healed PATH). Same
-    PATH-narrowing class as _resolve_launch_env: under launchd's minimal PATH,
-    homebrew tmux doesn't resolve. Candidates injectable for tests."""
+_TMUX_INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+
+
+def _resolve_tmux_bin(candidates: "Optional[tuple[str, ...]]" = None) -> str:
+    """Absolute tmux from homebrew or ~/.local/bin (neither is on launchd's PATH, and the
+    launch env does not add ~/.local/bin), else a bare PATH lookup. Candidates injectable."""
+    if candidates is None:
+        candidates = tuple(os.path.join(d, "tmux") for d in _TMUX_INSTALL_DIRS) + (
+            str(Path.home() / ".local" / "bin" / "tmux"),)
     for cand in candidates:
         if os.path.exists(cand):
             return cand

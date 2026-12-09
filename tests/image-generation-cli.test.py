@@ -67,8 +67,12 @@ class Base(unittest.TestCase):
         self.ws = Path(self.tmp.name)
         self.calls = []
         # The workspace and the key are the two things the script resolves from the core tree.
+        # These cover the Gemini opt-in; the room-agent default has its own test file.
+        self.backend = mock.patch.dict(os.environ, {"IMAGE_BACKEND": "gemini"})
+        self.backend.start()
         self.patches = [mock.patch.object(gen, "media_dir", lambda: self.ws / "results" / "media"),
                         mock.patch.object(gen, "load_env", lambda: None),
+                        mock.patch.object(gen, "convert_with_sips", lambda *a: False),
                         mock.patch.object(gen, "resolve_key", lambda: ("k-test", "managed"))]
         for p in self.patches:
             p.start()
@@ -76,6 +80,7 @@ class Base(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()
+        self.backend.stop()
         self.tmp.cleanup()
 
     def opener(self, body=None, error=None):

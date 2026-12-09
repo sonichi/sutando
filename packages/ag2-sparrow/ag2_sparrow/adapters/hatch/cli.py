@@ -1,4 +1,4 @@
-"""`ag2-sparrow-hatch install|uninstall|verify|sparrow|reply|keepalive|wake-context`: set up, check and answer through the Hatch hook.
+"""`ag2-sparrow-hatch install|uninstall|verify|sparrow|reply|no-reply|keepalive|wake-context|set-token`: set up, check and answer through the Hatch hook.
 
 install writes the hook script to ~/hooks/scripts/ (a registered hook's script is never
 rewritten: a changed one goes beside it), stages the hook definition for the agent's hooks
@@ -6,9 +6,11 @@ tool (~/hooks/definitions/ is the tool's own), writes the config the script read
 manager the ag2-sparrow user service that restarts Sparrow, and the keepalive's
 install record, then leaves Sparrow running and connected; verify checks that setup;
 sparrow checks only that Sparrow is running (the hook's heartbeat runs it); reply
-writes a worker's answer to its result_file and waits until Sparrow has sent it;
+writes a worker's answer to its result_file and waits until Sparrow has sent it; no-reply
+ends an item with nothing posted and waits until Sparrow has settled it;
 keepalive runs the scheduled task, prints Sparrow's health row, and reports on its log;
-wake-context prints the text a woken worker follows (served by the backend, else built in)."""
+wake-context prints the text a woken worker follows (served by the backend, else built in);
+set-token saves the relay token piped on stdin into Sparrow's relay.env."""
 from __future__ import annotations
 
 import argparse
@@ -31,9 +33,10 @@ from importlib import resources
 from pathlib import Path
 
 from ... import (_dirs, agent_identity, bounded_file_read, delivery_destination, diagnostics,
-                 gateway_credential_io,
-                 gateway_credentials, gateway_instance, outbox, result_ready, task_hold,
-                 workspace_lock)
+                 gateway_credential_io, gateway_credential_sources,
+                 gateway_credentials, gateway_instance, outbox, result_labels, result_ready,
+                 task_attempts,
+                 task_hold, workspace_lock)
 from ...persisted_number import bounded_number
 from ...delivery_core import WITHDRAWN
 from ...proactive_routing import about_task_filename
@@ -68,6 +71,7 @@ REPLY_PLACEHOLDER = "<REPLY_COMMAND>"
 REPLY_POSTED, REPLY_NOT_POSTED, REPLY_UNCONFIRMED = 0, 1, 3
 HOLD_NOTICE = "Waiting for my owner's go on this."
 REPLY_WAIT_S, REPLY_WAIT_MAX_S, REPLY_MAX_BYTES = 30.0, 300.0, 64 * 1024
+NO_REPLY_REASON_MAX = 200
 SPARROW_COMMAND = "ag2-sparrow"
 SERVICE_NAME = "ag2-sparrow.service"
 # First line of every unit install writes: a unit without it is the owner's and is kept.
@@ -304,7 +308,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
 def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Path,
                   python: str, state_dir: Path, gateway_instance: str = "",
                   reply_command: str = "", cron_dir: str = "", keepalive_log: str = "",
-                  auto_upgrade: str = "") -> str:
+                  auto_upgrade: str = "", hook_fetch: str = "") -> str:
     rows = (("AGENT_MXID", mxid), ("TASK_DIR", str(task_dir)), ("RESULT_DIR", str(result_dir)),
             ("ACTIVITY_FILE", str(activity_file)), ("SPARROW_PYTHON", python),
             ("STATE_DIR", str(state_dir)), ("GATEWAY_INSTANCE", gateway_instance),
@@ -312,12 +316,17 @@ def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Pa
             ("KEEPALIVE_LOG", keepalive_log))
     # Written only when set, so an owner's AUTO_UPGRADE=0 survives a re-install.
     rows += (("AUTO_UPGRADE", auto_upgrade),) if auto_upgrade else ()
+    rows += (("HOOK_FETCH", hook_fetch),) if hook_fetch else ()
     return "".join(f"{k}={shlex.quote(v)}\n" for k, v in rows)
 
 
 def read_config(path: Path) -> dict:
+    return parse_config(path.read_text(encoding="utf-8"))
+
+
+def parse_config(text: str) -> dict:
     out = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -530,19 +539,31 @@ def _proc_stat(pid: int) -> bytes:
         return b""
 
 
-def process_gone(pid: int) -> bool:
-    """Whether `pid` has exited, a zombie included; False when that cannot be told. A pid outside
-    `outbox.valid_pid` is gone: no process can own it."""
-    if outbox.valid_pid(pid) is None:
-        return True
+def _pid_answers(pid: int) -> "bool | None":
+    """True while `pid` answers signal 0, False once no process has it, None when that cannot be told."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return True
-    except (OSError, OverflowError):
         return False
+    except (OSError, OverflowError):
+        return None
+    return True
+
+
+def process_gone(pid: int) -> bool:
+    """Whether `pid` has exited, a zombie or one its parent is reaping included; False when that
+    cannot be told. A pid outside `outbox.valid_pid` is gone: no process can own it."""
+    if outbox.valid_pid(pid) is None:
+        return True
+    answers = _pid_answers(pid)
+    if answers is not True:
+        return answers is False
     stat = _proc_stat(pid)
-    return stat[stat.rfind(b")") + 1:].split()[:1] == [b"Z"]
+    if not stat:
+        # A zombie reaped between the probe and the read leaves no stat; a host without /proc does too.
+        return _pid_answers(pid) is False
+    # X: mid-reap, the pid still answers kill(0) until the parent's wait releases it.
+    return stat[stat.rfind(b")") + 1:].split()[:1] in ([b"Z"], [b"X"], [b"x"])
 
 
 def live_lock_holder(holder: "dict | None") -> "int | None":
@@ -786,7 +807,8 @@ def _install(args) -> int:
     config = render_config(args.mxid, task_dir.resolve(), result_dir.resolve(),
                            activity, sys.executable, state_dir.resolve(), instance,
                            reply_command, cron, keepalive_log,
-                           _installed_config().get("AUTO_UPGRADE", ""))
+                           _installed_config().get("AUTO_UPGRADE", ""),
+                           _hook_fetch_value(args))
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
@@ -829,6 +851,14 @@ def _install(args) -> int:
     else:
         rc = keepalive.ensure_sparrow(read_config(config_path()), not args.no_keepalive)
     return rc
+
+
+def _hook_fetch_value(args) -> str:
+    """HOOK_FETCH as install writes it: the flag when given, else what the config already says."""
+    flag = getattr(args, "hook_fetch", None)
+    if flag is None:
+        return _installed_config().get("HOOK_FETCH", "")
+    return "1" if flag else "0"
 
 
 def _check(results: list, ok: bool, name: str, detail: str) -> None:
@@ -1176,6 +1206,29 @@ def _wake_item(cfg: dict, result_file: Path) -> "tuple | None":
     return result_dir, task_dir, tid, item, instance
 
 
+def _delivered_item(cfg: dict, tid: str, instance: str, item: str) -> "str | None":
+    """The outbox item the running drain delivers `tid` under: under lifecycle 2 a run of its own (a
+    wake or a newer generation) has the item its ledger names, else the task's own `item`. None,
+    after printing why, when that cannot be told."""
+    state_dir = Path(cfg.get("STATE_DIR") or _dirs.state_dir())
+    lane = _live_lane_record(cfg, instance)
+    if lane is not None and lane.get("lifecycle") != 2:
+        return item                             # the running drain keeps no ledger: its own item
+    run = task_attempts.TaskAttempts(state_dir, suffix=gateway_instance.suffix(instance)).run_item(tid)
+    if lane is None:
+        if run is None or run is task_attempts.UNKNOWN:
+            return item
+        print(f"error: Sparrow is not running, and its ledger names {tid} a run of its own, whose item "
+              "depends on how Sparrow starts; nothing written, start Sparrow and run it again",
+              file=sys.stderr)
+        return None
+    if run is task_attempts.UNKNOWN:
+        print(f"error: Sparrow's attempt ledger in {state_dir} cannot be read, so {tid}'s outbox item is "
+              "unknown; nothing written, run it again", file=sys.stderr)
+        return None
+    return run or item
+
+
 def _hold_notice(result_dir: Path, tid: str) -> Path:
     """The task's current hold line, spelt as a message about it named with its notice generation
     (0 when none can be read): the outbox withdraws it at its send unless a hold armed it."""
@@ -1490,7 +1543,8 @@ def _line_report(result_dir: Path, tid: str) -> str:
 
 
 def _commit_answer_locked(result_dir: Path, task_dir: Path, tid: str, root: Path, item: str,
-                          result_file: Path, body: str) -> "tuple[bool, str]":
+                          result_file: Path, body: str,
+                          labels: "dict | None" = None) -> "tuple[bool, str]":
     """reply's commit under the send lock: claim the task and queue the answer, which withdraws
     its hold line at the outbox's dispatch-time recheck. A failed publication releases the claim
     and raises OSError, so a retry finds the task, and its line, as they were."""
@@ -1499,7 +1553,11 @@ def _commit_answer_locked(result_dir: Path, task_dir: Path, tid: str, root: Path
         return False, "none"
     if outbox.item_status(root, item) is not None:
         return False, "none"
+    if result_file.exists():
+        return False, _line_report(result_dir, tid)
     try:
+        # Before the result: the drain that reads the result finds its labels with it.
+        result_labels.write(result_file, labels or {}, body)
         committed = _publish_once(result_file, body)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -1525,6 +1583,34 @@ def _release_quietly(result_dir: Path, tid: str, token: "str | None" = None) -> 
 
 
 def reply(args) -> int:
+    return _answer(args, _read_body, silent=False)
+
+
+def _no_reply_body(args) -> "tuple[str | None, str]":
+    reason = " ".join((args.reason or "").split())
+    if len(reason) > NO_REPLY_REASON_MAX:
+        return None, f"reason over {NO_REPLY_REASON_MAX} characters"
+    return "[no-send]" + (f" {reason}" if reason else "") + "\n", ""
+
+
+def no_reply(args) -> int:
+    return _answer(args, _no_reply_body, silent=True)
+
+
+def _answer_labels(args, silent: bool) -> dict:
+    """The Activity title, outcome and parent, each cut to fit or dropped with a warning; a
+    no-reply's outcome defaults to its reason."""
+    outcome = getattr(args, "outcome", None)
+    if silent and not result_labels.clean(outcome):
+        outcome = result_labels.fit(getattr(args, "reason", None), result_labels.OUTCOME_MAX)
+    labels, notes = result_labels.check(getattr(args, "title", None), outcome,
+                                        getattr(args, "parent", None))
+    for note in notes:
+        print(f"warning: {note}", file=sys.stderr)
+    return labels
+
+
+def _answer(args, read_body, silent: bool) -> int:
     cfg = _installed_config()
     result_file = Path(args.result_file).expanduser()
     found = _wake_item(cfg, result_file)
@@ -1534,28 +1620,35 @@ def reply(args) -> int:
     if not (math.isfinite(args.wait) and 0 <= args.wait <= REPLY_WAIT_MAX_S):
         print(f"error: --wait must be 0 to {REPLY_WAIT_MAX_S:g} seconds", file=sys.stderr)
         return 2
-    body, why = _read_body(args)
+    body, why = read_body(args)
     if body is None:
         print(f"error: {why}", file=sys.stderr)
         return 2
+    labels = _answer_labels(args, silent)
+    item = _delivered_item(cfg, tid, instance, item)
+    if item is None:
+        return 2
+    done = "settled" if silent else "posted"
     root = gateway_instance.outbox_root(result_dir, instance)
+    item = outbox.effective_item_id(root, item, silent or bool(getattr(args, "no_send", False)))
     # One transaction with hold's commit and the drain's send: the answer is queued under the send
     # lock, so the hold line is sent before it or withdrawn at its send, never after it.
     try:
         with delivery_destination.send_lock(result_dir):
             committed, where = _commit_answer_locked(result_dir, task_dir, tid, root, item,
-                                                     result_file, body)
+                                                     result_file, body, labels)
     except OSError as e:  # SendLockUnavailable included: every step taken was undone
         print(f"error: the answer was not committed ({diagnostics.describe(e)}); nothing "
-              "written and its hold line left as it was, run reply again", file=sys.stderr)
+              f"written and its hold line left as it was, run {'no-reply' if silent else 'reply'} "
+              "again", file=sys.stderr)
         return 2
     _note_withdrawal(tid, where)
     if not committed:
-        print(f"NOT posted: {result_file.name} already has a reply or result; nothing written",
+        print(f"NOT {done}: {result_file.name} already has a reply or result; nothing written",
               file=sys.stderr)
         return REPLY_NOT_POSTED
     _release_quietly(result_dir, tid)  # the answer ends any hold
-    if args.no_send:
+    if getattr(args, "no_send", False):
         print(f"closed: {result_file.name}, nothing posted")
         return REPLY_POSTED
     deadline = time.monotonic() + args.wait
@@ -1563,21 +1656,23 @@ def reply(args) -> int:
         record = outbox.read_item(root, item) or {}
         status = record.get("status")
         if status == "DELIVERED":
-            print(f"posted: {result_file.name} (accepted by the s.space gateway)")
+            print(f"settled: {result_file.name}, nothing posted (closed with the s.space gateway)"
+                  if silent else f"posted: {result_file.name} (accepted by the s.space gateway)")
             return REPLY_POSTED
         if status == "PARKED":
-            print(f"NOT posted: Sparrow gave up on {result_file.name}: "
+            print(f"NOT {done}: Sparrow gave up on {result_file.name}: "
                   f"{record.get('reason') or 'no reason given'}", file=sys.stderr)
             return REPLY_NOT_POSTED
         if not result_file.exists() and outbox.item_status(root, item) != "DELIVERED":
-            print(f"NOT posted: Sparrow withheld {result_file.name} (held for review or "
+            print(f"NOT {done}: Sparrow withheld {result_file.name} (held for review or "
                   f"quarantined in {result_dir / 'undelivered'})", file=sys.stderr)
             return REPLY_NOT_POSTED
         if time.monotonic() >= deadline:
             _, detail = check_sparrow(Path(cfg.get("STATE_DIR") or _dirs.state_dir()),
                                       instance=cfg.get("GATEWAY_INSTANCE"))
             print(f"NOT confirmed after {args.wait:g}s: {result_file.name} is queued and Sparrow "
-                  f"will keep trying; do not report it as posted. Sparrow: {detail}",
+                  f"will keep trying; do not report it as {done}. "
+                  f"Sparrow: {detail}",
                   file=sys.stderr)
             return REPLY_UNCONFIRMED
         time.sleep(0.25)
@@ -1588,6 +1683,76 @@ def _register_device_secrets() -> None:
     device file, each on its own): whichever one precedence picks, the others stay withheld."""
     gateway_credential_io.register_candidates(
         dict(os.environ, AG2_DEVICE_ENV=str(device_env_path())), diagnostics.REGISTRY)
+
+
+SET_TOKEN_REFUSED = 2
+
+
+def _named_agents(device_env: Path, env_text: str) -> "tuple[list[tuple[str, str]], str]":
+    """(where, agent id) for each agent the install config or relay.env text names, and a refusal
+    reason when the install config exists but cannot be read: it may be all that names the listener."""
+    cfg = config_path()
+    text, why = bounded_file_read.read_regular(str(cfg))
+    if why:
+        return [], f"cannot read {cfg} ({why}) to check which agent it names"
+    named = []
+    mxid = parse_config(text or "").get("AGENT_MXID", "").strip()
+    if mxid:
+        named.append((str(cfg), mxid))
+    pairs = gateway_credential_sources.parse_env_pairs(env_text)
+    named += [(str(device_env), v.strip()) for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()]
+    return named, ""
+
+
+def _set_token_target(device_env: Path, agent: str, replace: bool) -> "tuple[str, list, str]":
+    """relay.env's current text, the other agents named and a refusal message ('' when it may be written)."""
+    if device_env.is_symlink() or (device_env.exists() and not device_env.is_file()):
+        return "", [], f"{device_env} is not a regular file; nothing was written"
+    old, why = gateway_credential_io.read_file(str(device_env))
+    if why:
+        return "", [], f"cannot read {device_env} ({why}); nothing was written"
+    if not agent:
+        return old or "", [], ""
+    named, why = _named_agents(device_env, old or "")
+    if why:
+        return "", [], f"{why}; nothing was written"
+    other = [(where, a) for where, a in named if a.lower() != agent.lower()]
+    if other and not replace:
+        return "", other, (f"{other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
+                           "for that agent may use this token file: pass --replace to give it to this agent")
+    return old or "", other, ""
+
+
+def set_token(args) -> int:
+    """Save the relay token piped on stdin (asked for without echo on a terminal) as relay.env's
+    REMOTE_TASK_TOKEN: 0600, through a temp file and a rename, other lines kept; the value is never printed."""
+    from ... import connect_common
+    device_env = device_env_path()
+    agent = (args.agent or "").strip()
+    if agent and not valid_mxid(agent):
+        print("error: --agent is not an MXID (@name:server)", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    _old, _other, why = _set_token_target(device_env, agent, args.replace)
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    token, problem = connect_common.read_token(sys.stdin)
+    if problem:
+        print(f"error: {problem}; nothing was written", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    # The file or the config may have changed while stdin was read: check both again at the write.
+    old, other, why = _set_token_target(device_env, agent, args.replace)
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    gateway_credential_sources.write_relay_token(
+        str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
+    print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
+          f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
+    for where, a in other:
+        print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
+    return 0
 
 
 def wake_context(_args) -> int:
@@ -1639,6 +1804,9 @@ def main(argv=None) -> int:
                    "~/workspace/cron.d/minutely)")
     p.add_argument("--keepalive-log", help="the keepalive log (default: "
                    "~/keepalive-probe.log)")
+    p.add_argument("--hook-fetch", action=argparse.BooleanOptionalAction, default=None,
+                   help="prototype: the hook itself fetches tasks from the relay when no Sparrow "
+                   "is running (default: as the config already says, else off)")
     p.set_defaults(func=install)
     u = sub.add_parser("uninstall", help="remove what install set up")
     u.add_argument("--service", action="store_true", help="stop, disable and remove the "
@@ -1674,9 +1842,30 @@ def main(argv=None) -> int:
     r.add_argument("--answering", help=argparse.SUPPRESS)
     r.add_argument("--body", help="the reply text (default: read from stdin)")
     r.add_argument("--no-send", action="store_true", help="close the item without posting")
+    r.add_argument("--title", help=f"the Activity title: what the task is, imperative, one line, at most "
+                   f"{result_labels.TITLE_MAX} characters (longer is cut to fit, with a warning)")
+    r.add_argument("--outcome", help=f"the Activity outcome: what came of it, past tense, one "
+                   f"line, at most {result_labels.OUTCOME_ASK} characters, visible to the owner only")
+    r.add_argument("--parent", help="the task_id of one of your recent_tasks this request continues "
+                   "(same piece of work, outside a thread), so Activity groups them; leave it out if unsure")
     r.add_argument("--wait", type=float, default=REPLY_WAIT_S,
                    help=f"seconds to wait for Sparrow to confirm (default {REPLY_WAIT_S:g})")
     r.set_defaults(func=reply)
+    n = sub.add_parser("no-reply", help=f"end one wake item with nothing posted and wait until "
+                       f"Sparrow settled it (exit {REPLY_POSTED} settled, {REPLY_NOT_POSTED} not "
+                       f"settled, {REPLY_UNCONFIRMED} queued but not confirmed)")
+    n.add_argument("result_file", help="the item's result_file from the wake payload")
+    n.add_argument("--reason", help="why nothing is posted, kept with the result (one line); with "
+                   "no --outcome, the reason becomes the Activity outcome, visible to the owner only")
+    n.add_argument("--title", help=f"the Activity title: what the task is, imperative, one line, at most "
+                   f"{result_labels.TITLE_MAX} characters (longer is cut to fit, with a warning)")
+    n.add_argument("--outcome", help=f"the Activity outcome, past tense, one line, at most "
+                   f"{result_labels.OUTCOME_ASK} characters, visible to the owner only (default: --reason)")
+    n.add_argument("--parent", help="the task_id of one of your recent_tasks this request continues "
+                   "(same piece of work, outside a thread), so Activity groups them; leave it out if unsure")
+    n.add_argument("--wait", type=float, default=REPLY_WAIT_S,
+                   help=f"seconds to wait for Sparrow to confirm (default {REPLY_WAIT_S:g})")
+    n.set_defaults(func=no_reply)
     h = sub.add_parser("hold", help="park one wake item for your owner's go: mark it held and "
                        "post one line saying so in its room, once")
     h.add_argument("result_file", help="the item's result_file from the wake payload")
@@ -1684,6 +1873,13 @@ def main(argv=None) -> int:
     w = sub.add_parser("wake-context", help="print the prompt and worker note a woken worker "
                        "follows (the backend's served copy when valid, else the built-in one)")
     w.set_defaults(func=wake_context)
+    t = sub.add_parser("set-token", help="save the agent's relay token, read from stdin (asked for without "
+                       "echo on a terminal), as REMOTE_TASK_TOKEN in Sparrow's relay.env (mode 600); the "
+                       "file's other lines are kept and the token is never printed")
+    t.add_argument("--agent", help="the agent's MXID: refuse when the install config or relay.env names "
+                   "another agent")
+    t.add_argument("--replace", action="store_true", help="with --agent: write even when another agent is named")
+    t.set_defaults(func=set_token)
     args = ap.parse_args(argv)
     return args.func(args)
 

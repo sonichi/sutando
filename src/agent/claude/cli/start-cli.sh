@@ -33,6 +33,9 @@ cd "$REPO"
 . "$REPO/src/agent/restart-guard.sh"
 . "$REPO/src/agent/core-runtime-record.sh"
 . "$REPO/src/agent/core-window.sh"
+. "$REPO/src/agent/core-monitor.sh"
+. "$REPO/src/agent/launch-path.sh"
+sutando_append_launch_path "$REPO"
 # Named check before sourcing: an unexplained "No such file or directory" from
 # a bare `.` here reads as a broken launcher, not a fixture/checkout missing
 # this file's own sibling — a real trap for a scratch-repo test fixture.
@@ -63,6 +66,8 @@ NOTIFIER_SUPERVISOR="$REPO/src/agent/codex/cli/task-notifier-supervisor.sh"
 NOTIFIER_SCRIPT="$REPO/src/agent/claude/cli/task-notifier.sh"
 SURFACE_ARGS=(--remote-control "Sutando" --chrome)
 add_skill_claude_plugins
+# On unless SUTANDO_TASK_WATCH_MOD_CORE=0; the version floor and mod-ready keep the Monitor fallback.
+add_task_watch_mod "${SUTANDO_TASK_WATCH_MOD_CORE:-1}"
 # `/startup` is the CANONICAL CORE's ceremony: orphan recovery, session crons,
 # a gate any watcher satisfies. One arg — the skill reads it as $ARGUMENTS.
 BOOT_PROMPT="/startup"
@@ -125,6 +130,9 @@ restore_shutdown_sentinel() {
 }
 export SUTANDO_CORE_RUNTIME=claude
 ENV_ARGS=(-e SUTANDO_CORE_RUNTIME=claude -e SUTANDO_CORE_SESSION=1)
+# Always set, empty included, so a stale tmux server value cannot switch the watcher path.
+export SUTANDO_TASK_WATCH_MOD="$TASK_WATCH_MOD"
+ENV_ARGS+=(-e "SUTANDO_TASK_WATCH_MOD=$TASK_WATCH_MOD")
 [ -n "${SUTANDO_TMUX_SOCKET:-}" ] && ENV_ARGS+=(-e "SUTANDO_TMUX_SOCKET=$SUTANDO_TMUX_SOCKET")
 [ -n "${SUTANDO_TMUX_SESSION:-}" ] && ENV_ARGS+=(-e "SUTANDO_TMUX_SESSION=$SUTANDO_TMUX_SESSION")
 # Forward the embedder-provided default workspace into the core session for the
@@ -143,6 +151,7 @@ if [ "${SUTANDO_SELF_DEVELOPMENT_ENABLED+x}" = x ]; then
 fi
 forward_skill_manifest_config
 ENV_ARGS+=(${SKILL_MANIFEST_ENV_ARGS[@]+"${SKILL_MANIFEST_ENV_ARGS[@]}"})
+[ "${1:-}" = "--print-core-env" ] || apply_skill_session_route
 resolve_claude_credential_proxy
 if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
   ENV_ARGS+=(-e "ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL")
@@ -159,9 +168,14 @@ if [ "${1:-}" = "--print-core-env" ]; then
   exit 0
 fi
 
-# Registers the PERSONAL_CLAUDE.md compaction-reinject hook. Below the probe
-# exit: --print-core-env is a pure read and must not write settings.
+# Below the probe exit: --print-core-env is a pure read and must not write settings.
+repair_claude_hook_paths
+# Registers the PERSONAL_CLAUDE.md compaction-reinject hook.
 install_claude_personal_hook
+
+# Restore owned hooks before spawning; unattended launches omit the transcript archiver.
+SUTANDO_HOOKS_OMIT_TRANSCRIPT_ARCHIVE=1 bash "$REPO/src/install-claude-hooks.sh" \
+  || echo "start-cli: claude hooks install failed (rc=$?) — owned hooks may be absent this session" >&2
 
 # Optional working-directory override for the core `claude` process.
 #   - Unset (upstream default): no override — the core launches from $REPO (the
@@ -176,9 +190,15 @@ resolve_claude_cwd_args
 # pane, and src/startup.sh all exec this script), so seeding here covers
 # every core path.
 resolve_claude_config_dir_and_seed
+apply_skill_session_config
 
-# NO --model flag: the core inherits the user's global model, so 1M stays the
-# default. An ambient env pin is indistinguishable from a deliberate choice.
+# The core starts on its own pick (src/core_model_pick.py), never an ambient env pin: the folder's
+# default is also the last /model of any worker in it. Nothing kept: no flag, the folder's default.
+CORE_PICK=""; _pick_re='^[A-Za-z0-9][][A-Za-z0-9._-]{0,79}$'
+if _pick_ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" && [ -f "$_pick_ws/state/core-model" ]; then
+  IFS= read -r CORE_PICK < "$_pick_ws/state/core-model" || true
+fi
+[[ "$CORE_PICK" =~ $_pick_re ]] && SESSION_ARGS+=(--model "$CORE_PICK")
 resolve_claude_settings_args
 apply_claude_obs_metering
 
@@ -254,32 +274,40 @@ if [ -n "$RESTART_REQUESTED" ] && sutando_restart_guard_refuses "$CALLER_CORE_SE
   log_restart_attempt "$SUTANDO_RESTART_GUARD_REASON"
   exit 1
 fi
+_old_core_pids=""
+restart_core_alive() {
+  { claude_named_tmux_session_exists || claude_named_process_running; } && return 0
+  for _p in $_old_core_pids; do kill -0 "$_p" 2>/dev/null && return 0; done
+  return 1
+}
 if [ -n "$RESTART_REQUESTED" ]; then
   log_restart_attempt "begin (session=$(claude_named_tmux_session_exists && echo up || echo none) core=$(claude_named_process_running && echo up || echo none))"
   if claude_named_tmux_session_exists || claude_named_process_running; then
     echo "Killing existing $SESSION session..."
+    # Snapshot first: a resumed core is found through its pane, gone once the session is.
+    _old_core_pids="$(claude_named_pids)"
     tmux -S "$TMUX_SOCKET" kill-session -t "$SESSION" 2>/dev/null || true
     tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
-    claude_named_pids | while read -r pid; do
-      [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    for pid in $_old_core_pids $(claude_named_pids); do
+      kill "$pid" 2>/dev/null || true
     done
     # The kill is already issued, so this wait can only be bounded, never
     # abandoned: a SessionEnd handoff takes longer than a few seconds.
     GRACE_S="${SUTANDO_RESTART_GRACE_S:-90}"
     _ticks=$(( GRACE_S * 5 ))
-    while [ "$_ticks" -gt 0 ] && { claude_named_tmux_session_exists || claude_named_process_running; }; do
+    while [ "$_ticks" -gt 0 ] && restart_core_alive; do
       sleep 0.2; _ticks=$(( _ticks - 1 ))
     done
-    if claude_named_tmux_session_exists || claude_named_process_running; then
+    if restart_core_alive; then
       if [ -n "$FORCE_RESTART" ]; then
         # force-restart: the core is wedged; escalate to SIGKILL, then poll ~3s.
         echo "  core still alive ${GRACE_S}s after SIGTERM — force-restart escalating to SIGKILL" >&2
         tmux -S "$TMUX_SOCKET" kill-session -t "$SESSION" 2>/dev/null || true
-        claude_named_pids | while read -r pid; do
-          [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+        for pid in $_old_core_pids $(claude_named_pids); do
+          kill -9 "$pid" 2>/dev/null || true
         done
         for _ in $(seq 1 15); do
-          claude_named_tmux_session_exists || claude_named_process_running || break
+          restart_core_alive || break
           sleep 0.2
         done
       else
@@ -294,7 +322,7 @@ if [ -n "$RESTART_REQUESTED" ]; then
     fi
     # After force escalation, still alive → hard abort rather than stack a second
     # core on a survivor (double task-consumer) or exit-0 a half-torn-down state.
-    if claude_named_tmux_session_exists || claude_named_process_running; then
+    if restart_core_alive; then
       echo "  ⚠ $SESSION core did not die after SIGKILL — aborting force-restart." >&2
       echo "    Investigate the stuck pid; rerun once it's gone." >&2
       log_restart_attempt "abort: core survived SIGKILL"
@@ -368,11 +396,11 @@ resolve_core_target() {
   CORE_WINDOW="${CORE_WINDOW:-0}"
 }
 
-# Standby delivery path: pastes a queued task into the core pane only when the
-# pane is idle-ready and no result exists, so self-arm via Monitor stays primary.
-# Core-only: a pool worker never runs a standby/supervisor pairing (#4477/#4585).
+# The core's standby supervisor. With the task-watch Mod installed it only alerts (never types);
+# otherwise it pastes a queued task into the idle core pane while no session watcher holds the inbox.
 ensure_task_notifier() {
-  local expected_version active_version version_files notifier_py
+  local expected_version active_version version_files notifier_py standby_mode=type
+  [ "${TASK_WATCH_MOD:-}" = "1" ] && standby_mode=alert
   resolve_core_target
   # The launcher-resolved interpreter or nothing: a bare PATH python3 on a Mac
   # without the developer tools is the CLT stub, and the supervisor would run it every second.
@@ -394,7 +422,7 @@ ensure_task_notifier() {
   # operator pin (if one is already set) and nothing computed.
   # The target window is part of the identity: a heal that lands the core on a
   # new index must replace a watcher still aimed at the old one.
-  expected_version="$(cksum "${version_files[@]}" | cksum | awk '{print $1 "-" $2}')-w${CORE_WINDOW:-0}-p${CORE_PANE:-none}-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-y$(printf '%s' "$notifier_py" | cksum | awk '{print $1}')"
+  expected_version="$(sutando_files_version "${version_files[@]}")-w${CORE_WINDOW:-0}-p${CORE_PANE:-none}-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-y$(printf '%s' "$notifier_py" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-m${standby_mode}-a${SUTANDO_NOTIFIER_ALERT_GRACE:-}-r${SUTANDO_NOTIFIER_ALERT_REPEAT:-}"
   if watcher_session_exists; then
     active_version="$(
       tmux -S "$TMUX_SOCKET" show-environment -t "=$WATCHER_SESSION" \
@@ -412,6 +440,7 @@ ensure_task_notifier() {
   NOTIFIER_ENV_ARGS=(-e "SUTANDO_TMUX_SOCKET=$TMUX_SOCKET" -e "SUTANDO_TMUX_SESSION=$SESSION")
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_SCRIPT=$NOTIFIER_SCRIPT")
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_VERSION=$expected_version")
+  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_STANDBY_MODE=$standby_mode")
   [ -n "${SUTANDO_TASKS_DIR:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TASKS_DIR=$SUTANDO_TASKS_DIR")
   [ -n "${SUTANDO_RESULTS_DIR:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_RESULTS_DIR=$SUTANDO_RESULTS_DIR")
   [ -n "${SUTANDO_WORKSPACE_DIR:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_WORKSPACE_DIR=$SUTANDO_WORKSPACE_DIR")
@@ -421,8 +450,14 @@ ensure_task_notifier() {
   # runs, same forwarding pattern as every other var above.
   [ -n "${SUTANDO_NOTIFIER_GRACE_PERIOD:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_GRACE_PERIOD=$SUTANDO_NOTIFIER_GRACE_PERIOD")
   [ -n "${SUTANDO_NOTIFIER_ROLE_POLL:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_ROLE_POLL=$SUTANDO_NOTIFIER_ROLE_POLL")
+  # The alert-only knobs, always set (empty means the supervisor's default) and in the version.
+  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_ALERT_GRACE=${SUTANDO_NOTIFIER_ALERT_GRACE:-}")
+  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_ALERT_REPEAT=${SUTANDO_NOTIFIER_ALERT_REPEAT:-}")
   # A required Team handler must reach the watcher, or its refusal (rc 4) is never seen.
   [ -n "${SUTANDO_TASK_EVENT_HANDLER:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TASK_EVENT_HANDLER=$SUTANDO_TASK_EVENT_HANDLER")
+  # The stop handler reads it in the watcher's environment; it is in the version, so a change restarts it.
+  # Always set, empty included: an omitted one inherits whatever the tmux server's global env holds.
+  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_STOP_INTERRUPT=${SUTANDO_STOP_INTERRUPT:-}")
   # The exact core window: a heal may land the core off index 0 beside a sibling.
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TMUX_WINDOW=${CORE_WINDOW:-0}")
   [ -n "$CORE_PANE" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TMUX_PANE=$CORE_PANE")
@@ -443,17 +478,26 @@ ensure_core_heartbeat() {
     || echo "  ⚠ core heartbeat --ensure failed; cron-runner fires stay held until it runs" >&2
 }
 
+# A sign-in a runtime card is waiting for gets its waiter back: a restart can take it down with the core.
+resume_runtime_sign_in_wait() {
+  local ws card="$REPO/skills/runtime-switch/scripts/runtime_card.py"
+  { [ -n "$PY" ] && [ -f "$card" ]; } || return 0
+  ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
+  { [ -n "$ws" ] && [ -f "$ws/state/runtime-card-signin.json" ]; } || return 0
+  mkdir -p "$ws/logs" 2>/dev/null || return 0
+  ( "$PY" "$card" --workspace "$ws" resume >> "$ws/logs/runtime-card.log" 2>&1 & )
+}
+
 # Core-only: a pool worker is never the subject of the Agent Shepherd monitor.
 ensure_core_monitor() {
   local ws mon_out relay_pid_file relay_state
   ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
   [ -n "$ws" ] || return 0
   mon_out="$ws/state/core-supervisor.json"
-  # Monitor (PR #2100): launch unless one for this exact socket+out is running.
-  if [ -n "$PY" ] && ! pgrep -f "core-input-watch\.py .*--socket ${TMUX_SOCKET}( |$)" > /dev/null 2>&1; then
-    "$PY" "$REPO/src/core-input-watch.py" \
-      --socket "$TMUX_SOCKET" --session "$SESSION" --out "$mon_out" \
-      > /tmp/core-input-watch.log 2>&1 &
+  # One monitor per socket; one started before a change to the code it loads is replaced.
+  if [ -n "$PY" ]; then
+    sutando_ensure_core_monitor "$PY" "$REPO" "$TMUX_SOCKET" "$SESSION" "$mon_out" /tmp/core-input-watch.log \
+      --quota-card-script "$REPO/skills/account-switch/scripts/account_card.py"
   fi
   # Communicator relay (PR #2101): the monitor only WRITES core-supervisor.json;
   # nothing escalated it, so a hard-blocker (blocked-human / logged-out) on a
@@ -550,6 +594,32 @@ if [ -z "$RESTART_REQUESTED" ] && claude_named_process_running; then
   fi
 fi
 
+# Every launch below (heal, fresh boot, restart) passes this gate. A core refused for a
+# provider limit is held until the reset or a backoff; any other death launches as before.
+if [ -n "$PY" ] && [ -f "$REPO/src/core_limit_hold.py" ]; then
+  _hold_rc=0
+  # The desktop host's card presenter, when this checkout runs under one; the gate names no host file.
+  _card_args=()
+  _app_dir="$(sutando_desktop_app_support "$REPO")"
+  [ -n "$_app_dir" ] && [ -f "$_app_dir/engine/local-card.py" ] && _card_args=(--card-entry "$_app_dir/engine/local-card.py")
+  _hold_line="$("$PY" "$REPO/src/core_limit_hold.py" gate --cwd "$(pwd -P)" --switch-entry "$REPO/scripts/switch-model.sh" \
+    ${_card_args[@]+"${_card_args[@]}"} 2>/dev/null)" || _hold_rc=$?
+  if [ "$_hold_rc" = 75 ]; then
+    echo "  ⏸ $SESSION not launched — ${_hold_line:-core paused: provider limit}" >&2
+    [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "held: ${_hold_line:-provider limit}"
+    # No core window will exist, so a notifier left running would type into a sibling.
+    tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
+    # Nothing else reads tasks/ now: the held inbox posts the owner's cards, acts on "retry now" /
+    # "switch to <model>", and launches the core once the hold lifts (src/core_held_inbox.py, one per workspace).
+    if [ -f "$REPO/src/core_held_inbox.py" ] && [ -z "${SUTANDO_NO_HELD_INBOX:-}" ] \
+       && [ "${SUTANDO_TEST_MODE:-}" != 1 ]; then
+      nohup "$PY" "$REPO/src/core_held_inbox.py" --repo "$REPO" >> /tmp/core-held-inbox.log 2>&1 < /dev/null &
+    fi
+    release_orchestrator_lock
+    exit 75
+  fi
+fi
+
 if claude_named_tmux_session_exists; then
   # Session alive but the core claude is gone. The old behavior here was
   # kill-session — but the desktop runtime keeps SIBLING windows in this
@@ -562,13 +632,20 @@ if claude_named_tmux_session_exists; then
   # restart-core (kill core window → rerun this script) truly window-scoped.
   echo "  ⚠ $SESSION exists but core Claude is gone — healing core window (sibling windows preserved)" >&2
   apply_claude_tmux_defaults
-  CORE_CMD=(claude --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
+  if ! claude_cli_resolves; then
+    tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
+    exit 127
+  fi
+  CORE_CMD=("${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
     ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} -- "$BOOT_PROMPT")
   # -P -F prints the index the window ACTUALLY landed on: when index 0 is
   # occupied (e.g. a sibling drifted there) the fallback creates the core at a
   # nonzero index, and selecting a hardcoded :0 would activate the WRONG window
   # (review-caught: attach/Console then shows the gateway, not the healed core).
-  healed_idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} "${CORE_CMD[@]}")" \
+  resolve_claude_setup_token_env
+  CORE_CMD=(${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"} "${CORE_CMD[@]}")
+  healed_idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
+    ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} "${CORE_CMD[@]}")" \
     || healed_idx=""
   if [ -z "$healed_idx" ]; then
     # No window at all: a watcher left from the dead core would type into a sibling.
@@ -634,6 +711,11 @@ if ! command -v tmux > /dev/null 2>&1; then
     echo "  ⚠ claude not found — not clearing the shutdown sentinel, no core can start." >&2
     exit 127
   fi
+  resolve_claude_setup_token_env
+  if [ -n "$SETUP_TOKEN_FILE" ] && ! claude_take_setup_token_client "$SETUP_TOKEN_FILE" "$SESSION"; then
+    echo "  ⚠ the launch's setup-token client secret could not be read — not starting Claude without it." >&2
+    exit 78
+  fi
   stash_shutdown_sentinel
   clear_shutdown_sentinel
   # errexit would exit on the failed exec before the restore below is reached;
@@ -676,8 +758,8 @@ apply_claude_tmux_defaults
 if [ -t 1 ]; then
   ensure_core_monitor   # backgrounded child survives the exec below
   if ! launch_claude_session; then
-    echo "  ⚠ $SESSION did not come up within ~5s of launch — start FAILED." >&2
-    [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: core did not come up within ~5s"
+    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:+not launched: $CLAUDE_LAUNCH_FAILURE}${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
+    [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: ${CLAUDE_LAUNCH_FAILURE:-core did not come up within ~5s}"
     exit 1
   fi
   record_confirmed_core_runtime claude "$PY"
@@ -685,6 +767,7 @@ if [ -t 1 ]; then
   [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "success: core live"
   ensure_task_notifier   # the supervisor needs the core session to exist first
   ensure_core_heartbeat
+  resume_runtime_sign_in_wait
   exec tmux -S "$TMUX_SOCKET" attach -t "$SESSION"
 else
   # Verify the core actually came up before reporting success. Without this a
@@ -692,8 +775,8 @@ else
   # exits 0 and Sutando.app reports "Core restarted" while nothing is serving —
   # the same false-success class as the --restart kill race above.
   if ! launch_claude_session; then
-    echo "  ⚠ $SESSION did not come up within ~5s of launch — start FAILED." >&2
-    [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: core did not come up within ~5s"
+    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:+not launched: $CLAUDE_LAUNCH_FAILURE}${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
+    [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: ${CLAUDE_LAUNCH_FAILURE:-core did not come up within ~5s}"
     exit 1
   fi
   # Verified live above, so this is the first point at which clearing the
@@ -704,6 +787,7 @@ else
   ensure_core_monitor   # canonical session now exists — start the supervisor monitor
   ensure_task_notifier
   ensure_core_heartbeat
+  resume_runtime_sign_in_wait
   if [ "$VISIBLE" = 1 ]; then
     open_visible_terminal
     echo "Started $SESSION detached — opened a Terminal window attached to it."

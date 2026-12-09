@@ -59,8 +59,8 @@ function assertMacOS() {
 		process.exit(1);
 	}
 }
-import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, voiceTaskResultText } from './task-bridge.js';
-import { createCallEndReporter, sessionEndTask } from './voice-session-end.js';
+import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
+import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
 import { framedSystem } from './inject-framing.js';
 import { deliverWithRetry } from './inject-delivery.js';
 import { createAudioHealthLedger } from './voice-audio-health.js';
@@ -73,7 +73,7 @@ import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndE
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder , heldByPacer} from './live-agent-runtime.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
@@ -84,6 +84,7 @@ import {
 	recordTerminalClassification,
 	lastTerminalClassification,
 	clearTerminalClassification,
+	clearRouteRefusalForAttempt,
 	formatVoiceOfflineNotification,
 	formatVoiceRecoveryNotification,
 	type ClassifiedClose,
@@ -1048,9 +1049,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	const callEnd = createCallEndReporter({
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
+		origin: snapshotVoiceSessionOrigin,
 		onEnded: async (ended) => {
-			const { summary, transcript } = sessionEndTask(ended);
-			await submitVoiceSessionEndTask(summary, transcript);
+			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
+			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1174,7 +1176,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started', timestamp: new Date().toISOString() });
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Started: ${e.sessionId}`);
 			},
 			onSessionEnd: (e) => {
@@ -1227,6 +1228,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 
 	sessionRef = session;
+	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
@@ -1760,12 +1762,13 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started:client_connect', timestamp: new Date().toISOString() });
-				// bodhi's onSessionStart won't re-fire (#1372 above), so start the
-				// usage ticker here too — otherwise this reconnect session emits no usage.
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Client connected after prior flush — reset metrics buffer`);
 			}
 			writeVoiceState(true);
+			// This attach's dial (or the one in flight) asks Google again; a stale region refusal must not answer first.
+			if (/^(UPSTREAM_LOST|CONNECTING|RECONNECTING)$/.test(String(session.sessionManager.state)) && clearRouteRefusalForAttempt()) {
+				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
+			}
 			origConnect();
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),

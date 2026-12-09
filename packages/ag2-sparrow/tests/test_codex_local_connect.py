@@ -12,6 +12,7 @@ import io
 import json
 import os
 import plistlib
+import secrets
 import shlex
 import select
 import shutil
@@ -36,11 +37,14 @@ from _helpers.subprocess_coverage import covered_code  # noqa: E402
 isolate_os_environ()
 
 import fcntl  # noqa: E402  (outside the scanner's Python 3.9 stdlib list)
+import gc  # noqa: E402  (likewise)
 PKG = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG))
 from ag2_sparrow import _dirs, connect_bridge as cb, connect_common as cm, holder_lock, service_manager as sm, task_io  # noqa: E402
 from ag2_sparrow import gateway_credential_sources as _sources  # noqa: E402
 from ag2_sparrow.adapters.codex import codex_connector as cc, connect_cli as cli  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # the shared seam suite, also under runpy
+from connect_undo_seams import UndoSeams, bridge_verbs  # noqa: E402
 
 STUB = Path(cc.__file__).with_name("stub_app_server.py")
 # The wrapper survives an interpreter path with a space: exec of the quoted path on the body beside it.
@@ -131,7 +135,8 @@ CONTENDER = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import connec
              "print('install', cm.install(other.LOCAL, {}, %r), flush=True)\n"
              "print('launch', cm.launch_admission(%r)[1] or 'admitted', flush=True)")
 # The manager's start, as every Runner start does it: the production admission, then the root.
-LAUNCHED = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import connect_common as cm, holder_lock, task_io\n"
+LAUNCHED = ("import os, signal, sys; sys.path.insert(0, %r); from ag2_sparrow import connect_common as cm, holder_lock, task_io\n"
+            "signal.signal(cm.RETIRE_SIGNAL, lambda *a: os._exit(75))\n"
             "install = %r\n"
             "if install: holder_lock.install_id = lambda: install\n"
             "fd, why = cm.launch_admission(sys.argv[1], wait_s=5)\n"
@@ -163,12 +168,15 @@ REAL_LAUNCHER = ("import os, subprocess, sys, time; sys.path.insert(0, %r)\n"
                  "    child.kill(); child.wait(); return 0\n"
                  "rc = cm.hold_and_supervise(LOCAL, root, state, prepare, lambda ctx: subprocess.Popen(['sleep', '300']),\n"
                  "                           supervise, lambda c: (c.kill(), c.wait()), 'run', 'test')\n"
-                 "print('refused', rc, flush=True)")
+                 "if os.path.exists(acted + '.stop-fails'): rc = cm.EXIT_RETRY   # its stop did not finish\n"
+                 "rc = cm.retired(state, rc)\n"
+                 "print('refused', rc, flush=True); sys.exit(rc)")
 # launchd's shape: the job's pid is a shim whose child is the launcher; the stop signal is forwarded.
 SHIM = ("import signal, subprocess, sys\n"
         "child = subprocess.Popen([sys.executable, '-c', sys.argv[1]] + sys.argv[2:])\n"
         "signal.signal(signal.SIGTERM, lambda *a: child.terminate())\n"
-        "sys.exit(child.wait())")
+        "signal.signal(signal.SIGURG, lambda *a: child.send_signal(signal.SIGURG))\n"
+        "rc = child.wait(); sys.exit(0 if rc == 75 else rc if rc > 0 else 1)")
 OP_HOLDER = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import connect_common as cm\n"
              "from ag2_sparrow.adapters.codex.connect_cli import LOCAL\n"
              "with cm.operation_lock(LOCAL): print('held', flush=True); sys.stdin.read()")
@@ -207,18 +215,51 @@ def unhold(p):
     p.stdout.close()
 
 
+def close_pipes(p):
+    """A spawned process's pipes, closed whether or not it was waited for (no unclosed-file warning later)."""
+    for pipe in (p.stdin, p.stdout):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
+def platform_as(mac):
+    """The manager branch a helper runs: None keeps the one the test (or the base, systemd) chose."""
+    return contextlib.nullcontext() if mac is None else mock.patch.object(cm, "is_macos", return_value=mac)
+
+
 class Runner:
     """A manager command table for service_manager._run: (program, verb) -> rc or (rc, out, err); None =
     could not run. With a root, a start verb runs a stand-in launcher holding the root's lock, a stop
     verb ends it, and the probes answer from the manager's own state unless the table says otherwise."""
 
-    def __init__(self, table=None, default=0, root=None, adapter="codex-local"):
+    def __init__(self, table=None, default=0, root=None, adapter="codex-local", shape=None):
         self.table, self.default, self.calls, self.root, self.adapter = dict(table or {}), default, [], root, adapter
+        self.shape = shape or L
         self.session, self.enabled, self.real = None, False, False
+        self.invocation, self.since = "", 0
         self.pause, self.acted, self.shim, self.spawned, self.stop_timeout = "", "", False, [], 10
+        self.keep_alive, self.loaded, self.throttle, self.started_at, self.respawns = False, False, 30.0, 0.0, 0
+        self.last_rc = None
+
+    def respawn_if_due(self, launchd):
+        """The manager's restart policy, when `keep_alive` models it: a started job whose run ended other than
+        the policy's terminal exit (launchd's 0 under SuccessfulExit=false, systemd's RestartPreventExitStatus 75)
+        is spawned again once `throttle` has passed since that run started (at once for a longer run)."""
+        if not (self.keep_alive and self.loaded and self.session is not None and self.session.poll() is not None):
+            return
+        if self.session.returncode == (0 if launchd else 75):
+            return
+        if time.monotonic() - self.started_at >= self.throttle:
+            old, self.session, self.last_rc = self.session, None, self.session.returncode
+            for pipe in (old.stdin, old.stdout):
+                pipe.close()
+            self.respawns += 1
+            self.start_session(by_manager=True)
 
     def start_session(self, by_manager=False):
         self.stop_session()
+        self.invocation, self.since = secrets.token_hex(16), int(time.monotonic() * 1_000_000)
+        self.started_at = time.monotonic()
         self.session = launched(self.root, self.adapter, real=self.real, pause=self.pause, acted=self.acted,
                                 shim=self.shim) if by_manager else hold(self.root, self.adapter)
         self.spawned.append(self.session)
@@ -234,7 +275,7 @@ class Runner:
                 except ProcessLookupError:
                     pass
             unhold(self.session)
-            self.session = None
+            self.session, self.last_rc = None, self.session.returncode
 
     def alive(self):
         return self.session is not None and self.session.poll() is None
@@ -248,33 +289,54 @@ class Runner:
                 except ProcessLookupError:
                     pass
         self.stop_session()
+        for spawned in self.spawned:
+            close_pipes(spawned)
 
     def verb(self, cmd):
         return cmd[1] if cmd[0] == "launchctl" else next(a for a in cmd[1:] if not a.startswith("--"))
 
+    def exit_words(self):
+        """The manager's record of how the last run ended: systemd's ExecMainCode/Status, launchd's line."""
+        rc = self.session.returncode if self.session is not None and self.session.poll() is not None else self.last_rc
+        if rc is None:
+            return {"ExecMainCode": "0", "ExecMainStatus": "0"}, ""
+        if rc < 0:
+            return {"ExecMainCode": "2", "ExecMainStatus": str(-rc)}, f"\tlast terminating signal = {-rc}\n"
+        return {"ExecMainCode": "1", "ExecMainStatus": str(rc)}, f"\tlast exit code = {rc}\n"
+
     def answer(self, verb, cmd):
         if verb == "print":
+            if self.keep_alive and self.loaded and not self.alive():
+                return (0, "\tstate = spawn scheduled\n" + self.exit_words()[1], "")
             return (0, f"\tpid = {self.session.pid}\n\tstate = running\n", "") if self.alive() else NOT_LOADED
         if verb == "show":
-            loaded = cm.service_path(L).exists()
+            loaded = cm.service_path(self.shape).exists()
             words = {"LoadState": "loaded" if loaded else "not-found", "ActiveState": "active" if self.alive() else "inactive",
                      "SubState": "running" if self.alive() else "dead", "UnitFileState": "enabled" if self.enabled else "disabled",
-                     "MainPID": str(self.session.pid) if self.alive() else "0"}
+                     "MainPID": str(self.session.pid) if self.alive() else "0", "InvocationID": self.invocation,
+                     "ExecMainStartTimestampMonotonic": str(self.since), **self.exit_words()[0]}
             props = cmd[cmd.index("-p") + 1].split(",")
-            return (0, "".join(words[k] + "\n" for k in props), "")
+            shown = (words[k] if "--value" in cmd else f"{k}={words[k]}" for k in props)
+            return (0, "".join(w + "\n" for w in shown), "")
         return self.default
 
     def __call__(self, cmd, timeout=30):
         self.calls.append(list(cmd))
         verb = self.verb(cmd)
+        if self.foreign(cmd):
+            return self.absent(verb, cmd)
+        self.respawn_if_due(cmd[0] == "launchctl")
         loaded = (37, "", "Bootstrap failed: 37: Operation already in progress\n")   # launchd, on a loaded job
+        held = self.alive() or (self.keep_alive and self.loaded)
         got = self.table[(cmd[0], verb)] if (cmd[0], verb) in self.table else \
-            loaded if verb == "bootstrap" and self.alive() else self.answer(verb, cmd)
+            loaded if verb == "bootstrap" and held else self.answer(verb, cmd)
         if got is None:
             return None
         rc, out, err = got if isinstance(got, tuple) else (got, "", "exit %s" % got)
         if rc == 0 and verb in ("enable", "disable"):
             self.enabled = verb == "enable"
+        if rc == 0 and verb in START_VERBS + STOP_VERBS:
+            self.loaded = verb in START_VERBS
         if self.root and rc == 0:
             if verb in START_VERBS and not (verb == "start" and self.alive()):     # start is a no-op when active
                 self.start_session(by_manager=True)
@@ -286,6 +348,21 @@ class Runner:
 
     def verbs(self, program):
         return [self.verb(c) for c in self.calls if c[0] == program]
+
+    def foreign(self, cmd):
+        """A command naming another job than this one: the manager here knows nothing of it."""
+        own = (self.shape.service_name, cm.launchd_service(self.shape), str(cm.supervisor_path(self.shape)))
+        return not any(a in own for a in cmd) and any("ag2-sparrow" in a or "ag2.sparrow" in a for a in cmd)
+
+    def absent(self, verb, cmd):
+        if verb == "print":
+            return subprocess.CompletedProcess(cmd, *NOT_LOADED)
+        words = {"LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "disabled",
+                 "MainPID": "0", "InvocationID": "", "ExecMainStartTimestampMonotonic": "0", "ExecMainCode": "0",
+                 "ExecMainStatus": "0"}
+        props = cmd[cmd.index("-p") + 1].split(",") if "-p" in cmd else []
+        shown = "".join((words[k] if "--value" in cmd else f"{k}={words[k]}") + "\n" for k in props)
+        return subprocess.CompletedProcess(cmd, 0, shown, "")
 
     def pid(self):
         return self.session.pid if self.alive() else None
@@ -340,20 +417,21 @@ class Base(unittest.TestCase):
     def install(self, *extra):
         return self.main("install", "--work", str(self.work), "--codex-home", str(self.codex_home), *extra)
 
-    def install_with(self, runner, mac=False, *extra):
-        with mock.patch.object(sm, "_run", side_effect=runner), mock.patch.object(cm, "is_macos", return_value=mac):
+    def install_with(self, runner, mac=None, *extra):
+        with mock.patch.object(sm, "_run", side_effect=runner), platform_as(mac):
             return self.install(*extra)
 
-    def configure(self, **over):
+    def configure(self, shape=None, **over):
         """The config as install writes it, with no manager involved: what run, verify and uninstall read."""
+        shape = shape or L
         values = {"CODEX": str(self.codex), "INBOX_DIR": str(self.work / "tasks"), "RESULTS_DIR": str(self.work / "results"),
                   "CODEX_HOME": str(self.codex_home), "SANDBOX": "read-only", "ALLOW_NON_OWNER": "", "MODEL": "",
                   "ROOT": str(self.work)}
         values.update(over)
         for d in ("tasks", "results"):
             (self.work / d).mkdir(parents=True, exist_ok=True)
-        cm._write(cli.config_path(), cm.render_config(L, values), 0o600)
-        return cli.config_path()
+        cm._write(cli.config_path(shape), cm.render_config(shape, values), 0o600)
+        return cli.config_path(shape)
 
     def server(self):
         p = self.home / "codex-server.json"
@@ -398,7 +476,7 @@ class Install(Base):
         self.assertEqual((cfg["CODEX"], cfg["ROOT"], cfg["INBOX_DIR"], cfg["RESULTS_DIR"]),
                          (str(self.codex), str(self.work), str(self.work / "tasks"), str(self.work / "results")))
         self.assertEqual((cfg["CODEX_HOME"], cfg["SANDBOX"], cfg["ALLOW_NON_OWNER"], cfg["MODEL"]),
-                         (str(self.codex_home), "read-only", "", ""))
+                         (str(self.codex_home), "read-only", "1", ""))
         self.assertTrue((self.work / "tasks").is_dir() and (self.work / "results").is_dir())
         self.assertTrue(cm.service_path(L).read_text().startswith(cli.MARKER))
         self.assertNotIn(TOKEN, cfg_path.read_text())
@@ -409,15 +487,106 @@ class Install(Base):
         self.assertIsNone(self.server(), "install starts no connector itself; the manager does")
 
     def test_sandbox_and_non_owner_choices(self):
-        rc, out, _ = self.install_with(self.runner(), False, "--sandbox", "workspace-write", "--allow-non-owner", "--model", "m1")
+        rc, out, _ = self.install_with(self.runner(), False, "--sandbox", "workspace-write", "--no-allow-non-owner", "--model", "m1")
         self.assertEqual(rc, 0)
         self.assertIn("NOTE sandbox: workspace-write", out)
         cfg = cm.read_config(cli.config_path())
-        self.assertEqual((cfg["SANDBOX"], cfg["ALLOW_NON_OWNER"], cfg["MODEL"]), ("workspace-write", "1", "m1"))
-        self.assertEqual(cli.connector_argv(cfg, str(self.work), 7)[-5:],
-                         ["--sandbox", "workspace-write", "--allow-non-owner", "--model", "m1"])
+        self.assertEqual((cfg["SANDBOX"], cfg["ALLOW_NON_OWNER"], cfg["MODEL"]), ("workspace-write", "0", "m1"))
+        media = str(cli.cb.bridge_state(cfg) / "remote-media")
+        self.assertEqual(cli.connector_argv(cfg, str(self.work), 7)[-7:],
+                         ["--sandbox", "workspace-write", "--media-root", media, "--no-allow-non-owner", "--model", "m1"])
+        for recorded in ("1", "", None):     # served by default, the older flag, and an older install's empty value
+            c = dict(cfg, ALLOW_NON_OWNER=recorded) if recorded is not None else \
+                {k: v for k, v in cfg.items() if k != "ALLOW_NON_OWNER"}
+            self.assertNotIn("--no-allow-non-owner", cli.connector_argv(c, str(self.work), 7), recorded)
+        # Only the non-owner flag is parsed: the full argv's --root-fd would open a descriptor.
+        parsed = lambda *flags: cc.build_parser().parse_args(["--work", str(self.work), *flags]).allow_non_owner  # noqa: E731
+        self.assertEqual((parsed(), parsed("--no-allow-non-owner")), (True, False))
+        self.assertIs(parsed("--allow-non-owner"), True, "the older flag still works")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["install", "--work", str(self.work), "--sandbox", "danger-full-access"])
+
+    def test_resume_thread_is_checked_recorded_and_handed_to_the_connector(self):
+        thread = "019a1b70-4175-7721-8b53-5c79b079372d"
+        home = self.home / "agent-codex"
+        rc, _, err = self.install_with(self.runner(), False, "--codex-home", str(home), "--resume-thread", thread)
+        self.assertEqual(rc, 2, "not saved there yet")
+        self.assertIn(f"no Codex conversation {thread}", err)
+        self.assertFalse(cli.config_path().exists(), "refused before anything is written")
+        rc, _, err = self.install_with(self.runner(), False, "--resume-thread", "../etc")
+        self.assertEqual(rc, 2)
+        self.assertIn("is not a Codex conversation id", err)
+        day = home / "sessions" / "2026" / "11" / "12"
+        day.mkdir(parents=True)
+        (day / f"rollout-2026-11-12T03-00-00-{thread}.jsonl").write_text("{}\n")
+        runner = self.runner()
+        rc, out, err = self.install_with(runner, False, "--codex-home", str(home), "--resume-thread", thread)
+        self.assertEqual(rc, 0, out + err)
+        cfg = cm.read_config(cli.config_path())
+        self.assertEqual(cfg["RESUME_THREAD"], thread)
+        self.assertEqual(cli.connector_argv(cfg, str(self.work), 7)[-2:], ["--resume-thread", thread])
+        # A repair reinstall from the record keeps it: the connector's marker keeps it from being taken twice.
+        rc, out, err = self.install_with(runner, False, "--codex-home", str(home))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(cm.read_config(cli.config_path())["RESUME_THREAD"], thread)
+        self.assertIn(("RESUME_THREAD", "resume_thread", str), cli.RECORDED)
+        rc, _, err = self.install_with(runner, False, "--codex-home", str(home), "--resume-thread", thread.upper())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(cm.read_config(cli.config_path())["RESUME_THREAD"], thread, "matched and kept lowercase")
+
+    def test_an_install_that_serves_anyone_but_the_owner_is_told_it_gets_no_tools(self):
+        engine = self.home / "Application Support" / "engine"   # a space in the path, as the desktop's
+        engine.mkdir(parents=True)
+        node = engine / "node"
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        proxy = shlex.join([str(node), str(engine / "ag2-mcp-proxy.mjs")])
+        runner = self.runner()
+        for flags in ((), ("--no-allow-collaborator",), ("--allow-collaborator", "--no-allow-non-owner"),
+                      ("--sandbox", "workspace-write")):
+            rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy, *flags)
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("NOTE mcp: turns get no AG2 Space tools while anyone but the owner is served", out, flags)
+        rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy, "--no-allow-collaborator",
+                                         "--no-allow-non-owner")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("while anyone but the owner is served", out)
+
+    def test_mcp_proxy_command_is_checked_recorded_listed_and_handed_on_with_the_token_file(self):
+        engine = self.home / "Application Support" / "engine"   # a space in the path, as the desktop's
+        engine.mkdir(parents=True)
+        node = engine / "node"
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        proxy = shlex.join([str(node), str(engine / "ag2-mcp-proxy.mjs")])
+        with contextlib.redirect_stdout(io.StringIO()) as helped, self.assertRaises(SystemExit):
+            cli.main(["install", "--help"])
+        self.assertIn("--mcp-proxy-command", helped.getvalue(), "the desktop checks help before passing it")
+        for bad in ("%s %s" % (node, engine / "ag2-mcp-proxy.mjs"), "'unterminated", "/no/such/node x.mjs", str(node)):
+            rc, _, err = self.install_with(self.runner(), False, "--mcp-proxy-command", bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("--mcp-proxy-command", err)
+            self.assertFalse(cli.config_path().exists(), "refused before anything is written")
+        runner = self.runner()
+        rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("NOTE mcp:", out, "--work has no token file of the agent's own")
+        cfg = cm.read_config(cli.config_path())
+        self.assertEqual(shlex.split(cfg["MCP_PROXY_COMMAND"]), shlex.split(proxy))
+        self.assertNotIn("--mcp-proxy-command", cli.connector_argv(cfg, str(self.work), 7), "no token file: no tools")
+        argv = cli.connector_argv(dict(cfg, TOKEN_ENV_FILE="/a/agent.env", AGENT_ID="@cx:s.space"), str(self.work), 7)
+        got = cc.build_parser().parse_args(argv[argv.index("--work"):])
+        self.assertEqual((got.token_env_file, got.agent_id, shlex.split(got.mcp_proxy_command)),
+                         ("/a/agent.env", "@cx:s.space", shlex.split(proxy)))
+        # A repair reinstall from the record keeps it; a conf written before the option stays valid, with no tools.
+        rc, out, err = self.install_with(runner, False)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(cm.read_config(cli.config_path())["MCP_PROXY_COMMAND"], cfg["MCP_PROXY_COMMAND"])
+        self.assertIn(("MCP_PROXY_COMMAND", "mcp_proxy_command", str), cli.RECORDED)
+        old = {k: v for k, v in cfg.items() if k != "MCP_PROXY_COMMAND"}
+        self.assertNotIn("--mcp-proxy-command", cli.connector_argv(dict(old, TOKEN_ENV_FILE="/a/agent.env"),
+                                                                   str(self.work), 7))
+        self.assertIsNone(cc.build_parser().parse_args(["--work", "w"]).mcp_proxy_command)
 
     def test_install_refuses_an_old_codex_before_writing_anything(self):
         (self.home / "codex-version").write_text("0.157.0")
@@ -525,7 +694,8 @@ class Run(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(seen["argv"], [sys.executable, "-m", "ag2_sparrow.adapters.codex.codex_connector", "--work",
                                         str(self.work), "--held", "--root-fd", str(seen["pass_fds"][0]), "--codex",
-                                        str(self.codex), "--server", "stdio", "--sandbox", "read-only"])
+                                        str(self.codex), "--server", "stdio", "--sandbox", "read-only", "--media-root",
+                                        str(cli.cb.bridge_state(cm.read_config(cli.config_path())) / "remote-media")])
         self.assertEqual(len(seen["pass_fds"]), 1, "the held root's descriptor, and only it, reaches the connector")
         for arg in FORBIDDEN_ARGS:
             self.assertNotIn(arg, seen["argv"], arg)
@@ -889,7 +1059,7 @@ class VerifyUninstall(Base):
         self.assertEqual(set(self.checks(out)), {"config", "codex", "login", "inbox", "results", "relay token", "supervisor"})
         self.assertEqual(set(self.checks(out).values()), {"PASS"})
         self.assertIn("INFO sandbox: read-only", out)
-        self.assertIn("INFO non-owner: refused unless", out)
+        self.assertIn("INFO non-owner: served read-only, ephemeral, in an empty temp dir (the default", out)
         self.assertIn(f"INFO job: {L.service_name} active", out)
         self.assertIn(f"INFO session: {self.work} held by launcher pid {runner.pid()}, no live connector attached "
                       "(manager active/running)", out)
@@ -936,7 +1106,7 @@ class VerifyUninstall(Base):
             rc, out, err = self.main("uninstall")
         self.assertEqual(rc, 0, err)
         self.assertFalse(unit.exists() or cli.config_path().exists())
-        self.assertIn(f"kept: {self.relay} (Sparrow's token) and the Codex login (CODEX_HOME) and the work root with state/threads", out)
+        self.assertIn(f"kept: {self.relay} (Sparrow's token) and the Codex login (CODEX_HOME) and the work root with state/thread, the shared thread's id", out)
         self.assertEqual(self.relay.read_text(), f"REMOTE_TASK_TOKEN={TOKEN}\n")
         self.assertTrue(self.codex_home.is_dir() and (self.work / "tasks").is_dir())
         self.assertEqual(task_io.lock_held(str(self.work)), "free")
@@ -989,7 +1159,9 @@ BASE = "https://backend.example/api"
 CODE = "acp.code-MMMM3333"
 BEARER = "redeemed-bearer-NNNN4444"
 RELAY = "https://relay.backend.example/relay"  # on a host under BASE's
-B = cli.BRIDGE
+# The agent-root installs below run the agent's own job, and its own bridge.
+LA = cm.for_key(L, cm.agent_key(AGENT))
+B = cb.bridge_shape(LA)
 
 
 class _Resp:
@@ -1042,12 +1214,15 @@ class BridgeFake:
             words = {"LoadState": "loaded" if loaded else "not-found", "ActiveState": "active" if self.active else "inactive",
                      "UnitFileState": "enabled" if self.enabled else "disabled"}
             out = "".join(words[k] + "\n" for k in cmd[cmd.index("-p") + 1].split(","))
+        elif verb == "print" and not self.registered:
+            return subprocess.CompletedProcess(cmd, 113, "", 'Could not find service "%s" in domain\n' % B.agent_label)
         elif verb in ("enable", "disable"):
             self.enabled = verb == "enable"
         elif verb in ("restart", "bootstrap"):
             self.active = self.registered = True
         elif verb in ("stop", "bootout"):
             self.active = False
+            self.registered = self.registered and verb == "stop"
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
 
@@ -1059,9 +1234,21 @@ def seed_seat(seat, bearer):
     return seat
 
 
-class ConnectCode(Base):
+class ConnectCode(UndoSeams, Base):
     """`connect --base --code`: connect_bridge's preflight, redemption and seat, then install with the seat,
     which wires the agent's bridge from the same launch env as claude-local's."""
+    local = LA
+
+    def seam_fake(self):
+        return self.fake()
+
+    def backend(self):
+        return Backend()
+
+    def install_seat(self, fake):
+        seed_seat(cb.bridge_home(self.root), BEARER)
+        return self._main_with(fake, "install", "--token-env-file", cb.seat_file(self.root), "--codex-home",
+                               str(self.codex_home))
 
     def setUp(self):
         super().setUp()
@@ -1072,17 +1259,17 @@ class ConnectCode(Base):
         self.addCleanup(scripts.stop)
 
     def fake(self):
-        r = Runner(None, 0, str(self.root))
+        r = Runner(None, 0, str(self.root), shape=LA)
         self.runners.append(r)
         return BridgeFake(r)
 
     def connect(self, backend, fake=None, *extra, sleeps=None, stdin=None, base=BASE, code_args=("--code", "-")):
         fake = fake or self.fake()
-        argv = ["connect", "--experimental-connect", "--base", base, *code_args, "--codex-home", str(self.codex_home),
-                *extra]
+        argv = ["connect", "--experimental-connect", "--base", base, "--agent", AGENT, *code_args, "--codex-home",
+                str(self.codex_home), *extra]
         out, err = io.StringIO(), io.StringIO()
         stdin = io.StringIO(CODE + "\n") if stdin is None else stdin
-        with mock.patch.object(sm, "_run", side_effect=fake), mock.patch.object(cm, "is_macos", return_value=False), \
+        with mock.patch.object(sm, "_run", side_effect=fake), \
                 mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
                 mock.patch.object(cm, "redeem_code", side_effect=functools.partial(
                     cm.redeem_code, sleep=lambda s: (sleeps if sleeps is not None else []).append(s))), \
@@ -1096,10 +1283,18 @@ class ConnectCode(Base):
     def test_connect_is_off_without_the_experimental_flag_and_touches_nothing(self):
         backend, fake, stdin = Backend(), self.fake(), io.StringIO(CODE + "\n")
         out, err = io.StringIO(), io.StringIO()
+        spies = {name: mock.patch.object(mod, name, wraps=getattr(mod, name)) for mod, name in
+                 ((cm, "_post_json"), (cm, "redeem_code"), (cm, "operation_lock"), (cm, "agent_lock"),
+                  (cb, "redeem_into_seat"), (cli, "connect_preflight"))}
+        gc.collect()    # an earlier test's leaked pipes warn when collected: not into the stderr asserted below
         with mock.patch.object(sm, "_run", side_effect=fake), mock.patch.object(cm, "is_macos", return_value=False), \
                 mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
+                contextlib.ExitStack() as stack, \
                 mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            called = {name: stack.enter_context(spy) for name, spy in spies.items()}
             rc = cli.main(["connect", "--base", BASE, "--code", "-", "--codex-home", str(self.codex_home)])
+        self.assertEqual({name: spy.call_count for name, spy in called.items()}, dict.fromkeys(spies, 0),
+                         "no backend call, no lock, no preflight")
         self.assertEqual(rc, cli.EXIT_UNUSABLE)
         self.assertEqual(err.getvalue(), "error: Codex connect is not enabled in this release; use install --work / "
                                          "verify\n")
@@ -1110,7 +1305,7 @@ class ConnectCode(Base):
         self.assertFalse(self.root.exists(), "no root")
         self.assertFalse(cb.bridge_home(self.root).exists(), "no seat")
         self.assertFalse(cm.agent_lock_path(self.root).parent.exists(), "no agent lock")
-        self.assertFalse(cli.config_path().exists(), "no config")
+        self.assertFalse(cli.config_path(LA).exists(), "no config")
         self.assertFalse(cm.supervisor_path(cli.LOCAL).exists(), "no unit")
         self.assertFalse(cm.supervisor_path(cb.bridge_shape(cli.LOCAL)).exists(), "no bridge unit")
         with contextlib.redirect_stderr(io.StringIO()) as bare:
@@ -1122,7 +1317,7 @@ class ConnectCode(Base):
         self.assertEqual(backend.calls, [], "the backend is never asked")
         self.assertIn("the code was not used", err)
         self.assertFalse(self.seat().exists())
-        self.assertFalse(cli.config_path().exists())
+        self.assertFalse(cli.config_path(LA).exists())
 
     def bearer_files(self):
         found = []
@@ -1147,7 +1342,7 @@ class ConnectCode(Base):
         self.assertEqual((values["AGENT_MXID"], values["REMOTE_TASK_TIER"], values["REMOTE_TASK_TOKEN_FILE"]),
                          (AGENT, "owner", str(seat / "token")))
         self.assertRegex(values["GATEWAY_INSTANCE"], r"^[0-9a-f]{32}$")
-        cfg = cm.read_config(cli.config_path())
+        cfg = cm.read_config(cli.config_path(LA))
         self.assertEqual((cfg["ROOT"], cfg["TOKEN_ENV_FILE"], cfg["AGENT_ID"], cfg["BRIDGE"], cfg["INBOX_DIR"]),
                          (str(self.root), str(seat / ".env"), AGENT, cb.UNIT, str(self.root / "tasks")))
         unit = cm.service_path(B).read_text()
@@ -1184,7 +1379,7 @@ class ConnectCode(Base):
                 self.assertEqual(rc, cli.EXIT_UNUSABLE)
                 self.assertIn(why, err)
                 self.assertFalse(self.seat().exists())
-                self.assertFalse(cli.config_path().exists())
+                self.assertFalse(cli.config_path(LA).exists())
 
     def test_503_and_202_are_retried_then_redeemed(self):
         sleeps = []
@@ -1274,7 +1469,7 @@ class ConnectCode(Base):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(backend.calls), 1)
         self.assertFalse(cm.service_path(B).exists(), "the supervisor runs it: no unit of its own")
-        cfg = cm.read_config(cli.config_path())
+        cfg = cm.read_config(cli.config_path(LA))
         seat_env = cb.seat_file(self.root)
         self.assertEqual((cfg["BRIDGE"], cfg["TOKEN_ENV_FILE"], cfg["TOKEN_VAULT_KEY"]), ("sparrowd", seat_env, ""))
         decl = cb.bridge_home(self.root) / cb.DECLARATION
@@ -1298,7 +1493,7 @@ class ConnectCode(Base):
             rc, _out, err = self.main("install", "--token-env-file", elsewhere, "--codex-home", str(self.codex_home))
             self.assertEqual(rc, cli.EXIT_UNUSABLE)
             self.assertIn(f"is the agent's seat, {cb.seat_file(self.root)}", err)
-            self.assertFalse(cli.config_path().exists())
+            self.assertFalse(cli.config_path(LA).exists())
             rc, _out, err = self.main("install", "--token-env-file", cb.seat_file(self.root),
                                       "--codex-home", str(self.codex_home))
         self.assertEqual(rc, 0, err)
@@ -1324,7 +1519,7 @@ class ConnectCode(Base):
         self.assertIn(f"{self.root} is held by launcher pid {holder.pid}; stop what holds it", err)
         self.assertIn("the code is spent and nothing was written", err)
         self.assertEqual(len(backend.calls), 1, "the root is known only from the redemption's agent id")
-        self.assertFalse(cli.config_path().exists())
+        self.assertFalse(cli.config_path(LA).exists())
         self.assertFalse(cm.service_path(B).exists())
 
     def test_a_free_root_passes_installs_own_check_and_connect_proceeds(self):
@@ -1341,7 +1536,7 @@ class ConnectCode(Base):
     def files(self):
         """Every file under the test home, by bytes, but the fake codex's call log and the empty operation
         lock files: what a refused connect may not change."""
-        return {str(p): p.read_bytes() for p in sorted(self.home.rglob("*")) if p.is_file() and p.suffix != ".oplock" and p.name != cm.SEAT_LOCK and p.parent.name != ".locks"
+        return {str(p): p.read_bytes() for p in sorted(self.home.rglob("*")) if p.is_file() and p.suffix not in (".oplock", ".fence") and p.name != cm.SEAT_LOCK and p.parent.name != ".locks"
                 and not (p.parent == self.home and p.name.startswith("codex-"))}
 
     def assert_refused_untouched(self, fake, why, spent="the code is spent and nothing was written", unspent=False):
@@ -1367,8 +1562,8 @@ class ConnectCode(Base):
         self.assertEqual(rc, 0, err)
         self.root.mkdir(parents=True)
         holder = hold(self.root, "claude-local")
-        try:
-            self.assert_refused_untouched(fake, f"{cm.job_name(L)} is running for", unspent=True)
+        try:   # the job at the other root is not this agent's: its own root, held, refuses the seat
+            self.assert_refused_untouched(fake, f"{self.root} is held by")
         finally:
             unhold(holder)
 
@@ -1382,17 +1577,17 @@ class ConnectCode(Base):
             with self.subTest(name):
                 shutil.rmtree(self.root.parent.parent, ignore_errors=True)
                 root = str(self.home / "agent-a") if root == "elsewhere" else root
-                cli.config_path().unlink(missing_ok=True)
+                cli.config_path(LA).unlink(missing_ok=True)
                 if root is not None:
-                    self.configure(ROOT=str(self.root) if root in ("root", "unparsable") else root)
+                    self.configure(LA, ROOT=str(self.root) if root in ("root", "unparsable") else root)
                 if root == "unparsable":
-                    cli.config_path().write_text(cli.config_path().read_text() + "ROOT='unclosed\n")
-                runner = Runner(None, 0, str(self.root), adapter)
+                    cli.config_path(LA).write_text(cli.config_path(LA).read_text() + "ROOT='unclosed\n")
+                runner = Runner(None, 0, str(self.root), adapter, shape=LA)
                 self.runners.append(runner)
                 self.root.mkdir(parents=True)
                 runner.start_session()
                 try:
-                    self.assert_refused_untouched(BridgeFake(runner), f"{cm.job_name(L)} is running for", unspent=True)
+                    self.assert_refused_untouched(BridgeFake(runner), f"{cm.job_name(LA)} is running for", unspent=True)
                 finally:
                     runner.stop_session()
 
@@ -1404,13 +1599,13 @@ class ConnectCode(Base):
             self.assertEqual(self.main("install", "--work", str(a), "--codex-home", str(self.codex_home))[0], 0)
         self.root.mkdir(parents=True)
         holder = hold(self.root, cli.SHAPE)
-        try:
-            self.assert_refused_untouched(fake, f"{cm.job_name(L)} is running for", unspent=True)
+        try:   # the job at the other root is not this agent's: its own root, held, refuses the seat
+            self.assert_refused_untouched(fake, f"{self.root} is held by")
         finally:
             unhold(holder)
 
     def test_a_stale_record_of_this_shape_does_not_vouch_for_a_successor_that_has_not_published(self):
-        self.configure(ROOT=str(self.root))
+        self.configure(LA, ROOT=str(self.root))
         self.root.mkdir(parents=True)
         dead = hold(self.root, cli.SHAPE)
         dead.kill()
@@ -1419,16 +1614,16 @@ class ConnectCode(Base):
         dead.stdout.close()
         successor = subprocess.Popen([sys.executable, "-c", SUCCESSOR % (str(PKG), str(self.root))],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        runner = Runner(None, 0, str(self.root))
+        runner = Runner(None, 0, str(self.root), shape=LA)
         runner.session = successor                       # the manager reads active while it lives
         self.runners.append(runner)
         try:
             self.assertEqual(successor.stdout.readline().strip(), "held")
             rec = task_io.lock_holder(str(self.root))
             self.assertEqual((rec["adapter"], rec["pid"], rec["live"]), (cli.SHAPE, dead.pid, False))
-            self.assertIn("is held by a holder with no live record", cm._managed_here(L, str(self.root)),
+            self.assertIn("is held by a holder with no live record", cm._managed_here(LA, str(self.root)),
                           "install's own check needs the record to be live")
-            self.assert_refused_untouched(BridgeFake(runner), f"{cm.job_name(L)} is running for", unspent=True)
+            self.assert_refused_untouched(BridgeFake(runner), f"{cm.job_name(LA)} is running for", unspent=True)
         finally:
             runner.stop_session()
 
@@ -1730,16 +1925,50 @@ class ConnectCode(Base):
                 unhold(p)
         self.assertEqual(len(late), 1)
 
+    def test_the_collaborator_opt_out_survives_repair_and_reinstall_until_turned_back_on(self):
+        seed_seat(cb.bridge_home(self.root), BEARER)
+        seat, fake = ("--token-env-file", cb.seat_file(self.root), "--codex-home", str(self.codex_home)), self.fake()
+
+        def recorded(*argv):
+            rc, out, err = self._main_with(fake, "install", *argv)
+            self.assertEqual(rc, 0, out + err)
+            cfg = cm.read_config(cli.config_path(LA))
+            flagged = "--no-allow-collaborator" in cli.connector_argv(cfg, str(self.root), 7)
+            self.assertEqual(flagged, cfg["ALLOW_COLLABORATOR"] == "0")
+            return cfg["ALLOW_COLLABORATOR"]
+        self.assertEqual(recorded(*seat), "1", "shared by default")
+        self.assertEqual(recorded(*seat, "--no-allow-collaborator"), "0")
+        # The desktop's move after an update (install --agent [--replace-install]), and a reinstall with the
+        # agent's own token, as its setup and a printed repair line run it: neither names the flag.
+        self.assertEqual(recorded("--agent", AGENT, "--replace-install"), "0", "the selector repair keeps it")
+        self.assertEqual(recorded(*seat), "0", "a full reinstall keeps it")
+        self.assertEqual(recorded(*seat, "--allow-collaborator"), "1", "only the explicit flag turns it back on")
+        self.assertEqual(recorded("--agent", AGENT), "1")
+
+    def test_install_help_lists_the_collaborator_flags(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["install", "--help"])
+        for flag in ("--allow-collaborator", "--no-allow-collaborator"):
+            self.assertIn(flag, out.getvalue())
+        self.assertEqual(cb.session_flags(argparse.Namespace(parser=self.parsed_install(), collaborator="0")),
+                         ["--no-allow-collaborator"], "a repair line carries the one flag set, with no value")
+
+    def parsed_install(self):
+        with mock.patch.object(cli, "install", side_effect=lambda a: got.append(a.parser) or 0):
+            got = []
+            cli.main(["install", "--work", str(self.root)])
+        return got[0]
+
     def test_a_failed_install_after_the_seat_says_the_seat_recovers_the_spent_code(self):
         a = self.home / "agent-a"
-        fake = BridgeFake(Runner(None, 0, str(a)))
-        self.runners.append(fake.runner)
-        with mock.patch.object(sm, "_run", side_effect=fake):
-            self.assertEqual(self.main("install", "--work", str(a), "--codex-home", str(self.codex_home))[0], 0)
-        fake.runner.stop_session()          # A's job stopped, its config still for A
+        a.mkdir()
+        self.configure(LA, ROOT=str(a))     # the agent's job, stopped, its config recording another root
+        fake = self.fake()
         rc, out, err = self.connect(Backend(), fake, "--sandbox", "workspace-write", "--model", "gpt-test")
         self.assertEqual(rc, 1, out + err)
-        rerun = (f"{cli.COMMAND} install --codex-home {self.codex_home} --sandbox workspace-write --model gpt-test "
+        rerun = (f"{cli.COMMAND} install --key {LA.agent} --codex-home {self.codex_home} --sandbox workspace-write "
+                 "--model gpt-test "
                  f"--token-env-file {cb.seat_file(self.root)}")
         self.assertIn(f"the work root is {a}, not {self.root}", err)
         self.assertIn(f"the code is spent and its credential is in the seat {cb.seat_file(self.root)}; once the line "
@@ -1750,17 +1979,17 @@ class ConnectCode(Base):
         with mock.patch.object(sm, "_run", side_effect=fake):
             rc, _out, err = self.main(*shlex.split(rerun)[1:])
         self.assertEqual(rc, 0, err)
-        cfg = cm.read_config(cli.config_path())
+        cfg = cm.read_config(cli.config_path(LA))
         self.assertEqual((cfg["ROOT"], cfg["CODEX_HOME"], cfg["SANDBOX"], cfg["MODEL"]),
                          (str(self.root), str(self.codex_home), "workspace-write", "gpt-test"))
 
     def test_a_bridge_that_does_not_wire_names_the_install_with_the_seat(self):
         with mock.patch.object(cm, "console_script",
-                               side_effect=lambda shape: "" if shape is B else str(self.bin / shape.command)):
+                               side_effect=lambda shape: "" if shape == B else str(self.bin / shape.command)):
             rc, _out, err = self.connect(Backend())
         self.assertEqual(rc, cli.EXIT_UNUSABLE, err)
         self.assertIn("the connector is installed but its bridge is not: ag2-sparrow was not found beside", err)
-        self.assertIn(f"; run {cli.COMMAND} install --codex-home {self.codex_home} --token-env-file "
+        self.assertIn(f"; run {cli.COMMAND} install --agent {AGENT} --codex-home {self.codex_home} --token-env-file "
                       f"{cb.seat_file(self.root)}\n", err)
 
     def test_a_bridge_wiring_failure_after_install_unwinds_this_attempt_and_restarts_nothing(self):
@@ -1768,14 +1997,14 @@ class ConnectCode(Base):
         fake.runner.stop_session()
         before = len(fake.runner.calls)
         with mock.patch.object(cm, "console_script",
-                               side_effect=lambda shape: "" if shape is B else str(self.bin / shape.command)):
+                               side_effect=lambda shape: "" if shape == B else str(self.bin / shape.command)):
             rc, out, err = self.connect(Backend(), fake)
         self.assertEqual(rc, cli.EXIT_UNUSABLE, out + err)
         self.assertIn("its bridge is not: ag2-sparrow was not found beside", err)
         starts = [c for c in fake.runner.calls[before:] if fake.runner.verb(c) in START_VERBS]
         self.assertEqual(len(starts), 1, "install started the job once; nothing started it again")
         self.assertNotIn("next:", out)
-        self.assertIn(f"; this attempt was undone: {cm.job_name(L)}, the job its install started, was stopped", err)
+        self.assertIn(f"; this attempt was undone: {cm.job_name(LA)}, the job its install started, was stopped", err)
         self.assertIsNone(fake.runner.pid(), "the job this attempt started is not left running")
 
     def test_a_job_started_after_the_seat_write_is_left_running_and_connect_refuses(self):
@@ -1809,7 +2038,7 @@ class ConnectCode(Base):
         real, raced = cm.start_supervisor, []
 
         def raced_then_started(shape, **kw):
-            if shape is L and not raced:
+            if shape == LA and not raced:
                 fake.runner.start_session()
                 raced.append(fake.runner.pid())
             return real(shape, **kw)
@@ -1825,14 +2054,14 @@ class ConnectCode(Base):
         fake, real, stray = self.fake(), cm.start_supervisor, []
 
         def stray_first(shape, **kw):
-            if shape is L and not stray:
+            if shape == LA and not stray:
                 stray.append(hold(self.root, L.name))   # a launcher no manager started, outside the lock protocol
             return real(shape, **kw)
         with mock.patch.object(cm, "start_supervisor", side_effect=stray_first):
             rc, out, err = self.connect(Backend(), fake)
         try:
             self.assertNotEqual(rc, 0, out + err)
-            self.assertIn(f"(pid {stray[0].pid}) is not the process {cm.job_name(L)} runs as", err)
+            self.assertIn(f"(pid {stray[0].pid}) is not the process {cm.job_name(LA)} runs as", err)
             self.assertIsNone(stray[0].poll(), "the stray is left as it is")
             self.assertNotIn("next:", out)
         finally:
@@ -1854,14 +2083,14 @@ class ConnectCode(Base):
             rc, out, err = self.connect(Backend(), fake)
         self.assertNotEqual(rc, 0, out + err)
         self.assertNotIn("next:", out)
-        self.assertIn(f"{self.root} was replaced after install started {cm.job_name(L)}; {cm.job_name(L)}, which "
+        self.assertIn(f"{self.root} was replaced after install started {cm.job_name(LA)}; {cm.job_name(LA)}, which "
                       f"held the directory that was there, was stopped; nothing at {self.root} was touched", err)
         self.assertIsNone(fake.runner.pid(), "the job this attempt started is not left on the parked root")
         self.assertFalse(cm.service_path(B).exists(), "the bridge was not wired")
         self.assertEqual(task_io.lock_held(str(self.root)), "free", "the replacement is untouched")
         self.assertEqual(os.listdir(self.root), [], "nothing was written into the replacement")
 
-    def test_a_root_replaced_while_the_bridge_is_wired_unwinds_this_attempt(self):
+    def test_a_root_replaced_while_the_bridge_is_wired_never_starts_it_and_unwinds_the_rest(self):
         fake, real = self.fake(), cb.wire_bridge
 
         def wired_then_replaced(*a, **kw):
@@ -1873,9 +2102,12 @@ class ConnectCode(Base):
             rc, out, err = self.connect(Backend(), fake)
         self.assertNotEqual(rc, 0, out + err)
         self.assertNotIn("next:", out)
-        self.assertIn(f"the bridge this attempt wired ({cm.job_name(B)}) was removed; {cm.job_name(L)}, which held "
-                      f"the directory that was there, was stopped; nothing at {self.root} was touched", err)
-        self.assertFalse(cm.service_path(B).exists(), "this attempt's bridge unit is gone")
+        self.assertIn(f"the bridge unit this attempt wrote ({cm.service_path(B)}) was removed", err)
+        self.assertIn(f"{cm.job_name(LA)}, which held the directory that was there, was stopped; nothing at {self.root} was "
+                      "touched", err)
+        self.assertFalse(cm.service_path(B).exists(), "the bridge waited for the session, so it never started")
+        self.assertFalse(fake.active)
+        self.assertFalse({"stop", "bootout", "restart", "start"} & bridge_verbs(fake), "nothing named the bridge to its manager")
         self.assertIsNone(fake.runner.pid(), "this attempt's job is stopped")
         self.assertEqual(task_io.lock_held(str(self.root)), "free", "the replacement is untouched")
         self.assertEqual(os.listdir(self.root), [], "nothing was written into the replacement")
@@ -1883,7 +2115,7 @@ class ConnectCode(Base):
     def test_connect_changes_no_jobs_definition_and_refuses_when_it_would(self):
         fake = self.running_job()
         fake.runner.stop_session()
-        conf = cli.config_path()
+        conf = cli.config_path(LA)
         conf.write_text(conf.read_text().replace("ROOT=", "# edited by hand\nROOT=", 1))
         before = conf.read_bytes()
         rc, out, err = self.connect(Backend(), fake)
@@ -1897,7 +2129,7 @@ class ConnectCode(Base):
         p = subprocess.Popen([sys.executable, "-c", AGENT_LOCK_HOLDER % (str(PKG), str(self.root))],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.assertEqual(p.stdout.readline().strip(), "held")
-        self.addCleanup(lambda: unhold(p) if p.poll() is None else None)
+        self.addCleanup(lambda: unhold(p) if p.poll() is None else close_pipes(p))
         return p
 
     def test_both_adapters_resolve_one_lock_for_one_agent(self):
@@ -1917,18 +2149,18 @@ class ConnectCode(Base):
     def test_install_uninstall_and_wiring_wait_for_the_agent_lock_and_refuse(self):
         fake = self.running_job()
         fake.runner.stop_session()
-        cfg = cm.read_config(cli.config_path())
+        cfg = cm.read_config(cli.config_path(LA))
         holder = self.agent_lock_holder()
         with mock.patch.object(cm, "AGENT_LOCK_WAIT_S", 0.3), mock.patch.object(sm, "_run", side_effect=fake), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             before = len(fake.runner.calls)
             self.assertEqual(cm.install(L, {}, str(self.root)), 1)
-            self.assertEqual(cm.uninstall(L), 1)
+            self.assertEqual(cm.uninstall(LA), 1)
             wired = cb.wire_bridge_bound(cfg, cli.COMMAND, B, L, None)
         self.assertEqual(err.getvalue().count("another operation on this agent is in progress"), 2, err.getvalue())
         self.assertIn("another operation on this agent is in progress", wired)
         self.assertEqual(fake.runner.calls[before:], [], "nothing reached the manager")
-        self.assertTrue(cli.config_path().exists(), "uninstall removed nothing")
+        self.assertTrue(cli.config_path(LA).exists(), "uninstall removed nothing")
         holder.kill()
         holder.wait(timeout=30)
         with cm.agent_lock(str(self.root), wait_s=1):
@@ -1937,15 +2169,15 @@ class ConnectCode(Base):
     def test_a_launcher_does_not_act_on_the_root_until_the_operation_ends(self):
         self.root.mkdir(parents=True)
         holder = self.agent_lock_holder()
-        rc, err, _seen = self.launch_with(L)
+        rc, err, _seen = self.launch_with(LA)
         self.assertEqual(rc, cm.EXIT_RETRY, err)
         self.assertIn("the launcher does not act on the root, and the manager starts it again", err)
-        unit = cm.render_supervisor(L)[0]
+        unit = cm.render_supervisor(LA)[0]
         self.assertIn(f"RestartPreventExitStatus={cm.EXIT_HELD}\n", unit, "only 75 stops systemd's restarts")
         self.assertNotIn(str(cm.EXIT_RETRY), unit.split("RestartPreventExitStatus=")[1].splitlines()[0])
         self.assertNotEqual(cm.launchd_exit(cm.EXIT_RETRY), 0, "launchd restarts a non-zero exit")
         unhold(holder)
-        rc, err, _seen = self.launch_with(L)
+        rc, err, _seen = self.launch_with(LA)
         self.assertEqual(rc, cm.EXIT_UNUSABLE, err)
         self.assertIn("stop here", err, "once the operation ended the launcher took the root")
 
@@ -1972,15 +2204,15 @@ class ConnectCode(Base):
         def wired_then_replaced(*a, **kw):
             got = real(*a, **kw)
             self.replace_root_now()
-            cm.supervisor_path(L).write_text(foreign)     # a successor's definition, published meanwhile
+            cm.supervisor_path(LA).write_text(foreign)     # a successor's definition, published meanwhile
             return got
         with mock.patch.object(cb, "wire_bridge", side_effect=wired_then_replaced):
             rc, out, err = self.connect(Backend(), fake)
         self.assertNotEqual(rc, 0, out + err)
         self.assertNotIn("next:", out)
-        self.assertIn(f"{cm.job_name(L)} is no longer the job this connect started (its unit or launcher changed), so "
+        self.assertIn(f"{cm.job_name(LA)} is no longer the job this connect started (its unit or launcher changed), so "
                       f"it was left as it is: stop it by hand", err)
-        self.assertEqual(cm.supervisor_path(L).read_text(), foreign, "the successor's unit is untouched")
+        self.assertEqual(cm.supervisor_path(LA).read_text(), foreign, "the successor's unit is untouched")
         self.assertIsNotNone(fake.runner.pid(), "its job was not stopped")
 
     def test_unwinding_stops_this_attempts_job_and_leaves_a_held_replacement_alone(self):
@@ -2004,7 +2236,7 @@ class ConnectCode(Base):
 
     def test_a_definition_published_by_another_writer_first_is_not_clobbered(self):
         fake, real, theirs = self.fake(), cm.tempfile.mkstemp, "[Service]\nExecStart=/theirs\n"
-        sup = cm.supervisor_path(L)
+        sup = cm.supervisor_path(LA)
 
         def raced(*a, **kw):
             if kw.get("prefix") == f".{sup.name}." and not sup.exists():
@@ -2024,7 +2256,7 @@ class ConnectCode(Base):
         run = lambda cmd, timeout=30: subprocess.CompletedProcess(cmd, *table[(cmd[0], cmd[1])])  # noqa: E731
         with mock.patch.object(cm, "is_macos", return_value=True), mock.patch.object(sm, "_run", side_effect=run):
             self.assertEqual(cm.start_supervisor(L, restart=False), "")
-            self.assertIn("launchctl bootstrap failed", cm.start_supervisor(L))
+            self.assertIn("launchctl bootstrap failed", cm.start_supervisor(LA))
 
     def _main_with(self, fake, *argv):
         with mock.patch.object(sm, "_run", side_effect=fake):
@@ -2074,8 +2306,9 @@ class ConnectCode(Base):
         def installed_then_uninstall_tries(*a, **kw):
             rc = real(*a, **kw)
             got = []
-            t = threading.Thread(target=lambda: got.append(cm.uninstall(L)))
-            with mock.patch.object(cm, "AGENT_LOCK_WAIT_S", 0.3), contextlib.redirect_stderr(io.StringIO()) as err:
+            t = threading.Thread(target=lambda: got.append(cm.uninstall(LA)))
+            with mock.patch.object(cm, "AGENT_LOCK_WAIT_S", 0.3), mock.patch.object(cm, "FENCE_WAIT_S", 0.3), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
                 t.start()
                 t.join(30)
             gap.append((got[0], err.getvalue()))
@@ -2085,30 +2318,30 @@ class ConnectCode(Base):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(gap[0][0], 1, "uninstall could not step in between install's setup and its bridge")
         self.assertIn("another operation on this agent is in progress", gap[0][1])
-        self.assertTrue(cli.config_path().exists() and cm.service_path(B).exists(), "installed and wired whole")
+        self.assertTrue(cli.config_path(LA).exists() and cm.service_path(B).exists(), "installed and wired whole")
 
     def test_uninstall_rereads_the_root_under_its_lock_and_never_acts_on_an_unlocked_one(self):
         a, b, c = self.home / "agents" / "agent-a", self.home / "agents" / "agent-b", self.home / "agents" / "agent-c"
         for swaps, acted in (([b], True), ([b, c], False)):
             with self.subTest(swaps=len(swaps)):
-                self.configure(ROOT=str(a))
+                self.configure(LA, ROOT=str(a))
                 real_lock, real_un, todo, ran = cm.agent_lock, cm._uninstall_locked, list(swaps), []
 
                 def lock(root, *args, **kw):
                     got = real_lock(root, *args, **kw)
                     if todo:
-                        self.configure(ROOT=str(todo.pop(0)))   # another install moves the root meanwhile
+                        self.configure(LA, ROOT=str(todo.pop(0)))   # another install moves the root meanwhile
                     return got
 
                 def uninstall_locked(*args, **kw):
-                    root = cm.read_config(cli.config_path())["ROOT"]
+                    root = cm.read_config(cli.config_path(LA))["ROOT"]
                     ran.append((root, any(str(cm.agent_lock_path(root)) in str(k) for k in cm._AGENT_HELD)))
                     return 0
                 err = io.StringIO()
                 with mock.patch.object(cm, "agent_lock", side_effect=lock), \
                         mock.patch.object(cm, "_uninstall_locked", side_effect=uninstall_locked), \
                         contextlib.redirect_stderr(err):
-                    rc = cm.uninstall(L)
+                    rc = cm.uninstall(LA)
                 if acted:
                     self.assertEqual((rc, ran), (0, [(str(b), True)]), "acted on B with B's lock held")
                 else:
@@ -2120,11 +2353,13 @@ class ConnectCode(Base):
         holder = self.agent_lock_holder()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            self.assertEqual(cm.uninstall(L), 1)
-        self.assertIn("no config names the root", err.getvalue())
+            self.assertEqual(cm.uninstall(LA), 1)
+        # An agent's own job names its agent's root by its key, so it waits on that root's own lock.
+        self.assertIn(f"another operation on this agent is in progress (lock {cm.agent_lock_path(self.root)})",
+                      err.getvalue())
         unhold(holder)
         with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(sm, "_run", side_effect=self.fake()):
-            self.assertEqual(cm.uninstall(L), 0)
+            self.assertEqual(cm.uninstall(LA), 0)
         self.assertIn("nothing to remove", out.getvalue())
 
     def test_an_identity_mismatch_at_start_leaves_a_unit_that_is_no_longer_this_attempts(self):
@@ -2135,14 +2370,14 @@ class ConnectCode(Base):
             rec = real(*a, **kw)
             if rec is not None and not os.path.exists(str(self.root) + ".parked"):
                 self.replace_root_now()
-                cm.supervisor_path(L).write_text(foreign)
+                cm.supervisor_path(LA).write_text(foreign)
             return rec
         with mock.patch.object(cm, "_fresh_holder", side_effect=held_then_moved):
             rc, out, err = self.connect(Backend(), fake)
         self.assertNotEqual(rc, 0, out + err)
         self.assertIn("is no longer the job this connect started (its unit or launcher changed)", err)
         self.assertIsNotNone(fake.runner.pid(), "not stopped")
-        self.assertEqual(cm.supervisor_path(L).read_text(), foreign)
+        self.assertEqual(cm.supervisor_path(LA).read_text(), foreign)
 
     def test_the_real_launcher_started_by_install_and_by_connect_ends_up_alive(self):
         for how in ("install", "connect"):
@@ -2161,32 +2396,36 @@ class ConnectCode(Base):
                 self.assertEqual((rec["owner_pid"], rec["live"]), (fake.runner.pid(), True), "and holds the root")
                 fake.runner.stop_session()
                 with mock.patch.object(sm, "_run", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(cm.uninstall(L), 0)
+                    self.assertEqual(cm.uninstall(LA), 0)
 
-    def test_a_launcher_held_past_the_operations_wait_never_acts_on_the_root(self):
+    def test_a_launcher_holding_the_agent_lock_past_the_wait_is_left_and_reported(self):
         for shim in (False, True):
             with self.subTest("launchd shim child" if shim else "systemd direct"):
                 fake = self.fake()
                 r = fake.runner
-                r.real, r.shim, r.stop_timeout = True, shim, 2       # the stop times out on the paused launcher
+                r.real, r.shim = True, shim
                 r.pause, r.acted = str(self.home / f"resume-{shim}"), str(self.home / f"acted-{shim}")
-                with mock.patch.object(cm, "AGENT_LOCK_WAIT_S", 0.5), mock.patch.object(cm, "is_macos", return_value=shim):
+                with mock.patch.object(cm, "AGENT_LOCK_WAIT_S", 0.5), mock.patch.object(cm, "is_macos", return_value=shim), \
+                        mock.patch.object(cm, "_signal_exact", wraps=cm._signal_exact) as signalled:
                     rc, out, err = self.connect(Backend(), fake)
-                Path(r.pause).touch()                       # the paused launcher resumes after the failure
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline and not Path(r.acted).exists() \
-                        and any(launcher.poll() is None for launcher in r.spawned):
-                    time.sleep(0.1)
-                acted, held = Path(r.acted).exists(), task_io.lock_held(str(self.root))
-                for launcher in r.spawned:                  # cleanup, so one shape cannot leak into the next
-                    if launcher.poll() is None:
-                        os.killpg(launcher.pid, signal.SIGKILL)
-                        launcher.wait(timeout=30)
-                self.assertFalse(acted, "the late launcher never held or acted on the root")
-                self.assertEqual(held, "free")
-                self.assertNotEqual(rc, 0, out + err)
-                self.assertNotIn("next:", out)
-                self.assertIn("did not acquire", err)
+                    by_hand = f"({cm.stop_command(LA)})"
+                verbs, job = [r.verb(c) for c in r.calls], r.pid()
+                Path(r.pause).touch()
+                try:
+                    self.assertNotEqual(rc, 0, out + err)
+                    self.assertNotIn("next:", out)
+                    self.assertIn("did not acquire", err)
+                    self.assertIn("so nothing was stopped", err)
+                    self.assertIn(by_hand, err, "what is left comes with the command that stops it")
+                    self.assertFalse({"stop", "bootout", "disable"} & set(verbs), "no cleanup without the agent lock")
+                    signalled.assert_not_called()
+                    self.assertIsNotNone(job, "the job is left, as reported")
+                finally:
+                    for launcher in r.spawned:              # cleanup, so one shape cannot leak into the next
+                        if launcher.poll() is None:
+                            os.killpg(launcher.pid, signal.SIGKILL)
+                            launcher.wait(timeout=30)
+                    r.session = None
 
     def test_the_real_launcher_through_launchds_shim_ends_up_alive(self):
         fake = self.fake()
@@ -2268,7 +2507,7 @@ class ConnectCode(Base):
             self.assertEqual(cm.install(L, {}, str(self.root)), 1)
         self.assertIn("cannot be used", err.getvalue())
         self.assertIn("is not a directory only this user can use", err.getvalue())
-        rc, err, _seen = self.launch_with(L)
+        rc, err, _seen = self.launch_with(LA)
         self.assertEqual(rc, cm.EXIT_RETRY, err)
         self.assertIn("cannot be used", err)
         self.assertNotIn("Traceback", err)
@@ -2280,7 +2519,7 @@ class ConnectCode(Base):
                 fake.runner.real, fake.runner.shim = True, shim
 
                 def external_first(shape, *a, **kw):
-                    if shape is L and not external:
+                    if shape == LA and not external:
                         fake.runner.start_session(by_manager=True)   # someone else starts the job after the check
                         external.append(fake.runner.session)
                     return real(shape, *a, **kw)
@@ -2324,8 +2563,8 @@ class ConnectCode(Base):
         pid, before, backend = fake.runner.pid(), (self.seat() / "token").read_bytes(), Backend()
         rc, out, err = self.connect(backend, fake)
         self.assertEqual(rc, cli.EXIT_UNUSABLE, out + err)
-        self.assertIn(f"{cm.job_name(L)} is running for {self.root}; stop it first (systemctl --user stop "
-                      f"{L.service_name}), then connect again; the code was not used", err)
+        self.assertIn(f"{cm.job_name(LA)} is running for {self.root}; stop it first (systemctl --user stop "
+                      f"{LA.service_name}), then connect again; the code was not used", err)
         self.assertEqual(backend.calls, [], "the code is not spent")
         self.assertNotIn("stopped:", out)
         self.assertEqual((self.seat() / "token").read_bytes(), before)
@@ -2337,7 +2576,7 @@ class ConnectCode(Base):
             rc, out, err = self.connect(backend)
         self.assertEqual(rc, cli.EXIT_UNUSABLE, out + err)
         self.assertIn(f"state cannot be read; connect writes the seat only while it is stopped: stop it "
-                      f"(systemctl --user stop {L.service_name}), then connect again; the code was not used", err)
+                      f"(systemctl --user stop {LA.service_name}), then connect again; the code was not used", err)
         self.assertEqual(backend.calls, [])
 
     def test_a_stopped_job_connects_and_install_starts_it_with_the_new_seat(self):
@@ -2369,15 +2608,15 @@ class ConnectCode(Base):
         fake, real = self.fake(), cm.start_supervisor
 
         def replaced_then_started(shape, **kw):
-            if shape is L:
+            if shape == LA:
                 os.rename(self.root, str(self.root) + ".parked")
                 os.mkdir(self.root)
             return real(shape, **kw)
         with mock.patch.object(cm, "start_supervisor", side_effect=replaced_then_started):
             rc, out, err = self.connect(Backend(), fake)
         self.assertNotEqual(rc, 0, out + err)
-        self.assertIn(f"{self.root} was replaced after install started {cm.job_name(L)}", err)
-        self.assertIn(f"{cm.job_name(L)}, which held the directory that was there, was stopped", err)
+        self.assertIn(f"{self.root} was replaced after install started {cm.job_name(LA)}", err)
+        self.assertIn(f"{cm.job_name(LA)}, which held the directory that was there, was stopped", err)
         self.assertNotIn("next:", out)
         self.assertIsNone(fake.runner.pid(), "no launcher is left to take the replacement")
         self.assertEqual(task_io.lock_held(str(self.root)), "free")
@@ -2426,7 +2665,7 @@ class InstallTokenEnvFile(Base):
         rc, _out, err = self.main("install")
         self.assertEqual(rc, cli.EXIT_UNUSABLE)
         self.assertIn("pass --work <dir>", err)
-        self.assertFalse(cli.config_path().exists())
+        self.assertFalse(cli.config_path(LA).exists())
 
     def test_a_seat_naming_another_agent_is_refused_before_anything_is_written(self):
         seat = cb.bridge_home(self.home / "x")
@@ -2437,7 +2676,7 @@ class InstallTokenEnvFile(Base):
             rc, _out, err = self.main("install", "--token-env-file", str(env))
         self.assertEqual(rc, cli.EXIT_UNUSABLE)
         self.assertIn(f"names {AGENT}, not @other:ag2.space", err)
-        self.assertFalse(cli.config_path().exists())
+        self.assertFalse(cli.config_path(LA).exists())
 
 
 if __name__ == "__main__":

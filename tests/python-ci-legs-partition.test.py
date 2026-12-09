@@ -107,6 +107,7 @@ def main() -> int:
     listed = [r[0] for r in rows]
     serial = [r[0] for r in rows if r[1:] == ["serial"]]
     paired = [f for f in listed if f not in serial]
+    gated = disc
     cost = {}
     for ln in (REPO / COSTS).read_text().splitlines():
         if ln and not ln.startswith("#"):
@@ -130,7 +131,7 @@ def main() -> int:
     dups = sorted({f for f in every if every.count(f) > 1})
     if dups:
         fails.append(f"{len(dups)} suite(s) run in more than one leg, e.g. {dups[:3]}")
-    missing = sorted(set(disc) - set(every))
+    missing = sorted(set(gated) - set(every))
     if missing:
         fails.append(f"{len(missing)} discovered suite(s) run in no leg, e.g. {missing[:3]}")
     shared = sorted(set(listed) & {f for s in SHARED_LEGS for f in legs[s][1]})
@@ -181,7 +182,7 @@ def main() -> int:
         print("  FAIL", f)
     if fails:
         return 1
-    print(f"PASS: ci.yml's {len(legs)} legs run all {len(disc)} discovered suites exactly once "
+    print(f"PASS: ci.yml's {len(legs)} legs run all {len(gated)} discovered suites exactly once "
           f"({'/'.join(str(len(legs[s][1])) for s in legs)}); {len(paired)} listed in leg {LOAD_LEG} (heaviest first, two "
           f"workers), {len(serial)} `serial` alone in leg {SERIAL_LEG}, on 2- and 8-core hosts; a stale, duplicate or "
           f"badly tagged list entry stops every leg with exit 3; an untagged list stops leg {SERIAL_LEG} with its reason")

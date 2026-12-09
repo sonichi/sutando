@@ -72,6 +72,32 @@ Known keys (`docs/sutando-config.schema.json` → `env.properties` is the refere
 | `SUTANDO_HEALTH_LOAD_PASSES` | `3` | health-check `system-load` | consecutive high passes before it warns |
 | `SUTANDO_HEALTH_LOAD_REAP` | `0` (unset is off) | health-check `system-load` | only exactly `1` lets every `--fix` run (the desktop app runs one every 30 min) reap leftover test processes automatically, at most once per episode; anything else is off |
 
+## macOS notifications (`notifications.macos`)
+
+Sutando posts no macOS desktop notifications unless you opt in:
+
+```json
+{ "notifications": { "macos": true } }
+```
+
+Off by default. Only a JSON `true` turns them on; any other value, or a config that cannot be read, leaves them off. Every macOS sender asks the one reader: `resolve_macos_notifications()` in `src/sutando_config.py` (TypeScript: `resolveMacosNotifications()` in `src/sutando_config.ts`; shell: `bash scripts/sutando-config.sh macos-notifications`, used by `src/macos-notify.sh`). With it off, pending questions, bridge restarts, the agent shepherd and health alerts still reach you through your DM or the core's task queue; a banner that only acknowledged your own action (a context drop, a screen recording) is simply not shown.
+
+## Verified digests in Team results (`SUTANDO_VERIFIED_DIGEST_SOURCES`)
+
+A Team result that carries a 64-hex digest (for example a review package's SHA-256) is held, because the secret filters cannot tell a digest from a hex credential. The result is released only when the digest's provenance is verified by the guard itself, against an allowlist of GitHub check runs.
+
+The allowlist is the config key `SUTANDO_VERIFIED_DIGEST_SOURCES`, declared (empty) in `src/policy/egress/public_digest.manifest.json` per [`skills/MANIFEST.md`](../skills/MANIFEST.md). It is read env > that manifest's `config` > this file's `egress.verified_digest_sources`; the first one that is set decides:
+
+```json
+{ "egress": { "verified_digest_sources": [
+  { "repo": "owner/name", "check_name": "behavior-review-package" }
+] } }
+```
+
+The env value is the same array as JSON text. The AG2 Sparrow gateway runs without this repository's config loader, so on that path only the env value applies (set it in the gateway's environment). Edits take effect when the reading process restarts.
+
+The result must cite the check run by URL (`https://github.com/owner/name/runs/<id>`). The guard reads the repository and the run from the GitHub API **without credentials**, so only evidence anyone can read counts, and masks a digest only if the repository reports `private: false` and `visibility: "public"`, the run is in a listed repository, has the listed name, was created by GitHub Actions, its own output states ``Assessment digest: `<digest>` ``, and its workflow run ran in that repository on its default branch (a run from a fork's pull request, or on any other branch, does not count). Only a digest standing alone as a token is masked, and masking can only remove a hex-digest detection; everything else in the body is still scanned. Unset (the default), a value that does not parse, a private repository, visibility that cannot be read (an API error, a rate limit, a missing field), an unreachable GitHub, a redirect, an answer over 1 MiB, or any mismatch clears nothing. At most 5 cited runs are read, and all lookups together are given 15 seconds; past that nothing is released. At most 4 lookups run at once; while 4 are still running, a further result is held without a lookup. The rule lives in `src/policy/egress/public_digest.py`.
+
 ## Three common overrides
 
 ```json
@@ -127,13 +153,13 @@ The workspace must never end up in commits. Three layers enforce this:
 
 1. **`.gitignore`** — `workspace/*` with a `!workspace/.gitkeep` exception. Prevents `git add .` from picking up runtime files.
 2. **Local pre-commit hook** — `.githooks/pre-commit` refuses any commit whose staged files include `workspace/`-prefixed paths (except `.gitkeep`). Auto-installed by `src/startup.sh`; one-time manual install via `bash scripts/install-git-hooks.sh`.
-3. **CI workspace-leak check** — `.github/workflows/workspace-leak-check.yml` mirrors the hook on every PR + push to main. Catches anyone who bypassed the local hook.
+3. **CI workspace-leak check** — the `refuse workspace/ contents in commits` step of `.github/workflows/lint.yml` mirrors the hook on every PR + push to main. Catches anyone who bypassed the local hook.
 
 Escape hatch for the rare legitimate case (updating `.gitkeep` itself): `git commit --no-verify`.
 
 ## CI lint: forbid new direct resolution
 
-`.github/workflows/lint-workspace-resolution.yml` refuses PRs that introduce new code outside the loader reading `$SUTANDO_WORKSPACE` directly, hardcoding `~/.sutando/workspace`, or using the historic `Path(__file__).resolve().parent.parent` walk-up. Existing legacy offenders are not flagged (the CI uses `--diff` mode); they're migrated separately.
+The `refuse new direct workspace-path resolution` step of `.github/workflows/lint.yml` refuses PRs that introduce new code outside the loader reading `$SUTANDO_WORKSPACE` directly, hardcoding `~/.sutando/workspace`, or using the historic `Path(__file__).resolve().parent.parent` walk-up. Existing legacy offenders are not flagged (the CI uses `--diff` mode); they're migrated separately.
 
 ## Migrating from the old default
 

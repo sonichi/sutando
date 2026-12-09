@@ -17,8 +17,9 @@ its held entry; a held entry with no row waits (not yet in the room), or is done
 locally; a local close naming neither is `pending_close`. `unavailable: True` and `done: None`
 when the room cannot be read — never a zero. `reconcile_pass(workspace)` is the explicit pass
 (outbox replay, local closes, stale marks, the transitional legacy ingest, the history
-backfill); `ask_owner` queues and holds its new question before room work, then reconciles after
-its row is confirmed, and writes no row when
+backfill, retiring the unclicked card of a row closed without `resolve`); `ask_owner` queues
+and holds its new question before room work, then reconciles after its row is confirmed, and
+writes no row when
 the outbox could not hold the question; a confirmed row commits the history marker BEFORE
 its outbox entry is deleted, and keeps the entry when that commit fails. `resolve` closes
 the row (committing the history marker first when the row is in view and the marker is not;
@@ -107,22 +108,11 @@ def configured_room(workspace: Path, environ) -> str:
     return room
 
 
-def db_link(origin: str, room: str, db: str) -> Optional[str]:
+def db_link(room: str, db: str) -> Optional[str]:
     """The database's page in the room, as the app opens it; None when origin or room is unusable."""
     try:
-        return database_link(origin, room, db)
+        return database_link(room, db)
     except ValueError:
-        return None
-
-
-def _db_link(scripts: Path, room: str, url_override: str) -> Optional[str]:
-    """The database's page in the room, from the capability's own URL resolution; None if unknown."""
-    try:
-        if str(scripts) not in sys.path:
-            sys.path.insert(0, str(scripts))
-        from room_collab import resolve_url  # noqa: PLC0415 — the injected capability
-        return db_link(resolve_url(url_override or None), room, DB_SCHEMA["id"])
-    except Exception:  # noqa: BLE001 — a link is a convenience, never a precondition
         return None
 
 
@@ -150,7 +140,7 @@ def room_store(workspace: Path, environ=None, timeout: float = 90.0, collab_url:
         argv += ["--collab-url", url_override]
     return RoomDbStore(ScriptDbClient(argv, timeout), label=f"the owner's {'room' if shared else 'DM room'} {room}",
                        lock=status_path("pending-questions-db.lock", Path(workspace)), host=host_label(),
-                       link=_db_link(scripts, room, url_override)), room
+                       link=db_link(room, DB_SCHEMA["id"])), room
 
 
 # ---- the reader -------------------------------------------------------------------
@@ -170,17 +160,38 @@ def _held_snapshot(ws: Path) -> tuple:
     return {e["ask_id"] for e in HeldRecords(ws).entries()}, {it["ask_id"]: it for it in outbox_items(ws)}
 
 
-def reconcile_pass(workspace: Path, environ=None) -> dict:
-    """The explicit pass: {"flushed", "closed", "moved", "errors"}; without a store, one error."""
+def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
+    """The explicit pass: {"flushed", "closed", "moved", "retired", "errors"}; without a store, one error."""
     from util_paths import host_label
     ws = Path(workspace)
     store, where = room_store(ws, environ)
     if store is None:
-        return {"flushed": [], "closed": [], "moved": [], "errors": [f"room database: not used ({where})"]}
+        return {"flushed": [], "closed": [], "moved": [], "retired": [], "errors": [f"room database: not used ({where})"]}
     try:
-        return reconcile_pending(store, ws, host_label())
+        out = reconcile_pending(store, ws, host_label())
     except Exception as e:  # noqa: BLE001
-        return {"flushed": [], "closed": [], "moved": [], "errors": [f"{type(e).__name__}: {e}"]}
+        return {"flushed": [], "closed": [], "moved": [], "retired": [], "errors": [f"{type(e).__name__}: {e}"]}
+    out["retired"] = []
+    try:
+        _retire_closed_cards(ws, store, manager, out["retired"])
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"decision cards: {type(e).__name__}: {e}")
+    return out
+
+
+def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:
+    """Retire each unclicked card whose row was closed without `resolve` (in the database), appending
+    to `gone` as it goes; a clicked card is left to `clicks`, which settles it stale."""
+    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
+    manager = manager or cards.manager_for(ws)
+    live = [r for r in manager.active() if r.runtime == cards.CARD_RUNTIME and r.status == STATUS_PENDING]
+    if not live:
+        return
+    status = {e["ask_id"]: e["status"] for e in store.entries()}  # one room read, before any cancel
+    for req in live:
+        ask_id = (req.subject or {}).get("ask_id") or req.guard
+        if ask_id and status.get(ask_id) in TERMINAL and cards.cancel_if_pending(manager, req.id):
+            gone.append(req.id)
 
 
 def gather(workspace: Path, environ=None) -> dict:
@@ -587,7 +598,7 @@ async def _serve(args, req: dict) -> object:
     cap = _load_capability(args.skill_scripts)
     from room_collab_client import open_room_collab  # noqa: PLC0415
     url, token = _credentials(cap, args.collab_url or None, args.room)
-    link = db_link(url, args.room, req["schema"]["id"])
+    link = db_link(args.room, req["schema"]["id"])
     async with open_room_collab(url, args.room, token, kind="db") as doc:
         result = await apply(doc, req, args.user_id, int(time.time() * 1000), link)
         await doc.settle(SETTLE_SEC)
