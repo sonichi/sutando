@@ -3695,6 +3695,22 @@ def _recover_auth(code: int) -> bool:
         _reenroll_clear()
         return True
     credential = _credential_verdict()
+    cycle = 0
+    while credential == _NO_VERDICT_YET:
+        # A 429 on the mint is no answer: a relink claim now could be wrong, so ask again later.
+        if cycle == 0:
+            _log(f"gateway auth rejected (HTTP {code}) — the key check is rate-limited; asking the "
+                 f"server again in {AUTH_RECHECK_INTERVAL}s before any relink claim")
+        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — checking the key with the server")
+        time.sleep(AUTH_RECHECK_INTERVAL)
+        if not _heartbeat_singleton():
+            sys.exit("FATAL: lost poller singleton while checking the key")
+        if _reload_rotated_token():
+            _log("rotated token detected — resuming")
+            _reenroll_clear()
+            return True
+        cycle += 1
+        credential = _credential_verdict()
     if credential:
         return _wait_for_new_credential(code, credential)
     _reenroll_claim()
@@ -3791,23 +3807,31 @@ def _forget_deleted_identity(agent_id: str) -> None:
 # The mint's 401 codes for a bearer the registry retired: the agent's record is intact and holds
 # another key, so a fresh sign-in is the remedy; a relink is only for a record that is gone.
 _RETIRED_CREDENTIAL = {"AGENT_CREDENTIAL_STALE": "replaced", "AGENT_CREDENTIAL_REVOKED": "revoked"}
+_NO_VERDICT_YET = "rate-limited"
+# Where a new relay token comes from, named the way the owner finds it.
+_NEW_KEY_SOURCE = "issue a new relay token from the agent's Access token card (or relay.token.issue)"
 
 
 def _credential_verdict() -> "str | None":
     """Why the server refuses this bearer, asked of the MCP access-token mint: "replaced" or
-    "revoked" when the registry retired it, None when it cannot say (a bearer it never knew, any
-    other answer, or no answer)."""
+    "revoked" when the registry retired it, _NO_VERDICT_YET on a 429, None when it cannot say (a
+    bearer it never knew, any other answer, or no answer)."""
     try:
         _req("POST", AGENT_ACCESS_MINT_PATH, None, timeout=10, origin=True)
         return None
     except urllib.error.HTTPError as e:
-        if e.code != 401:
-            return None
         try:
-            code = json.loads(_http_error_body(e) or "{}").get("code")
-        except (ValueError, AttributeError):
-            return None
-        return _RETIRED_CREDENTIAL.get(code) if isinstance(code, str) else None
+            if e.code == 429:
+                return _NO_VERDICT_YET
+            if e.code != 401:
+                return None
+            try:
+                code = json.loads(_http_error_body(e) or "{}").get("code")
+            except (ValueError, AttributeError):
+                return None
+            return _RETIRED_CREDENTIAL.get(code) if isinstance(code, str) else None
+        finally:
+            e.close()
     except Exception:  # noqa: BLE001 - no answer is no verdict
         return None
 
@@ -3815,20 +3839,23 @@ def _credential_verdict() -> "str | None":
 def _wait_for_new_credential(code: int, credential: str) -> bool:
     """The server retired this key (`credential`): wait for a new one in the token file, or for this
     one to be accepted again; no relink claim. False with no token file: the new key can only arrive
-    through a restart, so the caller takes its exit, and the status keeps naming a new sign-in."""
-    _reenroll_state["credential"] = {"state": credential, "at": int(time.time())}
-    _log(f"AUTH REJECTED — the server {credential} this agent's key (the sign-in that issued it was "
-         "revoked or a newer key was issued). Its registration is intact, so no relink is needed: "
-         "sign the agent in again for a new relay token and save it"
-         + (f" in {TOKEN_FILE}" if TOKEN_FILE else " where this bridge reads it, then restart it"))
+    through a restart, so after SEAT_FATAL_BACKOFF_S the caller takes its exit, keeping this status."""
+    if TOKEN_FILE:
+        remedy = f"{_NEW_KEY_SOURCE} and save it in {TOKEN_FILE}; the bridge picks it up without a restart"
+    else:
+        remedy = f"{_NEW_KEY_SOURCE}, put it in REMOTE_TASK_TOKEN, then restart the bridge"
+    error = f"auth rejected HTTP {code} — key {credential} on the server: {remedy}"
+    _reenroll_state["credential"] = {"state": credential, "at": int(time.time()), "error": error}
+    _log(f"AUTH REJECTED — the server {credential} this agent's key (a newer key was issued or the "
+         f"sign-in that issued it was revoked). Its registration is intact, so no relink is needed: {remedy}")
     if not TOKEN_FILE:
-        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — key {credential} on the "
-                                          "server: sign in again for a new relay token, then restart")
+        _emit_gateway_status(False, error=error)
+        # A supervisor that respawns on any exit would otherwise mint and exit in a hot loop.
+        time.sleep(SEAT_FATAL_BACKOFF_S)
         return False
     cycle = 0
     while True:
-        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — key {credential} on the "
-                                          "server: sign in again for a new relay token")
+        _emit_gateway_status(False, error=error)
         time.sleep(AUTH_RECHECK_INTERVAL)
         if not _heartbeat_singleton():
             sys.exit("FATAL: lost poller singleton while waiting for a new credential")
@@ -12253,7 +12280,9 @@ def main() -> int | None:
                     # fresh anchor a newly started bridge gets.
                     stall_anchor = time.monotonic()
                     continue
-                _emit_gateway_status(False, error=f"auth rejected HTTP {e.code}", poll_ok_ts=last_poll_ok)
+                retired = _reenroll_state.get("credential") or {}
+                _emit_gateway_status(False, error=retired.get("error") or f"auth rejected HTTP {e.code}",
+                                     poll_ok_ts=last_poll_ok)
                 sys.exit(f"FATAL: gateway auth rejected (HTTP {e.code}) — check REMOTE_TASK_TOKEN.")
             _log(f"poll HTTP {e.code} — backing off {backoff}s")
             _emit_gateway_status(polled_ok, error=f"HTTP {e.code}", backoff_s=backoff, poll_ok_ts=last_poll_ok)

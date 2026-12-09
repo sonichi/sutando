@@ -632,9 +632,16 @@ when Sparrow is not running and 11 when it is running but not connected. The
   access-token mint's 401 code). A key the server retired, because a newer one
   was issued or the sign-in that issued it was revoked, is written to the
   status file as `"reenroll": {"pending": false, "credential": "replaced"}`
-  (or `"revoked"`) and needs a new sign-in; no re-link claim is made. Only a
-  key the server cannot place starts a re-link claim, shown as
-  `"pending": true` with its approval code.
+  (or `"revoked"`); no re-link claim is made. Its fix is a new relay token from
+  the agent's Access token card (or `relay.token.issue` from a re-authorized
+  MCP connection) saved in the token file, which Sparrow picks up without a
+  restart. With no token file Sparrow waits 60 seconds, then exits for a
+  restart with the new `REMOTE_TASK_TOKEN`. A 429 from the mint is no answer:
+  Sparrow asks again every re-check and makes no claim meanwhile. Only a key
+  the server cannot place starts a re-link claim, shown as `"pending": true`
+  with its approval code. The server is asked once per rejection episode, so a
+  record that is lost later in the same episode is not noticed until the next
+  rejection.
 - Any other result (the check itself failed) logs `ag2-sparrow-hatch sparrow
   check failed` with its exit code and leaves the heartbeat as it is.
 
