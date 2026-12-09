@@ -33,6 +33,7 @@ case " $* " in
     if [ "$n" -ge 2 ] && [ -n "${TMUX_PANE_TEXT_AFTER+x}" ]; then printf '%b' "$TMUX_PANE_TEXT_AFTER"
     else printf '%b' "${TMUX_PANE_TEXT:-────\n❯ \n────\n}"; fi ;;
   *" display-message "*"cursor_y"*) printf '%s %s %s\n' "${TMUX_PANE_ID_AFTER:-%1}" "${TMUX_CURSOR_Y:-0}" "${TMUX_IN_MODE:-0}";;
+  *" display-message "*"session_name"*) printf '%s\n' "${TMUX_PANE_SESSION:-probe}";;
   *" display-message "*"pane_id"*) printf '%s\n' "${TMUX_PANE_ID-%1}";;
   *" display-message "*) printf '%s\n' "${TMUX_PANE_WIDTH:-80}";;
   *" send-keys "*" -l "*) [ -n "${TMUX_HANG_LITERAL:-}" ] && exec sleep 60;;
@@ -172,6 +173,12 @@ rm -f "$T/bin/python3"
 : > "$TMUX_LOG"; (TMUX_CAP_DELAY=0.4 TMUX_SEND_DELAY=0.2 PATH="$T/bin:$PATH" bash "$HERE/scripts/tmux-send-line.sh" probe alpha --socket "$T/s.sock" >/dev/null 2>&1) & sleep 0.1; (PATH="$T/bin:$PATH" bash "$HERE/scripts/tmux-send-line.sh" probe beta --socket "$T/s.sock" >/dev/null 2>&1) & wait
 SEQ="$(grep send-keys "$TMUX_LOG" | sed -E 's/.*-l (alpha|beta)$/lit:\1/; s/.*Enter$/enter/' | tr '\n' ' ')"
 case "$SEQ" in "lit:alpha enter lit:beta enter "|"lit:beta enter lit:alpha enter ") ok "S7 two overlapping callers are serialized: $SEQ";; *) fail "S7 interleave" "$SEQ";; esac
+# --pane: the composer capture and every keystroke name that pane, never the session (its selected pane).
+rc=$(TMUX_PANE_ID=%7 TMUX_PANE_ID_AFTER=%7 run probe hello --socket "$T/s.sock" --pane %7 --refuse-if-pending)
+caps=$(grep -c 'capture-pane .*-t %7' "$TMUX_LOG"); keys=$(grep -c 'send-keys .*-t %7' "$TMUX_LOG")
+[ "$rc" = 0 ] && [ "$caps" -ge 1 ] && [ "$keys" -ge 2 ] && ! grep -Eq '(capture-pane|send-keys|display-message).*-t probe( |$)' "$TMUX_LOG" \
+  && ok "P1 --pane %7: capture-pane ($caps) and send-keys ($keys) all target %7" || fail "P1 --pane targets" "rc=$rc $(cat "$TMUX_LOG") $(cat "$T/err")"
+rc=$(TMUX_PANE_SESSION=other run probe hello --socket "$T/s.sock" --pane %7 --refuse-if-pending); [ "$rc" = 3 ] && ! grep -q send-keys "$TMUX_LOG" && ok "P2 --pane of another session: exit 3, nothing typed" || fail "P2" "rc=$rc"
 # --- real-tmux leg (optional): the same policy against a real server on a throwaway socket
 if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ]; then
   SOCKW="$T/w.sock"; OUTW="$T/pane.out"
@@ -234,6 +241,33 @@ if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ];
   run_toctou "\r\033[2K\xe2\x80\xba hello\r\nLogin successful. Press Enter to continueâ¦"
   [ "$STAGED" = 1 ] && [ "$RC" = 5 ] && grep -q "pane state changed below the prompt" "$T/err" && ok "R9 real tmux: payload staged FIRST (observed), then a gate appears below -> Enter withheld" || fail "R9 real stale-gate" "staged=$STAGED rc=$RC $(cat "$T/err")"
   stop_server
+  stop_server
+  # Two panes, the second one selected and holding typed text: --pane must inspect (an empty composer, so
+  # --refuse-if-pending passes) and type into the named pane only.
+  # A Claude-shaped prompt (with $2 already typed in it) that writes the line it then gets to $1.
+  mkpane() { printf "printf '\\342\\235\\257 %s'; IFS= read -r l; printf '%%s' \"\$l\" > %s; sleep 30" "${2:-}" "$1"; }
+  rm -f "$T/core.out" "$T/other.out"
+  tmux -S "$SOCKW" new-session -d -s probe "$(mkpane "$T/core.out")"
+  CORE="$(tmux -S "$SOCKW" display-message -p -t '=probe:' '#{pane_id}')"
+  tmux -S "$SOCKW" split-window -t '=probe:' "$(mkpane "$T/other.out" junk)"; sleep 0.5
+  SEL="$(tmux -S "$SOCKW" display-message -p -t '=probe:' '#{pane_id}')"
+  rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe "to the core" --socket "$SOCKW" --pane "$CORE" --refuse-if-pending > "$T/out" 2> "$T/err"; echo $?); sleep 0.5
+  [ "$SEL" != "$CORE" ] && [ "$rc" = 0 ] && [ "$(cat "$T/core.out" 2>/dev/null)" = "to the core" ] && [ ! -e "$T/other.out" ] \
+    && ok "R10 real tmux, another pane selected: --pane types into that pane only" || fail "R10 --pane" "sel=$SEL core=$CORE rc=$rc core=[$(cat "$T/core.out" 2>/dev/null)] other=[$(cat "$T/other.out" 2>/dev/null)] $(cat "$T/err")"
+  rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --pane '%9999' > /dev/null 2> "$T/err"; echo $?)
+  [ "$rc" = 3 ] && ok "R11 --pane that is not in the session: exit 3, nothing typed" || fail "R11 foreign pane" "rc=$rc $(cat "$T/err")"
+  rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --pane probe > /dev/null 2> "$T/err"; echo $?)
+  [ "$rc" = 2 ] && ok "R12 --pane takes a pane id only" || fail "R12 pane id" "rc=$rc"
+  stop_server
+  # The task-watch Mod's own release command, run as the core pane would run it, with another pane selected.
+  PANE_SEND_SH="$(python3 -c 'import re,sys; m=re.search(r"^const PANE_SEND_SH = \x27(.*)\x27$", open(sys.argv[1]).read(), re.M); print(m.group(1).replace("\\\x27", "\x27"))' "$HERE/src/agent/claude/task-watch-mod/hooks/register.ts")"
+  rm -f "$T/core.out" "$T/other.out"
+  tmux -S "$SOCKW" new-session -d -s probe "$(mkpane "$T/core.out")"
+  CORE="$(tmux -S "$SOCKW" display-message -p -t '=probe:' '#{pane_id}')"
+  tmux -S "$SOCKW" split-window -t '=probe:' "$(mkpane "$T/other.out" junk)"; sleep 0.5
+  out=$(TMUX="$SOCKW,1,0" TMUX_PANE="$CORE" bash -c "$PANE_SEND_SH" bash "$HERE/scripts/tmux-send-line.sh" "release line" 2> "$T/err"); sleep 0.5
+  [ -n "$PANE_SEND_SH" ] && [ "${out##*$'\n'}" = "rc=0" ] && [ "$(cat "$T/core.out" 2>/dev/null)" = "release line" ] && [ ! -e "$T/other.out" ] \
+    && ok "R13 the Mod's release reaches the core's own pane, not the selected one" || fail "R13 Mod release pane" "out=[$out] core=[$(cat "$T/core.out" 2>/dev/null)] other=[$(cat "$T/other.out" 2>/dev/null)] $(cat "$T/err")"
   stop_server
   # #4318's R10 (keweichen 5232068159) not ported: pane_gate.py:_read_stdin() already
   # reconfigures UTF-8 errors="replace" and every call here is `||`-checked -- verified rc=0.

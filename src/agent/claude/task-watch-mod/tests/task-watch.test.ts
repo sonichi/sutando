@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, TaskWatch, backoffMs, holdNotice, isTaskLine, midTurnNotice, ownerTasks, releaseLine, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { Announcements, TaskWatch, backoffMs, holdNotice, isTaskLine, midTurnNotice, ownerTasks, releaseFailedNotice, releaseLine, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -720,9 +720,23 @@ test('a release the terminal refuses (text in its input box) leaves the Stop sta
   expect(h.paneSends.length).toBe(1)
   expect(h.submitted).toEqual([])
   expect(trailOf(h).some((l) => l.includes("could not type the owner's release into the core terminal (exit 5); the Stop still stands"))).toBe(true)
+  // The owner hears it in their DM, once, through the same publish path as the hold notice.
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0][0]).toMatch(/^\/ws\/results\/proactive-[0-9]+\.txt$/)
+  expect(h.publishes[0][1]).toBe(releaseFailedNotice('5'))
+  expect(h.publishes[0][1]).toContain('something is already typed in my terminal\'s input box')
+  // The release goes to this session's own pane id, never to the session's selected pane.
+  const send = h.runs.find((a) => a[0] === 'bash' && a[4] === '/repo/scripts/tmux-send-line.sh')!
+  expect(send[2]).toContain('--pane "$TMUX_PANE" --refuse-if-pending')
   personResumes(h)
   await h.clock.advance(3_600_000)
   expect(h.submitted).toEqual(['TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\nTASK_FILE: task-2.txt\nQUEUE: 0 pending after this'])
+})
+
+test('a failed release tells the owner why, in one line', () => {
+  expect(releaseFailedNotice('3')).toBe('Your "go on" couldn\'t release my Stop (I could not find my terminal). Type in my terminal, or send "go on" again.')
+  expect(releaseFailedNotice(null)).toContain('(my terminal did not take it (no answer))')
+  expect(releaseFailedNotice('7')).toContain('exit 7')
 })
 
 test('the owner\'s notice about a held Stop names the DM release too', () => {

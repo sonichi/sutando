@@ -33,9 +33,9 @@ const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plug
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
-// Types one line into this session's own tmux pane through the one guarded sender, as the person would.
-// $1 the sender, $2 the line. Always exits 0 and prints `rc=<exit>`; rc=3 also when no pane is known.
-const PANE_SEND_SH = 'sock="${TMUX%%,*}"; t="$(command -v tmux)"; s=""; [ -n "$sock" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$t" ] && s="$("$t" -S "$sock" display-message -p -t "$TMUX_PANE" \'#{session_name}\' 2>/dev/null)"; [ -n "$s" ] || { echo "rc=3"; exit 0; }; bash "$1" "$s" "$2" --socket "$sock" --refuse-if-pending; echo "rc=$?"'
+// Types one line into this session's own tmux pane ($TMUX_PANE, never the session's selected one) through the
+// one guarded sender. $1 the sender, $2 the line. Always exits 0 and prints `rc=<exit>`; rc=3 when no pane is known.
+const PANE_SEND_SH = 'sock="${TMUX%%,*}"; t="$(command -v tmux)"; s=""; [ -n "$sock" ] && [ -n "${TMUX_PANE:-}" ] && [ -n "$t" ] && s="$("$t" -S "$sock" display-message -p -t "$TMUX_PANE" \'#{session_name}\' 2>/dev/null)"; [ -n "$s" ] || { echo "rc=3"; exit 0; }; bash "$1" "$s" "$2" --socket "$sock" --pane "$TMUX_PANE" --refuse-if-pending; echo "rc=$?"'
 // $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin). Always exits 0 and prints
 // `rc=<publisher's exit>`, so a missing line means the run itself failed and its outcome is unknown.
 const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
@@ -157,6 +157,14 @@ export function holdNotice(n: number): string {
 /** The line typed into the core's own terminal for the owner's release from their DM: the person's input, by proxy. */
 export function releaseLine(name: string): string {
   return `(task-watch) The owner released the Stop from their DM (${name}); the held messages follow in order.`
+}
+
+/** The owner's DM line when their "go on" could not be typed into the core terminal; `rc` is the sender's exit. */
+export function releaseFailedNotice(rc: string | null): string {
+  const why = rc === '5' ? 'something is already typed in my terminal\'s input box'
+    : rc === '3' ? 'I could not find my terminal'
+    : `my terminal did not take it (${rc === null ? 'no answer' : `exit ${rc}`})`
+  return `Your "go on" couldn't release my Stop (${why}). Type in my terminal, or send "go on" again.`
 }
 
 /**
@@ -376,6 +384,8 @@ export class TaskWatch {
       if (rc === '0') return void this.note(`typed the owner's release into the core terminal; the Stop ends when its turn starts`)
       this.note(`could not type the owner's release into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
       await this.host.log(`could not type the owner's release from their DM into the core terminal (${rc === null ? 'no answer' : `exit ${rc}`}); the Stop still stands`)
+      const told = await this.publishToOwner(releaseFailedNotice(rc))
+      this.note(told === '0' || told === String(PUBLISHED_UNCONFIRMED) ? 'told the owner their release did not take' : `could not tell the owner their release did not take (${told === null ? 'no answer' : `exit ${told}`})`)
     } finally {
       this.releasing = false
     }
@@ -431,6 +441,26 @@ export class TaskWatch {
     }
   }
 
+  /** A fresh proactive result name for an owner notice, or null when none could be made. */
+  private async noticeName(py: string): Promise<string | null> {
+    const ts = Math.floor(await this.host.now())
+    const worker = (await this.host.run(['printenv', 'SUTANDO_WORKER_ID']))?.trim() ?? ''
+    const channel = worker ? WORKER_LANE_CHANNEL : ''
+    const name = (await this.host.run([py, '-c', NOTICE_NAME_PY, `${this.repo}/src`, String(ts), channel, worker]))?.trim()
+    return !name || name.includes('/') || !name.endsWith('.txt') ? null : name
+  }
+
+  /** One owner notice, published once and never retried; answers the publisher's exit, or null when unknown. */
+  private async publishToOwner(text: string): Promise<string | null> {
+    const py = this.py
+    const ws = this.ws
+    if (!py || !ws) return null
+    const name = await this.noticeName(py)
+    if (!name) return null
+    const out = await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, `${ws.replace(/\/+$/, '')}/results/${name}`, text])
+    return out === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(out)?.[1] ?? null
+  }
+
   /** Whether hold `hold` still stands: the watch runs, no other hold replaced it, and no input ended it. */
   private holding(hold: number): boolean {
     return !this.stopped && hold === this.holdId && this.holdOn
@@ -446,11 +476,8 @@ export class TaskWatch {
     if (!py || !ws) return false
     const results = `${ws.replace(/\/+$/, '')}/results`
     if (!notice.name) {
-      const ts = Math.floor(await this.host.now())
-      const worker = (await this.host.run(['printenv', 'SUTANDO_WORKER_ID']))?.trim() ?? ''
-      const channel = worker ? WORKER_LANE_CHANNEL : ''
-      const name = (await this.host.run([py, '-c', NOTICE_NAME_PY, `${this.repo}/src`, String(ts), channel, worker]))?.trim()
-      if (!name || name.includes('/') || !name.endsWith('.txt')) return false
+      const name = await this.noticeName(py)
+      if (!name) return false
       notice.name = name
     }
     // Checked after the last await: input that ended the hold meanwhile means no notice, and the count is current.

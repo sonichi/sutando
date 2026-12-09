@@ -34,12 +34,13 @@ BARE = [
     re.compile(r"""["']-t["'],\s*(session|name|seat|SESSION)\b"""),
     re.compile(r"""-t\s+'\\\(session\)"""),
     re.compile(r"""\w*TARGET=["']?\$\{\w+:-\$\w*SESSION"""),
+    re.compile(r"""\w*TARGET=["']?\$\w*SESSION["']?\s*$"""),
 ]
 
 
 # Launchers, attach helpers and the shared sender: a separate fix, so the number here can only fall.
 FOLLOW_UP = {
-    "scripts/tmux-send-line.sh": 2,
+    "scripts/tmux-send-line.sh": 1,
     "src/Sutando/main.swift": 1,
     "src/agent/agy/cli/start-cli.sh": 3,
     "src/agent/claude/cli/start-cli.sh": 9,
@@ -84,7 +85,7 @@ class ExactTargets(unittest.TestCase):
         bad = ['tmux send-keys -t "$TMUX_SESSION" Enter', "tmux has-session -t sutando-core",
                '["tmux", "-S", s, "capture-pane", "-p", "-t", f"{session}:0"]',
                '["tmux", "has-session", "-t", name]', "exec tmux attach -t '\\(session)'",
-               'TARGET="${SUTANDO_TMUX_PANE:-$SESSION:$CORE_WINDOW}"']
+               'TARGET="${SUTANDO_TMUX_PANE:-$SESSION:$CORE_WINDOW}"', 'TARGET="$SESSION"']
         good = ['tmux send-keys -t "=$TMUX_SESSION:$idx" Enter', "tmux has-session -t =sutando-core",
                 'tmp="$(mktemp -t sutando-x.XXXXXX)"', 'ls -t "$SESSION_DIR"/*.jsonl',
                 '["tmux", "capture-pane", "-p", "-t", f"={session}:0"]', '["tmux", "-t", target]',
