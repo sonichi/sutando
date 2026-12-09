@@ -1,4 +1,4 @@
-"""`ag2-sparrow-hatch install|uninstall|verify|sparrow|reply|no-reply|keepalive|wake-context`: set up, check and answer through the Hatch hook.
+"""`ag2-sparrow-hatch install|uninstall|verify|sparrow|reply|no-reply|keepalive|wake-context|set-token`: set up, check and answer through the Hatch hook.
 
 install writes the hook script to ~/hooks/scripts/ (a registered hook's script is never
 rewritten: a changed one goes beside it), stages the hook definition for the agent's hooks
@@ -9,7 +9,8 @@ sparrow checks only that Sparrow is running (the hook's heartbeat runs it); repl
 writes a worker's answer to its result_file and waits until Sparrow has sent it; no-reply
 ends an item with nothing posted and waits until Sparrow has settled it;
 keepalive runs the scheduled task, prints Sparrow's health row, and reports on its log;
-wake-context prints the text a woken worker follows (served by the backend, else built in)."""
+wake-context prints the text a woken worker follows (served by the backend, else built in);
+set-token saves the relay token piped on stdin into Sparrow's relay.env."""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +33,7 @@ from importlib import resources
 from pathlib import Path
 
 from ... import (_dirs, agent_identity, bounded_file_read, delivery_destination, diagnostics,
-                 gateway_credential_io,
+                 gateway_credential_io, gateway_credential_sources,
                  gateway_credentials, gateway_instance, outbox, result_labels, result_ready,
                  task_attempts,
                  task_hold, workspace_lock)
@@ -307,7 +308,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
 def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Path,
                   python: str, state_dir: Path, gateway_instance: str = "",
                   reply_command: str = "", cron_dir: str = "", keepalive_log: str = "",
-                  auto_upgrade: str = "") -> str:
+                  auto_upgrade: str = "", hook_fetch: str = "") -> str:
     rows = (("AGENT_MXID", mxid), ("TASK_DIR", str(task_dir)), ("RESULT_DIR", str(result_dir)),
             ("ACTIVITY_FILE", str(activity_file)), ("SPARROW_PYTHON", python),
             ("STATE_DIR", str(state_dir)), ("GATEWAY_INSTANCE", gateway_instance),
@@ -315,12 +316,17 @@ def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Pa
             ("KEEPALIVE_LOG", keepalive_log))
     # Written only when set, so an owner's AUTO_UPGRADE=0 survives a re-install.
     rows += (("AUTO_UPGRADE", auto_upgrade),) if auto_upgrade else ()
+    rows += (("HOOK_FETCH", hook_fetch),) if hook_fetch else ()
     return "".join(f"{k}={shlex.quote(v)}\n" for k, v in rows)
 
 
 def read_config(path: Path) -> dict:
+    return parse_config(path.read_text(encoding="utf-8"))
+
+
+def parse_config(text: str) -> dict:
     out = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -801,7 +807,8 @@ def _install(args) -> int:
     config = render_config(args.mxid, task_dir.resolve(), result_dir.resolve(),
                            activity, sys.executable, state_dir.resolve(), instance,
                            reply_command, cron, keepalive_log,
-                           _installed_config().get("AUTO_UPGRADE", ""))
+                           _installed_config().get("AUTO_UPGRADE", ""),
+                           _hook_fetch_value(args))
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
@@ -844,6 +851,14 @@ def _install(args) -> int:
     else:
         rc = keepalive.ensure_sparrow(read_config(config_path()), not args.no_keepalive)
     return rc
+
+
+def _hook_fetch_value(args) -> str:
+    """HOOK_FETCH as install writes it: the flag when given, else what the config already says."""
+    flag = getattr(args, "hook_fetch", None)
+    if flag is None:
+        return _installed_config().get("HOOK_FETCH", "")
+    return "1" if flag else "0"
 
 
 def _check(results: list, ok: bool, name: str, detail: str) -> None:
@@ -1670,6 +1685,76 @@ def _register_device_secrets() -> None:
         dict(os.environ, AG2_DEVICE_ENV=str(device_env_path())), diagnostics.REGISTRY)
 
 
+SET_TOKEN_REFUSED = 2
+
+
+def _named_agents(device_env: Path, env_text: str) -> "tuple[list[tuple[str, str]], str]":
+    """(where, agent id) for each agent the install config or relay.env text names, and a refusal
+    reason when the install config exists but cannot be read: it may be all that names the listener."""
+    cfg = config_path()
+    text, why = bounded_file_read.read_regular(str(cfg))
+    if why:
+        return [], f"cannot read {cfg} ({why}) to check which agent it names"
+    named = []
+    mxid = parse_config(text or "").get("AGENT_MXID", "").strip()
+    if mxid:
+        named.append((str(cfg), mxid))
+    pairs = gateway_credential_sources.parse_env_pairs(env_text)
+    named += [(str(device_env), v.strip()) for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()]
+    return named, ""
+
+
+def _set_token_target(device_env: Path, agent: str, replace: bool) -> "tuple[str, list, str]":
+    """relay.env's current text, the other agents named and a refusal message ('' when it may be written)."""
+    if device_env.is_symlink() or (device_env.exists() and not device_env.is_file()):
+        return "", [], f"{device_env} is not a regular file; nothing was written"
+    old, why = gateway_credential_io.read_file(str(device_env))
+    if why:
+        return "", [], f"cannot read {device_env} ({why}); nothing was written"
+    if not agent:
+        return old or "", [], ""
+    named, why = _named_agents(device_env, old or "")
+    if why:
+        return "", [], f"{why}; nothing was written"
+    other = [(where, a) for where, a in named if a.lower() != agent.lower()]
+    if other and not replace:
+        return "", other, (f"{other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
+                           "for that agent may use this token file: pass --replace to give it to this agent")
+    return old or "", other, ""
+
+
+def set_token(args) -> int:
+    """Save the relay token piped on stdin (asked for without echo on a terminal) as relay.env's
+    REMOTE_TASK_TOKEN: 0600, through a temp file and a rename, other lines kept; the value is never printed."""
+    from ... import connect_common
+    device_env = device_env_path()
+    agent = (args.agent or "").strip()
+    if agent and not valid_mxid(agent):
+        print("error: --agent is not an MXID (@name:server)", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    _old, _other, why = _set_token_target(device_env, agent, args.replace)
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    token, problem = connect_common.read_token(sys.stdin)
+    if problem:
+        print(f"error: {problem}; nothing was written", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    # The file or the config may have changed while stdin was read: check both again at the write.
+    old, other, why = _set_token_target(device_env, agent, args.replace)
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return SET_TOKEN_REFUSED
+    device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    gateway_credential_sources.write_relay_token(
+        str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
+    print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
+          f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
+    for where, a in other:
+        print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
+    return 0
+
+
 def wake_context(_args) -> int:
     from . import runtime_text
     _register_device_secrets()
@@ -1719,6 +1804,9 @@ def main(argv=None) -> int:
                    "~/workspace/cron.d/minutely)")
     p.add_argument("--keepalive-log", help="the keepalive log (default: "
                    "~/keepalive-probe.log)")
+    p.add_argument("--hook-fetch", action=argparse.BooleanOptionalAction, default=None,
+                   help="prototype: the hook itself fetches tasks from the relay when no Sparrow "
+                   "is running (default: as the config already says, else off)")
     p.set_defaults(func=install)
     u = sub.add_parser("uninstall", help="remove what install set up")
     u.add_argument("--service", action="store_true", help="stop, disable and remove the "
@@ -1785,6 +1873,13 @@ def main(argv=None) -> int:
     w = sub.add_parser("wake-context", help="print the prompt and worker note a woken worker "
                        "follows (the backend's served copy when valid, else the built-in one)")
     w.set_defaults(func=wake_context)
+    t = sub.add_parser("set-token", help="save the agent's relay token, read from stdin (asked for without "
+                       "echo on a terminal), as REMOTE_TASK_TOKEN in Sparrow's relay.env (mode 600); the "
+                       "file's other lines are kept and the token is never printed")
+    t.add_argument("--agent", help="the agent's MXID: refuse when the install config or relay.env names "
+                   "another agent")
+    t.add_argument("--replace", action="store_true", help="with --agent: write even when another agent is named")
+    t.set_defaults(func=set_token)
     args = ap.parse_args(argv)
     return args.func(args)
 

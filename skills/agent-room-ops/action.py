@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Room Commons Actions as this session's own agent, through the credential its room posts use.
+"""Room Commons Actions, and a named set of other room Actions, as this session's own agent.
 
     room_ops.py action describe <room> <action>
     room_ops.py action read     <room> <action> [--args JSON | --args-file PATH]
     room_ops.py action execute  <room> <action> [--args JSON | --args-file PATH]
                                 (--task-file TASK | --no-task) [--operation-id ID]
 
-Only `room.commons.*` Actions are sent. The session's relay credential is exchanged for a
+Only `room.commons.*` and the exact names in `NAMED` are sent; each named Action takes one data
+verb. The session's relay credential is exchanged for a
 short-lived delegation and the Action runs on the server's MCP endpoint
 (`pool_provision.Actions`, the one client for that exchange); both tokens stay in this process's
 memory and are scrubbed from everything returned.
@@ -34,6 +35,14 @@ from typing import Callable, Mapping, Optional, Tuple
 import _gateway
 
 ACTION_RE = re.compile(r"room\.commons\.[a-z0-9_]+(?:\.[a-z0-9_]+)*")
+# name -> its one data verb; `describe` is zero-effect and allowed for each. Room creation and
+# member invites are out of scope for this command.
+NAMED = {
+    "room.question.ask": "execute",
+    "room.question.answer": "execute",
+    "room.question.inspect": "read",
+    "room.message.redact": "execute",
+}
 TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute"}
 # The server's own rule for `asked_by`.
 ASKED_BY_RE = re.compile(r"@[^\s:]+:[^\s]+")
@@ -51,6 +60,17 @@ _NO_RECORD = ("this checkout's workspace records no connection of this worker's 
 
 class Refused(Exception):
     """Nothing was sent; the text says why and what to do instead. It never carries a secret."""
+
+
+def permitted(verb: str, action) -> None:
+    """Refused before any request unless `action` is a Commons Action, or a named one sent with its verb."""
+    if isinstance(action, str) and ACTION_RE.fullmatch(action):
+        return
+    if not isinstance(action, str) or action not in NAMED:
+        raise Refused("only room.commons.* Actions and these named Actions go through this command: "
+                      f"{', '.join(sorted(NAMED))}; nothing was sent")
+    if verb not in ("describe", NAMED[action]):
+        raise Refused(f"{action} is sent with `action {NAMED[action]}`, not `action {verb}`; nothing was sent")
 
 
 def _owners():
@@ -104,6 +124,8 @@ def credential(room_id: str, agent_mxid: Optional[str] = None, *, workspace=None
                 raise Refused(_NOT_OWN if row is not None else _NO_RECORD)
             gateway_url, token = connections.connection_credential(row, environ, vault=vault)
         except connections.ConnectionsError as e:
+            if getattr(e, "reason", "") == "record_missing":
+                raise Refused(_NO_RECORD) from None
             raise Refused(f"this worker's own credential is not usable ({e}); nothing was sent") from None
         if agent_mxid and agent_mxid != acting:
             raise Refused(f"--agent names {agent_mxid}, but this worker acts as {acting}; nothing was sent")
@@ -148,15 +170,14 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         agent_mxid: Optional[str] = None, operation_id: Optional[str] = None, workspace=None,
         environ: Optional[Mapping[str, str]] = None, vault=None,
         request: Optional[Callable[..., tuple]] = None, gate=None) -> dict:
-    """One `room.commons.*` Action as this session's agent. Returns {ok, state, verb, room_id,
+    """One `room.commons.*` or named Action as this session's agent. Returns {ok, state, verb, room_id,
     action, acting_as, ...}: `result` when it completed, else `reason` (and the server's `code`)."""
     out = {"ok": False, "state": "not_sent", "verb": verb, "room_id": room_id, "action": action}
     known: list = []
     try:
         if verb not in TOOLS:
             raise Refused(f"unknown verb {verb!r}; one of {', '.join(sorted(TOOLS))}")
-        if not isinstance(action, str) or not ACTION_RE.fullmatch(action):
-            raise Refused("only room.commons.* Actions go through this command; nothing was sent")
+        permitted(verb, action)
         if not room_id:
             raise Refused("room_id required")
         arguments = {} if arguments is None else arguments
@@ -182,7 +203,8 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         if verb == "execute":
             payload["operation_id"] = out["operation_id"] = operation_id or f"ro-{uuid.uuid4().hex}"
             out["asked_by"] = asked_by
-            if asked_by:
+            # The server takes asked_by on Commons writes only and refuses it on any other Action.
+            if asked_by and ACTION_RE.fullmatch(action):
                 payload["asked_by"] = asked_by
         send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX)
         try:

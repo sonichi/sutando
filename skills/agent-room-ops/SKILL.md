@@ -93,13 +93,31 @@ agent only for a task this worker holds that is still open; a task file that doe
 refused. Without it the post is the worker's own, and a room none of its identities serves is
 refused rather than sent with the shared token.
 
-### Room Commons Actions (`action`)
+### Room Commons Actions and named room Actions (`action`)
 
-`action` runs one `room.commons.*` Action (a page, database or folder read or write) from a
-session that has no s.space MCP tool for it. It uses the credential this session's posts use,
-exchanges it for a short-lived delegation and calls the Action on the server's MCP endpoint;
-neither token is printed, logged or written to disk. Any other Action name is refused before
-anything is sent.
+`action` runs one `room.commons.*` Action (a page, database or folder read or write), or one
+of the named room Actions below, from a session that has no s.space MCP tool for it. It uses
+the credential this session's posts use, exchanges it for a short-lived delegation and calls
+the Action on the server's MCP endpoint; neither token is printed, logged or written to disk.
+Any other Action name is refused before anything is sent.
+
+| Action | Verb |
+| --- | --- |
+| `room.question.ask` | `execute` |
+| `room.question.answer` | `execute` |
+| `room.question.inspect` | `read` |
+| `room.message.redact` (the agent's own events) | `execute` |
+
+Each named Action runs as the session's own agent in the room named, as a post there would, and
+takes only its own verb (`describe` works for all of them); a read sent as `execute`, or a write
+sent as `read`, is refused before any request, as is every Action not listed. A question's
+`target_members` with `answerable_by: "targets"` names who may answer it. The server takes
+`asked_by` on Commons writes only, so a named `execute` still needs `--task-file` or `--no-task`
+but sends no `asked_by`. A held approval is reported as `held` and never retried; `--operation-id`
+retries work as for Commons.
+
+Room creation and member invites are out of scope for this command; do them through a connection
+that carries the platform's own approval flow, or by hand.
 
 ```bash
 python3 skills/agent-room-ops/room_ops.py action describe '!room:hs' room.commons.pages.create

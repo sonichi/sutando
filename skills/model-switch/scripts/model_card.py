@@ -42,6 +42,13 @@ The model in use is the one the core's session reports, else its configured one
 (src/core_session_model.py); `<workspace>/state/model-switch.json`, the record switch-model.sh
 writes, names it only while it agrees. With none of them it is "the default model". Every command
 prints one JSON object.
+A pool worker has its own card: `post` / `reply` in the owner's checked DM with a worker (or `--worker
+ID`) post it in that DM, as the worker's own agent, its buttons carrying target `worker`. The model in
+use is the worker's: its last accepted switch when newer than its run's launch, else the model it was
+launched on. A tap switches that worker's running session in place through `switch-model.sh
+--shared-folder` and keeps its launch pick, so no restart is needed; the core starts on its own pick
+(src/core_model_pick.py), so the folder default that switch leaves is not the core's. Its records live under
+`<workspace>/state/workers/<id>/`, apart from the core's.
 Exit 0 done, 1 a negative answer, 2 refused.
 """
 from __future__ import annotations
@@ -71,6 +78,10 @@ import core_session_model  # noqa: E402
 import issued_cards  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-model-switch", "model", "core"
+WORKER_CARD_ID, WORKER_TARGET = "worker-model-switch", "worker"
+# The worker whose own card this run posts or answers; "" for the core's.
+WORKER = ""
+_WORKER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 # The "switching" answer and the outcome are cards of their own: recorded under the menu's id they
 # would retire the menu (one live card per id and room) while its buttons are still on screen.
 NOTE_ID = "core-model-switch-status"
@@ -105,6 +116,17 @@ REASONS = {1: "the switch could not be locked or recorded",
            9: "the core is running, so its settings were left alone",
            10: "the model is set for the next start, but the core did not start",
            11: "it is saved, and the core uses it from its next start"}
+# A worker's switch (switch-model.sh on its session) in the words its own card uses.
+WORKER_REASONS = {**REASONS,
+                  3: "this worker is not running",
+                  4: "this worker's model is set when it starts, not while it runs",
+                  5: "there was unsent text in this worker's input box",
+                  6: "this worker asked to confirm and the switch was not confirmed",
+                  7: "the command could not be sent to this worker",
+                  8: "this worker did not accept the switch in time",
+                  14: "this worker's session could not be told apart from another",
+                  15: "this worker's session could not be checked, so nothing was sent"}
+
 # Exit 12: a Codex seat saved the pick; it is not switched until Codex runs a turn on it.
 # Exit 13: no core is running; the pick applies at the next core start.
 PENDING_RC, NEXT_START_RC = 12, 13
@@ -113,6 +135,11 @@ PENDING_RC, NEXT_START_RC = 12, 13
 DETACHED = ('"$5" "$6" --workspace "$7" turn --attempt "$9" -- '
             'bash "$1" "$2" --confirm --accept-timeout "$3" --state-dir "$4"; '
             '"$5" "$6" --workspace "$7" settle --room "$8" --model "$2" --attempt "$9" --rc $?')
+# A worker's: its own records (--worker), and its session switched in place, in the core's folder too.
+DETACHED_WORKER = ('"$5" "$6" --workspace "$7" --worker "${10}" turn --attempt "$9" -- '
+                   'bash "$1" "$2" --confirm --accept-timeout "$3" --state-dir "$4" --session "${11}" '
+                   '--target worker --shared-folder; '
+                   '"$5" "$6" --workspace "$7" --worker "${10}" settle --room "$8" --model "$2" --attempt "$9" --rc $?')
 TURN_LOCK = ("state", "model-card-turn.lock")
 SKIPPED_RC = 75      # `turn` did not run the switch: a newer attempt had been accepted
 UNKNOWN_RC = 76      # `turn` did not run the switch: the record does not name the attempt
@@ -122,6 +149,52 @@ NOT_RECORDED = "the attempt is not in the record, so no card is posted for it"
 def _emit(payload: dict, code: int = 0) -> int:
     print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
     return code
+
+
+def _at(ws: Path, name: tuple) -> Path:
+    """A card record's path: the core's under state/, a worker's under state/workers/<id>/."""
+    return ws.joinpath(name[0], *(("workers", WORKER) if WORKER else ()), *name[1:])
+
+
+def worker_session() -> str:
+    import worker_identity
+    return worker_identity.tmux_session_name(WORKER)
+
+
+def worker_of_room(ws: Path, room: str) -> str:
+    """The pool worker whose checked owner DM `room` is; "" for none (the core's card)."""
+    try:
+        import connections
+        found = {str(r["worker"]) for r in connections.read_rows(ws)
+                 if r.get("worker") and room and connections.owner_dm(r, ws) == room}
+    except Exception:  # noqa: BLE001 - unread: the core's card, whose own DM check refuses another room
+        return ""
+    return found.pop() if len(found) == 1 else ""
+
+
+def as_worker(ws: Path, room: str) -> Optional[dict]:
+    """Set WORKER from the room when none was named; a refusal for a worker this card cannot switch."""
+    global WORKER
+    WORKER = WORKER or worker_of_room(ws, room)
+    if not WORKER:
+        return None
+    import quota_status
+    if (quota_status.worker_run(ws, WORKER) or {}).get("runtime") == "codex":
+        return {"status": "refused", "why": "a Codex worker's model is set when it starts, not from this card"}
+    return None
+
+
+def card_id() -> str:
+    return WORKER_CARD_ID if WORKER else CARD_ID
+
+
+def target() -> str:
+    return WORKER_TARGET if WORKER else TARGET
+
+
+def whose() -> str:
+    """How the card names the session it switches."""
+    return "this worker" if WORKER else "the core"
 
 
 @lru_cache(maxsize=1)
@@ -143,7 +216,7 @@ def codex_home() -> Path:
 def _raw_choices(manifest: Optional[Path]):
     from skill_config import manifest_config
     cfg = manifest_config(manifest or MANIFEST)
-    if core_runtime() != "codex":
+    if WORKER or core_runtime() != "codex":
         return cfg.get(CHOICES_KEY)
     raw = cfg.get(CODEX_CHOICES_KEY)
     if isinstance(raw, str) and raw.strip():
@@ -183,7 +256,7 @@ def remember_choices(ws: Path, event_id: str, picks: list, now: float) -> None:
     stand for is fixed when it is first kept: a later call for the same event changes nothing."""
     from file_lock import locked_file
     from local_record import write_whole
-    path = ws.joinpath(*ISSUED)
+    path = _at(ws, ISSUED)
     with locked_file(path.with_name(path.name + ".lock")):
         cards = issued_choices(ws)
         if event_id in cards:
@@ -196,7 +269,7 @@ def remember_choices(ws: Path, event_id: str, picks: list, now: float) -> None:
 def issued_choices(ws: Path) -> dict:
     """{event id: {"ids": {slug: exact id}, "ts"}} for the menus this agent posted."""
     try:
-        data = json.loads(ws.joinpath(*ISSUED).read_text(encoding="utf-8"))
+        data = json.loads(_at(ws, ISSUED).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     cards = data.get("cards") if isinstance(data, dict) else None
@@ -235,6 +308,8 @@ def record(ws: Path) -> dict:
 def current_model(ws: Path) -> dict:
     """{model, name, source, ts}: the model in use. A Claude core: the one its session reports, else
     its configured one (src/core_session_model.py), over a switch record that names another."""
+    if WORKER:
+        return worker_model(ws)
     rec = record(ws)
     model = rec.get("model") if isinstance(rec.get("model"), str) and rec.get("model") else None
     if rec.get("runtime") == "codex":
@@ -270,9 +345,18 @@ def _claude_in_use(ws: Path, switched: Optional[str], source: Optional[str]) -> 
     return pick, seen["source"]
 
 
+def worker_model(ws: Path) -> dict:
+    """{model, name, source, ts} for the worker (core_limit_hold.worker_model_in_use)."""
+    import core_limit_hold
+    model, source, ts = core_limit_hold.worker_model_in_use(ws, WORKER)
+    return {"model": model, "name": name_of(model), "source": source, "ts": ts}
+
+
 def still_using(ws: Path, alias: str) -> str:
     """The model in use after a switch to `alias` failed. A record that names `alias` without the
     CLI's acceptance (the core was down) says what the next start uses, so the one before it stands."""
+    if WORKER:
+        return current_model(ws)["name"]
     rec = record(ws)
     if rec.get("runtime") == "codex" and rec.get("model") == alias and rec.get("status") in ("pending", *codex_core_model.NOT_TAKEN):
         return name_of(codex_core_model.working(rec) or None)
@@ -305,7 +389,7 @@ def menu_card(model: Optional[str], picks: list, lead: str = "") -> tuple:
 
     def tap(label, choice, title, slug):
         return ac.button(label, "reply", style="primary" if choice == model else "secondary",
-                         reply=f"Switch the core to {title}", command=ac.reply(KIND, TARGET, slug))
+                         reply=f"Switch {whose()} to {title}", command=ac.reply(KIND, target(), slug))
 
     menu = {}
     if len(picks) <= MENU_BUTTONS:
@@ -328,20 +412,22 @@ def menu_card(model: Optional[str], picks: list, lead: str = "") -> tuple:
         menu["groups"] = [ac.group("Models", rows)]
     # `lead`: why the card was sent unasked (the core seat: its model is not one the account may use).
     using = lead if lead else f"I'm using {name_of(model, picks)}."
-    return ac.build(CARD_ID, "info", title="Model", avatar_=ac.avatar(initial="M"),
+    note = ("A switch takes effect after this worker finishes its current turn; the core's model stays "
+            "as it is." if WORKER else "A switch takes effect after the core finishes its current turn.")
+    return ac.build(card_id(), "info", title="Model", avatar_=ac.avatar(initial="M"),
                     text=f"{using} Pick a model to switch to.",
-                    note="A switch takes effect after the core finishes its current turn.", note_tone="dim",
+                    note=note, note_tone="dim",
                     body=f"{using} Reply with a model to switch.", **menu)
 
 
 def switching_words(alias: str) -> str:
-    return (f"Switching the core to {name_of(alias)}; it takes effect after this turn. "
+    return (f"Switching {whose()} to {name_of(alias)}; it takes effect after this turn. "
             "I'll confirm here once it has switched.")
 
 
 def notice_card(state: str, status: str, words: str) -> tuple:
     """(body, card) with no buttons, under its own id: the "switching" answer or the outcome."""
-    return ac.build(NOTE_ID, state, title="Model", avatar_=ac.avatar(initial="M"), status=status,
+    return ac.build(NOTE_ID if not WORKER else WORKER_CARD_ID + "-status", state, title="Model", avatar_=ac.avatar(initial="M"), status=status,
                     text=words, body=words)
 
 
@@ -356,7 +442,7 @@ def outcome(ws: Path, alias: str, rc: int) -> tuple:
         return "pending", (f"Saved, not switched yet: I'll try {name_of(alias)} on my next task. Until "
                            f"Codex has run it I'm still using {still_using(ws, alias)}. I'll tell you "
                            "here when it has switched, or why it could not.")
-    reason = REASONS.get(rc, UNFINISHED)
+    reason = (WORKER_REASONS if WORKER else REASONS).get(rc, UNFINISHED)
     return "error", f"Couldn't switch to {name_of(alias)}: {refusal_reason(reason)}. I'm still using {still_using(ws, alias)}."
 
 
@@ -367,11 +453,27 @@ def refusal_reason(reason: str) -> str:
 
 
 def _core(ws: Path) -> dict:
+    if WORKER:
+        return _worker_row(ws, None)
     import pool_provision
     return pool_provision.core_lane(ws, None)
 
 
+def _worker_row(ws: Path, lane: Optional[str]) -> dict:
+    """The worker's own connection row: the one on `lane`, else the one with a checked owner DM."""
+    import connections
+    rows = connections.worker_identities(WORKER, ws)
+    rows = [r for r in rows if r.get("instance") == lane] if lane is not None else \
+        [r for r in rows if connections.owner_dm(r, ws)]
+    if len(rows) != 1:
+        raise LookupError(f"worker {WORKER} has no single connection with a DM to its owner")
+    return rows[0]
+
+
 def _execute(ws: Path, lane: Optional[str]):
+    if WORKER:
+        import pool_room_handoff
+        return pool_room_handoff.worker_actions(_worker_row(ws, lane or "")).execute
     import pool_provision
     return pool_provision.core_actions(ws, lane)[0].execute
 
@@ -469,7 +571,7 @@ def outcomes(ws: Path) -> list:
     """The attempts, oldest first: {attempt, room, model, state, words, told, superseded, ts}; `state`
     is "started" until the switch ended."""
     try:
-        data = json.loads(ws.joinpath(*OUTCOMES).read_text(encoding="utf-8"))
+        data = json.loads(_at(ws, OUTCOMES).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     rows = data.get("outcomes") if isinstance(data, dict) else None
@@ -481,7 +583,7 @@ def _outcome_book(ws: Path, now: float):
     """The outcomes of the last day under their lock; the list as the block leaves it is written back."""
     from file_lock import locked_file
     from local_record import write_whole
-    path = ws.joinpath(*OUTCOMES)
+    path = _at(ws, OUTCOMES)
     with locked_file(path.with_name(path.name + ".lock")):
         rows = [r for r in outcomes(ws) if now - float(r.get("ts") or 0) < OUTCOME_TTL_S]
         yield rows
@@ -574,6 +676,9 @@ def settle_attempt(ws: Path, attempt: str, room: str, alias: str, rc: int, *, co
 
 
 def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
+    refused = as_worker(ws, args.room or "")
+    if refused:
+        return _emit(refused, 2)
     picks = choices()
     if not picks:
         return _emit({"status": "failed", "why": NO_CHOICES}, 1)
@@ -612,8 +717,9 @@ def start_switch(ws: Path, alias: str, room: str, attempt: str, popen=subprocess
     """Start the switch and its `settle` in a session of their own, so they outlive this turn; the pid."""
     log = ws / "logs" / "model-card.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    argv = ["nohup", "bash", "-c", DETACHED, "model-card", str(SWITCH), alias, str(ACCEPT_TIMEOUT_S),
-            str(ws / "state"), sys.executable, str(Path(__file__).resolve()), str(ws), room, attempt]
+    argv = ["nohup", "bash", "-c", DETACHED_WORKER if WORKER else DETACHED, "model-card", str(SWITCH), alias,
+            str(ACCEPT_TIMEOUT_S), str(ws / "state"), sys.executable, str(Path(__file__).resolve()), str(ws), room,
+            attempt] + ([WORKER, worker_session()] if WORKER else [])
     with open(log, "ab") as fh:
         fh.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} switch to {alias} ({attempt})\n".encode())
         fh.flush()
@@ -627,6 +733,9 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         headers, words = ac.reply_words(Path(args.task_file).read_text(encoding="utf-8"))
     except OSError as e:
         return _emit({"status": "refused", "why": f"the task file is unreadable ({type(e).__name__})"}, 2)
+    refused = as_worker(ws, str(headers.get("channel_id") or ""))
+    if refused:
+        return _emit(refused, 2)
     try:
         core = core if core is not None else _core(ws)
     except Exception:  # noqa: BLE001 — a card records its own lane; only one without it needs the core's owner
@@ -635,7 +744,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     other, code = ac.click_answer(verdict, words, (KIND,)), 1
     slug = verdict.command.verb if other is None else ""
     alias = tapped_model(ws, str(headers.get("reply_to_event") or ""), slug) if other is None else ""
-    if other is None and (verdict.command.target != TARGET or not alias):
+    if other is None and (verdict.command.target != target() or not alias):
         other, code = {"status": "refused", "why": GONE}, 2
     elif other is None and current_model(ws)["model"] == alias:
         other, code = {"status": "say", "say": f"I'm already using {name_of(alias)}. Nothing changed."}, 0
@@ -681,7 +790,7 @@ def cmd_turn(ws: Path, args, *, call=subprocess.call) -> int:
     the newest, so its switch is not run either."""
     from file_lock import locked_file
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    with locked_file(ws.joinpath(*TURN_LOCK)):
+    with locked_file(_at(ws, TURN_LOCK)):
         rows = outcomes(ws)
         at = next((i for i, r in enumerate(rows) if r["attempt"] == args.attempt), None)
         if at is None:
@@ -708,6 +817,7 @@ def cmd_settle(ws: Path, args, *, core=None, execute=None, now=time.time, sleep=
 def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=time.sleep) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--workspace", default=None)
+    p.add_argument("--worker", default=None, help="a pool worker's own card (default: the worker whose DM the room is)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("post")
     where = s.add_mutually_exclusive_group(required=True)
@@ -728,6 +838,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=ti
     u.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("status")
     args = p.parse_args(argv)
+    global WORKER
+    WORKER = (args.worker or "").strip()
+    if WORKER and not _WORKER_ID.match(WORKER):
+        return _emit({"status": "refused", "why": "that is not a worker id"}, 2)
     if args.workspace:
         ws = Path(args.workspace)
     else:

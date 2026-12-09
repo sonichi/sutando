@@ -12,14 +12,22 @@ Per account: each write is keyed by the writing session's login (`claude_account
 top level is the core's account only, so readers see the core's numbers; every account's
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
-A session still on its launch account after its folder signs in to another files under the launch account.
+A session still on its launch account after its folder signs in to another files under the launch account;
+one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
+
+Usage report: `record_usage_report` files the plan rows of Claude Code's `/usage` report (SDKUsageReport,
+an experimental type), fetched by a fresh CLI on the session's folder, under that folder's sign-in, as the
+entry's `usage_report` block, which a status line write carries across; never while the session runs on
+another account than its folder. Unknown row kinds are ignored; a report with no row list writes nothing.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -100,6 +108,62 @@ def _carry(prev: dict, state: dict) -> None:
     if isinstance(prev.get("credential_state"), str):
         for k in ("credential_state", "credential_state_detail", "credential_state_at"):
             state[k] = prev.get(k)
+    if isinstance(prev.get(USAGE_REPORT), dict):
+        state[USAGE_REPORT] = prev[USAGE_REPORT]
+
+
+USAGE_REPORT = "usage_report"
+MAX_SCOPED_LANES = 4
+
+
+def _row_window(row: dict) -> Optional[dict]:
+    """The row's window; a percent over 100 is a limit reached (100), a negative or non-finite one no window."""
+    used = _number(row.get("percent"))
+    if used is None or not math.isfinite(used) or used < 0:
+        return None
+    reset = _parse_iso(row.get("resets_at"))
+    return {"used_pct": round(min(used, 100.0), 1), "resets_at": iso(reset) if reset is not None else None}
+
+
+def lanes_from_usage_report(report: Any) -> Optional[dict]:
+    """{"weekly_scoped": [{model, used_pct, resets_at}], "weekly_all"?, "session"?} from a usage
+    report's `rate_limits.limits`; None when no row is usable. Unknown kinds and malformed rows are skipped."""
+    limits = report.get("rate_limits") if isinstance(report, dict) else None
+    rows = limits.get("limits") if isinstance(limits, dict) else None
+    if not isinstance(rows, list):
+        return None
+    out: dict = {"weekly_scoped": []}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("kind"), str):
+            continue
+        win = _row_window(row)
+        if win is None:
+            continue
+        kind = row["kind"]
+        if kind == "weekly_scoped":
+            scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+            model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+            name = model.get("display_name")
+            name = " ".join(re.sub(r"[^A-Za-z0-9 .\-]", "", name).split())[:40] if isinstance(name, str) else ""
+            if name and len(out["weekly_scoped"]) < MAX_SCOPED_LANES:
+                out["weekly_scoped"].append({"model": name, **win})
+        elif kind in ("weekly_all", "session") and kind not in out:
+            out[kind] = win
+    return out if out["weekly_scoped"] or len(out) > 1 else None
+
+
+def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_after_s: float) -> Optional[dict]:
+    """The entry with its `usage_report` block replaced by `lanes`, read at `observed_at`; None (no
+    write) when the entry already holds a later report. Every other field is left as it is."""
+    prev = prev if isinstance(prev, dict) else {}
+    held = prev.get(USAGE_REPORT) if isinstance(prev.get(USAGE_REPORT), dict) else {}
+    before = _parse_iso(held.get("read_at"))
+    if before is not None and observed_at < before:
+        return None
+    state = {**prev, USAGE_REPORT: {**lanes, "read_at": iso(observed_at),
+                                    "stale_after_s": int(stale_after_s)}}
+    state.setdefault("source", SOURCE)
+    return state
 
 
 def _model(status: Any) -> str:
@@ -329,39 +393,61 @@ def route(prev: Any, key: str, is_core: bool, build, bound: bool = True,
     return out
 
 
-def _who(workspace, config_dir: Optional[str], core_dir: Optional[str]) -> tuple:
+def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: Optional[tuple]) -> tuple:
     """(key, is the core's account, is an identified account, its readable identity) for the
-    writing session."""
+    writing session, whose folder's account `change` (_account_change) was read once."""
     from claude_account import account_key, core_config_dir, identity_for, is_identified, same_login
     config_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
     core_dir = core_dir if core_dir is not None else core_config_dir()
     key = account_key(config_dir)
-    launched = _launch_account(workspace, key)
+    launched = change[0] if change and change[1] == key else None
     if launched:  # still on its launch account: never the folder's new sign-in, nor its name
         key, bound, identity = launched, True, None
     else:
         bound = is_identified(key)
         identity = identity_for(config_dir, key) if bound else None
-    running = _core_running(workspace)  # the core keeps its launch account until it restarts
+    running = _core_running(workspace)  # its launch account, until it restarts or moves in place
     is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
     return key, is_core, bound, identity
 
 
-def _launch_account(workspace, key: str) -> Optional[str]:
-    """The account this session was launched on, when its folder (`key`) has signed in to another
-    since; else None, unread included. Digests only."""
+def _account_change(workspace) -> Optional[tuple]:
+    """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
+    than the one the session is known to use; else None, unread included. Digests only."""
     try:
         from core_limit_hold import session_account_change
-        change = session_account_change(Path(workspace))
+        return session_account_change(Path(workspace))
     except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
         return None
-    return change[0] if change and change[1] == key else None
+
+
+def _between_accounts(change: Optional[tuple]) -> bool:
+    """Whether this session takes its folder's new sign-in from its next request and no reading has
+    proved it there yet: what it reports cannot be filed under either account for certain."""
+    from core_limit_hold import HELD
+    return bool(change) and change[2] != HELD
+
+
+def _of_account_left(workspace, status: Any, now: Optional[float]) -> bool:
+    try:
+        from core_limit_hold import reading_of_account_left
+        return reading_of_account_left(Path(workspace), status, now=now)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _just_moved(workspace, now: float) -> bool:
+    try:
+        from core_limit_hold import just_moved
+        return just_moved(Path(workspace), now=now)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _core_running(workspace) -> Optional[str]:
     try:
-        from core_limit_hold import running_account
-        return running_account(Path(workspace))
+        from core_limit_hold import account_in_use
+        return account_in_use(Path(workspace))
     except Exception:  # noqa: BLE001
         return None
 
@@ -370,19 +456,50 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
     """Record one status line observation under the session's account; True when written.
     `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's."""
-    if windows_from_statusline(status) is None:
+    change = _account_change(workspace)
+    if windows_from_statusline(status) is None or _between_accounts(change):
+        return False
+    if _of_account_left(workspace, status, now):  # a late answer to a request sent before the move
         return False
     seen = observed_at(status, now)
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
         prev, key, is_core,
         lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
 
 
+def session_off_its_folder(workspace) -> bool:
+    """Whether this session makes its requests on another account than its folder's sign-in (held,
+    pending or likely): a fresh CLI on that folder then reports an account the session is not on."""
+    return _account_change(workspace) is not None
+
+
+def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optional[float] = None,
+                        config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                        probed: Optional[str] = None) -> bool:
+    """Record one usage report, which a fresh CLI on `config_dir` fetched, under that folder's sign-in;
+    True when written. Nothing is written for a report with no row list, while the session is on
+    another account than its folder, or when the folder's sign-in is no longer `probed` (its account key)."""
+    lanes = lanes_from_usage_report(report)
+    if lanes is None or session_off_its_folder(workspace):
+        return False
+    at = time.time() if now is None else now
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, None)
+    if not bound or (probed is not None and key != probed):  # the key it is filed under is the one probed
+        return False
+    return _update(workspace, lambda prev: route(
+        prev, key, is_core, lambda e: record_from_usage_report(e, lanes, at, stale_after_s),
+        bound, identity), LOCK_WAIT_S)
+
+
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written."""
+    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
+    while the session is between accounts, nor just after its move: the request may be the old account's."""
     at = time.time() if now is None else now
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir)
+    change = _account_change(workspace)
+    if _between_accounts(change) or _just_moved(workspace, at):
+        return False
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)

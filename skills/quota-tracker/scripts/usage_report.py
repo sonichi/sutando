@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Claude Code's `/usage` plan rows into the quota record, per account, at a bounded cadence.
+
+`/usage` sent as a prompt to `claude -p --output-format stream-json` is answered locally, with no model
+turn, by an assistant message carrying `usage_report` (SDKUsageReport, experimental). Its rows include
+model-scoped weekly limits the status line does not report. src/quota_record.py files them.
+
+The status line recorder calls `maybe_spawn`: a cheap due check, then a detached fetch, so a render or
+a turn never waits. The fetch runs from an empty temporary folder with a minimal environment and the
+session's own CLAUDE_CONFIG_DIR, takes the account's lock, and backs off on failure. A session running on
+another account than its folder's sign-in fetches nothing: the report would be the folder's account.
+
+Config (skills/MANIFEST.md precedence, CLI > env > host .env > manifest `config`):
+- QUOTA_USAGE_REPORT_ENABLED: fetch the report (default on).
+- QUOTA_USAGE_REPORT_INTERVAL_S: seconds between fetches per account (default 600, never below 300).
+
+    usage_report.py --config-dir DIR [--workspace WS] [--claude PATH] [--force]   one fetch now, if due
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+SKILL_DIR = Path(__file__).resolve().parents[1]
+REPO = SKILL_DIR.parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+MANIFEST = SKILL_DIR / "manifest.json"
+DEFAULT_INTERVAL_S = 600
+MIN_INTERVAL_S = 300
+MAX_BACKOFF_S = 7200
+FETCH_TIMEOUT_S = 60
+STALE_FACTOR = 3
+STATE_DIR = "quota-usage-report"
+ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR")
+
+
+def enabled(environ=None) -> bool:
+    import skill_config
+    return skill_config.enabled("QUOTA_USAGE_REPORT_ENABLED", MANIFEST, environ=environ)
+
+
+def interval(environ=None) -> int:
+    import skill_config
+    try:
+        value = int(float(skill_config.config_value("QUOTA_USAGE_REPORT_INTERVAL_S", MANIFEST, environ=environ)))
+    except (TypeError, ValueError):
+        value = DEFAULT_INTERVAL_S
+    return max(MIN_INTERVAL_S, value)
+
+
+def _state_path(workspace: Path, key: str) -> Path:
+    from workspace_default import status_path
+    return status_path(STATE_DIR, Path(workspace)) / f"{key}.json"
+
+
+def _read_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, path)
+
+
+def due(state: dict, now: float) -> bool:
+    nxt = state.get("next_at")
+    return not isinstance(nxt, (int, float)) or isinstance(nxt, bool) or now >= nxt
+
+
+def backoff(every: int, failures: int) -> int:
+    return min(MAX_BACKOFF_S, every * 2 ** max(0, failures - 1))
+
+
+def claude_binary(environ=None) -> Optional[str]:
+    """The binary of the session running this status line, else `claude` on its PATH."""
+    env = os.environ if environ is None else environ
+    own = env.get("CLAUDE_CODE_EXECPATH") or ""
+    if own and os.path.isfile(own) and os.access(own, os.X_OK):
+        return own
+    return shutil.which("claude", path=env.get("PATH"))
+
+
+def parse_stream(text: str) -> Optional[dict]:
+    """The `usage_report` of the first assistant message carrying one in stream-json output, else None."""
+    for line in text.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, dict) and msg.get("type") == "assistant" and isinstance(msg.get("usage_report"), dict):
+            return msg["usage_report"]
+    return None
+
+
+def fetch(binary: str, config_dir: str, timeout: float = FETCH_TIMEOUT_S) -> Optional[dict]:
+    """One `/usage` request: no tools, no turns, no saved session, no setting source but the empty
+    folder's own, so no user hook or MCP server runs. None on any failure."""
+    env = {k: os.environ[k] for k in ENV_KEEP if os.environ.get(k)}
+    env["CLAUDE_CONFIG_DIR"] = config_dir
+    with tempfile.TemporaryDirectory(prefix="sutando-usage-") as cwd:
+        try:
+            out = subprocess.run(
+                [binary, "-p", "/usage", "--output-format", "stream-json", "--verbose",
+                 "--max-turns", "1", "--tools", "", "--no-session-persistence",
+                 "--strict-mcp-config", "--setting-sources", "project"],
+                cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return parse_stream(out.stdout.decode("utf-8", "replace")) if out.returncode == 0 else None
+
+
+def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optional[float] = None,
+             force: bool = False, fetcher: Callable[..., Optional[dict]] = fetch, environ=None) -> str:
+    """Fetch and record once for the account of `config_dir`, if due. Returns what happened:
+    `disabled`, `busy`, `not_due`, `off_folder`, `recorded`, `unchanged` or `failed`."""
+    from claude_account import account_key
+    from file_lock import try_lock_fd, unlock_fd
+    import quota_record
+    if not enabled(environ):
+        return "disabled"
+    at = time.time() if now is None else now
+    every = interval(environ)
+    probed = account_key(config_dir)
+    path = _state_path(workspace, probed)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.with_name(path.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if not try_lock_fd(fd):
+            return "busy"
+        try:
+            state = _read_state(path)
+            if not force and not due(state, at):
+                return "not_due"
+            failures = int(state.get("failures") or 0)
+            if quota_record.session_off_its_folder(workspace):
+                _write_state(path, {**state, "next_at": at + every})
+                return "off_folder"
+            _write_state(path, {**state, "next_at": at + FETCH_TIMEOUT_S})  # in flight: renders spawn no more
+            report = fetcher(binary, config_dir) if binary else None
+            if quota_record.lanes_from_usage_report(report) is None:
+                failures += 1
+                _write_state(path, {"next_at": at + backoff(every, failures), "failures": failures})
+                return "failed"
+            wrote = quota_record.record_usage_report(workspace, report, every * STALE_FACTOR, now=at,
+                                                     config_dir=config_dir, probed=probed)
+            _write_state(path, {"next_at": at + every, "failures": 0})
+            return "recorded" if wrote else "unchanged"
+        finally:
+            unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def maybe_spawn(workspace: Path, config_dir: Optional[str], now: Optional[float] = None,
+                environ=None, spawn: Callable[[list], Any] = None) -> bool:
+    """Start a detached fetch for this session's account when one is due; never waits on it."""
+    from claude_account import account_key
+    import quota_record
+    if not config_dir or not enabled(environ) or quota_record.session_off_its_folder(workspace):
+        return False
+    at = time.time() if now is None else now
+    if not due(_read_state(_state_path(workspace, account_key(config_dir))), at):
+        return False
+    binary = claude_binary(environ)
+    if not binary:
+        return False
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--config-dir", config_dir, "--claude", binary,
+           "--workspace", str(workspace)]
+    (spawn or _spawn)(cmd)
+    return True
+
+
+def _spawn(cmd: list) -> None:
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config-dir", required=True)
+    ap.add_argument("--claude")
+    ap.add_argument("--workspace")
+    ap.add_argument("--force", action="store_true")
+    a = ap.parse_args(argv)
+    import statusline_config as cfg
+    ws = Path(a.workspace) if a.workspace else cfg.workspace()
+    print(run_once(ws, a.config_dir, a.claude or claude_binary(), force=a.force))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

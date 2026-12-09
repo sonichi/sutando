@@ -193,10 +193,28 @@ task's room; a task file that does not bind is refused. A post with no task is t
 identity serves is refused, never sent with the shared token. The seat's
 `s-space` MCP tools mint as the worker's agent too: the launcher exports `AG2_MCP_WORKER_CREDENTIAL`, the
 argv of `scripts/connections.py worker-mcp-credential`, which hands the desktop's MCP proxy the worker's vault
-token in memory, or tells it `acts_as: core` for a worker with no enabled identity; with no resolver the proxy
-refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
+token in memory. A worker with no serving identity of its own (none, disabled, parked, or a missing or unreadable record) is
+refused, so its seat has no s.space session. `WORKER_POOL_ACT_AS_CORE=1` (manifest, default `0`) covers only a pool
+without per-worker identities: a worker with no identity row at all, in a connections record that exists and parses,
+acts through the core's agent, as before workers had identities; a disabled or parked identity and a missing or
+unreadable record stay refused. The same rule holds for the seat's room clients (room_ops, task-progress,
+ask-owner's question row, and every other caller of `connections.room_credential`) and for its proactive notes: a
+worker with no serving identity of its own is refused with the same reason rather than sent as the core, except
+that a core task the worker holds is still answered as that core agent; the launchers carry the switch into the seat
+as `SUTANDO_WORKER_ACT_AS_CORE`. Such a refusal shows only in that worker's task result, so a worker whose only
+channel was its proactive notes goes quiet. Before updating a host's checkout, and whenever an identity is
+disabled or parked, read the `pool-worker-identity` row of `python3 src/health-check.py --json`: it lists each
+pool worker with no serving identity of its own that the switch does not cover, with its reason (`no_identity`,
+`disabled`, `record_missing`, `record_unreadable`) and the fix (give it its own agent; for `no_identity` only, the
+switch plus a reseat). It reads the host's current switch, so it says what each seat gets from its next launch; a
+running seat keeps the value it was launched with until it is reseated. The
+proxy re-runs the resolver at most every 30 s, so a record or checkout change reaches a running seat within 30 s
+with no reseat, while the switch takes effect only after a reseat. With no resolver the proxy refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`
-naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat.
+naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat. A Claude seat with no desktop proxy gets an `ag2-space` server of its own only when the
+manifest's `WORKER_POOL_OWN_MCP_WORKERS` lists the worker (off by default): a 0600 `--mcp-config` file whose
+headers helper mints as the worker's own agent at each connect, and none for a worker with no identity of its
+own (`docs/connections.md`, "In a pool worker's session").
 
 ```bash
 python3 skills/worker-pool/scripts/pool_identity.py add <worker> --repo . --logs-dir "$(bash scripts/sutando-config.sh workspace)/logs"

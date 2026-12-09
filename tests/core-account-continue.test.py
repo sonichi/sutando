@@ -207,7 +207,10 @@ class CoreContinue(unittest.TestCase):
                 self.tick(BANNER)
                 self.outcome = None
                 self.tick(BANNER)
-                self.tick(BANNER)
+                self.assertEqual(self.unconfirmed_notes(), [], "not told while the core may still resume")
+                with mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+                    self.tick(BANNER)
+                    self.tick(BANNER)
                 self.assertEqual(len(self.calls), 1, "an outcome nobody confirmed is not replayed")
                 self.assertEqual(self.claim()["state"], "unknown")
                 notes = list((self.ws / "results").glob("proactive-core-account-continue-*.txt"))
@@ -220,7 +223,104 @@ class CoreContinue(unittest.TestCase):
     def unconfirmed_notes(self):
         return list((self.ws / "results").glob("proactive-core-account-continue-*.txt"))
 
+    def long_after(self):
+        """The wait for the core to show a turn is over, from here on."""
+        wait = mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0)
+        wait.start()
+        self.addCleanup(wait.stop)
+
+    def test_an_unconfirmed_continue_the_core_resumed_from_is_never_told(self):
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        self.assertEqual(self.claim()["state"], "unknown")
+        self.outcome = None
+        self.tick(WORKING)
+        self.assertEqual(self.claim()["state"], "sent", "a running turn is the confirmation")
+        self.long_after()
+        self.tick(BANNER)
+        self.tick(IDLE)
+        self.assertEqual(self.unconfirmed_notes(), [], "a switch that worked says nothing more")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_second_switch_closes_the_firsts_unconfirmed_continue_without_a_word(self):
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        first = self.claim()["key"]
+        self.outcome = None
+        self.sign_in("C")                       # switched again; the pane asks for no new continue
+        self.tick(IDLE)
+        self.assertEqual((self.claim()["key"], self.claim()["state"]), (first, "superseded"))
+        self.long_after()
+        for pane in (IDLE, IDLE, WORKING):
+            self.tick(pane)
+        self.assertEqual(self.unconfirmed_notes(), [], "the first switch's continue is never reported late")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_switch_arriving_while_the_notice_is_decided_waits_until_it_is_staged(self):
+        import threading
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        self.outcome = None
+        order, real, seen = [], clh._current_switch, []
+
+        def then_a_switch_arrives(ws, key):
+            ok = real(ws, key)
+            self.sign_in("C")
+            racer = threading.Thread(target=lambda: (clh.observe_session_switch(self.ws, None),
+                                                     order.append("switch recorded")))
+            racer.start()
+            racer.join(0.5)
+            seen.append((racer, racer.is_alive()))
+            return ok
+        with mock.patch.object(clh, "_current_switch", then_a_switch_arrives), \
+                mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0), \
+                mock.patch.object(clh, "_tell_owner", side_effect=lambda *a: order.append("notice staged")):
+            self.assertEqual(clh.confirm_account_continue(self.ws, False), "told")
+        racer, waited = seen[0]
+        racer.join(10)
+        self.assertTrue(waited, "the newer switch could not be recorded while the notice was being decided")
+        self.assertEqual(order, ["notice staged", "switch recorded"])
+        with mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+            self.assertIsNone(clh.confirm_account_continue(self.ws, False), "and it is not told again")
+
+    def test_two_switches_inside_the_wait_give_one_notice_and_only_for_an_unconfirmed_second(self):
+        for second, notes in ((9, 1), (0, 0)):
+            with self.subTest(second=second):
+                self.setUp()
+                self.sign_in("B")
+                self.outcome = 9
+                self.tick(BANNER)
+                self.sign_in("C")
+                self.outcome = second or None
+                self.tick(BANNER)               # the second switch's own continue
+                self.outcome = None
+                with mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+                    self.tick(BANNER)
+                    self.tick(BANNER)
+                self.assertEqual(len(self.unconfirmed_notes()), notes)
+                self.assertEqual(len(self.calls), 2)
+                self.assertTrue(self.claim()["key"].endswith(":2"), "the record on file is the second switch's")
+
+    def test_an_unconfirmed_continue_is_told_only_after_the_wait_and_only_while_no_turn_ran(self):
+        self.sign_in("B")
+        self.outcome = 9
+        self.tick(BANNER)
+        self.outcome = None
+        for pane in (BANNER, IDLE, LOGIN_STOPPED):
+            self.tick(pane)
+        self.assertEqual(self.unconfirmed_notes(), [])
+        self.long_after()
+        self.tick(IDLE)
+        self.assertEqual(len(self.unconfirmed_notes()), 1)
+        self.tick(WORKING)
+        self.tick(BANNER)
+        self.assertEqual(len(self.unconfirmed_notes()), 1)
+
     def test_the_unconfirmed_notice_is_sent_once_per_switch_across_ticks_and_a_monitor_restart(self):
+        self.long_after()
         self.sign_in("B")
         self.outcome = 1
         self.tick(BANNER)
@@ -308,8 +408,10 @@ class CoreContinue(unittest.TestCase):
         self.sign_in("B")
         key = clh.claim_account_continue(self.ws, stopped_line=True)
         told = []
-        with mock.patch.object(clh, "_tell_owner", side_effect=lambda *a: told.append(a)):
-            self._race(lambda: clh.settle_account_continue(self.ws, key, "unknown"))
+        clh.settle_account_continue(self.ws, key, "unknown")
+        with mock.patch.object(clh, "_tell_owner", side_effect=lambda *a: told.append(a)), \
+                mock.patch.object(clh, "CONTINUE_CONFIRM_S", 0.0):
+            self._race(lambda: clh.confirm_account_continue(self.ws, False))
         self.assertEqual(len(told), 1, "one notice per switch")
 
     def test_a_sender_that_could_not_run_is_tried_again(self):

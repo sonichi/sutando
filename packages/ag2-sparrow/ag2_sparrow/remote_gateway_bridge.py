@@ -86,6 +86,7 @@ import sys
 import tempfile
 import select
 import threading
+import datetime
 import time
 import urllib.error
 import urllib.parse
@@ -369,6 +370,7 @@ from .send_allowlist import is_path_sendable
 from .workspace_lock import acquire as _ws_acquire, heartbeat as _ws_heartbeat, release as _ws_release
 from .workspace_lock import DEFAULT_STALE_SECONDS as _WS_STALE_SECONDS
 from .workspace_lock import retain as _ws_retain
+from . import workspace_lock
 from . import identity_lock
 from .workspace_lock import _host_label as _stable_host_label
 from .workspace_lock import proc_start as _ws_proc_start
@@ -511,6 +513,8 @@ _RELAY_ASK_PREFIX = "ask-"
 GATEWAY_STATUS_FILE = _STATE / f"gateway-status{_INST_SUFFIX}.json"
 # When the last stuck-poll recovery exit ran; survives the relaunch it causes.
 STUCK_POLL_RECOVERY_FILE = _STATE / f"gateway-stuck-poll{_INST_SUFFIX}.json"
+# The last hook pass's outcome; kept apart so a pass that holds no lock never writes the bridge's status.
+HOOK_PASS_STATUS_FILE = _STATE / f"gateway-hook-pass{_INST_SUFFIX}.json"
 # The heartbeat reply's pointers to the served setup; read by adapters, never by Sparrow.
 SETUP_HINT_FILE = _STATE / f"setup-hint{_INST_SUFFIX}.json"
 SETUP_HINT_FIELDS = ("setup_revision", "min_version", "target_version")
@@ -1594,14 +1598,14 @@ def _control_result_path(task_id: str) -> Path:
     return _WITHHELD_CONTROL_DIR / f"{safe}.json"
 
 
-def _queue_review_control_result(task: dict, body: str = "[no-send]") -> None:
+def _queue_review_control_result(task: dict, body: str = "[no-send]", extra: "dict | None" = None) -> None:
     task_id = str(task.get("id") or "")
     if not task_id:
         return
     path = _control_result_path(task_id)
     try:
         if not path.is_file():
-            _atomic_private_json(path, {"id": task_id, "body": body})
+            _atomic_private_json(path, {**(extra or {}), "id": task_id, "body": body})
     except Exception as exc:  # noqa: BLE001 — the reply is redelivered and answered then
         _log(f"review control result {task_id} not saved: {diagnostics.describe(exc)}")
 
@@ -1614,6 +1618,8 @@ def _retry_review_control_results() -> None:
     for path in paths:
         record = _read_private_json(path)
         if not record or not record.get("id"):
+            continue
+        if not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
             continue
         try:
             _req("POST", "/v1/results", {
@@ -2119,6 +2125,71 @@ def _owner_dm_text(task: dict) -> bool:
     return bool(stripped) and local_task_protocol.reply_action_text(text) == stripped and not stripped.startswith("[")
 
 
+# What a served task carries when it is not a person's own new message: a trigger, a click, a relay, a re-run.
+_NOT_A_NEW_MESSAGE = ("replaces_event_id", "wake", "hitl_action", "hitl_click", "card_click", "picker_command",
+                      "event_type", "agent_trigger_id", "playbook", "hook", "summon", "asked_by")
+
+
+def _task_age_s(task: dict) -> "float | None":
+    """Seconds since a served task's message was sent, by its `timestamp`; None when that cannot be read."""
+    stamp = str(task.get("timestamp") or "").strip()
+    try:
+        sent = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return time.time() - sent.timestamp() if sent.tzinfo is not None else None
+
+
+def _handle_owner_dm_command(task: dict) -> "tuple[str, str] | None":
+    """(OWNER_DM_COMMAND's answer, the id the host took the message under) for a message that is
+    then never queued; None leaves it an ordinary message. The host asks `eligible` (seconds since
+    the owner's own new plain message in the owner DM was sent, else None) only for a message it
+    has not taken before. A task's execution generation says nothing here: the first serve is
+    generation 1, and a later one of the same task is the host's to recognise by the id."""
+    if OWNER_DM_COMMAND is None or task.get("ack_first") is True:
+        return None
+    if any(task.get(key) not in (None, "", False) for key in _NOT_A_NEW_MESSAGE):
+        return None
+    if str(task.get("interaction_type") or "message") != "message" or task.get("source") == _VOICE_ASK_SOURCE:
+        return None
+    broker_tid = str(task.get("id") or "").strip()
+    if not broker_tid or not _valid_tid(broker_tid):
+        return None
+    tid = _local_tid(broker_tid)
+
+    def eligible() -> "float | None":
+        # Asked only for words the host knows, so each refusal is worth one line in the log.
+        age, why = _task_age_s(task), ""
+        if _task_pending(tid) or _task_archived(tid) or _delivered_copy_exists(tid):
+            why = "already queued or handled here"
+        elif age is None:
+            why = "no readable send time"
+        elif not _owner_dm_text(task):
+            why = "not the owner's own top-level message in the owner DM"
+        if why:
+            _log(f"owner DM command {broker_tid} left an ordinary message: {why}")
+        return None if why else age
+    try:
+        act = OWNER_DM_COMMAND(str(task.get("task") or "").strip())
+        answer = act(tid, eligible) if act is not None else None
+        return None if answer is None else ((answer or "[no-send]"), tid)
+    except Exception as exc:  # noqa: BLE001 — a broken command must never drop a message
+        _log(f"owner DM command failed for {broker_tid}: {diagnostics.describe(exc)}; delivering")
+        return None
+
+
+def _owner_dm_command_answered(message_id) -> bool:
+    """Whether a recorded control result may be sent: any but an owner DM command's always, that one
+    once the host holds it as answered. A host that cannot say keeps it for the next pass."""
+    if not isinstance(message_id, str) or not message_id or OWNER_DM_COMMAND_ANSWERED is None:
+        return True
+    try:
+        return OWNER_DM_COMMAND_ANSWERED(message_id) is True
+    except Exception as exc:  # noqa: BLE001 — the answer stays recorded and is retried
+        _log(f"owner DM command answer not marked, kept for the next pass: {diagnostics.describe(exc)}")
+        return False
+
+
 def _handle_claude_local(task: dict):
     """A click on a claude-local card (id namespaced hitl_cl_) or the owner's bare `/exit` in the owner
     DM: both go to the adapter's one accepter; the outcome closes the task [no-send]. False = not ours."""
@@ -2350,6 +2421,13 @@ PROACTIVE_ROUTE_GATE: Callable[[str, str, "str | None"], "str | None"] | None = 
 # Host-injected task -> reason or None, asked before a fresh task is queued: a reason settles it
 # as a redelivery instead. None (standalone default) queues every fresh task.
 TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = None
+# Host-injected words -> None, or act(message id, eligible) -> None (an ordinary message) or the
+# line to answer with ("" for none). None (standalone default) offers nothing.
+OWNER_DM_COMMAND: Callable[[str], "Callable | None"] | None = None
+# Host-injected message id -> whether the host now holds that its answer is recorded; asked before
+# that answer is sent, so a message served again after the send is answered with nothing.
+OWNER_DM_COMMAND_ANSWERED: Callable[[str], bool] | None = None
+_OWNER_DM_COMMAND_KEY = "owner_dm_command"
 # The Stop interrupt's switch, set by the loader from the skill's config; off, a stalled attempt
 # owes no control task, as before the interrupt existed.
 STOP_INTERRUPT = False
@@ -2358,6 +2436,32 @@ STOP_INTERRUPT = False
 INTAKE_DEFER = "\0intake-defer"
 _INTAKE_MODE: dict = {"defer": False, "deadline": None}
 _INTAKE_ROUND_WAIT_S = 6.0
+# A one-pass bridge's intake deadline (monotonic): every relay request, media download and intake
+# wait it makes ends by then. None in a long-running bridge.
+_PASS: dict = {"deadline": None, "media_deadline": None, "outbound_deadline": None}
+
+
+def _outbound_spent() -> bool:
+    """A one-pass bridge past its outbound deadline starts no new send; what is left waits in the
+    outbox for the next pass. A send already started is never cut (a cut send spends an attempt)."""
+    end = _PASS["outbound_deadline"]
+    return end is not None and time.monotonic() >= end
+
+
+def _pass_bound(deadline: "float | None") -> "float | None":
+    end = _PASS["deadline"]
+    return deadline if end is None else end if deadline is None else min(deadline, end)
+
+
+def _pass_timeout(timeout: float, key: str = "deadline") -> float:
+    """`timeout`, cut to what is left of a one-pass bridge's intake; TimeoutError once none is."""
+    end = _PASS[key]
+    if end is None:
+        return timeout
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the pass's intake deadline has passed")
+    return min(timeout, left)
 
 
 class _IntakeDeferred(Exception):
@@ -2581,6 +2685,38 @@ def wake_outbound() -> None:
     _OUTBOUND_WAKE.set()
 
 
+def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> None:
+    """One outbound pass: results, proactive, HITL projection, pending acks; each isolated."""
+    # tuple(): kept distinct from the drain's test anchor — redundant once
+    # the anchor is line-bounded, load-bearing until then.
+    for tid in tuple(inflight):
+        rfile = RESULTS_DIR / f"{tid}.txt"
+        if tid not in first_seen and rfile.exists():
+            first_seen[tid] = time.monotonic()
+    try:
+        _post_ready_results(inflight)
+    except Exception as e:  # noqa: BLE001 — failure isolation per cycle
+        _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
+    try:
+        if not _outbound_spent():
+            _post_proactive()
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: proactive drain error (isolated): {diagnostics.describe(e)}")
+    try:
+        if not _outbound_spent():
+            _project_hitl(log=_log)
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: hitl projection error (isolated): {diagnostics.describe(e)}")
+    try:
+        if not _outbound_spent():
+            _retry_pending_acks(inflight)
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
+    for tid in [t for t in first_seen if t not in inflight]:
+        ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
+        _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
+
+
 def _outbound_worker(inflight: "set[str]") -> None:
     first_seen: "dict[str, float]" = {}
     while not _OUTBOUND_STOP.is_set():
@@ -2588,31 +2724,7 @@ def _outbound_worker(inflight: "set[str]") -> None:
         _OUTBOUND_WAKE.clear()
         if _OUTBOUND_STOP.is_set():
             break                        # graceful: stop taking new items
-        # tuple(): kept distinct from the drain's test anchor — redundant once
-        # the anchor is line-bounded, load-bearing until then.
-        for tid in tuple(inflight):
-            rfile = RESULTS_DIR / f"{tid}.txt"
-            if tid not in first_seen and rfile.exists():
-                first_seen[tid] = time.monotonic()
-        try:
-            _post_ready_results(inflight)
-        except Exception as e:  # noqa: BLE001 — failure isolation per cycle
-            _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
-        try:
-            _post_proactive()
-        except Exception as e:  # noqa: BLE001
-            _log(f"outbound worker: proactive drain error (isolated): {diagnostics.describe(e)}")
-        try:
-            _project_hitl(log=_log)
-        except Exception as e:  # noqa: BLE001
-            _log(f"outbound worker: hitl projection error (isolated): {diagnostics.describe(e)}")
-        try:
-            _retry_pending_acks(inflight)
-        except Exception as e:  # noqa: BLE001
-            _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
-        for tid in [t for t in first_seen if t not in inflight]:
-            ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
-            _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
+        _outbound_cycle(inflight, first_seen)
 
 
 def _start_outbound_worker(inflight: "set[str]") -> threading.Thread:
@@ -3361,11 +3473,12 @@ def _gateway_call():
 _RESP_META = threading.local()
 
 
-def _read_by(resp, deadline: float) -> bytes:
+def _read_by(resp, deadline: float, limit: "int | None" = None) -> bytes:
     """The body, read in chunks against a wall-clock deadline: urllib's timeout bounds each
-    socket operation, so a body that drips in could otherwise run on past it."""
-    chunks = []
-    while True:
+    socket operation, so a body that drips in could otherwise run on past it. With `limit`, it
+    returns once that many bytes are in (a caller's size cap reads cap + 1)."""
+    chunks, size = [], 0
+    while limit is None or size < limit:
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("response body still arriving at its deadline")
@@ -3385,6 +3498,8 @@ def _read_by(resp, deadline: float) -> bytes:
                 raise http.client.IncompleteRead(b"".join(chunks), resp.length)
             return b"".join(chunks)
         chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 def _req(method: str, path: str, payload: dict | None = None, timeout: int = _REQ_TIMEOUT_S,
@@ -3393,6 +3508,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
     `deadline` (time.monotonic()), the whole request must finish by then. `operation_id` is a
     claimed effect's idempotency key, the same on every retry of it."""
     task_attempts.assert_unlocked(f"{method} {path}")
+    deadline = _pass_bound(deadline)
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
@@ -3416,36 +3532,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         # Every phase shares the deadline: each step gets the budget left, and a timer shuts
         # every socket made (the wrapped TLS one included) to end a blocked read.
         socks: "list[socket.socket]" = []
-
-        def recorded(base):
-            class Recorded(base):
-                def __init__(self, *a, **k):
-                    super().__init__(*a, **k)
-                    self._create_connection = lambda addr, tmo=None, src=None: _connect_by(
-                        addr, deadline, tmo, src, socks)
-
-                def connect(self):
-                    http.client.HTTPConnection.connect(self)
-                    ctx = getattr(self, "_context", None)
-                    if ctx is None:
-                        return
-                    # The wrapped socket replaces the raw one, so it is recorded for the timer and
-                    # its handshake, which the timer must be able to cut, runs after that.
-                    wrapped = ctx.wrap_socket(self.sock, do_handshake_on_connect=False,
-                                              server_hostname=self._tunnel_host or self.host)
-                    self.sock = wrapped
-                    socks.append(wrapped)
-                    wrapped.settimeout(_left(deadline, timeout))
-                    wrapped.do_handshake()
-            return Recorded
-
-        class Http(urllib.request.HTTPHandler):
-            def http_open(self, r):
-                return self.do_open(recorded(http.client.HTTPConnection), r)
-
-        class Https(urllib.request.HTTPSHandler):
-            def https_open(self, r):
-                return self.do_open(recorded(http.client.HTTPSConnection), r, context=self._context)
+        Http, Https = _deadline_handlers(deadline, timeout, socks, http.client.HTTPConnection,
+                                         http.client.HTTPSConnection)
         cut = threading.Timer(max(0.0, deadline - time.monotonic()), _shut_sockets, (socks,))
         cut.daemon = True
         cut.start()
@@ -3469,6 +3557,42 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             raise
         finally:
             cut.cancel()
+
+
+def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
+    """urllib handlers whose connections share `deadline`: each step gets the time left, and every
+    socket made (the wrapped TLS one included) is recorded in `socks` for a timer to shut. The
+    caller passes the connection classes from inside its gateway_call."""
+    def recorded(base):
+        class Recorded(base):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self._create_connection = lambda addr, tmo=None, src=None: _connect_by(
+                    addr, deadline, tmo, src, socks)
+
+            def connect(self):
+                plain.connect(self)
+                ctx = getattr(self, "_context", None)
+                if ctx is None:
+                    return
+                # The wrapped socket replaces the raw one, so it is recorded for the timer and
+                # its handshake, which the timer must be able to cut, runs after that.
+                wrapped = ctx.wrap_socket(self.sock, do_handshake_on_connect=False,
+                                          server_hostname=self._tunnel_host or self.host)
+                self.sock = wrapped
+                socks.append(wrapped)
+                wrapped.settimeout(_left(deadline, timeout))
+                wrapped.do_handshake()
+        return Recorded
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, r):
+            return self.do_open(recorded(plain), r)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, r):
+            return self.do_open(recorded(tls), r, context=self._context)
+    return Http, Https
 
 
 def _shut_sockets(socks) -> None:
@@ -3643,7 +3767,7 @@ def _recover_auth(code: int) -> bool:
                     + (f" {refused['error']})" if refused["error"] else ")"))
         else:
             wait = "waiting for re-connect"
-        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — {wait}")
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {code} — {wait}")
         time.sleep(AUTH_RECHECK_INTERVAL)
         if not _heartbeat_singleton():
             sys.exit("FATAL: lost poller singleton while waiting for token rotation")
@@ -3742,7 +3866,7 @@ def _wait_after_deletion(code: int) -> bool:
                 return True
             if check == "refused" and code == 401:
                 deleted["retired"] = _retire_deleted_binding(agent_id)
-        _emit_gateway_status(False, error=f"auth rejected HTTP {code} — agent deleted by its owner")
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {code} — agent deleted by its owner")
         time.sleep(AUTH_RECHECK_INTERVAL)
         if not _heartbeat_singleton():
             sys.exit("FATAL: lost poller singleton while waiting after the agent's deletion")
@@ -3910,9 +4034,28 @@ def _connection_dropped(e: BaseException) -> bool:
     return isinstance(reason, (ConnectionResetError, http.client.IncompleteRead))
 
 
-def _post_task_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
-                   dropped: "list | None" = None, deadline: "float | None" = None,
-                   retry_inline: bool = True) -> bool:
+# Tasks whose ack a thread is posting now: the poll's round and the outbound worker's
+# pending-ack retry both post acks, and one never posts a task the other holds.
+_ACKS_POSTING: "set[str]" = set()
+_ACKS_POSTING_LOCK = threading.Lock()
+
+
+def _post_task_ack(tid: str, *args, **kwargs) -> bool:
+    """`_post_one_ack`, unless another thread is posting this task's ack right now (False)."""
+    with _ACKS_POSTING_LOCK:
+        if tid in _ACKS_POSTING:
+            return False
+        _ACKS_POSTING.add(tid)
+    try:
+        return _post_one_ack(tid, *args, **kwargs)
+    finally:
+        with _ACKS_POSTING_LOCK:
+            _ACKS_POSTING.discard(tid)
+
+
+def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
+                  dropped: "list | None" = None, deadline: "float | None" = None,
+                  retry_inline: bool = True) -> bool:
     """Tell the gateway a task made it safely into the local queue. `durable`
     says the task file, its media sidecar and the in-flight set are all fsync'd,
     which is the only thing that lets the relay call the task accepted.
@@ -4663,8 +4806,8 @@ def _with_recovery(health: "dict | None") -> "dict | None":
     return {**(health or {"alive": None, "motion": "unknown"}), "recovery": rec}
 
 
-# The core's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
-# adapter's injected reader; a standalone sparrow and a pool worker's lane send none.
+# The agent's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
+# adapter's injected reader; a standalone sparrow sends none.
 _RUNTIME_PROFILE_READER = globals().get("_SUTANDO_RUNTIME_PROFILE_READER")
 RUNTIME_PROFILE_CAPABILITY = "runtime_profile.v1"
 RUNTIME_PROFILE_MAX_BYTES = 8192
@@ -6188,6 +6331,8 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             "proc_start": _own_proc_start(),
             "written_at": written_at,
             "last_ok_ts": last_ok,
+            # Read by an adapter's health: a refused token is told from a lost connection by this.
+            "auth_rejected": bool(error) and str(error).startswith(AUTH_REJECTED),
             "backoff_s": int(backoff_s),
             "error": _one_line(gateway_credentials.redact_text(error, URL)) if error else None,
             "gateway": _redact_url(URL),
@@ -6363,14 +6508,61 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *a, **kw):  # noqa: D401
                 return None
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as resp:
-            status = getattr(resp, "status", 200)
-            if 300 <= status < 400:
-                raise ValueError(f"authenticated media fetch got a redirect ({status})")
-            data = resp.read(cap + 1)
+        timeout = _pass_timeout(30, "media_deadline")  # leaves the task's ack its share of the intake
+        end = _PASS["media_deadline"]
+        if end is None:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if 300 <= status < 400:
+                    raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                data = resp.read(cap + 1)
+        else:
+            data = _download_by(req, _NoRedirect, timeout, end, cap + 1)
     if len(data) > cap:
         raise ValueError(f"media exceeds {cap}-byte cap")
     return data
+
+
+def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> bytes:
+    """A one-pass bridge's download, the whole of it (connect, TLS, headers, body) ending by `end`
+    as `_req` does: a timer shuts its sockets, and the body is read against the deadline."""
+    socks: list = []
+    with gateway_instance.gateway_call(req.full_url):
+        Http, Https = _deadline_handlers(end, timeout, socks, http.client.HTTPConnection,
+                                         http.client.HTTPSConnection)
+        cut = threading.Timer(max(0.0, end - time.monotonic()), _shut_sockets, (socks,))
+        cut.daemon = True
+        cut.start()
+        try:
+            with urllib.request.build_opener(no_redirect, Http, Https).open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if 300 <= status < 400:
+                    raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                return _read_by(resp, end, limit=limit)
+        except (OSError, http.client.HTTPException) as e:
+            if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
+                raise TimeoutError("the pass's deadline cut the download") from None
+            raise
+        finally:
+            cut.cancel()
+
+
+# Attachments a one-pass bridge's deadline cut off while it resolved a task's markers: the name of
+# each in the message itself, None for each in its quoted reply.
+_PASS_CUT_MEDIA: list = []
+QUOTED_CUT_MEDIA_NOTE = ("Note: an attachment in the quoted message couldn't be downloaded in time.")
+
+
+def _is_timeout(e: BaseException) -> bool:
+    reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else e
+    return isinstance(reason, (TimeoutError, socket.timeout))
+
+
+def _cut_media_note(name: str) -> str:
+    """What the worker reads beside the task when a pass ran out of time for an attachment."""
+    quoted = json.dumps(_one_line(name)[:120], ensure_ascii=False)
+    what = f"an attachment named {quoted}" if name.strip() else "an attachment"
+    return f"Note: {what} couldn't be downloaded in time; ask the sender to resend it if you need it."
 
 
 def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
@@ -6405,6 +6597,8 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
         data = _download_bytes(url, headers, MAX_MEDIA_BYTES)
     except Exception as e:  # noqa: BLE001 — drop-in safe
         _log(f"media fetch failed ({diagnostics.describe(e)}) — leaving marker as-is")
+        if _PASS["media_deadline"] is not None and _is_timeout(e):
+            _PASS_CUT_MEDIA.append(name)
         return None
     try:
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -6457,8 +6651,11 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             if budget[0] <= 0:
                 return m.group(0)
             budget[0] -= 1
+            cut_before = len(_PASS_CUT_MEDIA)
             got = _fetch_media_marker(m.group(1))
             if got is None:
+                if quoted and len(_PASS_CUT_MEDIA) > cut_before:
+                    _PASS_CUT_MEDIA[-1] = None      # its name stays inside the quoted record
                 return m.group(0)
             label, path, ref = got
             refs.append(ref)
@@ -6469,6 +6666,7 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
 
     own_refs: list = []
     replied_refs: list = []
+    del _PASS_CUT_MEDIA[:]
     tail = resolve(body[tail_at:], False, own_refs)    # the message's own first
     head = body[:tail_at]
     if reply is not None:
@@ -6479,6 +6677,13 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             head = body[:start] + json.dumps(record, ensure_ascii=False) + body[end:tail_at]
     if _refs_out is not None:
         _refs_out.extend(own_refs + replied_refs)
+    if _PASS_CUT_MEDIA:
+        # In the message text, where the worker reads it; each marker stays as it was. A quoted
+        # attachment gets one neutral line: its sender is not the asker, its name is quoted data.
+        own = [n for n in _PASS_CUT_MEDIA if n is not None]
+        notes = [_cut_media_note(n) for n in own] + ([QUOTED_CUT_MEDIA_NOTE] if None in _PASS_CUT_MEDIA else [])
+        tail += "".join("\n\n" + note for note in notes)
+        del _PASS_CUT_MEDIA[:]
     return head + tail
 
 
@@ -6827,15 +7032,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         return tid, _repair_pending_task(tid, task)
     # Relay redelivery of already-handled work: on reconnect the gateway replays
     # its unacked pool, including tasks this node long since processed (the
-    _task_archive = TASKS_DIR / "archive"
-    task_archived = (
-        # legacy flat layout: tasks/archive/<taskId>.txt
-        (_task_archive / f"{tid}.txt").exists()
-        # active month-partitioned layout: tasks/archive/YYYY-MM/<taskId>.txt
-        # (see src/task-bridge.ts). Glob one level of month subdirs for this
-        or next(_task_archive.glob(f"*/{tid}.txt"), None) is not None
-    )
-    if not woken and (task_archived or _delivered_copy_exists(tid)):
+    if not woken and (_task_archived(tid) or _delivered_copy_exists(tid)):
         durable = _settle_as_handled(tid)
         _log(f"dedup: {tid} already handled — not re-queued")
         return tid, durable
@@ -7070,6 +7267,25 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     _mark_published(tid)
     _on_published(tid, dest, task_text, task, sender_tier)
     return tid, True
+
+
+def _task_archived(tid: str) -> bool:
+    """Flat `tasks/archive/<tid>.txt` or month-partitioned `tasks/archive/YYYY-MM/<tid>.txt`."""
+    archive = TASKS_DIR / "archive"
+    return (archive / f"{tid}.txt").exists() or next(archive.glob(f"*/{tid}.txt"), None) is not None
+
+
+def _staged_live(tid: str) -> bool:
+    """An `ack_first` entry that will still run: its staged file exists and it is neither refused nor ending."""
+    entry = (_load_held() or {}).get(tid)
+    return (_held_entry_ok(tid, entry) and entry.get("refused") is not True
+            and entry.get("ending") is not True and (_held_dir() / entry["staged"]).exists())
+
+
+def _task_held(tid: str) -> bool:
+    """Is this local task still held here: queued, claimed, staged, archived or answered?"""
+    return (_task_pending(tid) or _staged_live(tid) or _task_archived(tid)
+            or (RESULTS_DIR / f"{tid}.txt").exists() or _delivered_copy_exists(tid))
 
 
 def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tuple[str, str | None, bool] | None":
@@ -8171,7 +8387,8 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 
 def _settle_round(fates: dict) -> None:
-    """Every served task ends the round acked, staged, consumed or dropped with a reason."""
+    """Every served task ends the round acked, deferred to the ledger retry, staged, consumed or
+    dropped with a reason."""
     for key, fate in fates.items():
         if fate is None:
             _log(f"served {key} was not acked, staged, consumed or dropped this round "
@@ -8213,6 +8430,13 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _log(f"consumed private review decision {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
+    taken = _handle_owner_dm_command(task)
+    if taken:
+        _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
+        _retry_review_control_results()
+        _log(f"consumed owner DM command {task.get('id')}")
+        _set_fate(fates, task, "consumed")
+        return False
     try:
         return _queue_served(task, inflight, pending_ack, fates)
     except _IntakeDeferred:
@@ -8234,44 +8458,100 @@ def _queue_served(task: dict, inflight: "set[str]", pending_ack: list, fates: "d
     return fresh
 
 
-def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict) -> None:
+def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, fates: dict,
+                       held: "list | None" = None) -> None:
     """Ack only after task file, in-flight set and ack ledger are durable;
-    any failure withholds every ack in `pending_ack`, redeliveries included."""
+    any failure withholds every ack in `pending_ack`, redeliveries included. With `held`, the
+    committed acks are handed there instead of posted."""
     committed = _save_inflight(inflight) if pending_ack else True
     if pending_ack and committed:
         committed = _record_pending_acks(pending_ack)
     if pending_ack and not committed:
         _log(f"acks withheld for {len(pending_ack)} task(s): the in-flight set or "
              "ack ledger did not commit")
+    if held is not None:
+        held.extend(pending_ack if committed else ())
+        return
     for tid, durable, lease in pending_ack if committed else ():
         if _post_task_ack(tid, durable, lease, dropped=dropped):
             fates[_broker_tid(tid)] = "acked"
 
 
+def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
+                     refused: list) -> None:
+    """Post each committed ack within the round's budget. An ack that raises never stops the
+    round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
+    `refused` for the caller to raise once every sibling is written."""
+    for tid, durable, lease in acks:
+        if refused:
+            why = f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
+        elif time.monotonic() >= round_end:
+            why = f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
+        else:
+            try:
+                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
+                    fates[_broker_tid(tid)] = "acked"
+                continue
+            except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
+                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+                    refused.append(e)
+                why = diagnostics.describe(e)
+        fates[_broker_tid(tid)] = "deferred"
+        _log(f"ack for {tid} deferred to the pending-ack retry ({why})")
+
+
+def _needs_media(task: dict) -> bool:
+    return bool(MEDIA_MARKER_RE.search(str(task.get("task") or "")))
+
+
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
-                       dropped: list) -> bool:
-    """Take and ack every non-`ack_first` task. One whose intake gate would wait on another
-    lane is taken after every sibling's ack, so the wait delays no one else's lease."""
+                       dropped: list, received_at: "float | None" = None) -> bool:
+    """Take every non-`ack_first` task. Those with no media and no media task ahead of them in
+    their channel are written and then acked together; the rest are then written and acked one at
+    a time, in order, so a download holds no other conversation. Acks run within
+    ACK_RETRY_BUDGET_S of the poll's answer and never stop a write. One whose intake gate would
+    wait on another lane is taken after every sibling's ack."""
     added = False
     deferred: list = []
+    round_end = (time.monotonic() if received_at is None else received_at) + ACK_RETRY_BUDGET_S
+    refused: list = []
+    quick: list = []
+    rest: list = []
+    waiting: set = set()                  # channels with a media task ahead in this batch
+    for task in (t for t in tasks if t.get("ack_first") is not True):
+        channel = str(task.get("channel_id") or "")
+        if _needs_media(task) or channel in waiting:
+            waiting.add(channel)
+            rest.append(task)
+        else:
+            quick.append(task)
+    groups = [quick] + [[t] for t in rest]
     _INTAKE_MODE["defer"] = True
     try:
-        for task in tasks:
-            if task.get("ack_first") is not True:
-                added |= _isolated(task, _take_served_task, task, inflight, pending_ack,
+        for group in groups:
+            committed: list = []
+            for task in group:
+                own: list = []
+                added |= _isolated(task, _take_served_task, task, inflight, own,
                                    fates, deferred, fates=fates)
+                _commit_round_acks(own, inflight, dropped, fates, held=committed)
+                pending_ack.extend(own)
+            _post_round_acks(committed, round_end, dropped, fates, refused)
     finally:
         _INTAKE_MODE["defer"] = False
-    _commit_round_acks(pending_ack, inflight, dropped, fates)
     if deferred:
-        _INTAKE_MODE["deadline"] = time.monotonic() + _INTAKE_ROUND_WAIT_S
+        _INTAKE_MODE["deadline"] = _pass_bound(time.monotonic() + _INTAKE_ROUND_WAIT_S)
+        committed = []
         try:
             for task in deferred:
                 late_ack: list = []
                 added |= _isolated(task, _queue_served, task, inflight, late_ack, fates, fates=fates)
-                _commit_round_acks(late_ack, inflight, dropped, fates)
+                _commit_round_acks(late_ack, inflight, dropped, fates, held=committed)
         finally:
             _INTAKE_MODE["deadline"] = None
+        _post_round_acks(committed, round_end, dropped, fates, refused)
+    if refused:
+        raise refused[0]                  # the loop's auth recovery owns a rejected bearer
     return added
 
 
@@ -9096,6 +9376,8 @@ def _post_proactive() -> None:
     _lane_identity()  # published each pass, before any file needs it
     _reap_hidden_delivered()
     for f in sorted(RESULTS_DIR.glob("proactive-*.txt")):
+        if _outbound_spent():
+            break                       # a one-pass bridge's budget is spent: the rest waits, unclaimed
         # PEEK before claiming: a file explicitly routed to a non-Matrix
         # destination ([channel: <discord/slack id>]) belongs to that bridge —
         try:
@@ -9227,6 +9509,9 @@ def _post_proactive() -> None:
                     **({"thread_root": thread_root} if thread_root else {}),
                     **({"task_id": about} if about else {}),
                     **({"attachments": attaches} if attaches else {})}
+        if _outbound_spent():
+            _hand_back(claim, f)            # the budget ran out while it was prepared: queued, unsent
+            break
         _send_proactive(claim, f, envelope, room_override is None, noticed, tier)
 
 
@@ -10560,6 +10845,9 @@ def _start_delivery(items: list, inflight: "set[str]", room: "str | None" = None
     def run():
         try:
             for n, (tid, rfile, raw, generation) in enumerate(items):
+                if _outbound_spent():          # checked before every send, the first included
+                    _release_unsent(items[n:])
+                    break
                 _delivery_worker(tid, rfile, raw, generation, inflight)
                 if room and _holds_room(tid, rfile, inflight):
                     _release_unsent(items[n + 1:])
@@ -10660,9 +10948,10 @@ def _delivery_worker(tid: str, rfile: Path, raw: str, generation, inflight: "set
 
 def _await_deliveries(started: "list[threading.Thread]") -> None:
     """Wait for this pass's deliveries up to DELIVERY_PASS_WAIT_S; one still sending goes on alone."""
-    deadline = time.monotonic() + DELIVERY_PASS_WAIT_S
+    # A one-pass bridge waits them out: nothing of its own may run past its save and lock release.
+    deadline = math.inf if _PASS["outbound_deadline"] is not None else time.monotonic() + DELIVERY_PASS_WAIT_S
     for th in started:
-        th.join(max(0.0, deadline - time.monotonic()))
+        th.join(None if deadline == math.inf else max(0.0, deadline - time.monotonic()))
 
 
 def _post_ready_results(inflight: set[str]) -> None:
@@ -10674,6 +10963,8 @@ def _post_ready_results(inflight: set[str]) -> None:
     queued: "dict[str, list]" = {}
     held: "set[str]" = set()                    # rooms with an earlier reply still unsent
     for tid in _intake_ordered(list(inflight), rooms):
+        if _outbound_spent():
+            break
         if not _valid_local_tid(tid):  # defense-in-depth: never read an unsafe path (local ids may carry the instance encoding)
             inflight.discard(tid); changed = True
             continue
@@ -11292,16 +11583,18 @@ def _release_singleton() -> None:
         except Exception as e:
             _log(f"singleton: retain failed ({diagnostics.describe(e)}) — the held lock can be reaped once this pid exits")
         return
-    try:
-        _ws_release(_LOCK_ROLE, _LOCK_WS)
-    except Exception:
-        pass
+    # Identity first: a successor that takes the freed poller lock then finds the identity free too.
     try:
         identity_lock.release(_IDENTITY_LOCK["name"])
     except Exception:  # noqa: BLE001 — a dead pid's lock is reaped by the next bridge
         pass
+    try:
+        _ws_release(_LOCK_ROLE, _LOCK_WS)
+    except Exception:
+        pass
 
 
+AUTH_REJECTED = "auth rejected"
 _IDENTITY_LOCK = {"name": ""}    # the host-wide lock of the agent this bridge polls as, once held
 # A live bridge for this agent, found once the agent was known: stand down, as at the start, not restart.
 _IDENTITY_TAKEN = threading.Event()
@@ -11315,7 +11608,7 @@ def _acquire_identity() -> bool:
         return True
     try:
         verdict, name, holder = identity_lock.take(_reenroll_identity(), URL, stale_seconds=_LOCK_STALE_S,
-                                                   declares={"serving": str(_LOCK_WS)})
+                                                   declares={"serving": str(_LOCK_WS), **_hook_pass_declares()})
     except Exception as e:  # noqa: BLE001 — fail-open, as the workspace lock is
         _log(f"identity lock: acquire error ({diagnostics.describe(e)}) — proceeding without it")
         return True
@@ -11433,7 +11726,7 @@ def _lock_declares() -> dict:
     """What this drain states in its lock as it takes it: the proactive send-lock protocol it
     honours and its process start, so a reader judges the holder by its lock alone."""
     return {"send_lock": _delivery_destination.SEND_LOCK_PROTOCOL,
-            "start": agent_identity.own_start()}
+            "start": agent_identity.own_start(), **_hook_pass_declares()}
 
 
 def _acquire_singleton() -> bool:
@@ -11833,6 +12126,224 @@ def _abort_if_poll_stalled(anchor: float,
     return True
 
 
+def _once_budget(raw: "str | None") -> float:
+    """REMOTE_TASK_ONCE_S: seconds for one bounded pass instead of the loop; 0 (unset, bad) is the loop."""
+    try:
+        value = float(raw or 0)
+    except ValueError:
+        return 0.0
+    return min(value, ONCE_BUDGET_MAX_S) if math.isfinite(value) and value > 0 else 0.0
+
+
+# A host that reaps long-running processes (Hatch) runs one pass from its frequent hook instead.
+ONCE_BUDGET_MAX_S = 20.0
+ONCE_BUDGET_S = _once_budget(os.environ.get("REMOTE_TASK_ONCE_S"))
+# The pass's tail kept for the outbound drain; the poll leaves ONCE_ACK_RESERVE_S of intake for acks.
+ONCE_DRAIN_RESERVE_S = 1.5
+ONCE_ACK_RESERVE_S = 1.0
+# The end of the budget kept for the final save: the drain starts no send in it.
+ONCE_SAVE_RESERVE_S = 0.5
+# The part of a pass's remaining heartbeat time its health command may use.
+PASS_HEALTH_SHARE = 0.5
+HOOK_PASS_DECLARE = "hook_fetch"
+# How long a starting bridge waits for a hook pass to let go of the locks before standing down.
+HOOK_PASS_WAIT_S = 15.0
+# A pass's heartbeat is sent at the loop's cadence, its time kept across passes in this stamp.
+_PASS_HEARTBEAT_STAMP = _STATE / f"hook-pass-heartbeat{_INST_SUFFIX}"
+# A pass whose poll timed out counts as connected while the relay answered a request this recently.
+_PASS_ANSWERED_STAMP = _STATE / f"hook-pass-answered{_INST_SUFFIX}"
+PASS_ANSWER_FRESH_S = 2 * HEARTBEAT_INTERVAL + 30
+
+
+def _hook_pass_declares() -> dict:
+    return {HOOK_PASS_DECLARE: True} if ONCE_BUDGET_S else {}
+
+
+def _hook_pass_holds() -> bool:
+    """A live one-pass fetch holds this install's poller lock or this agent's identity lock."""
+    def live_pass(h) -> bool:
+        return bool(h and h.get(HOOK_PASS_DECLARE) is True and workspace_lock.lease_is_live(h, _LOCK_STALE_S)
+                    and not workspace_lock._holder_is_dead(h, workspace_lock._host_label()))
+    try:
+        if live_pass(workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)):
+            return True
+        name = identity_lock.role(_reenroll_identity(), URL)
+        return bool(name) and live_pass(workspace_lock.read_holder(name, identity_lock.place()))
+    except Exception:  # noqa: BLE001 — unreadable: decided by the acquire, as before
+        return False
+
+
+def _take_locks(wait_s: float = HOOK_PASS_WAIT_S) -> bool:
+    """Both locks, as main takes them. A long-running bridge that finds a hook pass holding either
+    waits for it and tries both again, within `wait_s`; anything else stands down as before."""
+    end = time.monotonic() + wait_s
+    said = False
+    while True:
+        if _acquire_singleton() and _acquire_identity():
+            return True
+        if ONCE_BUDGET_S or not _lock_on() or time.monotonic() >= end or not _hook_pass_holds():
+            return False
+        if not said:
+            _log("a hook pass holds the poller or identity lock — waiting for it to finish")
+            said = True
+        time.sleep(0.25)
+
+
+def _ownership_problem() -> str:
+    """'' when this process really holds the poller lock and the identity lock; else why not (a lock
+    error, an unknown identity or no per-install key, the kill switch). A one-pass bridge polls only on ''."""
+    def holder_words(h) -> str:
+        return f"pid {h.get('pid')} on {h.get('host')}" if isinstance(h, dict) else "no holder"
+    try:
+        if not _lock_on():
+            return "the bridge locks are switched off (SUTANDO_BRIDGE_LOCK=0)"
+        poller = workspace_lock.read_holder(_LOCK_ROLE, _LOCK_WS)
+        if not workspace_lock._is_mine(poller):
+            return f"the poller lock is not this pass's ({holder_words(poller)})"
+        if not _IDENTITY_LOCK["name"]:
+            known = bool(_reenroll_identity())
+            return ("no identity lock: no per-install key to name it by" if known
+                    else "no identity lock: this agent's identity is unknown")
+        held = workspace_lock.read_holder(_IDENTITY_LOCK["name"], identity_lock.place())
+        if not workspace_lock._is_mine(held):
+            return f"the identity lock is not this pass's ({holder_words(held)})"
+        return ""
+    except Exception as e:  # noqa: BLE001 — unprovable ownership is no ownership here
+        return f"the locks could not be read ({diagnostics.describe(e)})"
+
+
+def _record_hook_pass(problem: str) -> None:
+    """Write HOOK_PASS_STATUS_FILE: whether this pass stood down and why. Best-effort."""
+    error = _one_line(gateway_credentials.redact_text(f"hook pass stood down: {problem}", URL)) if problem else None
+    try:
+        _durable_write(HOOK_PASS_STATUS_FILE, json.dumps(
+            {"stood_down": bool(problem), "error": error, "ts": int(time.time()), "pid": os.getpid()}))
+    except Exception:  # noqa: BLE001 — a status write never changes what the pass does
+        pass
+
+
+def _owns_both_locks() -> bool:
+    return not _ownership_problem()
+
+
+def _stamp_age(path: Path) -> float:
+    try:
+        return time.time() - path.stat().st_mtime
+    except OSError:
+        return math.inf
+
+
+def _touch(path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except OSError:
+        pass
+
+
+def _serve_once(budget_s: float) -> int:
+    """One bounded pass, for a host hook that runs every few seconds where no long-running bridge
+    survives: poll once, write and ack what is served, drain outbound once. The caller has proved it
+    holds both locks; startup sweeps, the event channel, cards and watchers stay with a long-running
+    bridge. Every relay request, media download and intake wait before the outbound drain ends by the
+    intake deadline; the drain runs inline, so nothing outlives the pass's save."""
+    began, start = time.time(), time.monotonic()
+    intake_end = start + budget_s - ONCE_DRAIN_RESERVE_S
+    _lane_identity()                       # reply reads the drain's lane while this pass runs
+    atexit.register(_retract_own_lane)
+    inflight: set[str] = _load_inflight()
+    if _ATTEMPTS is not None and not _ATTEMPTS.take_ownership():
+        _log("attempt ledger: ownership not taken — no attempt is recorded, served or settled until it is")
+    rc, polled = 0, "failed"
+    _PASS.update(deadline=intake_end, media_deadline=intake_end - ONCE_ACK_RESERVE_S)
+    try:
+        _advance_held_tasks(inflight)
+        left = intake_end - ONCE_ACK_RESERVE_S - time.monotonic()
+        if left >= 1:
+            try:
+                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_POLL_PROOF}",
+                            timeout=POLL_READ_TIMEOUT_S, deadline=time.monotonic() + left)
+                answered = True
+            except (TimeoutError, socket.timeout):
+                # Held past the window: nothing was served, and it is no evidence the relay answers.
+                resp, answered = {"tasks": []}, False
+            except (http.client.RemoteDisconnected, urllib.error.URLError) as e:
+                # Closed with no answer (an upstream ends an empty hold so): nothing was served either.
+                if not isinstance(getattr(e, "reason", e), http.client.RemoteDisconnected):
+                    raise
+                _log("hook pass: the poll was closed with no answer — read as an empty poll")
+                resp, answered = {"tasks": []}, False
+            tasks, fates = _receive_round(_poll_task_list(resp))
+            dropped: list = []
+            # The round's ack budget ends with the intake; what it cannot cover stays on the ledger.
+            received_at = intake_end - ACK_RETRY_BUDGET_S
+            for task in tasks:
+                if task.get("ack_first") is True:
+                    _isolated(task, _take_ack_first, task, inflight, fates, dropped, fates=fates)
+            _take_served_round(tasks, inflight, [], fates, dropped, received_at)
+            _retry_dropped_acks(dropped, received_at, fates)
+            _settle_round(fates)
+            polled = "answered" if answered else "unanswered"
+    except urllib.error.HTTPError as e:
+        rc = 1
+        _log(f"hook pass: poll HTTP {e.code}")
+        # The loop's wording, so Hatch's health reads a refused token, not a network failure.
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {e.code}" if e.code in (401, 403)
+                             else f"HTTP {e.code}")
+    except (_PollAnomaly, *_NETWORK_ERRORS) as e:
+        rc = 1
+        _log(f"hook pass: poll failed ({diagnostics.describe(e)})")
+        _emit_gateway_status(False, error=f"network: {diagnostics.describe(e)}")
+    except Exception as e:  # noqa: BLE001 — the next pass starts clean
+        rc = 1
+        _log(f"hook pass: unexpected: {diagnostics.describe(e)}")
+    finally:
+        _PASS.update(deadline=None, media_deadline=None)
+    # Checkpointed first: a slow heartbeat or a drain the hook's hard bound ends cannot cost the intake.
+    _save_inflight(inflight)
+    _pass_heartbeat(inflight, began, polled, start + budget_s - ONCE_SAVE_RESERVE_S)
+    _PASS["outbound_deadline"] = start + budget_s - ONCE_SAVE_RESERVE_S
+    try:
+        _outbound_once(inflight)
+    finally:
+        _PASS["outbound_deadline"] = None
+    _save_inflight(inflight)
+    return rc
+
+
+def _pass_heartbeat(inflight: "set[str]", began: float, polled: str, end: float) -> None:
+    """The heartbeat at the loop's cadence, whatever the poll did, then the status: a poll that was
+    not answered leaves last_ok_ts alone and reads as connected only on a recent answered request."""
+    _PASS["deadline"] = end
+    try:
+        if _HEALTH_COMMAND and _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL:
+            # Only a share of what is left, so the POST keeps the rest; a cut read sends no row.
+            slot = min(health_command.TIMEOUT_S, (end - time.monotonic()) * PASS_HEALTH_SHARE)
+            if slot > 0:
+                _HEALTH_COMMAND.refresh(slot)
+        if _stamp_age(_PASS_HEARTBEAT_STAMP) >= HEARTBEAT_INTERVAL and _post_heartbeat(inflight, force=True):
+            _touch(_PASS_HEARTBEAT_STAMP)
+            _touch(_PASS_ANSWERED_STAMP)
+    except Exception as e:  # noqa: BLE001 — a failed heartbeat is retried next pass
+        _log(f"hook pass: heartbeat failed ({diagnostics.describe(e)})")
+    finally:
+        _PASS["deadline"] = None
+    if _LAST_REQ_OK["at"] >= began:
+        _touch(_PASS_ANSWERED_STAMP)
+    if polled == "answered":
+        _emit_gateway_status(True, poll_ok_ts=time.time())
+    elif polled == "unanswered":
+        fresh = _stamp_age(_PASS_ANSWERED_STAMP) < PASS_ANSWER_FRESH_S
+        _emit_gateway_status(fresh, error=None if fresh else _POLL_TIMED_OUT)
+
+
+def _outbound_once(inflight: "set[str]") -> None:
+    """One outbound cycle, inline, its deliveries waited out: it ends before the pass saves and lets
+    go of its locks. Past the pass's budget no new send starts (the rest stays queued); a send that
+    overruns is ended with the process by the hook's hard bound, and the next pass recovers its claim."""
+    _outbound_cycle(inflight, {})
+
+
 def main() -> int | None:
     """Serve until the process must end; a returned code is one a supervisor should restart on."""
     # This process holds the gateway URL: nothing uncaught, in any thread, prints it raw.
@@ -11865,10 +12376,18 @@ def main() -> int | None:
         sys.exit("FATAL: no gateway URL — set REMOTE_TASK_URL, or use the combined "
                  f"'https://<gateway>|<secret>' onboarding token{_hint}.")
     _resolve_host_label()
-    if not _acquire_singleton() or not _acquire_identity():
+    if not _take_locks():
         # A live bridge already polls this workspace, or polls as this agent from another: stand
         # down. 75 tells a supervising wrapper not to relaunch; a plain exit would loop it.
         sys.exit(STAND_DOWN_EXIT_CODE)
+    if ONCE_BUDGET_S:
+        problem = _ownership_problem()
+        if problem:
+            _log(f"hook pass: both locks are not provably held ({problem}) — standing down without polling")
+            _record_hook_pass(problem)
+            sys.exit(STAND_DOWN_EXIT_CODE)
+        _record_hook_pass("")
+        return _serve_once(ONCE_BUDGET_S) or None
     # Heartbeat first: the settle can wait on the connections record lock past the stale window.
     _start_lock_heartbeat()
     card_input.sweep(_STATE)        # a card value a crash or a stop left behind goes at start, too
@@ -11993,7 +12512,7 @@ def main() -> int | None:
                 if task.get("ack_first") is True:
                     added |= _isolated(task, _take_ack_first, task, inflight, fates, dropped,
                                        fates=fates)
-            added |= _take_served_round(tasks, inflight, pending_ack, fates, dropped)
+            added |= _take_served_round(tasks, inflight, pending_ack, fates, dropped, received_at)
             _retry_dropped_acks(dropped, received_at, fates)
             _settle_round(fates)
             if added:
@@ -12020,7 +12539,7 @@ def main() -> int | None:
                     # fresh anchor a newly started bridge gets.
                     stall_anchor = time.monotonic()
                     continue
-                _emit_gateway_status(False, error=f"auth rejected HTTP {e.code}", poll_ok_ts=last_poll_ok)
+                _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {e.code}", poll_ok_ts=last_poll_ok)
                 sys.exit(f"FATAL: gateway auth rejected (HTTP {e.code}) — check REMOTE_TASK_TOKEN.")
             _log(f"poll HTTP {e.code} — backing off {backoff}s")
             _emit_gateway_status(polled_ok, error=f"HTTP {e.code}", backoff_s=backoff, poll_ok_ts=last_poll_ok)

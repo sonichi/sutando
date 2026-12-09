@@ -1,6 +1,6 @@
 ---
 name: gemini-tts
-description: "Render text to mp3 via Google Gemini Flash TTS. Free-tier eligible (1500 req/day). Use for video narration, demo voiceovers, audio notes. Parallels openai-tts; default for make-viral-video."
+description: "Render text to mp3 via Google Gemini Flash TTS. Free-tier eligible (1500 req/day). Use for video narration, demo voiceovers, audio notes. Parallels openai-tts. Used only when chosen explicitly; skills/local-tts is the default."
 user-invocable: true
 ---
 
@@ -52,13 +52,16 @@ Paid (Flash): $0.50 / 1M input tokens + $10.00 / 1M output tokens.
 
 Compared to OpenAI TTS (`gpt-4o-mini-tts`) at ~$0.02 per 60s: Gemini Flash is free-equivalent for typical demo workloads.
 
+## Not the default
+
+Text-to-speech defaults to the local `local-tts` skill (Kokoro-82M, no API key). Use this skill only when Gemini is chosen explicitly, e.g. `make-viral-video --tts-provider GEMINI`.
+
 ## When to fall back to openai-tts
 
-The `make-viral-video` skill auto-falls-back to OpenAI TTS when:
+With `--tts-provider GEMINI`, the `make-viral-video` skill falls back to OpenAI TTS when:
 - Gemini API returns 4xx/5xx
 - Gemini quota hit (429)
 - `GEMINI_API_KEY` missing
-- `TTS_PROVIDER=OPENAI` env override set
 
 ## If Invoked As A Slash Command
 

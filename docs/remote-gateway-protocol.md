@@ -260,7 +260,12 @@ Claim/acknowledge a task so the server stops redelivering it.
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
 
-The client acks each task as it is accepted. A server with at-least-once
+The client acks each task as it is accepted. In a served batch, the tasks with no media and no
+media task ahead of them in their own conversation (`channel_id`) are written first and then
+acked; the rest are then written and acked one at a time in their served order. A media download
+therefore holds no other conversation, while a conversation's own messages keep their order. Acks are posted within 10 s of the poll's answer, intake-gated tasks included (they are all written first, then acked under the same deadline); one that raises, or would
+start later, never stops a write: it is logged as deferred and stays on the pending-ack ledger
+for its retry. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
 will not re-queue a task it already claimed or archived.
 
@@ -440,8 +445,16 @@ none; the key is absent when neither is known; the broker serves it only to the
 agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
-CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
-worker's lane send none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow sends none. A
+pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
+model and folder its current run was launched on (the seat's launch record, which the pool writes
+at each start), no switch options, and the plan and `identity` of that folder while it is still
+signed in to the account the worker's quota is read for; on the core's folder those are the core's
+and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+core's model list and session; one on its own account sends the alias by its family alone
+(`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
+model (started before models were recorded) sends the core's plan and identity, marked shared,
+with `model: null`, unless the core runs another runtime; one on its own account sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
 workers report their own model, and a core whose model is unknown sends no block at all. A
 Codex core's model counts only when its picker was read during the launch `core-runtime.json`
 records. A model alias with no row in the runtime's list is given its version by the quota
@@ -467,7 +480,10 @@ only if that beat is refused too are `health.recovery` and `health.quota` droppe
 the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
 the core's when the worker shares the core's Claude folder, else the account its current run was
 launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
-block and no capability.
+block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default off), the block may also carry
+`weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
+report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
+`contracts/quota_status.v1/heartbeat-scoped.json`.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

@@ -942,12 +942,66 @@ def _name_seat(req, session, seat):
     req.device = {"id": session, "name": seat}
     req.subject = {**(req.subject or {}), "seat": seat}
     if (req.subject or {}).get("recovery"):
-        from hitl.recovery import SEAT_MODEL_LOCKED
+        from hitl.recovery import SEAT_MODEL_SWITCH
         from hitl.tui_gate import RETRY_LINE, RETRY_SEAT_LINE
-        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_LOCKED}"
+        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_SWITCH}"
     req.actions = [Action(id=a.id, kind=a.kind, label=f"Open terminal ({session})")
                    if a.kind == "open_terminal" else a for a in req.actions]
     return req
+
+
+#: A limit episode's automatic-switch memo outlives a pane that stopped showing the limit this long.
+AUTO_SWITCH_KEEP_S = 120.0
+#: A pool worker's tmux session is this prefix and its worker id.
+WORKER_SESSION = "sutando-worker-"
+
+
+def session_model(workspace, seat=None):
+    """The model the core (`seat` None) or the worker in tmux session `seat` runs, or None."""
+    if seat:
+        worker = seat[len(WORKER_SESSION):] if seat.startswith(WORKER_SESSION) else ""
+        return core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
+    import recovery_actions
+    return recovery_actions.current_model(workspace)
+
+
+def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
+                     enabled=True, step=None, send=None):
+    """(what limit_auto_switch did this tick or None, memo to keep). Runs while the settled pane stands at a
+    usage limit the CLI offers no fallback of its own for (none in _AUTO_ANSWER), and after an Escape it
+    sent there once this session is idle-ready; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
+    at_limit = state in ("blocked-human", "blocked-known") and is_usage_limit(kind, prompt) \
+        and auto_answer(kind) is None
+    resume = memo.get("escaped") and not memo.get("settled") and state == "idle-ready"
+    if at_limit:
+        memo = dict(memo, seen=now)
+    elif not resume:
+        return None, ({} if now - memo.get("seen", now) > AUTO_SWITCH_KEEP_S else memo)
+    if not enabled or memo.get("settled"):
+        return None, memo
+    import limit_auto_switch
+    from hitl import tui_gate
+    current = session_model(workspace, session if seat else None)
+    env = dict(os.environ, SUTANDO_TMUX_SOCKET=socket, SUTANDO_TMUX_SESSION=session)
+    env.pop("SUTANDO_CORE_SESSION", None)
+    env.pop("SUTANDO_CORE_RUNTIME", None)
+    try:
+        did = (step or limit_auto_switch.step)(
+            memo, workspace, socket, session, runtime, prompt if at_limit else None, seat=seat, current=current,
+            menu=at_limit and tui_gate.parse_options(prompt)[1] is not None,
+            send_key=send or (lambda k: send_keys(socket, session, k)), env=env, now=now)
+    except Exception as exc:  # noqa: BLE001 - the card follows as before
+        print(f"limit auto-switch failed: {exc}", file=_sys.stderr, flush=True)
+        memo["settled"] = True
+        return None, memo
+    return did, memo
+
+
+def auto_switch_outcome(did, now):
+    """(follow-up owed, acted): a switch owes `continue` once idle; a switch or its menu's Escape is this
+    tick's one action, so no other key and no card follows it."""
+    follow = {"key": _FOLLOW_UP["fable-limit-refused"], "at": now} if did == "switched" else None
+    return follow, did in ("switched", "escaped")
 
 
 def host_reports(state, kind, states=(), kinds=()):
@@ -1281,14 +1335,14 @@ def limit_reset(text, now=None):
 _MENU_RESUME = re.compile(r"\bcontinue automatically at\b", re.I)
 
 
-def quota_step(quota, limited, text, now=None):
+def quota_step(quota, limited, text, now=None, note=""):
     """The core's quota notice (core_quota_notice): the account card once per limit, cleared once the
     pane shows the core idle or working again. Never fatal to the monitor."""
     if quota is None:
         return ""
     try:
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
-                         credits=core_quota_notice.credits_offered(text, quota.workspace)) \
+                         credits=core_quota_notice.credits_offered(text, quota.workspace), note=note) \
             if limited else quota.cleared()
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
@@ -1330,7 +1384,7 @@ def card_replaces_notice(quota, kind, prompt, now=None):
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
                      seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
-                     account_cmd=None):
+                     account_cmd=None, auto=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
@@ -1339,7 +1393,10 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
     given, sends the account card for a usage limit in place of the paused notice; a card that cannot
     be posted leaves the notice to tell it. A held worker seat whose folder is signed in to another
     account than the one it runs on is restarted with the `account_cmd` argv its pool injected
-    (core_limit_hold.restart_seat_on_account_change). Returns the reply ids acted on."""
+    (core_limit_hold.restart_seat_on_account_change). With `auto` (core_quota_notice.AutoSwitch), a
+    usage limit is first offered to the account command's own switch: while that deals with it, nothing
+    is held or carded. A model's own limit (limit_auto_switch.model_only) is never offered to it.
+    Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1352,10 +1409,21 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
             print("limit hold lifted: the core is signed in to another account", file=_sys.stderr, flush=True)
         state, kind, prompt = settled
         if state == "blocked-human" and is_usage_limit(kind, prompt):
-            carded = False
+            carded, note = False, ""
             limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
-            if not seat and quota is not None and (limit is None or limit.kind == "usage-limit"):
-                quota_step(quota, True, prompt, now)
+            usage = limit is None or limit.kind == "usage-limit"
+            if auto is not None and usage:
+                import limit_auto_switch
+                model = limit_auto_switch.model_only(workspace, runtime, prompt, session_model(workspace, seat),
+                                                     pane)
+                if model:
+                    note = limit_auto_switch.model_only_note(model)
+                else:
+                    held, note = auto.step(*limit_reset(prompt, now), now=now)
+                    if held:
+                        return []
+            if not seat and quota is not None and usage:
+                quota_step(quota, True, prompt, now, note=note)
                 carded = card_replaces_notice(quota, kind, prompt, now)
                 if not carded:
                     quota.yield_to_notice()
@@ -1372,6 +1440,8 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 and not is_signed_out(seen_state, seen_kind) \
                 and ((_is_idle_ready(pane, runtime) and refused_turn(pane) is None) or cli_wedge.frame_working(pane)):
             core_limit_hold.release_pane_hold(workspace, now, seat=seat)
+            if auto is not None:
+                auto.clear()
             if not seat:
                 quota_step(quota, False, "", now)
     except Exception as exc:  # noqa: BLE001 — never let the hold take down the monitor
@@ -1437,6 +1507,9 @@ def main():
     ap.add_argument("--hold-file", default="",
                     help="send no keys to the pane while this file exists; a host re-launching the core sets "
                          "it with `core_input_hold.py set`, which waits out a key being sent")
+    ap.add_argument("--launch-stamp", default="",
+                    help="the launcher's version of the code this monitor loads; read from this "
+                         "process's arguments by a later launch (core_monitor_reload.py), unused here")
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None
@@ -1470,6 +1543,7 @@ def main():
     typed_at = {}
     typed_episodes = {}
     follow_up = None
+    auto_memo = {}
     resumed_at = None
     idle_ticks = 0
     login_since = None
@@ -1489,6 +1563,12 @@ def main():
             workspace, "Claude Code",
             core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
             runtime="claude")
+    auto_account = None
+    if a.quota_card_script and os.path.isfile(a.quota_card_script):
+        auto_account = core_quota_notice.AutoSwitch(core_quota_notice.auto_asker(
+            [_sys.executable, a.quota_card_script], workspace, a.session if a.seat else "",
+            lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
+            lambda *parts: print(*parts, file=_sys.stderr, flush=True))
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1548,13 +1628,19 @@ def main():
             state, detail, prompt, kind = "running", "processing (sign-in check settling)", None, None
         if state != "blocked-known":
             answered_prompt = None
+        # The owner's automatic switch on a usage limit, before any card or hold for it.
+        auto_did, auto_memo = auto_switch_step(auto_memo, workspace, a.socket, a.session, runtime, a.seat or None,
+                                               state, kind, prompt, time.time(), a.auto_answer)
+        auto_follow, auto_acted = auto_switch_outcome(auto_did, time.time())
+        follow_up = auto_follow or follow_up
         # A passive monitor acts on nothing; a worker seat acts only with its pool's restart.
-        if a.auto_answer:
+        if a.auto_answer and not auto_acted:
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
                              pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
                              card_surface=a.chat_escalation, quota=quota,
-                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None)
+                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None,
+                             auto=auto_account)
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
@@ -1594,6 +1680,8 @@ def main():
             core_limit_hold.settle_account_continue(workspace, cto, verdict)
             if verdict == "sent":
                 last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
+        if a.auto_answer and not a.seat and runtime in (None, "claude") and styled_pane:
+            core_limit_hold.confirm_account_continue(workspace, turn_running(styled_pane, CLAUDE))
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)
@@ -1627,12 +1715,15 @@ def main():
                             socket=a.socket, seat=a.seat or None,
                             retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None)
             verdict, idle_ticks = card_step(bool(pane and pane.strip()), state, idle_ticks, a.stable, settling)
-            if verdict == "escalate" and not a.seat and (
+            if verdict == "escalate" and auto_account is not None and auto_account.held() \
+                    and is_usage_limit(kind, prompt):
+                pass  # the account was switched for this limit: no card while the session moves
+            elif verdict == "escalate" and not a.seat and (
                     card_replaces_notice(quota, kind, prompt)
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
-            elif verdict == "escalate":
+            elif verdict == "escalate" and not auto_acted:  # a switch on the owner's setting raises no card
                 drive_escalations(hitl, a.session, prompt, state,
                                   lambda k: send_keys(a.socket, a.session, k))
                 # Only the core's own seat owns tasks/; a worker's queue lives elsewhere.
