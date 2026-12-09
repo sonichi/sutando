@@ -2212,7 +2212,7 @@ class SwitchUnderALimitHold(Base):
     def watcher(self, launched):
         """What core_held_inbox.main does when started: one loop per inbox, else it exits."""
         import core_held_inbox as chi
-        lock = chi.claim(self.ws)
+        lock = chi.claim_inbox(self.ws)
         if lock is None:
             return None
         self.addCleanup(lock.close)

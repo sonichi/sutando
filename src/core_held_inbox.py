@@ -196,7 +196,7 @@ class Claim:
         self.lock.close()
 
 
-def claim(workspace: Path, *, sleep: Callable[[float], None] = time.sleep, tries: int = 100) -> Optional[Claim]:
+def claim_inbox(workspace: Path, *, sleep: Callable[[float], None] = time.sleep, tries: int = 100) -> Optional[Claim]:
     """The inbox for this loop, else None when another loop watches it."""
     lock = _lock(workspace)
     if lock is None:
@@ -264,7 +264,7 @@ def main(argv=None) -> int:
         ws = Path(resolve_workspace())
     # Made first: a stand-down asked once the inbox is seen watched is dated after this loop started.
     inbox = HeldInbox(ws, Path(a.repo))
-    lock = claim(ws)
+    lock = claim_inbox(ws)
     if lock is None:
         _log("another loop already watches this inbox")
         return 0
@@ -286,7 +286,7 @@ def main(argv=None) -> int:
                 held = inbox.binding() is not None
             except Exception:  # noqa: BLE001 - unreadable: end, as before
                 held = False
-            lock = claim(ws) if held else None
+            lock = claim_inbox(ws) if held else None
             if lock is None:
                 return 0
             _log("a hold binds again; still watching")

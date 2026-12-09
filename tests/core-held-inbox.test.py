@@ -335,7 +335,7 @@ class HandOver(HeldInbox):
         def sleep(s):
             slept.append(s)
             probe.close()
-        got = chi.claim(self.ws, sleep=sleep)
+        got = chi.claim_inbox(self.ws, sleep=sleep)
         self.addCleanup(got.close)
         self.assertIsNotNone(got.current)
         self.assertEqual(len(slept), 1)
@@ -346,7 +346,7 @@ class HandOver(HeldInbox):
         self.addCleanup(older.close)
         self.assertTrue(chi.older_loop_watching(self.ws))
         older.close()
-        current = chi.claim(self.ws)
+        current = chi.claim_inbox(self.ws)
         self.addCleanup(current.close)
         self.assertFalse(chi.older_loop_watching(self.ws))
 
@@ -380,13 +380,13 @@ class HandOver(HeldInbox):
         # Review: the loop's start was dated after its claim, so a request made in between read as older.
         from unittest import mock
         self.hold(status="cleared")
-        real, launched = chi.claim, []
+        real, launched = chi.claim_inbox, []
 
-        def claim(ws, **kw):
+        def claim_inbox(ws, **kw):
             got = real(ws, **kw)
             self.request().write_text(json.dumps({"at": time.time()}))
             return got
-        with mock.patch.object(chi, "claim", claim), mock.patch.object(chi, "_log"), \
+        with mock.patch.object(chi, "claim_inbox", claim_inbox), mock.patch.object(chi, "_log"), \
                 mock.patch.object(chi, "launch_core", lambda repo: launched.append(repo) or 0), \
                 mock.patch.object(chi.time, "sleep"):
             self.assertEqual(chi.main(["--workspace", str(self.ws), "--repo", str(REPO)]), 0)
