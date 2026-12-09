@@ -2872,6 +2872,474 @@ class Upgrade(Base):
         self.assertEqual(self.run_upgrade(fake), "no-download")
         self.assertEqual(self.events, ["pip-download"])
 
+    class Killed(BaseException):
+        """The worker process dies at pip install, before any file changes."""
+
+    def crash_at_install(self, cfg, at="pip-install"):
+        """Run the upgrade worker for `cfg` until it dies at step `at`."""
+        fake = self.fake()
+        real = fake.__class__.__call__
+
+        def dies(argv, timeout):
+            if FakeRun.kind(argv) == at:
+                raise self.Killed()
+            return real(fake, argv, timeout)
+        with mock.patch.object(self_upgrade, "_run", side_effect=dies), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(self.Killed):
+                self_upgrade.run_upgrade(cfg, "0.6.0", NEW)
+
+    def other_install(self):
+        cfg = dict(self.cfg, STATE_DIR=str(self.home / "a-state"))
+        return cfg, Path(cfg["STATE_DIR"])
+
+    def settle(self, now):
+        with mock.patch.object(self_upgrade, "_run", self.fake()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return self_upgrade.maybe_start(self.cfg, None, "0.5.4", now)
+
+    def test_b_crashes_a_upgrades_b_settles_without_restoring_its_older_snapshot(self):
+        self.crash_at_install(self.cfg)  # B, this test's install
+        tried = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]
+        self.assertEqual((tried["outcome"], tried["phase"]), ("started", "installing"))
+        record = self_upgrade.load_env_record()
+        self.assertEqual(record["inflight"]["state_dir"], str(self.state.resolve()))
+        self.assertEqual(record["inflight"]["snapshot"], str(self.state.resolve() / "rollback" / "0.5.4"))
+        self.assertEqual((record["inflight"]["generation"], record["generation"]), (1, 1))
+        # A B from before the record left none behind, so nothing holds A.
+        self_upgrade.env_record_path().unlink()
+        cfg_a, state_a = self.other_install()
+        self.assertEqual(self._run_for(cfg_a), "ok")
+        self.assertEqual(self.site.version(), "0.6.0")
+        verified = self_upgrade.load_env_record()["verified"]
+        self.assertEqual((verified["version"], verified["state_dir"]), ("0.6.0", str(state_a.resolve())))
+        journal = self_upgrade.state_path(self.state).read_text()
+        before = self.inventory()
+        self.events.clear()
+        err = io.StringIO()
+        with mock.patch.object(self_upgrade, "restore") as restore, \
+                mock.patch.object(self_upgrade, "_run", self.fake()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(self_upgrade.maybe_start(self.cfg, None, "0.5.4", time.time() + 1),
+                             "0.6.0:order-unknown")
+        restore.assert_not_called()
+        self.assertEqual(self.events, [], "no stop, start or install")
+        self.assertEqual(self.inventory(), before, "A's verified install stands, unchanged")
+        self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal, "B stays unsettled")
+        self.assertIn("this attempt predates the environment record, and 0.6.0 was verified there", err.getvalue())
+        self.assertIn("--force-reinstall --no-deps ag2-sparrow==0.6.0 for the version this environment "
+                      "should run, then ag2-sparrow-hatch install", err.getvalue())
+        self.assertIn("left unverified files", self_upgrade.recovery_blocked(self.state))
+        self.assertEqual(self.held_for(cfg_a)[0], "env-held", "the hold is kept for every other install")
+        # The owner's path: the files verify (here A's 0.6.0 as installed), then install settles it.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(self_upgrade.release_hold(self.state))
+        self.assertIn("settled: the upgrade to 0.6.0, of unknown order, as superseded", out.getvalue())
+        self.assertEqual(self.inventory(), before, "nothing restored")
+        state = self_upgrade.load_state(self.state)
+        self.assertEqual((state["attempted"]["0.6.0"]["outcome"], state["attempted"]["0.6.0"]["phase"]),
+                         ("superseded", "superseded"))
+        self.assertNotIn("inflight", self_upgrade.load_env_record())
+        self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started")
+
+    def test_an_order_unknown_attempt_stays_held_while_the_files_do_not_verify(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().unlink()
+        self.verified_elsewhere("0.6.0")
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:order-unknown")
+        stray = self.site.site / "ag2_sparrow" / "new_in_target.py"
+        stray.write_text("x = 1\n")
+        held = self_upgrade.release_hold(self.state)
+        self.assertIn(f"do not verify (unrecorded {stray}", held)
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["phase"], "installing")
+        stray.unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(self_upgrade.release_hold(self.state))
+
+    def test_an_attempt_another_install_provably_verified_after_is_superseded(self):
+        self.crash_at_install(self.cfg)  # own in-flight entry at generation 1
+        self.verified_elsewhere("0.6.0", at=0.0)  # generation 2: an earlier clock is not read
+        with mock.patch.object(self_upgrade, "restore") as restore:
+            self.assertEqual(self.settle(time.time() + 1), "0.6.0:superseded")
+        restore.assert_not_called()
+        self.assertNotIn("inflight", self_upgrade.load_env_record())
+
+    def _run_for(self, cfg):
+        with mock.patch.object(self_upgrade, "_run", self.fake()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return self_upgrade.run_upgrade(cfg, "0.6.0", NEW)
+
+    def test_a_new_upgrade_is_held_while_another_installs_attempt_is_unsettled(self):
+        self.crash_at_install(self.cfg)
+        cfg_a, state_a = self.other_install()
+        self.events.clear()
+        err = io.StringIO()
+        with mock.patch.object(self_upgrade, "_spawn", return_value=True) as spawn, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(self_upgrade.maybe_start(cfg_a, self.setup(), "0.5.4"), "env-held")
+        spawn.assert_not_called()
+        self.assertIn(f"upgrade: env-held: the upgrade to 0.6.0 by the install in {self.state.resolve()} "
+                      "is not settled (the upgrade to 0.6.0 left unverified files (installing))", err.getvalue())
+        self.assertFalse(self_upgrade.state_path(state_a).exists(), "A's journal untouched")
+        self.assertEqual(self._run_for(cfg_a), "env-held")
+        self.assertEqual(self.events, [], "the held worker attempted nothing")
+        self.assertFalse(self_upgrade.state_path(state_a).exists())
+        # Once B settles (its own keepawake restores), A may start.
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
+        self.assertNotIn("inflight", self_upgrade.load_env_record())
+        self.assertEqual(self_upgrade.load_env_record()["verified"]["version"], "0.5.4")
+        with mock.patch.object(self_upgrade, "_spawn", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self_upgrade.maybe_start(cfg_a, self.setup("0.7.0"), "0.5.4"), "0.7.0:started")
+
+    def test_an_unreadable_environment_record_holds_every_new_upgrade(self):
+        path = self_upgrade.env_record_path()
+        path.parent.mkdir(parents=True)
+        for text in ("not json", "[]", '{"inflight": 1}'):
+            path.write_text(text)
+            self.assertIn("cannot be read", self_upgrade.env_hold(self.state))
+            self_upgrade._env_settled(self.state, "0.6.0", "0.6.0")
+            self.assertEqual(path.read_text(), text, "left for the owner, untouched")
+
+    def test_another_installs_record_holds_only_while_its_attempt_is_unsettled(self):
+        cfg_a, state_a = self.other_install()
+        self.crash_at_install(cfg_a)
+        self_upgrade.state_path(state_a).write_text("not a journal")
+        self.assertIn("cannot be read", self_upgrade.env_hold(self.state), "an unreadable journal holds")
+        journal = {"attempted": {"0.6.0": {"at": 1.0, "from": "0.5.4", "outcome": "not-started",
+                                           "phase": "not-started"}}}
+        self_upgrade.save_state(state_a, journal)
+        self.assertIsNone(self_upgrade.env_hold(self.state), "a settled attempt's leftover record holds nothing")
+
+    def test_an_unreadable_journal_that_is_gone_counts_as_failed_now(self):
+        with mock.patch.object(self_upgrade, "load_state", side_effect=self_upgrade.JournalError("x")):
+            before = time.time()
+            self.assertGreaterEqual(self_upgrade.failed_since(self.state), before)
+
+    def held_for(self, cfg):
+        err = io.StringIO()
+        with mock.patch.object(self_upgrade, "_spawn", return_value=True), contextlib.redirect_stderr(err):
+            return self_upgrade.maybe_start(cfg, self.setup("0.7.0"), self.site.version()), err.getvalue()
+
+    def test_a_restore_failed_install_keeps_every_other_install_held(self):
+        self.connected.side_effect = [1]
+        with mock.patch.object(self_upgrade, "restore", side_effect=OSError("disk full")):
+            self.assertEqual(self.run_upgrade(self.fake()), "restore-failed")
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["outcome"], "restore-failed")
+        self.assertEqual(self_upgrade.load_env_record()["inflight"]["state_dir"], str(self.state.resolve()))
+        cfg_a, _ = self.other_install()
+        got, err = self.held_for(cfg_a)
+        self.assertEqual(got, "env-held")
+        self.assertIn("(the upgrade to 0.6.0 left unverified files (restore-failed))", err)
+
+    def test_a_started_attempt_past_its_snapshot_holds_others_and_clears_when_it_crashes(self):
+        self.crash_at_install(self.cfg, at="pip-check")  # after the snapshot phase, before any stop
+        tried = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]
+        self.assertEqual((tried["outcome"], tried["phase"]), ("started", "snapshot"))
+        self.assertIsNone(self_upgrade.recovery_blocked(self.state), "held by the started rule alone")
+        cfg_a, _ = self.other_install()
+        got, err = self.held_for(cfg_a)
+        self.assertEqual(got, "env-held")
+        self.assertIn("is not settled (snapshot)", err)
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:crashed")
+        self.assertNotIn("inflight", self_upgrade.load_env_record(), "the crash settles its entry")
+        self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started")
+
+    def test_restore_order_is_decided_by_generation_and_unknown_order_changes_nothing(self):
+        far = time.time() + 10 ** 6
+        cases = (  # (label, this attempt's generation, the sibling's verified one, its clock, expected)
+            ("verified before the attempt began, its clock later", 5, 3, far, "rolled-back"),
+            ("verified after the attempt began, its clock earlier", 5, 7, 0.0, "superseded"),
+            ("the same generation", 5, 5, 1.0, "order-unknown"),
+            ("no generation on the verified version", 5, None, far, "order-unknown"),
+            ("no generation on the attempt", None, 7, 1.0, "order-unknown"),
+            ("neither has one", None, None, 1.0, "order-unknown"))
+        for label, mine, theirs, at, want in cases:
+            with self.subTest(label):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.site.install("0.5.4")
+                self_upgrade.env_record_path().unlink(missing_ok=True)
+                self.crash_at_install(self.cfg)
+                record = self_upgrade.load_env_record()
+                record["inflight"].pop("generation")
+                if mine is not None:
+                    record["inflight"]["generation"] = mine
+                record["verified"] = {"version": "0.4.0", "at": at, "state_dir": str(self.home / "other")}
+                if theirs is not None:
+                    record["verified"]["generation"] = theirs
+                self_upgrade.env_record_path().write_text(json.dumps(record))
+                before, journal = self.inventory(), self_upgrade.state_path(self.state).read_text()
+                self.events.clear()
+                self.assertEqual(self.settle(time.time() + 1), f"0.6.0:{want}")
+                if want == "rolled-back":
+                    self.assertEqual(self.site.version(), "0.5.4")
+                    continue
+                self.assertEqual(self.inventory(), before, "no file changed")
+                self.assertEqual(self.events, [], "nothing stopped or started")
+                if want == "order-unknown":
+                    self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal)
+                    self.assertEqual(self_upgrade.load_env_record()["inflight"]["order"], "unknown")
+                    self.assertIn("left unverified files", self_upgrade.recovery_blocked(self.state))
+
+    def test_a_legacy_attempt_on_a_host_with_another_install_is_order_unknown(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().unlink()  # a journal from before the record
+        other = self.home / ".config" / "ag2-sparrow-hatch.dev" / "config"
+        other.parent.mkdir(parents=True)
+        other.write_text("AGENT_MXID=@dev:dev.ag2.space\n")
+        before = self.inventory()
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:order-unknown")
+        self.assertEqual(self.inventory(), before)
+        other.unlink()
+        self.assertEqual(self.settle(time.time() + 2), "0.6.0:order-unknown",
+                         "the hold it left is of unknown order too")
+
+    def test_order_unknown_bookkeeping_edges(self):
+        path = self_upgrade.env_record_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        theirs = {"inflight": {"state_dir": str(self.home / "other"), "target": "0.7.0"}}
+        path.write_text(json.dumps(theirs))
+        self_upgrade._hold_order_unknown(self.state, "0.6.0", "0.5.4")
+        self.assertEqual(json.loads(path.read_text()), theirs, "another install's entry is never replaced")
+        path.write_text("not json")
+        self.assertFalse(self_upgrade.order_unknown(self.state))
+
+    def keepawake_now(self, now=None):
+        with mock.patch.object(keepalive, "listener_up", return_value=False), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
+                mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
+                mock.patch.object(self_upgrade, "_run", self.fake()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = keepalive.keepawake(self.cfg, self.home / "log",
+                                     now=time.time() + 3600 if now is None else now)
+        return rc, restart.call_count, err.getvalue()
+
+    def test_a_quiesced_order_unknown_attempt_restarts_nothing_until_a_verified_reinstall(self):
+        self.start(self.setup(), now=1000.0)
+        self.snap()
+        self_upgrade._phase(self.state, "0.6.0", "snapshot", **{"from": "0.5.4"})
+        self_upgrade._phase(self.state, "0.6.0", "quiesced", manager="detached")  # dies here
+        self_upgrade.env_record_path().unlink()  # a journal from before the record
+
+        self.site.install("0.6.0")  # another install changed the shared files and verified them
+        self.verified_elsewhere("0.6.0")
+        stray = self.site.site / "ag2_sparrow" / "half_written.py"
+        stray.write_text("x = 1\n")  # and they no longer verify
+        before = self.inventory()
+        self.events.clear()
+        rc, restarts, err = self.keepawake_now()
+        self.assertEqual((rc, restarts), (1, 0), err)
+        self.assertIn("0.6.0:order-unknown", (self.home / "log").read_text())
+        self.assertEqual(self.events, [], "no stop, start or install")
+        self.assertEqual(self.inventory(), before)
+        rc, restarts, err = self.keepawake_now()
+        self.assertEqual((rc, restarts), (1, 0), "the recorded hold keeps blocking restarts")
+        self.assertIn("is of unknown order and the installed files no longer match its snapshot", err)
+        held = self_upgrade.release_hold(self.state)
+        self.assertIn("do not verify", held, "install starts nothing while the files do not verify")
+        self.assertIn("--force-reinstall, then run install again", held)
+        stray.unlink()  # the documented force-reinstall leaves files that verify
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(self_upgrade.release_hold(self.state))
+        self.assertIn("settled: the upgrade to 0.6.0, of unknown order, as superseded", out.getvalue())
+        tried = self_upgrade.load_state(self.state)["attempted"]["0.6.0"]
+        self.assertEqual((tried["outcome"], tried["phase"]), ("superseded", "superseded"))
+        self.assertEqual(self.site.version(), "0.6.0", "nothing restored")
+        rc, restarts, _ = self.keepawake_now()
+        self.assertEqual((rc, restarts), (0, 1), "the restart happens once it is cleared")
+
+    def test_a_recorded_order_unknown_hold_survives_a_lost_or_matching_snapshot(self):
+        for label in ("snapshot removed", "files match the snapshot again"):
+            with self.subTest(label):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.site.install("0.5.4")
+                self.start(self.setup(), now=1000.0)
+                self.snap()
+                self_upgrade._phase(self.state, "0.6.0", "snapshot", **{"from": "0.5.4"})
+                self_upgrade._phase(self.state, "0.6.0", "quiesced", manager="detached")
+                self_upgrade.env_record_path().unlink()
+                self.site.install("0.6.0")
+                self.verified_elsewhere("0.6.0")
+                stray = self.site.site / "ag2_sparrow" / "half_written.py"
+                stray.write_text("x = 1\n")
+                self.events.clear()
+                self.assertEqual(self.keepawake_now()[:2], (1, 0))
+                self.assertEqual(self_upgrade.order_unknown(self.state), "0.6.0")
+                if label == "snapshot removed":
+                    shutil.rmtree(self.state / self_upgrade.ROLLBACK_DIR / "0.5.4")
+                else:
+                    self.site.install("0.5.4")
+                    self.assertEqual(self_upgrade.namespace_drift(self.state, "0.5.4"), [])
+                journal = self_upgrade.state_path(self.state).read_text()
+                rc, restarts, err = self.keepawake_now(now=time.time())
+                self.assertEqual((rc, restarts), (1, 0), err)
+                self.assertEqual(self.events, [], "no stop, start or install")
+                self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal)
+                self.assertEqual(self_upgrade.order_unknown(self.state), "0.6.0", "the hold is kept")
+                self.assertEqual(self_upgrade.load_env_record()["inflight"]["order"], "unknown")
+
+    def test_a_legacy_attempt_on_a_primary_only_host_restores_as_before(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().unlink()  # a journal from before the record, no other install
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
+        self.assertEqual(self.site.version(), "0.5.4")
+
+    def test_uninstall_keeps_the_hold_until_the_files_verify_then_releases_it(self):
+        self.crash_at_install(self.cfg)
+        half = self.site.site / "ag2_sparrow" / "new_in_target.py"
+        half.write_text("half = 'written'\n")  # what a pip killed mid-install leaves
+        cfg_a, _ = self.other_install()
+        self.assertEqual(self.held_for(cfg_a)[0], "env-held")
+        with self_upgrade.upgrade_lock(self.state):
+            failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 1)
+        self.assertIn("an upgrade holds this environment's lock", note)
+        before = self.inventory()
+        failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 1)
+        self.assertIn("kept: this install's in-flight upgrade to 0.6.0 (installing) still holds", note)
+        self.assertIn(f"do not verify (unrecorded {half}", note)
+        self.assertIn("-m pip install --force-reinstall --no-deps ag2-sparrow==0.5.4, delete any file "
+                      "named unrecorded above (pip leaves those), then ag2-sparrow-hatch uninstall "
+                      "--keepalive: it clears the hold once they verify", note)
+        self.assertEqual(self.inventory(), before, "nothing restored")
+        self.assertIn("inflight", self_upgrade.load_env_record())
+        self.assertEqual(self.held_for(cfg_a)[0], "env-held", "unverified files keep every install held")
+        self.site.install("0.5.4")  # the pip --force-reinstall the note names
+        self.assertEqual(self_upgrade.release_inflight(self.state)[0], 1, "the stray file still fails")
+        half.unlink()  # and the unrecorded file it names
+        failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 0, note)
+        self.assertIn("cleared: this install's in-flight upgrade to 0.6.0 (installing)", note)
+        self.assertIn("(the installed files verify against their RECORD)", note)
+        self.assertIn("nothing was restored", note)
+        self.assertNotIn("inflight", self_upgrade.load_env_record())
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["phase"], "installing",
+                         "its journal is kept")
+        self.assertEqual(self.held_for(cfg_a)[0], "0.7.0:started", "the hold ended once the files verified")
+        self.assertEqual(self_upgrade.release_inflight(self.state), (0, ""), "nothing of its own left")
+
+    def test_uninstall_releases_a_settled_attempts_entry_without_verifying(self):
+        self.connected.side_effect = [1]
+        with mock.patch.object(self_upgrade, "restore", side_effect=OSError("disk full")):
+            self.assertEqual(self.run_upgrade(self.fake()), "restore-failed")
+        with mock.patch.object(self_upgrade, "verify_installed", return_value=["changed x"]):
+            self.assertEqual(self_upgrade.release_inflight(self.state)[0], 1, "restore-failed holds")
+        self_upgrade.clear_blocked(self.state)  # what the owner's install does once the files verify
+        with mock.patch.object(self_upgrade, "verify_installed") as verify:
+            failed, note = self_upgrade.release_inflight(self.state)
+        verify.assert_not_called()
+        self.assertEqual(failed, 0)
+        self.assertIn("(its attempt settled)", note)
+
+    def test_uninstall_release_edges(self):
+        self.crash_at_install(self.cfg)
+        mine = {"inflight": {"state_dir": str(self.state.resolve()), "target": "0.6.0"}}
+        with mock.patch.object(self_upgrade, "load_env_record", side_effect=[mine, {}]):
+            self.assertEqual(self_upgrade.release_inflight(self.state), (0, ""), "another took it meanwhile")
+        self_upgrade.state_path(self.state).write_text("not a journal")
+        with mock.patch.object(self_upgrade, "verify_installed", return_value=["changed x"]):
+            failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 1, "an unreadable journal is never taken as settled")
+        self.assertIn("(unknown) still holds", note)
+        self_upgrade.env_record_path().write_text("not json")
+        failed, note = self_upgrade.release_inflight(self.state)
+        self.assertEqual(failed, 1)
+        self.assertIn("cannot be read (JSONDecodeError); other installs stay held", note)
+
+    def test_a_sibling_keepawake_and_install_start_nothing_while_the_environment_is_unverified(self):
+        self.crash_at_install(self.cfg)  # B dies mid-install; its lock is free again
+        cfg_a, state_a = self.other_install()
+        log = self.home / "a-log"
+        with mock.patch.object(keepalive, "listener_up", return_value=False), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
+                mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = keepalive.keepawake(cfg_a, log, now=time.time())
+        restart.assert_not_called()
+        self.assertEqual(rc, 1)
+        self.assertIn("listener=down restarted=0 reason=upgrade-held upgrade=env-held", log.read_text())
+        self.assertIn("Sparrow is not restarted: the upgrade to 0.6.0 by the install in", err.getvalue())
+        self.assertIn(keepalive.UPGRADE_HELD, keepalive.REASON_HINTS)
+        self.assertIn("is not settled", self_upgrade.release_hold(state_a), "install starts nothing either")
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
+        self.assertIsNone(self_upgrade.release_hold(state_a))
+        with mock.patch.object(keepalive, "listener_up", return_value=False), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
+                mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            keepalive.keepawake(cfg_a, log, now=time.time())
+        restart.assert_called_once()
+
+    def test_a_dead_attempt_is_not_settled_while_the_environment_record_is_unreadable(self):
+        self.crash_at_install(self.cfg)
+        self_upgrade.env_record_path().write_text("not json")
+        before = self.inventory()
+        self.assertEqual(self.settle(time.time() + 1), "env-held", "the unreadable record holds first")
+        with self_upgrade.upgrade_lock(self.state), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self_upgrade.settle_attempt(self.cfg, self.state, time.time() + 1),
+                             "0.6.0:env-unknown", "settled directly, it still restores nothing")
+        self.assertEqual(self.inventory(), before, "nothing restored")
+        self.assertEqual(self_upgrade.load_state(self.state)["attempted"]["0.6.0"]["phase"], "installing")
+
+    def test_this_installs_settle_waits_while_a_siblings_attempt_is_unsettled(self):
+        cfg_a, _ = self.other_install()
+        self.crash_at_install(cfg_a)  # the sibling dies mid-install: unverified shared files
+        self.site.install("0.5.4")
+        log = self.home / "log"
+        for phase in ("quiesced", "installing"):  # settling would restart, or roll back
+            with self.subTest(phase=phase):
+                self_upgrade.save_state(self.state, {"attempted": {}})
+                self_upgrade._attempt(self.state, "0.6.0")
+                self_upgrade._phase(self.state, "0.6.0", phase, manager="detached")
+                journal = self_upgrade.state_path(self.state).read_text()
+                self.events.clear()
+                with mock.patch.object(keepalive, "listener_up", return_value=False), \
+                        mock.patch.object(keepalive, "restart_listener", return_value=(True, "r")) as restart, \
+                        mock.patch.object(self_upgrade, "restore") as restore, \
+                        mock.patch.object(runtime_text, "refresh_cache", return_value=None), \
+                        mock.patch.object(self_upgrade, "_run", self.fake()), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc = keepalive.keepawake(self.cfg, log, now=time.time() + 3600)
+                    self.assertEqual(self_upgrade.maybe_start(self.cfg, None, "0.5.4", time.time() + 3600),
+                                     "env-held")
+                self.assertEqual(rc, 1)
+                restart.assert_not_called()
+                restore.assert_not_called()
+                self.assertEqual(self.events, [], "no stop, start or install")
+                self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal, "left unsettled")
+                self.assertIn("upgrade=env-held", log.read_text().splitlines()[-1])
+
+    def test_a_hold_that_appears_between_the_settle_and_the_start_still_holds(self):
+        # The decision runs outside the lock, so the start re-checks the hold under it.
+        with mock.patch.object(self_upgrade, "env_hold", side_effect=[None, "a sibling began"]):
+            got, spawn = self.start(self.setup())
+        self.assertEqual(got, "env-held")
+        spawn.assert_not_called()
+        self.assertIn("upgrade: env-held: a sibling began", self.err)
+        self.assertFalse(self_upgrade.state_path(self.state).exists(), "nothing recorded")
+
+    def test_a_single_install_crash_is_restored_as_before(self):
+        self.crash_at_install(self.cfg)
+        self.events.clear()
+        self.assertEqual(self.settle(time.time() + 1), "0.6.0:rolled-back")
+        self.assertIn("stop", self.events)
+        self.assertEqual(self.site.version(), "0.5.4")
+        record = self_upgrade.load_env_record()
+        self.assertNotIn("inflight", record)
+        self.assertEqual((record["verified"]["version"], record["verified"]["state_dir"]),
+                         ("0.5.4", str(self.state.resolve())))
+
+    def test_a_primary_only_host_restores_even_past_its_own_newer_verified_record(self):
+        # Only another install's verified version retires a snapshot; the primary's own never does.
+        self.crash_at_install(self.cfg)
+        record = self_upgrade.load_env_record()
+        record["verified"] = {"version": "0.9.0", "at": time.time() + 1, "state_dir": str(self.state.resolve())}
+        self_upgrade.env_record_path().write_text(json.dumps(record))
+        self.assertIsNone(self_upgrade.env_hold(self.state), "its own attempt never holds it")
+        self.assertEqual(self.settle(time.time() + 2), "0.6.0:rolled-back")
+        self.assertEqual(self.site.version(), "0.5.4")
+
     def test_a_stale_attempt_that_left_target_residue_beside_old_metadata_is_restored(self):
         # Kewei's shape: target bytes and a target-only module, old 0.5.4 metadata kept, so
         # the version reads as the previous one and the stale RECORD cannot name the module.
@@ -3387,6 +3855,7 @@ class Upgrade(Base):
 
         def reset(now=base, kept=None):
             clock.time.return_value = now
+            self_upgrade.env_record_path().unlink(missing_ok=True)
             self.stop_ok = self.start_ok = True
             self.connected.side_effect = None
             for path in (self.state, self.site.root):
@@ -3418,7 +3887,7 @@ class Upgrade(Base):
         def attempt(target="0.6.0"):
             self_upgrade._attempt(self.state, target)
 
-        def dead(phase, drift=False, snap=True, restore_ok=True, target="0.6.0"):
+        def dead(phase, drift=False, snap=True, restore_ok=True, target="0.6.0", superseded=False):
             def run():
                 attempt(target)
                 if snap:
@@ -3434,6 +3903,9 @@ class Upgrade(Base):
                 self_upgrade._phase(self.state, target, phase, **fields)
                 if drift:
                     (self.site.site / "ag2_sparrow" / "__init__.py").write_text("drifted = 1\n")
+                if superseded:
+                    self_upgrade._env_inflight(self.state, target, self.site.distribution().version)
+                    self.verified_elsewhere("0.9.0")
                 failing = mock.patch.object(self_upgrade, "restore", side_effect=OSError("disk"))
                 with mock.patch.object(self_upgrade, "_run", self.fake()), \
                         (contextlib.nullcontext() if restore_ok else failing):
@@ -3465,7 +3937,10 @@ class Upgrade(Base):
             raising("wheel_inventory", {"side_effect": ValueError("no RECORD")}),
             raising("snapshot", {"side_effect": OSError("disk full")}),
             raising("unsupported_install", {"return_value": "an editable install"}),
-            attempt, not_above]
+            attempt, not_above,
+            # Another install verified a newer version after this attempt began: never restored.
+            dead("installing", superseded=True), dead("snapshot", drift=True, superseded=True),
+            dead("installing", snap=False, superseded=True)]
         # Settlement turns on the phase's kind: before quiescence, quiesced, or mutating.
         endings = keeping + [
             ok(install_out=f"installed: x\n{hook}\n"),
@@ -3517,6 +3992,22 @@ class Upgrade(Base):
                     ending()
         return saved
 
+    MISSING = object()
+
+    def verified_elsewhere(self, version, at=1.0, generation=None):
+        """Another install on this environment verified `version`: by default the next generation
+        after the record's, so after every attempt it holds; MISSING leaves the generation out."""
+        path = self_upgrade.env_record_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = json.loads(path.read_text()) if path.exists() else {}
+        if generation is None:
+            generation = record.get("generation", 0) + 1
+        verified = {"version": version, "at": at, "state_dir": str(self.home / "other-state")}
+        if generation is not self.MISSING:
+            verified["generation"] = record["generation"] = generation
+        record["verified"] = verified
+        path.write_text(json.dumps(record))
+
     def spawn_fails(self, now):
         with mock.patch.object(self_upgrade, "_spawn", return_value=False):
             self_upgrade.maybe_start(self.cfg, self.setup(), "0.5.4", now)
@@ -3538,7 +4029,8 @@ class Upgrade(Base):
                         ("crashed", "crashed", True), ("stop-failed", "stop-failed", False),
                         ("no-download", "no-download", False), ("started", "quiesced", True),
                         ("started", "restoring", True), ("started", "restoring", False),
-                        ("started", None, False)):
+                        ("started", None, False), ("superseded", "superseded", True),
+                        ("superseded", "superseded", False)):
             self.assertIn(variant, seen)
 
     @staticmethod
@@ -4434,8 +4926,9 @@ class Quiesce(Base):
         self.props = {"ActiveState": "inactive", "MainPID": 0, "ExecMainStartTimestampMonotonic": 0}
         self.calls = []
 
-        def systemctl(args, **kw):
-            self.calls.append(("systemctl",) + tuple(args))
+        def systemctl(args, unit=None, **kw):
+            # The argv the real helper runs: the literal tuple, then the unit.
+            self.calls.append(("systemctl",) + tuple(args) + ((unit,) if unit else ()))
             if args[1:2] == ("stop",):
                 pid = self.props["MainPID"]
                 if pid not in self.stubborn:
