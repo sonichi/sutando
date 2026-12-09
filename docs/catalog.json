@@ -639,6 +639,17 @@
    "status": "canonical",
    "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
    "last_verified": "2026-12-07"
+  },
+  "docs/mcp-turn-grants.md": {
+   "title": "Sparrow MCP turn grants",
+   "audience": [
+    "contributors",
+    "operators",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "Sparrow MCP per-turn grant loading, expiry validation, byte bounds and recovery after refused state",
+   "last_verified": "2026-12-09"
   }
  }
 }
