@@ -75,6 +75,7 @@ from sutando_platform import (  # noqa: E402
     probe_pids,
     process_executable as _platform_process_executable,
     process_snapshot as _platform_process_snapshot,
+    screen_capture_permission,
 )
 from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
@@ -4177,20 +4178,17 @@ def fix_screen_capture() -> str:
     """Restart the screen-capture server (:7845), guarded like startup.sh.
 
     Order matters: reap any existing listener first (a dead-perm or wedged
-    server holds the port and would block the new bind), then re-verify
-    Screen Recording with a real capture — an all-black denial PNG
-    compresses to ~43KB at 5K resolution, so <5000 bytes means the
-    permission is missing or stale. Starting a server without the perm
-    would recreate the stale-:7845 state startup.sh's PERM_OK gate exists
-    to prevent: every /capture answered with a black-PNG denial.
+    server holds the port and would block the new bind), then check Screen
+    Recording with the non-prompting preflight. A real capture here would make
+    macOS show its "would like to record this computer's screen" prompt, so a
+    denied permission means no capture and no server: one started without the
+    perm answers every /capture with a black-PNG denial. An unknowable verdict
+    starts the server, which fails open the same way.
     """
     subprocess.run("/usr/sbin/lsof -ti:7845 | xargs kill 2>/dev/null", shell=True, capture_output=True)
-    probe = Path("/tmp/sutando-healthfix-permcheck.png")
-    subprocess.run(["/usr/sbin/screencapture", "-x", str(probe)], capture_output=True)
-    size = probe.stat().st_size if probe.exists() else 0
-    probe.unlink(missing_ok=True)
-    if size < 5000:
-        return ("not restarted — Screen Recording permission missing/stale; grant it in "
+    permission = screen_capture_permission()
+    if permission == "denied":
+        return ("not restarted — Screen Recording permission not granted; grant it in "
                 "System Settings → Privacy & Security, fully quit the terminal app, re-run startup.sh")
     log_path = WORKSPACE_DIR / "logs" / "screen-capture.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4199,7 +4197,8 @@ def fix_screen_capture() -> str:
                      start_new_session=True)
     time.sleep(1.5)
     after = check_port(7845, "screen-capture")
-    return "restarted on :7845" if after["status"] == "ok" else (
+    unknown = " (Screen Recording permission could not be checked)" if permission == "unknown" else ""
+    return f"restarted on :7845{unknown}" if after["status"] == "ok" else (
         f"restart attempted but port check says {after['status']} — see {log_path}")
 
 
