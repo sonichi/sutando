@@ -234,6 +234,19 @@ class BearerStaysWithItsCloud(unittest.TestCase):
         self.assertEqual(sent, [], "the signed-out desktop's older session was used")
         self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
 
+    def test_without_a_vault_nothing_is_sent(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        with mock.patch.dict(sys.modules, {"vault_intercept": None}):
+            log = self.report(ru)
+        self.assertEqual(sent, [])
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_without_core_the_bare_key_is_sent_as_before(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        with mock.patch.dict(sys.modules, {"cloud_auth": None}):
+            self.report(ru)
+        self.assertEqual(sent, [(self.PROD + "/api/skills/usage", "Bearer sutk_prod")])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
