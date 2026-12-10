@@ -39,6 +39,26 @@ the agent still applies the execution surface's own acceptance, authority and
 completion checks. Changing a plan or snapshot can change the answer; this tool
 does not fence concurrent execution or certify that a task was completed.
 
+## Preview failed-task retries
+
+Pass `--retry TASK_ID` once for each failed task you want to reconsider:
+
+```bash
+python3 skills/task-sequencing/scripts/sequence.py plan.json --outcomes outcomes.json \
+  --retry research --retry draft
+```
+
+Each selected ID must be unique and explicitly marked `failed` in the outcomes
+file. The planner treats selected tasks as pending for this result and retains
+the other supplied states. If both `research` and its dependent `draft` failed,
+the preview puts `research` in `ready` and `draft` in `blocked`, waiting for
+`research` to complete. Unselected failures and cancellations still block
+their dependents.
+
+The preview leaves the input files untouched. After the execution surface
+confirms a retry outcome, use the updated observations for the next plan.
+Use the same command without retry flags to see the observed failures.
+
 ## Result contract
 
 Stdout is one JSON object with:
@@ -54,10 +74,13 @@ Stdout is one JSON object with:
   declaration order breaks ties inside each stage. These are not dispatch batches
   or a resource/concurrency limit.
 - `version`: result contract version, currently `1`.
+- `retry_requested`: selected failed task IDs in declaration order. This field
+  appears only in retry previews. Find those IDs in `ready` or `blocked`.
 
 Unknown fields, missing required fields, wrong types, duplicate JSON keys or IDs,
 repeated/unknown/self dependencies, cycles, unknown outcome IDs/states and
 inconsistent running/completed states are rejected before any result is printed.
+Unknown, duplicate or nonfailed retry selections are rejected the same way.
 The limits are 1,000 tasks, 10,000 dependency edges, and 1 MiB per input file.
 Graph ordering is iterative; JSON parser nesting limits depend on the interpreter.
 Malformed/unreadable input exits `2`, with a diagnostic on stderr and empty stdout.

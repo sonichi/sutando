@@ -295,6 +295,69 @@ class CliTests(unittest.TestCase):
         self.assertEqual((cycle.returncode, cycle.stdout), (2, ""))
         self.assertIn("cycle", cycle.stderr)
 
+    def test_actual_cli_previews_selected_retries_without_changing_observations(self):
+        self.plan_file.write_text(json.dumps(plan(
+            "prepare", "fetch", {"id": "build", "depends_on": ["fetch", "prepare"]},
+            "audit", "approval", "report",
+            {"id": "ship", "depends_on": ["build", "audit", "approval"]},
+        )))
+        self.outcomes.write_text(json.dumps({
+            "prepare": "completed", "fetch": "failed", "build": "failed",
+            "audit": "failed", "approval": "cancelled", "report": "running",
+        }))
+        before = {p.name: p.read_bytes() for p in self.directory.iterdir()}
+        args = (self.plan_file, "--outcomes", self.outcomes)
+        observed = self.run_cli(*args)
+        preview = self.run_cli(*args, "--retry", "build", "--retry", "fetch")
+        self.assertEqual((preview.returncode, preview.stderr), (0, ""))
+        self.assertEqual(json.loads(preview.stdout), {
+            "version": 1, "ready": ["fetch"], "running": ["report"],
+            "completed": ["prepare"], "failed": ["audit"], "cancelled": ["approval"],
+            "blocked": [
+                {"id": "build", "waiting_for": ["fetch"], "blocked_by": []},
+                {"id": "ship", "waiting_for": ["build", "audit", "approval"],
+                 "blocked_by": ["audit", "approval"]},
+            ],
+            "order": ["prepare", "fetch", "audit", "approval", "report", "build", "ship"],
+            "waves": [["prepare", "fetch", "audit", "approval", "report"], ["build"], ["ship"]],
+            "retry_requested": ["fetch", "build"],
+        })
+        self.assertEqual(observed.returncode, 0)
+        self.assertNotIn("retry_requested", json.loads(observed.stdout))
+        self.assertEqual(json.loads(observed.stdout)["failed"], ["fetch", "build", "audit"])
+        self.assertEqual(self.run_cli(*args).stdout, observed.stdout)
+        self.assertEqual({p.name: p.read_bytes() for p in self.directory.iterdir()}, before)
+
+    def test_main_refuses_invalid_retry_selections(self):
+        self.plan_file.write_text(json.dumps(plan("a", "b", "c", "d", "e", "f")))
+        self.outcomes.write_text(json.dumps({
+            "a": "failed", "b": "cancelled", "c": "completed", "d": "running", "e": "pending",
+        }))
+        args = (self.plan_file, "--outcomes", self.outcomes)
+        cases = [
+            ((*args, "--retry", task_id), "must be reported failed")
+            for task_id in ("missing", "b", "c", "d", "e", "f")
+        ] + [
+            ((self.plan_file, "--retry", "a"), "must be reported failed"),
+            ((*args, "--retry", "a", "--retry", "a"), "duplicate retry task: a"),
+            ((*args, "--retry", "first\nsecond"), "retry task must be a plain identifier"),
+        ]
+        for argv, diagnostic in cases:
+            with self.subTest(argv=argv):
+                rc, out, err = self.call_main(list(map(str, argv)))
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn(diagnostic, err)
+                self.assertEqual(len(err.splitlines()), 1)
+
+    def test_retry_input_does_not_mutate_caller_outcomes(self):
+        states = {"fetch": "failed"}
+        selected = ["fetch"]
+        p = plan("fetch", {"id": "build", "depends_on": ["fetch"]})
+        self.assertEqual(planner.plan_sequence(p, states, retry_ids=selected)["ready"], ["fetch"])
+        self.assertEqual((states, selected), ({"fetch": "failed"}, ["fetch"]))
+        with self.assertRaisesRegex(ValueError, "list or tuple"):
+            planner.plan_sequence(p, states, retry_ids="fetch")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
