@@ -21,8 +21,9 @@ classifiers = [
   "Operating System :: MacOS",
   "Intended Audience :: Developers",
 ]
-# Zero third-party runtime deps — the client is stdlib-only (urllib/json/...).
-dependencies = []
+# One third-party runtime dep: `cryptography`, for a card's sealed input (card_seal: ECDH P-256, HKDF,
+# AES-GCM), which the stdlib has no primitives for. Everything else is stdlib-only (urllib/json/...).
+dependencies = ["cryptography>=42"]
 
 [project.urls]
 Homepage = "https://ag2.space"
@@ -59,14 +60,14 @@ include = ["ag2_sparrow*"]
 
 # Non-Python files the Hatch adapter installs; they must ship in the wheel.
 [tool.setuptools.package-data]
-# the guarded pane-key send and its bounded wait, vendored from src/
-"ag2_sparrow" = ["*.sh"]
+# the guarded pane-key send and its bounded wait, and the digest allowlist's config declaration, vendored from src/
+"ag2_sparrow" = ["*.sh", "public_digest.manifest.json"]
 "ag2_sparrow.adapters.hatch" = ["*.sh", "*.json"]
 "ag2_sparrow.adapters.claude_routine" = ["*.md"]
 "ag2_sparrow.adapters.claude_cloud_session" = ["*.md"]
 # the ag2space-inbox plugin claude-local loads by default (its harness tests stay in the repo)
 "ag2_sparrow.adapters.claude_code" = ["ag2space-inbox/.claude-plugin/plugin.json", "ag2space-inbox/hooks/*.json",
-                                      "ag2space-inbox/hooks/*.ts"]
+                                      "ag2space-inbox/hooks/*.ts", "ag2space-inbox/types/*.d.ts"]
 
 [tool.setuptools.dynamic]
 version = { attr = "ag2_sparrow.__version__" }

@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 41 of them, including outbox.py and its
+canonical for those modules — currently 54 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -58,6 +58,10 @@ MAP = {
     "src/workspace_lock.py": "workspace_lock.py",
     "src/chat_secret_filter.py": "chat_secret_filter.py",
     "src/policy/egress/result.py": "team_result_guard.py",
+    # which digests a Team result may carry; the guard and the chat filter share it
+    "src/policy/egress/public_digest.py": "public_digest.py",
+    # its config declaration; the helper reads it from beside itself
+    "src/policy/egress/public_digest.manifest.json": "public_digest.manifest.json",
     "src/policy/guardrail.py": "team_guardrail.py",
     "src/vault_set_grammar.py": "vault_set_grammar.py",
     "src/send_failure_policy.py": "send_failure_policy.py",
@@ -89,6 +93,10 @@ MAP = {
     # the tmux tri-state probe and the guarded pane-key send with its two shell scripts
     "src/tmux_probe.py": "tmux_probe.py",
     "src/tmux_pane_keys.py": "tmux_pane_keys.py",
+    # what typing /model into Claude Code relies on, shared with the core's model-switch skill
+    "src/claude_model_switch.py": "claude_model_switch.py",
+    # the one reader of a CLI's input box (the core's pane gate re-exports it); claude_model_switch imports it
+    "src/pane_composer.py": "pane_composer.py",
     "src/tmux-pane-keys.sh": "tmux-pane-keys.sh",
     "src/bounded-wait.sh": "bounded-wait.sh",
     # the HITL decision domain and store (the claude-local card's CAS), imports relative-first
@@ -99,6 +107,17 @@ MAP = {
     "src/hitl/projector.py": "hitl/projector.py",
     "src/hitl/renotify.py": "hitl/renotify.py",
     "src/hitl/replies.py": "hitl/replies.py",
+    "src/hitl/recovery.py": "hitl/recovery.py",
+    # agent panel cards: connector_cards builds, records and judges clicks with the core's own code
+    "src/agent_card.py": "agent_card.py",
+    "src/issued_cards.py": "issued_cards.py",
+    "src/local_record.py": "local_record.py",
+    # what anyone but the owner is told about the account and model, and the words that ask
+    "src/card_words.py": "card_words.py",
+    # a CLI sign-in run by a detached supervisor, and Claude Code's code handoff built on it, shared with the
+    # core's account card
+    "src/detached_login.py": "detached_login.py",
+    "src/claude_signin_handoff.py": "claude_signin_handoff.py",
 }
 PKG_DIR = Path(__file__).resolve().parent.parent / "ag2_sparrow"
 REPO_ROOT = Path(__file__).resolve().parents[3]

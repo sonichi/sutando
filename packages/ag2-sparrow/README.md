@@ -222,6 +222,27 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+## Task headers for any engine
+
+Each task file carries the broker's facts as plain `key: value` lines above `task:`. Any engine's
+parser can read them, and a line in the message body cannot claim them. Each line is written only
+when the broker sends a value.
+
+| Header | Value | Meaning |
+|---|---|---|
+| `mentions` | comma-separated mxids | Who the message @-mentions, not counting the sender |
+| `mentions_you` | `true` / `false` | Whether the message mentions this agent |
+| `replied_to` | mxid | Sender of the message this one replies to |
+| `replied_to_you` | `true` / `false` | Whether that sender is this agent |
+| `thread_starter` | mxid | Sender of the thread's root message (thread messages only) |
+| `you_in_thread` | `true` / `false` | Whether this agent has posted in that thread |
+| `addressed_via` | `owner` (the only value) | The agent was woken because its owner was mentioned or replied to, in a room that opted in. Absent otherwise |
+
+The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,
+`source_room_id`, `room_members`, `room_member_count`, `channel_kind`) sits above `task:` too.
+The Sutando prose block that follows `access_tier` on owner tasks is off with
+`SPARROW_TASK_PRELUDE=none`.
+
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
 Sparrow carries messages. To do more in AG2 Space as the agent, such as Room Commons
@@ -249,6 +270,14 @@ token is sent. It never reaches the MCP server.
 The helper reads the token the way `ag2-sparrow` does. When Sparrow read it from the
 `.env` named by `AG2_DEVICE_ENV`, the printed helper names that file. When it came from
 the environment, Claude Code needs `REMOTE_TASK_TOKEN` in its environment too.
+
+`ag2-sparrow-mcp acp` makes the same exchange and prints the ACP `McpServer` (`type: http`, the MCP URL,
+an `Authorization` header with the access token) for an ACP client that takes headers rather than a
+helper (the Antigravity adapter does not use it: over HTTP nothing would filter the server's tools). `ag2-sparrow-mcp descriptor --env-file <the
+agent's .env>` prints, without minting, the non-secret descriptor the desktop's stdio `ag2-mcp-proxy` reads
+(`AG2_MCP_DESCRIPTOR`) for that file: for a seat `.env`, the `token_format: "raw"` form naming the raw
+token file it points at. It reads only that file (and that token file), never a token from the environment
+or the vault, because the proxy mints from that file alone.
 
 Check it with `ag2.whoami`: it answers `Authenticated as @<agent> (agent)`. Agents
 whose kind is `sutando` or `acp` can make the exchange; others get a 401 naming the reason.
@@ -403,8 +432,9 @@ minute before it exits, so its service manager does not restart it in a loop.
 resolves them (`AGENT_CONNECT_TASK_DIR` / `AGENT_CONNECT_RESULT_DIR` /
 `AGENT_CONNECT_STATE_DIR`, else under `~/.ag2-sparrow/`), so run `install` with
 the same environment as Sparrow, or pass `--task-dir` / `--result-dir` /
-`--state-dir`. `GATEWAY_INSTANCE` (empty for the primary gateway) is taken from
-the environment, or from `--gateway-instance`; it names the status file the
+`--state-dir`. `GATEWAY_INSTANCE` (empty for the primary gateway) is the
+install's `--instance` (see [Two listeners on one host](#two-listeners-on-one-host)),
+or the primary install's `--gateway-instance`; it names the status file the
 heartbeat and `verify` read, picks which tasks the hook wakes for (a named
 instance's are `task-<instance>~<id>`), and the outbox `reply` waits on
 (`.outbox.<instance>`), both read through the bridge's own `gateway_instance` rules. `--activity-file` moves the marker.
@@ -415,7 +445,7 @@ hook run (`FAIL` while the hook has never run, has not run in the last 2
 minutes, or runs a script other than this ag2-sparrow's; see
 [Upgrading the hook](#upgrading-the-hook)), the
 reply command (the absolute path `install` recorded, still executable; `install`
-refuses to run when it finds none beside its Python or on `PATH`), the tools the script needs (`jq`, `flock`, `timeout`) and the heartbeat, a `NOTE keepalive:`
+refuses to run when it finds none beside its Python or on `PATH`), the tools the script needs (`jq`, `flock`, `timeout`; macOS ships neither of the last two, and the hook itself logs `ag2-sparrow-hatch missing tools` and wakes no one while one is missing) and the heartbeat, a `NOTE keepalive:`
 line with the keepalive state and the health row Sparrow reports (a `FAIL keepalive:` line,
 counted, once the row is abnormal, naming the command to register), plus a `service`
 line: `PASS` when `ag2-sparrow.service` is installed and enabled, `FAIL` when it
@@ -515,6 +545,18 @@ ag2-sparrow` and a restart (re-running `install` does both). A path with
 whitespace, a quote, a backslash, `$` or `;` cannot go in the unit unquoted, so
 `install` skips the service and says which; other characters, non-ASCII
 included, are written as they are (`%` doubled).
+
+To put the token in that file, pipe it into `ag2-sparrow-hatch set-token`
+(on a terminal it asks for it without echo); it is never an argument. The
+token is the bare `<relay_url>|<secret>` or its `REMOTE_TASK_TOKEN=` line, as
+`relay.token.issue` returns it. `set-token` replaces the file's token lines
+(`REMOTE_TASK_TOKEN`, `AG2_REMOTE_TOKEN` and their URL keys) with one
+`REMOTE_TASK_TOKEN=` line, keeps every other line, and writes the file mode 600
+through a temp file and a rename; it prints only that the token was saved.
+With `--agent <mxid>` it refuses, before reading the token, when the install
+config or the file names a different agent, so another agent's listener keeps
+its token; `--replace` writes anyway. Sparrow reads the token at startup, so
+restart it afterwards (`systemctl --user restart ag2-sparrow`).
 
 Then `install` runs `systemctl --user daemon-reload` (only when the unit
 changed), `systemctl --user enable --now ag2-sparrow.service`, and
@@ -840,6 +882,104 @@ upgraded. A changed hook definition is not applied: the hook wakes the agent onc
 with install's `REQUIRED hook:` line. `AUTO_UPGRADE=0` in the install config turns
 self-upgrade off; install keeps it.
 
+### Two listeners on one host
+
+One Hatch host can run a second Sparrow beside the first, for example one agent on
+s.space and another on dev.s.space. Each is a named install: pass `--instance NAME`
+(1 to 32 lowercase letters, digits, `_` and `-`, starting with a letter or digit, so it
+is a valid unit name, path and shell word) to `install` and to every later command,
+before or after the subcommand. Without it, `install` alone reads `GATEWAY_INSTANCE`
+from its environment; every other command acts on the primary install, whose names are
+the unsuffixed ones above and stay as they are. The commands install writes for a named
+install (hook prompt, keepawake task, health command) pass `--instance` themselves.
+A named install refuses (exit 2) a `SPARROW_HATCH_CONFIG` that is not its own config,
+and its hook script never reads that variable. Its `install` likewise refuses an
+`AG2_DEVICE_ENV` that is not its own token file (`relay.NAME.env`).
+
+```sh
+ag2-sparrow-hatch install --mxid @prod-agent:s.space    # token in ~/.config/ag2-sparrow/relay.env
+ag2-sparrow-hatch install --instance dev --mxid @dev-agent:dev.s.space    # relay.dev.env
+ag2-sparrow-hatch --instance dev verify
+```
+
+The named install is its own set of files, and installing, verifying, upgrading or
+uninstalling it never touches the primary's:
+
+| Primary | Instance `dev` |
+| --- | --- |
+| hook `ag2-sparrow-hatch`, `~/hooks/scripts/ag2-sparrow-hatch.sh` | hook `ag2-sparrow-hatch.dev`, `~/hooks/scripts/ag2-sparrow-hatch.dev.sh` (an upgrade's copy: `ag2-sparrow-hatch.dev.<sha12>.sh`) |
+| `~/.config/ag2-sparrow-hatch/` (config, staged definition, script record) | `~/.config/ag2-sparrow-hatch.dev/` |
+| `ag2-sparrow.service` | `ag2-sparrow.dev.service` |
+| task, result and state dirs as `ag2-sparrow` resolves them | `~/.ag2-sparrow/instances/dev/{task_dir,result_dir,state}` (the `AGENT_CONNECT_*` variables are not read for it; pass `--task-dir`, `--result-dir`, `--state-dir` to move them) |
+| keepawake task `sparrow-keepawake`, log `~/keepalive-probe.log` | `sparrow-keepawake.dev`, `~/keepalive-probe.dev.log` |
+| relay token in `~/.config/ag2-sparrow/relay.env` | `~/.config/ag2-sparrow/relay.dev.env` (`AG2_DEVICE_ENV` overrides the primary's; a named install accepts only its own) |
+| `GATEWAY_INSTANCE` empty, or the primary's `--gateway-instance` | `GATEWAY_INSTANCE=dev` |
+
+Its hook script reads its own config and lock, and every command it hands the worker,
+like the hook prompt, the keepawake task and Sparrow's health command, carries
+`--instance dev`, for example `ag2-sparrow-hatch --instance dev reply <result_file>`.
+`install` refuses a task, result or state dir another install on the host already
+uses. The activity marker (`~/.muse/last_active`) and the cron dir are shared: they
+belong to the host's worker and scheduler, not to one listener. The package is shared
+too: every install on one Python environment takes that environment's upgrade lock
+(`~/.ag2-sparrow/upgrade-locks/<hash of sys.prefix>.lock`) with its own, so only one of
+them upgrades, rolls back or restarts at a time; each keeps its own journal in its state
+dir. Beside that lock, the environment's record (`<same name>.json`) holds the attempt now
+changing its files (which install, its target and its snapshot) and the last version verified
+there. A new upgrade waits (`upgrade=env-held` on the keepawake line) while another install's
+attempt is unsettled. The record orders attempts and verified versions by a generation counter
+it raises under the lock, never by clock. A crashed attempt is restored only when no newer
+verified install provably exists. When another install verified at a later generation it is
+settled as `superseded`, nothing restored. When the order cannot be established (no generation,
+equal ones, or a crash from before the record on a host where another install exists or verified)
+it is `order-unknown`: no file changes, nothing restarts or starts this install's listener or
+any other install's (in whatever phase the attempt died), and the log says how to
+clear it: `pip install --force-reinstall --no-deps ag2-sparrow==<version>` for the version the
+environment should run, then `ag2-sparrow-hatch [--instance NAME] install`, which settles the
+attempt once the installed files verify.
+While another install's attempt is unsettled, keepawake settles nothing of its own (settling can
+restart or roll back) and restarts no listener (`reason=upgrade-held`), and `install` starts none. `uninstall --keepalive` removes the keepawake that settles an install's
+attempt, so it clears that install's in-flight entry from the record, restoring nothing, but only
+once the environment is verified: the attempt settled, or the installed files verify against
+their RECORD. Otherwise it keeps the hold and prints how to clear it: `pip install
+--force-reinstall --no-deps ag2-sparrow==<version>`, deleting any file it names as unrecorded,
+then `uninstall --keepalive` again. A record that cannot be read holds every install's upgrades
+and settles no dead attempt: once the installed files verify, remove it.
+The other install's Sparrow keeps its old code until it restarts.
+
+A primary installed earlier with `--gateway-instance NAME` (or `GATEWAY_INSTANCE`
+in its environment) keeps that name under the unsuffixed files: `--instance NAME`
+acts on it while no `ag2-sparrow-hatch.NAME` install exists.
+
+### Hook-driven fetch (prototype, off by default)
+
+Hatch reaps every process a tool run started some minutes after the run ends, the Sparrow the
+keepawake starts included, so between keepawake runs no listener is up and a message waits up to
+15 minutes. `ag2-sparrow-hatch install --hook-fetch` writes `HOOK_FETCH=1` to the install config
+(`--no-hook-fetch` writes `0`; without either, install keeps what the config says). Then each hook
+run, before it lists the task dir, starts one bounded Sparrow pass when no Sparrow is serving:
+`ag2-sparrow` with `REMOTE_TASK_ONCE_S=5` and the keepawake's own environment polls the relay once,
+writes and acks what is served exactly as the long-running bridge does, drains outbound once
+(replies queued by `reply` included), and exits. The pass is killed at 8 s, inside the 12 s the
+hook gives that step and the hook's 30 s `script_timeout_secs`; a relay that is slow or down ends
+the pass quietly. Every relay request, held-task ack, media download and intake wait before the
+outbound drain ends by the pass's intake deadline (a media download leaves its task's ack 1 s of
+it): a download that cannot finish leaves the marker in the task, which is still written and acked,
+never re-served. The outbound drain runs inline, so nothing outlives the pass's save and lock
+release. A timed-out poll is not a successful poll. A pass polls only once it has proved it holds
+both locks. The keepawake rules below apply only with `HOOK_FETCH=1`. The hook script itself does
+not change.
+
+A bridge counts as serving only while its own status file shows a successful poll in the last
+90 s. The pass takes the same poller and identity locks a bridge takes and stands down (exit 75)
+when one is held, writing why to `state/gateway-hook-pass.json` (not the bridge's status); a bridge that starts while a pass runs waits up to 15 s for it instead of
+standing down. The hook never takes a live holder's lock; the keepawake stops a holder with no
+successful poll for 600 s (`listener=wedged`), proves it gone, and then the hook takes over. A
+gateway that refuses the relay token is reported as `token-rejected` (keepalive line, status and
+health row) and is not retried, by keepawake or hook, until the token file changes (or hourly). Any engine
+behind the Hatch hook sees the same task files and the same `reply` command; only how often
+tasks arrive changes. `REMOTE_TASK_ONCE_S` on a bridge outside Hatch runs that one pass the same way.
+
 ### Not from the single-file downloads
 
 Install the adapter with pip: the zipapp and the Linux binary
@@ -883,6 +1023,7 @@ task delivery — a channel failure never affects the task loop.
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
+| `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks; `none` leaves it out, for an engine without Sutando's skills. Any other value keeps the default |
 
 ## Directories & single source
 

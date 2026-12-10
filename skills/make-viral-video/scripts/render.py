@@ -428,17 +428,36 @@ def render_slate_frame(series_title: str, episode: str, date: str, out_path: Pat
     base.save(out_path, "PNG")
 
 
-def synthesize_tts(text: str, out_path: Path, provider: str = "GEMINI",
-                    gemini_voice: str = "Aoede", openai_voice: str = "sage"):
-    """Render full narration to mp3. gemini-tts (free) → openai-tts fallback.
+def synthesize_tts(text: str, out_path: Path, provider: str = "LOCAL",
+                    gemini_voice: str = "Aoede", openai_voice: str = "sage",
+                    local_voice: Optional[str] = None):
+    """Render full narration to mp3.
+
+    LOCAL (default): skills/local-tts (Kokoro-82M on this Mac, no API key). A local failure
+    raises; it never falls back to a cloud provider the caller did not choose.
+    GEMINI: gemini-tts, with the openai-tts fallback. OPENAI: openai-tts.
 
     Voice options:
+      local_voice: a Kokoro voice id (af_heart, am_michael, bf_emma, ...); None uses the
+        local-tts manifest default
       gemini_voice: Aoede (alto/neutral, default), Charon (baritone news-anchor —
         Susan/Lucy 2026-05-10 finding: matches Mini Wire's news-explainer shape
         better than Aoede), Kore (mid expressive), Puck (high conversational)
       openai_voice: sage (default), nova, alloy, etc.
     """
     repo_root = Path(__file__).resolve().parents[3]
+    if provider == "LOCAL":
+        local_script = repo_root / "skills" / "local-tts" / "scripts" / "synthesize.sh"
+        cmd = ["bash", str(local_script), "--out", str(out_path)]
+        if local_voice:
+            cmd += ["--voice", local_voice]
+        try:
+            subprocess.run(cmd + ["--", text], check=True)
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            raise RuntimeError(
+                f"local-tts failed ({e}); pass --tts-provider OPENAI or GEMINI to use a cloud voice"
+            ) from e
+        return f"LOCAL:{local_voice or 'default'}"
     if provider == "GEMINI":
         gemini_script = repo_root / "skills" / "gemini-tts" / "scripts" / "synthesize.sh"
         if gemini_script.exists():
@@ -545,12 +564,15 @@ def concat_clips_with_audio(clip_paths: list, narration_path: Path, out_path: Pa
 def main():
     p = argparse.ArgumentParser(description="Render make-viral-video output")
     p.add_argument("--workdir", required=True, help="state/viral-{ts}/ directory")
-    p.add_argument("--tts-provider", default="GEMINI", choices=["GEMINI", "OPENAI"])
+    p.add_argument("--tts-provider", default="LOCAL", choices=["LOCAL", "GEMINI", "OPENAI"],
+                   help="LOCAL = Kokoro on this Mac (default); GEMINI / OPENAI only when chosen.")
+    p.add_argument("--local-voice", default=None,
+                   help="Kokoro voice id for LOCAL (default: the local-tts manifest's voice).")
     p.add_argument("--gemini-voice", default="Aoede",
                    choices=["Aoede", "Charon", "Kore", "Puck"],
                    help="Gemini TTS voice (Charon is news-anchor baritone).")
     p.add_argument("--openai-voice", default="sage",
-                   help="OpenAI TTS voice (used only if Gemini fallback path).")
+                   help="OpenAI TTS voice (OPENAI, or the GEMINI fallback path).")
     p.add_argument("--series-title", default="Mini Wire",
                    help="Branded series name shown on the end-card slate (set empty to skip slate).")
     p.add_argument("--episode", default="001", help="Episode number for slate (e.g. '001')")
@@ -717,7 +739,8 @@ def main():
     provider_used = synthesize_tts(full_narration, narration_path,
                                    provider=args.tts_provider,
                                    gemini_voice=args.gemini_voice,
-                                   openai_voice=args.openai_voice)
+                                   openai_voice=args.openai_voice,
+                                   local_voice=args.local_voice)
     print(f"[render] narration via {provider_used}", file=sys.stderr)
 
     try:
