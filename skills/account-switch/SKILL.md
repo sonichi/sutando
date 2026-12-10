@@ -183,7 +183,10 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   "Signed in again as <label>. Sessions follow on their next request." Nothing restarts. The core folder's item is
   marked (a 16-hex hash, never the item) when the tap starts the sign-in; if the item differs from that mark at
   the end (a switch made while the sign-in page was open), or the saved copy changed meanwhile, the new sign-in
-  is not put in use, and the card says it is saved. While the core
+  is not put in use, and the card says it is saved. The mark is bound to the folder's item name, so the same
+  item copied to another folder does not pass. No Sign in again while the core signs its requests with an API
+  key (an `apiKeyHelper`, ours or another): the button is not offered, and a sign-in that finds one is saved,
+  not put in use, and the card says so. While the core
   is signed out, the task watcher runs these taps itself (below).
 - **Add API key… on a self-run Claude core** (`scripts/claude_api_keys.py`). A card ("Add API key", its own id)
   shows a box sealed to a key pair made for that one box (`card_seal`), "Save key" and "Cancel"; the owner pastes

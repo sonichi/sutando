@@ -65,6 +65,8 @@ NO_VALUE = ("This app can't send the sign-in code securely yet, so I took nothin
             + " Finish on the computer that runs the core.")
 BAD = "That isn't the code the sign-in page shows, so I ended the sign-in. " + NOTHING + " Tap Add account… to start again."
 FAILED = "The sign-in didn't finish: %s. " + NOTHING + " Tap Add account… to try again."
+HELPER = ("{label}'s new sign-in is saved, but the core signs its requests with an API key, so it isn't in use. "
+          "Pick {label} on the account card to use it.")
 NOT_SUBSCRIPTION = ("That sign-in isn't a Claude subscription (claude.ai) account; only those can be added here. "
                     + NOTHING)
 # The core's own sign-in is already saved, and every card refreshes that copy from the core's folder.
@@ -113,6 +115,12 @@ def _mode(d: Path) -> list:
         return (d / MODE_FILE).read_text(encoding="utf-8").split()
     except OSError:
         return []
+
+
+def helper_in_use(cdir: Path) -> bool:
+    """Whether the core signs its requests through an `apiKeyHelper` (ours, another, or settings unreadable)."""
+    import claude_api_keys
+    return claude_api_keys.active(cdir) != "" or claude_api_keys.foreign(cdir)
 
 
 def renewing(d: Path) -> bool:
@@ -322,6 +330,8 @@ def give(ws: Path, cdir: Optional[Path], nonce: str, click: dict, *, run=subproc
             except (signins.NotAdded, signins.KeychainError, OSError) as e:
                 return {"outcome": "failed", "words": again(FAILED % (str(e) if isinstance(e, signins.NotAdded) else
                                                                         "the new sign-in could not be saved"), renew)}
+            if renew and helper_in_use(cdir):
+                return dict(got, outcome="saved", words=HELPER.format(label=got["label"]))
             if renew:
                 done, words = signins.put_in_use(ws, cdir, got["key"], got["fp"], mode["start"])
                 return dict(got, outcome="renewed" if done else "saved", words=words)

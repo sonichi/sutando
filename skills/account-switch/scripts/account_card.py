@@ -834,7 +834,8 @@ def forget_items(others: list, names: dict) -> list:
 
 def signin_here(cur: dict, signed_out: bool) -> bool:
     """Whether a signed-out card offers Sign in again: a self-run Claude core's own sign-in, in its Keychain."""
-    return bool(signed_out and cur.get("local") and not cur.get("blocked") and cur.get("runtime") != "codex")
+    return bool(signed_out and cur.get("local") and not cur.get("blocked") and cur.get("runtime") != "codex"
+                and not cur.get("helper"))
 
 
 def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "", retry: bool = False,
@@ -1253,7 +1254,7 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
         note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS,
                                     api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
-                   replace=got["replace"], seen=got["seen"])
+                   replace=got["replace"], seen=got["seen"], helper=claude_add.helper_in_use(cdir))
         mine = next((s["label"] for s in every if s["current"]), "")
         if cur.get("email") and mine.lower().startswith(cur["email"].lower()):
             cur = dict(cur, shown=mine)  # the saved label names the organisation when two share the email
