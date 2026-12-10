@@ -144,6 +144,22 @@ class RefuseUndeliverable(unittest.TestCase):
     def test_a_task_file_that_cannot_be_archived_does_not_fail_the_publish(self):
         tid = "task-cron-hourly-stuck"
         self._task(tid, CRON_TASK)
+        # A file where tasks/archive/ belongs makes the CLI's real move fail.
+        (self.ws / "tasks" / "archive").rmdir()
+        (self.ws / "tasks" / "archive").write_text("", encoding="utf-8")
+        proc, target = self._publish(tid, "[no-send] done\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(target.exists())
+        self.assertEqual([p.read_text(encoding="utf-8") for p in self._archived(tid)], ["[no-send] done\n"])
+        self.assertIn("nothing would retire", proc.stdout)
+        self.assertIn(f"archive_file(tasks, {tid}) failed", proc.stderr)
+        self.assertFalse((self.ws / "tasks" / f"{tid}.txt").exists())
+        self.assertEqual((self.ws / "tasks" / f"{tid}.txt.archive-failed").read_text(encoding="utf-8"),
+                         CRON_TASK.format(tid=tid))
+
+    def test_retire_task_file_returns_false_when_the_task_stays_live(self):
+        tid = "task-cron-hourly-live"
+        self._task(tid, CRON_TASK)
         for mod in MODULES:
             with self.subTest(mod=mod.__name__), mock.patch.dict("os.environ", {
                     "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}), \
