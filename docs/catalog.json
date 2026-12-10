@@ -607,7 +607,7 @@
    ],
    "status": "canonical",
    "canonical_for": "DotSpace resolution: which homeservers are AG2-operated, the well-known block and the core.dotspace config",
-   "last_verified": "2026-10-28"
+   "last_verified": "2026-12-09"
   },
   "docs/task-wedge-detection.md": {
    "title": "Task wedge detection and coverage",
