@@ -522,9 +522,20 @@ or refused core turn. Read `<workspace>/state/quota-state.json` (written by the 
 now, so two organisations under one sign-in address are told apart; that output is for the owner. A
 core paused on "usage limit reached" resumes on its own at `resets_at_5h`; switching to a smaller
 model (above) is the way to keep going before then. A core that died on a limit is not relaunched
-until the reset (or a backoff of 5 to 60 minutes when none is given), and the owner gets one DM
-saying so; on the desktop the same moment presents the `core-model` card. Picking a model there
-(Agent Settings, Runtime, Model) while the core is held writes it and starts the core on it at once;
+until the reset (or, when none can be read, a retry every 5 minutes for a usage limit and a
+backoff of 5 to 60 minutes for a rate limit), and the owner gets one DM saying so; on the desktop
+the same moment presents the `core-model` card. The 5-minute tries are one pause: one DM, and the
+card is kept up throughout, renewed every 30 minutes; a model or account switch, or a limit that
+needs other help (another account, not another model, or the reverse), starts a new pause and DM.
+While a window that covers every model is used up, it names the limit, with its own reset; a model's
+own window that lifts later names the next hold.
+A usage limit is held until its own reset, however far, and its hold (`state/core-limit-hold.json`)
+says which limit it is: `window` (`five_hour` or `seven_day`), `all_models` (whether every model is
+covered) and `reset_at`, with the same in words in `reason` ("core paused: weekly usage limit on all
+models, resets ..."). A limit that covers every model offers another account in that DM, not
+another model, and presents no `core-model` card, whose controls only change the model. Picking a
+model on that card (Agent Settings, Runtime, Model) while the core is held writes it and starts
+the core on it at once;
 a hold binds only the model family it was seen on, so the watchdog revives a core switched away from
 it too. While it is held, the owner's bare reply "switch to <model>" sets the model for the next
 launch (`switch-model.sh --offline`) and lifts the hold; "retry now" lifts it as is; the next revive
