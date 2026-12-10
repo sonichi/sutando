@@ -342,6 +342,9 @@ resolve_claude_credential_proxy() {
       PROXY_EXPECTED="launchd job loaded"
     elif pgrep -f 'credential-proxy\.(js|ts)( |$)' > /dev/null 2>&1; then
       PROXY_EXPECTED="proxy process running"
+    elif [ -n "${SUTANDO_APP_SUPPORT:-}" ]; then
+      # The desktop app always runs the proxy; across an app restart it may not be spawned yet.
+      PROXY_EXPECTED="desktop app supervises it"
     fi
     if [ -n "$PROXY_EXPECTED" ]; then
       # Bounded wait (~10s): a supervised proxy can bind seconds after this
