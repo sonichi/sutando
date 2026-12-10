@@ -707,7 +707,77 @@ def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
             _forget_intent(ws, key)
             raise PartialSave(NOT_KEPT if isinstance(e, KeychainError) else NOT_LISTED) from None
         _forget_intent(ws, key)
-    return {"key": key, "label": label_of(acct), "replaced": replaced}
+    return {"key": key, "label": label_of(acct), "replaced": replaced, "fp": _fp(oauth)}
+
+
+RENEWED = "Signed in again as {label}. " + ADOPT
+NOT_IN_USE = ("{label}'s new sign-in is saved, but I couldn't put it in use: {why}. Pick {label} on the account card "
+              "to use it.")
+
+
+def put_in_use(ws: Path, cdir: Path, key: str, fp: str) -> tuple:
+    """(ok, words): the sign-in the owner just made for `key` (saved by `adopt`, fingerprint `fp`) put in the
+    core's folder in place of the one there, expired or not, with `key`'s identity. Unlike `switch`, the
+    folder's sign-in is never saved over `key`'s copy (it is the one being replaced), and no health check
+    is made (it was made a moment ago). Another account's sign-in being left is saved as a switch saves it."""
+    try:
+        with _locked(ws):
+            return _put_in_use(ws, cdir, key, fp)
+    except OSError as e:
+        return False, NOT_IN_USE.format(label="The account", why=type(e).__name__)
+
+
+def _put_in_use(ws: Path, cdir: Path, key: str, fp: str) -> tuple:
+    entry = _index(ws).get(key)
+    if entry is None:
+        return False, "That account is no longer saved here, so I put nothing in use. Nothing changed in the core."
+    label = entry["label"]
+    if blocked(cdir):
+        return False, CREDENTIALS_BLOCK
+    service = keychain_service(str(cdir))
+    try:
+        want = _usable(_parsed(_read(SAVED_SERVICE, key)))
+        before = _live_blob(cdir)
+    except KeychainError as e:
+        return False, NOT_IN_USE.format(label=label, why=f"the Keychain could not be read ({e})")
+    if want is None or _fp(want) != fp:
+        return False, NOT_IN_USE.format(label=label, why="its saved copy changed meanwhile")
+    base = _parsed(before)
+    if before is None or not isinstance(base, dict):
+        return False, NOT_IN_USE.format(label=label, why="this core's folder has no Claude Code sign-in in the "
+                                                          "Keychain I can replace")
+    old = _oauth_of(before)
+    try:
+        if current_key(cdir) != key and not (old and _owner(_index(ws), _fp(old)) == key):
+            _settle(ws, cdir, before)
+        account = _account_attr(service)
+        still = _live_blob(cdir) == before
+    except KeychainError as e:
+        return False, NOT_IN_USE.format(label=label, why=f"the Keychain could not be read ({e})")
+    if not still:
+        return False, NOT_IN_USE.format(label=label, why="the sign-in in use changed while I was saving it")
+    after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
+    try:
+        _write(service, account, after)
+    except Unwritable as e:
+        return False, NOT_IN_USE.format(label=label, why=f"the sign-in is {e}")
+    except KeychainError as e:
+        return False, _undo(service, account, before, NOT_IN_USE.format(label=label, why=f"the write failed ({e})"))
+    was_acct = _identity(oauth_account(str(cdir)))
+    if was_acct != entry["account"]:
+        try:
+            _put_identity(cdir, entry["account"])
+        except (OSError, ValueError) as e:
+            ok, words = _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, "",
+                                   NOT_IN_USE.format(label=label, why="the folder's settings could not be updated "
+                                                                      f"({type(e).__name__})"))
+            return ok, RENEWED.format(label=label) if ok else words
+    try:
+        accounts = _index(ws)
+        _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})
+    except OSError:
+        pass  # only the saved time is missed; the sign-in is in use
+    return True, RENEWED.format(label=label)
 
 
 def _holds_saved(key: str, fp: str) -> bool:

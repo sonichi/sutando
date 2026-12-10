@@ -13,7 +13,11 @@ becomes that account's saved sign-in (claude_signins.adopt, replacing a saved co
 and the folder's item and the folder are deleted. Any other end (a refused code, a value not sealed for
 this sign-in, Cancel, the 600 s wait, a crash, a newer Add account) ends the sign-in by its recorded pid and start
 time, deletes the key, the folder's item and the folder. The core's own folder, its Keychain item, its
-`.claude.json` and `.credentials.json` are never read or written here.
+`.claude.json` and `.credentials.json` are never read or written here, except by a "Sign in again".
+
+"Sign in again" (`begin(renew=True)`) is the same sign-in for a core whose own sign-in expired: on success the
+new sign-in is saved as above, the account the core is on included, and then put in the core's folder
+(claude_signins.put_in_use), the one write to the core's folder made here.
 
 One sign-in at a time (`claude-add.lock`, taken before the handoff's own lock): a new Add account
 replaces one still waiting, whose card then takes nothing. None while a switch holds the saved
@@ -39,6 +43,8 @@ import claude_signins as signins  # noqa: E402
 HOME = ("state", "claude-add")
 LOCK = ("state", "claude-add.lock")
 NONCE_FILE = "card"
+MODE_FILE = "mode"          # "renew" for a Sign in again; absent for an Add account
+RENEW = "renew"
 CARD_FILE = "card.json"     # {nonce, event} of the code card shown for the sign-in waiting, for its replacement
 CODE_INPUT = "code"
 STATUS_WAIT_S = 30.0
@@ -102,6 +108,19 @@ def _try_lock(ws: Path) -> Optional[int]:
     return None
 
 
+def renewing(d: Path) -> bool:
+    """Whether the sign-in waiting in `d` is a Sign in again."""
+    try:
+        return (d / MODE_FILE).read_text(encoding="utf-8").strip() == RENEW
+    except OSError:
+        return False
+
+
+def again(words: str, renew: bool) -> str:
+    """`words` naming the button that starts this kind of sign-in again."""
+    return words.replace("Tap Add account…", "Tap Sign in again") if renew else words
+
+
 def waiting_nonce(d: Path) -> str:
     try:
         return (d / NONCE_FILE).read_text(encoding="utf-8").strip()
@@ -137,9 +156,11 @@ def sweep(ws: Path, cdir: Optional[Path], log=lambda *a: None) -> bool:
         os.close(fd)        # closing the descriptor lets the lock go
 
 
-def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lambda *a: None) -> dict:
+def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lambda *a: None,
+          renew: bool = False) -> dict:
     """{link, nonce, seal}: Claude Code's sign-in waiting in a new folder of its own; one still waiting is
-    ended first. Refused (nothing left behind) while a switch runs, or when no sealed box can be made."""
+    ended first. Refused (nothing left behind) while a switch runs, or when no sealed box can be made.
+    `renew`: a Sign in again, whose sign-in `give` puts in the core's folder."""
     import secrets
     from ag2_sparrow import card_seal
     with _lock(ws):
@@ -172,6 +193,10 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
             fd = os.open(str(sd / NONCE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(made["nonce"])
+            if renew:
+                fd = os.open(str(sd / MODE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(RENEW)
             try:
                 made["seal"] = card_seal.new_key(sd / handoff.SEAL_FILE)
             except (ImportError, OSError, ValueError) as e:
@@ -242,13 +267,14 @@ def give(ws: Path, cdir: Optional[Path], nonce: str, click: dict, *, run=subproc
     value = str(card_input.take(ws / "state", ref, click).get(CODE_INPUT) or "") if ref else ""
     with _lock(ws):
         d, staging = paths(ws)
-        why = {}
+        why, mode = {}, {}
 
         def check():
             """Under the handoff's lock: this card's sign-in is the one waiting, and its key opens the value."""
             if not nonce or waiting_nonce(d) != nonce:
                 why["is"] = "stale"
                 return None
+            mode["renew"] = renewing(d)
             if not value.strip():
                 why["is"] = "unsealed" if ref else "no_value"
                 return handoff.END
@@ -262,22 +288,27 @@ def give(ws: Path, cdir: Optional[Path], nonce: str, click: dict, *, run=subproc
         ok, failed = handoff.give_checked(d, check)
         if why.get("is") == "stale":
             return {"outcome": "stale", "words": STALE}
+        renew = bool(mode.get("renew")) and cdir is not None
         try:
             if why:
-                return {"outcome": why["is"], "words": {"unsealed": UNSEALED, "no_value": NO_VALUE}.get(why["is"], BAD)}
+                return {"outcome": why["is"], "words": again({"unsealed": UNSEALED, "no_value": NO_VALUE}.get(
+                    why["is"], BAD), renew)}
             if not ok:
-                return {"outcome": "failed", "words": FAILED % REASONS.get(failed, REASONS[handoff.ENDED])}
+                return {"outcome": "failed", "words": again(FAILED % REASONS.get(failed, REASONS[handoff.ENDED]), renew)}
             if not subscription(staging, run):
                 return {"outcome": "not_subscription", "words": NOT_SUBSCRIPTION}
-            if cdir is not None and signins.current_key(staging) == signins.current_key(cdir):
+            if not renew and cdir is not None and signins.current_key(staging) == signins.current_key(cdir):
                 return {"outcome": "in_use", "words": IN_USE}
             try:
                 got = signins.adopt(ws, staging, cdir)
             except signins.PartialSave as e:
                 return {"outcome": "partial", "words": str(e)}
             except (signins.NotAdded, signins.KeychainError, OSError) as e:
-                return {"outcome": "failed", "words": FAILED % (str(e) if isinstance(e, signins.NotAdded) else
-                                                                  "the new sign-in could not be saved")}
+                return {"outcome": "failed", "words": again(FAILED % (str(e) if isinstance(e, signins.NotAdded) else
+                                                                        "the new sign-in could not be saved"), renew)}
+            if renew:
+                done, words = signins.put_in_use(ws, cdir, got["key"], got["fp"])
+                return dict(got, outcome="renewed" if done else "saved", words=words)
             return dict(got, outcome="added", words=added_words(got))
         finally:
             _drop(ws, cdir, log)
@@ -303,8 +334,10 @@ def watch(ws: Path, cdir: Optional[Path], nonce: str, *, sleep=time.sleep, clock
     with _lock(ws):
         if waiting_nonce(d) != nonce:
             return {"outcome": "gone"}
+        renew = renewing(d)
         result = handoff.read_json(d / "result.json")
         handoff.cancel(d)
         _drop(ws, cdir, log)
     timed_out = not result or result.get("exit") == "timeout"
-    return {"outcome": "expired" if timed_out else "ended", "words": EXPIRED if timed_out else ENDED}
+    return {"outcome": "expired" if timed_out else "ended", "words": again(EXPIRED if timed_out else ENDED, renew),
+            **({"renew": True} if renew else {})}

@@ -142,6 +142,8 @@ SETTLE_TRIES, SETTLE_PAUSE_S = 4, 15
 # The card's choices are two row menus of `reply` items, so a phone or a browser gets them too (listed()).
 MENU_ITEMS = ac.LIMITS["menu_items"]
 ADD_ITEM, ADD_WORDS = "Add account…", "Add account"
+# A self-run Claude core signed out: a new sign-in through the encrypted box, put in the core's folder.
+SIGNIN, SIGNIN_WORDS = "signin", "Sign in again"
 # A self-run Claude core's API keys (claude_api_keys.py): saved entries are keyed PREFIX + id.
 KEY_ADD, KEY_ITEM, KEY_WORDS = "apikey-add", "Add API key…", "Add API key"
 KEY_SHOWN = "an API key"
@@ -830,6 +832,11 @@ def forget_items(others: list, names: dict) -> list:
     return items
 
 
+def signin_here(cur: dict, signed_out: bool) -> bool:
+    """Whether a signed-out card offers Sign in again: a self-run Claude core's own sign-in, in its Keychain."""
+    return bool(signed_out and cur.get("local") and not cur.get("blocked") and cur.get("runtime") != "codex")
+
+
 def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "", retry: bool = False,
               names: Optional[dict] = None) -> tuple:
     """(body, card): the "Account" and "Runs on" rows (choice_rows), each a menu any client draws.
@@ -843,7 +850,11 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     buttons = []
     if retry and cur["runtime"] != "codex":
         buttons.append(ac.button("Retry", "reply", style="secondary", reply=RETRY_WORDS))
-    buttons.append(ac.button(ADD_WORDS, "reply", style="primary", reply=ADD_WORDS,
+    renew = signin_here(cur, signed_out)
+    if renew:
+        buttons.append(ac.button(SIGNIN_WORDS, "reply", style="primary", reply=SIGNIN_WORDS,
+                                 command=ac.reply(KIND, TARGET, SIGNIN)))
+    buttons.append(ac.button(ADD_WORDS, "reply", style="secondary" if renew else "primary", reply=ADD_WORDS,
                              command=ac.reply(KIND, TARGET, ADD)))
     if keys_here(cur):
         buttons.append(ac.button(KEY_WORDS, "reply", style="secondary", reply=KEY_WORDS,
@@ -1509,14 +1520,14 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         cdir = claude_core_dir()
         if cdir is not None and not core_consumer(cdir):
             claude_add.sweep(ws, cdir, _log(ws))
-            if verb == ADD or ADD_VERB_RE.fullmatch(verb):
+            if verb in (ADD, SIGNIN) or ADD_VERB_RE.fullmatch(verb):
                 return add_reply(ws, headers, verb, cdir, core=core, execute=execute, popen=popen, now=now, run=run)
             if verb == KEY_ADD or KEY_VERB_RE.fullmatch(verb):
                 return key_reply(ws, headers, verb, cdir, core=core, execute=execute, now=now, run=run)
     elif verb == KEY_ADD or KEY_VERB_RE.fullmatch(verb):
         return key_reply(ws, headers, verb, None, core=core, execute=execute, now=now, run=run, provider=codex_keys.KIND,
                          codex_read=codex_read)
-    if verb == ADD:
+    if verb in (ADD, SIGNIN):
         words = (f"Adding an account needs the computer that runs the core. There, open {SETTINGS} "
                  "Then ask me for the account card again.")
         body, card = notice_card("info", "In Settings", words)
@@ -1701,6 +1712,10 @@ SIGN_IN_TEXT = ("Open the sign-in page and sign in with the Claude account you w
                 "shows into the box below and tap Submit code. The box is encrypted: only this core can read the "
                 "code, and it never appears in the chat. The code works once. Adding an account doesn't switch the "
                 "core.")
+RENEW_TEXT = ("Open the sign-in page and sign in with the Claude account the core should use. Then paste the code "
+              "it shows into the box below and tap Submit code. The box is encrypted: only this core can read the "
+              "code, and it never appears in the chat. The code works once. The core uses the new sign-in from its "
+              "next request.")
 # What a client that cannot draw the card shows: never an invitation to send the code as text.
 SIGN_IN_FALLBACK = "Sign in on the computer that runs the core: this app can't send a sign-in code encrypted."
 NOT_SHOWN = "I couldn't show the sign-in card, so I ended the sign-in. Nothing changed."
@@ -1722,15 +1737,20 @@ def _log(ws: Path):
     return log
 
 
-def add_card(state: str, status: str, words: str) -> tuple:
+def _title(renew: bool) -> str:
+    return SIGNIN_WORDS if renew else "Add account"
+
+
+def add_card(state: str, status: str, words: str, renew: bool = False) -> tuple:
     """The add's outcome, under the code card's own id so it takes that card's place."""
-    return ac.build(ADD_CARD_ID, state, title="Add account", avatar_=ac.avatar(initial="A"), status=status,
+    return ac.build(ADD_CARD_ID, state, title=_title(renew), avatar_=ac.avatar(initial="A"), status=status,
                     text=words, body=words)
 
 
-def code_card(link: str, nonce: str, seal: dict, expires_at: float) -> tuple:
-    return ac.build(ADD_CARD_ID, "pending", title="Add account", avatar_=ac.avatar(initial="A"),
-                    body=SIGN_IN_FALLBACK, text=SIGN_IN_TEXT, expires_at_ms=int(expires_at * 1000),
+def code_card(link: str, nonce: str, seal: dict, expires_at: float, renew: bool = False) -> tuple:
+    return ac.build(ADD_CARD_ID, "pending", title=_title(renew), avatar_=ac.avatar(initial="A"),
+                    body=SIGN_IN_FALLBACK, text=RENEW_TEXT if renew else SIGN_IN_TEXT,
+                    expires_at_ms=int(expires_at * 1000),
                     input_={"name": claude_add.CODE_INPUT, "label": "Sign-in code",
                             "hint": "The code the sign-in page shows",
                             "pattern": "^(?:%s)$" % claude_add.CODE_WORDS, "seal": seal},
@@ -1743,14 +1763,17 @@ def code_card(link: str, nonce: str, seal: dict, expires_at: float) -> tuple:
 
 def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, execute=None, popen=subprocess.Popen,
               now=time.time, run=subprocess.run) -> int:
-    """"Add account…", "Submit code" or "Cancel" on a self-run Claude core: a new sign-in saved, never used."""
+    """"Add account…", "Sign in again", "Submit code" or "Cancel" on a self-run Claude core: a new sign-in saved,
+    never used; a Sign in again's is also put in the core's folder."""
     room, event, t = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or ""), now()
     log = _log(ws)
-    if verb == ADD:
+    if verb in (ADD, SIGNIN):
+        renew = verb == SIGNIN
+        action = "sign_in" if renew else "add_account"
         try:
-            got = claude_add.begin(ws, cdir, log=log)
+            got = claude_add.begin(ws, cdir, log=log, renew=renew)
         except claude_add.Refused as e:
-            audit(ws, headers, "-", "refused", t, action="add_account")
+            audit(ws, headers, "-", "refused", t, action=action)
             body, card = notice_card("error", "Not started", str(e))
             tap = str(headers.get("source_message_id") or "")
             posted = _post(ws, room, body, card, f"account-card:add:{ac.send_key(room, tap, now)}", reply_to=event,
@@ -1764,14 +1787,14 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
             if gone.get("why"):
                 log(f"add: the replaced card was not updated ({gone['why']})")
         try:
-            body, card = code_card(got["link"], nonce, got["seal"], t + claude_add.handoff.LOGIN_WAIT_S)
+            body, card = code_card(got["link"], nonce, got["seal"], t + claude_add.handoff.LOGIN_WAIT_S, renew)
             posted = _post(ws, room, body, card, f"account-card:add:{nonce}", reply_to=event, core=core or None,
                            execute=execute)
         except ac.CardError as e:
             posted = {"status": "failed", "why": str(e)}
         if not posted.get("event_id") or posted.get("why"):
             claude_add.end(ws, cdir, nonce, log)
-            audit(ws, headers, "-", "failed", t, action="add_account")
+            audit(ws, headers, "-", "failed", t, action=action)
             return _emit({"status": "failed", "say": NOT_SHOWN_AGAIN if old else NOT_SHOWN,
                           "why": posted.get("why", "")}, 1)
         claude_add.remember_card(ws, nonce, posted["event_id"])
@@ -1779,28 +1802,36 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
             start_add_watch(ws, room, nonce, posted["event_id"], popen)
         except OSError as e:
             log(f"add: no watch on the sign-in ({type(e).__name__}); the next card cleans it up")
-        audit(ws, headers, "-", "started", t, action="add_account")
-        return _emit({"status": "started", "say": SIGN_IN_TEXT, "event_id": posted["event_id"]})
+        audit(ws, headers, "-", "started", t, action=action)
+        return _emit({"status": "started", "say": RENEW_TEXT if renew else SIGN_IN_TEXT, "event_id": posted["event_id"]})
     kind, nonce = ADD_VERB_RE.fullmatch(verb).groups()
     op = f"account-card:add-outcome:{nonce}"
+    d = claude_add.paths(ws)[0]
+    renew = claude_add.waiting_nonce(d) == nonce and claude_add.renewing(d)
+    action = "sign_in" if renew else "add_account"
     if kind == "cancel":
         if not claude_add.end(ws, cdir, nonce, log):
-            audit(ws, headers, "-", "refused:ended", t, action="add_account")
+            audit(ws, headers, "-", "refused:ended", t, action=action)
             body, card = notice_card("info", "Ended", ALREADY_ENDED)
             posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
             return _emit({"status": "say", "say": ALREADY_ENDED, **_where(posted)})
-        audit(ws, headers, "-", "cancelled", t, action="add_account")
-        body, card = add_card("expired", "Cancelled", claude_add.CANCELLED)
+        audit(ws, headers, "-", "cancelled", t, action=action)
+        body, card = add_card("expired", "Cancelled", claude_add.CANCELLED, renew)
         posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
         return _emit({"status": "done", "say": claude_add.CANCELLED, **_where(posted)})
     got = claude_add.give(ws, cdir, nonce, ac.card_click(headers) or {}, log=log)
-    audit(ws, headers, got.get("key") or "-", got["outcome"], t, action="add_account")
+    audit(ws, headers, got.get("key") or "-", got["outcome"], t, action=action)
     if got["outcome"] == "stale":
         body, card = notice_card("error", "Not used", got["words"])
         posted = _post(ws, room, body, card, op + ":late", reply_to=event, core=core or None, execute=execute)
         return _emit({"status": "refused", "say": got["words"], **_where(posted)}, 1)
+    if got["outcome"] in ("renewed", "saved"):
+        done = got["outcome"] == "renewed"
+        body, card = add_card("done" if done else "error", "Signed in" if done else "Not in use", got["words"], True)
+        posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
+        return _emit({"status": "done" if done else "refused", "say": got["words"], **_where(posted)}, 0 if done else 1)
     added = got["outcome"] == "added"
-    body, card = add_card("done" if added else "error", "Added" if added else "Not added", got["words"])
+    body, card = add_card("done" if added else "error", "Added" if added else "Not added", got["words"], renew)
     posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
     out = {"status": "done" if added else "refused", "say": got["words"], **_where(posted)}
     if added:
@@ -1964,7 +1995,7 @@ def cmd_add_watch(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, 
     got = claude_add.watch(ws, cdir, args.nonce, sleep=sleep, clock=clock, log=_log(ws))
     if got["outcome"] == "gone":
         return _emit({"status": "gone"})
-    body, card = add_card("expired", "Ended", got["words"])
+    body, card = add_card("expired", "Ended", got["words"], bool(got.get("renew")))
     posted = _post(ws, args.room, body, card, f"account-card:add-outcome:{args.nonce}", reply_to=args.event,
                    core=core, execute=execute)
     return _emit({"status": got["outcome"], "say": got["words"], **_where(posted)})
