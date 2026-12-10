@@ -54,6 +54,20 @@ describe('the record over time and across processes', () => {
 			'a notice that never lapses would silence the next outage of that kind forever');
 	});
 
+	it('a lapsed notice still owes its recovery notice, and is announced again once', () => {
+		const path = fresh();
+		let now = 1_000_000;
+		new OfflineNoticeStore(path, () => now).add('location_unsupported');
+		now += OFFLINE_NOTICE_TTL_S + 1;
+		const woke = new OfflineNoticeStore(path, () => now);
+		assert.equal(woke.size, 1, 'a host asleep past the lapse must still send "voice online" on recovery');
+		assert.deepEqual([...woke], ['location_unsupported']);
+		assert.equal(woke.has('location_unsupported'), false);
+		woke.add('location_unsupported');
+		assert.equal(new OfflineNoticeStore(path, () => now).has('location_unsupported'), true);
+		assert.equal(JSON.parse(readFileSync(path, 'utf8')).categories.location_unsupported, now);
+	});
+
 	it('each category keeps the time it was first announced', () => {
 		const path = fresh();
 		let now = 1_000_000;

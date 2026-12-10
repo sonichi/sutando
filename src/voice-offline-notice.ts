@@ -4,15 +4,15 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-/** How long a notice stands: a longer outage is announced again once a day, never forgotten. */
+/** How long a notice silences repeats: a longer outage is announced again once a day. */
 export const OFFLINE_NOTICE_TTL_S = 24 * 3600;
 
 /**
  * A set of announced failure categories that survives a restart of the voice agent. A restarted
  * process that meets the same refusal (a region Gemini Live does not serve, a revoked key) reads
  * that the owner was already told and stays quiet; recovery clears it, so the next outage is
- * announced again, and a notice older than OFFLINE_NOTICE_TTL_S lapses. Each category keeps the
- * time it was first announced.
+ * announced again, and a notice older than OFFLINE_NOTICE_TTL_S lapses. A lapsed category still
+ * owes its recovery notice until a clear. Each category keeps the time it was last announced.
  *
  * The file is the record whenever it was last written successfully: every read takes it whole, so
  * a clear another process wrote is seen here (the last writer wins). When a write fails, what this
@@ -45,9 +45,11 @@ export class OfflineNoticeStore implements Iterable<string> {
 				// Absent or unreadable: what this process holds is all there is.
 			}
 		}
-		const cutoff = this.now() - OFFLINE_NOTICE_TTL_S;
-		for (const [category, at] of this.notified) if (at < cutoff) this.notified.delete(category);
 		return this.notified;
+	}
+
+	private stands(at: number | undefined): boolean {
+		return at !== undefined && at >= this.now() - OFFLINE_NOTICE_TTL_S;
 	}
 
 	private save(): void {
@@ -68,12 +70,12 @@ export class OfflineNoticeStore implements Iterable<string> {
 	}
 
 	has(category: string): boolean {
-		return this.load().has(category);
+		return this.stands(this.load().get(category));
 	}
 
 	add(category: string): this {
 		const notified = this.load();
-		if (!notified.has(category)) notified.set(category, this.now());
+		if (!this.stands(notified.get(category))) notified.set(category, this.now());
 		this.save();
 		return this;
 	}
