@@ -22,9 +22,12 @@ Exit: 0 on pass, 1 on fail.
 """
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -81,6 +84,22 @@ exec "$REAL_PY" "$@"
 """
 
 
+def _run_script(env):
+    # start-cli leaves a detached relay loop that writes into the temp dir; reap its whole group.
+    p = subprocess.Popen(["/bin/bash", str(SCRIPT)], env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=120)
+    finally:
+        for _ in range(200):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):  # none left, or only zombies (macOS)
+                break
+            time.sleep(0.01)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, "")
+
+
 def _run(*, private: bool, session: bool, core: bool, in_pane: bool):
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
@@ -119,8 +138,7 @@ def _run(*, private: bool, session: bool, core: bool, in_pane: bool):
         }
         if private:
             env["SUTANDO_TMUX_SOCKET"] = str(td / "run" / "tmux.sock")
-        r = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, capture_output=True,
-                           text=True, timeout=120)
+        r = _run_script(env)
         calls = tmux_log.read_text().splitlines()
         return r.returncode, r.stdout + r.stderr, calls
 
