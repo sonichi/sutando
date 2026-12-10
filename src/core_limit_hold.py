@@ -267,12 +267,27 @@ def _account_record(payload, account: Optional[str]) -> Optional[dict]:
     return qa.record_for_account(payload, account)
 
 
-def _served_after(payload, since, account: Optional[str]) -> bool:
-    """Whether the account's record has a reading after `since` that the provider served, not refused."""
+def _served_after(payload, since: float, account: Optional[str]) -> bool:
+    """Whether the account's record shows the provider serving after `since`: a reading after it and
+    after every 429 since, not refused, with every window it reports under its limit."""
     record = _account_record(payload, account)
-    checked = qa._parse_when(record.get("last_checked")) if record else None
-    return isinstance(since, (int, float)) and checked is not None and checked > since \
-        and qa.classify_limit_state(record) != "rejected"
+    if not record:
+        return False
+    checked = qa._parse_when(record.get("last_checked"))
+    refusals = [qa._parse_when(r.get("ts")) for r in qa.record_rejections(record) if r.get("status") == 429]
+    last = max([since] + [at for at in refusals if at is not None and at >= since])
+    headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
+    windows = qa.limit_windows(headers).values()
+    return checked is not None and checked > last + SERVED_SLACK_S and qa.classify_limit_state(record) != "rejected" \
+        and bool(windows) and all(used is not None and used < 1 for used, _status in windows)
+
+
+def _awaiting_resume(hold: Optional[dict], now: float) -> bool:
+    """Whether a release let the core out so recently that its next refusal could be the same pause's
+    next try, unless the provider serves it first (then `resumed_at` is set)."""
+    released = (hold or {}).get("released_at")
+    return bool(hold and hold.get("status") == "released" and not hold.get("resumed_at")
+                and isinstance(released, (int, float)) and 0 <= now - released < BACKOFF_BASE_S)
 
 
 def record_evidence(payload, now: float, account: Optional[str] = None) -> Optional[Limit]:
@@ -821,7 +836,10 @@ def _known_reset(limit: Limit, now: float) -> Limit:
 
 
 def _same_help(hold: dict, limit: Limit) -> bool:
-    """Whether the hold's DM still says what helps with `limit`: another model, or another account."""
+    """Whether the hold's DM still says what helps with `limit`: another model, or another account.
+    A usage limit that names no scope says nothing new, so it is the pause's own."""
+    if limit.kind == "usage-limit" and limit.all_models is None:
+        return True
     return _every_model(hold) == (limit.kind == "usage-limit" and limit.all_models is True)
 
 
@@ -934,9 +952,10 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             "account": launch_account, "account_at": since,
         }
         if limit.kind == "usage-limit":
-            # A refusal that names no window is the pause's own, so the window it named stays pinned.
-            window = limit.window or (hold.get("window") if same_pause else None)
-            new.update(window=window, all_models=limit.all_models)
+            # A refusal that names no window or scope is the pause's own, so what the pause named stays.
+            pinned = hold if same_pause else {}
+            new.update(window=limit.window or pinned.get("window"),
+                       all_models=pinned.get("all_models") if limit.all_models is None else limit.all_models)
         if not launch_account:
             new["account_unread"] = True
         if seat:
@@ -982,9 +1001,8 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     first_sight = bool(launch_account and not was_held and not (hold or {}).get("account"))
     if first_sight:
         hold = dict(hold or {"status": "none"}, account=launch_account)
-    # A run the provider served since the release has resumed: its next refusal is a new pause.
-    resumed = bool(not was_held and hold and hold.get("status") == "released" and not hold.get("resumed_at")
-                   and _served_after(mine, hold.get("released_at"), launch_account))
+    resumed = (not was_held and _awaiting_resume(hold, now)
+               and _served_after(mine, hold["released_at"], launch_account))
     if resumed:
         hold = dict(hold, resumed_at=now)
     if was_held or switched or first_sight or resumed:
@@ -1597,8 +1615,16 @@ def refund_seat_restart(workspace: Path, seat: str) -> None:
 
 def release_pane_hold(workspace: Path, now: Optional[float] = None,
                       seat: Optional[str] = None) -> Optional[dict]:
-    """Lift a hold a live core's limit screen caused, once that core is idle or working again."""
+    """Lift a hold a live core's limit screen caused, once that core is idle or working again. For the
+    core a release just let out, note when the provider serves it: the gate does not run while it runs."""
+    now = time.time() if now is None else now
     hold = read_hold(workspace, seat)
+    if not seat and _awaiting_resume(hold, now):
+        rec = qa.read_quota_record(workspace, now)
+        quota, account = (rec.payload if rec else None), hold.get("account")
+        if _served_after(quota if account else qa.trusted_record(quota), hold["released_at"], account):
+            _write_hold(workspace, dict(hold, resumed_at=now), seat)
+        return None
     if not hold or hold.get("status") != "held" or hold.get("source") != PANE_SOURCE:
         return None
     return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat)

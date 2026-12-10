@@ -512,6 +512,20 @@ class UnreadableReset(Workspace):
         self.assertEqual(hold["window"], clh.SEVEN_DAY, "the pause lost its window, so another window would go on under it")
         self.assertIn("weekly usage limit on ", hold["reason"])
 
+    def test_the_pause_keeps_its_scope_when_a_try_names_none(self):
+        week = clh.classify_text(self.BANNER, NOW - 5, MODEL, clh.PANE_SOURCE)
+        self.assertEqual((week.window, week.all_models), (clh.SEVEN_DAY, True))
+        self.assertFalse(self.decide(NOW, {}, evidence=(week,), launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, {}, launch_account=ACCOUNT).launch)
+        bare = clh.classify_text("Wait for your usage limit to reset", let_out + 29, MODEL, clh.PANE_SOURCE)
+        self.assertEqual((bare.window, bare.all_models), (None, None))
+        self.assertFalse(self.decide(let_out + 29, {}, evidence=(bare,), launch_account=ACCOUNT).launch)
+        hold = self.hold()
+        self.assertEqual(len(self.notices()), 1, "a try that names no scope sent a DM offering another model")
+        self.assertEqual((hold["window"], hold["all_models"]), (clh.SEVEN_DAY, True))
+        self.assertIn("weekly usage limit on all models", hold["reason"])
+
     def reading(self, prev: dict, at: float, used: float) -> dict:
         """A status line reading at `at`: both windows `used` percent, their resets fixed and ahead."""
         status = {"model": {"id": MODEL},
@@ -520,26 +534,80 @@ class UnreadableReset(Workspace):
         return quota_record.route(prev, ACCOUNT, True,
                                   lambda e: quota_record.record_from_statusline(e, status, at))
 
-    def resume(self, used: float) -> int:
-        """Released, then a reading of `used` percent and a launch at +10 s, then refused at +99 s:
-        the reviewer's probe. Returns how many DMs the owner got."""
-        rec = self.refused(self.reading({}, NOW - 60, 40.0), NOW - self.RUN_S)
-        self.assertFalse(self.decide(NOW, rec, launch_account=ACCOUNT).launch)
+    def on_disk(self, rec: dict) -> dict:
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(rec))
+        return rec
+
+    def resume(self, used: float, via: str) -> int:
+        """Released, then a reading of `used` percent at +10 s seen by the monitor's tick on the running
+        core (or a launch), then refused at +99 s: the reviewer's probe. Returns how many DMs went out."""
+        rec = self.on_disk(self.refused(self.reading({}, NOW - 60, 40.0), NOW - self.RUN_S))
+        self.assertFalse(self.decide(NOW, None, launch_account=ACCOUNT).launch)
         let_out = self.hold()["until"]
-        self.assertTrue(self.decide(let_out, rec, launch_account=ACCOUNT).launch)
-        rec = self.reading(rec, let_out + 10, used)
-        self.assertTrue(self.decide(let_out + 10, rec, launch_account=ACCOUNT).launch)
-        rec = self.refused(rec, let_out + 99)
-        self.assertFalse(self.decide(let_out + 100, rec, launch_account=ACCOUNT).launch)
+        self.assertTrue(self.decide(let_out, None, launch_account=ACCOUNT).launch)
+        rec = self.on_disk(self.reading(rec, let_out + 10, used))
+        if via == "monitor":
+            self.assertIsNone(clh.release_pane_hold(self.ws, let_out + 11))
+        else:
+            self.assertTrue(self.decide(let_out + 11, None, launch_account=ACCOUNT).launch)
+        self.on_disk(self.refused(rec, let_out + 99))
+        self.assertFalse(self.decide(let_out + 100, None, launch_account=ACCOUNT).launch)
         self.assertIsNone(self.hold()["reset_at"])
         return len(self.notices())
 
     def test_a_run_the_provider_served_ends_the_pause(self):
-        self.assertEqual(self.resume(used=41.0), 2, "a refusal after a served run went on under the old DM")
+        for via in ("monitor", "launch"):
+            with self.subTest(via=via):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.resume(41.0, via), 2, "a refusal after a served run went on under the old DM")
 
     def test_a_reading_still_refused_is_no_resume(self):
         # The numbers did not move since the refusal, so the record still reads it refused.
-        self.assertEqual(self.resume(used=40.0), 1)
+        for via in ("monitor", "launch"):
+            with self.subTest(via=via):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.resume(40.0, via), 1)
+
+    def released(self) -> tuple:
+        """Held on a refusal in the record, then let out: the record and the release time."""
+        rec = self.on_disk(self.refused(self.reading({}, NOW - 60, 40.0), NOW - self.RUN_S))
+        self.assertFalse(self.decide(NOW, None, launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, None, launch_account=ACCOUNT).launch)
+        return rec, let_out
+
+    def test_a_reading_just_after_a_refusal_is_no_resume(self):
+        # The try was refused at +20 and the gate has not run yet; a reading 2 s on is not a served run.
+        rec, let_out = self.released()
+        rec = self.on_disk(self.reading(self.refused(rec, let_out + 20), let_out + 22, 41.0))
+        clh.release_pane_hold(self.ws, let_out + 23)
+        self.assertNotIn("resumed_at", self.hold())
+        self.assertFalse(self.decide(let_out + 25, None, launch_account=ACCOUNT).launch)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_the_monitor_looks_for_a_resume_only_while_a_next_try_could_follow(self):
+        rec, let_out = self.released()
+        self.on_disk(self.reading(rec, let_out + 10, 41.0))
+        clh.release_pane_hold(self.ws, let_out + clh.BACKOFF_BASE_S)
+        self.assertNotIn("resumed_at", self.hold())
+        clh.release_pane_hold(self.ws, let_out + 11)
+        self.assertEqual(self.hold()["resumed_at"], let_out + 11)
+
+    def test_a_reading_at_its_limit_is_no_resume(self):
+        # No refusal reached the record (only the screen showed one), so only its numbers can say.
+        cap = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY, True)
+        rec = self.on_disk(self.reading({}, NOW - 60, 100.0))
+        self.assertFalse(self.decide(NOW, None, evidence=(cap,), launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, None, launch_account=ACCOUNT).launch)
+        self.on_disk(self.reading(rec, let_out + 10, 100.0))
+        clh.release_pane_hold(self.ws, let_out + 11)
+        self.assertNotIn("resumed_at", self.hold())
+        cap = clh.Limit("usage-limit", let_out + 29, None, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY, True)
+        self.assertFalse(self.decide(let_out + 30, None, evidence=(cap,), launch_account=ACCOUNT).launch)
+        self.assertEqual(len(self.notices()), 1)
 
     def test_a_limit_on_every_model_offers_the_account_and_no_model_card(self):
         notices, cards = self.tell(self.BANNER)
