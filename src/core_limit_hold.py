@@ -769,17 +769,18 @@ def _renewed_card(hold: dict) -> bool:
 
 
 def _renew_card(hold: dict, card_entry: Optional[str], now: float) -> bool:
-    """Present the pause's card again when it would lapse before this hold ends. True when the hold
-    changed. Any caller with a presenter does it: the one that recorded the refusal may have none."""
-    if not (hold.get("card_presented") and _renewed_card(hold)) or _every_model(hold):
+    """Present the pause's card again when it would lapse before this hold ends, or first when none
+    is up yet. True when the hold changed. Any caller with a presenter does it: the one that recorded
+    the refusal, or the one whose card failed to start, may have left the pause with none."""
+    if not _renewed_card(hold) or _every_model(hold) or hold.get("notice_surface"):
         return False
     shown = hold.get("card_until")
     if isinstance(shown, (int, float)) and shown >= hold["until"]:
         return False
-    if not (card_entry and Path(card_entry).is_file()):
+    if not (card_entry and Path(card_entry).is_file()) or not _present_card(hold, card_entry, now):
         return False
-    # A renewal that failed to start keeps the pause's card presented, so the next call tries again.
-    return _present_card(hold, card_entry, now)
+    hold["card_presented"] = True
+    return True
 
 
 def _ensure_notice(workspace: Path, hold: dict, card_entry: Optional[str] = None,
@@ -964,8 +965,8 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
         if same_pause:
             for key in ("started_at", "notice", "notice_queued", "notice_line", "present_at_hold", "held_tasks"):
                 new[key] = hold.get(key)
-            # The pause's card goes on with it, so a later renewal knows when it lapses.
-            new.update({key: hold[key] for key in ("card_presented", "card_until") if key in hold})
+            # The pause's card and the surface its DM went on go on with it, so a renewal knows both.
+            new.update({key: hold[key] for key in ("card_presented", "card_until", "notice_surface") if key in hold})
             new["started_at"] = new["started_at"] or hold.get("set_at") or now
             if next_try:
                 live = _live_tasks(workspace)

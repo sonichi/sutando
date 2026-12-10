@@ -387,7 +387,9 @@ class UnreadableReset(Workspace):
     def test_the_card_stays_up_when_the_monitor_sees_each_refusal_first(self):
         self.cards_up(monitor=True)
 
-    def test_a_card_renewal_that_fails_to_start_is_tried_again(self):
+    def card_fails(self, which: int) -> None:
+        """The `which`-th card spawn of the pause raises; the next gate call starts it, and a card
+        is up at every minute from then on."""
         self.banner = ""
         entry = self.ws / "local-card.py"
         entry.write_text("")
@@ -395,20 +397,27 @@ class UnreadableReset(Workspace):
 
         def popen(argv, **_kw):
             tries.append(self.clock)
-            if len(tries) == 2:
-                raise OSError("the first renewal could not start")
+            if len(tries) == which:
+                raise OSError("the card could not start")
             shown.append((self.clock, int(argv[argv.index("--ttl") + 1])))
         with mock.patch("subprocess.Popen", side_effect=popen):
             launches, _waits = self.run_gate(hours=3, card_entry=str(entry))
-        self.assertGreater(len(tries), 2, "a renewal that failed was never tried again")
-        self.assertLessEqual(tries[2] - tries[1], self.PROBE_S)
-        bare = [t - NOW for t in range(int(tries[2]), int(launches[-1]), 60)
+        self.assertGreater(len(tries), which, "a card that failed to start was never tried again")
+        self.assertLessEqual(tries[which] - tries[which - 1], self.PROBE_S)
+        bare = [t - NOW for t in range(int(tries[which]), int(launches[-1]), 60)
                 if not any(at <= t < at + ttl for at, ttl in shown)]
-        self.assertEqual(bare, [], "the pause went on with no card up after the failed renewal")
+        self.assertEqual(bare, [], "the pause went on with no card up after the failed start")
 
-    def test_the_card_stays_up_when_the_monitor_extends_the_hold(self):
-        # A live core's limit screen, seen by the monitor (no presenter), extends each hold as it
-        # ends, before any launch; the launcher keeps asking with its presenter.
+    def test_a_card_that_fails_to_start_is_tried_again(self):
+        self.card_fails(1)
+
+    def test_a_card_renewal_that_fails_to_start_is_tried_again(self):
+        self.card_fails(2)
+
+    def monitor_extends(self, presenter_first: bool) -> list:
+        """A live core's limit screen, seen by the monitor (no presenter), extends each hold as it
+        ends, before any launch; the launcher keeps asking with its presenter. With `presenter_first`
+        False the monitor also recorded the first refusal. Returns the cards shown (time, ttl)."""
         entry = self.ws / "local-card.py"
         entry.write_text("")
         shown = []
@@ -416,7 +425,8 @@ class UnreadableReset(Workspace):
         with mock.patch("subprocess.Popen", side_effect=lambda argv, **_kw: shown.append(
                 (self.clock, int(argv[argv.index("--ttl") + 1])))):
             self.clock = NOW
-            self.decide(NOW, {}, evidence=(first,), launch_account=ACCOUNT, card_entry=str(entry))
+            self.decide(NOW, {}, evidence=(first,), launch_account=ACCOUNT,
+                        card_entry=str(entry) if presenter_first else None)
             for at in range(int(NOW) + self.PROBE_S, int(NOW) + 3 * 3600, self.PROBE_S):
                 self.clock = float(at)
                 if at >= self.hold()["until"]:
@@ -424,10 +434,33 @@ class UnreadableReset(Workspace):
                     self.decide(at, {}, evidence=(screen,), launch_account=ACCOUNT)
                 self.assertFalse(self.decide(at, {}, launch_account=ACCOUNT, card_entry=str(entry)).launch)
         self.assertEqual(len(list((self.ws / "results").glob("proactive-*.txt"))), 1)
-        bare = [t - NOW for t in range(int(NOW), int(NOW) + 3 * 3600, 60)
+        start = NOW if presenter_first else NOW + self.PROBE_S
+        bare = [t - start for t in range(int(start), int(NOW) + 3 * 3600, 60)
                 if not any(at <= t < at + ttl for at, ttl in shown)]
         self.assertEqual(bare, [], "the pause went on with no card up")
         self.assertLessEqual(len(shown), 1 + 3 * 3600 // clh.CARD_RENEW_S)
+        return shown
+
+    def test_the_card_stays_up_when_the_monitor_extends_the_hold(self):
+        self.monitor_extends(presenter_first=True)
+
+    def test_a_pause_the_monitor_recorded_first_gets_its_card_from_the_launcher(self):
+        shown = self.monitor_extends(presenter_first=False)
+        self.assertEqual(shown[0][0], NOW + self.PROBE_S, "the first gate call with a presenter showed no card")
+        self.assertIs(self.hold()["card_presented"], True)
+
+    def test_a_pause_whose_surface_is_another_card_gets_no_model_card(self):
+        entry = self.ws / "local-card.py"
+        entry.write_text("")
+        first = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE)
+        with mock.patch("subprocess.Popen") as popen:
+            self.decide(NOW, {}, evidence=(first,), launch_account=ACCOUNT, card_surface=True)
+            at = self.hold()["until"]
+            screen = clh.Limit("usage-limit", at - 1, None, MODEL, clh.PANE_SOURCE)
+            self.decide(at, {}, evidence=(screen,), launch_account=ACCOUNT)
+            self.assertFalse(self.decide(at + 1, {}, launch_account=ACCOUNT, card_entry=str(entry)).launch)
+        popen.assert_not_called()
+        self.assertEqual(self.hold().get("notice_surface"), "card")
 
     def test_a_hold_extended_by_a_limit_that_needs_other_help_tells_the_owner_again(self):
         # Every model was out; the monitor extends the hold with the model's own limit, before any launch.
