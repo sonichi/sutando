@@ -259,13 +259,26 @@ def _record_limit(headers: dict, now: float) -> tuple:
     return reset, (SEVEN_DAY if last.startswith("7d") else None), False
 
 
+def _account_record(payload, account: Optional[str]) -> Optional[dict]:
+    """The quota record when it speaks for `account` (a digest), else None; with no account known,
+    an unlabeled record."""
+    if account and isinstance(payload, dict) and payload.get("source") == qa.STATUSLINE_SOURCE:
+        return payload if qa.from_statusline(payload, account) else None
+    return qa.record_for_account(payload, account)
+
+
+def _served_after(payload, since, account: Optional[str]) -> bool:
+    """Whether the account's record has a reading after `since` that the provider served, not refused."""
+    record = _account_record(payload, account)
+    checked = qa._parse_when(record.get("last_checked")) if record else None
+    return isinstance(since, (int, float)) and checked is not None and checked > since \
+        and qa.classify_limit_state(record) != "rejected"
+
+
 def record_evidence(payload, now: float, account: Optional[str] = None) -> Optional[Limit]:
     """A recent 429 in the proxy's record, unless the provider served since then.
     With the seat's `account` digest known, only a record labeled with it is evidence."""
-    if account and isinstance(payload, dict) and payload.get("source") == qa.STATUSLINE_SOURCE:
-        payload = payload if qa.from_statusline(payload, account) else None
-    else:
-        payload = qa.record_for_account(payload, account)
+    payload = _account_record(payload, account)
     if payload is None:
         return None
     newest = None
@@ -796,19 +809,36 @@ def _hold_until(limit: Limit, strikes: int, now: float) -> float:
     return now + min(BACKOFF_BASE_S * 2 ** (strikes - 1), BACKOFF_CAP_S)
 
 
+def _known_reset(limit: Limit, now: float) -> Limit:
+    """`limit` with its reset only when the gate can wait for it: a number ahead of `now`, at most
+    MAX_RESET_WAIT_S out. Any other (past, negative, NaN, infinite, epoch milliseconds, not a number)
+    is an unknown reset, so the hold's timing, its incident and its words all read it as none."""
+    from dataclasses import replace
+    when = limit.reset_at
+    if isinstance(when, (int, float)) and not isinstance(when, bool) and now < when <= now + MAX_RESET_WAIT_S:
+        return limit
+    return limit if when is None else replace(limit, reset_at=None)
+
+
 def _same_help(hold: dict, limit: Limit) -> bool:
     """Whether the hold's DM still says what helps with `limit`: another model, or another account."""
     return _every_model(hold) == (limit.kind == "usage-limit" and limit.all_models is True)
 
 
+def _same_window(hold: dict, limit: Limit) -> bool:
+    """Whether `limit` is the hold's usage window, as far as both name one: another window is another limit."""
+    return not (hold.get("window") and limit.window and hold.get("window") != limit.window)
+
+
 def _next_try(hold: Optional[dict], limit: Limit, recent: bool, launch_account: Optional[str]) -> bool:
     """Whether `limit` refused the run a timed release let out, with no reset on either: the next
-    try of the same pause, not a new one. A model or account switch, or a limit that needs other
-    help (another account, not another model, or the reverse), starts a new pause and DM."""
+    try of the same pause, not a new one. A model or account switch, a limit of another window or
+    that needs other help (another account, not another model, or the reverse), or a run the
+    provider served since the release, starts a new pause and DM."""
     return bool(hold and recent and hold.get("status") == "released" and hold.get("notice")
-                and hold.get("released_by") == "timer"
+                and hold.get("released_by") == "timer" and not hold.get("resumed_at")
                 and hold.get("kind") == limit.kind == "usage-limit"
-                and _same_help(hold, limit)
+                and _same_help(hold, limit) and _same_window(hold, limit)
                 and hold.get("reset_at") is None and limit.reset_at is None
                 and _same_family(hold.get("model"), limit.model)
                 and _same_account(hold.get("account"), launch_account))
@@ -881,7 +911,8 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     own = () if seat else (record_evidence(mine, now, launch_account),
                            transcript_evidence(projects_dir, now))
     found = [lim for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
-    limit = _filled(max(found, key=lambda lim: lim.at), found, now) if found else None
+    # A reset the gate cannot wait for is no reset, before the hold's timing, incident and words read it.
+    limit = _known_reset(_filled(max(found, key=lambda lim: lim.at), found, now), now) if found else None
     seen = hold.get("evidence_at") if hold else None
     if limit is not None and (not isinstance(seen, (int, float)) or limit.at > seen):
         last_end = hold.get("until") if hold else None
@@ -891,6 +922,11 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             # After a release, only a limit that ends the very next run counts as the same trouble.
             recent = limit.at - released < BACKOFF_BASE_S
         strikes = int(hold.get("strikes") or 0) + 1 if hold and recent else 1
+        # An incident runs until the core is let out, needs other help or meets another window; a hold after a
+        # release is a new one, except the next try of a usage limit with no reset to read: one DM per pause.
+        next_try = _next_try(hold, limit, recent, launch_account)
+        goes_on = bool(hold and hold.get("status") == "held" and _same_help(hold, limit) and _same_window(hold, limit))
+        same_pause = bool(hold and hold.get("notice") and (goes_on or next_try))
         new = {
             "status": "held", "kind": limit.kind, "model": limit.model, "source": limit.source,
             "reset_at": limit.reset_at, "evidence_at": limit.at, "set_at": now,
@@ -898,17 +934,15 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             "account": launch_account, "account_at": since,
         }
         if limit.kind == "usage-limit":
-            new.update(window=limit.window, all_models=limit.all_models)
+            # A refusal that names no window is the pause's own, so the window it named stays pinned.
+            window = limit.window or (hold.get("window") if same_pause else None)
+            new.update(window=window, all_models=limit.all_models)
         if not launch_account:
             new["account_unread"] = True
         if seat:
             new.update(seat=seat, seat_label=seat_label or seat)
         new["reason"] = status_line(new)
-        # An incident runs until the core is let out or needs other help; a hold after a release is a new
-        # one, except the next try of a usage limit with no reset to read: one DM for the pause, not per try.
-        next_try = _next_try(hold, limit, recent, launch_account)
-        goes_on = bool(hold and hold.get("status") == "held" and _same_help(hold, limit))
-        if hold and hold.get("notice") and (goes_on or next_try):
+        if same_pause:
             for key in ("started_at", "notice", "notice_queued", "notice_line", "present_at_hold", "held_tasks"):
                 new[key] = hold.get(key)
             # The pause's card goes on with it, so a later renewal knows when it lapses.
@@ -948,7 +982,12 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     first_sight = bool(launch_account and not was_held and not (hold or {}).get("account"))
     if first_sight:
         hold = dict(hold or {"status": "none"}, account=launch_account)
-    if was_held or switched or first_sight:
+    # A run the provider served since the release has resumed: its next refusal is a new pause.
+    resumed = bool(not was_held and hold and hold.get("status") == "released" and not hold.get("resumed_at")
+                   and _served_after(mine, hold.get("released_at"), launch_account))
+    if resumed:
+        hold = dict(hold, resumed_at=now)
+    if was_held or switched or first_sight or resumed:
         _write_hold(workspace, hold, seat)
     if was_held and not seat:
         _mirror_core_status(workspace, "starting", "resuming after a provider limit", now)

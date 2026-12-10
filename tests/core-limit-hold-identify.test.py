@@ -447,6 +447,100 @@ class UnreadableReset(Workspace):
         self.assertEqual(len(notices), 2, "the new model's pause went out under the old one's DM")
         self.assertTrue(any(sonnet in n for n in notices), notices)
 
+    def notices(self) -> list:
+        return [p.read_text() for p in (self.ws / "results").glob("proactive-*.txt")]
+
+    def test_a_reset_in_milliseconds_is_no_reset_and_one_dm(self):
+        # The reviewer's probe: six refusals naming a reset in epoch ms, each 30 s after its release.
+        at, holds = NOW, []
+        for _ in range(6):
+            cap = clh.Limit("usage-limit", at - 1, (at + 3600) * 1000, MODEL, "provider-record", clh.SEVEN_DAY, True)
+            d = self.decide(at, {}, evidence=(cap,), launch_account=ACCOUNT)
+            self.assertFalse(d.launch)
+            holds.append((d.hold["until"] - at, d.hold["reset_at"]))
+            at = d.hold["until"]
+            self.assertTrue(self.decide(at, {}, launch_account=ACCOUNT).launch)
+            at += 30
+        notices = self.notices()
+        self.assertEqual(len(notices), 1, "one DM per try")
+        self.assertEqual(holds, [(clh.BACKOFF_BASE_S, None)] * 6, "a reset the gate cannot wait for was kept")
+        self.assertIn("then every 5 minutes until the limit lifts", notices[0])
+        self.assertNotIn("It resets", notices[0])
+
+    def test_any_reset_it_cannot_wait_for_reads_as_none(self):
+        for bad in (NOW - 60, -60.0, float("nan"), float("inf"), NOW + clh.MAX_RESET_WAIT_S + 60, "soon"):
+            with self.subTest(reset=bad), tempfile.TemporaryDirectory() as td:
+                (Path(td) / "state").mkdir()
+                cap = clh.Limit("usage-limit", NOW - 5, bad, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY, True)
+                d = clh.decide(Path(td), NOW, quota={}, evidence=(cap,), launch_model=MODEL,
+                               launch_account=ACCOUNT)
+                self.assertIsNone(d.hold["reset_at"])
+                self.assertEqual(d.hold["until"], NOW + clh.BACKOFF_BASE_S)
+                self.assertIn("weekly usage limit on all models, retrying ", d.hold["reason"])
+
+    def test_a_limit_of_another_window_on_the_next_try_is_a_new_pause(self):
+        # The reviewer's probe: held on the 5-hour window, the try after it refused by the weekly one.
+        session = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE, clh.FIVE_HOUR, True)
+        self.assertFalse(self.decide(NOW, {}, evidence=(session,), launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, {}, launch_account=ACCOUNT).launch)
+        week = clh.Limit("usage-limit", let_out + 29, None, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY, True)
+        self.assertFalse(self.decide(let_out + 29, {}, evidence=(week,), launch_account=ACCOUNT).launch)
+        self.assertEqual(len(self.notices()), 2, "the weekly limit went on under the 5-hour DM")
+        self.assertIn("weekly usage limit on all models", self.hold()["notice_line"])
+
+    def test_a_hold_extended_by_a_limit_of_another_window_tells_the_owner_again(self):
+        session = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE, clh.FIVE_HOUR, True)
+        self.assertFalse(self.decide(NOW, {}, evidence=(session,), launch_account=ACCOUNT).launch)
+        at = self.hold()["until"]
+        week = clh.Limit("usage-limit", at - 1, None, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY, True)
+        self.assertFalse(self.decide(at, {}, evidence=(week,), launch_account=ACCOUNT).launch)
+        self.assertEqual(len(self.notices()), 2, "the weekly limit extended the hold under the 5-hour DM")
+        self.assertIn("weekly usage limit on all models", self.hold()["notice_line"])
+
+    def test_the_pause_keeps_its_window_when_a_try_names_none(self):
+        week = clh.classify_text("Opus weekly limit reached", NOW - 5, MODEL, clh.PANE_SOURCE)
+        self.assertEqual((week.window, week.all_models), (clh.SEVEN_DAY, False))
+        self.assertFalse(self.decide(NOW, {}, evidence=(week,), launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, {}, launch_account=ACCOUNT).launch)
+        bare = clh.classify_text("You've reached your Opus limit.", let_out + 29, MODEL, clh.PANE_SOURCE)
+        self.assertEqual((bare.window, bare.all_models), (None, False))
+        self.assertFalse(self.decide(let_out + 29, {}, evidence=(bare,), launch_account=ACCOUNT).launch)
+        hold = self.hold()
+        self.assertEqual(len(self.notices()), 1)
+        self.assertEqual(hold["window"], clh.SEVEN_DAY, "the pause lost its window, so another window would go on under it")
+        self.assertIn("weekly usage limit on ", hold["reason"])
+
+    def reading(self, prev: dict, at: float, used: float) -> dict:
+        """A status line reading at `at`: both windows `used` percent, their resets fixed and ahead."""
+        status = {"model": {"id": MODEL},
+                  "rate_limits": {"five_hour": {"used_percentage": used, "resets_at": NOW + 3 * 3600},
+                                  "seven_day": {"used_percentage": used, "resets_at": NOW + 4 * 86400}}}
+        return quota_record.route(prev, ACCOUNT, True,
+                                  lambda e: quota_record.record_from_statusline(e, status, at))
+
+    def resume(self, used: float) -> int:
+        """Released, then a reading of `used` percent and a launch at +10 s, then refused at +99 s:
+        the reviewer's probe. Returns how many DMs the owner got."""
+        rec = self.refused(self.reading({}, NOW - 60, 40.0), NOW - self.RUN_S)
+        self.assertFalse(self.decide(NOW, rec, launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, rec, launch_account=ACCOUNT).launch)
+        rec = self.reading(rec, let_out + 10, used)
+        self.assertTrue(self.decide(let_out + 10, rec, launch_account=ACCOUNT).launch)
+        rec = self.refused(rec, let_out + 99)
+        self.assertFalse(self.decide(let_out + 100, rec, launch_account=ACCOUNT).launch)
+        self.assertIsNone(self.hold()["reset_at"])
+        return len(self.notices())
+
+    def test_a_run_the_provider_served_ends_the_pause(self):
+        self.assertEqual(self.resume(used=41.0), 2, "a refusal after a served run went on under the old DM")
+
+    def test_a_reading_still_refused_is_no_resume(self):
+        # The numbers did not move since the refusal, so the record still reads it refused.
+        self.assertEqual(self.resume(used=40.0), 1)
+
     def test_a_limit_on_every_model_offers_the_account_and_no_model_card(self):
         notices, cards = self.tell(self.BANNER)
         self.assertEqual(len(notices), 1, "one DM per try")
