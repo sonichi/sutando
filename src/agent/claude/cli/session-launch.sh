@@ -343,7 +343,7 @@ resolve_claude_credential_proxy() {
     elif pgrep -f 'credential-proxy\.(js|ts)( |$)' > /dev/null 2>&1; then
       PROXY_EXPECTED="proxy process running"
     elif [ -n "${SUTANDO_APP_SUPPORT:-}" ]; then
-      # The desktop app always runs the proxy; across an app restart it may not be spawned yet.
+      # Under the desktop host, startup.sh always starts the proxy; across an app restart it may not be up yet.
       PROXY_EXPECTED="desktop app supervises it"
     fi
     if [ -n "$PROXY_EXPECTED" ]; then
