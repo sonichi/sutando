@@ -55,7 +55,7 @@ check(mg.check_mergeable({})[0] == mg.FAIL, "missing mergeable state fails")
 
 # required checks
 required = mg.required_contexts(RULES)
-check(required == ["repo lints", "license/cla"], "required contexts read from the ruleset")
+check(required == [("repo lints", None), ("license/cla", None)], "required contexts read from the ruleset")
 check(mg.required_contexts(None) == [], "no rules -> no required contexts")
 green = [job("repo lints", "lint", "00:00Z", "01:00Z"),
          {"__typename": "StatusContext", "context": "license/cla", "state": "SUCCESS"}]
@@ -64,6 +64,20 @@ status, detail = mg.check_required(required, green[:1] + [
     {"__typename": "StatusContext", "context": "license/cla", "state": "PENDING"}])
 check(status == mg.FAIL and "license/cla" in detail, "pending CLA fails and is named")
 check(mg.check_required(required, [])[0] == mg.FAIL, "absent checks fail")
+check(mg.check_required([], green)[0] == mg.UNKNOWN, "an empty required list is unknown, not a pass")
+sourced = [("repo lints", 15368)]
+app_run = lambda app, conc="success": {"name": "repo lints", "conclusion": conc, "app": {"id": app}}
+lint_green = [job("repo lints", "lint", "00:00Z", "01:00Z")]
+check(mg.check_required(sourced, lint_green, [app_run(15368)])[0] == mg.PASS, "matching app id passes")
+status, detail = mg.check_required(sourced, lint_green, [app_run(999)])
+check(status == mg.FAIL and "repo lints" in detail, "same name from another app does not satisfy it")
+check(mg.check_required(sourced, lint_green, [app_run(999), app_run(15368)])[0] == mg.PASS,
+      "the required app's run counts beside a same-named one")
+check(mg.check_required(sourced, lint_green, None)[0] == mg.UNKNOWN, "no check-run data is unknown")
+check(mg.check_required(sourced, lint_green, [{"name": "repo lints", "conclusion": "success"}])[0]
+      == mg.UNKNOWN, "a run without an app id is unknown")
+check(mg.check_required(sourced, lint_green, [])[0] == mg.UNKNOWN, "a status context has no app to verify")
+check(mg.check_required(sourced, [], [])[0] == mg.FAIL, "a sourced check that is absent fails")
 
 # CODEOWNERS
 rules = mg.parse_codeowners(CODEOWNERS)
@@ -99,41 +113,52 @@ check(status == mg.FAIL and "worker-pool" in detail, "every touched path needs o
 # CI wall-clock (target under 5 minutes)
 fast = [job("repo lints", "lint", "00:00Z", "01:00Z"), job("other", "lint", "00:30Z", "04:59Z"),
         job("skipped", "lint", "09:00Z", "00:00Z", "SKIPPED"), job("unrelated", "slow", "00:00Z", "30:00Z")]
-check(mg.check_ci_wallclock(required, fast)[0] == mg.PASS, "299 s across required workflows passes")
+WF = {"lint"}
+check(mg.check_ci_wallclock(WF, fast)[0] == mg.PASS, "299 s across required workflows passes")
 at_limit = [job("repo lints", "lint", "00:00Z", "05:00Z")]
-check(mg.check_ci_wallclock(required, at_limit)[0] == mg.PASS, "exactly 300 s passes")
+check(mg.check_ci_wallclock(WF, at_limit)[0] == mg.PASS, "exactly 300 s passes")
 over = [job("repo lints", "lint", "00:00Z", "01:00Z"), job("tests", "lint", "00:10Z", "05:01Z")]
-status, detail = mg.check_ci_wallclock(required, over)
-check(status == mg.FAIL and "301s" in detail, "301 s fails, earliest start to latest completion")
-check(mg.check_ci_wallclock(required, [job("repo lints", "lint", "00:00Z", None)])[0] == mg.UNKNOWN,
+status, detail = mg.check_ci_wallclock(WF, over)
+check(status == mg.WARN and "301s" in detail and "target 300s" in detail,
+      "301 s warns (target, not a failure), earliest start to latest completion")
+check(mg.required_workflows(required, fast) == {"lint"}, "required workflows come from the required check names")
+check(mg.check_ci_wallclock(WF, [job("repo lints", "lint", "00:00Z", None)])[0] == mg.UNKNOWN,
       "a running required workflow is unknown")
-check(mg.check_ci_wallclock(required, [])[0] == mg.UNKNOWN, "no data is unknown")
+check(mg.check_ci_wallclock(WF, [])[0] == mg.UNKNOWN, "no data is unknown")
 
 # CI vs main
 head_runs = [run("CI", "00:00Z", "05:00Z"), run("CI", "00:00Z", "50:00Z"),
              run("lint", "00:00Z", "01:00Z", "skipped"), run("new", "00:00Z", "09:00Z")]
 base = {"CI": [run("CI", "00:00Z", "04:40Z"), run("CI", "00:00Z", "04:50Z"), run("CI", "00:00Z", "09:00Z")]}
-status, detail = mg.check_ci_time(head_runs, base)
-check(status == mg.PASS and "300s" in detail and "290s" in detail,
-      "latest head run vs main median, workflows without a baseline ignored")
+status, detail = mg.check_ci_time({"CI"}, head_runs, base)
+check(status == mg.PASS and "300s" in detail and "290s" in detail, "latest head run vs main median")
 slow = {"CI": [run("CI", "00:00Z", "04:00Z")]}
-check(mg.check_ci_time(head_runs, slow)[0] == mg.FAIL, "more than 10% slower than main fails")
-check(mg.check_ci_time(head_runs, {})[0] == mg.UNKNOWN, "no baseline is unknown, not a failure")
+check(mg.check_ci_time({"CI"}, head_runs, slow)[0] == mg.FAIL, "more than 10% slower than main fails")
+status, detail = mg.check_ci_time({"CI", "new"}, head_runs, base)
+check(status == mg.UNKNOWN and "new" in detail, "a required workflow without a baseline is unknown")
+check(mg.check_ci_time({"CI", "lint"}, head_runs, dict(base, lint=base["CI"]))[0] == mg.UNKNOWN,
+      "a required workflow with no successful head run is unknown")
+check(mg.check_ci_time(set(), head_runs, base)[0] == mg.UNKNOWN, "no required workflows is unknown")
 
 # no flaky test
-def cr(name, conclusion, start):
-    return {"name": name, "conclusion": conclusion, "started_at": "2026-12-08T10:%s" % start}
+def cr(name, conclusion, start, run_id=1):
+    return {"name": name, "conclusion": conclusion, "started_at": "2026-12-08T10:%s" % start,
+            "details_url": "https://github.com/o/r/actions/runs/%d/job/9" % run_id}
 
-first = [dict(run("CI", "00:00Z", "05:00Z"), attempt=1)]
+first = [dict(run("CI", "00:00Z", "05:00Z"), databaseId=1)]
 check(mg.check_flaky(first, [cr("lint", "success", "00:00Z")])[0] == mg.PASS,
       "first attempt with no failures passes")
-status, detail = mg.check_flaky([dict(run("CI", "00:00Z", "05:00Z"), attempt=2)], [])
-check(status == mg.FAIL and "reruns: CI" in detail, "run_attempt > 1 fails and names the workflow")
 status, detail = mg.check_flaky(first, [cr("tests", "success", "09:00Z"), cr("tests", "failure", "01:00Z")])
-check(status == mg.FAIL and "failed then passed: tests" in detail,
-      "a failure before a later success for the same check fails")
+check(status == mg.FAIL and "CI / tests" in detail, "a failure before a later success fails, by workflow and job")
 check(mg.check_flaky(first, [cr("tests", "success", "01:00Z"), cr("tests", "failure", "09:00Z")])[0]
       == mg.PASS, "a failure after the pass is not a flake (the required-checks line catches it)")
+check(mg.check_flaky(first, [cr("tests", "cancelled", "01:00Z"), cr("tests", "success", "09:00Z")])[0]
+      == mg.PASS, "a rerun after a cancelled attempt is not flagged")
+check(mg.check_flaky(first, [cr("tests", "failure", "01:00Z", 2), cr("tests", "success", "09:00Z", 3)])[0]
+      == mg.PASS, "same job name in different runs is not a retry")
+check(mg.check_flaky(first, [cr("tests", "failure", "01:00Z", 7), cr("tests", "success", "09:00Z", 7),
+                             {"name": "x", "conclusion": "success", "details_url": None}])[0] == mg.PASS,
+      "runs outside this head's workflow runs are ignored")
 check(mg.check_flaky([], [])[0] == mg.UNKNOWN, "no workflow runs is unknown")
 check(mg.check_flaky(first, None)[0] == mg.UNKNOWN, "unreadable check runs is unknown")
 
@@ -147,17 +172,17 @@ check(all(r[0] == mg.FAIL for _, r in mg.check_body(None)), "no body fails both"
 
 # main() end to end, gh replaced
 PR = {"number": 7, "headRefOid": HEAD, "baseRefName": "main", "mergeable": "MERGEABLE",
-      "author": {"login": "author"}, "body": body, "files": [{"path": "src/a.py"}],
-      "statusCheckRollup": green}
+      "author": {"login": "author"}, "body": body,       "statusCheckRollup": green}
 CANNED = {
     "pr view 7 ": PR,
     "api repos/o/r/rules/branches/main": RULES,
     "api --paginate --slurp repos/o/r/pulls/7/reviews": [ok],
+    "api --paginate --slurp repos/o/r/pulls/7/files": [[{"filename": "src/a.py"}], [{"filename": "src/b.py"}]],
     "api repos/o/r/contents/.github/CODEOWNERS?ref=main":
         {"content": base64.b64encode(CODEOWNERS.encode()).decode()},
-    "run list --repo o/r --commit " + HEAD: [run("CI", "00:00Z", "05:00Z")],
+    "run list --repo o/r --commit " + HEAD: [dict(run("lint", "00:00Z", "05:00Z"), databaseId=1)],
     "api --paginate --slurp repos/o/r/commits/" + HEAD: [{"check_runs": [cr("lint", "success", "00:00Z")]}],
-    "run list --repo o/r --branch main --workflow CI": [run("CI", "00:00Z", "05:00Z")],
+    "run list --repo o/r --branch main --workflow lint": [run("lint", "00:00Z", "05:00Z")],
 }
 
 
@@ -182,6 +207,14 @@ check(code == 0 and "FAIL" not in out and out.count("PASS") == 8, "all criteria 
 PR["body"] = "no lines"
 code, out = run_main(["7", "--repo", "o/r"])
 check(code == 1 and "Worst case:" in out, "missing body line -> exit 1")
+def no_gh(args):
+    raise FileNotFoundError(2, "No such file or directory", "gh")
+
+
+good_gh, mg.gh = mg.gh, no_gh
+code, out = run_main(["7", "--repo", "o/r"])
+check(code == 2 and "could not read" in out and "gh" in out, "missing gh binary -> exit 2, no traceback")
+mg.gh = good_gh
 code, out = run_main(["8", "--repo", "o/r"])
 check(code == 2 and "could not read" in out, "gh failure -> exit 2")
 

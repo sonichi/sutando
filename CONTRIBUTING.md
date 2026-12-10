@@ -317,9 +317,9 @@ A PR merges only when all five hold. `python3 scripts/merge-gate.py <PR>` checks
 
 1. **Net benefit.** The PR body has a `Benefit:` line saying what users or maintainers gain, and the reviewer agrees it outweighs the cost.
 2. **Doesn't break things.** The merge gate above: a mergeable head, required checks green on it, and a code-owner approval on the current head.
-3. **Doesn't increase CI time.** CI wall-clock under 5 minutes: the head's required workflows take at most 300 s from first check start to last check finish, and no more than 10% over the median of the same workflows' last five successful runs on `main` (`unknown` when there is no data).
+3. **Doesn't increase CI time.** The head's required workflows take no more than 10% longer than the median of the same workflows' last five successful runs on `main` (`unknown` when any required workflow lacks a head run or a baseline). Under 5 minutes of wall-clock (first check start to last check finish) is the target: the script warns above 300 s but does not fail on it.
 4. **Worst case is nothing, or named and mitigated.** The PR body has a `Worst case:` line answering [`REVIEW.md`](REVIEW.md) lesson 5.
-5. **No flaky test.** CI passed on the first attempt, with no reruns; a new or changed test passes 3 runs in a row locally. The script fails a head with a rerun workflow or a check that failed before a later pass.
+5. **No flaky test.** No check on the head failed and then passed on a rerun; a new or changed test passes 3 runs in a row locally. A rerun after a cancelled or lost runner does not count.
 
 For more detail (verification phases for fix PRs, sign trailers, sonichi-fix POC mechanics), see the `review-pr` skill if it's installed.
 
