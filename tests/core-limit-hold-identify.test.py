@@ -661,6 +661,74 @@ class UnreadableReset(Workspace):
         self.assertFalse(self.decide(let_out + 30, None, evidence=(cap,), launch_account=ACCOUNT).launch)
         self.assertEqual(len(self.notices()), 1)
 
+    def pane_pause(self, used: float, via: str) -> int:
+        """The re-review's probe: the screen shows a usage limit while the record reads 40 % with no 429.
+        Let out at +300 s, the record is written again at +310 s with `used` percent and a new time, then
+        the screen shows the limit again at +329 s. Returns how many DMs went out."""
+        rec = self.on_disk(self.reading({}, NOW - 60, 40.0))
+        screen = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE)
+        self.assertFalse(self.decide(NOW, None, evidence=(screen,), launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, None, launch_account=ACCOUNT).launch)
+        self.on_disk(self.reading(rec, let_out + 10, used))
+        if via == "monitor":
+            self.assertIsNone(clh.release_pane_hold(self.ws, let_out + 11))
+        else:
+            self.assertTrue(self.decide(let_out + 11, None, launch_account=ACCOUNT).launch)
+        screen = clh.Limit("usage-limit", let_out + 29, None, MODEL, clh.PANE_SOURCE)
+        self.assertFalse(self.decide(let_out + 30, None, evidence=(screen,), launch_account=ACCOUNT).launch)
+        return len(self.notices())
+
+    def test_a_reading_only_recorded_again_is_no_resume(self):
+        # Only its time moved (the transcript or the clock), so nothing says the provider served a run.
+        for via in ("monitor", "launch"):
+            with self.subTest(via=via):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.pane_pause(40.0, via), 1, "a re-recorded reading ended the pause")
+
+    def test_a_reading_whose_numbers_moved_ends_a_screen_only_pause(self):
+        for via in ("monitor", "launch"):
+            with self.subTest(via=via):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.pane_pause(41.0, via), 2)
+
+    def test_a_first_reading_after_the_release_is_no_resume(self):
+        # With no numbers at the release there is nothing for a reading to have moved from.
+        screen = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE)
+        self.assertFalse(self.decide(NOW, None, evidence=(screen,), launch_account=ACCOUNT).launch)
+        let_out = self.hold()["until"]
+        self.assertTrue(self.decide(let_out, None, launch_account=ACCOUNT).launch)
+        self.on_disk(self.reading({}, let_out + 10, 41.0))
+        clh.release_pane_hold(self.ws, let_out + 11)
+        self.assertNotIn("resumed_at", self.hold())
+
+    def test_a_hold_an_earlier_version_wrote_with_an_unusable_reset_goes_on(self):
+        # The previous version stored the reset it could not wait for; its next try is still this pause.
+        for stored in (NOW * 1000, float("inf"), float("nan"), NOW - 60):
+            with self.subTest(stored=stored):
+                self.tearDown()
+                self.setUp()
+                ms = clh.Limit("usage-limit", NOW - 5, NOW * 1000, MODEL, clh.PANE_SOURCE)
+                self.assertFalse(self.decide(NOW, {}, evidence=(ms,), launch_account=ACCOUNT).launch)
+                clh._write_hold(self.ws, dict(self.hold(), reset_at=stored))
+                legacy = clh.read_hold(self.ws)
+                let_out = self.hold()["until"]
+                self.assertTrue(self.decide(let_out, {}, launch_account=ACCOUNT).launch)
+                ms = clh.Limit("usage-limit", let_out + 29, NOW * 1000, MODEL, clh.PANE_SOURCE)
+                self.assertFalse(self.decide(let_out + 30, {}, evidence=(ms,), launch_account=ACCOUNT).launch)
+                self.assertEqual(len(self.notices()), 1, "a stored unusable reset opened a second pause")
+                self.assertIn("retrying", clh.status_line(legacy))
+
+    def test_a_stored_reset_that_has_passed_is_still_read(self):
+        # Control: a reset the gate could wait for when the hold was set stays, though it is past now.
+        hour = clh.Limit("usage-limit", NOW - 5, NOW + 3600, MODEL, clh.PANE_SOURCE)
+        self.assertFalse(self.decide(NOW, {}, evidence=(hour,), launch_account=ACCOUNT).launch)
+        self.assertEqual(clh.read_hold(self.ws)["reset_at"], NOW + 3600)
+        self.assertTrue(self.decide(NOW + 3660, {}, launch_account=ACCOUNT).launch)
+        self.assertEqual(clh.read_hold(self.ws)["reset_at"], NOW + 3600)
+
     def test_a_limit_on_every_model_offers_the_account_and_no_model_card(self):
         notices, cards = self.tell(self.BANNER)
         self.assertEqual(len(notices), 1, "one DM per try")

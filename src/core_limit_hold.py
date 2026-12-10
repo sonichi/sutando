@@ -267,11 +267,21 @@ def _account_record(payload, account: Optional[str]) -> Optional[dict]:
     return qa.record_for_account(payload, account)
 
 
-def _served_after(payload, since: float, account: Optional[str]) -> bool:
-    """Whether the account's record shows the provider serving after `since`: a reading after it and
-    after every 429 since, not refused, with every window it reports under its limit."""
+def _numbers(record) -> dict:
+    """Each window's utilization and reset in a record: they move only when the provider answers."""
+    headers = record.get("headers") if isinstance(record, dict) else None
+    if not isinstance(headers, dict):
+        return {}
+    return {k: v for k, v in headers.items() if k.endswith(("-utilization", "-reset"))}
+
+
+def _served_after(payload, hold: dict, account: Optional[str]) -> bool:
+    """Whether the account's record shows the provider serving since the hold's release: numbers moved
+    from the ones it held then, read after the release and after every 429 since, not refused, with every
+    window under its limit. A newer reading time alone is no proof: the transcript or the clock sets it."""
     record = _account_record(payload, account)
-    if not record:
+    before, since = hold.get("released_numbers"), hold["released_at"]
+    if not record or not before or _numbers(record) == before:
         return False
     checked = qa._parse_when(record.get("last_checked"))
     refusals = [qa._parse_when(r.get("ts")) for r in qa.record_rejections(record) if r.get("status") == 429]
@@ -418,7 +428,13 @@ def read_hold(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
         data = json.loads(status_read_path(_hold_file(seat), Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    # A hold an earlier version wrote can keep a reset the gate could not wait for when it was set.
+    if data.get("reset_at") is not None and isinstance(data.get("set_at"), (int, float)) \
+            and not _waitable(data["reset_at"], data["set_at"]):
+        data["reset_at"] = None
+    return data
 
 
 def active_hold(workspace: Path, now: Optional[float] = None, seat: Optional[str] = None) -> Optional[dict]:
@@ -825,15 +841,17 @@ def _hold_until(limit: Limit, strikes: int, now: float) -> float:
     return now + min(BACKOFF_BASE_S * 2 ** (strikes - 1), BACKOFF_CAP_S)
 
 
+def _waitable(when, now) -> bool:
+    """Whether the gate can wait for a reset at `when`: a number ahead of `now`, at most MAX_RESET_WAIT_S out."""
+    return isinstance(when, (int, float)) and not isinstance(when, bool) and now < when <= now + MAX_RESET_WAIT_S
+
+
 def _known_reset(limit: Limit, now: float) -> Limit:
-    """`limit` with its reset only when the gate can wait for it: a number ahead of `now`, at most
-    MAX_RESET_WAIT_S out. Any other (past, negative, NaN, infinite, epoch milliseconds, not a number)
-    is an unknown reset, so the hold's timing, its incident and its words all read it as none."""
+    """`limit` with its reset only when the gate can wait for it. Any other (past, negative, NaN,
+    infinite, epoch milliseconds, not a number) is an unknown reset, so the hold's timing, its
+    incident and its words all read it as none."""
     from dataclasses import replace
-    when = limit.reset_at
-    if isinstance(when, (int, float)) and not isinstance(when, bool) and now < when <= now + MAX_RESET_WAIT_S:
-        return limit
-    return limit if when is None else replace(limit, reset_at=None)
+    return limit if limit.reset_at is None or _waitable(limit.reset_at, now) else replace(limit, reset_at=None)
 
 
 def _same_help(hold: dict, limit: Limit) -> bool:
@@ -991,7 +1009,8 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     if was_held:
         # Past the gate above, a hold that still binds this launch is one whose time ran out.
         by = "timer" if _binds(hold, launch_model, launch_account) else "switch"
-        hold = dict(hold, status="released", released_at=now, released_by=by)
+        hold = dict(hold, status="released", released_at=now, released_by=by,
+                    released_numbers=_numbers(_account_record(mine, launch_account)))
         if launch_account and not hold.get("account"):
             # Not the old limit's owner, only who launched: the next switch is seen against it.
             hold["launch_account"] = launch_account
@@ -1003,7 +1022,7 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     if first_sight:
         hold = dict(hold or {"status": "none"}, account=launch_account)
     resumed = (not was_held and _awaiting_resume(hold, now)
-               and _served_after(mine, hold["released_at"], launch_account))
+               and _served_after(mine, hold, launch_account))
     if resumed:
         hold = dict(hold, resumed_at=now)
     if was_held or switched or first_sight or resumed:
@@ -1623,7 +1642,7 @@ def release_pane_hold(workspace: Path, now: Optional[float] = None,
     if not seat and _awaiting_resume(hold, now):
         rec = qa.read_quota_record(workspace, now)
         quota, account = (rec.payload if rec else None), hold.get("account")
-        if _served_after(quota if account else qa.trusted_record(quota), hold["released_at"], account):
+        if _served_after(quota if account else qa.trusted_record(quota), hold, account):
             _write_hold(workspace, dict(hold, resumed_at=now), seat)
         return None
     if not hold or hold.get("status") != "held" or hold.get("source") != PANE_SOURCE:
