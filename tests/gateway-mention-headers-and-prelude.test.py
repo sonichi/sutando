@@ -169,6 +169,40 @@ class PreludeSwitch(_Base):
         self.assertEqual(ltp.parse_task_headers(text).headers.get("mentions_you"), "false")
 
 
+class PreludeOutsideTheEngine(_Base):
+    """#7187: a bridge run as the package (a Sparrow agent's: its workspace has no skills/ or
+    scripts/) must not tell the reader to run the engine's room-read script by a relative path."""
+
+    def test_sparrow_workspace_gets_the_mcp_context_step(self):
+        self.assertFalse(getattr(rgb, "_IN_ENGINE_CHECKOUT", False), "nothing injected it")
+        text = self.write("task-sw-1")
+        self.assertIn("CONTEXT-FIRST (unconditional)", text)
+        for engine_only in ("skills/agent-room-ops/room_ops.py", "scripts/channel-env.sh"):
+            self.assertNotIn(engine_only, text)
+        self.assertIn("room.action.read with Action `room.context.read`, room_id '!room:s.space', limit 30", text)
+
+    def test_engine_checkout_keeps_its_script_step(self):
+        with patch.object(rgb, "_IN_ENGINE_CHECKOUT", True):
+            text = self.write("task-sw-2")
+        self.assertIn("`python3 skills/agent-room-ops/room_ops.py read '!room:s.space' --limit 30`", text)
+        self.assertIn("bash scripts/channel-env.sh", text)
+        self.assertNotIn("room.context.read", text)
+
+    def test_only_a_true_injection_selects_the_engine_step(self):
+        src = (REPO / "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py").read_text()
+        line = next(ln for ln in src.splitlines() if ln.startswith("_IN_ENGINE_CHECKOUT"))
+        for injected, want in ((None, False), (True, True), ("1", False), (1, False)):
+            ns = {} if injected is None else {"_SUTANDO_IN_ENGINE_CHECKOUT": injected}
+            exec(line, ns)  # noqa: S102 - the one assignment line
+            self.assertIs(ns["_IN_ENGINE_CHECKOUT"], want, repr(injected))
+
+    def test_the_engine_loader_injects_it(self):
+        shim = (REPO / "src" / "remote-gateway-bridge.py").read_text()
+        self.assertIn('_SUTANDO_IN_ENGINE_CHECKOUT = (_REPO / "skills" / "agent-room-ops" / "room_ops.py").is_file()',
+                      shim)
+        self.assertLess(shim.index("_SUTANDO_IN_ENGINE_CHECKOUT ="), shim.index("exec(compile(_IMPL"))
+
+
 class PreludeEnvParsing(unittest.TestCase):
     def _value(self, raw):
         src = (REPO / "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py").read_text()

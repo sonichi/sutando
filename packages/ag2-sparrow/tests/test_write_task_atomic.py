@@ -269,7 +269,13 @@ def test_write_task_shell_quotes_channel_id_in_skill_instructions():
         t["channel_id"] = malicious_chan
         tid, _ = m._write_task(t)
         body = (m.TASKS_DIR / f"{tid}.txt").read_text()
-        context_line = next(ln for ln in body.splitlines() if "room_ops.py read" in ln)
+        # A standalone bridge's reader is a Sparrow workspace: the room id is quoted as the MCP Action's argument.
+        context_line = next(ln for ln in body.splitlines() if "CONTEXT-FIRST" in ln)
+        assert "room_ops.py" not in body
+        assert shlex.split(context_line.split("room_id ", 1)[1].split(", limit 30", 1)[0]) == [malicious_chan]
+        # The engine checkout's step embeds it in a shell command instead.
+        engine = "\n".join(m.render_skill_prelude(malicious_chan, "ag2space", tid, in_engine_checkout=True))
+        context_line = next(ln for ln in engine.splitlines() if "room_ops.py read" in ln)
         context_cmd = context_line.split("`python3 ", 1)[1].split("`", 1)[0]
         context_args = shlex.split("python3 " + context_cmd)
         assert malicious_chan in context_args

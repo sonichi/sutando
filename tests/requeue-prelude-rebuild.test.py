@@ -25,6 +25,7 @@ isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
+import functools  # noqa: E402
 import importlib.util  # noqa: E402
 
 
@@ -60,7 +61,10 @@ def run_suite(mod, tag):
     _check = check
     check = lambda cond, msg: _check(cond, f"[{tag}] {msg}")  # noqa: E731
     try:
-        _run_cases(build_requeued_task, render_skill_prelude)
+        # The lane-dir cases are about the engine's step, which names the channel-env script.
+        _run_cases(functools.partial(build_requeued_task, in_engine_checkout=True),
+                   functools.partial(render_skill_prelude, in_engine_checkout=True))
+        _run_sparrow_cases(build_requeued_task, render_skill_prelude)
     finally:
         check = _check
 
@@ -176,6 +180,20 @@ def _run_cases(build_requeued_task, render_skill_prelude):
                 / "dedup_recovery.py").read_text()
     check("channel_dir=channel_dir" in recovery,
           "recovery threads the injected dir through to the renderer")
+    check("in_engine_checkout=in_engine_checkout" in recovery
+          and "in_engine_checkout=_IN_ENGINE_CHECKOUT" in bridge,
+          "the bridge's workspace kind reaches the requeue's renderer")
+
+
+def _run_sparrow_cases(build_requeued_task, render_skill_prelude):
+    """A Sparrow agent's workspace has no skills/ or scripts/: its requeue keeps the MCP step (#7187)."""
+    born = ("id: task-orig\ntask: hello\nsource: ag2space\nchannel_id: !r:s.space\n"
+            "access_tier: owner\n" + "\n".join(render_skill_prelude("!r:s.space", "ag2space", "task-orig")) + "\n")
+    out = build_requeued_task(born, "task-req", 1, "!other:s.space", "task-holder", channel_dir="ag2space")
+    check(out.count("===SKILL INSTRUCTIONS") == 1 and "`room.context.read`" in out,
+          "a Sparrow requeue re-renders the MCP context step")
+    check("room_ops.py" not in out and "channel-env.sh" not in out,
+          "a Sparrow requeue names no engine-relative path")
 
 
 def _finish() -> int:

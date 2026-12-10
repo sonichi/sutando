@@ -215,6 +215,10 @@ _SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
 
+# This loader's tasks are read by a core started in this checkout, so the prelude's room-read
+# step names the skill and channel-env script by their repo-relative paths.
+_SUTANDO_IN_ENGINE_CHECKOUT = (_REPO / "skills" / "agent-room-ops" / "room_ops.py").is_file()
+
 # Runtime self-report, injected BEFORE the exec (anything after it is
 # unreachable when the exec'd source's own __main__ guard fires; see #3285).
 def _build_sha(repo):

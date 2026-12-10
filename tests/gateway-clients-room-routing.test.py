@@ -412,7 +412,7 @@ class TestContextFirstPrompt(Base):
     """Caller 6: the bridge-injected CONTEXT-FIRST step names a channel file for the room's server."""
 
     def command(self, room, channel_dir="ag2space"):
-        text = "\n".join(result_markers.render_skill_prelude(room, channel_dir, "task-1"))
+        text = "\n".join(result_markers.render_skill_prelude(room, channel_dir, "task-1", in_engine_checkout=True))
         m = re.search(r'channel-env\.sh (.+?)\)"', text)
         return shlex.split(m.group(1))
 
@@ -430,7 +430,9 @@ class TestContextFirstPrompt(Base):
     def test_the_vendored_copy_renders_the_same_step(self):
         pkg = _load("result_markers_pkg_t", ROOT / "packages" / "ag2-sparrow" / "ag2_sparrow" / "result_markers.py")
         args = (ROOMS["s.space"], "s-space-ag2space", "task-1")
-        self.assertEqual(pkg.render_skill_prelude(*args), result_markers.render_skill_prelude(*args))
+        for engine in (True, False):
+            self.assertEqual(pkg.render_skill_prelude(*args, in_engine_checkout=engine),
+                             result_markers.render_skill_prelude(*args, in_engine_checkout=engine))
 
 
 class TestRoomOpsWithoutARoom(Base):

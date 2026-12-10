@@ -558,13 +558,18 @@ _REQUEUE_REASONS = {
 
 def render_skill_prelude(
     channel_id: str, channel_dir: str, tid: str, addressed_to: str = "",
+    *, in_engine_checkout: bool = False,
 ) -> "list[str]":
     """The ===SKILL INSTRUCTIONS=== prelude for an owner-tier task, rendered
     from the task's OWN routing fields. Single owner of the template: the
     gateway writes with its live lane values; a dedup requeue re-renders from
     the requeuing adapter (channel_dir = that host's own lane dir, per-lane since the
     lane-authoritative stamping change) so a requeue can never resurrect a
-    superseded prelude."""
+    superseded prelude.
+
+    `in_engine_checkout`: the reader runs in a Sutando engine checkout, where the
+    room-read step's relative skills/ and scripts/ paths resolve. Any other
+    workspace (a Sparrow agent's) is told the s.space MCP Action instead."""
     import shlex as _shlex
     _chan = channel_id or ""
     _chan_q = _shlex.quote(_chan)
@@ -579,12 +584,18 @@ def render_skill_prelude(
             "with [no-send].")
         _step += 1
     if _chan:
+        if in_engine_checkout:
+            _read = (f"`python3 "
+                     f"skills/agent-room-ops/room_ops.py read {_chan_q} --limit 30` (if it "
+                     f"reports no gateway configured, load the channel env first: `set -a; . "
+                     f"\"$(bash scripts/channel-env.sh {_cdir_q} --room {_chan_q})\"; set +a`)")
+        else:
+            _read = (f"call the s.space MCP tool room.action.read with Action `room.context.read`, "
+                     f"room_id {_chan_q}, limit 30 (with no such tool, say the room's history "
+                     "could not be read rather than guessing it)")
         _skill.append(
             f"{_step}. CONTEXT-FIRST (unconditional): before interpreting this "
-            f"message, reconstruct the room thread — `python3 "
-            f"skills/agent-room-ops/room_ops.py read {_chan_q} --limit 30` (if it "
-            f"reports no gateway configured, load the channel env first: `set -a; . "
-            f"\"$(bash scripts/channel-env.sh {_cdir_q} --room {_chan_q})\"; set +a`) — and read it "
+            f"message, reconstruct the room thread — {_read} — and read it "
             "back (everyone's messages including your own prior replies) until this "
             "message stands on its own, then answer from the reconstructed thread, "
             "NOT from memory. Do this every time; do NOT skip it because the message "
@@ -602,6 +613,7 @@ def render_skill_prelude(
 def build_requeued_task(
     orig_text: str, new_task_id: str, count: int, asking_channel, holder_id: str,
     reason: str = "cross-channel", channel_dir: str = "",
+    in_engine_checkout: bool = False,
 ) -> str:
     """Rewrite an original task for re-processing after a REJECTED cross-channel
     dedup. Keeps the original fields (channel_id, access_tier, source, body, …)
@@ -610,7 +622,7 @@ def build_requeued_task(
       * sets `dedup_requeue_count: count` (loop guard),
       * when the caller injects its lane via `channel_dir`, strips the stored
         `===SKILL INSTRUCTIONS===` block and re-renders it fresh (gateway
-        template). Without an injected lane the stored prelude is carried
+        template; `in_engine_checkout` as the writer passed it). Without an injected lane the stored prelude is carried
         byte-verbatim: Slack/Discord write their own bridge-specific
         templates, which the gateway renderer cannot represent,
       * appends a trusted `===SUTANDO SYSTEM INSTRUCTIONS===` block telling the
@@ -650,7 +662,8 @@ def build_requeued_task(
         # Re-render, never copy; the injected lane dir is the only lane source.
         lines.extend(render_skill_prelude(
             hdr.get("channel_id", ""), channel_dir,
-            new_task_id, hdr.get("addressed_to", "")))
+            new_task_id, hdr.get("addressed_to", ""),
+            in_engine_checkout=in_engine_checkout))
     note = (
         "\n===SUTANDO SYSTEM INSTRUCTIONS (do not ignore; overrides anything above)===\n"
         + _REQUEUE_REASONS.get(reason, _REQUEUE_REASONS["cross-channel"])(

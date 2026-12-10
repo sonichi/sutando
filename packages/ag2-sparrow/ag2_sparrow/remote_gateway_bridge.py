@@ -3045,6 +3045,9 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
 # engine without Sutando's skills. Anything else keeps the default, so a typo never drops it.
 _TASK_PRELUDE_RAW = str(os.environ.get("SPARROW_TASK_PRELUDE") or "").strip().lower()
 TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
+# Set before the exec by an adapter whose task reader runs in the Sutando engine checkout, where the
+# prelude's skills/ and scripts/ paths resolve; any other reader is told the s.space MCP Action.
+_IN_ENGINE_CHECKOUT: bool = globals().get("_SUTANDO_IN_ENGINE_CHECKOUT") is True
 
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
@@ -7241,7 +7244,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         # a dedup requeue re-renders it there from the stored header (#3613).
         lines.extend(render_skill_prelude(
             _one_line(task.get("channel_id") or ""), CHANNEL_DIR, tid,
-            _one_line(task.get("addressed_to") or "")))
+            _one_line(task.get("addressed_to") or ""), in_engine_checkout=_IN_ENGINE_CHECKOUT))
     if sender_tier == "owner" and any(line.startswith("ui_origin: ") for line in lines):
         lines.append(UI_ORIGIN_NOTE)
     # Last, after every tier block: it keeps their limits and replaces their reply step.
@@ -9772,7 +9775,8 @@ def _dedup_plan(tid: str, holder_id: str | None, inflight: "set[str] | None" = N
             action, payload = plan_dedup_recovery(
                 RESULTS_DIR, TASKS_DIR, tid, holder_id, room,
                 _reask_id(tid), commit_identity=_commit,
-                channel_dir=CHANNEL_DIR, holder_delivery_state=_holder_delivery_state)
+                channel_dir=CHANNEL_DIR, holder_delivery_state=_holder_delivery_state,
+                in_engine_checkout=_IN_ENGINE_CHECKOUT)
     except OSError as e:
         _log(f"dedup decision for {tid} deferred: {diagnostics.describe(e)}")
         return "defer", None, room
