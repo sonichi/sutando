@@ -130,7 +130,8 @@ def _cloud_token(origin: str) -> "str | None":
     except Exception:
         return get("AG2_CLOUD_TOKEN")
     target = cloud_auth.normalize_base(origin)
-    for bound_to, token in cloud_auth.keychain_candidates(get, origin=target):
+    found = cloud_auth.keychain_candidates(get, origin=target, signed_out_is_terminal=cloud_auth.keychain_first())
+    for bound_to, token in found:
         if bound_to == target:
             return token
     return None

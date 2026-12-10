@@ -156,7 +156,7 @@ class BearerStaysWithItsCloud(unittest.TestCase):
     PROD = "https://sutando.s.space"
     DEV = "https://dev-sutando.s.space"
 
-    def reporter(self, vault, mxid):
+    def reporter(self, vault, mxid, **env_extra):
         sys.path.insert(0, str(SKILL.parents[1] / "src"))
         import cloud_auth  # noqa: E402
 
@@ -169,8 +169,9 @@ class BearerStaysWithItsCloud(unittest.TestCase):
 
         fake = type(sys)("vault_intercept")
         fake.get_vault_key = get_vault_key
-        env = {k: v for k, v in os.environ.items() if k not in ("AG2_CLOUD_ORIGIN", "AG2SPACE_USER_ID")}
-        env["AGENT_MXID"] = mxid
+        drop = ("AG2_CLOUD_ORIGIN", "AG2SPACE_USER_ID", "SUTANDO_APP_SUPPORT", "SUTANDO_PACKAGED")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env.update(env_extra, AGENT_MXID=mxid)
         for p in (mock.patch.dict(sys.modules, {"vault_intercept": fake}), mock.patch.dict(os.environ, env, clear=True)):
             p.start()
             self.addCleanup(p.stop)
@@ -221,6 +222,17 @@ class BearerStaysWithItsCloud(unittest.TestCase):
         self.assertEqual(ru.CLOUD, self.PROD)
         self.report(ru)
         self.assertEqual(sent, [(self.PROD + "/api/skills/usage", "Bearer sutk_prod")])
+
+    def test_a_desktop_sign_out_is_not_undone_by_an_older_session(self):
+        import cloud_auth  # noqa: E402
+
+        vault = {self.PROD: cloud_auth.SIGNED_OUT_SENTINEL, cloud_auth.RETIRED_CLOUD_ORIGINS[0]: "sutk_retired"}
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        ru, sent = self.reporter(vault, "@agent:s.space", SUTANDO_APP_SUPPORT=td.name)
+        log = self.report(ru)
+        self.assertEqual(sent, [], "the signed-out desktop's older session was used")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
 
 
 if __name__ == "__main__":
