@@ -784,11 +784,41 @@ def _renewed_card(hold: dict) -> bool:
     return hold.get("kind") == "usage-limit" and hold.get("reset_at") is None
 
 
+def _dismiss_card(card_entry: str) -> bool:
+    """Take down the core-model card `_present_card` shows (the one with no room), detached and
+    fail-open, through the presenter's own list and dismiss. True when it was started."""
+    import subprocess
+    script = ("import subprocess, sys\n"
+              "out = subprocess.run([sys.executable, sys.argv[1], 'list'], capture_output=True, text=True).stdout\n"
+              "for f in (line.split() for line in out.splitlines()):\n"
+              "    if f[1:3] == ['core-model', '-']:\n"
+              "        subprocess.run([sys.executable, sys.argv[1], 'dismiss', f[0]])\n")
+    try:
+        subprocess.Popen([sys.executable, "-c", script, card_entry], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+def _retire_card(hold: dict, card_entry: Optional[str]) -> bool:
+    """Take down a model card still up for a limit on every model, whose controls cannot get round it.
+    True when the hold changed."""
+    if not hold.get("card_presented") or not (card_entry and Path(card_entry).is_file()) \
+            or not _dismiss_card(card_entry):
+        return False
+    hold["card_presented"] = False
+    hold.pop("card_until", None)
+    return True
+
+
 def _renew_card(hold: dict, card_entry: Optional[str], now: float) -> bool:
     """Present the pause's card again when it would lapse before this hold ends, or first when none
-    is up yet. True when the hold changed. Any caller with a presenter does it: the one that recorded
-    the refusal, or the one whose card failed to start, may have left the pause with none."""
-    if not _renewed_card(hold) or _every_model(hold) or hold.get("notice_surface"):
+    is up yet; on a limit on every model, take one still up down. True when the hold changed. Any caller
+    with a presenter does it: the one that recorded the refusal may have had none."""
+    if _every_model(hold):
+        return _retire_card(hold, card_entry)
+    if not _renewed_card(hold) or hold.get("notice_surface"):
         return False
     shown = hold.get("card_until")
     if isinstance(shown, (int, float)) and shown >= hold["until"]:
@@ -841,17 +871,27 @@ def _hold_until(limit: Limit, strikes: int, now: float) -> float:
     return now + min(BACKOFF_BASE_S * 2 ** (strikes - 1), BACKOFF_CAP_S)
 
 
+def _readable(when, now) -> bool:
+    """Whether `when` reads as a time: a number at most MAX_RESET_WAIT_S past `now`, or already past."""
+    return isinstance(when, (int, float)) and not isinstance(when, bool) and when <= now + MAX_RESET_WAIT_S
+
+
 def _waitable(when, now) -> bool:
-    """Whether the gate can wait for a reset at `when`: a number ahead of `now`, at most MAX_RESET_WAIT_S out."""
-    return isinstance(when, (int, float)) and not isinstance(when, bool) and now < when <= now + MAX_RESET_WAIT_S
+    """Whether the gate can wait for a reset at `when`: a time ahead of `now`, at most MAX_RESET_WAIT_S out."""
+    return _readable(when, now) and now < when
+
+
+def _without_reset(limit: Limit, keep) -> Limit:
+    """`limit`, with its reset dropped unless `keep` accepts it."""
+    from dataclasses import replace
+    return limit if limit.reset_at is None or keep(limit.reset_at) else replace(limit, reset_at=None)
 
 
 def _known_reset(limit: Limit, now: float) -> Limit:
     """`limit` with its reset only when the gate can wait for it. Any other (past, negative, NaN,
     infinite, epoch milliseconds, not a number) is an unknown reset, so the hold's timing, its
     incident and its words all read it as none."""
-    from dataclasses import replace
-    return limit if limit.reset_at is None or _waitable(limit.reset_at, now) else replace(limit, reset_at=None)
+    return _without_reset(limit, lambda when: _waitable(when, now))
 
 
 def _same_help(hold: dict, limit: Limit) -> bool:
@@ -947,7 +987,9 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     mine = quota if launch_account else qa.trusted_record(quota)
     own = () if seat else (record_evidence(mine, now, launch_account),
                            transcript_evidence(projects_dir, now))
-    found = [lim for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
+    # A reset that is no time at all (epoch ms, infinite, NaN) must not hide another record's real one.
+    found = [_without_reset(lim, lambda when: _readable(when, now))
+             for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
     # A reset the gate cannot wait for is no reset, before the hold's timing, incident and words read it.
     limit = _known_reset(_filled(max(found, key=lambda lim: lim.at), found, now), now) if found else None
     seen = hold.get("evidence_at") if hold else None
@@ -1000,6 +1042,10 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             new["notice_queued"] = False
             new["held_tasks"] = carried
             new["present_at_hold"] = [t for t in live if t not in carried][-HELD_TASKS_MAX:]
+            if _every_model(new) and hold and hold.get("card_presented"):
+                # The last pause's model card is still up; the first caller with a presenter takes it down.
+                new.update(card_presented=True, card_until=hold.get("card_until"))
+                _renew_card(new, card_entry, now)
         _ensure_notice(workspace, new, card_entry, now, card_surface, account_card)
         _write_hold(workspace, new, seat)
         if not seat:

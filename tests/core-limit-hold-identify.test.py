@@ -27,6 +27,7 @@ Run: python3 tests/core-limit-hold-identify.test.py
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -693,6 +694,81 @@ class UnreadableReset(Workspace):
                 self.tearDown()
                 self.setUp()
                 self.assertEqual(self.pane_pause(41.0, via), 2)
+
+    def test_a_reset_in_milliseconds_does_not_hide_the_one_the_screen_read(self):
+        screen = clh.Limit("usage-limit", NOW - 30, NOW + 3600, MODEL, clh.PANE_SOURCE)
+        for record_reset, held_to in (((NOW + 3600) * 1000, NOW + 3600), (NOW + 3 * 3600, NOW + 3 * 3600)):
+            with self.subTest(record_reset=record_reset):
+                (self.ws / "state" / clh.HOLD_FILE).unlink(missing_ok=True)
+                record = clh.Limit("usage-limit", NOW - 5, record_reset, MODEL, "provider-record", clh.SEVEN_DAY)
+                d = self.decide(NOW, {}, evidence=(screen, record), launch_account=ACCOUNT)
+                self.assertEqual((d.hold["reset_at"], d.hold["until"]), (held_to, held_to + clh.RESET_GRACE_S))
+
+    def test_a_limit_that_has_lifted_lends_the_screen_no_scope(self):
+        lifted = clh.Limit("usage-limit", NOW - 600, NOW - 60, MODEL, "provider-record", clh.SEVEN_DAY, True)
+        screen = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE)
+        d = self.decide(NOW, {}, evidence=(lifted, screen), launch_account=ACCOUNT)
+        self.assertEqual((d.hold["window"], d.hold["all_models"]), (None, None))
+
+    def card_comes_down(self, wide: bool, monitor: bool) -> list:
+        """A one-model pause with its card up, then on its next try a refusal on every model (`wide`) or
+        on the model alone, recorded by the presenter or first by the monitor. Returns the cards dismissed."""
+        log = self.ws / "cards.log"
+        entry = self.ws / "local-card.py"
+        entry.write_text(
+            f"import sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1] == 'list':\n"
+            "    print('lc_other restart-core - Restart the core')\n"
+            "    print('lc_room core-model !room:s.space Pick a model')\n"
+            "    print('lc_model core-model - Pick a model')\n"
+            "    print('3 live card(s) in cards.json; templates: core-model, restart-core')\n")
+        first = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE)
+        with mock.patch("subprocess.Popen") as popen:
+            self.decide(NOW, {}, evidence=(first,), launch_account=ACCOUNT, card_entry=str(entry))
+            let_out = self.hold()["until"]
+            self.assertTrue(self.decide(let_out, {}, launch_account=ACCOUNT, card_entry=str(entry)).launch)
+            cap = clh.Limit("usage-limit", let_out + 30, None, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY, wide)
+            if monitor:
+                self.decide(let_out + 31, {}, evidence=(cap,), launch_account=ACCOUNT)
+            self.assertFalse(self.decide(let_out + 35, {}, evidence=(cap,), launch_account=ACCOUNT,
+                                         card_entry=str(entry)).launch)
+            if wide:
+                self.assertIs(self.hold().get("card_presented"), False, "the presenter left the card up")
+            self.assertFalse(self.decide(let_out + 50, {}, launch_account=ACCOUNT, card_entry=str(entry)).launch)
+        calls = [c.args[0] for c in popen.call_args_list]
+        self.assertEqual(calls[0][2:4], ["present", "core-model"])
+        for argv in calls[1:]:
+            if "present" not in argv:
+                subprocess.run(argv, timeout=30, check=True)
+        lines = log.read_text().splitlines() if log.exists() else []
+        return [line.split()[1] for line in lines if line.startswith("dismiss")]
+
+    def test_the_model_card_comes_down_when_the_limit_covers_every_model(self):
+        self.assertEqual(self.card_comes_down(wide=True, monitor=False), ["lc_model"])
+        self.assertIs(self.hold().get("card_presented"), False)
+
+    def test_the_model_card_comes_down_at_the_next_try_after_the_monitor_saw_it(self):
+        self.assertEqual(self.card_comes_down(wide=True, monitor=True), ["lc_model"])
+        self.assertIs(self.hold().get("card_presented"), False)
+
+    def test_the_model_card_stays_for_the_models_own_limit(self):
+        self.assertEqual(self.card_comes_down(wide=False, monitor=False), [])
+
+    def test_a_new_pause_the_monitor_saw_first_gets_its_own_card(self):
+        # Another window is another pause: the launcher shows its card, not the last pause's.
+        entry = self.ws / "local-card.py"
+        entry.write_text("")
+        first = clh.Limit("usage-limit", NOW - 5, None, MODEL, clh.PANE_SOURCE, clh.FIVE_HOUR)
+        with mock.patch("subprocess.Popen") as popen:
+            self.decide(NOW, {}, evidence=(first,), launch_account=ACCOUNT, card_entry=str(entry))
+            let_out = self.hold()["until"]
+            self.assertTrue(self.decide(let_out, {}, launch_account=ACCOUNT, card_entry=str(entry)).launch)
+            weekly = clh.Limit("usage-limit", let_out + 30, None, MODEL, clh.PANE_SOURCE, clh.SEVEN_DAY)
+            self.decide(let_out + 31, {}, evidence=(weekly,), launch_account=ACCOUNT)
+            self.assertFalse(self.decide(let_out + 35, {}, launch_account=ACCOUNT, card_entry=str(entry)).launch)
+        shown = [c.args[0] for c in popen.call_args_list if "present" in c.args[0]]
+        self.assertEqual(len(shown), 2, "the new pause was left under the last one's card")
+        self.assertEqual(len(self.notices()), 2)
 
     def test_a_first_reading_after_the_release_is_no_resume(self):
         # With no numbers at the release there is nothing for a reading to have moved from.
