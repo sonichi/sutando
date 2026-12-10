@@ -158,6 +158,9 @@ class TestDesktopFindsTheSessionOfItsPrimaryConnection(unittest.TestCase):
         ws = self.tmp / "empty" / "workspace"
         get = self.keychain(**{self.PROD: "sutk_prod"})
         self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=get)), (self.PROD, "sutk_prod"))
+        ws = self.install("dev.s.space")
+        with mock.patch.object(self.connections, "primary_server", side_effect=RuntimeError("unreadable")):
+            self.assertEqual(cloud_auth.resolve_cloud_origin(ws), self.PROD, "a failed read is no primary, not a crash")
 
 
 class TestKeyDerivation(unittest.TestCase):
