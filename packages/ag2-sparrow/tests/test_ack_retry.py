@@ -465,8 +465,8 @@ def test_intake_gated_tasks_are_all_written_before_their_acks():
         batch = [_served(f"task-k{n}") for n in (1, 2, 3, 4)]
         fates = {m._served_key(t): None for t in batch}
         m._take_served_round(batch, set(), [], fates, [])
-        assert max(written.values()) <= started[0], (written, started)
-        assert posts == ["task-k1", "task-k2", "task-k3", "task-k4"], posts
+        assert max(written.values()) <= min(started), (written, started)
+        assert posts[0] == "task-k1" and sorted(posts) == ["task-k1", "task-k2", "task-k3", "task-k4"], posts
         assert set(fates.values()) == {"acked"}, fates
         print("PASS test_intake_gated_tasks_are_all_written_before_their_acks")
 
@@ -544,7 +544,7 @@ def test_an_ack_answered_with_a_non_json_200_never_stops_the_batch():
         raised, posts, fates = _round_with_raising_ack(m, json.JSONDecodeError("not json", "<html>", 0))
         assert raised is None, raised
         assert len(list((base / "tasks").glob("task-r*.txt"))) == 4
-        assert posts == ["task-r1", "task-r2", "task-r3", "task-r4"], posts
+        assert posts[0] == "task-r1" and sorted(posts) == ["task-r1", "task-r2", "task-r3", "task-r4"], posts
         assert fates["task-r1"] == "deferred" and "task-r1" in m._load_pending_acks(), fates
         assert {fates[f"task-r{n}"] for n in (2, 3, 4)} == {"acked"}, fates
         print("PASS test_an_ack_answered_with_a_non_json_200_never_stops_the_batch")
@@ -552,8 +552,8 @@ def test_an_ack_answered_with_a_non_json_200_never_stops_the_batch():
 
 def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
     """Twelve tasks with no media, each ack taking 0.4 s: every task reaches the local queue
-    before the first ack is posted, all on the calling thread, and nothing posts after the round.
-    Judged by order, not wall-clock bounds a loaded runner can overrun."""
+    before the first ack is posted, every fate is written on the calling thread, and nothing
+    posts after the round. Judged by order, not wall-clock bounds a loaded runner can overrun."""
     import threading
     import time
     with tempfile.TemporaryDirectory() as d:
@@ -575,13 +575,20 @@ def test_slow_acks_do_not_hold_later_tasks_out_of_the_queue():
             return out
 
         m._req, m._write_task = slow_ack, write
+        fate_threads = set()
+
+        class Fates(dict):
+            def __setitem__(self, key, value):
+                fate_threads.add(threading.get_ident())
+                super().__setitem__(key, value)
+
         batch = [_served(f"task-s{n}") for n in range(1, 13)]
-        fates = {m._served_key(t): None for t in batch}
+        fates = Fates({m._served_key(t): None for t in batch})
         m._take_served_round(batch, set(), [], fates, [])
         after = len(posts)
         time.sleep(0.5)
         assert max(written.values()) <= posts[0][2], (written, posts[0])
-        assert {ident for _tid, ident, _at in posts} == {caller}, "acks and fates stay on the poll thread"
+        assert fate_threads == {caller}, "fates stay on the poll thread"
         assert len(posts) == after == 12, posts
         assert set(fates.values()) == {"acked"}, fates
         print("PASS test_slow_acks_do_not_hold_later_tasks_out_of_the_queue")
@@ -605,6 +612,31 @@ def test_acks_past_the_round_budget_are_logged_as_deferred_not_sent():
         assert len(deferred) == 2 and "ack budget is spent" in deferred[0], logs
         assert not [line for line in logs if "network error" in line or "re-serves it" in line], logs
         print("PASS test_acks_past_the_round_budget_are_logged_as_deferred_not_sent")
+
+
+def test_a_burst_of_ten_slow_acks_all_fit_the_round_budget():
+    """Ten fast messages served in one round, each ack answered in 13% of the round's budget:
+    posted one after another, the last two start after the budget is spent and are deferred
+    (eight acked, two with no pickup). Every one of the ten must be acked inside the round."""
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        m.ACK_RETRY_BUDGET_S = 2.0
+        logs = []
+        m._log = logs.append
+
+        def slow_ack(method, path, body=None, **k):
+            time.sleep(0.26)
+            return {"ok": True}
+
+        m._req = slow_ack
+        batch = [_served(f"task-burst{n}") for n in range(1, 11)]
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [], time.monotonic())
+        acked = sorted(t for t, f in fates.items() if f == "acked")
+        assert len(acked) == 10, (fates, [line for line in logs if "deferred" in line])
+        assert not m._load_pending_acks(), m._load_pending_acks()
+        print("PASS test_a_burst_of_ten_slow_acks_all_fit_the_round_budget")
 
 
 def test_an_ack_being_posted_is_never_posted_again_by_another_thread():
@@ -655,6 +687,7 @@ if __name__ == "__main__":
     test_an_ack_answered_with_a_non_json_200_never_stops_the_batch()
     test_slow_acks_do_not_hold_later_tasks_out_of_the_queue()
     test_acks_past_the_round_budget_are_logged_as_deferred_not_sent()
+    test_a_burst_of_ten_slow_acks_all_fit_the_round_budget()
     test_an_ack_being_posted_is_never_posted_again_by_another_thread()
     test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation()
     test_a_task_in_another_conversation_still_queues_before_the_photo()
