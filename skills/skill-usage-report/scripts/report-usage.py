@@ -50,6 +50,17 @@ def _cloud_fallback() -> str:
 MAX_EVENTS = 100  # server cap per report
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """A followed 30x would carry Authorization to a host nobody checked; it fails the POST instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(req: urllib.request.Request, timeout: float):
+    return urllib.request.build_opener(_RefuseRedirect).open(req, timeout=timeout)
+
+
 def _manifest_default(
     key: str = CLOUD_ENV_NAME, manifest_path: Path = MANIFEST_PATH
 
@@ -311,7 +322,7 @@ def _report(ws: Path, log: Path, pending: Path) -> int:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _open(req, timeout=20) as resp:
                 body = json.load(resp)
         except Exception as e:
             fold_back(events[i:])

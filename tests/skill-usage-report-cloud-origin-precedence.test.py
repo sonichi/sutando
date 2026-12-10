@@ -13,11 +13,14 @@ Runs on the stock macOS interpreter (3.9) as well as 3.12: no `X | Y` runtime
 annotations, no walrus-in-comprehension, no tomllib.
 """
 
+import http.server
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
 from unittest import mock
 from pathlib import Path
 
@@ -156,7 +159,7 @@ class BearerStaysWithItsCloud(unittest.TestCase):
     PROD = "https://sutando.s.space"
     DEV = "https://dev-sutando.s.space"
 
-    def reporter(self, vault, mxid, **env_extra):
+    def reporter(self, vault, mxid, network=False, **env_extra):
         sys.path.insert(0, str(SKILL.parents[1] / "src"))
         import cloud_auth  # noqa: E402
 
@@ -190,11 +193,16 @@ class BearerStaysWithItsCloud(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def urlopen(req, timeout=None):
+        def record(req, timeout=None):
             sent.append((req.full_url, req.get_header("Authorization")))
             return Resp()
 
-        ru.urllib.request.urlopen = urlopen
+        if not network:
+            ru._open = record
+            # A send still on the default opener is recorded here, never put on the network.
+            p = mock.patch.object(urllib.request, "urlopen", record)
+            p.start()
+            self.addCleanup(p.stop)
         return ru, sent
 
     def report(self, ru):
@@ -233,6 +241,55 @@ class BearerStaysWithItsCloud(unittest.TestCase):
             log = self.report(ru)
         self.assertEqual(sent, [], "a token was sent with no way to tell production apart")
         self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_a_redirect_never_carries_the_bearer_off_its_cloud(self):
+        """Real sockets, no replaced opener: the Cloud answers 302 to a second host."""
+        reached = []
+
+        class Elsewhere(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                reached.append(self.headers.get("Authorization"))
+                body = b'{"accepted": 1}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+
+        elsewhere = self.serve(Elsewhere)
+        asked = []
+
+        class Cloud(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                asked.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{elsewhere.server_port}/api/skills/usage")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        cloud = f"http://127.0.0.1:{self.serve(Cloud).server_port}"
+        drop_proxies = {k: "" for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")}
+        ru, _ = self.reporter({cloud: "sutk_local"}, "@agent:s.space", network=True,
+                              AG2_CLOUD_ORIGIN=cloud, no_proxy="*", **drop_proxies)
+        log = self.report(ru)
+        self.assertEqual(asked, ["Bearer sutk_local"], "the report never reached its Cloud")
+        self.assertEqual(reached, [], "the bearer followed the redirect to another host")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def serve(self, handler):
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
 
     def test_a_dev_install_sends_its_own_token_to_its_own_cloud(self):
         ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod", self.DEV: "sutk_dev"}, "@agent:dev.s.space")
