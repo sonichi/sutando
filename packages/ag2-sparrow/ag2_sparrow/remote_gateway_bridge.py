@@ -66,6 +66,7 @@ from __future__ import annotations
 import atexit
 import glob
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import hmac
@@ -8477,25 +8478,44 @@ def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, f
             fates[_broker_tid(tid)] = "acked"
 
 
+ACK_ROUND_WORKERS = 4
+
+
+def _round_ack(ack: tuple, round_end: float, dropped: list, refused: list) -> tuple:
+    """Post one committed ack of a round: (posted's result, None), or (None, why it was not)."""
+    tid, durable, lease = ack
+    if refused:
+        return None, f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
+    if time.monotonic() >= round_end:
+        return None, f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
+    try:
+        return _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end), None
+    except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
+        if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+            refused.append(e)
+        return None, diagnostics.describe(e)
+
+
 def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
                      refused: list) -> None:
-    """Post each committed ack within the round's budget. An ack that raises never stops the
-    round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
-    `refused` for the caller to raise once every sibling is written."""
-    for tid, durable, lease in acks:
-        if refused:
-            why = f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
-        elif time.monotonic() >= round_end:
-            why = f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
-        else:
-            try:
-                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
-                    fates[_broker_tid(tid)] = "acked"
-                continue
-            except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
-                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
-                    refused.append(e)
-                why = diagnostics.describe(e)
+    """Post each committed ack within the round's budget. The first goes alone, so a refused
+    bearer is known before any sibling is posted under it; the rest go ACK_ROUND_WORKERS at a
+    time and have all ended before this returns, so a burst's acks share the budget instead of
+    queueing behind each other. An ack that raises never stops the round: it stays on the
+    pending-ack ledger for its retry, and a refused bearer is kept in `refused` for the caller
+    to raise once every sibling is written. Fates and logs are written on the calling thread."""
+    if not acks:
+        return
+    outcomes = [_round_ack(acks[0], round_end, dropped, refused)]
+    rest = acks[1:]
+    if rest:
+        with concurrent.futures.ThreadPoolExecutor(min(ACK_ROUND_WORKERS, len(rest))) as pool:
+            outcomes += pool.map(lambda ack: _round_ack(ack, round_end, dropped, refused), rest)
+    for (tid, _durable, _lease), (posted, why) in zip(acks, outcomes):
+        if why is None:
+            if posted:
+                fates[_broker_tid(tid)] = "acked"
+            continue
         fates[_broker_tid(tid)] = "deferred"
         _log(f"ack for {tid} deferred to the pending-ack retry ({why})")
 
