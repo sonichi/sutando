@@ -91,6 +91,13 @@ def _run_script(env):
     try:
         out, _ = p.communicate(timeout=120)
     finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.kill()
+        p.wait()
+        p.stdout.close()
         for _ in range(200):
             try:
                 os.killpg(p.pid, signal.SIGKILL)
