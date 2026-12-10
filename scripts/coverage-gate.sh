@@ -229,7 +229,7 @@ echo
 echo "── whole-tree coverage (informational) ─────────────────────────"
 tail -15 coverage-report.txt
 total="$(awk '/^TOTAL/ { t = $NF } END { sub(/%$/, "", t); print t }' coverage-report.txt)"
-[ -n "$total" ] || total='?'
+[ -n "$total" ] || { echo "coverage-gate: no TOTAL line in the coverage report" >&2; exit 1; }
 rm -f coverage-report.txt
 echo "TOTAL: ${total}%"
 echo "─────────────────────────────────────────────────────────────────"
