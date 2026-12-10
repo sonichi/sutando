@@ -111,13 +111,35 @@ class SignInAgain(adds.AddBase):
         (self.mode.parent / "claude-as").write_text(json.dumps(suite.ACCT_A))
         before = self.item(self.service)
         real = signins.put_in_use
-        with mock.patch.object(signins, "put_in_use", lambda ws, cdir, key, fp: real(ws, cdir, key, "0" * 16)):
+        with mock.patch.object(signins, "put_in_use",
+                               lambda ws, cdir, key, fp, start: real(ws, cdir, key, "0" * 16, start)):
             self.again()
             rc, out = self.submit()
         self.assertEqual(rc, 1)
         self.assertIn("its saved copy changed meanwhile", out["say"])
         self.assertEqual(self.item(self.service), before)
         self.assertEqual(self.fake.cards()[-1]["state"], "error")
+
+    def test_a_core_sign_in_changed_during_the_sign_in_is_never_overwritten(self):
+        self.again()
+        # A switch elsewhere while the sign-in page is open: the core's item now holds B.
+        self.sign_in(suite.ACCT_B, suite.OAUTH_B)
+        before = (self.item(self.service), (self.cdir / ".claude.json").read_text())
+        rc, out = self.submit()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed while you were signing in", out["say"])
+        self.assertEqual((self.item(self.service), (self.cdir / ".claude.json").read_text()), before,
+                         "the core's item and settings are untouched")
+        self.assertEqual(json.loads(self.item(signins.SAVED_SERVICE, signins.account_digest(adds.ACCT_C))),
+                         adds.OAUTH_C, "the new sign-in is saved")
+        self.assertEqual(self.fake.cards()[-1]["state"], "error")
+        self.left_nothing()
+
+    def test_the_start_mark_is_a_hash_never_the_item(self):
+        self.again()
+        mode = (self.signin_dir / claude_add.MODE_FILE).read_text()
+        self.assertRegex(mode, r"^renew [0-9a-f]{16}$")
+        self.assertEqual(claude_add.started_mark(self.signin_dir), signins.live_mark(self.cdir))
 
     def test_a_plain_add_of_the_account_in_use_still_adds_nothing(self):
         (self.mode.parent / "claude-as").write_text(json.dumps(suite.ACCT_A))

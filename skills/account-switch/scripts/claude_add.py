@@ -43,7 +43,7 @@ import claude_signins as signins  # noqa: E402
 HOME = ("state", "claude-add")
 LOCK = ("state", "claude-add.lock")
 NONCE_FILE = "card"
-MODE_FILE = "mode"          # "renew" for a Sign in again; absent for an Add account
+MODE_FILE = "mode"          # "renew <core item's live_mark at the start>" for a Sign in again; absent for an add
 RENEW = "renew"
 CARD_FILE = "card.json"     # {nonce, event} of the code card shown for the sign-in waiting, for its replacement
 CODE_INPUT = "code"
@@ -108,12 +108,22 @@ def _try_lock(ws: Path) -> Optional[int]:
     return None
 
 
+def _mode(d: Path) -> list:
+    try:
+        return (d / MODE_FILE).read_text(encoding="utf-8").split()
+    except OSError:
+        return []
+
+
 def renewing(d: Path) -> bool:
     """Whether the sign-in waiting in `d` is a Sign in again."""
-    try:
-        return (d / MODE_FILE).read_text(encoding="utf-8").strip() == RENEW
-    except OSError:
-        return False
+    return _mode(d)[:1] == [RENEW]
+
+
+def started_mark(d: Path) -> str:
+    """The core item's mark when the Sign in again waiting in `d` began, "" when unknown."""
+    got = _mode(d)
+    return got[1] if got[:1] == [RENEW] and len(got) > 1 else ""
 
 
 def again(words: str, renew: bool) -> str:
@@ -167,6 +177,12 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
         d, staging = paths(ws)
         if signins.busy(ws):
             raise Refused(SWITCHING)
+        mark = ""
+        if renew:
+            try:
+                mark = signins.live_mark(cdir)   # what the core's item is now: a change by the end is never overwritten
+            except signins.KeychainError as e:
+                raise Refused(NOT_STARTED % f"the core's sign-in could not be read ({e})")
         # A closed card or an abandoned sign-in page leaves no Cancel tap: the owner's newer ask wins.
         replaced = {}
         if handoff.waiting(d):
@@ -196,7 +212,7 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
             if renew:
                 fd = os.open(str(sd / MODE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(RENEW)
+                    f.write(f"{RENEW} {mark}")
             try:
                 made["seal"] = card_seal.new_key(sd / handoff.SEAL_FILE)
             except (ImportError, OSError, ValueError) as e:
@@ -267,14 +283,14 @@ def give(ws: Path, cdir: Optional[Path], nonce: str, click: dict, *, run=subproc
     value = str(card_input.take(ws / "state", ref, click).get(CODE_INPUT) or "") if ref else ""
     with _lock(ws):
         d, staging = paths(ws)
-        why, mode = {}, {}
+        why, mode = {}, {"start": ""}
 
         def check():
             """Under the handoff's lock: this card's sign-in is the one waiting, and its key opens the value."""
             if not nonce or waiting_nonce(d) != nonce:
                 why["is"] = "stale"
                 return None
-            mode["renew"] = renewing(d)
+            mode["renew"], mode["start"] = renewing(d), started_mark(d)
             if not value.strip():
                 why["is"] = "unsealed" if ref else "no_value"
                 return handoff.END
@@ -307,7 +323,7 @@ def give(ws: Path, cdir: Optional[Path], nonce: str, click: dict, *, run=subproc
                 return {"outcome": "failed", "words": again(FAILED % (str(e) if isinstance(e, signins.NotAdded) else
                                                                         "the new sign-in could not be saved"), renew)}
             if renew:
-                done, words = signins.put_in_use(ws, cdir, got["key"], got["fp"])
+                done, words = signins.put_in_use(ws, cdir, got["key"], got["fp"], mode["start"])
                 return dict(got, outcome="renewed" if done else "saved", words=words)
             return dict(got, outcome="added", words=added_words(got))
         finally:

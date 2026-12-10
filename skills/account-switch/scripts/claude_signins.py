@@ -715,19 +715,33 @@ NOT_IN_USE = ("{label}'s new sign-in is saved, but I couldn't put it in use: {wh
               "to use it.")
 
 
-def put_in_use(ws: Path, cdir: Path, key: str, fp: str) -> tuple:
+def live_mark(cdir: Path) -> str:
+    """A non-reversible 16-hex mark of the core folder's whole Keychain item as it is now ("none" when there is
+    none), to tell later whether it changed; never the item. KeychainError when it cannot be read."""
+    blob = _live_blob(cdir)
+    if blob is None:
+        return "none"
+    return hashlib.sha256(b"sutando-claude-item|" + blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _mark_of(blob: Optional[str]) -> str:
+    return "none" if blob is None else hashlib.sha256(b"sutando-claude-item|" + blob.encode("utf-8")).hexdigest()[:16]
+
+
+def put_in_use(ws: Path, cdir: Path, key: str, fp: str, start: str = "") -> tuple:
     """(ok, words): the sign-in the owner just made for `key` (saved by `adopt`, fingerprint `fp`) put in the
     core's folder in place of the one there, expired or not, with `key`'s identity. Unlike `switch`, the
     folder's sign-in is never saved over `key`'s copy (it is the one being replaced), and no health check
-    is made (it was made a moment ago). Another account's sign-in being left is saved as a switch saves it."""
+    is made (it was made a moment ago). Another account's sign-in being left is saved as a switch saves it.
+    `start`: the folder item's `live_mark` when the sign-in began; an item that changed since is left alone."""
     try:
         with _locked(ws):
-            return _put_in_use(ws, cdir, key, fp)
+            return _put_in_use(ws, cdir, key, fp, start)
     except OSError as e:
         return False, NOT_IN_USE.format(label="The account", why=type(e).__name__)
 
 
-def _put_in_use(ws: Path, cdir: Path, key: str, fp: str) -> tuple:
+def _put_in_use(ws: Path, cdir: Path, key: str, fp: str, start: str) -> tuple:
     entry = _index(ws).get(key)
     if entry is None:
         return False, "That account is no longer saved here, so I put nothing in use. Nothing changed in the core."
@@ -742,6 +756,8 @@ def _put_in_use(ws: Path, cdir: Path, key: str, fp: str) -> tuple:
         return False, NOT_IN_USE.format(label=label, why=f"the Keychain could not be read ({e})")
     if want is None or _fp(want) != fp:
         return False, NOT_IN_USE.format(label=label, why="its saved copy changed meanwhile")
+    if not start or _mark_of(before) != start:
+        return False, NOT_IN_USE.format(label=label, why="the core's sign-in changed while you were signing in")
     base = _parsed(before)
     if before is None or not isinstance(base, dict):
         return False, NOT_IN_USE.format(label=label, why="this core's folder has no Claude Code sign-in in the "
