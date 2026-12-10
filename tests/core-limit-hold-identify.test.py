@@ -387,6 +387,25 @@ class UnreadableReset(Workspace):
     def test_the_card_stays_up_when_the_monitor_sees_each_refusal_first(self):
         self.cards_up(monitor=True)
 
+    def test_a_card_renewal_that_fails_to_start_is_tried_again(self):
+        self.banner = ""
+        entry = self.ws / "local-card.py"
+        entry.write_text("")
+        tries, shown = [], []
+
+        def popen(argv, **_kw):
+            tries.append(self.clock)
+            if len(tries) == 2:
+                raise OSError("the first renewal could not start")
+            shown.append((self.clock, int(argv[argv.index("--ttl") + 1])))
+        with mock.patch("subprocess.Popen", side_effect=popen):
+            launches, _waits = self.run_gate(hours=3, card_entry=str(entry))
+        self.assertGreater(len(tries), 2, "a renewal that failed was never tried again")
+        self.assertLessEqual(tries[2] - tries[1], self.PROBE_S)
+        bare = [t - NOW for t in range(int(tries[2]), int(launches[-1]), 60)
+                if not any(at <= t < at + ttl for at, ttl in shown)]
+        self.assertEqual(bare, [], "the pause went on with no card up after the failed renewal")
+
     def test_the_card_stays_up_when_the_monitor_extends_the_hold(self):
         # A live core's limit screen, seen by the monitor (no presenter), extends each hold as it
         # ends, before any launch; the launcher keeps asking with its presenter.

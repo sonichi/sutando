@@ -778,8 +778,8 @@ def _renew_card(hold: dict, card_entry: Optional[str], now: float) -> bool:
         return False
     if not (card_entry and Path(card_entry).is_file()):
         return False
-    hold["card_presented"] = _present_card(hold, card_entry, now)
-    return True
+    # A renewal that failed to start keeps the pause's card presented, so the next call tries again.
+    return _present_card(hold, card_entry, now)
 
 
 def _ensure_notice(workspace: Path, hold: dict, card_entry: Optional[str] = None,
