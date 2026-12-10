@@ -6,7 +6,7 @@ aggregates per slug, and POSTs one batched report to
 POST {cloud}/api/skills/usage as {agentId, events:[{slug, count, lastUsedAt}]}.
 
 Graceful degrade (exit 0, log left in place) when: log empty/missing, no
-AG2_CLOUD_TOKEN in the vault, no agent identity, network/HTTP failure. The
+token for its Cloud in the vault, no agent identity, network/HTTP failure. The
 log is renamed to a .reporting file BEFORE the POST so events arriving during
 the report are never lost; on failure the .reporting content is folded back.
 
@@ -111,6 +111,31 @@ CLOUD_FALLBACK = _cloud_fallback()
 CLOUD = resolve_cloud_origin()
 
 
+def _cloud_token(origin: str) -> "str | None":
+    """The vault token stored for `origin`, paired as cloud_auth pairs them: the bare key is
+    production's and never goes to another Cloud. Without core, the bare key, as before."""
+    try:
+        from vault_intercept import get_vault_key  # type: ignore
+    except Exception:
+        return None
+
+    def get(key: str) -> "str | None":
+        try:
+            return get_vault_key(key) or None
+        except Exception:
+            return None
+
+    try:
+        import cloud_auth  # type: ignore
+    except Exception:
+        return get("AG2_CLOUD_TOKEN")
+    target = cloud_auth.normalize_base(origin)
+    for bound_to, token in cloud_auth.keychain_candidates(get, origin=target):
+        if bound_to == target:
+            return token
+    return None
+
+
 def _skill_dir() -> Path:
     return Path(os.path.realpath(__file__)).parents[1]
 
@@ -181,12 +206,9 @@ def _report(ws: Path, log: Path, pending: Path) -> int:
     if not agent:
         print("usage-report: AGENT_MXID not set — skipping (log kept)")
         return 0
-    try:
-        from vault_intercept import get_vault_key  # type: ignore
-
-        token = get_vault_key("AG2_CLOUD_TOKEN")
-    except Exception:
-        print("usage-report: no AG2_CLOUD_TOKEN in vault — skipping (log kept)")
+    token = _cloud_token(CLOUD)
+    if not token:
+        print(f"usage-report: no AG2 Cloud token stored for {CLOUD} in the vault — skipping (log kept)")
         return 0
 
     # Claim under the shared lock. The lock is held ONLY across the rename, not

@@ -142,10 +142,12 @@ def keychain_get(key: str) -> str | None:
 
 def keychain_candidates(get: Callable[[str], str | None] | None = None, *,
                         signed_out_is_terminal: bool = False,
-                        workspace: Path | None = None) -> Iterator[tuple[str, str]]:
-    """Every (apiBase, token) the Keychain holds, in read_keychain_auth's order."""
+                        workspace: Path | None = None,
+                        origin: str | None = None) -> Iterator[tuple[str, str]]:
+    """Every (apiBase, token) the Keychain holds, in read_keychain_auth's order; `origin` names
+    the Cloud to look up instead of this install's."""
     get = get or keychain_get  # resolved at call time, so a patched reader is honoured
-    origin = resolve_cloud_origin(workspace)
+    origin = normalize_base(origin) if origin else resolve_cloud_origin(workspace)
     if signed_out_is_terminal and get(origin_vault_key(origin)) == SIGNED_OUT_SENTINEL:
         return
     # (origin the credential belongs to, key it is stored under): a token is only ever paired

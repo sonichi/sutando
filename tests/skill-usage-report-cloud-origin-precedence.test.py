@@ -149,5 +149,79 @@ class CloudOriginPrecedence(unittest.TestCase):
         self.assertIn("def resolve_cloud_origin(", src)
 
 
+class BearerStaysWithItsCloud(unittest.TestCase):
+    """The bare AG2_CLOUD_TOKEN is production's (cloud_auth's pairing): an install whose Cloud is
+    another one, such as dev.s.space's, must not send it there."""
+
+    PROD = "https://sutando.s.space"
+    DEV = "https://dev-sutando.s.space"
+
+    def reporter(self, vault, mxid):
+        sys.path.insert(0, str(SKILL.parents[1] / "src"))
+        import cloud_auth  # noqa: E402
+
+        store = {k if k == "AG2_CLOUD_TOKEN" else cloud_auth.origin_vault_key(k): v for k, v in vault.items()}
+
+        def get_vault_key(key):
+            if key not in store:
+                raise KeyError(key)
+            return store[key]
+
+        fake = type(sys)("vault_intercept")
+        fake.get_vault_key = get_vault_key
+        env = {k: v for k, v in os.environ.items() if k not in ("AG2_CLOUD_ORIGIN", "AG2SPACE_USER_ID")}
+        env["AGENT_MXID"] = mxid
+        for p in (mock.patch.dict(sys.modules, {"vault_intercept": fake}), mock.patch.dict(os.environ, env, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        spec = importlib.util.spec_from_file_location("report_usage_bearer", SKILL / "scripts" / "report-usage.py")
+        ru = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ru)
+        sent = []
+
+        class Resp:
+            def read(self):
+                return b'{"accepted": 1}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout=None):
+            sent.append((req.full_url, req.get_header("Authorization")))
+            return Resp()
+
+        ru.urllib.request.urlopen = urlopen
+        return ru, sent
+
+    def report(self, ru):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        log = Path(td.name) / "skill-usage-log.jsonl"
+        log.write_text(json.dumps({"slug": "some-skill", "ts": 1785400000}) + "\n", encoding="utf-8")
+        self.assertEqual(ru._report(Path(td.name), log, log.with_suffix(".jsonl.reporting")), 0)
+        return log
+
+    def test_a_dev_install_never_sends_the_production_token(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:dev.s.space")
+        self.assertEqual(ru.CLOUD, self.DEV)
+        log = self.report(ru)
+        self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_a_dev_install_sends_its_own_token_to_its_own_cloud(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod", self.DEV: "sutk_dev"}, "@agent:dev.s.space")
+        self.report(ru)
+        self.assertEqual(sent, [(self.DEV + "/api/skills/usage", "Bearer sutk_dev")])
+
+    def test_a_production_install_still_sends_the_bare_token(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        self.assertEqual(ru.CLOUD, self.PROD)
+        self.report(ru)
+        self.assertEqual(sent, [(self.PROD + "/api/skills/usage", "Bearer sutk_prod")])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
