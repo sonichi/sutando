@@ -144,6 +144,22 @@ def check_ci_time(head_runs: list, baselines: Dict[str, list]) -> Result:
     return PASS, detail
 
 
+def check_flaky(head_runs: list, check_runs: Optional[list]) -> Result:
+    if not head_runs or check_runs is None:
+        return UNKNOWN, "no workflow or check runs on head"
+    reruns = sorted({r["workflowName"] for r in head_runs if (r.get("attempt") or 1) > 1})
+    failed, flaky = set(), set()
+    for c in sorted(check_runs, key=lambda c: c.get("started_at") or ""):
+        if c.get("conclusion") == "failure":
+            failed.add(c["name"])
+        elif c.get("conclusion") == "success" and c["name"] in failed:
+            flaky.add(c["name"])
+    if reruns or flaky:
+        return FAIL, "reruns: %s; failed then passed: %s" % (
+            ", ".join(reruns) or "none", ", ".join(sorted(flaky)) or "none")
+    return PASS, "first attempt, no failure before a pass"
+
+
 def check_body(body: str) -> List[Tuple[str, Result]]:
     lines = [ln.strip().lstrip("-*> ").replace("**", "") for ln in (body or "").splitlines()]
     out = []
@@ -165,7 +181,10 @@ def gather(pr_number: str, repo: str) -> List[Tuple[str, Result]]:
     owners_file = gh(["api", "repos/%s/contents/.github/CODEOWNERS?ref=%s" % (repo, base)])
     codeowners = parse_codeowners(base64.b64decode(owners_file["content"]).decode())
     head_runs = gh(["run", "list", "--repo", repo, "--commit", head, "--json",
-                    "workflowName,conclusion,startedAt,updatedAt"])
+                    "workflowName,conclusion,startedAt,updatedAt,attempt"])
+    pages = gh(["api", "--paginate", "--slurp",
+                "repos/%s/commits/%s/check-runs?filter=all&per_page=100" % (repo, head)])
+    check_runs = [c for page in pages or [] for c in page.get("check_runs", [])] if pages else None
     baselines = {}
     for name in {r["workflowName"] for r in head_runs if r.get("conclusion") == "success"}:
         baselines[name] = gh(["run", "list", "--repo", repo, "--branch", base, "--workflow", name,
@@ -180,6 +199,7 @@ def gather(pr_number: str, repo: str) -> List[Tuple[str, Result]]:
         ("code-owner approval", check_approval(reviews, head, pr["author"]["login"], files, codeowners)),
         ("ci wall-clock", check_ci_wallclock(required, rollup)),
         ("ci vs main", check_ci_time(head_runs, baselines)),
+        ("no flaky test", check_flaky(head_runs, check_runs)),
     ] + check_body(pr.get("body"))
 
 

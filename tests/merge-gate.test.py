@@ -120,6 +120,23 @@ slow = {"CI": [run("CI", "00:00Z", "04:00Z")]}
 check(mg.check_ci_time(head_runs, slow)[0] == mg.FAIL, "more than 10% slower than main fails")
 check(mg.check_ci_time(head_runs, {})[0] == mg.UNKNOWN, "no baseline is unknown, not a failure")
 
+# no flaky test
+def cr(name, conclusion, start):
+    return {"name": name, "conclusion": conclusion, "started_at": "2026-12-08T10:%s" % start}
+
+first = [dict(run("CI", "00:00Z", "05:00Z"), attempt=1)]
+check(mg.check_flaky(first, [cr("lint", "success", "00:00Z")])[0] == mg.PASS,
+      "first attempt with no failures passes")
+status, detail = mg.check_flaky([dict(run("CI", "00:00Z", "05:00Z"), attempt=2)], [])
+check(status == mg.FAIL and "reruns: CI" in detail, "run_attempt > 1 fails and names the workflow")
+status, detail = mg.check_flaky(first, [cr("tests", "success", "09:00Z"), cr("tests", "failure", "01:00Z")])
+check(status == mg.FAIL and "failed then passed: tests" in detail,
+      "a failure before a later success for the same check fails")
+check(mg.check_flaky(first, [cr("tests", "success", "01:00Z"), cr("tests", "failure", "09:00Z")])[0]
+      == mg.PASS, "a failure after the pass is not a flake (the required-checks line catches it)")
+check(mg.check_flaky([], [])[0] == mg.UNKNOWN, "no workflow runs is unknown")
+check(mg.check_flaky(first, None)[0] == mg.UNKNOWN, "unreadable check runs is unknown")
+
 # body lines
 body = "## Summary\n- **Benefit:** faster merges\nWorst case: the script misreads; humans still decide"
 check(all(r[0] == mg.PASS for _, r in mg.check_body(body)), "Benefit and Worst case lines pass")
@@ -139,6 +156,7 @@ CANNED = {
     "api repos/o/r/contents/.github/CODEOWNERS?ref=main":
         {"content": base64.b64encode(CODEOWNERS.encode()).decode()},
     "run list --repo o/r --commit " + HEAD: [run("CI", "00:00Z", "05:00Z")],
+    "api --paginate --slurp repos/o/r/commits/" + HEAD: [{"check_runs": [cr("lint", "success", "00:00Z")]}],
     "run list --repo o/r --branch main --workflow CI": [run("CI", "00:00Z", "05:00Z")],
 }
 
@@ -160,7 +178,7 @@ def run_main(argv):
 
 mg.gh = fake_gh
 code, out = run_main(["7", "--repo", "o/r"])
-check(code == 0 and "FAIL" not in out and out.count("PASS") == 7, "all criteria met -> exit 0")
+check(code == 0 and "FAIL" not in out and out.count("PASS") == 8, "all criteria met -> exit 0")
 PR["body"] = "no lines"
 code, out = run_main(["7", "--repo", "o/r"])
 check(code == 1 and "Worst case:" in out, "missing body line -> exit 1")
