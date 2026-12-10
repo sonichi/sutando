@@ -111,9 +111,18 @@ CLOUD_FALLBACK = _cloud_fallback()
 CLOUD = resolve_cloud_origin()
 
 
+def _production_cloud() -> "str | None":
+    """The one Cloud the bare AG2_CLOUD_TOKEN belongs to; unknown without core's dotspace."""
+    try:
+        from dotspace import PRODUCTION_CLOUD_ORIGIN  # type: ignore
+    except Exception:
+        return None
+    return PRODUCTION_CLOUD_ORIGIN
+
+
 def _cloud_token(origin: str) -> "str | None":
     """The vault token stored for `origin`, paired as cloud_auth pairs them: the bare key is
-    production's and never goes to another Cloud. Without core, the bare key, as before."""
+    production's and never goes to another Cloud. Without core, the bare key, to production only."""
     try:
         from vault_intercept import get_vault_key  # type: ignore
     except Exception:
@@ -128,7 +137,7 @@ def _cloud_token(origin: str) -> "str | None":
     try:
         import cloud_auth  # type: ignore
     except Exception:
-        return get("AG2_CLOUD_TOKEN")
+        return get("AG2_CLOUD_TOKEN") if origin.strip().rstrip("/") == _production_cloud() else None
     target = cloud_auth.normalize_base(origin)
     found = cloud_auth.keychain_candidates(get, origin=target, signed_out_is_terminal=cloud_auth.keychain_first())
     for bound_to, token in found:

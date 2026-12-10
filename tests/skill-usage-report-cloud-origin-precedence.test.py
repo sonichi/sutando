@@ -212,6 +212,28 @@ class BearerStaysWithItsCloud(unittest.TestCase):
         self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
         self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
 
+    def test_a_dev_cloud_chosen_by_env_never_gets_the_production_token(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space", AG2_CLOUD_ORIGIN=self.DEV)
+        self.report(ru)
+        self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
+
+    def test_without_core_a_dev_cloud_never_gets_the_production_token(self):
+        for name, mxid, env in (("by env", "@agent:s.space", {"AG2_CLOUD_ORIGIN": self.DEV}),
+                                ("by identity", "@agent:dev.s.space", {})):
+            with self.subTest(name):
+                ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, mxid, **env)
+                with mock.patch.dict(sys.modules, {"cloud_auth": None}):
+                    log = self.report(ru)
+                self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
+                self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_without_core_or_its_dotspace_nothing_is_sent(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        with mock.patch.dict(sys.modules, {"cloud_auth": None, "dotspace": None}):
+            log = self.report(ru)
+        self.assertEqual(sent, [], "a token was sent with no way to tell production apart")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
     def test_a_dev_install_sends_its_own_token_to_its_own_cloud(self):
         ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod", self.DEV: "sutk_dev"}, "@agent:dev.s.space")
         self.report(ru)
