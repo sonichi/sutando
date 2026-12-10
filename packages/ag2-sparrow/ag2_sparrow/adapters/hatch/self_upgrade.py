@@ -17,7 +17,10 @@ site dir) is copied with its sha256 to STATE_DIR/rollback/<version>/ before anyt
 changes; Sparrow is stopped through the manager that owns it and proven gone
 (keepalive.quiesce_sparrow; a hand-made unit is never touched); `pip install --no-deps
 --only-binary=:all: --require-hashes --no-index` puts the fetched wheel into this
-interpreter; `pip check` must run and report no new problem naming ag2-sparrow; install is re-run with --no-start (which never
+interpreter; the target's own requirements (Requires-Dist in that hash-pinned wheel, for this
+interpreter, no extras) that are not installed are added as binary wheels, with every installed
+distribution pinned to its version, so nothing installed is replaced (a requirement an installed
+version does not meet fails); `pip check` must run and report no new problem naming ag2-sparrow; install is re-run with --no-start (which never
 starts the service); and Sparrow is started through the same manager and must import the
 target and reconnect. A reply posted while Sparrow is stopped waits in the results dir
 and its outbox, which the upgrade never touches, and is delivered once Sparrow starts.
@@ -56,6 +59,7 @@ import base64
 import configparser
 import contextlib
 import csv
+import email.parser
 import glob
 import hashlib
 import importlib.metadata
@@ -923,9 +927,102 @@ def valid_hashes(value) -> "dict | None":
     return dict(value) if ok else None
 
 
+def _packaging():
+    """packaging's Requirement, canonicalize_name, Version and InvalidVersion: the standalone
+    copy, else pip's vendored one (pip is in every environment this upgrades: it runs it)."""
+    try:
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        from pip._vendor.packaging.requirements import Requirement
+        from pip._vendor.packaging.utils import canonicalize_name
+        from pip._vendor.packaging.version import InvalidVersion, Version
+    return Requirement, canonicalize_name, Version, InvalidVersion
+
+
+def wheel_requirements(wheels: Path, version: str) -> list:
+    """The Requires-Dist of the target wheel in `wheels` (its own METADATA, so pinned by the
+    wheel's sha256) whose marker holds for this interpreter with no extra. ValueError for a
+    URL requirement, which is never installed."""
+    found = sorted(Path(wheels).glob(f"ag2_sparrow-{version}-*.whl"))
+    if len(found) != 1:
+        raise ValueError(f"expected one ag2_sparrow-{version} wheel, found {len(found)}")
+    with zipfile.ZipFile(found[0]) as zf:
+        text = zf.read(f"ag2_sparrow-{version}.dist-info/METADATA").decode("utf-8")
+    requirement = _packaging()[0]
+    applies = []
+    for line in email.parser.HeaderParser().parsestr(text).get_all("Requires-Dist") or []:
+        req = requirement(line)
+        if req.url:
+            raise ValueError(f"the wheel requires a URL: {line}")
+        if req.marker is None or req.marker.evaluate({"extra": ""}):
+            applies.append(req)
+    return applies
+
+
+def installed_versions() -> "dict[str, str]":
+    """{canonical name: version} of every distribution this interpreter sees, the first on
+    sys.path winning, as import does."""
+    canonical = _packaging()[1]
+    found = {}
+    for dist in importlib.metadata.distributions():
+        name = dist.metadata["Name"]
+        if name and dist.version:
+            found.setdefault(canonical(name), dist.version)
+    return found
+
+
+def unmet_requirements(requirements, installed: dict) -> list:
+    """The requirements no installed version meets (absent, or outside the specifier)."""
+    _, canonical, _, invalid = _packaging()
+    unmet = []
+    for req in requirements:
+        have = installed.get(canonical(req.name))
+        try:
+            met = have is not None and req.specifier.contains(have, prereleases=True)
+        except invalid:
+            met = False
+        if not met:
+            unmet.append(req)
+    return unmet
+
+
+def install_requirements(state_dir: Path, requirements, installed: dict,
+                         python: "str | None" = None) -> subprocess.CompletedProcess:
+    """Add `requirements` (none installed) from the index, binary wheels only, with every
+    distribution in `installed` but ag2-sparrow constrained to its version, so pip adds
+    distributions and never replaces one; a resolution that would fails instead."""
+    _, canonical, from_version, invalid = _packaging()
+    pins = []
+    for name, version in sorted(installed.items()):
+        if name == canonical(PACKAGE):
+            continue
+        try:
+            from_version(version)
+        except invalid:
+            continue  # pip refuses a constraint it cannot parse; such a dist is never a candidate
+        pins.append(f"{name}=={version}\n")
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    files = []
+    try:
+        for prefix, lines in ((".requires-", [f"{r}\n" for r in requirements]),
+                              (".constraints-", pins)):
+            fd, path = tempfile.mkstemp(dir=str(state_dir), prefix=prefix, suffix=".txt")
+            files.append(path)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.writelines(lines)
+        return _run([python or sys.executable, "-m", "pip", "install", "--only-binary=:all:",
+                     "--disable-pip-version-check", "--no-input", "-c", files[1], "-r", files[0]],
+                    PIP_TIMEOUT_S)
+    finally:
+        for path in files:
+            Path(path).unlink(missing_ok=True)
+
+
 def own_check_problems() -> "set[str] | None":
-    """`pip check` lines that name ag2-sparrow (it has no requirements of its own); None
-    when pip check could not run or did not finish, which is a failure, never a pass."""
+    """`pip check` lines that name ag2-sparrow; None when pip check could not run or did
+    not finish, which is a failure, never a pass."""
     r = _run([sys.executable, "-m", "pip", "check"], PIP_TIMEOUT_S)
     if r.returncode == 0:
         return set()
@@ -1424,6 +1521,21 @@ def _upgrade_locked(cfg: dict, state_dir: Path, target: str, hashes: dict) -> st
     if r.returncode != 0:
         return rollback(f"pip install: {_why(r)}")
     _phase(state_dir, target, "installed")
+    try:
+        installed = installed_versions()
+        unmet = unmet_requirements(wheel_requirements(wheels_dir(state_dir, target), target), installed)
+    except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile) as e:
+        return rollback(f"requirements: {type(e).__name__}: {e}")
+    canonical = _packaging()[1]
+    held = [f"{r} ({installed[canonical(r.name)]} is installed)" for r in unmet
+            if canonical(r.name) in installed]
+    if held:
+        return rollback(f"requirements: {held[0]}; an upgrade never replaces an installed "
+                        "distribution, so install a version that meets it, then upgrade")
+    if unmet:
+        r = install_requirements(state_dir, unmet, installed)
+        if r.returncode != 0:
+            return rollback(f"pip install {' '.join(map(str, unmet))}: {_why(r)}")
     after = own_check_problems()
     if after is None:
         return rollback("pip check could not run")

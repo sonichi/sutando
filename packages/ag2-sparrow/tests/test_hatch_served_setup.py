@@ -2327,6 +2327,14 @@ class Tunables(unittest.TestCase):
                          {k: v[0] for k, v in runtime_text.TUNABLES.items()})
 
 
+def pip_packaging():
+    """Requirement and canonicalize_name from pip's own copy: the fake pip judges with it,
+    never with the upgrader's code under test."""
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    return Requirement, canonicalize_name
+
+
 class FakeSite:
     """A site-packages holding one pip-installed ag2-sparrow, with a console script."""
 
@@ -2334,6 +2342,7 @@ class FakeSite:
         self.root, self.site, self.bin = root, root / "lib" / "site", root / "bin"
         self.extras = extras  # the target adds a top-level package and a console script
         self.target_adds = {}  # more site-relative files every target version records
+        self.requires = []  # Requires-Dist lines every target version's METADATA carries
         self.install(version)
         if direct_url:
             (self.dist_info(version) / "direct_url.json").write_text('{"url": "file:///src"}')
@@ -2360,6 +2369,8 @@ class FakeSite:
                  "../../bin/ag2-sparrow-hatch": f"#!/bin/sh\n# {version}\n"}
         if version != "0.5.4":
             files["ag2_sparrow/new_in_target.py"] = "x = 1\n"
+            files[f"ag2_sparrow-{version}.dist-info/METADATA"] += "".join(
+                f"Requires-Dist: {line}\n" for line in self.requires)
             files.update(self.target_adds)
         if self.extras and version != "0.5.4":
             files.update({"ag2_sparrow_newtop/sub/m.py": "y = 2\n", "sparrow_vendor/sub/m.py": "y = 2\n",
@@ -2406,20 +2417,50 @@ class FakeSite:
         text = (self.site / "ag2_sparrow" / "__init__.py").read_text()
         return text.split('"')[1]
 
+    def add_dependency(self, name, version):
+        """Another distribution in the site dir, as pip installs one."""
+        info = self.site / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+
+    def installed_versions(self):
+        canonical = pip_packaging()[1]
+        return {canonical(d.metadata["Name"]): d.version
+                for d in importlib.metadata.distributions(path=[str(self.site)])}
+
+    def unmet_problems(self):
+        """What pip check says about the installed ag2-sparrow's requirements in this site."""
+        requirement, canonical = pip_packaging()
+        dist, have = self.distribution(), self.installed_versions()
+        problems = []
+        for line in dist.requires or []:
+            req = requirement(line)
+            if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+                continue
+            if canonical(req.name) not in have:
+                problems.append(f"ag2-sparrow {dist.version} requires {req.name}, which is not installed.\n")
+            elif not req.specifier.contains(have[canonical(req.name)], prereleases=True):
+                problems.append(f"ag2-sparrow {dist.version} has requirement {req}, but you have "
+                                f"{req.name} {have[canonical(req.name)]}.\n")
+        return "".join(problems)
+
 
 class FakeRun:
     """Stands in for every subprocess the upgrade runs: pip installs into the fake site.
     `fail` names the kinds that fail; `check` maps a pip-check call number to its output."""
 
-    def __init__(self, site, fail=(), install_out="", check=None, events=None, fail_first=()):
+    def __init__(self, site, fail=(), install_out="", check=None, events=None, fail_first=(),
+                 index=None, real_check=False):
         self.site, self.fail, self.install_out = site, set(fail), install_out
+        # `index`: {name: version} pip can fetch for a requirement; `real_check`: pip check reads the site.
+        self.index, self.real_check = index or {}, real_check
         self.fail_first = set(fail_first)
         self.check, self.calls, self.events = check or {}, [], events if events is not None else []
 
     @staticmethod
     def kind(argv):
         if argv[1:4] == ["-m", "pip", "install"]:
-            return "pip-install"
+            return "pip-requirements" if "-c" in argv else "pip-install"
         if argv[1:4] == ["-m", "pip", "check"]:
             return "pip-check"
         if argv[1:4] == ["-m", "pip", "download"]:
@@ -2440,6 +2481,17 @@ class FakeRun:
             self.site.wheel(req.split("==")[1].split()[0], Path(argv[argv.index("-d") + 1]))
         if kind == "pip-install":
             self.site.install(req.split("==")[1].split()[0])
+        if kind == "pip-requirements":
+            names = [re.split(r"[<>=!~;\[ ]", line, maxsplit=1)[0] for line in req.splitlines()]
+            missing = [n for n in names if n not in self.index]
+            if missing:
+                return subprocess.CompletedProcess(
+                    argv, 1, "", f"ERROR: No matching distribution found for {missing[0]}")
+            for name in names:
+                self.site.add_dependency(name, self.index[name])
+        if kind == "pip-check" and self.real_check:
+            out = self.site.unmet_problems()
+            return subprocess.CompletedProcess(argv, 1 if out else 0, out, "")
         if kind == "pip-check":
             out = self.check.get(len(self.of("pip-check")), "")
             if isinstance(out, int):
@@ -2650,6 +2702,82 @@ class Upgrade(Base):
             self.site.install("0.5.4")
             self_upgrade.save_state(self.state, {"attempted": {}})
             self.assertEqual(self.run_upgrade(self.fake(check=check)), "ok", check)
+
+    def requiring(self, *lines):
+        """The target wheel requires `lines`; the upgrader sees this site's distributions."""
+        self.site.requires = list(lines)
+        p = mock.patch.object(self_upgrade, "installed_versions", side_effect=self.site.installed_versions,
+                              create=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_requirement_the_venv_lacks_is_installed_before_pip_check(self):
+        # Issue 7201: 0.12.18 added a requirement and the --no-deps install never brought it.
+        self.requiring("sparrow-dep-7201>=1.0", 'seal-only-7201; extra == "seal"',
+                       'other-os-7201; sys_platform == "no-such-os"')
+        fake = self.fake(index={"sparrow-dep-7201": "1.2"}, real_check=True)
+        self.assertEqual(self.run_upgrade(fake), "ok", self.err)
+        self.assertEqual(self.site.version(), "0.6.0")
+        self.assertEqual(self.site.installed_versions().get("sparrow-dep-7201"), "1.2")
+        self.assertEqual(self.events, ["pip-download", "pip-check", "stop", "pip-install",
+                                       "pip-requirements", "pip-check", "install", "start", "version"])
+        (argv, req), = fake.of("pip-requirements")
+        self.assertEqual(req, "sparrow-dep-7201>=1.0\n", "extras and markers that do not hold are left out")
+        self.assertIn("--only-binary=:all:", argv)
+        self.assertNotIn("--no-deps", argv)
+
+    def test_a_requirement_install_constrains_every_installed_distribution(self):
+        self.site.add_dependency("already-here-7201", "3.1")
+        self.requiring("sparrow-dep-7201")
+        seen = {}
+        fake = self.fake(index={"sparrow-dep-7201": "1.2"}, real_check=True)
+
+        def reading_constraints(argv, timeout):
+            if FakeRun.kind(argv) == "pip-requirements":
+                seen["constraints"] = Path(argv[argv.index("-c") + 1]).read_text()
+            return FakeRun.__call__(fake, argv, timeout)
+        self.assertEqual(self.run_upgrade(reading_constraints), "ok", self.err)
+        pins = seen["constraints"].splitlines()
+        self.assertIn("already-here-7201==3.1", pins)
+        self.assertFalse([p for p in pins if p.startswith(("ag2-sparrow", "sparrow-dep-7201"))], pins)
+        self.assertEqual(list(self.state.glob(".requires-*")) + list(self.state.glob(".constraints-*")), [])
+
+    def test_a_met_requirement_installs_nothing(self):
+        self.site.add_dependency("sparrow-dep-7201", "2.0")
+        self.requiring("sparrow-dep-7201>=1.0")
+        fake = self.fake(real_check=True)
+        self.assertEqual(self.run_upgrade(fake), "ok", self.err)
+        self.assertEqual(fake.of("pip-requirements"), [])
+
+    def test_a_failed_requirement_install_rolls_back(self):
+        self.requiring("sparrow-dep-7201>=1.0")
+        fake = self.fake(index={}, real_check=True)
+        self.assertEqual(self.run_upgrade(fake), "rolled-back")
+        self.assertEqual(self.site.version(), "0.5.4")
+        self.assertEqual(self.site.distribution().version, "0.5.4")
+        self.assertNotIn("sparrow-dep-7201", self.site.installed_versions())
+        self.assertEqual(self.events, ["pip-download", "pip-check", "stop", "pip-install",
+                                       "pip-requirements", "stop", "install", "start", "version"])
+        why = self_upgrade.load_state(self.state)["failed"]["why"]
+        self.assertIn("pip install sparrow-dep-7201>=1.0: ERROR: No matching distribution", why)
+
+    def test_an_installed_version_below_a_requirement_rolls_back_and_is_not_replaced(self):
+        self.site.add_dependency("sparrow-dep-7201", "0.9")
+        self.requiring("sparrow-dep-7201>=1.0")
+        fake = self.fake(index={"sparrow-dep-7201": "1.2"}, real_check=True)
+        self.assertEqual(self.run_upgrade(fake), "rolled-back")
+        self.assertEqual(self.site.version(), "0.5.4")
+        self.assertEqual(fake.of("pip-requirements"), [])
+        self.assertEqual(self.site.installed_versions()["sparrow-dep-7201"], "0.9")
+        self.assertIn("sparrow-dep-7201>=1.0 (0.9 is installed)",
+                      self_upgrade.load_state(self.state)["failed"]["why"])
+
+    def test_a_url_requirement_rolls_back(self):
+        self.requiring("sparrow-dep-7201 @ https://example.invalid/dep.whl")
+        fake = self.fake(real_check=True)
+        self.assertEqual(self.run_upgrade(fake), "rolled-back")
+        self.assertEqual((self.site.version(), fake.of("pip-requirements")), ("0.5.4", []))
+        self.assertIn("requires a URL", self_upgrade.load_state(self.state)["failed"]["why"])
 
     def test_a_pip_check_that_cannot_run_is_a_failure(self):
         fake = self.fake(check={1: 127})

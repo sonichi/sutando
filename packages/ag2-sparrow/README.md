@@ -845,7 +845,12 @@ so a detached macOS install's self-upgrade ends `stop-failed` and Sparrow keeps
 running the old version until it is stopped by hand; nothing is installed unless the
 stop is proven), runs
 `pip install --no-deps --only-binary=:all: --require-hashes --no-index` from the
-downloaded wheel, pinned to every sha256 in `target_sha256`, requires `pip check` to run and report no new problem
+downloaded wheel, pinned to every sha256 in `target_sha256`, then adds the target's own
+requirements that are not installed (`Requires-Dist` read from that pinned wheel, for this
+interpreter, extras left out) with `pip install --only-binary=:all:` from the index, every
+installed distribution constrained to its version so none is replaced (a requirement an
+installed version does not meet rolls the upgrade back; install a version that meets it,
+then upgrade), requires `pip check` to run and report no new problem
 naming ag2-sparrow, re-runs `install --no-start` (which never starts the service),
 starts Sparrow through the same manager, and checks it imports the target and
 reconnects. A reply posted while Sparrow is stopped waits in the results dir and
