@@ -967,36 +967,39 @@ def _month_partitions(archive_root: Path) -> list[str]:
     return months
 
 
-# A hit needs the scan to start more than one timestamp tick after the mtime it
-# was keyed on: a write in the same tick as the scan cannot change that mtime.
-_ARCHIVE_LISTING_CACHE: dict[str, tuple[int, int, tuple[str, ...], tuple[str, ...]]] = {}
+# A hit needs the same directory (device, inode) at the same mtime, scanned more
+# than one timestamp tick after it: a same-tick write cannot change that mtime.
+_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int], int, tuple[str, ...], tuple[str, ...]]] = {}
 _ARCHIVE_LISTING_CACHE_MAX = 128
 _MTIME_TICK_NS = 2_000_000_000
 
 
 def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(sorted entry names, sorted subdirectory names) of `directory`, cached
-    against its mtime; a missing or unreadable directory is empty, never cached."""
+    against its identity and mtime; a missing or unreadable directory is empty
+    and drops its cached listing."""
     key = str(directory)
     try:
-        mtime_ns = directory.stat().st_mtime_ns
+        st = directory.stat()
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns)
     except OSError:
-        mtime_ns = None
-    hit = _ARCHIVE_LISTING_CACHE.get(key) if mtime_ns is not None else None
-    if hit is not None and hit[0] == mtime_ns and hit[1] - mtime_ns > _MTIME_TICK_NS:
+        stamp = None
+    hit = _ARCHIVE_LISTING_CACHE.get(key) if stamp is not None else None
+    if hit is not None and hit[0] == stamp and hit[1] - stamp[2] > _MTIME_TICK_NS:
         return hit[2], hit[3]
     scanned_at = time.time_ns()
     try:
         with os.scandir(directory) as entries:
             found = [(e.name, e.is_dir()) for e in entries]
     except (OSError, ValueError):
+        _ARCHIVE_LISTING_CACHE.pop(key, None)
         return (), ()
     names = tuple(sorted(name for name, _ in found))
     subdirs = tuple(sorted(name for name, is_dir in found if is_dir))
-    if mtime_ns is not None:
+    if stamp is not None:
         if len(_ARCHIVE_LISTING_CACHE) >= _ARCHIVE_LISTING_CACHE_MAX:
             _ARCHIVE_LISTING_CACHE.clear()
-        _ARCHIVE_LISTING_CACHE[key] = (mtime_ns, scanned_at, names, subdirs)
+        _ARCHIVE_LISTING_CACHE[key] = (stamp, scanned_at, names, subdirs)
     return names, subdirs
 
 

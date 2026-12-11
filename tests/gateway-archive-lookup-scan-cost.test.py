@@ -189,6 +189,18 @@ class AFreshArchiveEntryIsSeenAtOnce(_Base):
         os.utime(self.results, ns=(st.st_atime_ns, tick))             # same mtime as the scan saw
         self.assertTrue(gw._delivered_copy_exists(TID))
 
+    def test_archive_replaced_with_the_same_mtime(self):
+        # A restored copy can keep the old mtime: the orphan sweep must not read
+        # a reply as delivered from the replaced directory's listing.
+        (self.results / f"{TID}-1790000002.txt").write_text("reply")
+        _age(self.results)
+        self.assertTrue(gw._delivered_copy_exists(TID))
+        mt = self.results.stat().st_mtime_ns
+        self.results.rename(self.results.with_name("archive-old"))
+        (self.results / "2026-12").mkdir(parents=True)
+        os.utime(self.results, ns=(mt, mt))
+        self.assertFalse(gw._delivered_copy_exists(TID))
+
     def test_removal_after_warmup(self):
         f = self.results / f"{TID}-1790000002.txt"
         f.write_text("reply")
