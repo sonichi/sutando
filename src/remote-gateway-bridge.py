@@ -49,7 +49,7 @@ from proactive_routing import (BRIDGE_CHANNELS, body_target_channel,  # noqa: E4
                                should_claim_proactive)
 from workspace_default import resolve_workspace  # noqa: E402
 import worker_lane  # noqa: E402
-from util_paths import claude_home_path, shared_personal_path  # noqa: E402
+from util_paths import claude_home_path  # noqa: E402
 from voice_room_membership import (CHECK_DIR_NAME, VERDICT_TTL_S,  # noqa: E402
                                    RoomMembershipVerifier, members_from_room_op)
 
@@ -68,18 +68,11 @@ os.environ.setdefault("REMOTE_MEDIA_DIR", str(WS / "data" / "remote-media"))
 
 from ag2_sparrow import send_allowlist as _send_allowlist  # noqa: E402
 
-# Same roots the pre-switch monolith allowed via src/send_allowlist.py
-# (result_dir is the transport's own base root — not repeated here).
-# Membership guard: the test harness loads this file several times in one
-# process; the package module is cached, so unguarded registration would
-# stack duplicates.
-for _root in (
-    WS / "notes",
-    shared_personal_path("notes", WS),
-    WS / "docs",
-    Path.home() / "Desktop" / "iclr-backups",
-    Path.home() / "Documents" / "sutando-launch-assets",
-):
+from policy.egress.attachment import owner_send_roots  # noqa: E402
+
+# The transport ships only its result dir; the rest of the policy comes from its one owner.
+# Membership guard: the test harness loads this file several times in one process.
+for _root in owner_send_roots(WS):
     if str(_root) not in _send_allowlist._EXTRA_ROOTS:
         _send_allowlist.register_extra_roots(_root)
 

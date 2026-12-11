@@ -53,20 +53,31 @@ from util_paths import (  # noqa: E402
 
 _REPO = resolve_workspace()
 
+def owner_send_roots(workspace: Path) -> tuple[str, ...]:
+    """Every allowed root except `results/`, which a transport supplies as its own
+    base root (a pool lane's results dir is not the shared one)."""
+    return (
+        str(workspace / "notes"),
+        # Notes canonical home: save_note writes to the private location, so both
+        # spellings stay allowed during the transition (resolver picks what exists).
+        str(shared_personal_path("notes", workspace)),
+        str(workspace / "docs"),
+        # Agent-created project files; a non-owner result still cannot carry an
+        # attach marker (policy.egress.result), so this widens owner delivery only.
+        str(workspace / "projects"),
+        # Rendered episode bundles. This tree can be a symlink out to the sync
+        # root; roots are realpath'd below, and `generated` keeps notes/ private.
+        str(legacy_dotted_workspace_path("notes", "generated")),
+        str(Path.home() / "Desktop" / "iclr-backups"),
+        str(Path.home() / "Documents" / "sutando-launch-assets"),
+    )
+
+
 # Owner-relative + machine-local roots. Files under these roots are
 # delivered to Discord as attachments without further checks.
 SEND_ALLOWED_ROOTS: tuple[str, ...] = (
     str(_REPO / "results"),
-    str(_REPO / "notes"),
-    # Notes canonical home: save_note writes to the private location, so both
-    # spellings stay allowed during the transition (resolver picks what exists).
-    str(shared_personal_path("notes", _REPO)),
-    str(_REPO / "docs"),
-    # Rendered episode bundles. This tree can be a symlink out to the sync
-    # root; roots are realpath'd below, and `generated` keeps notes/ private.
-    str(legacy_dotted_workspace_path("notes", "generated")),
-    str(Path.home() / "Desktop" / "iclr-backups"),
-    str(Path.home() / "Documents" / "sutando-launch-assets"),
+    *owner_send_roots(_REPO),
 )
 
 # Prefix forms: a file whose REALPATH starts with one of these is deliverable,

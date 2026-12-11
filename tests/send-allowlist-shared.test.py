@@ -123,11 +123,12 @@ def test_send_allowlist_module_has_documented_set():
         '"/private/tmp/sutando-"',
         '"/tmp/echo-"',
         '"/private/tmp/echo-"',
-        # Roots — checking the path components since the literals are
-        # built via `str(_REPO / "results")` etc.
+        # Roots — path components, since the literals are built via
+        # `str(_REPO / "results")` and `owner_send_roots(workspace)`.
         '_REPO / "results"',
-        '_REPO / "notes"',
-        '_REPO / "docs"',
+        'workspace / "notes"',
+        'workspace / "docs"',
+        'workspace / "projects"',
         '"Desktop"',
         '"Documents"',
     ]
