@@ -89,10 +89,24 @@ describe('voice-agent wiring', () => {
 			'notified set is never cleared — a later failure would never notify');
 	});
 
+	it('the close handler saves the category only through announceOffline', () => {
+		assert.match(AGENT_SRC, /announceOffline\(notifiedCategories, voiceTriedCategories, c\.category,/,
+			'the close handler no longer announces through announceOffline');
+		assert.equal(/notifiedCategories\.add\(c\.category\)/.test(AGENT_SRC), false,
+			'the category is saved before the alert is written again');
+	});
+
+	it('the model rollback keeps its suppression in this process, never in the saved store', () => {
+		assert.equal(/[nN]otifiedCategories\.add\(/.test(AGENT_SRC), false,
+			'something saves a category outside announceOffline, so a restart can stay silent with no alert written');
+		assert.match(AGENT_SRC, /voiceTriedCategories\.set\('model_not_found',/,
+			'the rollback no longer stops its own close from announcing model_not_found again');
+	});
+
 	it('the notified set is declared outside the classifier IIFE', () => {
 		// If it slips back inside the IIFE, recovery silently stops while the offline
 		// path keeps working — a partial failure that looks fine.
-		const decl = AGENT_SRC.indexOf('const voiceNotifiedCategories = new Set<string>()');
+		const decl = AGENT_SRC.indexOf('const voiceNotifiedCategories = new OfflineNoticeStore(');
 		const iife = AGENT_SRC.indexOf('const transport = (session as any).transport;');
 		assert.ok(decl > 0 && iife > 0, 'markers not found — update this test');
 		assert.ok(decl < iife,
