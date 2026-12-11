@@ -118,7 +118,7 @@ How a **pipeline script** (a Python/bash stage that runs *outside* the voice-age
 CLI arg  >  env override  >  the host's .env  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
 ```
 
-`src/skill_config.py` (`dotenv_value`, and `skill_config.py dotenv KEY` for shell) owns the `.env` tier, so a host can override a manifest default without editing the checkout, which an update replaces.
+`src/skill_config.py` (`dotenv_value`, and `skill_config.py dotenv KEY` for shell) owns the `.env` tier, so a host can override a manifest default without editing the checkout, which an update replaces. The core launcher (`forward_skill_manifest_config` in `src/agent/claude/cli/session-launch.sh`) exports each declared key the env lacks into the core session. It exports the host `.env` value when the `.env` sets one, and the manifest default only otherwise, so the exported value never outranks the `.env` (`skill_config.py dotenv-over`).
 
 Read the manifest directly when needed — e.g. `publish-wire-episode.py:manifest_config()` reads `skills/wire-newsroom/manifest.json` `config[key]`; `wire-monitor` uses `${ENV:-$(cat state/wire-report-channel)}`. Never wire a bare invented `os.environ[...]` as the *primary* source.
 

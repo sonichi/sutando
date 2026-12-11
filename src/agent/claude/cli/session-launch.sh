@@ -453,8 +453,19 @@ forward_skill_manifest_config() {
       export "$_mck=$_mcv"
       SKILL_MANIFEST_ENV_ARGS+=(-e "$_mck=$_mcv")
     fi
-  done < <(skill_manifest_config_pending "$REPO" "$PY")
+  done < <(_manifest_config_records)
   unset _mc_seen _mcrec
+}
+
+# The manifest defaults, each replaced by the host .env's value when it sets one:
+# exported below, a manifest default would otherwise sit at env rank and outrank
+# the .env (CLI > env > .env > manifest, src/skill_config.py).
+_manifest_config_records() {
+  if [ -n "${PY:-}" ] && [ -x "$PY" ] && [ -r "$REPO/src/skill_config.py" ]; then
+    skill_manifest_config_pending "$REPO" "$PY" | "$PY" "$REPO/src/skill_config.py" dotenv-over "$REPO"
+  else
+    skill_manifest_config_pending "$REPO" "$PY"
+  fi
 }
 
 # Re-points hooks a moved install left on its old path at this checkout. Adds no hook,

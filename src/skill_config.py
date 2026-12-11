@@ -78,10 +78,28 @@ def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = Non
         return False
 
 
-if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]`: the shell scripts' lookups
+def dotenv_over_defaults(records: bytes, repo_root: Optional[Path] = None) -> bytes:
+    """NUL-framed `KEY=default` records with each default replaced by the host `.env` value
+    when it sets one, so a launcher exporting manifest defaults keeps `.env` above them."""
+    out = []
+    for rec in records.split(b"\0"):
+        key, sep, default = rec.decode("utf-8", "surrogateescape").partition("=")
+        if not sep:
+            continue
+        host = dotenv_value(key, repo_root)
+        # A control character could forge a second record downstream: keep the default.
+        value = host if host and not any(c in host for c in "\n\r\0") else default
+        out.append(f"{key}={value}\0".encode("utf-8", "surrogateescape"))
+    return b"".join(out)
+
+
+if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]` / `dotenv-over [REPO]`
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    if len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
+    if len(sys.argv) >= 2 and sys.argv[1] == "dotenv-over":
+        sys.stdout.buffer.write(dotenv_over_defaults(
+            sys.stdin.buffer.read(), Path(sys.argv[2]) if len(sys.argv) > 2 else None))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
         sys.stdout.write(dotenv_value(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None))
     elif len(sys.argv) >= 4 and sys.argv[1] == "value":
         sys.stdout.write(config_value(sys.argv[2], Path(sys.argv[3]),
