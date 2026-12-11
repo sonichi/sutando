@@ -13,6 +13,7 @@ so "the copy" can never quietly become "a second implementation".
 from __future__ import annotations
 
 import ast
+import functools
 import sys
 from pathlib import Path
 
@@ -86,6 +87,21 @@ _CTORS = ("DesignAClaimBackend", "DesignCClaimBackend")
 
 
 def scan_instantiations(sources: dict) -> dict:
+    out: dict[str, int] = {}
+    for path, text in sources.items():
+        for key, n in _file_instantiations(path, text):
+            out[key] = out.get(key, 0) + n
+    return out
+
+
+# A file's findings depend only on its own path and text, so a module the
+# mutation controls leave unchanged is scanned once, not once per control.
+@functools.lru_cache(maxsize=None)
+def _file_instantiations(path: str, text: str) -> tuple:
+    return tuple(_scan_instantiations_uncached({path: text}).items())
+
+
+def _scan_instantiations_uncached(sources: dict) -> dict:
     """Reference ratchet: every mention of a constructor name counts, keyed
     path::enclosing_function::ctor with multiplicity. No aliasing analysis —
     default params, attributes, subscripts, factory args all count, because
@@ -335,6 +351,16 @@ DELIVERY_CORE_HOME = "packages/ag2-sparrow/ag2_sparrow/delivery_core/"
 
 
 def scan_backend_module_imports(sources: dict) -> list[str]:
+    return sorted(v for path, text in sources.items()
+                  for v in _file_module_imports(path, text))
+
+
+@functools.lru_cache(maxsize=None)
+def _file_module_imports(path: str, text: str) -> tuple:
+    return tuple(_scan_backend_module_imports_uncached({path: text}))
+
+
+def _scan_backend_module_imports_uncached(sources: dict) -> list[str]:
     """Module ratchet: outside the owner package, importing a concrete backend
     module OR holding the facade as a module object fails closed — getattr
     needs a module object, and names must arrive by from-import instead."""
