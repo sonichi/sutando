@@ -8761,9 +8761,12 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
     if not _held_entry_ok(tid, entry):
         # Already queued or handled here: acked as any redelivery is.
         lease = _lease_id_of(task)
+        busy: list = []
         if (_track_durably(tid, inflight) and _record_pending_acks([(tid, durable, lease)])
-                and _post_task_ack(tid, durable, lease, dropped=dropped)):
+                and _post_task_ack(tid, durable, lease, dropped=dropped, in_progress=busy)):
             _set_fate(fates, task, "acked")
+        elif busy:
+            _set_fate(fates, task, ACK_IN_PROGRESS)
         return False
     published = _advance_held(tid, entry, inflight)
     if published:

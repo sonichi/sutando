@@ -679,6 +679,12 @@ class RoundAccountingTest(unittest.TestCase):
         self.assertEqual(fate(**redelivered, _post_task_ack=lambda *a, **k: True), "acked")
         self.assertIsNone(fate(**redelivered, _post_task_ack=lambda *a, **k: False),
                           "an ack that did not land is left for the round to name")
+
+        def held_elsewhere(tid, *a, in_progress=None, **k):
+            in_progress.append(tid)
+            return False
+        self.assertEqual(fate(**redelivered, _post_task_ack=held_elsewhere),
+                         self.gw.ACK_IN_PROGRESS, "an ack another worker is posting is named so")
         entry = {"staged": "x"}
         advancing = dict(_write_task=written, _held_entry_ok=lambda tid, e: True)
         self.assertEqual(fate(**advancing, _load_held=lambda: {key: entry},
