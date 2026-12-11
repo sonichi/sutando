@@ -5282,6 +5282,22 @@ class Health(Base):
         self.assertEqual((row["condition"], row["reason"], row["since"]),
                          ("abnormal", self_upgrade.UPGRADE_FAILED, 1005.0))
 
+    def test_an_upgrade_that_failed_to_the_version_now_installed_leaves_the_row_healthy(self):
+        cron = self.home / "cron"
+        cron.mkdir()
+        (cron / keepalive.task_file()).write_text(keepalive.TASK_MARKER)
+        cfg = {"STATE_DIR": str(self.state), "CRON_DIR": str(cron),
+               "TASK_DIR": str(self.home / "t"), "RESULT_DIR": str(self.home / "r")}
+        log = self.home / "log"
+        log.write_text(f"{keepalive._utc(1000)} keepawake listener=up restarted=0\n")
+        # Days ago the self-upgrade to this version rolled back; it was installed since.
+        self_upgrade.save_state(self.state, {"attempted": {PKG_VERSION: {
+            "at": 1000, "from": "0.0.1", "outcome": "rolled-back", "phase": "rolled-back"}},
+            "failed": {"target": PKG_VERSION, "from": "0.0.1", "installed": "0.0.1", "why": "w",
+                       "at": 1005, "outcome": "rolled-back", "problems": []}})
+        row = keepalive.health_row(cfg, log, now=1010)
+        self.assertNotEqual(row["reason"], self_upgrade.UPGRADE_FAILED)
+
     def test_the_row_uses_the_served_stuck_task_age(self):
         cfg = {"STATE_DIR": str(self.state)}
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
