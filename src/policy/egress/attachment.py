@@ -53,21 +53,47 @@ from util_paths import (  # noqa: E402
 
 _REPO = resolve_workspace()
 
+def gateway_send_roots(workspace: Path) -> tuple[str, ...]:
+    """The s.space gateway's general roots on top of its own results dir: every
+    allowed root except `results/` and the rendered-episode root."""
+    return (
+        str(workspace / "notes"),
+        # Notes canonical home: save_note writes to the private location, so both
+        # spellings stay allowed during the transition (resolver picks what exists).
+        str(shared_personal_path("notes", workspace)),
+        str(workspace / "docs"),
+        str(Path.home() / "Desktop" / "iclr-backups"),
+        str(Path.home() / "Documents" / "sutando-launch-assets"),
+    )
+
+
+def owner_send_roots(workspace: Path) -> tuple[str, ...]:
+    """Every allowed root except `results/`, which each adapter names itself."""
+    return (
+        *gateway_send_roots(workspace),
+        # Rendered episode bundles. This tree can be a symlink out to the sync
+        # root; roots are realpath'd below, and `generated` keeps notes/ private.
+        str(legacy_dotted_workspace_path("notes", "generated")),
+    )
+
+
 # Owner-relative + machine-local roots. Files under these roots are
 # delivered to Discord as attachments without further checks.
 SEND_ALLOWED_ROOTS: tuple[str, ...] = (
     str(_REPO / "results"),
-    str(_REPO / "notes"),
-    # Notes canonical home: save_note writes to the private location, so both
-    # spellings stay allowed during the transition (resolver picks what exists).
-    str(shared_personal_path("notes", _REPO)),
-    str(_REPO / "docs"),
-    # Rendered episode bundles. This tree can be a symlink out to the sync
-    # root; roots are realpath'd below, and `generated` keeps notes/ private.
-    str(legacy_dotted_workspace_path("notes", "generated")),
-    str(Path.home() / "Desktop" / "iclr-backups"),
-    str(Path.home() / "Documents" / "sutando-launch-assets"),
+    *owner_send_roots(_REPO),
 )
+
+def owner_dm_send_roots(workspace: Path) -> tuple[str, ...]:
+    """Roots deliverable only to the owner's verified DM. A root whose realpath is
+    not strictly inside the workspace's realpath is dropped, never followed out."""
+    ws_real = os.path.realpath(workspace)
+    roots = []
+    for root in (workspace / "projects",):
+        if os.path.realpath(root).startswith(ws_real + os.sep):
+            roots.append(str(root))
+    return tuple(roots)
+
 
 # Prefix forms: a file whose REALPATH starts with one of these is deliverable,
 # so agent temp artifacts need no per-filename enumeration.
@@ -106,14 +132,34 @@ def is_path_sendable(fpath: str, extra_roots: tuple[str, ...] = ()) -> bool:
         real = os.path.realpath(fpath)
     except OSError:
         return False
-    for root in (*SEND_ALLOWED_ROOTS, *extra_roots):
-        root_real = os.path.realpath(root)
-        if real == root_real or real.startswith(root_real + os.sep):
-            return True
+    if _under_roots(real, (*SEND_ALLOWED_ROOTS, *extra_roots)):
+        return True
     for prefix in SEND_ALLOWED_PREFIXES:
         if real.startswith(prefix):
             return True
     return False
+
+
+def _under_roots(real: str, roots) -> bool:
+    for root in roots:
+        root_real = os.path.realpath(root)
+        if real == root_real or real.startswith(root_real + os.sep):
+            return True
+    return False
+
+
+def is_owner_dm_sendable(fpath: str, workspace: "Path | None" = None) -> bool:
+    """True iff `fpath` is a regular file under an owner-DM-only root of `workspace`.
+
+    Callers ask this only once the destination is verified as the owner's DM;
+    the roots are re-derived per call so a later symlink swap is re-checked."""
+    if not os.path.isfile(fpath):
+        return False
+    try:
+        real = os.path.realpath(fpath)
+    except OSError:
+        return False
+    return _under_roots(real, owner_dm_send_roots(Path(workspace) if workspace else _REPO))
 
 # A caller must handle every outcome: a branch set that omits one drops
 # that case silently.

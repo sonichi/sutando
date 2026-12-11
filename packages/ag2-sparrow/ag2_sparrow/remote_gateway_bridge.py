@@ -366,7 +366,7 @@ from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
 from . import task_hold
-from .send_allowlist import is_path_sendable
+from .send_allowlist import is_owner_dm_sendable, is_path_sendable
 from .workspace_lock import acquire as _ws_acquire, heartbeat as _ws_heartbeat, release as _ws_release
 from .workspace_lock import DEFAULT_STALE_SECONDS as _WS_STALE_SECONDS
 from .workspace_lock import retain as _ws_retain
@@ -8727,14 +8727,28 @@ def _task_source(tid: str) -> "str | None":
 _CONFINE_UNRESOLVED = object()
 
 
-def _read_attachment(path_str: str, confine_root=None) -> "tuple[str, str, str]":
+# The in-band refusal for an owner-DM-only file bound elsewhere; its notice names no local path.
+OWNER_DM_ONLY = "deliverable only in the owner's DM"
+
+
+def _is_owner_dm_room(room: str) -> bool:
+    """Whether `room` is the owner DM the gateway verified as private to the agent and its owner."""
+    return bool(room) and room == resolve_destination(OWNER_PRIVATE)
+
+
+def _read_attachment(path_str: str, confine_root=None, room: str = "") -> "tuple[str, str, str]":
     """(basename, base64 bytes, "") for an allowlisted readable file, or
     ("", "", reason) — the refusals both upload routes report in-band."""
     if confine_root is _CONFINE_UNRESOLVED:
         return "", "", "task provenance unavailable"
     fpath = resolve_attachment_path(path_str)
+    admit = is_path_sendable
     if not is_path_sendable(fpath):
-        return "", "", "path not allowlisted"
+        if not is_owner_dm_sendable(fpath):
+            return "", "", "path not allowlisted"
+        if not _is_owner_dm_room(room):
+            return "", "", OWNER_DM_ONLY
+        admit = is_owner_dm_sendable
     if confine_root is not None:
         confined_path = os.path.abspath(os.path.expanduser(path_str.strip()))
         try:
@@ -8750,7 +8764,7 @@ def _read_attachment(path_str: str, confine_root=None) -> "tuple[str, str, str]"
         finally:
             os.close(fd)
         return "", "", _attachment_refusal(reason)
-    _, data, reason = read_attachment(path_str, is_path_sendable, MAX_MEDIA_BYTES)
+    _, data, reason = read_attachment(path_str, admit, MAX_MEDIA_BYTES)
     if data is None:
         return "", "", _attachment_refusal(reason)
     return os.path.basename(fpath), base64.b64encode(data).decode("ascii"), ""
@@ -8760,13 +8774,13 @@ def _attachment_refusal(reason: str) -> str:
     """The in-band refusal for a shared reader's reason."""
     if reason.startswith("over "):
         return f"file exceeds {MAX_MEDIA_BYTES} bytes"
-    return reason if reason == "path not allowlisted" else f"read failed: {reason}"
+    return reason if reason in ("path not allowlisted", OWNER_DM_ONLY) else f"read failed: {reason}"
 
 
 def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
     media endpoint. Returns (ok, reason)."""
-    name, content_b64, reason = _read_attachment(path_str)
+    name, content_b64, reason = _read_attachment(path_str, room=room)
     if reason:
         return False, reason
     safe_room = urllib.parse.quote(room, safe="")
@@ -8781,7 +8795,7 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
 
 
 def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
-                            confine_root=None) -> "tuple[str, str]":
+                            confine_root=None, room: str = "") -> "tuple[str, str]":
     """Upload one attachment against a Signal task's own lease. Returns
     ("ok"|"note"|"defer", reason).
 
@@ -8789,7 +8803,7 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
     an in-band note: the retry has to re-offer the same wire id, ordinal and
     bytes for the relay to resume the upload it may already have recorded.
     """
-    name, content_b64, reason = _read_attachment(path_str, confine_root)
+    name, content_b64, reason = _read_attachment(path_str, confine_root, room)
     if reason:
         return "note", reason
     safe_tid = urllib.parse.quote(wire_id, safe="")
@@ -11267,7 +11281,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 continue
             if task_media:
                 status, reason = _upload_task_attachment(
-                    _wire, ordinal, fp, confine_root=confine_root)
+                    _wire, ordinal, fp, confine_root=confine_root, room=room)
             else:
                 ok, reason = (_upload_attachment(room, fp) if room
                               else (False, "origin room unknown"))
@@ -11285,7 +11299,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                out_body += f"\n[attachment not sent: {fp} ({reason})]"
+                shown = os.path.basename(fp) if reason == OWNER_DM_ONLY else fp
+                out_body += f"\n[attachment not sent: {shown} ({reason})]"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed
