@@ -263,7 +263,10 @@ body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable":
 The client acks each task as it is accepted. In a served batch, the tasks with no media and no
 media task ahead of them in their own conversation (`channel_id`) are written first and then
 acked; the rest are then written and acked one at a time in their served order. A media download
-therefore holds no other conversation, while a conversation's own messages keep their order. Acks are posted within 10 s of the poll's answer, intake-gated tasks included (they are all written first, then acked under the same deadline); one that raises, or would
+therefore holds no other conversation, while a conversation's own messages keep their order. A
+group's first ack is posted alone; the rest are posted up to four at a time and have all ended
+before the round does, so a burst of fast messages shares the ack budget instead of queueing each
+ack behind the last. Acks are posted within 10 s of the poll's answer, intake-gated tasks included (they are all written first, then acked under the same deadline); one that raises, or would
 start later, never stops a write: it is logged as deferred and stays on the pending-ack ledger
 for its retry. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
