@@ -433,6 +433,8 @@ forward_skill_manifest_config() {
   while IFS= read -r -d '' _mcrec; do
     _mck=${_mcrec%%=*}
     _mcv=${_mcrec#*=}
+    # A bare KEY (no "="): the host .env sets it, so nothing is exported for it.
+    case "$_mcrec" in *=*) _mc_dotenv= ;; *) _mc_dotenv=1 ;; esac
     [ -n "$_mck" ] || continue
     case "$_mck" in
       [!A-Za-z_]* | *[!A-Za-z0-9_]*) continue ;;
@@ -449,20 +451,23 @@ forward_skill_manifest_config() {
     _mc_seen="$_mc_seen$_mck "
     if [ "${!_mck+x}" = x ]; then
       SKILL_MANIFEST_ENV_ARGS+=(-e "$_mck=${!_mck}")
+    elif [ -n "$_mc_dotenv" ]; then
+      :
     else
       export "$_mck=$_mcv"
       SKILL_MANIFEST_ENV_ARGS+=(-e "$_mck=$_mcv")
     fi
   done < <(_manifest_config_records)
-  unset _mc_seen _mcrec
+  unset _mc_seen _mcrec _mc_dotenv
 }
 
-# The manifest defaults, each replaced by the host .env's value when it sets one:
-# exported below, a manifest default would otherwise sit at env rank and outrank
-# the .env (CLI > env > .env > manifest, src/skill_config.py).
+# The manifest records, a key the host .env sets reduced to a bare KEY. Exported, a default
+# would sit at env rank and outrank the .env (CLI > env > .env > manifest, src/skill_config.py);
+# a bare key is left unexported and read from the .env by its consumers, so no host value is
+# copied into the session on a manifest's say-so.
 _manifest_config_records() {
   if [ -n "${PY:-}" ] && [ -x "$PY" ] && [ -r "$REPO/src/skill_config.py" ]; then
-    skill_manifest_config_pending "$REPO" "$PY" | "$PY" "$REPO/src/skill_config.py" dotenv-over "$REPO"
+    skill_manifest_config_pending "$REPO" "$PY" | "$PY" "$REPO/src/skill_config.py" dotenv-defer "$REPO"
   else
     skill_manifest_config_pending "$REPO" "$PY"
   fi

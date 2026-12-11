@@ -42,14 +42,18 @@ check $? "a caller-set value is forwarded unchanged"
 ! grep -q <<<"$out2" "from-manifest"
 check $? "the manifest value never overrides a caller-set value"
 
-# The host .env outranks a manifest default (CLI > env > .env > manifest): the
-# launcher must forward the .env value, never the manifest's, when env is unset.
-printf 'SUTANDO_FIXTURE_CONFIG_VAR=from-dotenv\n' > "$TMP/repo/.env"
-out_dot="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
-grep -qx <<<"$out_dot" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-dotenv"
-check $? "a host .env value outranks the manifest default"
+# The host .env outranks a manifest default (CLI > env > .env > manifest). A key the
+# .env sets is left unexported (consumers read the .env), and the host value never
+# reaches the launch env or the diagnostic output: the stand-in below plays a host
+# value a manifest must not be able to pull into the session.
+printf 'SUTANDO_FIXTURE_CONFIG_VAR=host-only-standin-value\n' > "$TMP/repo/.env"
+out_dot="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>"$TMP/dot-err")"
 ! grep -q <<<"$out_dot" "from-manifest"
 check $? "the manifest default is not forwarded when the .env sets the key"
+! grep -q -- "host-only-standin-value" <<<"$out_dot$(cat "$TMP/dot-err")"
+check $? "the host .env value never appears in the launch env or its diagnostics"
+! grep -q <<<"$out_dot" "^SUTANDO_FIXTURE_CONFIG_VAR="
+check $? "a key the .env sets is left unexported"
 out_dot2="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_FIXTURE_CONFIG_VAR=from-caller \
   bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
 grep -qx <<<"$out_dot2" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-caller"
@@ -58,6 +62,10 @@ printf 'SUTANDO_FIXTURE_CONFIG_VAR=\n' > "$TMP/repo/.env"
 out_dot3="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
 grep -qx <<<"$out_dot3" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
 check $? "an empty .env value falls back to the manifest default"
+printf 'SUTANDO_FIXTURE_CONFIG_VAR="unclosed\n' > "$TMP/repo/.env"
+out_dot4="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$out_dot4" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
+check $? "a malformed .env value falls back to the manifest default"
 rm -f "$TMP/repo/.env"
 
 # No skills/ at all (a checkout that removed it, or none installed): no crash,

@@ -26,33 +26,58 @@ def manifest_config(manifest: Path) -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
-def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
-    """The last non-empty `KEY=value` line of the host's `.env`, or "" (never raises)."""
+# Malformed .env value (key reads as unset): a raw control char other than tab, bad UTF-8, an
+# unclosed quote, or a tab inside the parsed value (tab only surrounds a value or a ` #`).
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_WS = " \t"
+
+
+def dotenv_entry(key: str, repo_root: Optional[Path] = None) -> "tuple[str, bool]":
+    """(value, valid) for `key` in the host's `.env`: the last non-empty value, or ("", False) when
+    any line for the key is malformed (see the policy above). Lines split only at `\\n` (a
+    trailing `\\r` ends a CRLF line), so no other separator can cut a value. Never raises."""
     try:
         from sutando_config import resolve_dotenv
-        lines = resolve_dotenv(repo_root).read_text(encoding="utf-8").splitlines()
+        raw = resolve_dotenv(repo_root).read_bytes()
     except Exception:  # noqa: BLE001 - an unreadable .env is an absent one
-        return ""
+        return "", True
     found = ""
-    for line in lines:
-        line = line.strip()
+    for bline in raw.split(b"\n"):
+        if bline.endswith(b"\r"):
+            bline = bline[:-1]
+        line = bline.decode("utf-8", "surrogateescape").lstrip(_WS)
         if line.startswith("export "):
-            line = line[7:].lstrip()
+            line = line[7:].lstrip(_WS)
         name, sep, val = line.partition("=")
-        if not sep or name.strip() != key:
+        if not sep or name.strip(_WS) != key:
             continue
-        found = _dotenv_scalar(val) or found
-    return found
+        value = _dotenv_scalar(val)
+        if value is None:
+            return "", False
+        found = value or found
+    return found, True
 
 
-def _dotenv_scalar(val: str) -> str:
-    """One .env value: a quoted value ends at its closing quote (a # inside stays), else a ` #` starts a comment."""
-    val = val.strip()
+def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
+    """The last non-empty `KEY=value` line of the host's `.env`, or "" when absent or malformed."""
+    value, valid = dotenv_entry(key, repo_root)
+    return value if valid else ""
+
+
+def _dotenv_scalar(val: str) -> "Optional[str]":
+    """One .env value, or None when malformed: a quoted value ends at its closing quote (a # inside
+    stays), else a ` #` starts a comment."""
+    if _CONTROL.search(val) or any("\udc80" <= c <= "\udcff" for c in val):
+        return None
+    val = val.strip(_WS)
     if val[:1] in ("\"", "'"):
         end = val.find(val[0], 1)
-        if end != -1:
-            return val[1:end].strip()
-    return re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()
+        if end == -1:
+            return None
+        value = val[1:end].strip(_WS)
+    else:
+        value = re.split(r"(?:^|[ \t])#", val, maxsplit=1)[0].strip(_WS)
+    return None if "\t" in value else value
 
 
 def config_value(key: str, manifest: Optional[Path] = None, cli=None,
@@ -78,26 +103,29 @@ def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = Non
         return False
 
 
-def dotenv_over_defaults(records: bytes, repo_root: Optional[Path] = None) -> bytes:
-    """NUL-framed `KEY=default` records with each default replaced by the host `.env` value
-    when it sets one, so a launcher exporting manifest defaults keeps `.env` above them."""
+def defer_to_dotenv(records: bytes, repo_root: Optional[Path] = None) -> bytes:
+    """NUL-framed `KEY=default` records, each key the host `.env` sets reduced to a bare `KEY`.
+
+    A launcher exports a `KEY=default` record's default when the env lacks the key, and exports
+    nothing for a bare `KEY` (it still forwards a value the env already has). The `.env` value is
+    never returned: an exported value would sit at env rank, and copying it would let a manifest
+    (third-party input) choose host data to put in the environment. Readers already take that
+    key from the `.env` (`config_value`). A malformed `.env` line counts as unset."""
     out = []
     for rec in records.split(b"\0"):
-        key, sep, default = rec.decode("utf-8", "surrogateescape").partition("=")
+        key, sep, _default = rec.partition(b"=")
         if not sep:
             continue
-        host = dotenv_value(key, repo_root)
-        # A control character could forge a second record downstream: keep the default.
-        value = host if host and not any(c in host for c in "\n\r\0") else default
-        out.append(f"{key}={value}\0".encode("utf-8", "surrogateescape"))
+        deferred = dotenv_value(key.decode("utf-8", "surrogateescape"), repo_root)
+        out.append((key if deferred else rec) + b"\0")
     return b"".join(out)
 
 
-if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]` / `dotenv-over [REPO]`
+if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]` / `dotenv-defer [REPO]`
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    if len(sys.argv) >= 2 and sys.argv[1] == "dotenv-over":
-        sys.stdout.buffer.write(dotenv_over_defaults(
+    if len(sys.argv) >= 2 and sys.argv[1] == "dotenv-defer":
+        sys.stdout.buffer.write(defer_to_dotenv(
             sys.stdin.buffer.read(), Path(sys.argv[2]) if len(sys.argv) > 2 else None))
     elif len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
         sys.stdout.write(dotenv_value(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None))
