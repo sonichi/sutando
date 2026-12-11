@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OFFLINE_NOTICE_TTL_S, OfflineNoticeStore } from '../src/voice-offline-notice.js';
+import { OFFLINE_NOTICE_TTL_S, OfflineNoticeStore, announceOffline } from '../src/voice-offline-notice.js';
 
 const fresh = () => join(mkdtempSync(join(tmpdir(), 'voice-offline-notice-')), 'state', 'voice-offline-notified.json');
 
@@ -141,5 +141,56 @@ describe('it fails soft', () => {
 		} finally {
 			chmodSync(dir, 0o755);
 		}
+	});
+});
+
+describe('a failed first alert is retried, not silenced', () => {
+	it('the category is saved only after the alert is written, so a restart announces it again', () => {
+		const path = fresh();
+		let banners = 0;
+		let written = 0;
+		const banner = () => { banners++; };
+		const first = new OfflineNoticeStore(path);
+		const tried = new Map<string, number>();
+		assert.equal(announceOffline(first, tried, 'location_unsupported', () => false, banner), true);
+		assert.equal(banners, 1, 'the banner is still shown when the alert could not be written');
+		assert.equal(announceOffline(first, tried, 'location_unsupported', () => false, banner), false,
+			'one process repeated the notice');
+		assert.equal(new OfflineNoticeStore(path).has('location_unsupported'), false,
+			'a lost alert was recorded as announced');
+		const write = () => { written++; return true; };
+		assert.equal(announceOffline(new OfflineNoticeStore(path), new Map(), 'location_unsupported', write, banner), true,
+			'the restart stayed silent after a lost first alert');
+		assert.equal(announceOffline(new OfflineNoticeStore(path), new Map(), 'location_unsupported', write, banner), false,
+			'an alert that was written is announced again after a restart');
+		assert.equal(written, 1);
+	});
+
+	it('a long-running process still re-announces once a day, written or not', () => {
+		let t = 1_000_000;
+		const clock = () => t;
+		const tried = new Map<string, number>();
+		let attempts = 0;
+		const failing = () => { attempts++; return false; };
+		const lost = new OfflineNoticeStore(fresh(), clock);
+		assert.equal(announceOffline(lost, tried, 'location_unsupported', failing, () => {}, clock), true);
+		t += 3600;
+		assert.equal(announceOffline(lost, tried, 'location_unsupported', failing, () => {}, clock), false);
+		t += OFFLINE_NOTICE_TTL_S;
+		assert.equal(announceOffline(lost, tried, 'location_unsupported', failing, () => {}, clock), true,
+			'an unsaved attempt silenced the daily reminder');
+		assert.equal(attempts, 2);
+		const saved = new OfflineNoticeStore(fresh(), clock);
+		assert.equal(announceOffline(saved, tried, 'quota_exceeded', () => true, () => {}, clock), true);
+		t += OFFLINE_NOTICE_TTL_S + 1;
+		assert.equal(announceOffline(saved, tried, 'quota_exceeded', () => true, () => {}, clock), true,
+			'a saved notice was never announced again after a day');
+	});
+
+	it('a banner that throws does not undo the saved record', () => {
+		const path = fresh();
+		const store = new OfflineNoticeStore(path);
+		assert.equal(announceOffline(store, new Map(), 'auth_invalid', () => true, () => { throw new Error('no banner'); }), true);
+		assert.equal(new OfflineNoticeStore(path).has('auth_invalid'), true);
 	});
 });

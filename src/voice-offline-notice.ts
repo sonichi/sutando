@@ -89,3 +89,27 @@ export class OfflineNoticeStore implements Iterable<string> {
 		return this.load().keys();
 	}
 }
+
+// Saved only after `publish` succeeds: a lost first alert is retried by the next process, not
+// silenced for a day. `tried` times this process's unsaved attempts on the same TTL. True when it announced.
+export function announceOffline(
+	store: OfflineNoticeStore,
+	tried: Map<string, number>,
+	category: string,
+	publish: () => boolean,
+	notify: () => void,
+	now: () => number = () => Date.now() / 1000,
+): boolean {
+	const at = tried.get(category);
+	if (store.has(category) || (at !== undefined && at >= now() - OFFLINE_NOTICE_TTL_S)) return false;
+	if (publish()) {
+		store.add(category);
+		tried.delete(category);
+	} else {
+		tried.set(category, now());
+	}
+	try {
+		notify();
+	} catch {}
+	return true;
+}

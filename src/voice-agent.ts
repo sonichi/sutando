@@ -61,7 +61,7 @@ function assertMacOS() {
 }
 import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
 import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
-import { OfflineNoticeStore } from './voice-offline-notice.js';
+import { announceOffline, OfflineNoticeStore } from './voice-offline-notice.js';
 import { framedSystem } from './inject-framing.js';
 import { deliverWithRetry } from './inject-delivery.js';
 import { createAudioHealthLedger } from './voice-audio-health.js';
@@ -900,13 +900,16 @@ async function main() {
 	// Shared with the recovery hook below: a banner already shown is what makes a recovery
 	// notice owed. Kept in the workspace, so a restarted agent does not announce it again.
 	const voiceNotifiedCategories = new OfflineNoticeStore(statusPath('voice-offline-notified.json', WORKSPACE_DIR));
+	// Announced by this process but not saved (the alert could not be written): still owes recovery.
+	const voiceTriedCategories = new Map<string, number>();
 
 	// Announce recovery and re-arm the alert. Clearing the set is what lets a later
 	// failure of the same category notify at all; the throttle is once per outage.
 	const notifyVoiceRecovered = (): void => {
-		if (voiceNotifiedCategories.size === 0) return;
-		const had = [...voiceNotifiedCategories].join(', ');
+		if (voiceNotifiedCategories.size === 0 && voiceTriedCategories.size === 0) return;
+		const had = [...new Set([...voiceNotifiedCategories, ...voiceTriedCategories.keys()])].join(', ');
 		voiceNotifiedCategories.clear();
+		voiceTriedCategories.clear();
 		console.log(`${ts()} [VoiceRecovered] ACTIVE after ${had} — notifying owner + re-arming alerts`);
 		try {
 			platformNotify(formatVoiceRecoveryNotification(new Date()), 'Sutando — voice online');
@@ -1366,34 +1369,37 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// client + the lifecycle snapshot (Step 12).
 			recordTerminalClassification(c);
 			emitAgentState();
-			if (notifiedCategories.has(c.category)) return;
-			notifiedCategories.add(c.category);
-			console.error(`${ts()} [VoiceFailure] ${c.category}: ${c.userMessage} (raw="${c.rawReason}")`);
-			// Surface via proactive-result channel — picked up by web-client
-			// task feed and the Discord/Telegram bridges if configured.
-			try {
-				const tsMs = Date.now();
-				const body = c.userActionUrl
-					? `${c.userMessage} ${c.userActionUrl}`
-					: c.userMessage;
-				publishResultFile(`proactive-voice-${c.category}-${tsMs}.txt`, body);
-			} catch (e) {
-				console.error(`${ts()} [VoiceFailure] proactive write failed: ${(e as Error)?.message ?? e}`);
-			}
-			// OS notification — visible even if no browser tab is open. Routed
-			// through the cross-platform platform.notify helper (osascript on
-			// macOS, PowerShell balloon-tip on Windows, notify-send on Linux).
-			try {
+			announceOffline(notifiedCategories, voiceTriedCategories, c.category, () => {
+				console.error(`${ts()} [VoiceFailure] ${c.category}: ${c.userMessage} (raw="${c.rawReason}")`);
+				// Surface via proactive-result channel — picked up by web-client
+				// task feed and the Discord/Telegram bridges if configured.
+				try {
+					const tsMs = Date.now();
+					const body = c.userActionUrl
+						? `${c.userMessage} ${c.userActionUrl}`
+						: c.userMessage;
+					publishResultFile(`proactive-voice-${c.category}-${tsMs}.txt`, body);
+					return true;
+				} catch (e) {
+					console.error(`${ts()} [VoiceFailure] proactive write failed: ${(e as Error)?.message ?? e}`);
+					return false;
+				}
+			}, () => {
+				// OS notification — visible even if no browser tab is open. Routed
+				// through the cross-platform platform.notify helper (osascript on
+				// macOS, PowerShell balloon-tip on Windows, notify-send on Linux).
 				const safe = formatVoiceOfflineNotification(c.userMessage, new Date());
 				platformNotify(safe, 'Sutando — voice offline');
-			} catch {}
+			});
 		};
 		// A model the startup migration chose can be unavailable for this key; the process holds its
 		// model for life, so only a restart on the reverted config brings voice back.
 		const revertMigrationAndRestart = (): void => {
 			const r = revertModelMigration(VOICE_AGENT_CONFIG_PATH);
 			if (!r.reverted) return;
-			notifiedCategories.add('model_not_found');
+			// The revert notice stands in for this close's offline alert, in this process only: a
+			// restart on the reverted model that also fails must still announce.
+			voiceTriedCategories.set('model_not_found', Date.now() / 1000);
 			const outcome = restartAfterModelRevert(r, VOICE_NATIVE_AUDIO_MODEL, {
 				launchdManaged: isVoiceAgentLaunchdManaged(),
 				restart: (onExit) => fireGuardedRestart(undefined, onExit),
