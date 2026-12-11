@@ -3390,17 +3390,20 @@ class StartupDialogAndRefusals(ConnectBase):
         self.assertTrue(self.trusted(), "recorded before the session was made")
         self.assertEqual(lc.refused, "")
 
-    def test_a_layout_refusal_is_terminal_and_an_unreadable_root_is_retried(self):
+    def test_a_layout_refusal_is_a_failure_the_manager_sees_and_an_unreadable_root_is_retried(self):
         (self.work / "stray").write_text("x")
         lc = self.launcher()
         with mock.patch.object(tmux_pane_keys, "fence_status", return_value="clear"), \
                 mock.patch.object(launcher, "classify", return_value=("create", "")):
             rc, _ = lc.tick(lc.record())
-            self.assertEqual(rc, cm.EXIT_HELD, "the manager stops: launchd's 0, systemd's RestartPreventExitStatus")
-            self.assertEqual(launcher.launchd_exit(rc), 0)
+            # 2026-11-30: two agents refused a root this way, exited 0 and were never started again, with
+            # nothing shown. A root that needs attention is a failure: non-zero, and never the "held" code.
+            self.assertEqual(rc, cm.EXIT_UNUSABLE)
+            self.assertNotEqual(rc, cm.EXIT_HELD, "75 is another session's hold: launchd's 0, systemd's no-restart")
+            self.assertNotEqual(launcher.launchd_exit(rc), 0, "launchd sees a failure and starts it again later")
             self.assertIn("is not a fresh work dir for this adapter (it holds stray)", self.lines[0])
-            self.assertEqual(self.lines[1], f"stopping: the work root needs attention, then run {cli.COMMAND} install "
-                                            f"--work {self.work} again")
+            self.assertEqual(self.lines[1], f"not started: the work root needs attention; fix it, or run {cli.COMMAND} "
+                                            f"install --work {self.work} again. Trying again shortly.")
             lc = self.launcher()
             with mock.patch.object(inbox, "prepare_root", return_value="refusing to start: cannot check /w: EIO"):
                 self.assertEqual(lc.tick(lc.record())[0], launcher.EXIT_RETRY)
