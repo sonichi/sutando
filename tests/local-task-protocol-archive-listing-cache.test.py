@@ -76,6 +76,13 @@ class Answers(_Base):
     def test_subdirs_any_name_sorted(self):
         self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
 
+    def test_an_entry_that_cannot_be_read_keeps_the_rest(self):
+        os.symlink("loop", self.d / "loop")                     # is_dir() raises ELOOP
+        _age(self.d)
+        self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-a-"),
+                         ["task-a-1.txt", "task-a-2.txt"])
+        self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
+
     def test_missing_directory_is_empty(self):
         gone = self.root / "never"
         self.assertEqual(ltp.archive_names_with_prefix(gone, "task-a"), [])

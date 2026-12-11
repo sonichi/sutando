@@ -201,6 +201,15 @@ class AFreshArchiveEntryIsSeenAtOnce(_Base):
         os.utime(self.results, ns=(mt, mt))
         self.assertFalse(gw._delivered_copy_exists(TID))
 
+    def test_an_entry_that_cannot_be_read_keeps_the_rest(self):
+        (self.results / "2026-12" / f"{TID}-1790000002.txt").write_text("reply")
+        (self.tasks / "2026-11" / f"{TID}.txt").write_text("task")
+        for d in (self.results, self.tasks):
+            os.symlink("loop", d / "loop")                      # is_dir() raises ELOOP
+            _age(d)
+        self.assertTrue(gw._delivered_copy_exists(TID))
+        self.assertEqual(gw._archived_task_file(TID), self.tasks / "2026-11" / f"{TID}.txt")
+
     def test_removal_after_warmup(self):
         f = self.results / f"{TID}-1790000002.txt"
         f.write_text("reply")

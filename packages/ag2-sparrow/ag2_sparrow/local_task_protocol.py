@@ -974,6 +974,15 @@ _ARCHIVE_LISTING_CACHE_MAX = 128
 _MTIME_TICK_NS = 2_000_000_000
 
 
+def _is_dir(entry: os.DirEntry) -> bool:
+    """One entry whose type cannot be read (e.g. a symlink loop) is a name, not a
+    reason to drop the whole listing."""
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False
+
+
 def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(sorted entry names, sorted subdirectory names) of `directory`, cached
     against its identity and mtime; a missing or unreadable directory is empty
@@ -990,7 +999,7 @@ def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...]]
     scanned_at = time.time_ns()
     try:
         with os.scandir(directory) as entries:
-            found = [(e.name, e.is_dir()) for e in entries]
+            found = [(e.name, _is_dir(e)) for e in entries]
     except (OSError, ValueError):
         _ARCHIVE_LISTING_CACHE.pop(key, None)
         return (), ()
