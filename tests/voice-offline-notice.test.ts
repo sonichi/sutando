@@ -1,5 +1,4 @@
-// #6368: a voice agent restarted during a region outage announced "voice offline" again on every
-// restart, because which categories had been announced lived only in the process.
+// A restarted voice agent stays quiet about an outage it already announced, until recovery.
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
