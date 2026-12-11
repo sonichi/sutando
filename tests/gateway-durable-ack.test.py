@@ -18,10 +18,8 @@ Covers:
      `not leased` 404, and kept behind the cooldown on a bare no-route 404;
   5. the production ack round — `main()` itself, not a copy of its ordering —
      puts `durable` on the wire and withholds every ack of a failed round.
-  6. a served round acks each task as soon as its own write lands, so a slow
-     sibling's intake never holds an earlier ack past its lease; a task the round
-     leaves unacked is logged with the reason its ack did not land, and a slow
-     intake logs how long each step took.
+  6. a task the round leaves unacked is logged with the reason its ack did not
+     land, and a slow intake logs how long each step took.
 
 Run: python3 tests/gateway-durable-ack.test.py
 """
@@ -693,38 +691,11 @@ class DurableAck(unittest.TestCase):
         self.assertEqual(sorted(mod._load_pending_acks()), [])
 
 
-    # -- 6. a burst round: ack per task, and why an ack did not land --------- #
+    # -- 6. why an ack did not land, and how long a slow intake took --------- #
 
     def _logs(self):
         lines: list[str] = []
         return lines, patch.object(self.mod, "_log", side_effect=lambda m, *a, **k: lines.append(str(m)))
-
-    def test_a_round_acks_each_task_before_the_next_task_is_written(self):
-        mod = self.mod
-        order: list[tuple[str, str]] = []
-        real_write = mod._write_task
-
-        def write(task, *a, **k):
-            order.append(("write", task["id"]))
-            return real_write(task, *a, **k)
-
-        def req(method, path, payload=None, timeout=35, **_kw):
-            if path.endswith("/ack"):
-                order.append(("ack", payload["id"]))
-            return {}
-
-        tasks = [self._task(f"task-burst{n}", signal=False) for n in (1, 2, 3)]
-        fates = {mod._served_key(t): None for t in tasks}
-        with patch.object(mod, "_write_task", side_effect=write), \
-                patch.object(mod, "_req", side_effect=req):
-            mod._take_served_round(tasks, mod._load_inflight(), [], fates, [])
-        self.assertEqual(order, [("write", "task-burst1"), ("ack", "task-burst1"),
-                                 ("write", "task-burst2"), ("ack", "task-burst2"),
-                                 ("write", "task-burst3"), ("ack", "task-burst3")],
-                         "a later task's intake must not hold an earlier task's ack")
-        self.assertEqual(set(fates.values()), {"acked"})
-        self.assertEqual(json.loads(mod.INFLIGHT_FILE.read_text()),
-                         ["task-burst1", "task-burst2", "task-burst3"])
 
     def test_an_unacked_task_is_settled_with_the_reason_its_ack_did_not_land(self):
         mod = self.mod

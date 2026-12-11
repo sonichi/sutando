@@ -75,6 +75,7 @@ from sutando_platform import (  # noqa: E402
     probe_pids,
     process_executable as _platform_process_executable,
     process_snapshot as _platform_process_snapshot,
+    screen_capture_permission,
 )
 from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
@@ -1684,6 +1685,40 @@ def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | 
             "detail": (f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
                        "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
                        "`hitl_click: true` task (CLAUDE.md, Pending decisions)")}
+
+
+def check_task_event_handler(workspace_dir: Optional[Path] = None) -> "dict | None":
+    """DOWN when core's watcher would hold every task; mirrors read_handler_config_now's order."""
+    from util_paths import task_event_handler_config_path  # noqa: PLC0415
+    cfg = task_event_handler_config_path((Path(workspace_dir) if workspace_dir else WORKSPACE_DIR) / "state")
+    if not cfg.exists() and not cfg.is_symlink():
+        return None  # no declaration: the core takes every task, pin or not
+
+    def usable(path) -> bool:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    try:
+        raw = cfg.read_bytes()
+    except OSError as exc:
+        why = f"{cfg.name} exists but cannot be read ({type(exc).__name__})"
+    else:
+        pin = os.environ.get("SUTANDO_TASK_EVENT_HANDLER", "")
+        if pin:
+            if usable(pin):
+                return None
+            why = f"the SUTANDO_TASK_EVENT_HANDLER override {pin!r} is not an executable file"
+        else:
+            try:
+                handler = (json.loads(raw) or {}).get("handler")
+            except (ValueError, AttributeError):
+                handler = None
+            if isinstance(handler, str) and usable(handler):
+                return None
+            why = f"{cfg.name} names a handler that is missing or not an executable file ({handler!r})"
+    return {"name": "task-event-handler", "status": "down",
+            "detail": (f"{why}; the core watcher holds every new task until it is fixed. Re-publish the "
+                       "handler from the checkout that should route, or remove the file to let the core "
+                       "take every task")}
 
 
 def check_connections_primary(workspace_dir: Optional[Path] = None) -> "dict | None":
@@ -4143,20 +4178,17 @@ def fix_screen_capture() -> str:
     """Restart the screen-capture server (:7845), guarded like startup.sh.
 
     Order matters: reap any existing listener first (a dead-perm or wedged
-    server holds the port and would block the new bind), then re-verify
-    Screen Recording with a real capture — an all-black denial PNG
-    compresses to ~43KB at 5K resolution, so <5000 bytes means the
-    permission is missing or stale. Starting a server without the perm
-    would recreate the stale-:7845 state startup.sh's PERM_OK gate exists
-    to prevent: every /capture answered with a black-PNG denial.
+    server holds the port and would block the new bind), then check Screen
+    Recording with the non-prompting preflight. A real capture here would make
+    macOS show its "would like to record this computer's screen" prompt, so a
+    denied permission means no capture and no server: one started without the
+    perm answers every /capture with a black-PNG denial. An unknowable verdict
+    starts the server, which fails open the same way.
     """
     subprocess.run("/usr/sbin/lsof -ti:7845 | xargs kill 2>/dev/null", shell=True, capture_output=True)
-    probe = Path("/tmp/sutando-healthfix-permcheck.png")
-    subprocess.run(["/usr/sbin/screencapture", "-x", str(probe)], capture_output=True)
-    size = probe.stat().st_size if probe.exists() else 0
-    probe.unlink(missing_ok=True)
-    if size < 5000:
-        return ("not restarted — Screen Recording permission missing/stale; grant it in "
+    permission = screen_capture_permission()
+    if permission == "denied":
+        return ("not restarted — Screen Recording permission not granted; grant it in "
                 "System Settings → Privacy & Security, fully quit the terminal app, re-run startup.sh")
     log_path = WORKSPACE_DIR / "logs" / "screen-capture.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4165,7 +4197,8 @@ def fix_screen_capture() -> str:
                      start_new_session=True)
     time.sleep(1.5)
     after = check_port(7845, "screen-capture")
-    return "restarted on :7845" if after["status"] == "ok" else (
+    unknown = " (Screen Recording permission could not be checked)" if permission == "unknown" else ""
+    return f"restarted on :7845{unknown}" if after["status"] == "ok" else (
         f"restart attempted but port check says {after['status']} — see {log_path}")
 
 
@@ -5326,6 +5359,31 @@ def _extract_close_reason(line: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Every voice-transport line names its source, so a voice failure is never read as another API's.
+VOICE_TRANSPORT_SOURCE = "Gemini Live voice"
+VOICE_PROVIDER_BOUNDARY = (
+    "The voice-* lines are about Gemini Live voice only: a voice failure is never a reason to "
+    "change the core's or the desktop's provider, account, runtime or model settings.")
+# voice-agent.ts logs its classifier's verdict once per category until voice recovers.
+_VOICE_FAILURE_CLASSIFIED = re.compile(r'\[VoiceFailure\] ([a-z_]+): .*\(raw="(.*)"\)\s*$')
+
+
+def _voice_close_categories(lines: list) -> dict:
+    """Close reason -> the voice agent's own classifier category, read from its log lines.
+
+    The whole log, not only from the startup banner on: the startup dial runs before the
+    banner, so a refused agent's one classification line usually precedes it.
+    """
+    categories = {}
+    for line in lines:
+        if "[VoiceFailure] " not in line:
+            continue
+        m = _VOICE_FAILURE_CLASSIFIED.search(line)
+        if m:
+            categories[m.group(2).strip()] = m.group(1)
+    return categories
+
+
 def check_voice_transport(voice_check: dict) -> dict:
     """Scan voice-agent.log from the most recent startup banner forward
     for abnormal Gemini transport closes. Flags things like:
@@ -5417,6 +5475,7 @@ def check_voice_transport(voice_check: dict) -> dict:
         if most_recent_abnormal is not None:
             reason = _extract_close_reason(most_recent_abnormal) or "unknown"
             code = _extract_close_code(most_recent_abnormal) or "?"
+            category = _voice_close_categories(lines).get(reason.strip())
             # Count [Health] state=CONNECTING lines after the abnormal close.
             # The health ticker fires every ~30s; >20 consecutive CONNECTING
             # lines = stuck for >10 min and bodhi won't self-recover.
@@ -5434,8 +5493,8 @@ def check_voice_transport(voice_check: dict) -> dict:
                 # veto_detail carries; the established veto stays the fallback.
                 _armed = process_pins.veto_detail(
                     _pin_verdicts(voice_check.get("name") or "voice-agent", _lstarts)) or _veto
-                base = (f"stuck CONNECTING ~{elapsed_min}min after "
-                        f"code={code} transport close")
+                base = (f"{VOICE_TRANSPORT_SOURCE} stuck CONNECTING ~{elapsed_min}min after "
+                        f"code={code} ({category or 'unclassified'}) transport close")
                 if _armed:
                     check["detail"] = f"{base}, but {_armed}"
                     check["restart_veto"] = _armed
@@ -5449,13 +5508,22 @@ def check_voice_transport(voice_check: dict) -> dict:
                 try:
                     socket.getaddrinfo("generativelanguage.googleapis.com", 443)
                     check["status"] = "warn"
-                    check["detail"] = "transient network drop (code=1006, DNS ok now — will recover on next connect)"
+                    check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: transient network drop "
+                                       "(code=1006, DNS ok now — will recover on next connect)")
                 except OSError:
                     check["status"] = "fail"
-                    check["detail"] = "network drop code=1006 and DNS still failing"
+                    check["detail"] = f"{VOICE_TRANSPORT_SOURCE}: network drop code=1006 and DNS still failing"
+            elif category == "location_unsupported":
+                check["status"] = "fail"
+                check["detail"] = (
+                    f"{VOICE_TRANSPORT_SOURCE}: Google refused this network's region "
+                    f"(code={code}, location_unsupported). Not a core or desktop API error; "
+                    "nothing to fix locally, and a restart does not help. Once the route reaches "
+                    "a supported region, voice can recover on the next connection attempt.")
             else:
                 check["status"] = "fail"
-                check["detail"] = f"unrecovered transport close: code={code} reason={reason[:80]}"
+                check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: unrecovered transport close "
+                                   f"code={code} ({category or 'unclassified'}) reason={reason[:80]}")
         elif abnormal_recovered:
             check["detail"] = "transport recovered after earlier error"
     except OSError as e:
@@ -5797,6 +5865,36 @@ def _agent_activity_age() -> "float | None":
         return None
 
 
+def _statusline_quota_freshness(check: dict) -> dict:
+    """A status line record is current only while replies land: warn when the core has
+    worked more than the gate's freshness window after the record's `last_checked`."""
+    from quota_availability import FRESH_SEC, read_quota_record  # src/ is on sys.path
+    rec = read_quota_record(WORKSPACE_DIR)
+    age = None if rec is None else rec.age_s
+    if age is None:
+        check["detail"] = "quota state from the Claude status line recorder (age unknown)"
+        return check
+    check["detail"] = f"quota state from the Claude status line recorder (updated {int(age / 60)}m ago)"
+    agent_age = _agent_activity_age()
+    if age > FRESH_SEC and agent_age is not None and agent_age < age - FRESH_SEC:
+        check["status"] = "warn"
+        check["detail"] = (
+            f"quota state from the Claude status line recorder is {int(age / 60)}m old while the "
+            f"core worked {int(agent_age / 60)}m ago — the core's replies are not reaching the "
+            "recorder. Check that the core's config-dir settings.json has the quota-tracker "
+            "statusLine (it is reinstalled at launch) and that a project statusLine does not hide it."
+        )
+    return check
+
+
+def check_claude_sign_in() -> dict:
+    """FAIL when the core's config dir is not signed in on its own while sessions go direct, and
+    queue one owner message per day with the sign-in step (src/claude_signed_in.py)."""
+    import claude_signed_in  # src/ is on sys.path
+    from claude_account import core_config_dir
+    return claude_signed_in.check(WORKSPACE_DIR, core_config_dir(), socket=_local_core_socket())
+
+
 def check_quota_telemetry(proxy_status: str, core_env_prober=None) -> dict:
     """Warn when the credential proxy is up but producing no quota state.
 
@@ -5846,6 +5944,8 @@ def check_quota_telemetry(proxy_status: str, core_env_prober=None) -> dict:
     # result depends on ambient host state is worse than the bug it guards -- and CI,
     # having no live core, would have stayed green while developer hosts failed.
     check = {"name": "quota-telemetry", "status": "ok"}
+    if _quota_record_from_statusline():
+        return _statusline_quota_freshness(check)
     # "stale" means listening but executing pre-deploy code -- still routing,
     # so gating it out here would mute this check exactly during a redeploy.
     if proxy_status not in ("ok", "stale"):
@@ -5997,6 +6097,10 @@ def check_core_request_rejections(window_sec: int = 900, sustained: int = 5,
         check["status"] = "warn"
         check["detail"] = "quota-state.json present but unreadable"
         return check
+    from quota_availability import trusted_record  # src/ is on sys.path
+    if isinstance(data, dict) and trusted_record(data, workspace=WORKSPACE_DIR) is None:
+        check["detail"] = "quota record is another login's status line record — not this core's"
+        return check
     ledger = data.get("recent_rejections") if isinstance(data, dict) else None
     if not isinstance(ledger, list) or not ledger:
         check["detail"] = "no upstream rejections recorded by the proxy"
@@ -6095,6 +6199,10 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
     if not isinstance(data, dict):
         check["status"] = "warn"
         check["detail"] = "quota-state.json is not a JSON object"
+        return check
+    from quota_availability import trusted_record  # src/ is on sys.path
+    if trusted_record(data, workspace=WORKSPACE_DIR) is None:
+        check["detail"] = "quota record is another login's status line record — not this core's"
         return check
     headers = data.get("headers")
     if not isinstance(headers, dict):
@@ -6196,16 +6304,9 @@ def _window_summary(windows: dict) -> str:
 
 
 def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`.
-
-    Empty/whitespace -> None, so the caller falls back to the vanilla item —
-    the same contract the proxy implements.
-    """
-    dir_ = (config_dir or "").strip()
-    if not dir_:
-        return None
-    digest = hashlib.sha256(dir_.encode()).hexdigest()[:8]
-    return f"Claude Code-credentials-{digest}"
+    """Mirror of credential-proxy.ts `scopedKeychainService`; the rule is claude_account's."""
+    from claude_account import keychain_service
+    return keychain_service(config_dir)
 
 
 def _keychain_service_exists(service: str) -> bool:
@@ -7197,6 +7298,102 @@ def check_gateway_bridge() -> "dict | None":
         served = ", ".join(_gateway_lane_label(ln) for ln, serving, _ in lanes if serving)
         return _gateway_ok_unless_lane_stalled(f"running + connected (lane {served})")
     return _gateway_ok_unless_lane_stalled("running")
+
+
+OWNER_DM_STALE_MIN_AGE_S = 1800.0
+# Grace for float/JSON round-trip imprecision only — not a real clock-skew budget.
+OWNER_DM_CLOCK_SKEW_TOLERANCE_S = 5.0
+
+
+def check_owner_dm_routing_stale(min_age_sec: float = OWNER_DM_STALE_MIN_AGE_S,
+                                  now: "float | None" = None) -> "dict | None":
+    """WARN once the owner/gateway DM-room mismatch has itself persisted past
+    `min_age_sec` — not how recently the owner spoke, which refreshes every message."""
+    name = "owner-dm-routing-stale"
+    state_file = WORKSPACE_DIR / "state" / "owner-dm-routing-stale.json"
+
+    def _clear_divergence():
+        try:
+            state_file.unlink()
+        except OSError:
+            pass
+
+    if not _gateway_configured():
+        # Not-configured is unobservable, same as every "ok" case below — clear
+        # the clock so it can't resume a stale duration once reconfigured.
+        _clear_divergence()
+        return None
+    import owner_room_access  # noqa: PLC0415
+    routing = owner_room_access.owner_routing(WORKSPACE_DIR)
+    current_dm = owner_room_access.owner_dm(routing)
+
+    if not current_dm:
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "no owner DM routing reading yet"}
+    try:
+        activity = json.loads(status_read_path("last-owner-activity.json", WORKSPACE_DIR)
+                              .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "no owner activity recorded yet"}
+    if not isinstance(activity, dict) or activity.get("channel") != "ag2space":
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "owner's last recorded activity is not on ag2space"}
+    last_room = str(activity.get("channel_id") or "").strip()
+    if not last_room or last_room == current_dm:
+        _clear_divergence()
+        return {"name": name, "status": "ok", "detail": "owner's last-active room matches proactive routing"}
+
+    now = time.time() if now is None else now
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    first_seen = _gateway_num(state.get("first_seen"), nonneg=True)
+    # A first_seen beyond now (clock skew, a tampered/corrupted file) can never age — discard it.
+    if first_seen is not None and first_seen > now + OWNER_DM_CLOCK_SKEW_TOLERANCE_S:
+        first_seen = None
+    measured = True
+    # A new or changed pair starts its own clock; the same pair keeps the one already running.
+    if state.get("last_room") != last_room or state.get("current_dm") != current_dm or not first_seen:
+        first_seen = now
+        tmp = None
+        try:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=state_file.parent,
+                                             prefix=".owner-dm-routing-stale-", delete=False) as out:
+                tmp = Path(out.name)
+                json.dump({"last_room": last_room, "current_dm": current_dm, "first_seen": first_seen}, out)
+            os.replace(tmp, state_file)
+        except OSError:
+            measured = False
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+    if not measured:
+        # Nothing was persisted, so first_seen is only in memory — reporting its
+        # age would lie ("0s old") forever. Say the divergence is real but unmeasured.
+        return {
+            "name": name,
+            "status": "warn",
+            "detail": (f"routing mismatch ({last_room} vs {current_dm}) is real, but its duration "
+                       "could not be measured — the clock file could not be written"),
+        }
+    age = max(0.0, now - first_seen)
+    if age < min_age_sec:
+        return {"name": name, "status": "ok",
+                "detail": f"routing mismatch ({last_room} vs {current_dm}) is {int(age)}s old, within "
+                          f"the {int(min_age_sec)}s settle window — not yet sustained"}
+    return {
+        "name": name,
+        "status": "warn",
+        "detail": (f"owner's last {_gateway_where()} messages (for {int(age // 60)}m) still come from "
+                   f"{last_room}, but proactive messages keep routing to {current_dm} — the gateway's "
+                   "owner_dm_room may be stuck stale, and no agent/owner Action exists yet to redesignate "
+                   "it; this signal is heuristic, a shared-room message reads the same as a moved DM"),
+    }
 
 
 def _gateway_rows(workspace: "Path | None" = None) -> "list[dict]":
@@ -8723,6 +8920,45 @@ def check_pool_advertisement() -> dict:
                           f"roster is v{rv} ({rooms} binding(s)); repair: {repair}"}
     return {"name": name, "status": "ok",
             "detail": f"advertisement matches roster v{rv} ({rooms} binding(s))"}
+
+
+_NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a running seat takes only when "
+                "reseated, so a seat started before a change still has its old value")
+
+
+def check_pool_worker_identity() -> dict:
+    """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
+    its room tools, progress notes, owner questions and proactive notes are refused, and only its task
+    results say so. Lists each with its reason and the fix."""
+    name = "pool-worker-identity"
+    roster_p = WORKSPACE_DIR / "state" / "roster.json"
+    if not roster_p.exists():
+        return {"name": name, "status": "ok", "detail": "no pool roster"}
+    import connections  # noqa: PLC0415
+    try:
+        rows = json.loads(roster_p.read_text(encoding="utf-8")).get("workers") or {}
+        opted_in = connections.pool_act_as_core_configured()
+        gaps = {w: connections.worker_identity_gap(w, WORKSPACE_DIR, opted_in) for w, row in rows.items()
+                if isinstance(row, dict) and row.get("state") != "retired"}
+    except connections.AmbiguousSetting as e:
+        return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
+    except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
+        return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
+    total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
+    if not gaps:
+        return {"name": name, "status": "ok",
+                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
+                          f"next launch; {_NEXT_LAUNCH}"}
+    listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
+    fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
+    if "no_identity" in gaps.values() and not opted_in:
+        fix += ("; or, for no_identity only, set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and reseat "
+                "(pool_manage.py reseat <worker>)")
+    elif opted_in:
+        fix += "; WORKER_POOL_ACT_AS_CORE is on but never covers a disabled or parked identity or an unreadable record"
+    return {"name": name, "status": "warn",
+            "detail": f"{len(gaps)} pool worker(s) will act as no one in rooms and proactive notes from their next "
+                      f"launch: {listed}; {_NEXT_LAUNCH}; repair: {fix}"}
 
 
 def check_task_queue(threshold_count: int = 3, threshold_age_sec: int = 300,
@@ -10874,8 +11110,8 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason "
-        "— a model pin in ~/.codex/config.toml the installed CLI rejects is one."
+        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason, "
+        "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:
         detail += f" ({unreadable} result file(s) unreadable.)"
@@ -13239,6 +13475,16 @@ def _credential_proxy_wedge_from_quota_state(check: dict) -> None:
     )
 
 
+def _quota_record_from_statusline() -> bool:
+    """quota-state.json was last written by the status line recorder, which needs no proxy."""
+    try:
+        data = json.loads(status_read_path("quota-state.json", WORKSPACE_DIR).read_text())
+    except (OSError, ValueError):
+        return False
+    from quota_availability import from_statusline  # src/ is on sys.path
+    return from_statusline(data, workspace=WORKSPACE_DIR)
+
+
 def check_credential_proxy() -> dict:
     """Credential proxy (port 7846). probe=False: a forwarding proxy has no
     liveness endpoint, so an HTTP probe is forwarded and misread as wedged."""
@@ -13246,7 +13492,10 @@ def check_credential_proxy() -> dict:
     # Liveness, captured before staleness/pin rewrite `status`: a pinned proxy
     # still routes, so its consumers must not read the pin as "down".
     check["live"] = check["status"] == "ok"
-    if check["status"] == "down":
+    if check["status"] == "down" and _quota_record_from_statusline():
+        check["status"] = "ok"
+        check["detail"] = "not running — quota comes from the Claude status line recorder"
+    elif check["status"] == "down":
         check["status"] = "warn"
         check["detail"] = "not running (optional)"
     elif check["status"] == "ok":
@@ -13260,6 +13509,12 @@ def check_credential_proxy() -> dict:
                          else None),
         )
         _credential_proxy_wedge_from_quota_state(check)
+        import claude_signed_in  # src/ is on sys.path
+        if (check["status"] != "ok" and claude_signed_in.direct_routing_on() is True
+                and claude_signed_in.proxy_in_use() is False):
+            # Nothing routes through it, so its code or credential state affects no one.
+            check["status"] = "ok"
+            check["detail"] = f"unused, sessions route direct (info: {check.get('detail', '')})"
     # Pin verdicts resolve on EVERY branch: a healthy replacement or a down
     # service still owes any ORPHAN/MISMATCH/EXPIRED finding to the report.
     _, _pls = _proc_lstarts("credential-proxy")
@@ -13466,6 +13721,7 @@ def run_all_checks() -> list[dict]:
     # NOT carry_proxy_veto: this check's remedy relaunches the CORE, and a pin on
     # the proxy must not veto a different process's remedy.
     checks.append(check_quota_telemetry(proxy_live))
+    checks.append(check_claude_sign_in())
     # ...and WHOSE account those numbers describe. The check above answers
     # "fresh?"; this one answers "ours?" — a fresh file for a foreign account
     # passes every branch above (observed 2026-08-03).
@@ -13539,6 +13795,10 @@ def run_all_checks() -> list[dict]:
     _card_clicks = check_decision_card_clicks()
     if _card_clicks:
         checks.append(_card_clicks)
+
+    _handler = check_task_event_handler()
+    if _handler:
+        checks.append(_handler)
 
     _no_primary = check_connections_primary()
     if _no_primary:
@@ -13877,6 +14137,7 @@ def run_all_checks() -> list[dict]:
     # branches are unit-tested in tests/health-check-gateway-bridge.test.py; this
     # call site is exercised by the running health check, not that unit test.)
     checks += [c for c in (check_gateway_bridge(),) if c is not None]  # pragma: no cover
+    checks += [c for c in (check_owner_dm_routing_stale(),) if c is not None]  # pragma: no cover
     checks += [c for c in (check_sspace_migration(),) if c is not None]  # pragma: no cover
 
     # (External plugin probes moved out with their plugins in #1427 round ④ —
@@ -13972,6 +14233,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_task_queue(threshold_count=queue_count, threshold_age_sec=queue_age_sec))
     checks.append(check_pool_advertisement())
     checks.append(check_pool_suspended())
+    checks.append(check_pool_worker_identity())
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
@@ -14179,6 +14441,8 @@ def emit_task_for_failures(checks: list[dict], state_file: Optional[Path] = None
     # body cannot shadow source/access_tier/priority.
     ts_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     bullet_str = "\n".join(f"- {c['name']}: {c['status']} ({c['detail']})" for c in failures)
+    if any(c["name"].startswith("voice-") for c in failures):
+        bullet_str += "\n" + VOICE_PROVIDER_BOUNDARY
     from local_task_protocol import write_task_file
     task_path = write_task_file(
         tasks_dir, f"task-health-{now_ms}",

@@ -350,9 +350,14 @@ def input_watch_command(workspace, repo, worker_id, socket, seat) -> list:
     name = wi.tmux_session_name(worker_id)
     out = Path(workspace) / "state" / f"core-supervisor.{name}.json"
     tmux = shutil.which("tmux") or "tmux"
+    # The owner's "retry now" to this seat's limit pause restarts this worker, nothing else.
+    retry = shlex.join([sys.executable, str(_HERE / "pool_manage.py"), "--workspace", str(workspace),
+                        "--repo", str(repo), "retry", worker_id])
+    # A sign-in to another account restarts it too, but only while it still waits on the limit.
+    parked = shlex.join([*shlex.split(retry), "--parked-only"])
     watch = shlex.join([sys.executable, str(Path(repo) / "src" / "core-input-watch.py"),
                         f"--socket={socket}", f"--session={name}", f"--out={out}",
-                        f"--seat={seat}"])
+                        f"--seat={seat}", f"--retry-cmd={retry}", f"--account-change-cmd={parked}"])
     alive = f"{shlex.quote(tmux)} -S {shlex.quote(str(socket))} has-session -t {shlex.quote('=' + name)}"
     # The watcher ends with its seat; the next tick starts one for a new session.
     loop = (f"{watch} & w=$!; while {alive} 2>/dev/null && kill -0 $w 2>/dev/null; "
@@ -541,6 +546,14 @@ def _repair_human_cards(workspace, tick) -> None:
             tick["decisions"][w] = ps.CARD_HUMAN
 
 
+def account_move_step(workspace, repo) -> dict:
+    """Sessions on the core's folder move onto the account it is signed in to now (pool_account_move)."""
+    try:
+        return _sibling("pool_account_move").run_pass(workspace, repo)
+    except Exception as e:  # noqa: BLE001 - one step of the sweep: reported, the rest still runs
+        return {"result": "failed", "why": type(e).__name__}
+
+
 def _sweep(a, runner=None) -> int:
     try:
         resumed = resume(a.workspace, a.repo) if a.resume else None
@@ -584,6 +597,7 @@ def _sweep(a, runner=None) -> int:
         acted["cards_closed"] = wc.resolve_cleared(
             a.workspace, clear, wedges=now_asks, observations=tick["observations"], recovered=recovered,
             runner=runner)
+        acted["account_move"] = account_move_step(a.workspace, a.repo)
     if tick.get("sentinels_deferred"):
         acted["sentinels_deferred"] = tick["sentinels_deferred"]
     print(json.dumps({"decisions": tick["decisions"], "auth_expired": tick["auth_expired"],

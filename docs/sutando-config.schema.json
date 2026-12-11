@@ -19,6 +19,11 @@
           ],
           "default": "claude"
         },
+        "codex_app_server": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run a Codex core and Codex pool workers as a seat on `codex app-server` instead of the Codex TUI (docs/codex-core.md); on unless set false. A desktop install keeps the choice as `codexAppServer` in its runtime.json, which wins over this key; a non-empty SUTANDO_CODEX_APP_SERVER overrides both for one launch. Set with `bash scripts/sutando-config.sh codex-app-server-select on|off`."
+        },
         "expected_branch": {
           "type": "string",
           "minLength": 1,
@@ -277,6 +282,27 @@
     "stand": {
       "type": "string",
       "description": "This instance's `Stand:` commit-trailer value (e.g. \"Echo Act IV Mini\"). Per-clone identity, so it belongs in sutando.config.local.json rather than the tracked default config. Read by scripts/sutando-config.sh stand to tell co-located Sutando instances apart, since both commit under the owner's GH-mapped email so --author cannot separate them."
+    },
+    "egress": {
+      "type": "object",
+      "description": "Outgoing-result policy for non-owner deliveries. Read by src/policy/egress/public_digest.py.",
+      "additionalProperties": false,
+      "properties": {
+        "verified_digest_sources": {
+          "type": "array",
+          "default": [],
+          "description": "GitHub check runs whose own output can prove a 64-hex digest public. The config-file tier of SUTANDO_VERIFIED_DIGEST_SOURCES (src/policy/egress/public_digest.manifest.json); an env value or a set manifest value takes precedence. A held Team result is re-scanned with a digest masked only when the result cites a check-run URL in one of these repositories, the repository reads as public without credentials, that run has this name, was created by GitHub Actions, its output states the digest as `Assessment digest: <digest>` in backticks, and its workflow run ran in that repository on its default branch (not from a fork). Empty (the default) or any malformed entry clears nothing.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["repo", "check_name"],
+            "properties": {
+              "repo": {"type": "string", "description": "owner/name"},
+              "check_name": {"type": "string"}
+            }
+          }
+        }
+      }
     },
     "env": {
       "type": "object",

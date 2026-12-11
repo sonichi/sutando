@@ -972,7 +972,8 @@ class _Deleted(unittest.TestCase):
 
     def _answer(self, status, body):
         def opener(req, timeout=0):
-            self.claims.append(req.full_url)
+            if req.full_url.endswith("/connect/reenroll"):
+                self.claims.append(req.full_url)
             raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(body))
         real = gw.urllib.request.urlopen
         gw.urllib.request.urlopen = opener
@@ -1410,6 +1411,260 @@ class _Deleted(unittest.TestCase):
         self.addCleanup(gw._AUTH_HEADERS.__setitem__, "Authorization", f"Bearer {self._saved['TOKEN']}")
         self.assertEqual(gw._bearer_check(), "accepted")
         self.assertEqual(sent, [f"Bearer {self.SECRET}"])
+
+class _ReplacedKey(unittest.TestCase):
+    """A 401 for a key the server replaced (a newer one issued, or the sign-in that issued it
+    revoked) is not a lost registration: no relink claim, and the owner is told to sign in again."""
+
+    def setUp(self):
+        names = ("URL", "TOKEN", "TOKEN_FILE", "REENROLL_ENABLED", "AUTH_RECHECK_INTERVAL",
+                 "REENROLL_PROBE_EVERY", "GATEWAY_STATUS_FILE", "_log", "_heartbeat_singleton",
+                 "_auth_probe", "_reload_rotated_token", "SEAT_FATAL_BACKOFF_S")
+        if not hasattr(self, "_saved"):  # a test that calls setUp again must not save its own patches
+            self._saved = {n: getattr(gw, n) for n in names}
+            self._env = gw.os.environ.get("AGENT_MXID")
+        gw.os.environ["AGENT_MXID"] = "@probe.agent:ag2.space"
+        self.dir = Path(tempfile.mkdtemp())
+        gw.URL = "https://chat.example/relay"
+        gw.TOKEN = "ab" * 24
+        gw.TOKEN_FILE = str(self.dir / ".env")
+        gw.REENROLL_ENABLED = True
+        gw.AUTH_RECHECK_INTERVAL = 0
+        gw.REENROLL_PROBE_EVERY = 1
+        gw.SEAT_FATAL_BACKOFF_S = 0
+        gw.GATEWAY_STATUS_FILE = self.dir / "gateway-status.json"
+        self.logs = []
+        gw._log = lambda m: self.logs.append(str(m))
+        gw._heartbeat_singleton = lambda: True
+        gw._auth_probe = lambda: False
+        self.calls = []
+        self.blocks = []
+        rotations = iter([False, False, False, True])
+
+        def reload():
+            if gw.GATEWAY_STATUS_FILE.exists():
+                self.blocks.append(json.loads(gw.GATEWAY_STATUS_FILE.read_text()).get("reenroll"))
+            return next(rotations)
+        gw._reload_rotated_token = reload
+        _reset()
+
+    def tearDown(self):
+        for n, v in self._saved.items():
+            setattr(gw, n, v)
+        if self._env is None:
+            gw.os.environ.pop("AGENT_MXID", None)
+        else:
+            gw.os.environ["AGENT_MXID"] = self._env
+        _reset()
+
+    def _serve(self, mint):
+        """The mint answers `mint` (an exception or a body, or a callable making one per call); a
+        relink claim parks a code."""
+        def opener(req, timeout=0):
+            self.calls.append(req.full_url)
+            if req.full_url.endswith(gw.AGENT_ACCESS_MINT_PATH):
+                answer = mint() if callable(mint) else mint
+                if isinstance(answer, Exception):
+                    raise answer
+                resp = io.BytesIO(json.dumps(answer).encode())
+            else:
+                resp = io.BytesIO(json.dumps({"pending": True, "approval_code": "c0de1234"}).encode())
+            resp.status = 202
+            resp.__enter__ = lambda *a: resp
+            resp.__exit__ = lambda *a: False
+            return resp
+        real = gw.urllib.request.urlopen
+        gw.urllib.request.urlopen = opener
+        self.addCleanup(setattr, gw.urllib.request, "urlopen", real)
+
+    def _refused(self, code):
+        return urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(json.dumps({"code": code}).encode()))
+
+    def _claims(self):
+        return [u for u in self.calls if u.endswith("/connect/reenroll")]
+
+    def _mints(self):
+        return [u for u in self.calls if u.endswith(gw.AGENT_ACCESS_MINT_PATH)]
+
+    def _assert_no_relink(self, credential):
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [], "claimed a relink for a key the server replaced")
+        self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+        self.assertTrue([m for m in self.logs if "Access token card" in m
+                         and f"save it in {gw.TOKEN_FILE}" in m and "without a restart" in m], self.logs)
+        waiting = [b for b in self.blocks if b]
+        self.assertTrue(waiting, "no reenroll block published while waiting")
+        self.assertEqual({k: waiting[-1].get(k) for k in ("pending", "credential")},
+                         {"pending": False, "credential": credential})
+        self.assertNotIn("approval_code", waiting[-1])
+
+    def test_a_rotated_key_asks_for_a_new_sign_in_not_a_relink(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self._assert_no_relink("replaced")
+
+    def test_a_revoked_key_asks_for_a_new_sign_in_not_a_relink(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_REVOKED"))
+        self._assert_no_relink("revoked")
+
+    def test_an_unknown_key_still_claims_a_relink(self):
+        self._serve(self._refused("AGENT_CREDENTIAL_UNKNOWN"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._claims()), 1)
+        self.assertEqual(gw._reenroll_state.get("credential"), None)
+
+    def test_an_unreachable_mint_still_claims_a_relink(self):
+        for mint in (OSError("down"), urllib.error.HTTPError("u", 502, "x", {}, io.BytesIO(b"")),
+                     urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(
+                         b'{"code":"AGENT_CREDENTIAL_STALE"}'))):
+            self.calls.clear()
+            _reset()
+            self.setUp()
+            self._serve(mint)
+            self.assertTrue(gw._recover_auth(401))
+            self.assertEqual(len(self._claims()), 1, mint)
+
+    def test_a_new_episode_asks_the_server_again(self):
+        gw._reload_rotated_token = iter([False, True, False, True]).__next__
+        self._serve(lambda: self._refused("AGENT_CREDENTIAL_STALE"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(gw._reenroll_state.get("credential"), None, "a rotation ends the episode")
+        self.assertEqual(len(self._mints()), 1)
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._mints()), 2, "the second 401 did not ask the server again")
+        self.assertEqual(self._claims(), [])
+
+    def test_a_rate_limited_check_asks_again_before_any_claim(self):
+        answers = iter([urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")),
+                        urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")),
+                        self._refused("AGENT_CREDENTIAL_STALE")])
+        gw._reload_rotated_token = iter([False, False, False, False, True]).__next__
+        self._serve(answers.__next__)
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._mints()), 3)
+        self.assertEqual(self._claims(), [], "a 429 from the mint started a relink claim")
+        self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+        self.assertEqual(len([m for m in self.logs if "rate-limited" in m]), 1, self.logs)
+
+    def test_a_rate_limited_check_resumes_when_the_gateway_accepts_the_key(self):
+        gw._reload_rotated_token = lambda: False
+        gw._auth_probe = lambda: True
+        cycles = []
+
+        def heartbeat():
+            cycles.append(1)
+            if len(cycles) > 3:
+                raise AssertionError("kept waiting on a throttled key check after the gateway accepted the key")
+            return True
+        gw._heartbeat_singleton = heartbeat
+        self._serve(lambda: urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._mints()), 1, "asked the throttled mint again after the gateway accepted the key")
+        self.assertTrue([m for m in self.logs if "accepted again" in m], self.logs)
+
+    def test_a_rate_limited_check_resumes_on_a_rotated_token(self):
+        gw._reload_rotated_token = iter([False, False, True]).__next__
+        self._serve(lambda: urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._mints()), 2)
+        self.assertTrue([m for m in self.logs if "rotated token detected" in m], self.logs)
+
+    def test_a_lost_singleton_stops_a_rate_limited_check(self):
+        gw._heartbeat_singleton = lambda: False
+        self._serve(lambda: urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")))
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        self.assertEqual(self._claims(), [])
+
+    def test_a_rate_limited_check_then_unknown_claims_once(self):
+        answers = iter([urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")),
+                        self._refused("AGENT_CREDENTIAL_UNKNOWN")])
+        self._serve(answers.__next__)
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._mints()), 2)
+        self.assertEqual(len(self._claims()), 1)
+
+    def test_the_refused_answer_is_closed(self):
+        refused = self._refused("AGENT_CREDENTIAL_STALE")
+        closed = []
+        refused.close = lambda: closed.append(1)
+        self._serve(refused)
+        self.assertEqual(gw._credential_verdict(), "replaced")
+        self.assertEqual(closed, [1])
+
+    def test_an_unreadable_401_still_claims_a_relink(self):
+        for body in (b"not json", b"[]", b'{"code": 7}'):
+            self.calls.clear()
+            _reset()
+            self.setUp()
+            self._serve(urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(body)))
+            self.assertTrue(gw._recover_auth(401))
+            self.assertEqual(len(self._claims()), 1, body)
+
+    def test_a_key_accepted_again_resumes_without_a_new_one(self):
+        gw._reload_rotated_token = lambda: False
+        gw._auth_probe = lambda: True
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertTrue([m for m in self.logs if "accepted again" in m], self.logs)
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(gw._reenroll_state.get("credential"), None)
+
+    def test_nowhere_for_a_new_key_keeps_the_fatal_exit(self):
+        gw.TOKEN_FILE = ""
+        gw.REENROLL_ENABLED = False
+        self._serve(self._refused("AGENT_CREDENTIAL_REVOKED"))
+        self.assertFalse(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertTrue([m for m in self.logs if "Access token card" in m
+                         and "REMOTE_TASK_TOKEN, then restart the bridge" in m], self.logs)
+
+    def test_no_token_file_with_reenroll_on_exits_for_a_restart(self):
+        gw.TOKEN_FILE = ""
+        gw.REENROLL_ENABLED = True
+        gw._reload_rotated_token = lambda: False
+        cycles = []
+
+        def heartbeat():
+            cycles.append(1)
+            if len(cycles) > 3:
+                raise AssertionError("kept waiting for a key that can only arrive through a restart")
+            return True
+        gw._heartbeat_singleton = heartbeat
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        self.assertFalse(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        status = json.loads(gw.GATEWAY_STATUS_FILE.read_text())
+        block = status.get("reenroll")
+        self.assertEqual({k: block.get(k) for k in ("pending", "credential")},
+                         {"pending": False, "credential": "replaced"})
+        # The poll loop's exit re-emits this text rather than a bare "auth rejected".
+        self.assertIn("Access token card", status.get("error") or "")
+        self.assertEqual(gw._reenroll_state["credential"]["error"], status.get("error"))
+        self.assertTrue([m for m in self.logs if "Access token card" in m
+                         and "REMOTE_TASK_TOKEN, then restart the bridge" in m], self.logs)
+
+    def test_no_token_file_waits_before_it_exits(self):
+        gw.TOKEN_FILE = ""
+        gw.SEAT_FATAL_BACKOFF_S = 60
+        gw._reload_rotated_token = lambda: False
+        slept = []
+        real_sleep = gw.time.sleep
+        gw.time.sleep = slept.append
+        self.addCleanup(setattr, gw.time, "sleep", real_sleep)
+        self._serve(self._refused("AGENT_CREDENTIAL_REVOKED"))
+        self.assertFalse(gw._recover_auth(401))
+        self.assertEqual(slept, [60], "an exit with no backoff hot-loops under a respawning supervisor")
+        self.assertEqual(len(self._mints()), 1)
+
+    def test_a_lost_singleton_stops_the_wait(self):
+        gw._heartbeat_singleton = lambda: False
+        self._serve(self._refused("AGENT_CREDENTIAL_STALE"))
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        self.assertEqual(self._claims(), [])
+
 
 if __name__ == "__main__":
     import urllib.request  # noqa: F401 — used via gw.urllib in fixtures

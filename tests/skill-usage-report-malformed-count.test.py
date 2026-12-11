@@ -91,7 +91,7 @@ class Urlopen:
 
 
 urlopen = Urlopen()
-mod.urllib.request.urlopen = urlopen
+mod._open = urlopen
 
 
 def run_case(records=None, *, mxid=True, vault=True, mode="ok", pre_pending=None,

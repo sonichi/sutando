@@ -10,8 +10,9 @@
 # Guards:
 #   - the tag MUST equal the packaged __version__ (fail loudly on mismatch);
 #   - the version MUST NOT already exist on PyPI (no silent re-upload);
-#   - the package test suites + src-drift guard run before any upload, and on
-#     every PR in ci.yml (sparrow-publish-gate job), on the same Python.
+#   - the package test suites + src-drift guard run before any upload, and in
+#     ci.yml (sparrow-publish-gate job) on every main push and every PR that
+#     reaches the package, on the same Python.
 #
 # One-time PyPI setup (owner): project ag2-sparrow → Publishing → add GitHub
 # Trusted Publisher (owner: sonichi, repo: sutando, workflow:
@@ -77,6 +78,14 @@ jobs:
           if python3 -c "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('https://pypi.org/pypi/ag2-sparrow/json')); sys.exit(0 if '$VER' in d['releases'] else 1)"; then
             echo "::error::version $VER already on PyPI — bump __version__"; exit 1
           fi
+      # The package's declared runtime deps, read from pyproject so they cannot drift; installing
+      # the package itself would put its console scripts on PATH, which the suites assume absent.
+      - name: Install ag2-sparrow runtime deps
+        run: |
+          set -e
+          python3 -c "import tomllib; print('\n'.join(tomllib.load(open('packages/ag2-sparrow/pyproject.toml', 'rb'))['project']['dependencies']))" > "$RUNNER_TEMP/sparrow-deps.txt"
+          cat "$RUNNER_TEMP/sparrow-deps.txt"
+          python3 -m pip install -r "$RUNNER_TEMP/sparrow-deps.txt"
       - name: Test before publish (package suites + src-drift guard)
         run: bash packages/ag2-sparrow/tools/publish_gate.sh
       - name: Build sdist + wheel

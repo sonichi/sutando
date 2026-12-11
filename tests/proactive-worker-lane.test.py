@@ -169,6 +169,85 @@ class TheGatewayHost(unittest.TestCase):
             self.assertFalse(gate(self.file(PLAIN)))
             self.assertFalse(gate(self.file("proactive-4.to-ag2space.txt", "[channel: !r:alpha-fixture.net]\n")))
 
+    def test_a_decision_card_is_its_askers_lane_alone(self):
+        rgb = self.rgb
+        workers_card = mock.Mock(subject={"by_worker": W})
+        cores_card = mock.Mock(subject={"ask_id": "a"})
+        others_card = mock.Mock(subject={"by_worker": "other1"})
+        cases = [("", True, {workers_card: False, cores_card: True, others_card: False}),
+                 ("", False, {workers_card: False, cores_card: False, others_card: False}),
+                 (W, False, {workers_card: True, cores_card: False, others_card: False})]
+        import connections as C
+        inst = C.worker_instance_for("alpha.example", W)
+        C.record_path(self.tmp).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": [
+            dict(server="alpha.example", gateway_url="https://x", added_by="owner", added_at="2026-11-01T00:00:00Z",
+                 verified=True, server_source="identity", primary=False, instance=inst,
+                 token_ref=C.token_ref_for(inst), worker=W, agent_mxid="@worker:alpha.example")]}))
+        saved = (rgb._LANE_WORKER, rgb.GATEWAY_INSTANCE)
+        self.addCleanup(lambda: (setattr(rgb, "_LANE_WORKER", saved[0]), setattr(rgb, "GATEWAY_INSTANCE", saved[1])))
+        rgb.GATEWAY_INSTANCE = inst
+        for lane, primary, want in cases:
+            rgb._LANE_WORKER = lane
+            with mock.patch.object(rgb, "owns_unaddressed", return_value=primary):
+                for card, mine in want.items():
+                    with self.subTest(lane=lane, primary=primary, subject=card.subject):
+                        self.assertIs(rgb.CARD_CLAIM(card), mine)
+
+    def test_a_workers_card_no_lane_can_reach_is_logged_undeliverable_once(self):
+        import connections as C
+        rgb = self.rgb
+        base = dict(gateway_url="https://x", added_by="owner", added_at="2026-11-01T00:00:00Z", verified=True,
+                    server_source="identity", primary=False)
+        rows = [dict(base, server="gamma.example", instance="gamma", token_ref=C.token_ref_for("gamma"),
+                     primary=True, agent_mxid="@core:gamma.example")]
+        lanes = {}
+        for server in ("alpha.example", "beta.example"):
+            lanes[server] = inst = C.worker_instance_for(server, W)
+            rows.append(dict(base, server=server, instance=inst, token_ref=C.token_ref_for(inst), worker=W,
+                             agent_mxid="@worker:" + server))
+        C.record_path(self.tmp).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": rows}))
+        lines = []
+        saved = (rgb._LANE_WORKER, rgb.GATEWAY_INSTANCE)
+        self.addCleanup(lambda: (setattr(rgb, "_LANE_WORKER", saved[0]), setattr(rgb, "GATEWAY_INSTANCE", saved[1])))
+        rgb._LANE_WORKER, rgb._log = W, lines.append
+        to_beta = mock.Mock(subject={"by_worker": W}, room="!dm:beta.example", id="c1")
+        stranded = mock.Mock(subject={"by_worker": W}, room="!dm:gamma.example", id="c2")
+        with mock.patch.object(rgb, "owns_unaddressed", return_value=False):
+            claims = {}
+            for server, inst in lanes.items():
+                rgb.GATEWAY_INSTANCE = inst
+                claims[server] = (rgb.CARD_CLAIM(to_beta), rgb.CARD_CLAIM(stranded), rgb.CARD_CLAIM(stranded))
+        self.assertEqual(claims, {"alpha.example": (False, False, False), "beta.example": (True, False, False)})
+        told = [line for line in lines if "c2" in line]
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("undeliverable", told[0])
+
+    def test_the_only_active_lane_does_not_claim_a_card_for_its_disabled_siblings_server(self):
+        import connections as C
+        rgb = self.rgb
+        base = dict(gateway_url="https://x", added_by="owner", added_at="2026-11-01T00:00:00Z", verified=True,
+                    server_source="identity", primary=False)
+        rows = [dict(base, server="alpha.example", instance="alpha", token_ref=C.token_ref_for("alpha"),
+                     primary=True, agent_mxid="@core:alpha.example")]
+        lanes = {}
+        for server in ("alpha.example", "beta.example"):
+            lanes[server] = inst = C.worker_instance_for(server, W)
+            rows.append(dict(base, server=server, instance=inst, token_ref=C.token_ref_for(inst), worker=W,
+                             agent_mxid="@worker:" + server, disabled=server.startswith("beta")))
+        C.record_path(self.tmp).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": rows}))
+        lines = []
+        saved = (rgb._LANE_WORKER, rgb.GATEWAY_INSTANCE, rgb._log)
+        self.addCleanup(lambda: (setattr(rgb, "_LANE_WORKER", saved[0]), setattr(rgb, "GATEWAY_INSTANCE", saved[1]),
+                                 setattr(rgb, "_log", saved[2])))
+        rgb._LANE_WORKER, rgb._log, rgb.GATEWAY_INSTANCE = W, lines.append, lanes["alpha.example"]
+        to_beta = mock.Mock(subject={"by_worker": W}, room="!dm:beta.example", id="c3")
+        to_alpha = mock.Mock(subject={"by_worker": W}, room="!dm:alpha.example", id="c4")
+        with mock.patch.object(rgb, "owns_unaddressed", return_value=False):
+            self.assertEqual((rgb.CARD_CLAIM(to_beta), rgb.CARD_CLAIM(to_alpha)), (False, True))
+        told = [line for line in lines if "c3" in line]
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("undeliverable", told[0])
+
     def test_the_drain_hands_an_owner_directed_file_to_the_lane_that_names_it_its_own(self):
         rgb = self.rgb
         rgb.OWNS_UNADDRESSED = lambda: False
@@ -186,7 +265,8 @@ class TheGatewayHost(unittest.TestCase):
 
 class ThePublisher(unittest.TestCase):
     """`result_publish.py` stamps exactly the files of a worker that acts as its own agent: one with an
-    enabled identity row (`connections.worker_enabled_identity`). Every other session keeps the name."""
+    enabled identity row (`connections.worker_enabled_identity`). A worker with none is refused unless the
+    pool's opt-in covers it; the core's session keeps the name."""
 
     def setUp(self):
         import connections as C
@@ -231,25 +311,56 @@ class ThePublisher(unittest.TestCase):
         rc, names, _ = self.publish("proactive-12.to-ag2space.txt", W)
         self.assertEqual((rc, names[-1]), (0, f"proactive-12.by-{W}.to-ag2space.txt"))
 
-    def test_a_worker_with_no_identity_of_its_own_publishes_unstamped_and_a_core_lane_claims_it(self):
-        self.record(own=False)
-        rc, names, err = self.publish("proactive-31.txt", W)
-        self.assertEqual((rc, names, err), (0, ["proactive-31.txt"], ""))
-        self.assertTrue(pr.lane_claims_proactive("proactive-31.txt"), "a core lane sends it, as before")
-        self.assertFalse(pr.lane_claims_proactive("proactive-31.txt", W))
+    def refused(self, name, reason):
+        rc, names, err = self.publish(name, W)
+        self.assertEqual((rc, [n for n in names if n.startswith(name[:-len(".txt")])]), (2, []),
+                         "nothing is published, so no core lane sends it")
+        self.assertIn(f"result_publish: refused, {reason}: worker {W}", err)
+        self.assertIn("rather than as the core; nothing was published", err)
 
-    def test_a_worker_whose_identity_is_disabled_or_parked_publishes_unstamped(self):
+    def test_a_worker_with_no_identity_of_its_own_is_refused_never_sent_by_a_core_lane(self):
+        self.record(own=False)
+        self.refused("proactive-31.txt", "no_identity")
+
+    def test_a_worker_whose_identity_is_disabled_or_parked_is_refused(self):
         for extra in ({"disabled": True}, {"parked": True}):
             with self.subTest(**extra):
                 self.record(own=True, **extra)
-                rc, names, _ = self.publish(f"proactive-4{len(extra)}{'d' if 'disabled' in extra else 'p'}.txt", W)
-                self.assertEqual(rc, 0)
-                self.assertIsNone(pr.proactive_worker(names[-1]), names)
+                self.refused("proactive-41.txt", "disabled")
 
-    def test_an_unreadable_record_stamps_nothing(self):
+    def test_an_unreadable_or_missing_record_is_refused(self):
         self.C.record_path(self.ws).write_text("{not json")
-        rc, names, _ = self.publish("proactive-51.txt", W)
-        self.assertEqual((rc, names[-1]), (0, "proactive-51.txt"))
+        self.refused("proactive-51.txt", "record_unreadable")
+        self.C.record_path(self.ws).unlink()
+        self.refused("proactive-52.txt", "record_missing")
+
+    def test_the_packages_copy_refuses_the_same_way_and_a_copy_without_connections_knows_no_refusal(self):
+        spec = importlib.util.spec_from_file_location(
+            "vendored_result_publish", ROOT / "packages" / "ag2-sparrow" / "ag2_sparrow" / "result_publish.py")
+        vendored = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vendored)
+        self.record(own=False)
+        err = io.StringIO()
+        with mock.patch.dict("os.environ", {"SUTANDO_WORKER_ID": W}), redirect_stderr(err), \
+                mock.patch.object(sys, "stdin", io.StringIO("[no-send] note\n")):
+            rc = vendored.main(["result_publish.py", str(self.tmp / "results" / "proactive-71.txt")])
+        self.assertEqual(rc, 2)
+        self.assertIn("result_publish: refused, no_identity", err.getvalue())
+        for module in (result_publish, vendored):
+            with mock.patch.dict(sys.modules, {"connections": None}):
+                self.assertEqual(module._identity_refusals(), ())
+
+    def test_the_pools_opt_in_covers_only_a_worker_with_no_identity_row_at_all(self):
+        on = {"SUTANDO_WORKER_ACT_AS_CORE": "1"}
+        self.record(own=False)
+        with mock.patch.dict("os.environ", on):
+            rc, names, err = self.publish("proactive-61.txt", W)
+        self.assertEqual((rc, names, err), (0, ["proactive-61.txt"], ""))
+        self.assertTrue(pr.lane_claims_proactive("proactive-61.txt"), "a core lane sends it, as before")
+        self.assertFalse(pr.lane_claims_proactive("proactive-61.txt", W))
+        self.record(own=True, disabled=True)
+        with mock.patch.dict("os.environ", on):
+            self.refused("proactive-62.txt", "disabled")
 
     def test_the_cores_session_a_task_result_and_a_copy_without_connections_keep_their_names(self):
         rc, names, err = self.publish("proactive-21.txt", "")

@@ -21,8 +21,9 @@ classifiers = [
   "Operating System :: MacOS",
   "Intended Audience :: Developers",
 ]
-# Zero third-party runtime deps — the client is stdlib-only (urllib/json/...).
-dependencies = []
+# One third-party runtime dep: `cryptography`, for a card's sealed input (card_seal: ECDH P-256, HKDF,
+# AES-GCM), which the stdlib has no primitives for. Everything else is stdlib-only (urllib/json/...).
+dependencies = ["cryptography>=42"]
 
 [project.urls]
 Homepage = "https://ag2.space"
@@ -35,6 +36,9 @@ hatch = []
 # OpenClaw adapter (ag2_sparrow/adapters/openclaw): stdlib-only, so the extra
 # only names the feature; `ag2-sparrow-openclaw install` sets it up.
 openclaw = []
+# Antigravity CLI adapter (ag2_sparrow/adapters/antigravity): stdlib-only, so the extra
+# only names the feature; `ag2-sparrow-antigravity-local install` sets it up.
+antigravity = []
 
 [project.scripts]
 ag2-sparrow = "ag2_sparrow.remote_gateway_bridge:run"
@@ -46,6 +50,7 @@ ag2-sparrow-hatch = "ag2_sparrow.adapters.hatch.cli:main"
 ag2-sparrow-claude-local = "ag2_sparrow.adapters.claude_code.cli:main"
 ag2-sparrow-codex-local = "ag2_sparrow.adapters.codex.connect_cli:main"
 ag2-sparrow-openclaw = "ag2_sparrow.adapters.openclaw.cli:main"
+ag2-sparrow-antigravity-local = "ag2_sparrow.adapters.antigravity.cli:main"
 ag2-sparrow-mcp = "ag2_sparrow.mcp_auth:main"
 
 # Discovered, not listed: a hand-written list silently drops a new subpackage.
@@ -55,14 +60,14 @@ include = ["ag2_sparrow*"]
 
 # Non-Python files the Hatch adapter installs; they must ship in the wheel.
 [tool.setuptools.package-data]
-# the guarded pane-key send and its bounded wait, vendored from src/
-"ag2_sparrow" = ["*.sh"]
+# the guarded pane-key send and its bounded wait, and the digest allowlist's config declaration, vendored from src/
+"ag2_sparrow" = ["*.sh", "public_digest.manifest.json"]
 "ag2_sparrow.adapters.hatch" = ["*.sh", "*.json"]
 "ag2_sparrow.adapters.claude_routine" = ["*.md"]
 "ag2_sparrow.adapters.claude_cloud_session" = ["*.md"]
 # the ag2space-inbox plugin claude-local loads by default (its harness tests stay in the repo)
 "ag2_sparrow.adapters.claude_code" = ["ag2space-inbox/.claude-plugin/plugin.json", "ag2space-inbox/hooks/*.json",
-                                      "ag2space-inbox/hooks/*.ts"]
+                                      "ag2space-inbox/hooks/*.ts", "ag2space-inbox/types/*.d.ts"]
 
 [tool.setuptools.dynamic]
 version = { attr = "ag2_sparrow.__version__" }

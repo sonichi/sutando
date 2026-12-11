@@ -1,0 +1,29 @@
+{
+  "client": "sutando-gateway-client",
+  "protocol_version": 1,
+  "provider": "remote-gateway",
+  "tier": "owner",
+  "inflight": 0,
+  "capabilities": [
+    "task-ack",
+    "heartbeat",
+    "worker_health.v1",
+    "quota_status.v1"
+  ],
+  "health": {
+    "alive": true,
+    "motion": "idle",
+    "condition": "healthy",
+    "reason": null,
+    "since": null,
+    "quota": {
+      "v": 1,
+      "seven_day": {"used_pct": 48.0, "resets_at": 1796547600},
+      "limit_state": "allowed",
+      "last_checked": 1796462400,
+      "weekly_scoped": [
+        {"model": "Fable", "used_pct": 41.0, "resets_at": 1796547600}
+      ]
+    }
+  }
+}

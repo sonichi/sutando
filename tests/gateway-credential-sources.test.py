@@ -626,6 +626,28 @@ class DiscoveryCases:
         self.assertEqual(self.o.first_env({"REMOTE_TASK_TOKEN": "''", "AG2_REMOTE_TOKEN": "x"}, self.o.TOKEN_KEYS),
                          ("", "REMOTE_TASK_TOKEN"), "a set but quoted-empty env value still wins, as it always has")
 
+    def test_what_the_desktop_stdio_proxy_reads_from_a_token_file(self):
+        self.assertEqual(self.o.plain_token_key("export REMOTE_TASK_TOKEN=x\nAG2_REMOTE_TOKEN='y'\n"), "AG2_REMOTE_TOKEN",
+                         "the proxy reads no `export ` line")
+        self.assertEqual(self.o.plain_token_key("REMOTE_TASK_TOKEN=''\n"), "", "an empty value is none")
+        text = "REMOTE_TASK_TOKEN='https://r.example/relay|s3'\n"
+        self.assertEqual(self.o.plain_token(text), ("REMOTE_TASK_TOKEN", "https://r.example/relay", "s3"))
+        self.assertEqual(self.o.plain_token(text + "REMOTE_TASK_URL=https://o.example/r/\n")[1], "https://o.example/r",
+                         "a plain .env's URL line wins, as the proxy's primary lane reads it")
+        self.assertEqual(self.o.plain_token("https://r.example|raw\n"), ("", "", ""))
+        self.assertEqual(self.o.raw_token_line("\n  https://r.example/relay/|s3  \n"), ("https://r.example/relay", "s3"))
+        self.assertEqual(self.o.raw_token_line("bare\n"), ("", "bare"))
+        for none in ("", "\n \n", "REMOTE_TASK_TOKEN=a|b\n"):
+            self.assertEqual(self.o.raw_token_line(none), ("", ""), none)
+        with tempfile.TemporaryDirectory() as td:
+            env = os.path.join(td, ".env")
+            Path(td, "token").write_text("x")
+            self.assertEqual(self.o.seat_token_path(env, "REMOTE_TASK_TOKEN_FILE=token\n"),
+                             os.path.realpath(os.path.join(td, "token")), "a relative pointer is the .env's sibling")
+            self.assertEqual(self.o.seat_token_path(env, "AGENT_MXID=@a:s\n"), "")
+            self.assertEqual(self.o.seat_token_path(env, "REMOTE_TASK_TOKEN_FILE=token\nREMOTE_TASK_TOKEN=a|b\n"), "",
+                             "a file that assigns a token itself is no seat .env")
+
     def test_a_file_value_is_unquoted_once(self):
         padded = 'REMOTE_TASK_TOKEN="  pad-tok-1  "\nREMOTE_TASK_URL="  https://p.example/r  "\n'
         vals = self.o.parse_env_text(padded)
@@ -776,6 +798,17 @@ class DiscoveryCases:
             self.assertEqual((chan / "token").read_text(), f"{GW}|rotated-IIII9999\n")
         self.assertRegex(self.o.mint_gateway_instance(), r"^[0-9a-f]{32}$")
         self.assertNotEqual(self.o.mint_gateway_instance(), self.o.mint_gateway_instance())
+
+    def test_the_relay_token_writer_replaces_only_the_token_lines(self):
+        old = ("# keep\nAGENT_MXID=@a:example.org\nREMOTE_TASK_TOKEN=old\nexport AG2_REMOTE_TOKEN=older\n"
+               "REMOTE_TASK_URL=https://x\nbare-token-line\nOTHER=1\n")
+        self.assertEqual(self.o.relay_env_with_token(old, GW, "new-bearer-JJJJ0000"),
+                         f"# keep\nAGENT_MXID=@a:example.org\nOTHER=1\nREMOTE_TASK_TOKEN={GW}|new-bearer-JJJJ0000\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "relay.env"
+            self.o.write_relay_token(str(path), "", relay_url=GW, bearer="new-bearer-JJJJ0000")
+            self.assertEqual(path.read_text(), f"REMOTE_TASK_TOKEN={GW}|new-bearer-JJJJ0000\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_a_seat_bridge_environment_exports_the_seat_and_clears_what_it_inherits(self):
         values = {"AGENT_MXID": "@a:example.org", "GATEWAY_INSTANCE": "a" * 32,
@@ -1621,7 +1654,14 @@ IO_ALLOWED = {("remote_gateway_bridge.py", "_read_env_file"), ("remote_gateway_b
               ("remote_gateway_bridge.py", "_read_token_file_text"),
               ("remote_gateway_bridge.py", "_vault_lookup"), ("service_manager.py", "systemd_user_available"),
               ("gateway_credential_io.py", "read_file"), ("gateway_credential_io.py", "vault_lookup"),
-              ("gateway_credential_io.py", "_vault"), ("gateway_credential_io.py", "_vault_once")}
+              ("gateway_credential_io.py", "_vault"), ("gateway_credential_io.py", "_vault_once"),
+              # Antigravity's own Gemini API key, which the owner saved for that agent in the app (its
+              # Keychain item, never a gateway credential): read here and sent only in ACP authenticate.
+              ("adapters/antigravity/gemini_key.py", "_read_item"),
+              # The same item asked for by its attributes only (no key printed; key_marker keeps a version/dates), and
+              # deleted on "Stop using the key".
+              ("adapters/antigravity/gemini_key.py", "key_saved"), ("adapters/antigravity/gemini_key.py", "key_marker"),
+              ("adapters/antigravity/gemini_key.py", "clear_key")}
 # A command whose output is a credential store: the Keychain. The systemd user manager's environment
 # is SYSTEMD_PROBE's closed-world rule below, which evaluates no constant.
 STORE_READS = ("security", "find-generic-password")
@@ -2866,9 +2906,14 @@ class Guard(unittest.TestCase):
         tree2 = ast.parse((PKG / "ag2_sparrow" / "adapters" / "hatch" / "keepalive.py").read_text(encoding="utf-8"))
         calls = [n for t in (tree, tree2) for n in ast.walk(t) if isinstance(n, ast.Call) and _callee(n) == "_systemctl"]
         names = {e.value for n in calls for e in n.args[0].elts if e.value.endswith(".service")}
-        self.assertEqual(names, {"ag2-sparrow.service"})
-        self.assertGreaterEqual(len(calls), 10)
+        self.assertEqual(names, set(), "the unit goes in unit=, which the helper checks against UNIT_RE")
+        units = [ast.unparse(k.value) for n in calls for k in n.keywords if k.arg == "unit"]
+        self.assertEqual(set(units), {"service_name()", "_cli.service_name()"})
+        self.assertGreaterEqual(len(units), 10)
         self.assertIn("SERVICE_NAME = 'ag2-sparrow.service'", ast.unparse(tree))
+        # The per-install unit is SERVICE_NAME, a named install's carrying its instance.
+        self.assertIn("return SERVICE_NAME.replace('.service', f'{gateway_instance.suffix(instance())}.service')",
+                      ast.unparse(tree))
 
     def test_the_vendored_and_generated_copies_match_their_sources(self):
         for cmd in ([sys.executable, str(PKG / "tools" / "sync_from_src.py"), "--check"],
