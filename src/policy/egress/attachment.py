@@ -53,20 +53,27 @@ from util_paths import (  # noqa: E402
 
 _REPO = resolve_workspace()
 
-def owner_send_roots(workspace: Path) -> tuple[str, ...]:
-    """Every allowed root except `results/`, which a transport supplies as its own
-    base root (a pool lane's results dir is not the shared one)."""
+def gateway_send_roots(workspace: Path) -> tuple[str, ...]:
+    """The s.space gateway's general roots on top of its own results dir: every
+    allowed root except `results/` and the rendered-episode root."""
     return (
         str(workspace / "notes"),
         # Notes canonical home: save_note writes to the private location, so both
         # spellings stay allowed during the transition (resolver picks what exists).
         str(shared_personal_path("notes", workspace)),
         str(workspace / "docs"),
+        str(Path.home() / "Desktop" / "iclr-backups"),
+        str(Path.home() / "Documents" / "sutando-launch-assets"),
+    )
+
+
+def owner_send_roots(workspace: Path) -> tuple[str, ...]:
+    """Every allowed root except `results/`, which each adapter names itself."""
+    return (
+        *gateway_send_roots(workspace),
         # Rendered episode bundles. This tree can be a symlink out to the sync
         # root; roots are realpath'd below, and `generated` keeps notes/ private.
         str(legacy_dotted_workspace_path("notes", "generated")),
-        str(Path.home() / "Desktop" / "iclr-backups"),
-        str(Path.home() / "Documents" / "sutando-launch-assets"),
     )
 
 

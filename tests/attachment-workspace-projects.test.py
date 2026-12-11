@@ -30,8 +30,9 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
 from policy.egress import attachment
-from policy.egress.attachment import (is_owner_dm_sendable, is_path_sendable,
-                                      owner_dm_send_roots, owner_send_roots)
+from policy.egress.attachment import (gateway_send_roots, is_owner_dm_sendable,
+                                      is_path_sendable, owner_dm_send_roots, owner_send_roots)
+from util_paths import shared_personal_path
 from policy.egress.result import guard_result_for_tier
 from ag2_sparrow import send_allowlist as transport_allowlist
 
@@ -224,10 +225,46 @@ class GatewayTransport(unittest.TestCase):
         self.assertEqual(len(media), 1)
 
 
+class GatewayGeneralRoots(unittest.TestCase):
+    """The gateway's general allowlist is main's set; projects/ is its only new allowance."""
+
+    def setUp(self):
+        self.ws = _tmp_ws()
+        self.generated = _tmp_ws() / "generated"
+        p = patch.object(attachment, "legacy_dotted_workspace_path",
+                         side_effect=lambda *parts: self.generated)
+        p.start()
+        self.addCleanup(p.stop)
+        self.mod = _load_gateway(self.ws)
+
+    def test_gateway_roots_equal_mains_set(self):
+        mains = (
+            str(self.ws / "notes"),
+            str(shared_personal_path("notes", self.ws)),
+            str(self.ws / "docs"),
+            str(Path.home() / "Desktop" / "iclr-backups"),
+            str(Path.home() / "Documents" / "sutando-launch-assets"),
+        )
+        self.assertEqual(gateway_send_roots(self.ws), mains)
+        for root in mains:
+            self.assertIn(root, transport_allowlist._EXTRA_ROOTS)
+        self.assertNotIn(str(self.generated), transport_allowlist._EXTRA_ROOTS)
+        self.assertNotIn(str(self.ws / "projects"), transport_allowlist._EXTRA_ROOTS)
+
+    def test_rendered_episode_root_is_still_refused_on_the_gateway(self):
+        f = _mk(self.generated / "episode.mp4")
+        self.assertTrue(is_path_sendable(f, extra_roots=owner_send_roots(self.ws)),
+                        "control: the shared policy admits the rendered-episode root")
+        with patch.object(self.mod, "_req", return_value={}) as req, \
+                patch.object(self.mod, "resolve_destination", return_value=DM):
+            self.assertEqual(self.mod._upload_attachment(DM, f), (False, "path not allowlisted"))
+        self.assertEqual(req.call_count, 0)
+
+
 class Delegation(unittest.TestCase):
     def test_gateway_shim_takes_its_policy_from_the_owner(self):
         src = SCRIPT.read_text()
-        self.assertIn("owner_send_roots(WS)", src)
+        self.assertIn("gateway_send_roots(WS)", src)
         self.assertIn("_attachment_policy.is_owner_dm_sendable(p, _ws)", src)
         self.assertIsNone(re.search(r"iclr-backups|sutando-launch-assets|\"projects\"", src),
                           "the gateway must not keep its own copy of the root list")

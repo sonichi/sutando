@@ -72,7 +72,7 @@ from policy.egress import attachment as _attachment_policy  # noqa: E402
 
 # The transport ships only its result dir; the rest of the policy comes from its one owner.
 # Membership guard: the test harness loads this file several times in one process.
-for _root in _attachment_policy.owner_send_roots(WS):
+for _root in _attachment_policy.gateway_send_roots(WS):
     if str(_root) not in _send_allowlist._EXTRA_ROOTS:
         _send_allowlist.register_extra_roots(_root)
 # Module-qualified: the transport exec'd below defines its own is_owner_dm_sendable.
