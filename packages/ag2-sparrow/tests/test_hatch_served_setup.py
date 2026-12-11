@@ -2623,6 +2623,32 @@ class Upgrade(Base):
         self.assertEqual(self.events[-4:], ["stop", "install", "start", "version"])
         self.assertIsNotNone(self_upgrade.failed_since(self.state, "0.5.4"))
 
+    def test_a_rolled_back_upgrade_stops_counting_once_its_target_or_later_is_installed(self):
+        self.connected.side_effect = [1, 0]
+        self.assertEqual(self.run_upgrade(self.fake()), "rolled-back")
+        self.assertIsNotNone(self_upgrade.failed_since(self.state, "0.5.4"))
+        for later in ("0.6.0", "0.6.1", "0.12.18"):
+            self.assertIsNone(self_upgrade.failed_since(self.state, later), later)
+
+    def test_a_crashed_upgrade_stops_counting_once_its_target_is_installed(self):
+        crashed = {"outcome": "crashed", "at": 1.0, "phase": "crashed", "from": "0.5.4"}
+        self_upgrade.save_state(self.state, {
+            "attempted": {"0.6.0": crashed},
+            "failed": {"target": "0.6.0", "from": "0.5.4", "installed": "0.5.4", "why": "w",
+                       "at": 2.0}})
+        self.assertIsNone(self_upgrade.recovery_blocked(self.state))
+        self.assertIsNotNone(self_upgrade.failed_since(self.state, "0.5.4"))
+        self.assertIsNone(self_upgrade.failed_since(self.state, "0.6.0"))
+
+    def test_an_unacknowledged_failed_restore_still_counts_at_its_target(self):
+        self.connected.side_effect = [1, 0]
+        with mock.patch.object(self_upgrade, "restore", side_effect=OSError("disk full")):
+            self.assertEqual(self.run_upgrade(self.fake()), "restore-failed")
+        self.assertIsNotNone(self_upgrade.failed_since(self.state, "0.6.0"))
+        self.assertTrue(self_upgrade.clear_blocked(self.state))
+        self.assertIsNone(self_upgrade.failed_since(self.state, "0.6.0"),
+                          "the owner's install verified the files and acknowledged it")
+
     def test_an_unreachable_index_at_rollback_still_restores_the_old_version(self):
         fake = self.fake()
 

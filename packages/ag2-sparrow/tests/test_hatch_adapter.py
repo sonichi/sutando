@@ -1343,6 +1343,44 @@ class Cli(Base):
         self.assertIn(f"upgraded: {self.script}", r.stdout)
         self.assertEqual(self.script.read_text(), SCRIPT.read_text())
 
+    def released_0_6_0(self):
+        old = Path(__file__).with_name("hatch_hook_0_6_0.sh")
+        source = json.loads(old.with_name(old.name + ".provenance.json").read_text())
+        self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(), source["sha256"])
+        return old.read_text()
+
+    def test_install_replaces_a_released_script_on_a_machine_with_no_record_of_it(self):
+        # An earlier setup's script, and no installed-script.sha256 naming it.
+        self.script.parent.mkdir(parents=True)
+        self.script.write_text(self.released_0_6_0())
+        r = self.cli("install", "--mxid", AGENT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("REFUSED", r.stderr)
+        self.assertIn(f"upgraded: {self.script}", r.stdout)
+        self.assertEqual(self.script.read_text(), SCRIPT.read_text())
+
+    def test_install_stages_beside_a_registered_released_script_with_no_record_of_it(self):
+        self.cli("install", "--mxid", AGENT)
+        self.register()
+        self.script.write_text(self.released_0_6_0())
+        self.marker.unlink()
+        r = self.cli("install", "--mxid", AGENT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("REFUSED", r.stderr)
+        self.assertEqual(self.versioned.read_text(), SCRIPT.read_text())
+        self.assertIn("REQUIRED hook:", r.stdout)
+
+    def test_the_shipped_script_is_listed_as_released(self):
+        # A release that changes the hook script adds its sha256 here.
+        self.assertIn(hatch_cli._sha256(SCRIPT.read_text()), hatch_cli.RELEASED_SCRIPT_SHA256)
+
+    def test_a_named_instance_copy_of_a_released_script_is_recognised(self):
+        with mock.patch.dict(hatch_cli._INSTANCE, name="blue"):
+            copy = hatch_cli.hook_script()
+            self.assertNotEqual(copy, SCRIPT.read_text())
+            self.assertTrue(hatch_cli._released(copy, hatch_cli.RELEASED_SCRIPT_SHA256))
+            self.assertFalse(hatch_cli._released(copy + "# edit\n", hatch_cli.RELEASED_SCRIPT_SHA256))
+
     def test_install_accepts_a_server_name_with_a_port(self):
         r = self.cli("install", "--mxid", "@watch-agent:localhost:8448")
         self.assertEqual(r.returncode, 0, r.stderr)

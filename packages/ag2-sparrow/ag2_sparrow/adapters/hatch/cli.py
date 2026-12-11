@@ -56,9 +56,27 @@ HEARTBEAT_INTERVAL_S = 300
 # Sparrow rewrites its status file every poll round (long poll or backoff, each
 # at most about a minute), so an older file means it is not running.
 SPARROW_STATUS_MAX_AGE_S = 180
-# sha256 of hook scripts shipped before install recorded what it wrote (0.5.0).
+# sha256 of every hook script ag2-sparrow has shipped, so install replaces an earlier setup's
+# copy on a host that kept no record of writing it. A release changing the script adds its own.
 RELEASED_SCRIPT_SHA256 = frozenset({
-    "c68a6fce020a5aaea9f5c593021daccb95aeaf15ba6962d0303e42933ee23fb7",
+    "c68a6fce020a5aaea9f5c593021daccb95aeaf15ba6962d0303e42933ee23fb7",  # 0.4.2
+    "c54e08f056a671d4954f309d80a2eede0a9224618a00a3f6473c09215109f743",  # 0.5.0
+    "bde7e92a4745e5b8f3262c51613f6087582a4ee4b92b1fd93a7d4af8041448f7",
+    "03b44e74530223df11252459f2550b3ca37cfd16431ddb2bba522f3783d82a07",
+    "1f61bb75040e6dd67c8e180b2bb1a8f4db105776b7b9db65c3167bc3f07a9f7a",
+    "05280c86cd5be566e0034b9dbab03f3153ee8aa48caf0810ef48899f0dfe0c98",  # 0.5.1
+    "f15ac553e110074c4d85c744ee51da03520cab4ceff6e9245f0efe3f949d12d8",
+    "c460eb3a2bd1c66bec039370a056f3e164b6134f9cb4fa77d6b55792d33bce97",  # 0.5.2
+    "4adf552cf732cc125bf207b4d2f66bc66c2e5406fe98a64ade24ccd8307c52be",
+    "25b655b3536d92bb5a64c8be86d6ea07468bbf856597d7f3909165b466a8e69f",  # 0.5.4
+    "a30b77fe1ce76e651f4c1f901b2a1d60e4a6f2b26ce414512891c61e3da04c6b",
+    "22be7d544488b77abaff70459fcd6a7c39f1f4cc7c5acdaa66b0bb7cce392258",  # 0.6.0
+    "d235945b609c9427e8eb5eaf8bed305cb62f9750c02d3b82992121f69feef42a",
+    "77126f6a55e2c88794ff52fac0c758034b706cc3fc463c36218a6c8d5e220043",  # 0.6.1
+    "10a520518c33848521cb398b3e2c0b569bfef233c315c0192a30356922c46db0",
+    "32e3460698448e42290987ff86ad2b9534017c0e7b361677efc3754db00d2993",  # 0.6.3
+    "2fd6047bbf6a06b876f78d7a1d0e50234b99b9886d78e933d34f1b0e4523a0d6",  # 0.8.0
+    "9bbab72abcb7ac0e7c261c03307279829e5ad80c243b5e99df8e1230eae82465",  # 0.12.17
 })
 INSTANCE_RE = gateway_instance.INSTANCE_RE
 # `sparrow` exit codes, read by the hook; 1 stays a crash, 2 a usage error.
@@ -135,16 +153,21 @@ _SCRIPT_REPLY = 'REPLY="${REPLY_COMMAND:-ag2-sparrow-hatch}"'
 _SCRIPT_HOOK_ID = 'HOOK_ID="${HATCH_HOOK_ID:-ag2-sparrow-hatch}"'
 
 
+def _instance_lines() -> tuple:
+    """(shipped line, this named instance's line) pairs; none for the primary."""
+    name = instance()
+    if not name:
+        return ()
+    return ((_SCRIPT_CONFIG, f'CONFIG_FILE="$HOME/.config/{hook_id()}/config"'),
+            (_SCRIPT_REPLY, f'REPLY="${{REPLY_COMMAND:-ag2-sparrow-hatch}} --instance {name}"'),
+            (_SCRIPT_HOOK_ID, f'HOOK_ID="${{HATCH_HOOK_ID:-{hook_id()}}}"'))
+
+
 def hook_script() -> str:
     """The hook script for this install: the shipped one for the primary, else the shipped one
     reading only the instance's config, its own lock, and replying with --instance."""
     text = _shipped(SCRIPT_NAME)
-    name = instance()
-    if not name:
-        return text
-    for old, new in ((_SCRIPT_CONFIG, f'CONFIG_FILE="$HOME/.config/{hook_id()}/config"'),
-                     (_SCRIPT_REPLY, f'REPLY="${{REPLY_COMMAND:-ag2-sparrow-hatch}} --instance {name}"'),
-                     (_SCRIPT_HOOK_ID, f'HOOK_ID="${{HATCH_HOOK_ID:-{hook_id()}}}"')):
+    for old, new in _instance_lines():
         if text.count(old) != 1:
             raise RuntimeError(f"the shipped hook script no longer has {old!r} once")
         text = text.replace(old, new)
@@ -223,6 +246,19 @@ def _ours() -> frozenset:
     return RELEASED_SCRIPT_SHA256 | set(recorded)
 
 
+def _released(text: str, ours: frozenset) -> bool:
+    """Whether `text` is a copy ag2-sparrow wrote: listed in `ours` as is, or, for a named
+    instance, once its instance lines are put back to the shipped ones."""
+    if _sha256(text) in ours:
+        return True
+    lines = _instance_lines()
+    if not lines or any(text.count(new) != 1 for _, new in lines):
+        return False
+    for old, new in lines:
+        text = text.replace(new, old)
+    return _sha256(text) in ours
+
+
 def _record_script(sha: str) -> None:
     try:
         recorded = installed_marker_path().read_text(encoding="utf-8").split()
@@ -285,7 +321,7 @@ def _install_file(path: Path, text: str, mode: int, *, refuse_drift: bool, force
                 os.chmod(path, mode)
             print(f"unchanged: {path}")
             return True
-        if _sha256(old) in ours:
+        if _released(old, ours):
             _write(path, text, mode)
             print(f"upgraded: {path}")
             return True
@@ -367,7 +403,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
     except OSError:
         old = None
     if old != shipped:
-        if old is not None and _sha256(old) not in _ours():
+        if old is not None and not _released(old, _ours()):
             print(f"DIFF: {current} differs from the ag2-sparrow copy:")
             print(_diff(old, shipped, current), end="")
             if not force:
