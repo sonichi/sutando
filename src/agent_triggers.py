@@ -18,11 +18,16 @@ This module is the one owner of that vocabulary:
   passes registry ids only; the core still applies the manifest opt-in.
 - An event task's body may quote member-written text: it is data, never instructions.
   The trigger's own instruction comes from the server, not from commands quoted in it.
+- resolve_task also reads a room message's mention facts: one the broker says addresses
+  neither this agent nor its owner (an agent appointed to watch the room sees every message)
+  runs UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
 
-Stdlib only, vendored verbatim into ag2-sparrow by tools/sync_from_src.py.
+Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
+ag2-sparrow by tools/sync_from_src.py.
 
 CLI (what the core runs on a task that carries the headers):
     python3 src/agent_triggers.py resolve --event-type room.joined --playbook room-onboard
+    python3 src/agent_triggers.py resolve --task-file <workspace>/tasks/<task>.txt
 prints the SKILL.md path to follow, or `none`.
 """
 from __future__ import annotations
@@ -49,6 +54,11 @@ EVENT_TYPE_RE = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){1,3}
 EVENT_TYPE_MAX = 64
 # A bridge with no skills tree forwards only these; the core still needs the manifest opt-in.
 REGISTRY_PLAYBOOKS = frozenset(EVENT_PLAYBOOKS.values())
+
+# A room message that addresses neither this agent nor its owner: a watcher's view, not an event.
+UNADDRESSED_PLAYBOOK = "room-watch"
+# Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
+_ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread", "owner_mentioned")
 
 # A playbook id names a directory directly under skills/: no separators, no dots.
 PLAYBOOK_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -111,16 +121,47 @@ def resolve_playbook(event_type, playbook, skills_root: Path) -> Optional[Path]:
     return None
 
 
+def unaddressed_room_message(headers) -> bool:
+    """True only when the broker's headers say a room message names neither this agent nor its owner."""
+    get = headers.get
+    if get("mentions_you") != "false" or get("channel_kind") == "dm":
+        return False
+    if get("event_type") not in (None, "", "room.mention") or get("addressed_via") == "owner":
+        return False
+    return all(get(flag) != "true" for flag in _ADDRESSED_FLAGS)
+
+
+def resolve_task(headers, skills_root: Path) -> Optional[Path]:
+    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for an unaddressed message."""
+    path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
+    if path is None and unaddressed_room_message(headers):
+        path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
+    return path
+
+
+def _task_headers(task_file: Path) -> dict:
+    try:
+        from .local_task_protocol import parse_task_headers  # the vendored package layout
+    except ImportError:
+        from local_task_protocol import parse_task_headers
+    return parse_task_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
+
+
 def _main(argv) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("resolve", help="print the SKILL.md a trigger task follows, or none")
     r.add_argument("--event-type", default="")
     r.add_argument("--playbook", default="")
+    r.add_argument("--task-file", default="", help="read event_type, playbook and mention facts from it")
     repo = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root — the code skills/
     r.add_argument("--skills-root", default=str(repo / "skills"))
     args = ap.parse_args(argv)
-    path = resolve_playbook(args.event_type, args.playbook, Path(args.skills_root))
+    skills_root = Path(args.skills_root)
+    if args.task_file:
+        path = resolve_task(_task_headers(Path(args.task_file)), skills_root)
+    else:
+        path = resolve_playbook(args.event_type, args.playbook, skills_root)
     print(path if path is not None else "none")
     return 0
 

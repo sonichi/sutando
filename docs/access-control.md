@@ -130,6 +130,14 @@ room's turn with `no_send` (rule:
 that path only: a core that posts directly through room_ops and then writes
 `[REPLIED]` is bound by the instruction alone.
 
+### Watched rooms
+
+An agent its owner appointed to watch a room (`room.watch.set`: the card becomes
+`visibility: all, trigger: always`) receives every room message, not only mentions. Watching
+does not raise any tier: an unaddressed message carries its sender's `access_tier` (and
+`collaborator: true` only when the broker attests it), and is handled under that tier exactly as
+a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages.
+
 ## A non-owner asking to report a bug
 
 Filing a bug or feature report (`skills/report-feedback/`) is owner-tier: it files under the owner's
