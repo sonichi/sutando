@@ -2177,6 +2177,49 @@ class SwitchUnderALimitHold(Base):
         self.assertEqual(self.hold()["status"], "held")
         self.assertIn("the restart did not finish cleanly (exit 1)", out["say"])
 
+    def test_an_error_after_the_lift_puts_the_hold_back_and_hands_the_launch_back(self):
+        # Review: an error before the core was seen up left the hold lifted, so the held inbox launched by itself.
+        import core_held_inbox as chi
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        for where in ("rollback_point", "restart"):
+            with self.subTest(where):
+                self.rearm()
+                self.restart = boom if where == "restart" else self.gated
+                with contextlib.ExitStack() as stack:
+                    if where != "restart":
+                        stack.enter_context(mock.patch.object(rtc, where, boom))
+                    with self.assertRaises(RuntimeError):
+                        self.carded()
+                self.assertEqual(self.hold()["status"], "held", "the lifted hold is back in force")
+                self.assertNotIn("cleared_by", self.hold())
+                free = chi.reserve_launch(self.ws)
+                self.assertIsNotNone(free, "the inbox has its launch back")
+                free.close()
+
+    def test_an_error_while_taking_over_the_launch_lets_it_go(self):
+        # Review: an error right after the launch was reserved left its handle open.
+        import core_held_inbox as chi
+        real, handles = chi.reserve_launch, []
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            handles.append(real(ws, wait_s, **kw))
+            return handles[-1]
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        for target, where in ((chi, "older_loop_watching"), (self.clh, "clear")):
+            with self.subTest(where):
+                self.rearm()
+                handles.clear()
+                with mock.patch.object(chi, "reserve_launch", reserve_launch), \
+                        mock.patch.object(target, where, boom), self.assertRaises(RuntimeError):
+                    self.carded()
+                self.assertTrue(handles and handles[0] is not None and handles[0].closed,
+                                "the reserved launch is closed")
+                self.assertEqual(self.hold()["status"], "held")
+
     def test_the_held_inbox_launch_is_held_from_before_the_lift_until_the_switch_settles(self):
         # Review: an inbox left by an earlier refusal launches Claude Code as soon as the hold lifts,
         # killing the running core before this switch's drained restart.

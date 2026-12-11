@@ -1070,16 +1070,20 @@ def lift_limit_hold(ws: Path, rt: str, by: str, *, sleep=time.sleep, clock=time.
     launch = core_held_inbox.reserve_launch(ws, HELD_INBOX_WAIT_S, sleep=sleep, clock=clock)
     if launch is None:
         return "busy", None
-    if core_held_inbox.older_loop_watching(ws):
-        # Started before an update: it does not wait for this reservation, so nothing is lifted under it.
+    try:
+        if core_held_inbox.older_loop_watching(ws):
+            # Started before an update: it does not wait for this reservation, so nothing is lifted under it.
+            launch.close()
+            return "busy", None
+        if core_limit_hold.clear(ws, clock(), by=by, mirror=False, expect=checked,
+                                 identity=core_limit_hold.launch_identity(ws)):
+            return "lifted", launch
+        if core_limit_hold.binding_hold(ws, clock()) is not None:
+            launch.close()
+            return "paused-again", None
+    except BaseException:
         launch.close()
-        return "busy", None
-    if core_limit_hold.clear(ws, clock(), by=by, mirror=False, expect=checked,
-                             identity=core_limit_hold.launch_identity(ws)):
-        return "lifted", launch
-    if core_limit_hold.binding_hold(ws, clock()) is not None:
-        launch.close()
-        return "paused-again", None
+        raise
     return None, launch
 
 
@@ -1128,7 +1132,13 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
         marks[-1].parent.mkdir(parents=True, exist_ok=True)
         return restart(args.runtime, handoff=str(marks[-1]))
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
-    launch, up = None, False
+    launch, up, lifted, put = None, False, False, {}
+
+    def put_back() -> dict:
+        """The hold this switch lifted, back in force: once, however the switch ends with no core up."""
+        if not put:
+            put.update(put_back_limit_hold(ws, lift, clock))
+        return put
     try:
         if not try_lock_fd(fd):
             return _emit({"status": "refused", "why": "another switch is running"}, 2)
@@ -1138,10 +1148,10 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             import core_limit_hold
             lift = f"runtime-switch:{args.attempt}"
             outcome, launch = lift_limit_hold(ws, args.runtime, lift, sleep=sleep, clock=clock)
+            lifted = outcome == "lifted"
             # After the lift: it may wait for the held inbox, and another restart may land meanwhile.
             was = configured_runtime()
             ran, before = rollback_point(ws)
-            lifted = outcome == "lifted"
             if outcome in ("busy", "paused-again"):
                 cause, how = (("it was paused again for a provider limit", " while I switched")
                               if outcome == "paused-again" else
@@ -1181,7 +1191,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                         restarted = rc not in NOT_RESTARTED
                     else:
                         if lifted:
-                            held = put_back_limit_hold(ws, lift, clock)
+                            held = put_back()
                         words = (f"Another restart finished, but I could not read which runtime the core is on "
                                  f"now, so I did not restart it again for {name(args.runtime)}. "
                                  "Ask me for the runtime card to check.")
@@ -1202,7 +1212,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             restarted = restarted or bool(why)
             if rc in NOT_RESTARTED and not why:
                 if lifted:
-                    held = put_back_limit_hold(ws, lift, clock)
+                    held = put_back()
                 reason = RESTART_REASONS[rc]
                 words = (f"Couldn't switch to {name(args.runtime)}: {reason}. The core is still on {name(was)}.")
                 if waited and rc == DEFERRED:
@@ -1224,7 +1234,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
             gone = rc != 0 or not account_card.fresh_beat(ws, started)
             up = bool(got["core"]) or not gone
             if lifted and not up:
-                held = put_back_limit_hold(ws, lift, clock)
+                held = put_back()
             if not got["core"] and restarted and gone and ran in NAMES and ran != args.runtime:
                 told = fall_back(ws, args.room, args.runtime, ran, args.attempt, got, rc, before, card=args.card,
                                  restart=restart, run=run, core=core, execute=execute, sleep=sleep, clock=clock,
@@ -1235,11 +1245,15 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                                        gateway=gateway, got=got, why=why, note=RETRY_NOTE if lifted else "")
             told = dict(told, **({"gateway": gateway} if gateway else {}), **({"reason": code} if code else {}), **held)
         finally:
-            hand_back(ws, launch, up, clock)
-            for mark in marks:
-                mark.unlink(missing_ok=True)
-            release(ws, rec)
-            unlock_fd(fd)
+            try:
+                if lifted and not up:
+                    put_back()          # an error before the core was seen up must not leave the hold lifted
+            finally:
+                hand_back(ws, launch, up, clock)
+                for mark in marks:
+                    mark.unlink(missing_ok=True)
+                release(ws, rec)
+                unlock_fd(fd)
     finally:
         os.close(fd)
     return _emit({**told, "restart": "requested", "rc": rc}, 0 if told["outcome"] == "done" else 1)
