@@ -1423,6 +1423,291 @@ class SavedMenuTest(Home, CardWorld, unittest.TestCase):
         self.assertIn("Switch account", [b["label"] for b in card["buttons"]])
 
 
+    # ── removing a saved account (owner 11-28: "remove account" was not understood, and the card had no way) ──
+    def removes(self):
+        self.consumer.write_text(json.dumps({"v": 2, "runtimes": ["claude", "codex"], "remove": ["codex"], "at": int(time.time())}))
+
+    def asked_to_remove(self, email, *saved):
+        """/account, "Remove an account…", then `email`: the card that asks before anything is removed."""
+        self.removes()
+        self.save(*saved)
+        card = self.ask("$card1")
+        self.assertEqual(account_switch.menu_items(card)[-1]["label"], account_switch.REMOVE_ITEM)
+        self.pick("task-rm", account_switch.REMOVE_WORDS, "$card1")
+        ((_, which),) = self.posted("$card2")
+        self.assertEqual(which["text"], cc.REMOVE_WHICH)
+        (menu,) = which["groups"][0]["rows"][0]["actions"]
+        self.assertEqual(sorted(i["label"].replace(account_switch.CHECK, "") for i in menu["items"]), sorted(saved))
+        self.pick("task-rm-one", account_switch.remove_words(email), "$card2")
+        ((_, confirm),) = self.posted("$card3")
+        self.assertEqual([b["label"] for b in confirm["buttons"]], ["Remove", "Cancel"])
+        self.assertFalse((self.home / account_request.REQUEST).exists(), "nothing is asked of the app before Remove")
+        return confirm
+
+    def removal(self):
+        self.pick("task-rm-ok", "Remove", "$card3")
+        self.posted("$card4")
+        return json.loads((self.home / account_request.REQUEST).read_text())
+
+    def test_remove_account_in_words_shows_the_card_and_never_the_model_card(self):
+        for words in ("remove account", "Remove account?", "delete account", "移除账号", "删除账号", "remove this account"):
+            self.assertTrue(account_switch.asks_for_card(words), words)
+        for words in ("remove the model", "delete model", "remove account and model", "remove the file", "delete my account"):
+            self.assertFalse(account_switch.asks_for_card(words), words)
+
+    def test_the_menu_offers_remove_only_where_the_app_removes(self):
+        self.save("bob@example.org", "alice@example.com")
+        self.assertNotIn(account_switch.REMOVE_ITEM, [i["label"] for i in account_switch.menu_items(self.ask("$card1"))])
+        self.removes()
+        self.assertEqual(account_switch.menu_items(self.ask("$card2"))[-1]["label"], account_switch.REMOVE_ITEM)
+
+    def test_removing_an_account_not_in_use_asks_then_asks_the_app_and_stays_put(self):
+        confirm = self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        self.assertEqual(confirm["text"], cc.REMOVE_OTHER % ("bob@example.org", "I'm using alice@example.com."))
+        req = self.removal()
+        self.assertEqual((req["v"], req["op"], req["key"], req["then"]),
+                         (3, "remove", desktop_accounts.saved_key("bob@example.org"), None))
+        self.assertNotIn("signs_out", req, "not in use: the app is never told to sign out")
+
+    def test_remove_is_not_offered_where_the_sign_in_links_to_the_cores(self):
+        # Review of #6942: the menu offered Remove there, and the tap was refused with the sign-in's own reason.
+        self.removes()
+        self.save("bob@example.org", "alice@example.com")
+        self.assertEqual(account_switch.menu_items(self.ask("$card1"))[-1]["label"], account_switch.REMOVE_ITEM)
+        core = Path(self.tmp.name) / "core-home"
+        core.mkdir()
+        mine = self.home / "auth.json"
+        (core / "auth.json").write_bytes(mine.read_bytes() if mine.exists() else b"{}")
+        if mine.exists() or mine.is_symlink():
+            mine.unlink()
+        os.symlink(core / "auth.json", mine)
+        before = (core / "auth.json").read_bytes()
+        self.assertNotIn(account_switch.REMOVE_ITEM, [i["label"] for i in account_switch.menu_items(self.ask("$card2"))])
+        # A tap on the card from before the link asks the app for nothing, and touches neither sign-in.
+        self.pick("task-rm", account_switch.REMOVE_WORDS, "$card1")
+        self.posted("$card3")
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        self.assertTrue(mine.is_symlink())
+        self.assertEqual((core / "auth.json").read_bytes(), before)
+
+    def test_removing_the_account_in_use_moves_to_another_saved_one_first(self):
+        confirm = self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        self.assertEqual(confirm["text"], cc.REMOVE_MOVES % ("alice@example.com", "bob@example.org"))
+        req = self.removal()
+        self.assertEqual((req["v"], req["op"], req["key"], req["then"]),
+                         (3, "remove", desktop_accounts.saved_key("alice@example.com"), desktop_accounts.saved_key("bob@example.org")))
+        (self.home / account_request.REQUEST).unlink()
+        (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
+            {"v": 2, "nonce": req["nonce"], "ok": True, "label": "alice@example.com", "verified": True}))
+        self.dm("task-hello", "hello")
+        self.assertEqual(run_connector(self.work, once=1, extra=["--codex", str(self.codex), "--agent-id", self.AGENT]), 0)
+        ((_, told),) = self.posted("$card5")
+        self.assertEqual((told["state"], told["text"]), ("done", cc.REMOVED_MOVED % ("alice@example.com", "bob@example.org")))
+
+    def test_a_move_the_app_did_not_verify_is_said_as_applied_never_as_now_using(self):
+        # Dot's review: switched but `verified` false (or not said, by an older app) is not "Now using".
+        for i, answer in enumerate(({"verified": False}, {})):
+            with self.subTest(answer=answer):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+                req = self.removal()
+                (self.home / account_request.REQUEST).unlink()
+                (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
+                    dict({"v": 2, "nonce": req["nonce"], "ok": True, "label": "alice@example.com"}, **answer)))
+                told = self.hello("$card5")
+                self.assertEqual((told["state"], told["text"]),
+                                 ("info", cc.REMOVED_MOVED_UNVERIFIED % ("alice@example.com", "bob@example.org")))
+                self.assertNotIn("Now using", told["text"])
+
+    def test_a_removal_the_app_refuses_because_the_account_in_use_changed_says_so_and_claims_nothing(self):
+        # The app found the account no longer in use (or newly in use) when it applied the request.
+        self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        req = self.removal()
+        why = "the account in use changed since that card; nothing was removed, so confirm again"
+        (self.home / account_request.REQUEST).unlink()
+        (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
+            {"v": 2, "nonce": req["nonce"], "ok": False, "error": why}))
+        told = self.hello("$card5")
+        self.assertEqual((told["state"], told["text"]), ("error", cc.REMOVE_REFUSED % ("alice@example.com", why)))
+        for claim in ("Now using", "signed out", "Switched to"):
+            self.assertNotIn(claim, told["text"])
+
+    def test_removing_the_only_account_says_the_agent_stops_and_asks(self):
+        confirm = self.asked_to_remove("alice@example.com", "alice@example.com")
+        self.assertEqual(confirm["text"], cc.REMOVE_STOPS % "alice@example.com")
+        self.assertIn("signed out and cannot answer", confirm["text"])
+        req = self.removal()
+        self.assertEqual((req["op"], req["then"], req["signs_out"]), ("remove", None, True))
+        (self.home / account_request.REQUEST).unlink()
+        (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(
+            {"v": 2, "nonce": req["nonce"], "ok": False, "error": "could not remove the account (permission denied)"}))
+        self.dm("task-hello", "hello")
+        self.assertEqual(run_connector(self.work, once=1, extra=["--codex", str(self.codex), "--agent-id", self.AGENT]), 0)
+        ((_, told),) = self.posted("$card5")
+        self.assertEqual(told["text"], cc.REMOVE_REFUSED % ("alice@example.com", "could not remove the account (permission denied)"))
+
+    def test_cancel_removes_nothing_and_a_removal_never_offered_is_refused(self):
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        self.pick("task-keep", "Cancel", "$card3")
+        ((_, kept),) = self.posted("$card4")
+        self.assertEqual(kept["text"], cc.REMOVE_KEPT % "I'm using alice@example.com.")
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        card = self.ask("$card5")
+        forged = "card:account:agent:%s%s" % (account_switch.RM_OK, desktop_accounts.saved_key("bob@example.org"))
+        self.dm("task-forged", forged, reply_to="$card5", click=forged)
+        run_connector(self.work, once=1, extra=["--codex", str(self.codex), "--agent-id", self.AGENT])
+        self.assertFalse((self.home / account_request.REQUEST).exists(), "the menu never offered that removal")
+        self.assertTrue(card)
+
+    def hello(self, event):
+        """An ordinary message: the connector's look tells what the app answered. The card it posted, or None."""
+        self.dm("task-hello-" + event[1:], "hello")
+        self.assertEqual(run_connector(self.work, once=1, extra=["--codex", str(self.codex), "--agent-id", self.AGENT]), 0)
+        told = self.posted(event)
+        return told[0][1] if told else None
+
+    def test_what_the_app_answers_a_removal_is_said_for_each_way_it_can_end(self):
+        for kind, email, saved, answer, said in (
+                ("other", "bob@example.org", ("bob@example.org", "alice@example.com"), {"ok": True, "label": "bob@example.org", "verified": False},
+                 cc.REMOVED % "bob@example.org"),
+                ("stopped", "alice@example.com", ("alice@example.com",), {"ok": True, "label": "alice@example.com", "verified": False},
+                 cc.REMOVED_STOPPED % "alice@example.com"),
+                ("restarted", "bob@example.org", ("bob@example.org", "alice@example.com"), {"ok": False, "unknown": True, "error": "x"},
+                 cc.SWITCH_RESTARTED),
+                ("unclaimed", "bob@example.org", ("bob@example.org", "alice@example.com"), None, cc.REMOVE_UNCLAIMED),
+                ("untold", "bob@example.org", ("bob@example.org", "alice@example.com"), "claimed", cc.REMOVE_UNTOLD % "bob@example.org")):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.setUp()
+                self.asked_to_remove(email, *saved)
+                req = self.removal()
+                request, waiting = self.home / account_request.REQUEST, self.work / "state" / cc.SWITCH_FILE
+                if answer is None or answer == "claimed":
+                    rec = json.loads(waiting.read_text())
+                    rec["at"] -= cc.SWITCH_GIVE_UP_S + 5
+                    waiting.write_text(json.dumps(rec))
+                    if answer == "claimed":
+                        request.rename(self.home / (account_request.CLAIMED % req["nonce"]))
+                else:
+                    request.unlink()
+                    (self.home / (account_request.RESULT % req["nonce"])).write_text(json.dumps(dict({"v": 2, "nonce": req["nonce"]}, **answer)))
+                self.assertEqual(self.hello("$card5")["text"], said)
+                self.assertFalse(request.exists())
+                self.assertFalse(waiting.exists())
+
+    def test_a_removal_is_refused_when_nothing_is_saved_the_account_is_gone_or_a_request_waits(self):
+        self.removes()
+        self.save("bob@example.org", "alice@example.com")
+        self.ask("$card1")
+        for f in self.store.iterdir():
+            f.unlink()                                  # the app forgot them all after the card was shown
+        self.pick("task-rm", account_switch.REMOVE_WORDS, "$card1")
+        ((_, none),) = self.posted("$card2")
+        self.assertEqual(none["text"], cc.REMOVE_NONE)
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        (self.store / (desktop_accounts.saved_key("bob@example.org") + ".json")).unlink()
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, gone),) = self.posted("$card4")
+        self.assertEqual(gone["text"], cc.NOT_SAVED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        account_request.write_request(self.home, desktop_accounts.saved_key("alice@example.com"), "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", time.time())
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, busy),) = self.posted("$card4")
+        self.assertEqual(busy["text"], cc.SWITCH_BUSY)
+        self.assertEqual(json.loads((self.home / account_request.REQUEST).read_text())["v"], 2, "the waiting request stays")
+
+    def test_a_removal_that_cannot_be_asked_is_said_and_nothing_waits(self):
+        waiting = lambda: (self.work / "state" / cc.SWITCH_FILE).exists()  # noqa: E731
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        with mock.patch.object(account_request, "write_request", side_effect=OSError(28, "No space left on device")):
+            self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, shown),) = self.posted("$card4")
+        self.assertIn("the request for the app could not be written", shown["text"])
+        self.assertFalse(waiting())
+        # A home that is not this agent's own by the time of "Remove": refused, nothing written.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        real, calls = dl.own_home, []
+
+        def own_home(*a, **k):
+            calls.append(1)
+            if len(calls) > 2:      # after the menu's own two looks (is Remove offered, what is saved)
+                raise dl.Refused("this agent shares its Codex login with another")
+            return real(*a, **k)
+        with mock.patch.object(dl, "own_home", own_home):
+            self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, shown),) = self.posted("$card4")
+        self.assertIn("Could not remove: this agent shares its Codex login", shown["text"])
+        self.assertFalse((self.home / account_request.REQUEST).exists() or waiting())
+        # A tap the issued card does not carry is not matched, whatever the desk let through.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        with mock.patch.object(account_switch, "offered_on", return_value=False):
+            self.assertIn(account_switch.UNMATCHED, self.pick("task-rm-ok", "Remove", "$card3"))
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        # A marker that cannot be checked leaves the menu without the item.
+        with mock.patch.object(account_request, "consumer_removes", side_effect=RuntimeError("unreadable")):
+            self.assertNotIn(account_switch.REMOVE_ITEM, [i["label"] for i in account_switch.menu_items(self.ask("$card6"))])
+
+    def test_remove_does_only_what_its_card_said(self):
+        # The card said "I switch to bob first"; bob is gone by the time of "Remove": nothing is removed.
+        self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        (self.store / (desktop_accounts.saved_key("bob@example.org") + ".json")).unlink()
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, changed),) = self.posted("$card4")
+        self.assertEqual(changed["text"], cc.REMOVE_CHANGED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        # The card said "I will be signed out"; an account saved since is not moved to unasked.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("alice@example.com", "alice@example.com")
+        self.save("bob@example.org")
+        req = self.removal()
+        self.assertEqual((req["then"], req["signs_out"]), (None, True))
+
+    def test_an_account_the_card_called_not_in_use_is_never_signed_out(self):
+        # The card said bob is only forgotten; the agent moved to bob before "Remove": nothing is asked of the app.
+        self.asked_to_remove("bob@example.org", "bob@example.org", "alice@example.com")
+        (self.home / "stub-account").write_text("bob@example.org")
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, changed),) = self.posted("$card4")
+        self.assertEqual(changed["text"], cc.REMOVE_CHANGED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+        # And the other way: the card said it is in use, and it no longer is.
+        self.tearDown()
+        self.setUp()
+        self.asked_to_remove("alice@example.com", "bob@example.org", "alice@example.com")
+        (self.home / "stub-account").write_text("bob@example.org")
+        self.pick("task-rm-ok", "Remove", "$card3")
+        ((_, changed),) = self.posted("$card4")
+        self.assertEqual(changed["text"], cc.REMOVE_CHANGED)
+        self.assertFalse((self.home / account_request.REQUEST).exists())
+
+    def test_the_removal_request_is_one_an_older_app_refuses(self):
+        home = Path(self.tmp.name) / "rm-home"
+        home.mkdir()
+        account_request.write_removal(home, "0123456789abcdef", None, "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", 1795000000)
+        req = json.loads((home / account_request.REQUEST).read_text())
+        self.assertEqual(req, {"v": 3, "op": "remove", "key": "0123456789abcdef", "then": None,
+                               "nonce": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", "at": 1795000000})
+        self.assertFalse(account_request.consumer_removes(home, "codex"))
+        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "remove": ["claude"], "at": int(time.time())}))
+        self.assertFalse(account_request.consumer_removes(home, "codex"))
+        (home / account_request.CONSUMER).write_text(json.dumps({"v": 2, "runtimes": ["codex"], "remove": ["codex"], "at": int(time.time())}))
+        self.assertTrue(account_request.consumer_removes(home, "codex"))
+        (home / account_request.CONSUMER).write_text("not json")
+        self.assertFalse(account_request.consumer_removes(home, "codex"))
+
+
 class DesktopAccountsTest(unittest.TestCase):
     """desktop_accounts reads only labels, from where the desktop app keeps its data on each platform."""
 
