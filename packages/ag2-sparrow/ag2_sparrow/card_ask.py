@@ -6,7 +6,7 @@ A short message asks when every word in it is one of a small closed vocabulary (
 "的") and it names the account or the model, asked as a question or a switch (or named alone: "我说
 agy account"), never as a verb ("can you model this"). Chinese, English and the two mixed read the same. Any other
 word ("create an account on GitHub", "我的 GitHub 账号", "which model is best for coding") leaves the
-message to the model, as does a message over ASK_MAX characters.
+message to the model, as does a message over ASK_MAX characters or over one line.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import re
 
 from . import card_words
 
-ASK_MAX = 80
+ASK_MAX = 80     # the longest table phrase is 41; twice that leaves room
 ACCOUNT, MODEL = "account", "model"
 
 _TOPIC = {
@@ -80,8 +80,8 @@ names_a_pick = card_words.names_a_pick     # a pick named in words, the one poli
 
 def _read(text) -> tuple:
     """(the cards asked for, whether as a switch)."""
-    said = (text or "").replace("’", "'").strip().lower()
-    if not said or len(text) > ASK_MAX:
+    said = card_words.bare(text).lower()      # "@agent which model": the mention is not a word of the ask
+    if not said or len(said) > ASK_MAX or "\n" in said:      # one short line, never a multi-line task
         return frozenset(), False
     if said.startswith("/"):
         # A slash command is the desk's exact match ("/model"), never these words ("/models please").
