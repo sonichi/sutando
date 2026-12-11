@@ -1052,6 +1052,8 @@ The client's filesystem contract is three dirs — set them (or take the default
 
 Point these at the same queue your worker (e.g. agent-connect) watches. Zero third-party runtime dependencies.
 
+`[file:]` attachments are sent only from the result dir and the `/tmp/sutando-*` and `/tmp/echo-*` prefixes. An embedding app can add roots with `send_allowlist.register_extra_roots()`, and can admit more files only when the destination room is the owner DM that the gateway has verified as private, with `send_allowlist.set_owner_dm_admit(fn)`. An engine that sets neither sees no change. A file it refuses for a shared room is noted in-band by file name only.
+
 The transport modules (`remote_gateway_bridge`, `event_channel`, `event_inbox`, `event_consumer`, `human_action`, `_dirs`, `send_allowlist`) are canonical here; the pure shared utilities (`task_archive`, `local_task_protocol`, `result_markers`, `outbox`, `outbox_adapter`, `workspace_lock`, …) are bundled verbatim from [`sonichi/sutando`](https://github.com/sonichi/sutando) `src/` via `tools/sync_from_src.py`.
 
 ## One process per work root: `holder_lock`, POSIX only

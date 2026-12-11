@@ -128,7 +128,6 @@ def test_send_allowlist_module_has_documented_set():
         '_REPO / "results"',
         'workspace / "notes"',
         'workspace / "docs"',
-        'workspace / "projects"',
         '"Desktop"',
         '"Documents"',
     ]

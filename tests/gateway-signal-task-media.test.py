@@ -167,13 +167,13 @@ class TaskMediaRoute(unittest.TestCase):
         backup = mod.RESULTS_DIR / "task-team-swap-backup"
         upload = mod._upload_task_attachment
 
-        def swap_then_upload(wire_id, ordinal, path, confine_root=None):
+        def swap_then_upload(wire_id, ordinal, path, confine_root=None, room=""):
             task_dir.rename(backup)
             task_dir.symlink_to(other_dir, target_is_directory=True)
             try:
                 if confine_root is None:
-                    return upload(wire_id, ordinal, path)
-                return upload(wire_id, ordinal, path, confine_root=confine_root)
+                    return upload(wire_id, ordinal, path, room=room)
+                return upload(wire_id, ordinal, path, confine_root=confine_root, room=room)
             finally:
                 task_dir.unlink()
                 backup.rename(task_dir)
