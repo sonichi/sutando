@@ -11369,8 +11369,11 @@ def _archived_task_file(tid: str):
     flat = base / f"{tid}.txt"
     if flat.exists():
         return flat
-    hits = sorted(base.glob(f"*/{tid}.txt"))
-    return hits[-1] if hits else None
+    for sub in reversed(local_task_protocol.archive_subdirs(base)):
+        hit = base / sub / f"{tid}.txt"
+        if hit.exists():
+            return hit
+    return None
 
 
 def _task_archived_recently(tid: str) -> bool:
@@ -11404,15 +11407,20 @@ def _delivered_copy_exists(tid: str) -> bool:
     replies to re-delivery (peer-measured 4/50 on a live corpus)."""
     # The id boundary must be unambiguous: a bare `{tid}-*` glob also matches
     # a LONGER valid id's archive entry, so `task-a` reads as delivered.
-    if any(_ARCHIVE_SUFFIX.fullmatch(p.name[len(tid):])
-           for p in ARCHIVE_RESULTS_DIR.glob(f"{tid}-*.txt")):
+    # Cached listings, not globs: each glob listed the whole archive root.
+    def suffixed(d: Path) -> bool:
+        return any(_ARCHIVE_SUFFIX.fullmatch(name[len(tid):])
+                   for name in local_task_protocol.archive_names_with_prefix(d, f"{tid}-"))
+
+    root = ARCHIVE_RESULTS_DIR
+    if suffixed(root):
         return True
-    if (ARCHIVE_RESULTS_DIR / f"{tid}.txt").exists():   # flat bare: retired writer
+    if (root / f"{tid}.txt").exists():   # flat bare: retired writer
         return True
-    if any(ARCHIVE_RESULTS_DIR.glob(f"*/{tid}.txt")):
+    subs = local_task_protocol.archive_subdirs(root)
+    if any((root / sub / f"{tid}.txt").exists() for sub in subs):
         return True
-    return any(_ARCHIVE_SUFFIX.fullmatch(p.name[len(tid):])
-               for p in ARCHIVE_RESULTS_DIR.glob(f"*/{tid}-*.txt"))
+    return any(suffixed(root / sub) for sub in subs)
 
 
 def _names(base: str, tries: int = 64):
