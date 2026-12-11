@@ -4162,10 +4162,17 @@ _ACKS_POSTING: "set[str]" = set()
 _ACKS_POSTING_LOCK = threading.Lock()
 
 
-def _post_task_ack(tid: str, *args, **kwargs) -> bool:
-    """`_post_one_ack`, unless another thread is posting this task's ack right now (False)."""
+# A round's fate for a task whose ack another thread (the pending-ack retry) is posting.
+ACK_IN_PROGRESS = "ack in progress"
+
+
+def _post_task_ack(tid: str, *args, in_progress: "list | None" = None, **kwargs) -> bool:
+    """`_post_one_ack`, unless another thread is posting this task's ack right now (False, and
+    `tid` is appended to `in_progress` when given)."""
     with _ACKS_POSTING_LOCK:
         if tid in _ACKS_POSTING:
+            if in_progress is not None:
+                in_progress.append(tid)
             return False
         _ACKS_POSTING.add(tid)
     try:
@@ -8524,10 +8531,13 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 
 def _settle_round(fates: dict) -> None:
-    """Every served task ends the round acked, deferred to the ledger retry, staged, consumed or
-    dropped with a reason."""
+    """Every served task ends the round acked, deferred to the ledger retry, in progress on
+    another worker, staged, consumed or dropped with a reason."""
     for key, fate in fates.items():
         why = _ACK_MISS.pop(key, None)
+        if fate == ACK_IN_PROGRESS:
+            _log(f"served {key} is being posted by another worker (the pending-ack retry), which "
+                 "keeps it on the ledger until its ack lands")
         if fate is None:
             why = f"its ack {why}" if why else "no ack was posted for it (its intake did not finish)"
             _log(f"served {key} was not acked, staged, consumed or dropped this round: {why} "
@@ -8619,22 +8629,29 @@ def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, f
         held.extend(pending_ack if committed else ())
         return
     for tid, durable, lease in pending_ack if committed else ():
-        if _post_task_ack(tid, durable, lease, dropped=dropped):
+        busy: list = []
+        if _post_task_ack(tid, durable, lease, dropped=dropped, in_progress=busy):
             fates[_broker_tid(tid)] = "acked"
+        elif busy:
+            fates[_broker_tid(tid)] = ACK_IN_PROGRESS
 
 
 ACK_ROUND_WORKERS = 4
 
 
 def _round_ack(ack: tuple, round_end: float, dropped: list, refused: list) -> tuple:
-    """Post one committed ack of a round: (posted's result, None), or (None, why it was not)."""
+    """Post one committed ack of a round: (posted's result, or ACK_IN_PROGRESS when another
+    thread is posting it, None), or (None, why it was not)."""
     tid, durable, lease = ack
     if refused:
         return None, f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
     if time.monotonic() >= round_end:
         return None, f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
     try:
-        return _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end), None
+        busy: list = []
+        posted = _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end,
+                                in_progress=busy)
+        return (ACK_IN_PROGRESS if busy else posted), None
     except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
         if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
             refused.append(e)
@@ -8658,7 +8675,9 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
             outcomes += pool.map(lambda ack: _round_ack(ack, round_end, dropped, refused), rest)
     for (tid, _durable, _lease), (posted, why) in zip(acks, outcomes):
         if why is None:
-            if posted:
+            if posted == ACK_IN_PROGRESS:
+                fates[_broker_tid(tid)] = ACK_IN_PROGRESS
+            elif posted:
                 fates[_broker_tid(tid)] = "acked"
             continue
         fates[_broker_tid(tid)] = "deferred"

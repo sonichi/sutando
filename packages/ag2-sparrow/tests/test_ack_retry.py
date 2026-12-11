@@ -641,11 +641,13 @@ def test_a_burst_of_ten_slow_acks_all_fit_the_round_budget():
 
 def test_an_ack_being_posted_is_never_posted_again_by_another_thread():
     """The ledger retry (outbound worker) and the round both post acks: while one posts a task's
-    ack, the other skips it and leaves it on the ledger."""
+    ack, the other skips it and leaves it on the ledger. A round that meets such an ack settles it
+    as in progress elsewhere, never as an intake that did not finish."""
     import threading
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
-        entered, release, posts = threading.Event(), threading.Event(), []
+        entered, release, posts, logs = threading.Event(), threading.Event(), [], []
+        m._log = logs.append
 
         def held_ack(method, path, body=None, **k):
             posts.append(body["id"])
@@ -658,6 +660,13 @@ def test_an_ack_being_posted_is_never_posted_again_by_another_thread():
         first.start()
         assert entered.wait(5)
         assert m._post_task_ack("task-d1") is False
+        fates = {m._served_key(_served("task-d1")): None}
+        m._take_served_round([_served("task-d1")], set(), [], fates, [])
+        m._settle_round(fates)
+        settled = [line for line in logs if line.startswith("served task-d1")]
+        assert not [line for line in settled if "intake did not finish" in line], settled
+        assert len(settled) == 1 and "being posted by another worker" in settled[0], settled
+        assert len(posts) == 1, posts
         release.set()
         first.join(5)
         assert posts == ["task-d1"], posts
