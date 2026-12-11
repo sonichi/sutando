@@ -269,6 +269,31 @@ class Delegation(unittest.TestCase):
         self.assertIsNone(re.search(r"iclr-backups|sutando-launch-assets|\"projects\"", src),
                           "the gateway must not keep its own copy of the root list")
 
+    def test_transport_admits_a_generally_sendable_file_without_the_predicate(self):
+        fd, fpath = tempfile.mkstemp(prefix="sutando-attach-test-", dir="/tmp")
+        os.close(fd)
+        self.addCleanup(os.unlink, fpath)
+        self.assertTrue(transport_allowlist.is_owner_dm_sendable(fpath))
+
+    def test_transport_with_a_failing_predicate_admits_nothing(self):
+        saved = transport_allowlist._OWNER_DM_ADMIT
+
+        def boom(_path):
+            raise RuntimeError("predicate failed")
+
+        transport_allowlist.set_owner_dm_admit(boom)
+        try:
+            f = _mk(_tmp_ws() / "projects" / "x.json")
+            self.assertFalse(transport_allowlist.is_owner_dm_sendable(f))
+        finally:
+            transport_allowlist.set_owner_dm_admit(saved)
+
+    def test_policy_unresolvable_path_is_refused(self):
+        ws = _tmp_ws()
+        f = _mk(ws / "projects" / "x.json")
+        with patch.object(attachment.os.path, "realpath", side_effect=OSError("loop")):
+            self.assertFalse(is_owner_dm_sendable(f, ws))
+
     def test_transport_without_a_predicate_admits_nothing_extra(self):
         saved = transport_allowlist._OWNER_DM_ADMIT
         transport_allowlist.set_owner_dm_admit(None)
