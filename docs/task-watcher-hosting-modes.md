@@ -96,7 +96,10 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   answers `owner` only for `access_tier: owner` from a person's channel (`ag2space`, `discord`,
   `telegram`, `slack`, `voice`, `phone`, `chat`) whose sender is not an agent and that is not the
   bridge's own event (`interaction_type: system_event`: the end-of-call task a voice session or a
-  phone call leaves); cron, health-check,
+  phone call leaves). One bridge event also answers `owner`: an s.space schedule's run
+  (`source: ag2space`, `event_type: schedule.fired`) at `access_tier: owner` whose `user_id` is a person
+  or the receiving agent itself (`receiving_instance`, the account a schedule the agent created runs
+  as), so the owner's own scheduled job is not held for the turn's end; cron, health-check,
   API, connector and other machine tasks keep the turn-end submit. Those still `pending` by
   `task_disposition.py` are named in one line attached to that tool's result as `context`
   (`delivered mid-turn via tool result: <names>` in the trail) and leave the buffer. When the turn
