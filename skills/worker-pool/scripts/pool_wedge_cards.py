@@ -122,8 +122,9 @@ def limit_holds(workspace, req, worker_id, runner=None, owes_work=None) -> bool:
     return tui_gate.limit_card_holds(req, text, worker_runtime(workspace, worker_id), outrun)
 
 
-# Claude Code's footer row for a background agent still running ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
-BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*\d+[ms](?: \d+s)? · [↓↑]", re.MULTILINE)
+# Claude Code's footer row for a background agent ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens")
+# or workflow ("◯ name  ▰▰▱▱  ↓ 1.7m") still running.
+BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:\d+[ms](?: \d+s)? · |[▰▱]+\s+)[↓↑]", re.MULTILINE)
 
 
 def live_owed_tasks(workspace, worker_id) -> list[str]:
