@@ -209,6 +209,16 @@ WORKFLOW = ("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
 out, _, _ = card(pool(fenced), WORKFLOW)
 check("a seat whose background workflow still runs is not carded", (out.get("outcome"), out.get("pane")),
       ("cleared", "background-agent"))
+# The same rows quoted in the transcript above the composer are history: the footer is empty.
+QUOTED = ("⏺ The footer read:\n  ◯ nightly-report  ▰▰▰▰▰▰▰▰▰▰▱▱  ↓ 1.7m\n"
+          "  ◯ general-purpose  Checking a mutant in the retire path                37m 31s · ↓ 159.5k tokens\n"
+          + IDLE)
+out, _, _ = card(pool(fenced), QUOTED)
+check("a finished workflow or agent row above the composer does not stop the card", out.get("outcome"), "carded")
+# A capture clipped above the footer has no composer to place it by: a running row still holds the card.
+out, _, _ = card(pool(fenced), AGENT.split("\n", 1)[1])
+check("with no composer row a running agent row still stops the card", (out.get("outcome"), out.get("pane")),
+      ("cleared", "background-agent"))
 out, _, req = card(pool(fenced), IDLE)
 check("the card's words are diagnostic, not a claim", "appears not to have been delivered" in json.dumps(req.__dict__, default=str), True)
 
