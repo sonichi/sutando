@@ -5359,6 +5359,31 @@ def _extract_close_reason(line: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Every voice-transport line names its source, so a voice failure is never read as another API's.
+VOICE_TRANSPORT_SOURCE = "Gemini Live voice"
+VOICE_PROVIDER_BOUNDARY = (
+    "The voice-* lines are about Gemini Live voice only: a voice failure is never a reason to "
+    "change the core's or the desktop's provider, account, runtime or model settings.")
+# voice-agent.ts logs its classifier's verdict once per category until voice recovers.
+_VOICE_FAILURE_CLASSIFIED = re.compile(r'\[VoiceFailure\] ([a-z_]+): .*\(raw="(.*)"\)\s*$')
+
+
+def _voice_close_categories(lines: list) -> dict:
+    """Close reason -> the voice agent's own classifier category, read from its log lines.
+
+    The whole log, not only from the startup banner on: the startup dial runs before the
+    banner, so a refused agent's one classification line usually precedes it.
+    """
+    categories = {}
+    for line in lines:
+        if "[VoiceFailure] " not in line:
+            continue
+        m = _VOICE_FAILURE_CLASSIFIED.search(line)
+        if m:
+            categories[m.group(2).strip()] = m.group(1)
+    return categories
+
+
 def check_voice_transport(voice_check: dict) -> dict:
     """Scan voice-agent.log from the most recent startup banner forward
     for abnormal Gemini transport closes. Flags things like:
@@ -5450,6 +5475,7 @@ def check_voice_transport(voice_check: dict) -> dict:
         if most_recent_abnormal is not None:
             reason = _extract_close_reason(most_recent_abnormal) or "unknown"
             code = _extract_close_code(most_recent_abnormal) or "?"
+            category = _voice_close_categories(lines).get(reason.strip())
             # Count [Health] state=CONNECTING lines after the abnormal close.
             # The health ticker fires every ~30s; >20 consecutive CONNECTING
             # lines = stuck for >10 min and bodhi won't self-recover.
@@ -5467,8 +5493,8 @@ def check_voice_transport(voice_check: dict) -> dict:
                 # veto_detail carries; the established veto stays the fallback.
                 _armed = process_pins.veto_detail(
                     _pin_verdicts(voice_check.get("name") or "voice-agent", _lstarts)) or _veto
-                base = (f"stuck CONNECTING ~{elapsed_min}min after "
-                        f"code={code} transport close")
+                base = (f"{VOICE_TRANSPORT_SOURCE} stuck CONNECTING ~{elapsed_min}min after "
+                        f"code={code} ({category or 'unclassified'}) transport close")
                 if _armed:
                     check["detail"] = f"{base}, but {_armed}"
                     check["restart_veto"] = _armed
@@ -5482,13 +5508,22 @@ def check_voice_transport(voice_check: dict) -> dict:
                 try:
                     socket.getaddrinfo("generativelanguage.googleapis.com", 443)
                     check["status"] = "warn"
-                    check["detail"] = "transient network drop (code=1006, DNS ok now — will recover on next connect)"
+                    check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: transient network drop "
+                                       "(code=1006, DNS ok now — will recover on next connect)")
                 except OSError:
                     check["status"] = "fail"
-                    check["detail"] = "network drop code=1006 and DNS still failing"
+                    check["detail"] = f"{VOICE_TRANSPORT_SOURCE}: network drop code=1006 and DNS still failing"
+            elif category == "location_unsupported":
+                check["status"] = "fail"
+                check["detail"] = (
+                    f"{VOICE_TRANSPORT_SOURCE}: Google refused this network's region "
+                    f"(code={code}, location_unsupported). Not a core or desktop API error; "
+                    "nothing to fix locally, and a restart does not help. Once the route reaches "
+                    "a supported region, voice can recover on the next connection attempt.")
             else:
                 check["status"] = "fail"
-                check["detail"] = f"unrecovered transport close: code={code} reason={reason[:80]}"
+                check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: unrecovered transport close "
+                                   f"code={code} ({category or 'unclassified'}) reason={reason[:80]}")
         elif abnormal_recovered:
             check["detail"] = "transport recovered after earlier error"
     except OSError as e:
@@ -11075,8 +11110,8 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason "
-        "— a model pin in ~/.codex/config.toml the installed CLI rejects is one."
+        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason, "
+        "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:
         detail += f" ({unreadable} result file(s) unreadable.)"
@@ -14406,6 +14441,8 @@ def emit_task_for_failures(checks: list[dict], state_file: Optional[Path] = None
     # body cannot shadow source/access_tier/priority.
     ts_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     bullet_str = "\n".join(f"- {c['name']}: {c['status']} ({c['detail']})" for c in failures)
+    if any(c["name"].startswith("voice-") for c in failures):
+        bullet_str += "\n" + VOICE_PROVIDER_BOUNDARY
     from local_task_protocol import write_task_file
     task_path = write_task_file(
         tasks_dir, f"task-health-{now_ms}",
