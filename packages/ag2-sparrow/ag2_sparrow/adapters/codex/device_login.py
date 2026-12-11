@@ -24,7 +24,8 @@ and code is withdrawn when the sign-in ends. The sign-in belongs to a small deta
 which ends it after LOGIN_WAIT_S. Ending it signals Codex, its descendants and the supervisor by exact pid,
 each start time checked first (SIGTERM, then SIGKILL after STOP_WAIT_S); a process that has left Codex's
 tree by then is not found. The code is kept only in the sign-in's owner-only state, said nowhere but the
-card, and dropped when Codex exits.
+card, and dropped when Codex exits. The first code card also asks the bridge, which holds the S.space login,
+to email the owner the code once it is posted (connector_cards `then`); its result word adds one line in place.
 
 Refused, as Claude Code's remote sign-in is, for an agent whose Codex home is not its own: none set
 (Codex then uses ~/.codex), ~/.codex itself, a home that is a link to another folder, or a home another
@@ -86,6 +87,18 @@ UNANSWERED = "You didn't answer within %d minutes, so I signed that account out 
 CODE_EXPIRED = "The code expired before it was used. Tap Add account for a new one."
 NO_CARD_AGAIN = "I couldn't show the sign-in on this card; the earlier sign-in card still works."
 ANSWERED_ALREADY = "That sign-in was already answered or is over, so nothing changed."
+
+# The line the bridge's email result word (connector_cards.THEN_WORDS) adds to the code card; any other word, none.
+EMAIL_LINES = {
+    "sent": "I also emailed this code to you.",
+    "no_verified_email": "I couldn't email it: no verified email on your account.",
+    "rate_limited": "I couldn't email it right now (too many codes); copy it from here.",
+}
+
+
+def email_key(meta: dict) -> tuple:
+    """(key, at_ns) the sign-in's first code card is queued under: its queue id names the email's result."""
+    return "codex-device-email:" + str(meta["id"]), int(float(meta["at"]) * 1e9)
 
 
 class Refused(Exception):
@@ -584,6 +597,7 @@ class Remote:
                                  command=agent_card.reply("account", "agent", verb))
 
     def code_card(self, meta):
+        """The link and code, and the line saying whether the code was also emailed (`email_line`)."""
         host = urllib.parse.urlsplit(meta["link"]).hostname
         agent_card, _ = connector_cards._core()
         # Codex keeps one sign-in, so there is no saved account to pick: switching is signing in to the other one.
@@ -593,7 +607,8 @@ class Remote:
                                     "works for %d minutes. I'll ask you here "
                                     "before I use the account; until then I keep using the one I have.%s"
                          % (host, meta["code"], int(LOGIN_WAIT_S // 60),
-                            self._unshare(login_state(self.env)["linked"])),
+                            self._unshare(login_state(self.env)["linked"]))
+                         + (("\n\n" + EMAIL_LINES[meta["emailed"]]) if meta.get("emailed") in EMAIL_LINES else ""),
                          [agent_card.button("Open %s" % host, "url", url=meta["link"])],
                          expires_at=float(meta["at"]) + LOGIN_WAIT_S)
 
@@ -632,7 +647,13 @@ class Remote:
             return "account-not-started"
         built = self.confirm_card(meta["email"], meta.get("linked")) if meta["phase"] == CONFIRM_PHASE else self.code_card(meta)
         before = note_card(self.dir, room, tapped)      # on record before the edit is queued: a stop between leaves no orphan
-        if before is None or not self.accounts.post(room, built, edit=tapped, below=True):
+        # Only a new sign-in's code card asks the bridge to email the code: a card shown again never does.
+        first = not again and meta["phase"] == CODE_PHASE
+        then = connector_cards.email_then(meta["code"], int((float(meta["at"]) + LOGIN_WAIT_S) * 1000), meta["link"],
+                                          str(sent.get("task_id") or "")) if first else None
+        key, at_ns = email_key(meta) if first else ("", 0)
+        if before is None or not self.accounts.post(room, built, edit=tapped, below=True, key=key, at_ns=at_ns,
+                                                    then=then):
             if before is not None:
                 forget_card(self.dir, tapped, before)
             if again and before is not None:
@@ -649,6 +670,24 @@ class Remote:
         self.accounts.publish(result_file, account_switch.ANSWERED)
         self.log("device sign-in", "shown again" if again else "started")
         return "account-device-again" if again else "account-device-started"
+
+    def email_line(self) -> str:
+        """Once the bridge has left the email's result word for this sign-in's code card, note it, and for a word
+        in EMAIL_LINES add its line to that card in place. The word, '' while there is none."""
+        if not (self.dir / "meta.json").exists():
+            return ""       # asked on every poll, like over(): no lock taken while no sign-in is open
+        with locked(self.dir):
+            meta = read_json(self.dir / "meta.json")
+            if meta.get("phase") != CODE_PHASE or "emailed" in meta or not meta.get("id") or not meta.get("edit"):
+                return ""
+            word = connector_cards.then_result(self.accounts.bridge_state, connector_cards.queue_id(*email_key(meta)))
+            if not word:
+                return ""
+            meta = dict(meta, emailed=word)
+            write_private(self.dir / "meta.json", meta)
+            shown = word in EMAIL_LINES and self.accounts.post(meta["room"], self.code_card(meta), edit=meta["edit"])
+        self.log("sign-in code email:", word if shown or word not in EMAIL_LINES else word + " (card line not shown)")
+        return word
 
     def answer(self, use, sent, result_file) -> str:
         room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
@@ -696,6 +735,7 @@ class Remote:
         """What became of a sign-in, shown in place of its card: the link and code never stay on screen."""
         if self.owed():
             self.retry()
+        self.email_line()
         done = over(self.dir, self.codex, self.env, run=self.run, now=now)
         if not done:
             return ""

@@ -691,6 +691,177 @@ class ConnectorCards(unittest.TestCase):
                                   "hello", self.root).verdict, "not_a_card", "ordinary chat")
 
 
+CODE, LINK = "WXYZ-98765", "https://auth.openai.com/codex/device?user_code=WXYZ-98765"
+
+
+class ThenFollowUp(unittest.TestCase):
+    """A queued card's `then`: the bridge calls the one allowed action once the card is posted, bound to the
+    event it was posted at, at most once, and leaves only the result word for the connector."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.state = Path(d.name) / "bridge-state"
+        self.sent, self.logs, self.calls, self.seen = [], [], [], []
+
+    def poster(self, answer=None, event="$card1", act=None):
+        def post(payload):
+            self.sent.append(payload)
+            return {"ok": True, "event_id": event if payload["op"] == "message" else payload["event_id"]}
+
+        def call(payload, timeout):
+            self.calls.append((payload, timeout))
+            # What the entry holds while the call runs: the follow-up is already gone from it.
+            self.seen.append([cc._read(e) for e in cc._entries(self.state.joinpath(*cc.OUTBOX))])
+            if isinstance(answer, BaseException):
+                raise answer
+            return {"result": {"status": "sent"}} if answer is None else answer
+        return cc.Poster(self.state, post, log=self.logs.append, clock=lambda: 1000.0,
+                         act=call if act is None else act, background=lambda work: work())
+
+    def then(self, **over):
+        return dict(cc.email_then(CODE, 2_000_000, LINK, "t-1"), **over)
+
+    def queue(self, then=None, **kw):
+        body, card = model_card()
+        return cc.queue(self.state, ROOM, body, card, now=1000.0, then=self.then() if then is None else then, **kw)
+
+    def test_the_bridge_calls_the_account_action_once_bound_to_the_event_the_card_was_posted_at(self):
+        qid = self.queue(key="codex-device-email:s1", at_ns=7)
+        self.assertEqual(self.poster(event="$posted9").sweep(), 1)
+        [(payload, timeout)] = self.calls
+        self.assertEqual(qid, cc.queue_id("codex-device-email:s1", 7))
+        self.assertEqual((payload, timeout), ({
+            "action": cc.EMAIL_ACTION, "target_kind": "account", "operation_id": "signin-code-email:" + qid,
+            "arguments": {"template": cc.EMAIL_TEMPLATE, "code": CODE, "expires_at": "1970-01-01T00:33:20+00:00",
+                          "link": LINK, "card_event_id": "$posted9"}}, cc.EMAIL_TIMEOUT_S))
+        self.assertEqual(cc.then_result(self.state, qid), "sent")
+
+    def test_without_an_event_id_the_call_is_bound_to_the_cards_task_alone(self):
+        self.assertEqual(cc.email_arguments(self.then(), ""), {
+            "template": cc.EMAIL_TEMPLATE, "code": CODE, "expires_at": "1970-01-01T00:33:20+00:00", "link": LINK,
+            "card_task_id": "t-1"})
+
+    def test_an_answer_below_is_bound_to_the_answer_not_the_tapped_card(self):
+        body, card = model_card()
+        cc.queue(self.state, ROOM, body, card, now=1000.0)
+        self.poster(event="$card1").sweep()
+        self.queue(edit="$card1", below=True)
+        self.assertEqual(self.poster(event="$answer1").sweep(), 1)
+        [(payload, _)] = self.calls
+        self.assertEqual(payload["arguments"]["card_event_id"], "$answer1")
+        self.assertNotIn("then", json.dumps(self.seen))
+
+    def test_a_card_that_arrives_as_an_edit_is_bound_to_the_edit_event_not_the_card_it_replaces(self):
+        body, card = model_card()
+        cc.queue(self.state, ROOM, body, card, now=1000.0)
+        self.poster(event="$card1").sweep()
+        self.queue(edit="$card1")
+        p = self.poster()
+        p.post = lambda payload: {"ok": True, "event_id": "$edit7" if payload["op"] == "edit" else "$new"}
+        self.assertEqual(p.sweep(), 1)
+        [(payload, _)] = self.calls
+        self.assertEqual((payload["arguments"]["card_event_id"], "card_task_id" in payload["arguments"]),
+                         ("$edit7", False))
+
+    def test_then_is_cleared_before_the_call_and_a_repost_or_edit_never_calls_again(self):
+        qid = self.queue()
+
+        class Stopped(BaseException):
+            pass
+
+        def stop(work):
+            work()
+            raise Stopped()     # the bridge stops right after the call, before the card's record
+        p = self.poster(event="$card1")
+        p.background = stop
+        with self.assertRaises(Stopped):
+            p.sweep()
+        entry = cc._read(self.state.joinpath(*cc.OUTBOX) / (qid + ".json"))
+        self.assertNotIn("then", entry, "rewritten without it")
+        self.assertEqual(self.seen, [[{k: v for k, v in entry.items()}]], "already gone while the call ran")
+        self.assertEqual(self.poster(event="$card1").sweep(), 1, "the card is sent again under its key")
+        body, card = model_card()
+        cc.queue(self.state, ROOM, body, card, now=1000.0, edit="$card1")
+        self.assertEqual(self.poster(event="$card1").sweep(), 1, "and edited")
+        self.assertEqual(len(self.calls), 1, "one call for the card, whatever followed")
+
+    def test_only_the_allowed_action_is_called(self):
+        for then in ({"action": "room.message.send", "code": CODE}, {"code": CODE}, self.then(action="x")):
+            with self.subTest(then=then):
+                self.queue(then=then)
+                self.assertEqual(self.poster().sweep(), 1, "the card is posted all the same")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len([ln for ln in self.logs if "follow-up action was ignored" in ln]), 3)
+        self.assertEqual(list(self.state.joinpath(*cc.THEN_RESULTS).glob("*")) if self.state.joinpath(
+            *cc.THEN_RESULTS).exists() else [], [])
+        with self.assertRaises(ValueError):
+            self.queue(then=["not", "a", "dict"])
+
+    def test_without_an_action_client_nothing_is_called(self):
+        self.queue()
+        p = self.poster()
+        p.act = None
+        self.assertEqual(p.sweep(), 1)
+        self.assertEqual(self.calls, [])
+
+    def test_the_result_file_holds_only_the_word_and_no_log_has_the_code(self):
+        answers = [({"result": {"status": "sent"}}, "sent"), ({"status": "owner_has_no_verified_email"}, "no_verified_email"),
+                   ({"result": {"status": "rate_limited", "limit": "agent_hourly", "retry_after_s": 60}}, "rate_limited"),
+                   ("rate_limited", "rate_limited"), ({"result": "disabled_by_owner"}, "disabled"),
+                   ({"result": {"status": "card_not_found", "why": "too_old"}}, "error"),
+                   ({"is_error": True, "code": "card_not_found", "why": "not_yours"}, "error"),
+                   ({"result": {"status": "something " + CODE}}, "error"), ({"is_error": True, "message": CODE}, "error"),
+                   (None, "error"), (TimeoutError(CODE), "error"), (LookupError("no endpoint " + CODE), "error")]
+        for answer, word in answers:
+            with self.subTest(answer=answer):
+                self.calls = []
+                qid = self.queue()
+                p = self.poster()
+                if answer is None:
+                    p.act = lambda payload, timeout: self.calls.append(payload)
+                else:
+                    p.act = self.poster(answer=answer).act
+                p.sweep()
+                path = self.state.joinpath(*cc.THEN_RESULTS) / qid
+                self.assertEqual(path.read_text(), word)
+                self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+                self.assertEqual(cc.then_result(self.state, qid), word)
+        self.assertFalse(any(CODE in ln for ln in self.logs), self.logs)
+        self.assertIn("agent-card: %s -> sent" % cc.EMAIL_ACTION, self.logs)
+        self.assertEqual(cc.then_result(self.state, "not-an-id"), "")
+        self.assertEqual(cc.then_result(self.state, "0" * 32), "", "none yet")
+        bad = self.state.joinpath(*cc.THEN_RESULTS) / ("1" * 32)
+        bad.write_text("sent " + CODE)
+        self.assertEqual(cc.then_result(self.state, "1" * 32), "", "only a known word is read")
+
+    def test_a_result_that_cannot_be_kept_is_logged(self):
+        self.queue()
+        with mock.patch.object(cc, "_write_text", side_effect=OSError("disk full")):
+            p = self.poster()
+            p.act = lambda payload, timeout: {"result": "sent"}
+            word = p.run_then("2" * 32, self.then(), "$card1")
+        self.assertEqual(word, "sent")
+        self.assertTrue(any("result not kept" in ln for ln in self.logs), self.logs)
+
+    def test_the_default_background_runs_the_call_on_a_daemon_thread(self):
+        started = []
+
+        class Thread:
+            def __init__(self, target=None, name=None, daemon=None):
+                started.append((name, daemon))
+                self.target = target
+
+            def start(self):
+                self.target()
+        with mock.patch.object(cc.threading, "Thread", Thread):
+            p = cc.Poster(self.state, lambda payload: {"ok": True, "event_id": "$c"}, log=self.logs.append,
+                          clock=lambda: 1000.0, act=lambda payload, timeout: self.calls.append(payload) or "sent")
+            self.queue()
+            p.sweep()
+        self.assertEqual((started, len(self.calls)), ([("sparrow-agent-card-then", True)], 1))
+
+
 class BridgeWiring(unittest.TestCase):
     def test_the_bridge_posts_queued_cards_through_its_own_room_call_on_a_thread_of_its_own(self):
         with tempfile.TemporaryDirectory() as d:
@@ -750,6 +921,20 @@ class BridgeWiring(unittest.TestCase):
                     mock.patch.object(cc, "Poster", side_effect=RuntimeError("boom")):
                 m._start_agent_cards()
             self.assertEqual((len(threads), ["sweep not started" in line for line in logs]), (before, [True]))
+
+    def test_a_posted_cards_follow_up_is_the_lanes_own_action_call(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["AGENT_CONNECT_STATE_DIR"] = d
+            os.environ.setdefault("REMOTE_TASK_URL", "https://gw.example/relay")
+            os.environ.setdefault("REMOTE_TASK_TOKEN", "dummy-secret")
+            m = importlib.reload(importlib.import_module("ag2_sparrow.remote_gateway_bridge"))
+            made, tools = [], []
+            with mock.patch.object(cc, "Poster", side_effect=lambda *a, **k: made.append(k) or mock.Mock()), \
+                    mock.patch.object(m.threading, "Thread"), \
+                    mock.patch.object(m, "_mcp_tool", side_effect=lambda *a, **k: tools.append((a, k)) or {"result": "sent"}):
+                m._start_agent_cards()
+                self.assertEqual(made[0]["act"]({"action": cc.EMAIL_ACTION}, cc.EMAIL_TIMEOUT_S), {"result": "sent"})
+            self.assertEqual(tools, [(("room.action.execute", {"action": cc.EMAIL_ACTION}), {"timeout": 10})])
 
 
 if __name__ == "__main__":
