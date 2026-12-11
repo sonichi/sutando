@@ -711,7 +711,14 @@ so it has no s.space session. The worker-pool manifest's `WORKER_POOL_ACT_AS_COR
 covers one case only, a pool without per-worker identities: on, both worker launchers add
 `--allow-core` to the argv, and a worker with no identity row at all in a record that exists and
 parses answers
-`acts_as: "core"` (`reason: "no_identity"`) and acts through the core's agent, whose proxy then
+`acts_as: "core"` (`reason: "no_identity"`) and acts through the core's agent. That answer also
+carries the core's own `lane`, `server`, `agent_id`, `relay` and `bearer`: the enabled core row on
+the seat's server (the descriptor's, else the primary when no server can be told), its token
+resolved as every room client resolves one, the vault's included, and handed only to the proxy's
+memory. A proxy that understands it mints with that bearer when its relay is the descriptor's, so
+the seat no longer depends on the lane env file still holding the key the descriptor names (an
+update that rewrote that file used to leave such a seat with no s.space session). With no core row
+on that server, or no token for its gateway, the answer is the bare `acts_as: "core"`, and the proxy
 reads the core's lane env, as every worker did before workers had identities. Even then a missing
 or unreadable record, a disabled or parked identity, or an identity only on another server is
 refused. A worker that holds a serving identity always acts as itself. The

@@ -3083,8 +3083,10 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
     `{worker, acts_as, lane, server, agent_id, relay, bearer}`, `bearer` the secret half. A worker with no
     identity, a disabled or parked one, or a missing or unreadable record is refused (`no_identity`, `disabled`,
     `record_missing`, `record_unreadable`). `allow_core`, the pool's explicit opt-in, covers one case only: a readable record
-    holding no identity row for the worker at all answers `{worker, acts_as: "core", reason: "no_identity"}`;
-    a missing or unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
+    holding no identity row for the worker at all answers `{worker, acts_as: "core", reason: "no_identity"}`,
+    with the core's own `lane`, `server`, `agent_id`, `relay` and `bearer` when `_act_as_core_credential`
+    resolves them (the vault's included), so the proxy needs no lane env file for it (#7216); without them the
+    proxy reads the core's lane env as before. A missing or unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
     descriptor mints on (`mcp_seat_server`: the proxy's own) when known, so a token is never minted on
     another server's.
     Refused with NoWorkerCredential for no worker, for an enabled identity with no token, and
@@ -3092,16 +3094,41 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
     row = worker_identity_decision(worker, workspace=workspace, environ=environ, server=server,
                                    allow_core=allow_core)
     if row.get("acts_as") == "core":
-        return row
+        return {**row, **_act_as_core_credential(workspace, environ, vault, server)}
     try:
         gateway_url, token = connection_credential(row, environ, vault=vault)
     except NoConnectionForRoom as e:
         raise NoWorkerCredential("no_token", str(e)) from None
+    return {"worker": worker, "acts_as": "worker", **_mcp_credential_fields(row, gateway_url, token)}
+
+
+def _mcp_credential_fields(row: Mapping[str, object], gateway_url: str, token: str) -> dict:
+    """The lane, server, agent and secret a seat's proxy mints with, for one row and its token."""
     mxid = str(row.get("agent_mxid") or "").strip()
-    return {"worker": worker, "acts_as": "worker", "lane": str(row["instance"]), "server": str(row["server"]),
+    return {"lane": str(row["instance"]), "server": str(row["server"]),
             "agent_id": mxid if _STRICT_MXID_RE.fullmatch(mxid) else None,
             "relay": (gateway_url_of(token) or gateway_url).rstrip("/"),
             "bearer": secret_of(token) if gateway_url_of(token) else token.strip()}
+
+
+def _act_as_core_credential(workspace: Optional[Path], environ: Optional[Mapping[str, str]], vault,
+                            server: Optional[str]) -> dict:
+    """The core's credential for a seat acting as the core: the enabled core row on `server`, else on the
+    seat's MCP descriptor's server (`mcp_seat_server`), else the primary when neither names one, with its token
+    resolved as every room client's (`connection_credential`, the vault's included). {} when there is no such
+    row, no server can be told, or no token for its gateway: the proxy then reads the lane env as before.
+    Never a worker's row, a disabled or parked one, or another server's."""
+    try:
+        seat = (server or mcp_seat_server(workspace, environ)).strip().lower()
+        core = _core_rows(enabled_rows(workspace))
+        row = next((r for r in core if seat in _row_servers(r)), None) if seat else \
+            next((r for r in core if r["primary"]), None)
+        if row is None:
+            return {}
+        gateway_url, token = connection_credential(row, environ, vault=vault)
+    except (ConnectionsError, OSError):
+        return {}
+    return _mcp_credential_fields(row, gateway_url, token)
 
 
 def worker_identity_decision(worker: str, *, workspace: Optional[Path] = None,
