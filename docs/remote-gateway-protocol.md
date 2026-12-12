@@ -918,6 +918,20 @@ Success means **accepted by the gateway**, including result-ID deduplication and
 closing its task lease. It does not establish downstream Matrix delivery.
 The outbox's historical `DELIVERED` label represents gateway acceptance for this
 provider. Logs explicitly say `accepted by gateway; Matrix delivery unconfirmed`.
+
+When the accept carries `delivery_readable`, the bridge reads
+`GET /v1/results/<id>/delivery` for about 6 s. `delivered` is logged as delivered;
+a `dead` send failure is a refusal. A status that is still not terminal when that
+window closes, or before a later read in it fails (`responded`, say: recorded, not
+yet in the room), is **not** a success:
+the attempt counts as outcome-unknown and the result file stays live. Each retry on
+the outbox schedule below reads the delivery state once and does not POST again
+(the first POST is already recorded; a restart's first retry re-POSTs, which the
+broker dedupes by result id). It ends `delivered` (archived), dead-lettered, or,
+when the retry window runs out, parked as `retry-window-exhausted` and quarantined
+to `results/undelivered/` with the requeue command. An unreadable first read, a
+`404` (no delivery state for that result), and other terminal statuses keep the
+accept as before.
 Pending logs include the next attempt and deadline; terminal records distinguish
 `retry-window-exhausted`, `permanent-refusal` and `invalid-retry-state`.
 

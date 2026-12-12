@@ -1349,6 +1349,62 @@ def main() -> int:
         _q.unlink(missing_ok=True)
     (rtc.TASKS_DIR / "task-DEAD1.txt").unlink(missing_ok=True)
 
+    # The broker accepts the POST but its room send has not happened (#6990): the accept must
+    # not retire the result. Retries read the delivery state without re-posting.
+    _prov = rtc._delivery_core().provider
+    _waits = _prov._confirm_waits
+    _prov._confirm_waits = ()
+    for _tid, _lands in (("task-STUCK1", True), ("task-STUCK2", False)):
+        _before = len(STATE["results"])
+        STATE["delivery"] = {"status": "responded", "terminal": False}
+        (rtc.TASKS_DIR / f"{_tid}.txt").write_text(
+            f"id: {_tid}\naccess_tier: owner\ntask: fixture\n")
+        (rtc.RESULTS_DIR / f"{_tid}.txt").write_text("owed answer")
+        _cap = _io.StringIO()
+        with contextlib.redirect_stdout(_cap):
+            rtc._post_ready_results({_tid})
+        _out = _cap.getvalue()
+        print(_out, end="")
+        check(len(STATE["results"]) == _before + 1
+              and "has not posted it to the room yet (responded)" in _out
+              and "accepted by the broker" not in _out
+              and (rtc.RESULTS_DIR / f"{_tid}.txt").exists()
+              and not list(rtc.ARCHIVE_RESULTS_DIR.glob(f"{_tid}*")),
+              f"{_tid}: accepted but not yet in the room is kept for retry, not retired")
+        for _ in range(64):
+            _rec = rtc.read_item(_bk.root, _tid) or {}
+            if not (rtc.RESULTS_DIR / f"{_tid}.txt").exists():
+                break
+            if _lands and _bk.attempts(_tid) >= 2:
+                STATE["delivery"] = {"status": "delivered", "terminal": True}
+            _next = (_rec.get("retry") or {}).get("next_attempt_at")
+            if _next:
+                _bk.clock = (lambda t=_next: t)
+            _cap = _io.StringIO()
+            with contextlib.redirect_stdout(_cap):
+                rtc._post_ready_results({_tid})
+            _out = _cap.getvalue()
+            print(_out, end="")
+        _bk.clock = time.time
+        check(len(STATE["results"]) == _before + 1,
+              f"{_tid}: retries read the delivery state and never re-post the result")
+        if _lands:
+            check("delivered via DeliveryCore" in _out
+                  and list(rtc.ARCHIVE_RESULTS_DIR.glob(f"{_tid}*"))
+                  and not (rtc.RESULTS_DIR / f"{_tid}.txt").exists(),
+                  f"{_tid}: once the broker reports it delivered, it is archived as delivered")
+            for _a in rtc.ARCHIVE_RESULTS_DIR.glob(f"{_tid}*"):
+                _a.unlink(missing_ok=True)
+        else:
+            _quar = list(rtc.UNDELIVERABLE_RESULTS_DIR.glob(f"{_tid}*"))
+            check(bool(_quar) and not list(rtc.ARCHIVE_RESULTS_DIR.glob(f"{_tid}*")),
+                  f"{_tid}: never posted in the retry window -> quarantined to undelivered/")
+            for _q in _quar:
+                _q.unlink(missing_ok=True)
+        del STATE["results"][_before:]
+        (rtc.TASKS_DIR / f"{_tid}.txt").unlink(missing_ok=True)
+    _prov._confirm_waits = _waits
+
     # A broker without the delivery route: the accept stands, but is logged as
     # unconfirmed rather than delivered.
     STATE["delivery"] = None
