@@ -25,22 +25,34 @@ Owner-watch (on by default in every room; the owner can switch a room off):
       (exit 0), or `off`, `duplicate` or `batched: <why>` (exit 3)
   watch_state.py flush     [--room <id>] [--window 600] [--lease 300]
       claims each room's due batch and prints it as one JSON line (exit 0), or nothing (exit 3)
+  watch_state.py deliver   --claim <id> --title <one line> [--task-file <task>]
+      sends the claimed batch as one owner DM through scripts/ask-owner.py and acks it only when
+      ask-owner confirms the send (a `sent:` line and no `sent: FAILED`). Prints `acked <n>`
+      (exit 0), or why nothing was acked (exit 3)
   watch_state.py check     --claim <id>
-      just before sending: `ok` (exit 0), or `cancelled` / `expired` / `unknown` (exit 3: do not send)
+      `ok` (exit 0) while the claim may still be sent, or `cancelled` / `expired` / `unknown` (exit 3)
   watch_state.py ack       --claim <id>
-      after the DM was sent: marks the batch reported and starts the room's window (exit 0), or
-      `cancelled` / `unknown` (exit 3)
+      marks the batch reported and starts the room's window (exit 0), or `cancelled` / `unknown`
 
-A batch is claimed, not delivered, when it is printed. Only `ack` marks it reported, so a send
-that never happened (a crash, a failed ask-owner) is not lost: a claim not acked within its lease
-goes back to the queue and the next flush claims it again. Items are never dropped; a long batch
-lists its first items in `message` and says how many more there are.
+Delivery is at-least-once, not exactly-once. A batch is claimed, not delivered, when it is
+printed; only a confirmed send acks it. A claim that is not acked within its lease goes back to
+the queue and is sent again, so an unconfirmed send is never lost, and a send that did reach the
+owner but lost its ack (a crash between the two) can repeat that one DM. `deliver` gives the
+send at most SEND_TIMEOUT seconds and refuses a claim with less lease left than that, so two
+sends of one batch do not overlap. A batch holds at most DM_LIST items; the rest stay queued
+for the next DM, which the message says.
+
+Unreadable or malformed state fails closed: every room counts as off, nothing is queued or
+sent, the file is left as it is and a copy is kept beside it (`room-watch.json.corrupt-<hash>`).
+Times are wall-clock: a clock that jumps moves windows, leases and the 7-day dedupe with it.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -63,18 +75,62 @@ WATCH_FIELDS = ("watching", "source", "checked_at", "event_id")
 DM_WINDOW = 600
 REPORTED_TTL = 7 * 86400
 LEASE = 300
+SEND_TIMEOUT = 120
 DM_LIST = 10
+ASK_OWNER = REPO / "scripts" / "ask-owner.py"
 REASONS = ("owner_mentioned", "owner_named", "ask_owner", "unanswered_reply_to_owner", "needs_input")
 _QUESTION = re.compile(r"\?|^\s*(who|what|when|where|why|how|can|could|would|should|will|do|does|did|is|are)\b",
                        re.IGNORECASE | re.MULTILINE)
 
 
+class StateCorrupt(Exception):
+    """The state file exists but cannot be read as a valid record: fail closed."""
+
+
+_NUM = (int, float)
+
+
+def _valid_items(items) -> bool:
+    return isinstance(items, list) and all(
+        isinstance(i, dict) and isinstance(i.get("event"), str) for i in items)
+
+
+def _valid_entry(e) -> bool:
+    if not isinstance(e, dict):
+        return False
+    claim = e.get("claim")
+    return ((e.get("owner_watch") is None or isinstance(e["owner_watch"], bool))
+            and (e.get("last_dm_at") is None or isinstance(e["last_dm_at"], _NUM))
+            and (e.get("pending") is None or _valid_items(e["pending"]))
+            and (e.get("reported") is None or isinstance(e["reported"], (list, dict)))
+            and (claim is None or (isinstance(claim, dict) and isinstance(claim.get("id"), str)
+                                   and isinstance(claim.get("expires"), _NUM)
+                                   and _valid_items(claim.get("items")))))
+
+
+def _keep_copy(path: Path, raw: bytes) -> Path:
+    copy = path.with_name(f"{path.name}.corrupt-{hashlib.sha256(raw).hexdigest()[:12]}")
+    if not copy.exists():
+        copy.write_bytes(raw)
+    return copy
+
+
 def _load(path: Path) -> dict:
+    """The whole record; {} when there is none. Raises StateCorrupt, after keeping a copy of the
+    file beside it, when the file is unreadable or not a valid record. It is never rewritten."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_bytes()
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except OSError as e:
+        raise StateCorrupt(f"{path}: {e}") from e
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not all(_valid_entry(e) for e in data.values()):
+        raise StateCorrupt(f"{path} is not a valid record; a copy is kept at {_keep_copy(path, raw)}")
+    return data
 
 
 def _update(workspace: Optional[Path], room: str, change) -> dict:
@@ -148,8 +204,11 @@ def _flag(headers, key) -> bool:
 
 
 def owner_watch_on(workspace: Optional[Path], room: str) -> bool:
-    """On unless the owner switched this room off."""
-    return _entry(workspace, room).get("owner_watch") is not False
+    """On unless the owner switched this room off; unreadable state counts as off."""
+    try:
+        return _entry(workspace, room).get("owner_watch") is not False
+    except StateCorrupt:
+        return False
 
 
 def set_owner_watch(workspace: Optional[Path], room: str, on: bool) -> None:
@@ -224,7 +283,8 @@ def _drop_queue(entry: dict) -> None:
 
 
 def _release_expired(entry: dict, now: float) -> None:
-    """A claim not acked within its lease was never sent: its items go back to the front of the queue."""
+    """A claim not acked within its lease goes back to the front of the queue to be sent again.
+    Its send may have reached the owner and lost only its ack; then that DM repeats (at-least-once)."""
     claim = entry.get("claim")
     if isinstance(claim, dict) and now >= claim.get("expires", 0):
         items = [dict(i, claim=claim.get("id")) for i in claim.get("items") or []]
@@ -232,14 +292,14 @@ def _release_expired(entry: dict, now: float) -> None:
         entry.pop("claim", None)
 
 
-def _message(items: list) -> str:
+def _message(items: list, more: int) -> str:
     lines = []
-    for i in items[:DM_LIST]:
+    for i in items:
         who = f"{i['sender']}: " if i.get("sender") else ""
         link = f" {i['link']}" if i.get("link") else ""
         lines.append(f"- {who}{i.get('summary', '')}{link}")
-    if len(items) > DM_LIST:
-        lines.append(f"+{len(items) - DM_LIST} more")
+    if more:
+        lines.append(f"+{more} more, in the next DM")
     return "\n".join(lines)
 
 
@@ -249,7 +309,8 @@ def _due(entry: dict, window: float, now: float) -> bool:
 
 
 def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> Optional[dict]:
-    """Claim the room's whole queue for one DM when it is due; the claim lasts `lease` seconds."""
+    """Claim the first DM_LIST queued items for one DM when it is due; the rest stay queued.
+    The claim lasts `lease` seconds."""
     if entry.get("owner_watch") is False:
         _drop_queue(entry)
         return None
@@ -258,11 +319,12 @@ def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> O
     if entry.get("claim") or not items or not _due(entry, window, now):
         return None
     cid = uuid.uuid4().hex
-    items = [{k: v for k, v in i.items() if k != "claim"} for i in items]
-    entry["pending"] = []
+    rest = items[DM_LIST:]
+    items = [{k: v for k, v in i.items() if k != "claim"} for i in items[:DM_LIST]]
+    entry["pending"] = rest
     entry["claim"] = {"id": cid, "items": items, "at": now, "expires": now + lease}
     return {"room": room, "claim": cid, "expires": now + lease, "count": len(items),
-            "items": items, "message": _message(items)}
+            "more": len(rest), "items": items, "message": _message(items, len(rest))}
 
 
 def report(workspace: Optional[Path], room: str, item: dict, window: float, now: float,
@@ -315,16 +377,15 @@ def flush(workspace: Optional[Path], room: Optional[str], window: float, now: fl
 
 def _room_of(workspace: Optional[Path], claim: str) -> Optional[str]:
     for r, e in _load(status_path(STATE_NAME, workspace)).items():
-        if not isinstance(e, dict):
-            continue
         if (e.get("claim") or {}).get("id") == claim or any(
                 i.get("claim") == claim for i in e.get("pending") or []):
             return r
     return None
 
 
-def check(workspace: Optional[Path], claim: str, now: float) -> str:
-    """Just before sending: `ok` only while the claim is live and its room is still on."""
+def check(workspace: Optional[Path], claim: str, now: float, need: float = 0) -> str:
+    """Just before sending: `ok` only while the claim has `need` seconds of lease left and its room
+    is still on. A room switched off after this check is not stopped from the send in progress."""
     room = _room_of(workspace, claim)
     if room is None:
         return "unknown"
@@ -335,7 +396,7 @@ def check(workspace: Optional[Path], claim: str, now: float) -> str:
         if entry.get("owner_watch") is False:
             _drop_queue(entry)
             out.append("cancelled")
-        elif not current or now >= entry["claim"].get("expires", 0):
+        elif not current or now + need >= entry["claim"]["expires"]:
             out.append("expired")
         else:
             out.append("ok")
@@ -347,8 +408,8 @@ def check(workspace: Optional[Path], claim: str, now: float) -> str:
 def ack(workspace: Optional[Path], claim: str, now: float) -> str:
     """After the DM was sent: the batch is reported and the room's window starts now.
 
-    A claim whose lease ran out before the ack still counts while its items wait in the queue,
-    so a slow send is not sent twice; once another claim took them, the ack is `unknown`."""
+    A claim whose lease ran out before the ack still counts while its items wait in the queue;
+    once another claim took them, the ack is `unknown` and that batch may be sent again."""
     room = _room_of(workspace, claim)
     if room is None:
         return "unknown"
@@ -374,6 +435,37 @@ def ack(workspace: Optional[Path], claim: str, now: float) -> str:
         return entry
     _update(workspace, room, change)
     return out[0]
+
+
+def _confirmed(code: int, out: str) -> bool:
+    """ask-owner exits 0 whatever happened; only its `sent:` line says the DM was handed over."""
+    lines = [ln.strip() for ln in out.splitlines()]
+    return (code == 0 and any(ln.startswith("sent:") for ln in lines)
+            and not any(ln.startswith("sent: FAILED") for ln in lines))
+
+
+def deliver(workspace: Optional[Path], claim: str, title: str, task_file: Optional[str], now: float,
+            ask_owner=None, timeout: float = SEND_TIMEOUT) -> str:
+    """check, send the claim as one owner DM through ask-owner, then ack only on a confirmed send."""
+    verdict = check(workspace, claim, now, need=timeout)
+    if verdict != "ok":
+        return verdict
+    room = _room_of(workspace, claim)
+    entry = _entry(workspace, room) if room else {}
+    batch = entry.get("claim") or {}
+    items = list(batch.get("items") or [])
+    more = len(entry.get("pending") or [])
+    cmd = [sys.executable, str(ask_owner or ASK_OWNER), title, "--context", _message(items, more)]
+    if task_file:
+        cmd += ["--task-file", task_file]
+    try:
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(REPO))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"not sent: {type(e).__name__}; the claim is sent again after its lease"
+    if not _confirmed(run.returncode, run.stdout):
+        tail = (run.stdout.strip().splitlines() or ["no output"])[-1]
+        return f"not sent: {tail[:200]}; the claim is sent again after its lease"
+    return ack(workspace, claim, now)
 
 
 def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -> int:
@@ -412,9 +504,21 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     fl.add_argument("--lease", type=float, default=LEASE)
     for name in ("check", "ack"):
         sub.add_parser(name).add_argument("--claim", required=True)
+    dv = sub.add_parser("deliver")
+    dv.add_argument("--claim", required=True)
+    dv.add_argument("--title", required=True)
+    dv.add_argument("--task-file", default=None)
+    dv.add_argument("--ask-owner", default=None, help=argparse.SUPPRESS)  # tests: a stand-in sender
     args = ap.parse_args(argv)
     now = time.time() if now is None else now
+    try:
+        return _dispatch(args, workspace, now)
+    except StateCorrupt as e:
+        print(f"state unreadable, so nothing is queued or sent: {e}")
+        return HOLD
 
+
+def _dispatch(args, workspace: Optional[Path], now: float) -> int:
     if args.cmd == "status":
         print(status(workspace, args.room, args.max_age, now))
     elif args.cmd == "record":
@@ -463,6 +567,10 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
         verdict = (check if args.cmd == "check" else ack)(workspace, args.claim, now)
         print(verdict)
         return 0 if verdict == "ok" or verdict.startswith("acked") else HOLD
+    elif args.cmd == "deliver":
+        verdict = deliver(workspace, args.claim, args.title, args.task_file, now, args.ask_owner)
+        print(verdict)
+        return 0 if verdict.startswith("acked") else HOLD
     return 0
 
 

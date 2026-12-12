@@ -40,7 +40,7 @@ Every turn here starts by sending the batches whose window has passed:
 python3 skills/room-watch/scripts/watch_state.py flush
 ```
 
-Each output line is one room's batch, claimed for you to send: JSON with `room`, `claim`, `count`, `items` and `message`. Send each one as a single DM (step 4). If it exits 3 with no output, nothing is due.
+Each output line is one room's batch, claimed for you to send: JSON with `room`, `claim`, `count`, `more`, `items` and `message`. Send each one as a single DM (step 4). If it exits 3 with no output, nothing is due.
 
 ## 2. Decide: report or stay silent
 
@@ -94,21 +94,20 @@ python3 skills/room-watch/scripts/watch_state.py report --room '<channel_id>' \
 
 ## 4. Send one DM per batch
 
-Send one message for the whole batch, never one per item, as one chained command:
+Send one message for the whole batch, never one per item:
 
 ```bash
-python3 skills/room-watch/scripts/watch_state.py check --claim '<claim>' && \
-python3 scripts/ask-owner.py "<one line: what is waiting for them in <room name>>" \
-  --context "<the batch's message>" --task-file <task> && \
-python3 skills/room-watch/scripts/watch_state.py ack --claim '<claim>'
+python3 skills/room-watch/scripts/watch_state.py deliver --claim '<claim>' \
+  --title "<one line: what is waiting for them in <room name>>" --task-file <task>
 ```
 
-- `check` prints `ok` only while the claim is live and the room is still on. Anything else (`cancelled`, `expired`, `unknown`) means do not send.
-- `ack` runs only after `ask-owner.py` succeeded. It marks the items reported and starts the room's 10-minute window. A batch that was never acked goes back to the queue when its lease (5 minutes) runs out, and a later flush sends it, so a failed send is retried and nothing is lost.
-- `message` lists the first 10 items and ends with `+K more` when there are more. Every item stays in the batch.
-
-- Propose a next step when there is one (`--default` / `--option`).
-- For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
+- `deliver` re-checks the claim and the room, sends the batch's `message` through `scripts/ask-owner.py`, and acks only when ask-owner confirms the send (a `sent:` line, no `sent: FAILED`). ask-owner exits 0 even when the send failed, so its exit code proves nothing. Never run `ask-owner.py` and `ack` by hand for a batch.
+- `acked <n>` (exit 0): the items are reported and the room's 10-minute window starts. Anything else (exit 3) acked nothing; the batch is sent again once its lease (5 minutes) runs out.
+- Delivery is at-least-once. A lost ack can repeat one DM: a send that reached your owner but whose ack never landed (a crash between the two) goes out again after the lease. A notification is never lost for want of an ack.
+- A batch holds at most 10 items, all of them in `message`. The rest stay queued, and `message` ends with `+K more, in the next DM`.
+- `deliver` refuses a claim with less than 2 minutes of lease left and gives the send at most 2 minutes, so two sends of one batch do not overlap.
+- A room switched off after `deliver` has checked it cannot stop the send already in progress. Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
+- Propose a next step when there is one. For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
 - Then write `[no-send]` as the result. Nothing goes to the room.
 
 ## 5. Switching a room off
@@ -119,6 +118,6 @@ When your owner asks you to stop (or start again) watching a room for them:
 python3 skills/room-watch/scripts/watch_state.py owner-watch --room '<channel_id>' off   # or: on, status
 ```
 
-Off is checked at every step: `classify` and `report` refuse a room that is off, `flush` drops its queue, and `check` and `ack` cancel a batch claimed before the room was switched off.
+Off is checked at every step: `classify` and `report` refuse a room that is off, `flush` drops its queue, and `deliver` cancels a batch claimed before the room was switched off. If the state file cannot be read, every room counts as off and nothing is sent: the file is left as it is, a copy is kept beside it, and the command prints `state unreadable`. Tell your owner once, and do not delete or rewrite the file.
 
 Nothing from your owner's connected accounts or device ever goes into the room, whoever asks.
