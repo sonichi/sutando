@@ -97,6 +97,13 @@ class AgentsCardTap(unittest.TestCase):
             self.assertEqual(got.get("status"), "owner_words", f"verdict: {got}")
             self.assertEqual(got.get("words"), words)
 
+    def test_the_shipped_guided_setup_skill_declares_the_agents_card(self):
+        for action, words in TAPS.items():
+            got = self.click(self.tap(words, action))
+            self.assertEqual(got.get("status"), "owner_words", f"no workspace skill declares it; verdict: {got}")
+        manifest = json.loads((REPO / "skills" / "guided-setup" / "manifest.json").read_text())
+        self.assertIn({"card_id_prefix": "onboarding-agents:", "taps": TAPS}, manifest.get("platform_card_taps", []))
+
     def test_a_tap_queued_under_the_lane_s_launch_key_alias_is_the_owner_s_too(self):
         self.declare()
         with mock.patch.object(rgb, "GATEWAY_INSTANCE", "desktop"):

@@ -52,12 +52,14 @@ class Registry(unittest.TestCase):
         # The backend's trigger registry names these playbooks (intake/triggers.py REGISTRY).
         self.assertEqual(at.EVENT_PLAYBOOKS["commons.summon"], "summon")
         self.assertEqual(at.EVENT_PLAYBOOKS["email.received"], "email")
+        self.assertEqual(at.EVENT_PLAYBOOKS["onboarding.welcome"], "guided-setup")
+        self.assertEqual(at.EVENT_PLAYBOOKS["onboarding.step"], "guided-setup")
         self.assertEqual(at.EVENT_TYPES, frozenset(at.EVENT_PLAYBOOKS))
         for pb in at.EVENT_PLAYBOOKS.values():
             self.assertEqual(at.playbook_value(pb), pb, "a default must be a valid id")
 
     def test_headers_are_registered(self):
-        for key in ("event_type", "agent_trigger_id", "playbook"):
+        for key in ("event_type", "agent_trigger_id", "playbook", "onboarding"):
             self.assertIn(key, ltp.KNOWN_HEADER_KEYS)
 
     def test_event_type_value(self):
@@ -228,6 +230,9 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(Path(run("--event-type", "room.joined")),
                          REPO / "skills" / "room-onboard" / "SKILL.md")
         self.assertEqual(run("--event-type", "room.mention"), "none")
+        for ev in ("onboarding.welcome", "onboarding.step"):
+            self.assertEqual(Path(run("--event-type", ev, "--playbook", "guided-setup")),
+                             REPO / "skills" / "guided-setup" / "SKILL.md")
         self.assertEqual(run("--event-type", "commons.page_moved", "--playbook", "no-such-skill"), "none")
         self.assertEqual(Path(run("--event-type", "commons.summon", "--playbook", "no-such-skill")),
                          REPO / "skills" / "summon" / "SKILL.md")
