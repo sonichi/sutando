@@ -533,7 +533,7 @@ connected, answer now. Exit 2 `mcp_refused` / `mcp_unreachable`: relay `detail` 
   `reauth_required`: run `mcp-add` with `--connection '<connection_id or slug>'` (or the
   `server_url`), or pass the whole answer with `--error-file <file>`; post its card and write the
   result as above. The owner never has to ask again.
-- `not_granted`: it is connected, but not for this agent. No card: tell the owner to allow this agent
+- `not_granted` (from `station_call`, or `station_find` `next_step`): it is connected, but not for this agent. No card: tell the owner to allow this agent
   for it in Settings → Integrations (present the `integrations` local card), then ask again.
 
 The precheck hook names the exact command for both: an MCP address in the message, and a gateway answer
