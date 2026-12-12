@@ -167,5 +167,59 @@ class DirectoryIdentity(_Base):
         self.assertNotIn(str(self.d), ltp._ARCHIVE_LISTING_CACHE)
 
 
+class TypeChecksAreNotCached(_Base):
+    """A link's target, or an entry whose type check failed, can change without
+    the parent's mtime: archive_subdirs re-checks them without re-listing."""
+
+    def test_link_target_that_appears_after_warmup(self):
+        target = self.root / "elsewhere" / "2027-01"
+        os.symlink(target, self.d / "2027-01")
+        _age(self.d)
+        self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
+        target.mkdir(parents=True)
+        seen = []
+        self.assertEqual(self.listings(lambda: seen.append(ltp.archive_subdirs(self.d))), 0)
+        self.assertEqual(seen, [("2026-12", "2027-01", "zz-any-name")])
+
+    def test_link_target_that_goes_away(self):
+        target = self.root / "elsewhere" / "2027-01"
+        target.mkdir(parents=True)
+        os.symlink(target, self.d / "2027-01")
+        _age(self.d)
+        self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "2027-01", "zz-any-name"))
+        target.rmdir()
+        self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
+
+    def test_type_check_that_raised_is_not_kept(self):
+        real = os.scandir
+
+        class Flaky:
+            def __init__(self, entry):
+                self._e, self.name, self.path = entry, entry.name, entry.path
+
+            def is_symlink(self):
+                return self._e.is_symlink()
+
+            def is_dir(self, *a, **k):
+                if self.name == "zz-any-name":
+                    raise OSError(5, "Input/output error", self.path)
+                return self._e.is_dir(*a, **k)
+
+        class Listing:
+            def __init__(self, it):
+                self._it = it
+
+            def __enter__(self):
+                return (Flaky(e) for e in self._it.__enter__())
+
+            def __exit__(self, *exc):
+                return self._it.__exit__(*exc)
+
+        with patch("os.scandir", lambda path=".", *a, **k: Listing(real(path, *a, **k))):
+            ltp.archive_subdirs(self.d)                         # warm while the check fails
+        self.assertIn(str(self.d), ltp._ARCHIVE_LISTING_CACHE)
+        self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

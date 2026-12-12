@@ -969,24 +969,27 @@ def _month_partitions(archive_root: Path) -> list[str]:
 
 # A hit needs the same directory (device, inode) at the same mtime, scanned more
 # than one timestamp tick after it: a same-tick write cannot change that mtime.
-_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int], int, tuple[str, ...], tuple[str, ...]]] = {}
+_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int], int, tuple[str, ...], tuple[str, ...],
+                                       tuple[str, ...]]] = {}
 _ARCHIVE_LISTING_CACHE_MAX = 128
 _MTIME_TICK_NS = 2_000_000_000
 
 
-def _is_dir(entry: os.DirEntry) -> bool:
-    """One entry whose type cannot be read (e.g. a symlink loop) is a name, not a
-    reason to drop the whole listing."""
+def _entry_type(entry: os.DirEntry) -> bool | None:
+    """Whether the entry is a directory, or None when that can change without
+    the parent's mtime (a symlink) or could not be read: never cached."""
     try:
+        if entry.is_symlink():
+            return None
         return entry.is_dir()
     except OSError:
-        return False
+        return None
 
 
-def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """(sorted entry names, sorted subdirectory names) of `directory`, cached
-    against its identity and mtime; a missing or unreadable directory is empty
-    and drops its cached listing."""
+def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """(sorted entry names, sorted subdirectory names, sorted names whose type
+    `_entry_type` left open) of `directory`, cached against its identity and
+    mtime; a missing or unreadable directory is empty and drops its cached listing."""
     key = str(directory)
     try:
         st = directory.stat()
@@ -995,21 +998,22 @@ def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...]]
         stamp = None
     hit = _ARCHIVE_LISTING_CACHE.get(key) if stamp is not None else None
     if hit is not None and hit[0] == stamp and hit[1] - stamp[2] > _MTIME_TICK_NS:
-        return hit[2], hit[3]
+        return hit[2], hit[3], hit[4]
     scanned_at = time.time_ns()
     try:
         with os.scandir(directory) as entries:
-            found = [(e.name, _is_dir(e)) for e in entries]
+            found = [(e.name, _entry_type(e)) for e in entries]
     except (OSError, ValueError):
         _ARCHIVE_LISTING_CACHE.pop(key, None)
-        return (), ()
+        return (), (), ()
     names = tuple(sorted(name for name, _ in found))
     subdirs = tuple(sorted(name for name, is_dir in found if is_dir))
+    unsettled = tuple(sorted(name for name, is_dir in found if is_dir is None))
     if stamp is not None:
         if len(_ARCHIVE_LISTING_CACHE) >= _ARCHIVE_LISTING_CACHE_MAX:
             _ARCHIVE_LISTING_CACHE.clear()
-        _ARCHIVE_LISTING_CACHE[key] = (stamp, scanned_at, names, subdirs)
-    return names, subdirs
+        _ARCHIVE_LISTING_CACHE[key] = (stamp, scanned_at, names, subdirs, unsettled)
+    return names, subdirs, unsettled
 
 
 def archive_names_with_prefix(directory: Path, prefix: str) -> list[str]:
@@ -1025,8 +1029,13 @@ def archive_names_with_prefix(directory: Path, prefix: str) -> list[str]:
 
 
 def archive_subdirs(directory: Path) -> tuple[str, ...]:
-    """Subdirectory names of `directory` (any name, not only months), ascending."""
-    return _archive_listing(directory)[1]
+    """Subdirectory names of `directory` (any name, not only months), ascending.
+    Symlinks and entries whose type could not be read are checked on every call."""
+    _, subdirs, unsettled = _archive_listing(directory)
+    if not unsettled:
+        return subdirs
+    live = tuple(name for name in unsettled if os.path.isdir(os.path.join(directory, name)))
+    return tuple(sorted(subdirs + live)) if live else subdirs
 
 
 def find_archived_task(tasks_dir: Path, task_id: str, *, include_live: bool = True) -> Path | None:

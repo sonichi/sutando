@@ -227,6 +227,74 @@ class AFreshArchiveEntryIsSeenAtOnce(_Base):
         f.unlink()
         self.assertFalse(gw._delivered_copy_exists(TID))
 
+    def _assert_root_unchanged(self, before):
+        st = self.tasks.stat()
+        self.assertEqual((st.st_dev, st.st_ino, st.st_mtime_ns), before,
+                         "the archive root changed, so this would not test a stale listing")
+
+    def test_linked_partition_that_appears_after_warmup(self):
+        # The link's target can appear without touching the root: no cached "not a directory".
+        target = Path(self.tmp.name) / "elsewhere" / "2027-01"
+        os.symlink(target, self.tasks / "2027-01")
+        _age(self.tasks)
+        st = self.tasks.stat()
+        self.assertFalse(gw._task_archived(TID))
+        target.mkdir(parents=True)
+        (target / f"{TID}.txt").write_text("task")
+        self._assert_root_unchanged((st.st_dev, st.st_ino, st.st_mtime_ns))
+        self.assertIsNotNone(_old_archived(self.tasks, TID))   # the old glob finds it
+        self.assertTrue(gw._task_archived(TID))
+
+    def test_linked_partition_whose_type_check_raised(self):
+        # A link behind an unsearchable directory: is_dir() raises EACCES, then recovers.
+        locked = Path(self.tmp.name) / "locked"
+        (locked / "2027-02").mkdir(parents=True)
+        (locked / "2027-02" / f"{TID}.txt").write_text("task")
+        os.symlink(locked / "2027-02", self.tasks / "2027-02")
+        _age(self.tasks)
+        st = self.tasks.stat()
+        locked.chmod(0o000)
+        try:
+            self.assertFalse(gw._task_archived(TID))
+        finally:
+            locked.chmod(0o755)
+        self._assert_root_unchanged((st.st_dev, st.st_ino, st.st_mtime_ns))
+        self.assertTrue(gw._task_archived(TID))
+
+    def test_plain_partition_whose_type_check_raised(self):
+        (self.tasks / "2026-12" / f"{TID}.txt").write_text("task")
+        real = os.scandir
+
+        class Flaky:
+            def __init__(self, entry):
+                self._e = entry
+                self.name, self.path = entry.name, entry.path
+
+            def is_symlink(self):
+                return self._e.is_symlink()
+
+            def is_dir(self, *a, **k):
+                if self.name == "2026-12":
+                    raise OSError(5, "Input/output error", self.path)
+                return self._e.is_dir(*a, **k)
+
+        class Listing:
+            def __init__(self, it):
+                self._it = it
+
+            def __enter__(self):
+                return (Flaky(e) for e in self._it.__enter__())
+
+            def __exit__(self, *exc):
+                return self._it.__exit__(*exc)
+
+        def flaky_scandir(path=".", *a, **k):
+            return Listing(real(path, *a, **k))
+
+        with patch("os.scandir", flaky_scandir):
+            gw._task_archived(TID)                      # warm while the check fails
+        self.assertTrue(gw._task_archived(TID))
+
     def test_missing_archive_roots(self):
         for d in (self.results, self.tasks):
             for p in sorted(d.rglob("*"), reverse=True):
