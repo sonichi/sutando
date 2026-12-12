@@ -557,5 +557,53 @@ class EntryPointTest(unittest.TestCase):
         self.assertNotIn(SECRET, r.stdout + r.stderr)
 
 
+
+class TokenKeyTest(unittest.TestCase):
+    """--token-key: a second server's helper reads its own key from the .env, never the bridge's token."""
+
+    def setUp(self):
+        self.stub = Stub()
+        self.addCleanup(self.stub.close)
+        self.env = os.path.join(tempfile.mkdtemp(prefix="mcp-key-"), "relay.env")
+        with open(self.env, "w") as f:
+            f.write(f"REMOTE_TASK_TOKEN='https://live.example|live-secret'\nexport DEV_KEY='{self.stub.relay}|{SECRET}'\n")
+        os.chmod(self.env, 0o600)
+
+    def test_headers_mints_with_the_named_key_and_skips_the_bridge(self):
+        def resolve():
+            raise AssertionError("the bridge's resolution ran")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"AG2_DEVICE_ENV": self.env}), redirect_stdout(out), redirect_stderr(err):
+            rc = mcp_auth.main(["headers", "--token-key", "DEV_KEY"], resolve=resolve)
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(json.loads(out.getvalue()), {"Authorization": f"Bearer {ACCESS}"})
+        self.assertTrue(all(seen[2] == f"Bearer {SECRET}" for seen in self.stub.seen), self.stub.seen)
+
+    def test_a_missing_key_or_a_bad_name_is_refused(self):
+        with self.assertRaisesRegex(mcp_auth.McpAuthError, "has no OTHER_KEY="):
+            mcp_auth.gateway_from_env_key(self.env, "OTHER_KEY")
+        with self.assertRaisesRegex(mcp_auth.McpAuthError, "not an environment variable name"):
+            mcp_auth.gateway_from_env_key(self.env, "DEV KEY; rm")
+        with self.assertRaisesRegex(mcp_auth.McpAuthError, "needs AG2_DEVICE_ENV"):
+            mcp_auth.gateway_from_env_key("", "DEV_KEY")
+
+    def test_the_entry_names_the_key_and_holds_no_secret(self):
+        root = str(pathlib.Path(mcp_auth.__file__).resolve().parents[1])
+        entry = mcp_auth.setup_entry(mcp_auth.gateway_from_env_key(self.env, "DEV_KEY"), root, "DEV_KEY")
+        self.assertIn("main(['headers', '--token-key', 'DEV_KEY'])", shlex.split(entry["headersHelper"])[-1])
+        self.assertNotIn(SECRET, json.dumps(entry))
+        self.assertNotIn("--token-key", mcp_auth._helper_command(self.env, root))
+        with self.assertRaises(mcp_auth.McpAuthError):
+            mcp_auth.setup_entry((self.stub.relay, SECRET, ""), root, "DEV_KEY")
+
+    def test_the_registered_helper_runs_and_reads_the_named_key(self):
+        root = str(pathlib.Path(mcp_auth.__file__).resolve().parents[1])
+        helper = mcp_auth.setup_entry((self.stub.relay, SECRET, self.env), root, "DEV_KEY")["headersHelper"]
+        done = subprocess.run(["/bin/sh", "-c", helper], capture_output=True, text=True, env=hermetic_env(),
+                              timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"Authorization": f"Bearer {ACCESS}"})
+
+
 if __name__ == "__main__":
     unittest.main()

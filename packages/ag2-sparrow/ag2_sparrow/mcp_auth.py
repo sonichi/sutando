@@ -6,6 +6,7 @@ the agent's MCP client reaches AG2 Space MCP, including Room Commons Actions, un
 agent's own room membership and grants.
 
     ag2-sparrow-mcp headers   # {"Authorization": "Bearer <access token>"}, for headersHelper
+    ag2-sparrow-mcp headers --token-key KEY   # the same, from KEY in the .env AG2_DEVICE_ENV names
     ag2-sparrow-mcp setup     # the `claude mcp add-json` line that wires `headers` in
     ag2-sparrow-mcp acp       # one ACP `McpServer` (http, with that header), for an ACP client
     ag2-sparrow-mcp descriptor --env-file <the agent's .env>  # the stdio `ag2-mcp-proxy` descriptor for it
@@ -21,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 import urllib.error
@@ -37,6 +39,7 @@ HTTP_TIMEOUT_S = 3
 USER_AGENT = "sutando-gateway-client/1.0"
 SERVER_NAME = "ag2-space"
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+TOKEN_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # The tools a per-tool permission policy (the Antigravity adapter's) grants: rooms, Commons Actions, tasks.
 # Never: agent link/unlink, setup steps, relay-token issuance, events, Space-level execution, ui.*.
 OWNER_TOOLS = frozenset({
@@ -68,6 +71,25 @@ def resolve_gateway() -> Gateway:
     """The relay URL and bearer exactly as the bridge resolves them (env, device .env, vault)."""
     from . import remote_gateway_bridge as bridge
     return bridge.URL, bridge.TOKEN, bridge._FOUND.source_file
+
+
+def gateway_from_env_key(env_file: str, key: str) -> Gateway:
+    """The relay URL and bearer in `key` (`<relay_url>|<secret>`) of the 0600 .env at `env_file`, alone:
+    no other file, the environment or the vault is read, so a second agent's token never mixes with the first."""
+    if not TOKEN_KEY_RE.fullmatch(key or ""):
+        raise McpAuthError(f"--token-key {key!r} is not an environment variable name")
+    if not env_file:
+        raise McpAuthError(f"--token-key {key} needs AG2_DEVICE_ENV, the .env that holds it")
+    from .bounded_file_read import read_private
+    from .gateway_credential_sources import _assignments
+    from .gateway_credentials import parse_onboarding_token
+    text, why = read_private(env_file)
+    if text is None:
+        raise McpAuthError(f"{env_file} was refused ({why or 'missing'})")
+    url, bearer = parse_onboarding_token(_assignments(text, (key,)).get(key, ""))
+    if not url or not bearer:
+        raise McpAuthError(f"{env_file} has no {key}='<relay_url>|<secret>' line")
+    return url.rstrip("/"), bearer, env_file
 
 
 def _safe_url(field: str, value: object) -> str:
@@ -168,37 +190,41 @@ def headers(gateway: Gateway) -> dict:
     return {"Authorization": f"Bearer {mint(mint_url, bearer)}"}
 
 
-def _helper_command(env_file: str, source_root: str = "") -> str:
+def _helper_command(env_file: str, source_root: str = "", token_key: str = "") -> str:
     parts = []
+    tail = ["--token-key", shlex.quote(token_key)] if token_key else []
     if env_file:
         parts.append(f"AG2_DEVICE_ENV={shlex.quote(env_file)}")
     root = Path(__file__).resolve().parents[1]
     if root.is_file():  # running from the zipapp
         parts.append(f"PYTHONPATH={shlex.quote(str(root))}")
-        parts += [shlex.quote(sys.executable), "-m", "ag2_sparrow.mcp_auth", "headers"]
+        parts += [shlex.quote(sys.executable), "-m", "ag2_sparrow.mcp_auth", "headers"] + tail
         return " ".join(parts)
     if source_root:
         # A source checkout with no install: -I keeps the client's cwd and PYTHONPATH off sys.path.
         code = (f"import sys; sys.path.insert(0, {source_root!r}); "
-                "from ag2_sparrow.mcp_auth import main; raise SystemExit(main(['headers']))")
+                f"from ag2_sparrow.mcp_auth import main; raise SystemExit(main({['headers'] + tail!r}))")
         parts += [shlex.quote(sys.executable), "-I", "-c", shlex.quote(code)]
         return " ".join(parts)
     # The console script, not `python -m`: -m puts the client's cwd first on sys.path.
     script = Path(sys.executable).with_name("ag2-sparrow-mcp")
     if script.is_file():
-        parts += [shlex.quote(str(script)), "headers"]
+        parts += [shlex.quote(str(script)), "headers"] + tail
     else:
-        parts += [shlex.quote(sys.executable), "-m", "ag2_sparrow.mcp_auth", "headers"]
+        parts += [shlex.quote(sys.executable), "-m", "ag2_sparrow.mcp_auth", "headers"] + tail
     return " ".join(parts)
 
 
-def setup_entry(gateway: Gateway, source_root: str = "") -> dict:
+def setup_entry(gateway: Gateway, source_root: str = "", token_key: str = "") -> dict:
     """The Claude Code MCP entry: the discovered MCP URL, authorized by the `headers` helper.
 
-    `source_root` is a source checkout's packages/ag2-sparrow, for a client with no install."""
+    `source_root` is a source checkout's packages/ag2-sparrow, for a client with no install;
+    `token_key`, when set, is the .env key the helper reads instead of the bridge's resolution."""
     url, bearer, env_file = _require(gateway)
+    if token_key and (not env_file or not TOKEN_KEY_RE.fullmatch(token_key)):
+        raise McpAuthError(f"--token-key {token_key!r} needs a valid name and the .env file that holds it")
     _mint_url, mcp_url = discover(url, bearer)
-    return {"type": "http", "url": mcp_url, "headersHelper": _helper_command(env_file, source_root)}
+    return {"type": "http", "url": mcp_url, "headersHelper": _helper_command(env_file, source_root, token_key)}
 
 
 def acp_entry(gateway: Gateway) -> dict:
@@ -272,12 +298,16 @@ def main(argv=None, resolve: Callable[[], Gateway] = resolve_gateway) -> int:
     parser = argparse.ArgumentParser(prog="ag2-sparrow-mcp", description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("headers", "setup", "acp", "descriptor"))
     parser.add_argument("--env-file", default="", help="descriptor: the agent's own .env the stdio proxy reads")
+    parser.add_argument("--token-key", default="", help="read the token from this key of the AG2_DEVICE_ENV .env")
     args = parser.parse_args(argv)
     try:
         if args.command == "descriptor":
             print(json.dumps(stdio_descriptor(args.env_file)))
             return 0
-        gateway = resolve()
+        if args.token_key:
+            gateway = gateway_from_env_key(os.environ.get("AG2_DEVICE_ENV", ""), args.token_key)
+        else:
+            gateway = resolve()
         if args.command == "headers":
             print(json.dumps(headers(gateway)))
         elif args.command == "acp":
