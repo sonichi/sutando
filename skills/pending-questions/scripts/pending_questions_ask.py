@@ -425,7 +425,7 @@ def _clip(text: str, limit: int) -> str:
 
 
 def room_question_call(ask_id: str, question: str, context: Optional[str], default_action: Optional[str],
-                       reason: Optional[str], options, dest: Destination, link: Optional[str] = None) -> dict:
+                       reason: Optional[str], options, dest: Destination) -> dict:
     """The `room.action.execute` call that asks this question on the task: Approve (the default)
     first, then the options, each button `Label: what it does`; ValueError when it cannot be one."""
     facts = dest.question or {}
@@ -436,7 +436,8 @@ def room_question_call(ask_id: str, question: str, context: Optional[str], defau
         raise ValueError(f"{len(choices)} choices; a room question takes 1 to {QUESTION_MAX_OPTIONS}")
     buttons = [{"id": aid, "label": _clip(f"{label}: {what}" if what else label, QUESTION_LABEL_MAX)}
                for (aid, _), (label, what) in zip(card_actions(default_action, options), choices)]
-    prompt = _clip(card_message(question, context, default_action, reason, options, link), QUESTION_PROMPT_MAX)
+    # No row link: a question never sends the owner to edit a row.
+    prompt = _clip(card_message(question, context, default_action, reason, options), QUESTION_PROMPT_MAX)
     args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets"}
     for key in ("reply_to", "thread_root"):
         if facts.get(key):
@@ -680,7 +681,7 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
     record and the held question. False (with `question_error`) leaves the ask to the card or text."""
     ws = Path(out["workspace"])
     try:
-        call = room_question_call(out["ask_id"], question, context, default_action, reason, options, dest, link)
+        call = room_question_call(out["ask_id"], question, context, default_action, reason, options, dest)
         name = published_name(ws, proactive_filename(out["ask_id"], dest.bridge))
         out["question"]["asked_by"] = asked_by(ws, name)
         RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now)

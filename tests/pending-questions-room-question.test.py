@@ -105,7 +105,7 @@ class _Ws(unittest.TestCase):
             self.addCleanup(patcher.stop)
         os.environ.pop("SUTANDO_WORKER_ID", None)
         self.db = FakeDb()
-        self.store = pqs.RoomDbStore(self.db, lock=self.ws / "state" / "pq-db.lock")
+        self.store = pqs.RoomDbStore(self.db, lock=self.ws / "state" / "pq-db.lock", link="https://db.example.test/pq")
         p = mock.patch.object(room_db, "room_store", return_value=(self.store, "the fixture room"))
         p.start()
         self.addCleanup(p.stop)
@@ -197,6 +197,8 @@ class TheCall(_Ws):
         self.assertIn("Merge #12 now?", a["prompt"])
         self.assertIn("Why Approve: CI is green", a["prompt"])
         self.assertLessEqual(len(a["prompt"]), pqa.QUESTION_PROMPT_MAX)
+        self.assertIn("Hold: wait for the CLA", a["prompt"], "the choices read without the buttons too")
+        self.assertNotIn("row", a["prompt"].lower(), "never sends the owner to edit a row")
 
     def test_options_alone_are_the_buttons_as_given(self):
         call = self.ask(self.task(), default_action=None, reason=None,
