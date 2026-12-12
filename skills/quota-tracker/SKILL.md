@@ -52,7 +52,7 @@ The status line reports only the 5-hour and 7-day windows, and either can be abs
 - **Cadence.** At most once per `QUOTA_USAGE_REPORT_INTERVAL_S` seconds per account (default 600, never below 300). A failed fetch (no report, a report without rows, a timeout after 60 seconds) waits the interval, then twice it, up to 2 hours; a success resets that. `/usage`'s own endpoint is rate limited, and a rate-limited answer is a failed fetch.
 - **What is recorded.** `src/quota_record.py` files the rows under the session's account as the entry's `usage_report` block: `weekly_scoped` (model name as the report gives it, used percentage, reset), `weekly_all`, `session` when present, the read time and a staleness bound of three intervals. A used percentage above 100 is stored as 100 (the limit is reached); a negative or non-finite one, an unknown kind or a malformed row is skipped; a model name keeps only letters, digits, spaces, dots and hyphens. A report with no usable row writes nothing and counts as a failed fetch. A status line write carries the block across.
 - **Who reads it.** `src/quota_status.py` `scoped_lanes()` returns the lanes of a block read within its bound whose window has not reset, most used first; anything older is dropped, never shown as current. A `session` row fills the 5-hour window only when the status line did not report one. `read-quota.py` shows the most-used lane as the top-tier weekly lane (`7d-oi window (<model>)`, `utilization_7d_oi` and `model_7d_oi` in `--json`) when the proxy's `7d_oi` header is absent, so `quota-tier.py` can bind on it. The status line's own short line adds `<model> <used>%`.
-- **Config.** `QUOTA_USAGE_REPORT_ENABLED` (default `true`) turns the fetch off. `QUOTA_SCOPED_WEEKLY_PUBLISH` (default `false`) adds the lanes to the heartbeat block (below); off by default until the broker is known to accept the field.
+- **Config.** `QUOTA_USAGE_REPORT_ENABLED` (default `true`) turns the fetch off. `QUOTA_SCOPED_WEEKLY_PUBLISH` (default `true`) adds the lanes to the heartbeat block (below); `false` leaves them out.
 
 ## Which account a record is
 
@@ -128,7 +128,7 @@ Times are epoch seconds. `limit_state` is `allowed`, `overage` or `rejected`. `r
 - Not sent from a Codex core or a standalone Sparrow.
 - `QUOTA_STATUS_PUBLISH` (`manifest.json` `config`, default `true`; env overrides): `false` stops it at the gateway's next start.
 
-- With `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default `false`; read at the gateway's start), the block also carries `weekly_scoped`: each fresh model-scoped weekly lane, most used first, as `{"model": "<the report's display name>", "used_pct": 41.0, "resets_at": 1796547600}`. It is left out when there is none. A lane added, removed or moved by 1 point counts as a change. Example: `contracts/quota_status.v1/heartbeat-scoped.json`.
+- With `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default `true`; read at the gateway's start), the block also carries `weekly_scoped`: each fresh model-scoped weekly lane, most used first, as `{"model": "<the report's display name>", "used_pct": 41.0, "resets_at": 1796547600}`. It is left out when there is none. A lane added, removed or moved by 1 point counts as a change. Example: `contracts/quota_status.v1/heartbeat-scoped.json`.
 
 `python3 src/quota_status.py show` prints the block as it would be sent now (`show --scoped` with the lanes).
 

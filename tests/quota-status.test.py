@@ -642,6 +642,12 @@ class Switch(unittest.TestCase):
         self.assertFalse(skill_config.enabled("QUOTA_STATUS_PUBLISH", self.MANIFEST,
                                               environ={"QUOTA_STATUS_PUBLISH": "false"}))
 
+    def test_scoped_weekly_lanes_on_by_default_and_off_by_env(self):
+        import skill_config
+        self.assertTrue(skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", self.MANIFEST, environ={}))
+        self.assertFalse(skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", self.MANIFEST,
+                                              environ={"QUOTA_SCOPED_WEEKLY_PUBLISH": "false"}))
+
 
 if __name__ == "__main__":
     unittest.main()
