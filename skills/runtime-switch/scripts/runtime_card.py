@@ -1249,11 +1249,13 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                 if lifted and not up:
                     put_back()          # an error before the core was seen up must not leave the hold lifted
             finally:
-                hand_back(ws, launch, up, clock)
-                for mark in marks:
-                    mark.unlink(missing_ok=True)
-                release(ws, rec)
-                unlock_fd(fd)
+                try:
+                    hand_back(ws, launch, up, clock)
+                finally:
+                    for mark in marks:
+                        mark.unlink(missing_ok=True)
+                    release(ws, rec)
+                    unlock_fd(fd)
     finally:
         os.close(fd)
     return _emit({**told, "restart": "requested", "rc": rc}, 0 if told["outcome"] == "done" else 1)

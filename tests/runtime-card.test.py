@@ -2198,6 +2198,22 @@ class SwitchUnderALimitHold(Base):
                 self.assertIsNotNone(free, "the inbox has its launch back")
                 free.close()
 
+    def test_a_failed_stand_down_after_the_core_came_up_still_clears_the_switch(self):
+        # Review: a stand-down write that raised skipped the cleanup after it, leaving this attempt's record.
+        import core_held_inbox as chi
+
+        def boom(*a, **k):
+            raise OSError("stand-down write failed")
+        with mock.patch.object(chi, "stand_down", boom), self.assertRaises(OSError):
+            self.carded()
+        self.assertEqual((self.restarts, self.hold()["status"]), (["claude"], "cleared"), "the switch came up")
+        self.assertFalse(self.ws.joinpath(*rtc.RUNNING).exists(), "the switch-attempt record is released")
+        self.assertEqual(list(self.ws.joinpath(*rtc.HANDOFF_DIR).glob(f"{self.attempt}-*")), [],
+                         "its handoff marks are removed")
+        free = chi.reserve_launch(self.ws)
+        self.assertIsNotNone(free, "the inbox has its launch back")
+        free.close()
+
     def test_an_error_while_taking_over_the_launch_lets_it_go(self):
         # Review: an error right after the launch was reserved left its handle open.
         import core_held_inbox as chi
