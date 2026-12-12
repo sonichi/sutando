@@ -477,7 +477,9 @@ leaves the hook's files alone:
   running its old script. `install` prints a `REQUIRED hook:` line and the
   definition, for the hook to be updated through the hooks tool. A locally
   modified running script is shown as a diff and nothing is staged unless you
-  pass `--force`.
+  pass `--force`. A script any ag2-sparrow release shipped (its sha256 is in
+  `RELEASED_SCRIPT_SHA256`, or this host recorded writing it) is not a local
+  edit, so a re-setup on a host with an earlier setup needs no `--force`.
 
 The config and the keepawake task file are written only when their content
 changes, each to a temporary file renamed into place. Every hook run (not a
@@ -870,7 +872,8 @@ and any directory the target created), the copies are put back, and the files mu
 hash equal to it; a file in an `ag2_sparrow*` directory that is nobody's known
 file is kept and fails the check; the outcome is `rolled-back` only when that held and the previous
 version runs connected again, else `restore-failed`, and the health row reports
-`upgrade-failed` either way. After `restore-failed` the files are unverified, so
+`upgrade-failed` either way, until that target or a later version is installed and no
+recovery is held. After `restore-failed` the files are unverified, so
 Sparrow is left stopped and the hook wakes the agent once with a notice. While an
 attempt is held this way (or left in a mutating phase, or the journal
 `hatch-upgrade.json` exists but is not one the writer can leave: unparseable, without

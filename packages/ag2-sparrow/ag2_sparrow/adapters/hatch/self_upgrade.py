@@ -361,14 +361,20 @@ def save_state(state_dir: Path, state: dict) -> None:
 
 
 def failed_since(state_dir: Path, installed: str = __version__) -> "float | None":
-    """When the failed upgrade to or from this version failed; None when none did. An
-    unreadable journal counts as failed, since its last write."""
+    """When the failed upgrade to or from this version failed; None when none did, or when its
+    target or a later version is installed and no recovery is held. An unreadable journal
+    counts as failed, since its last write."""
     try:
         failed = load_state(state_dir).get("failed")
     except JournalError:
         with contextlib.suppress(OSError):
             return state_path(state_dir).stat().st_mtime
         return time.time()
+    if isinstance(failed, dict):
+        now_at, target = parse_version(installed), parse_version(failed.get("target"))
+        if now_at is not None and target is not None and now_at >= target \
+                and recovery_blocked(state_dir) is None:
+            return None
     if isinstance(failed, dict) and installed in (failed.get("from"), failed.get("target")):
         at = failed.get("at")
         return float(at) if isinstance(at, (int, float)) else time.time()
