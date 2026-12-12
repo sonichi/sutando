@@ -215,8 +215,8 @@ pending, the first line to that task's conversation names the position: one ahea
 after the one I'm on."; more, "Got it, N in line before this one." One line per task, in its own
 conversation, voice included; never narrate the queue anywhere else.
 
-The script is fail-open — always continue the task regardless of exit code. Only skip for
-immediate one-sentence answers that require no tool calls.
+The script is fail-open — always continue the task regardless of exit code. Outside s.space,
+skip only for immediate one-sentence answers that need no tool calls; s.space follows step 2.
 
 ## Agent activity (what the owner sees you doing)
 
