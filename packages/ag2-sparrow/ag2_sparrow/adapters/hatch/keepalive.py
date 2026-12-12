@@ -155,8 +155,8 @@ REPAIR_TIMEOUT_S = 600
 # Placeholders are shell words install fills; the script runs with no ag2-sparrow importable.
 REPAIR_SCRIPT = """#!/bin/sh
 {marker}
-# The scheduled keepalive. When the listener's command or package is gone it reinstalls the
-# wheel recorded here, only while that wheel's sha256 is the recorded one, then runs keepawake.
+# The scheduled keepalive. When the listener's command no longer runs it reinstalls the wheel
+# recorded here, only while that wheel's sha256 is the recorded one, then runs keepawake.
 CMD={cmd}
 PY={py}
 BASE={base}
@@ -165,14 +165,48 @@ WHEEL={wheel}
 PIN={pin}
 LOG={log}
 OUT={out}
+ENABLED={enabled}
+CONFIG={config}
+TOKEN={token}
+LOCK={lock}
 
 say() {{
   line="$(date -u +%Y-%m-%dT%H:%M:%SZ) repair $*"
   printf '%s\\n' "$line"
   printf '%s\\n' "$line" >>"$LOG" 2>/dev/null
 }}
+fail() {{
+  say "outcome=failed reason=$1 see=$OUT"
+  exit 1
+}}
+pip_install() {{
+  python=$1
+  shift
+  timeout {repair_timeout} "$python" -m pip install --disable-pip-version-check "$@" >>"$OUT" 2>&1
+}}
 
-if ! [ -x "$CMD" ] || ! "$PY" -c 'import ag2_sparrow' >/dev/null 2>&1; then
+# A schedule that outlives the install, its config or its token does nothing.
+if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
+  printf '%s\\n' "keepawake: this install is not enabled; nothing was done"
+  exit 0
+fi
+
+# One run at a time: a second run leaves the first to finish.
+if ! mkdir "$LOCK" 2>/dev/null; then
+  holder=$(cat "$LOCK/pid" 2>/dev/null)
+  if [ -n "$holder" ]; then
+    kill -0 "$holder" 2>/dev/null && exit 0
+  else
+    [ -n "$(find "$LOCK" -maxdepth 0 -mmin +{lock_stale_min} 2>/dev/null)" ] || exit 0
+  fi
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || exit 0
+fi
+printf '%s\\n' "$$" >"$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+trap 'exit 1' HUP INT TERM
+
+if ! "$CMD" --help >/dev/null 2>&1; then
   if ! [ -f "$WHEEL" ]; then
     say "outcome=refused reason=wheel-missing wheel=$WHEEL"
     exit 1
@@ -189,17 +223,36 @@ if ! [ -x "$CMD" ] || ! "$PY" -c 'import ag2_sparrow' >/dev/null 2>&1; then
   fi
   mkdir -p "${{OUT%/*}}"
   if [ -n "$VENV" ]; then
-    [ -x "$BASE" ] || BASE=$(command -v python3) || {{ say "outcome=failed reason=no-python"; exit 1; }}
-    "$BASE" -m venv "$VENV" >>"$OUT" 2>&1 || {{ say "outcome=failed reason=venv see=$OUT"; exit 1; }}
+    [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
+    NEW="$VENV.new.$$"
+    OLD="$VENV.old.$$"
+    rm -rf "$VENV".new.* "$VENV".old.*
+    # Built beside the environment and moved into place, so a killed run leaves no half of one.
+    "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 || {{ rm -rf "$NEW"; fail venv; }}
+    pip_install "$NEW/bin/python" "$WHEEL" || {{ rm -rf "$NEW"; fail pip-install; }}
+    if [ -e "$VENV" ]; then mv "$VENV" "$OLD" || fail swap; fi
+    mv "$NEW" "$VENV" || fail swap
+    rm -rf "$OLD"
+    # A venv's commands name the path they were made at, so they are written again in place.
+    pip_install "$VENV/bin/python" --force-reinstall --no-deps "$WHEEL" || fail pip-install
+  else
+    pip_install "$PY" --force-reinstall --no-deps "$WHEEL" && pip_install "$PY" "$WHEEL" || fail pip-install
   fi
-  timeout {repair_timeout} "$PY" -m pip install --disable-pip-version-check --force-reinstall --no-deps "$WHEEL" >>"$OUT" 2>&1 \\
-    && timeout {repair_timeout} "$PY" -m pip install --disable-pip-version-check "$WHEEL" >>"$OUT" 2>&1 \\
-    || {{ say "outcome=failed reason=pip-install see=$OUT"; exit 1; }}
-  [ -x "$CMD" ] || {{ say "outcome=failed reason=command-still-missing command=$CMD"; exit 1; }}
+  "$CMD" --help >/dev/null 2>&1 || fail command-still-missing
   say "outcome=reinstalled wheel=$WHEEL"
 fi
-exec {keepawake}
+{keepawake}
 """
+LOCK_STALE_MIN = 30
+
+
+def enabled_path() -> Path:
+    """Present while this install's keepalive is meant to run; uninstall removes it."""
+    return _cli.config_path().with_name("keepawake.enabled")
+
+
+def repair_lock_path() -> Path:
+    return _cli.config_path().with_name("keepawake.lock")
 
 
 def repair_path() -> Path:
@@ -243,8 +296,11 @@ def render_repair(cfg: dict) -> str:
     base = getattr(sys, "_base_executable", None) or sys.executable
     words = {"cmd": _command(cfg), "py": cfg.get("SPARROW_PYTHON") or sys.executable,
              "base": base if venv else "", "venv": venv, "wheel": wheel, "pin": pin,
-             "log": str(log_path(cfg)), "out": str(_state_dir(cfg) / "hatch-keepalive-repair.log")}
+             "log": str(log_path(cfg)), "out": str(_state_dir(cfg) / "hatch-keepalive-repair.log"),
+             "enabled": str(enabled_path()), "config": str(_cli.config_path()),
+             "token": str(_cli.device_env_path()), "lock": str(repair_lock_path())}
     return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
+                                lock_stale_min=LOCK_STALE_MIN,
                                 keepawake=keepawake_command(_command(cfg)),
                                 **{k: shlex.quote(v) for k, v in words.items()})
 
@@ -256,10 +312,16 @@ def scheduled_command(cfg: dict) -> str:
     return keepawake_command(_command(cfg))
 
 
+def disable_repair() -> None:
+    """Mark this install's keepalive as not meant to run: a schedule that still fires does nothing."""
+    enabled_path().unlink(missing_ok=True)
+
+
 def install_repair(cfg: dict) -> None:
     """Write the repair script for a recorded pinned wheel; without one, remove ours."""
     path = repair_path()
     if pinned_wheel(cfg):
+        _cli._write(enabled_path(), "", 0o600)
         _cli._install_file(path, render_repair(cfg), 0o700, refuse_drift=False, force=True)
     elif path.is_file() and REPAIR_MARKER in path.read_text(encoding="utf-8", errors="replace"):
         path.unlink()
@@ -428,6 +490,11 @@ def uninstall_tasks(cfg: dict) -> int:
             rc = 1
     for name in ("hatch-keepalive.json", "hatch-keepalive-probe.json"):
         (_state_dir(cfg) / name).unlink(missing_ok=True)
+    disable_repair()
+    if repair_path().is_file():
+        print(f"disabled: {repair_path()} is kept and now does nothing, so a scheduled task that "
+              f"still runs it reinstalls and starts nothing; delete the {task_name()} task from "
+              "your scheduler")
     print(f"The keepalive log {log_path(cfg)} was kept.")
     return rc
 

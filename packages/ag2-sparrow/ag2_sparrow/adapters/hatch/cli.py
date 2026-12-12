@@ -997,6 +997,7 @@ def _install(args) -> int:
                                        reply_command, mxid=args.mxid,
                                        may_start=not (args.no_start or held))
     if args.no_keepalive:
+        keepalive.disable_repair()
         print("skipped: the keepalive task (--no-keepalive)")
     else:
         keepalive.install_tasks(read_config(config_path()), args.force)

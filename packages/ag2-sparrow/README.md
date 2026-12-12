@@ -701,23 +701,48 @@ is no longer there, and nothing restarts Sparrow. Two things prevent that:
   line names that script in place of the keepawake command. A later `install`
   that names no wheel keeps the recorded one.
 
-Each run of the script first checks that the recorded command is an executable
-file and that its Python imports `ag2_sparrow`. When both hold it runs
-keepawake under `timeout 120`, as before. When either fails it checks the
-wheel's sha256 against the recorded one, recreates the venv when the install
-was in one, runs `pip install` on that wheel (the wheel itself with
-`--force-reinstall --no-deps`, then once more for missing dependencies), and
-runs keepawake, which starts Sparrow. It appends one line to the keepalive log
-and prints it: `<time> repair outcome=reinstalled wheel=<path>`. A wheel that
-is missing or whose sha256 changed is not installed: the line is `repair
-outcome=refused reason=wheel-missing` or `reason=wheel-sha256-mismatch`, the
-run exits 1 and Sparrow is not started. A failed venv or pip step is `repair
+Each run of the script, in order:
+
+1. **Is this install meant to run?** It needs three files: the marker
+   `~/.config/ag2-sparrow-hatch/keepawake.enabled`, the install config, and the
+   relay token's env file. `install` writes the marker with the script;
+   `uninstall --keepalive` and `install --no-keepalive` remove it. Without all
+   three the run prints `keepawake: this install is not enabled; nothing was
+   done` and exits 0: a scheduled task that outlives the install neither
+   reinstalls nor starts anything. `uninstall --keepalive` keeps the script for
+   that reason, says so, and names the scheduler task to delete. An agent
+   deleted or revoked on the server is not visible here: the token file is
+   still there, so removing the install (or the token file) is what stops it.
+2. **One run at a time.** It takes `~/.config/ag2-sparrow-hatch/keepawake.lock`
+   (a directory holding the run's pid) without waiting. A second run while the
+   first is alive exits 0 and prints nothing. A lock whose pid is gone, or one
+   with no pid older than 30 minutes, is taken over.
+3. **Does the command run?** `<command> --help`. When it does, keepawake runs
+   under `timeout 120`, as before.
+4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
+   one. For a venv install a new environment is built beside the old one
+   (`<venv>.new.<pid>`), the wheel and its dependencies are installed there,
+   and it is moved into place; a run killed before the move leaves the old
+   environment untouched, and the next run removes the leftover. The wheel is
+   then installed once more in place (`--force-reinstall --no-deps`), because a
+   venv's commands name the path they were made at; a run killed there leaves
+   a command that does not run, which step 3 of the next run catches. An
+   install outside a venv has nothing to swap: pip reinstalls it in place.
+   Then keepawake runs and starts Sparrow.
+
+A reinstall appends one line to the keepalive log and prints it: `<time>
+repair outcome=reinstalled wheel=<path>`. A wheel that is missing or whose
+sha256 changed is not installed: the line is `repair outcome=refused
+reason=wheel-missing` or `reason=wheel-sha256-mismatch`, the run exits 1 and
+Sparrow is not started. A failed venv, pip or move step is `repair
 outcome=failed reason=...` with the path of its output,
 `<state dir>/hatch-keepalive-repair.log`. The script needs only `sh`,
 `timeout`, `sha256sum` or `shasum`, and a `python3`; the wheel's dependencies
-come from the package index when they are missing too. After a self-upgrade
-the recorded wheel is the older, pinned one: a reinstall puts that version
-back and the next keepawake upgrades again.
+come from the package index. After a self-upgrade the recorded wheel is the
+older, pinned one: a reinstall puts that version back and the next keepawake
+upgrades again. The lock is the script's own: a self-upgrade in progress holds
+a different one, so a run that finds the command not running during an upgrade
+can reinstall over it.
 
 ### Keepalive: one scheduled task and the health panel
 
