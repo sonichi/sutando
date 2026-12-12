@@ -186,16 +186,15 @@ With `--default` or `--option`, a question bound for s.space is asked as a decis
 **Call notify BEFORE doing any work** — the notification must be the first thing the user sees
 after sending a task, not silence followed by a result minutes later.
 
-s.space is the exception: the platform shows each agent's pickup and working
-status under the message, so no notify message is sent.
-
-**Voice message tasks:** notify BEFORE calling the transcription script. Transcription takes
-10–30 seconds — the user should never wait in silence while you transcribe.
+**Voice message tasks, on every channel (s.space too):** notify BEFORE the transcription
+script (10–30 s); the s.space rule below does not apply.
 - See `[File attached: ...]` in task → notify "Got your voice message, give me a moment." → THEN transcribe
 
 **All other tasks:** correct sequence:
 1. Read task file
-2. **Call notify immediately** (before any web searches, file reads, or analysis)
+2. **Call notify immediately** (before any searches, reads, or analysis). On s.space
+   (`source: ag2space`) instead: a quick answer gets none; work over ~1 minute gets one line
+   in the asker's language: what you will do, about how long, and that you will reply there.
 3. Do the work
 4. Send a checkpoint update at natural milestones
 5. Return result
@@ -216,10 +215,8 @@ pending, the first line to that task's conversation names the position: one ahea
 after the one I'm on."; more, "Got it, N in line before this one." One line per task, in its own
 conversation, voice included; never narrate the queue anywhere else.
 
-Send a second update at meaningful checkpoints (e.g. "Done with the research — writing up now.").
-
-The script is fail-open — always continue the task regardless of exit code. Only skip for
-immediate one-sentence answers that require no tool calls.
+The script is fail-open — always continue the task regardless of exit code. Outside s.space,
+skip only for immediate one-sentence answers that need no tool calls; s.space follows step 2.
 
 ## Agent activity (what the owner sees you doing)
 

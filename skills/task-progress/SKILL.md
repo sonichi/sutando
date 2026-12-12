@@ -27,6 +27,7 @@ to the task result file so the bridge archives the task without sending a duplic
 
 When a task contains a voice attachment (`[File attached: ...]`), notify BEFORE calling the
 transcription script. Transcription takes 10–30 seconds — the user should not wait in silence.
+This holds on every channel, s.space included: the s.space rule below does not apply to it.
 
 Wrong order:
 1. Read task (sees voice attachment)
@@ -70,8 +71,13 @@ No notification needed for:
 - A factual answer you can give immediately from memory
 - A one-sentence reply
 
-**When in doubt, notify.** A false positive (notifying for a 30-second task) is far less
-annoying than silence for 2 minutes on a research task.
+**When in doubt, notify** — except on s.space. A false positive (notifying for a 30-second
+task) is far less annoying than silence for 2 minutes on a research task.
+
+**s.space (`source: ag2space`):** the platform already shows pickup, so a quick answer gets no
+separate line. Notify only before work over about a minute, with one line in the asker's
+language: what you will do, about how long, and that you will reply there. Voice message
+tasks keep their immediate notify (above).
 
 ## How to use
 
