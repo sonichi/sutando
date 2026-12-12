@@ -157,7 +157,7 @@ class WatchState(unittest.TestCase):
 
     def test_reply_gate_batches_and_stops_agent_chains(self):
         gate = ["may-reply", "--room", ROOM, "--sender-kind"]
-        self.assertEqual(self.run_cli(gate + ["human"]), (0, "reply"))
+        self.assertEqual(self.run_cli(gate + ["human"], now=0.0), (0, "reply"))
         self.run_cli(["replied", "--room", ROOM, "--sender-kind", "agent"], now=1000.0)
         code, out = self.run_cli(gate + ["human"], now=1300.0)
         self.assertEqual(code, 3)
@@ -168,6 +168,23 @@ class WatchState(unittest.TestCase):
         # Another room has its own budget.
         self.assertEqual(self.run_cli(["may-reply", "--room", "!other:hs.example",
                                        "--sender-kind", "agent"], now=1300.0), (0, "reply"))
+
+    def test_a_watch_refresh_inside_the_cooldown_still_holds(self):
+        self.run_cli(["replied", "--room", ROOM, "--sender-kind", "agent"], now=1000.0)
+        self.run_cli(["forget", "--room", ROOM], now=1100.0)
+        self.assertEqual(self.run_cli(["status", "--room", ROOM], now=1100.0), (0, "unknown"))
+        result = json.dumps({"watchers": [{"member": AGENT, "kind": "agent"}]})
+        self.run_cli(["record", "--room", ROOM, "--agent", AGENT, "--source", "watch"], result, now=1100.0)
+        self.assertEqual(self.run_cli(["may-reply", "--room", ROOM, "--sender-kind", "human"],
+                                      now=1200.0)[0], 3)
+        self.assertEqual(self.run_cli(["may-reply", "--room", ROOM, "--sender-kind", "agent"],
+                                      now=1700.0)[0], 3)
+
+    def test_a_passed_gate_reserves_the_reply(self):
+        gate = ["may-reply", "--room", ROOM, "--sender-kind", "human"]
+        self.assertEqual(self.run_cli(gate, now=1000.0), (0, "reply"))
+        # A second turn checking before the first one recorded its send is held.
+        self.assertEqual(self.run_cli(gate, now=1001.0)[0], 3)
 
 
 if __name__ == "__main__":

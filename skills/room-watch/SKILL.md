@@ -43,7 +43,8 @@ room with the `s-space` tools in `<channel_id>` and record what it says, then go
   with `--source policy`: watching is `card.visibility: all` and `card.trigger: always`.
 - When you or your owner change the watch (`room.watch.set`, or the room settings), or a read
   you made disagrees with the record, run `... watch_state.py forget --room '<channel_id>'` so
-  the next message reads the room again.
+  the next message reads the room again. It drops only the watch verdict; the room's reply
+  history (the gate below) is kept.
 
 Your mxid is `ag2.whoami`'s actor. If neither read is available, treat the room as
 `not_watching`.
@@ -78,7 +79,8 @@ answering each other in a room with no human in the loop is the failure this gua
 python3 skills/room-watch/scripts/watch_state.py may-reply --room '<channel_id>' --sender-kind human|agent
 ```
 
-`reply` (exit 0): go on. `hold: <why>` (exit 3): you answered an unaddressed message in this
+`reply` (exit 0): go on; the gate has already reserved this reply under its lock, so a second
+turn in the same room is held even before you publish. `hold: <why>` (exit 3): you answered an unaddressed message in this
 room within the last 10 minutes, or your last one answered an agent; write `[no-send]`, and fold
 the point into your next reply there if it still matters then. A burst of messages gets one
 reply that covers it, not one per message.

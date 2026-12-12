@@ -11,8 +11,9 @@ Usage:
   watch_state.py record    --room <id> --agent <mxid> --source watch|policy   # Action result JSON on stdin
       prints the verdict it stored
   watch_state.py forget    --room <id>
+      drops the watch verdict only; the room's reply history stays
   watch_state.py may-reply --room <id> --sender-kind human|agent [--window 600] [--agent-window 3600]
-      prints `reply` (exit 0) or `hold: <why>` (exit 3)
+      prints `reply` (exit 0, and the reply is reserved under the lock) or `hold: <why>` (exit 3)
   watch_state.py replied   --room <id> --sender-kind human|agent
       notes that an unaddressed message in the room was answered just now
 """
@@ -33,6 +34,7 @@ from workspace_default import status_path, write_status  # noqa: E402
 
 STATE_NAME = "room-watch.json"
 HOLD = 3
+WATCH_FIELDS = ("watching", "source", "checked_at", "event_id")
 
 
 def _load(path: Path) -> dict:
@@ -101,10 +103,16 @@ def record(workspace: Optional[Path], room: str, agent: str, source: str, result
     return "watching" if verdict else "not_watching"
 
 
-def may_reply(workspace: Optional[Path], room: str, sender_kind: str, window: float,
-              agent_window: float, now: float) -> Optional[str]:
-    """None when an unaddressed reply may go out now, else why it is held."""
-    entry = _entry(workspace, room)
+def forget(workspace: Optional[Path], room: str) -> None:
+    def change(entry):
+        for field in WATCH_FIELDS:
+            entry.pop(field, None)
+        return entry or None
+    _update(workspace, room, change)
+
+
+def _hold_reason(entry: dict, sender_kind: str, window: float, agent_window: float,
+                 now: float) -> Optional[str]:
     last = entry.get("last_reply_at")
     if isinstance(last, (int, float)):
         if now - last < window:
@@ -113,6 +121,21 @@ def may_reply(workspace: Optional[Path], room: str, sender_kind: str, window: fl
                 and now - last < agent_window):
             return "last unaddressed reply here answered an agent; no agent-to-agent chain"
     return None
+
+
+def may_reply(workspace: Optional[Path], room: str, sender_kind: str, window: float,
+              agent_window: float, now: float) -> Optional[str]:
+    """None when an unaddressed reply may go out now (and reserve it), else why it is held."""
+    verdict = []
+
+    def change(entry):
+        why = _hold_reason(entry, sender_kind, window, agent_window, now)
+        verdict.append(why)
+        if why is None:
+            entry.update(last_reply_at=now, last_reply_to=sender_kind)
+        return entry
+    _update(workspace, room, change)
+    return verdict[0]
 
 
 def replied(workspace: Optional[Path], room: str, sender_kind: str, now: float) -> None:
@@ -154,7 +177,7 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
             result = None
         print(record(workspace, args.room, args.agent, args.source, result, now))
     elif args.cmd == "forget":
-        _update(workspace, args.room, lambda entry: None)
+        forget(workspace, args.room)
     elif args.cmd == "may-reply":
         why = may_reply(workspace, args.room, args.sender_kind, args.window, args.agent_window, now)
         print("reply" if why is None else f"hold: {why}")
