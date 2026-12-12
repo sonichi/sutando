@@ -717,30 +717,35 @@ Each run of the script, in order:
    `~/.config/ag2-sparrow-hatch/keepawake.lock` and keeps it for the life of
    the process; the kernel releases it when the process ends, however it ends,
    so there is no stale lock to recover. A second run exits 0 and prints
-   nothing. `flock` is required, as it is for the hook; without it the run
-   prints `repair outcome=blocked reason=no-flock` and changes nothing.
+   nothing. Without `flock` on the host a command that runs is still started,
+   with neither lock; a repair is not attempted, and the run prints `repair
+   outcome=blocked reason=flock-missing needs=flock`.
 3. **Does the command run?** `<command> --help`. When it does, keepawake runs
    under `timeout 120`, as before.
 4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
    one. For a venv install a new environment is built beside the old one
    (`<venv>.new.<pid>`), the wheel and its dependencies are installed there,
    the new command is run there (`--help`), and only when it runs are its
-   commands pointed at the final path. Then the switch: the path of the new
-   environment is written to `<venv>.switching`, the old one is renamed to
-   `<venv>.old`, the new one renamed into place, and its command run again. If
-   it does not run, the old one is put back. `<venv>.old` and the state file
-   are removed last. An install outside a venv has nothing to swap: pip
-   reinstalls it in place. Then keepawake runs and starts Sparrow.
+   commands pointed at the final path. Then the switch, below. An install
+   outside a venv has nothing to swap: pip reinstalls it in place. Then
+   keepawake runs and starts Sparrow.
 
-The switch is one step that can be run again from any point. A run that finds
-`<venv>.switching` first finishes or undoes it: if the command in place runs,
-it only cleans up; else the new environment named there goes in; and if the
-command still does not run, the old one goes back. A rename that fails ends the
-run with `repair outcome=blocked reason=switch-not-finished` and leaves the
-state file for the next run. When neither environment can be made to run, the
-old one is in place, the wheel is kept, and each run ends with one line,
-`repair outcome=blocked reason=command-still-missing`; a run never retries
-within itself.
+**The switch.** First the journal, `<venv>.switching`, is written with the new
+environment's path: to a temporary file beside it, synced, renamed into place
+and read back. If any of that fails nothing is moved, the new environment is
+removed, and the line is `repair outcome=blocked reason=journal-not-written`.
+Then the old environment is renamed to `<venv>.old` and the new one into
+place, and its command is run. If it does not run, the new one is moved back
+out, the old one is put back, and the journal is rewritten as `restored`.
+
+The backup and the journal are removed only after the command in the final path
+has run, whether that is the new environment or the restored one. Until then
+they stay. A run that finds the journal first finishes or undoes the switch by
+the same rules before it checks anything else. A rename that fails ends the
+run with `repair outcome=blocked reason=switch-not-finished`. When neither
+environment can be made to run, the old one is in place, the wheel and the
+journal are kept, and each run ends with one line, `repair outcome=blocked
+reason=command-still-missing`; a run never retries within itself.
 
 **Uninstall and a run in progress.** The switch and the start of keepawake each
 happen under a second `flock`, on `keepawake.switch`, and each re-checks the

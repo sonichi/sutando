@@ -204,9 +204,22 @@ switch_begin() {{
 switch_end() {{
   exec 8>&-
 }}
-# Finishes or undoes a switch from any point: $STATE names the checked new environment.
+# Writes the journal by replacement and reads it back; nothing moves unless this returns 0.
+journal() {{
+  tmp="$STATE.tmp.$$"
+  if printf '%s\\n' "$1" >"$tmp" && {{ sync "$tmp" 2>/dev/null || sync 2>/dev/null || :; }} \\
+      && mv "$tmp" "$STATE" && [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$1" ]; then
+    return 0
+  fi
+  rm -f "$tmp"
+  [ -f "$STATE" ] && [ "$(cat "$STATE")" != "$1" ] && rm -f "$STATE"
+  return 1
+}}
+# Finishes or undoes a switch from any point. 0: the command runs and the backup and journal
+# are gone; 1: a step failed; 2: nothing runs, and what is left is kept.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
+  case "$new" in "$VENV".new.*) ;; *) new= ;; esac
   if ! runs "$CMD"; then
     if [ -n "$new" ] && [ -d "$new" ]; then
       if [ -e "$VENV" ] && [ -e "$VENV.old" ]; then rm -rf "$VENV" || return 1; fi
@@ -214,10 +227,15 @@ resolve() {{
       mv "$new" "$VENV" || return 1
     fi
     if ! runs "$CMD" && [ -e "$VENV.old" ]; then
+      if [ -n "$new" ] && [ -e "$VENV" ]; then mv "$VENV" "$new" || return 1; fi
       rm -rf "$VENV" || return 1
       mv "$VENV.old" "$VENV" || return 1
+      journal restored || return 1
+      [ -n "$new" ] && rm -rf "$new"
+      new=
     fi
   fi
+  runs "$CMD" || return 2
   rm -rf "$VENV.old"
   [ -n "$new" ] && rm -rf "$new"
   rm -f "$STATE"
@@ -228,8 +246,12 @@ if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
   not_enabled
 fi
 if ! command -v flock >/dev/null 2>&1; then
-  say "outcome=blocked reason=no-flock"
-  exit 1
+  # A command that runs is started without the locks; a repair is not attempted without them.
+  if [ -f "$STATE" ] || ! runs "$CMD"; then
+    say "outcome=blocked reason=flock-missing needs=flock"
+    exit 1
+  fi
+  exec {keepawake}
 fi
 # One run at a time; the kernel drops the lock when this process ends, however it ends.
 exec 9>"$LOCK"
@@ -237,7 +259,7 @@ flock -n 9 || exit 0
 
 if [ -n "$VENV" ] && [ -f "$STATE" ]; then
   switch_begin
-  resolve || fail switch-not-finished
+  resolve || [ $? = 2 ] || fail switch-not-finished
   switch_end
 fi
 
@@ -259,7 +281,7 @@ if ! runs "$CMD"; then
   mkdir -p "${{OUT%/*}}"
   if [ -n "$VENV" ]; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
-    rm -rf "$VENV".new.*
+    rm -rf "$VENV".new.* "$STATE".tmp.*
     NEW="$VENV.new.$$"
     "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
     pip_install "$NEW/bin/python" "$WHEEL" || {{ rm -rf "$NEW"; fail pip-install; }}
@@ -273,11 +295,15 @@ if ! runs "$CMD"; then
     done
     switch_begin
     rm -rf "$VENV.old"
-    printf '%s\\n' "$NEW" >"$STATE"
-    resolve || fail switch-not-finished
+    journal "$NEW" || {{ rm -rf "$NEW"; fail journal-not-written; }}
+    resolve
+    case $? in
+      0) ;;
+      2) NEW=; fail command-still-missing ;;
+      *) fail switch-not-finished ;;
+    esac
     switch_end
     NEW=
-    runs "$CMD" || fail command-still-missing
   else
     switch_begin
     pip_install "$PY" --force-reinstall --no-deps "$WHEEL" && pip_install "$PY" "$WHEEL" || fail pip-install

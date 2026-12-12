@@ -73,7 +73,7 @@ while True:
             sys.exit(1)
         time.sleep(0.02)
 """ % sys.executable
-# `mv` that on its $KILL_AT_MV-th call kills the script calling it, or on its $FAIL_AT_MV-th fails.
+# `mv` that on its n-th call kills the script calling it, fails, or empties what it moves.
 KILLING_MV = """#!/bin/sh
 n=$(($(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1))
 echo "$n" >"$MV_COUNT"
@@ -82,6 +82,7 @@ if [ "$n" = "${KILL_AT_MV:-0}" ]; then
   exit 1
 fi
 [ "$n" = "${FAIL_AT_MV:-0}" ] && exit 1
+[ "$n" = "${TRUNCATE_AT_MV:-0}" ] && : >"$1"
 exec /bin/mv "$@"
 """
 NOT_ENABLED = "keepawake: this install is not enabled; nothing was done\n"
@@ -403,16 +404,33 @@ class Run(Host):
         self.assertEqual(len(self.pip_calls()), 1)
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
-    def test_without_flock_nothing_is_changed_and_one_line_says_so(self):
-        script = self.render()
+    def no_flock_path(self) -> str:
         empty = self.root / "no-flock"
+        if empty.exists():
+            return str(empty)
         empty.mkdir()
-        for tool in ("sh", "date", "cat", "rm", "mkdir"):
+        for tool in ("sh", "date", "cat", "rm", "mkdir", "sleep"):
             os.symlink(shutil.which(tool, path="/usr/bin:/bin"), empty / tool)
-        r = self.go(script, PATH=str(empty))
+        os.symlink(self.root / "stubs" / "timeout", empty / "timeout")
+        return str(empty)
+
+    def test_without_flock_a_repair_is_not_attempted_and_the_line_names_flock(self):
+        script = self.render()
+        r = self.go(script, PATH=self.no_flock_path())
         self.assertEqual(r.returncode, 1)
-        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=no-flock\n$")
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=flock-missing needs=flock\n$")
         self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
+
+    def test_without_flock_a_command_that_runs_is_still_started(self):
+        self.put_listener()
+        script = self.render()
+        r = self.go(script, PATH=self.no_flock_path())
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual((self.read("calls"), self.read("ran")), ("", "keepalive keepawake\n"))
+        # Uninstalled, it is not started, with or without the locks.
+        (self.config_dir / "keepawake.enabled").unlink()
+        r = self.go(script, PATH=self.no_flock_path())
+        self.assertEqual((r.stdout, self.read("ran")), (NOT_ENABLED, "keepalive keepawake\n"))
 
     def test_a_new_environment_whose_command_does_not_run_never_replaces_the_old_one(self):
         r = self.go(self.old_venv(), PIP_BAD="1")
@@ -422,49 +440,105 @@ class Run(Host):
         self.assertEqual(self.left(), ["venv"])
         self.assertEqual((self.read("ran"), self.read("mv-count")), ("", ""))
 
-    def test_a_switch_stopped_at_any_rename_is_finished_by_the_next_run(self):
+    def fresh(self) -> Path:
+        for name in ("calls", "ran", "mv-count", "venv.switching"):
+            (self.root / name).unlink(missing_ok=True)
+        for made in self.root.glob("venv*"):
+            shutil.rmtree(made, ignore_errors=True)
+        return self.old_venv()
+
+    def journal(self) -> str:
+        return self.read("venv.switching")
+
+    # The script's renames, in order: 1 the journal, 2 the old environment aside, 3 the new one
+    # in; and when the new one does not run in place: 4 it back out, 5 the old one in, 6 the journal.
+    def test_a_journal_that_cannot_be_written_leaves_the_environment_untouched(self):
+        for how in ("FAIL_AT_MV", "TRUNCATE_AT_MV", "KILL_AT_MV", "in-the-way"):
+            with self.subTest(how=how):
+                script = self.fresh()
+                if how == "in-the-way":
+                    (self.root / "venv.switching").mkdir()
+                    r = self.go(script)
+                else:
+                    r = self.go(script, **{how: "1"})
+                if how == "KILL_AT_MV":
+                    self.assertEqual(r.returncode, -signal.SIGKILL)
+                else:
+                    self.assertEqual(r.returncode, 1)
+                    self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=journal-not-written see=\S+\n$")
+                    self.assertEqual([p.name for p in self.root.glob("venv.new.*")], [])
+                # Nothing moved: the one rename tried was the journal's own.
+                self.assertEqual(self.read("mv-count").strip(), "1")
+                self.assertTrue((self.venv / "old-file").exists())
+                self.assertFalse((self.root / "venv.old").exists())
+                self.assertEqual(self.read("ran"), "")
+                if how == "in-the-way":
+                    shutil.rmtree(self.root / "venv.switching")
+                else:
+                    self.assertFalse((self.root / "venv.switching").exists())
+                (self.root / "mv-count").unlink()
+                r = self.go(script)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual((self.left(), self.read("ran")), (["venv"], "keepalive keepawake\n"))
+
+    def test_a_switch_stopped_at_either_rename_is_finished_by_the_next_run(self):
         for how in ("KILL_AT_MV", "FAIL_AT_MV"):
-            for step in ("1", "2"):
+            for step in ("2", "3"):
                 with self.subTest(how=how, step=step):
-                    for name in ("calls", "ran", "mv-count"):
-                        (self.root / name).unlink(missing_ok=True)
-                    shutil.rmtree(self.root / "venv", ignore_errors=True)
-                    script = self.old_venv()
+                    script = self.fresh()
                     r = self.go(script, **{how: step})
                     self.assertEqual(r.returncode, -signal.SIGKILL if how == "KILL_AT_MV" else 1)
                     if how == "FAIL_AT_MV":
                         self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=switch-not-finished see=")
-                    # Stopped mid-switch: what was there is kept, and the state names the new one.
-                    self.assertTrue((self.root / "venv.switching").exists())
+                    # Stopped mid-switch: what was there is kept, and the journal names the new one.
+                    self.assertRegex(self.journal(), r"/venv\.new\.\d+\n$")
                     self.assertEqual(self.read("ran"), "")
-                    (self.root / "mv-count").unlink(missing_ok=True)
+                    (self.root / "mv-count").unlink()
                     r = self.go(script)
                     self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
                     self.assertEqual(len(self.pip_calls()), 1)
+                    # The command ran in place, and only then did the backup and the journal go.
                     self.assertEqual(self.left(), ["venv"])
                     self.assertFalse((self.venv / "old-file").exists())
                     self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
     def test_a_new_environment_that_does_not_run_in_place_gives_way_to_the_old_one(self):
         script = self.old_venv()
-        r = self.go(script, FAIL_UNDER=f"{self.venv}/")
+        bad = {"FAIL_UNDER": f"{self.venv}/"}
+        r = self.go(script, **bad)
         self.assertEqual(r.returncode, 1)
         self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=command-still-missing see=\S+\n$")
         self.assertTrue((self.venv / "old-file").exists())
-        self.assertEqual(self.left(), ["venv"])
         self.assertEqual(self.read("ran"), "")
+        # The old environment is back but does not run: it and the journal are kept.
+        self.assertEqual((self.left(), self.journal()), (["venv", "venv.switching"], "restored\n"))
+        # Once the restored command runs, the journal goes and nothing is rebuilt.
+        pip = len(self.pip_calls())
+        executable(self.venv / "bin" / "ag2-sparrow-hatch", LISTENER)
+        r = self.go(script)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertEqual((self.left(), len(self.pip_calls())), (["venv"], pip))
+        self.assertTrue((self.venv / "old-file").exists())
+        self.assertEqual(self.read("ran"), "keepalive keepawake\n")
+
+    def test_a_restore_keeps_the_backup_until_the_restored_command_has_run(self):
+        # A journal naming a new environment that does not run, beside a backup that does.
+        script = self.render(venv=True)
+        new = self.root / "venv.new.1"
+        executable(new / "bin" / "ag2-sparrow-hatch", "#!/bin/sh\nexit 1\n")
+        executable(self.root / "venv.old" / "bin" / "ag2-sparrow-hatch", LISTENER)
+        (self.root / "venv.switching").write_text(f"{new}\n")
+        r = self.go(script)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertEqual((self.left(), self.pip_calls()), (["venv"], []))
+        self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
     def test_a_rollback_stopped_at_any_rename_ends_with_the_old_environment_and_one_blocked_line(self):
-        # The new command runs where it is built and not in place, so the switch is undone:
-        # renames 1 and 2 put the new one in, rename 3 puts the old one back.
+        bad = {"FAIL_UNDER": f"{self.root / 'venv'}/"}
         for how in ("KILL_AT_MV", "FAIL_AT_MV"):
-            for step in ("1", "2", "3"):
+            for step in ("2", "3", "4", "5", "6"):
                 with self.subTest(how=how, step=step):
-                    for name in ("calls", "ran", "mv-count"):
-                        (self.root / name).unlink(missing_ok=True)
-                    shutil.rmtree(self.root / "venv", ignore_errors=True)
-                    script = self.old_venv()
-                    bad = {"FAIL_UNDER": f"{self.venv}/"}
+                    script = self.fresh()
                     r = self.go(script, **bad, **{how: step})
                     self.assertNotEqual(r.returncode, 0)
                     self.assertEqual(self.read("ran"), "")
@@ -476,7 +550,8 @@ class Run(Host):
                         self.assertEqual(len(lines), 1, lines)
                         self.assertRegex(lines[0], r" repair outcome=blocked reason=command-still-missing see=")
                         self.assertTrue((self.venv / "old-file").exists())
-                        self.assertEqual(self.left(), ["venv"])
+                        self.assertEqual((self.left(), self.journal()),
+                                         (["venv", "venv.switching"], "restored\n"))
                     self.assertEqual(self.read("ran"), "")
                     self.assertTrue(self.wheel.is_file())
                     # Once the new one can run in place, the next run gets there.
