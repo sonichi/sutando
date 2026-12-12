@@ -186,8 +186,8 @@ With `--default` or `--option`, a question bound for s.space is asked as a decis
 **Call notify BEFORE doing any work** — the notification must be the first thing the user sees
 after sending a task, not silence followed by a result minutes later.
 
-s.space is the exception: the platform shows each agent's pickup and working
-status under the message, so no notify message is sent.
+On s.space, only for work over a minute: say in the asker's language what you
+will do, about how long, and that you will reply there.
 
 **Voice message tasks:** notify BEFORE calling the transcription script. Transcription takes
 10–30 seconds — the user should never wait in silence while you transcribe.
