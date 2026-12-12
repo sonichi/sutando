@@ -105,7 +105,7 @@ python3 skills/room-watch/scripts/watch_state.py deliver --claim '<claim>' \
 - `acked <n>` (exit 0): the items are reported and the room's 10-minute window starts. Anything else (exit 3) acked nothing; the batch is sent again once its lease (5 minutes) runs out.
 - Delivery is at-least-once. A lost ack can repeat one DM: a send that reached your owner but whose ack never landed (a crash between the two) goes out again after the lease. A notification is never lost for want of an ack.
 - A batch holds at most 10 items, all of them in `message`. The rest stay queued, and `message` ends with `+K more, in the next DM`.
-- `deliver` refuses a claim with less than 2 minutes of lease left and gives the send at most 2 minutes, so two sends of one batch do not overlap.
+- `deliver` marks the claim as being sent under the state lock, and a second `deliver` for the same claim prints `sending` and sends nothing. It also refuses a claim with less than 2 minutes of lease left and gives the send at most 2 minutes, so two sends of one batch do not overlap.
 - A room switched off after `deliver` has checked it cannot stop the send already in progress. Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
 - Propose a next step when there is one. For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
 - Then write `[no-send]` as the result. Nothing goes to the room.

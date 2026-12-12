@@ -38,9 +38,10 @@ Delivery is at-least-once, not exactly-once. A batch is claimed, not delivered, 
 printed; only a confirmed send acks it. A claim that is not acked within its lease goes back to
 the queue and is sent again, so an unconfirmed send is never lost, and a send that did reach the
 owner but lost its ack (a crash between the two) can repeat that one DM. `deliver` gives the
-send at most SEND_TIMEOUT seconds and refuses a claim with less lease left than that, so two
-sends of one batch do not overlap. A batch holds at most DM_LIST items; the rest stay queued
-for the next DM, which the message says.
+send at most SEND_TIMEOUT seconds and refuses a claim with less lease left than that, and it
+marks the claim as being sent under the state lock, so a second deliver for the same claim is
+refused without sending: two sends of one batch do not overlap. A batch holds at most DM_LIST
+items; the rest stay queued for the next DM, which the message says.
 
 Unreadable or malformed state fails closed: every room counts as off, nothing is queued or
 sent, the file is left as it is and a copy is kept beside it (`room-watch.json.corrupt-<hash>`).
@@ -105,6 +106,8 @@ def _valid_entry(e) -> bool:
             and (e.get("reported") is None or isinstance(e["reported"], (list, dict)))
             and (claim is None or (isinstance(claim, dict) and isinstance(claim.get("id"), str)
                                    and isinstance(claim.get("expires"), _NUM)
+                                   and (claim.get("sending") is None
+                                        or isinstance(claim["sending"], str))
                                    and _valid_items(claim.get("items")))))
 
 
@@ -444,25 +447,69 @@ def _confirmed(code: int, out: str) -> bool:
             and not any(ln.startswith("sent: FAILED") for ln in lines))
 
 
+def _take(workspace: Optional[Path], claim: str, now: float, need: float, token: str):
+    """Under the state lock: re-check the claim and mark it as being sent by `token`.
+
+    Returns (verdict, items, more). `ok` only for the one caller that set the mark; a second
+    caller with the same claim gets `sending` and must not send. The claim is re-read here, under
+    the lock, so a claim released, re-claimed or switched off since the caller got it is refused."""
+    room = _room_of(workspace, claim)
+    if room is None:
+        return "unknown", [], 0
+    out: list = []
+
+    def change(entry):
+        batch = entry.get("claim") or {}
+        if entry.get("owner_watch") is False:
+            _drop_queue(entry)
+            out.append(("cancelled", [], 0))
+        elif batch.get("id") != claim or now + need >= batch["expires"]:
+            out.append(("expired", [], 0))
+        elif batch.get("sending"):
+            out.append(("sending: another deliver is sending this claim", [], 0))
+        else:
+            batch["sending"] = token
+            out.append(("ok", list(batch.get("items") or []), len(entry.get("pending") or [])))
+        return entry
+    _update(workspace, room, change)
+    return out[0]
+
+
+def _untake(workspace: Optional[Path], claim: str, token: str) -> None:
+    """After a send that was not confirmed: clear this caller's mark so the claim can be sent again."""
+    room = _room_of(workspace, claim)
+    if room is None:
+        return
+
+    def change(entry):
+        batch = entry.get("claim") or {}
+        if batch.get("id") == claim and batch.get("sending") == token:
+            batch.pop("sending", None)
+        return entry
+    _update(workspace, room, change)
+
+
 def deliver(workspace: Optional[Path], claim: str, title: str, task_file: Optional[str], now: float,
             ask_owner=None, timeout: float = SEND_TIMEOUT) -> str:
-    """check, send the claim as one owner DM through ask-owner, then ack only on a confirmed send."""
-    verdict = check(workspace, claim, now, need=timeout)
+    """Send the claim as one owner DM through ask-owner, then ack only on a confirmed send.
+
+    One caller at a time: the claim is marked as being sent under the state lock, and a second
+    deliver for the same claim is refused without sending. A send that is not confirmed clears the
+    mark. A caller that dies mid-send leaves the mark; the claim's lease then releases its items."""
+    token = uuid.uuid4().hex
+    verdict, items, more = _take(workspace, claim, now, timeout, token)
     if verdict != "ok":
         return verdict
-    room = _room_of(workspace, claim)
-    entry = _entry(workspace, room) if room else {}
-    batch = entry.get("claim") or {}
-    items = list(batch.get("items") or [])
-    more = len(entry.get("pending") or [])
     cmd = [sys.executable, str(ask_owner or ASK_OWNER), title, "--context", _message(items, more)]
     if task_file:
         cmd += ["--task-file", task_file]
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(REPO))
     except (OSError, subprocess.TimeoutExpired) as e:
+        _untake(workspace, claim, token)
         return f"not sent: {type(e).__name__}; the claim is sent again after its lease"
     if not _confirmed(run.returncode, run.stdout):
+        _untake(workspace, claim, token)
         tail = (run.stdout.strip().splitlines() or ["no output"])[-1]
         return f"not sent: {tail[:200]}; the claim is sent again after its lease"
     return ack(workspace, claim, now)

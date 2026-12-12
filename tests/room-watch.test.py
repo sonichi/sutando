@@ -20,6 +20,8 @@ import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -488,6 +490,59 @@ class OwnerWatch(unittest.TestCase):
         argv = json.loads((self.ws / "ok.argv").read_text().splitlines()[-1])
         self.assertEqual(argv[:3], ["Waiting in the room", "--context", again["message"]])
         self.assertEqual(self.cli(["flush"], now=9000.0), (3, ""))
+
+    def test_two_overlapping_delivers_send_the_claim_once(self):
+        started, go = self.ws / "started", self.ws / "go"
+        slow = self.ws / "slow.py"
+        slow.write_text(
+            "import json, sys, time, pathlib\n"
+            f"open({str(self.ws / 'slow.argv')!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"pathlib.Path({str(started)!r}).touch()\n"
+            "end = time.time() + 20\n"
+            f"while not pathlib.Path({str(go)!r}).exists() and time.time() < end:\n"
+            "    time.sleep(0.02)\n"
+            "print('sent: queued owner-dm via results/x.txt')\n", encoding="utf-8")
+        batch = self.handle("ask Qingyun about the venue", now=1000.0, send=False)
+        first: list = []
+        t = threading.Thread(target=lambda: first.append(
+            ws.deliver(self.ws, batch["claim"], "t", None, 1001.0, ask_owner=slow)))
+        t.start()
+        try:
+            for _ in range(1000):
+                if started.exists():
+                    break
+                time.sleep(0.01)
+            self.assertTrue(started.exists(), "the first send never started")
+            # The first caller is inside its send: the second is refused and sends nothing.
+            second = ws.deliver(self.ws, batch["claim"], "t", None, 1002.0, ask_owner=slow)
+            self.assertTrue(second.startswith("sending"), second)
+        finally:
+            go.touch()
+            t.join(30)
+        self.assertEqual(first, ["acked 1"])
+        self.assertEqual(len((self.ws / "slow.argv").read_text().splitlines()), 1, "one send only")
+        code, out = self.cli(["deliver", "--claim", batch["claim"], "--title", "t",
+                              "--ask-owner", str(slow)], now=1003.0)
+        self.assertEqual((code, out), (3, "unknown"), "an acked claim is not sent again")
+
+    def test_an_unconfirmed_send_clears_its_mark_so_the_claim_can_be_retried(self):
+        failed = self.sender("failed", "sent: FAILED — OSError: boom")
+        ok = self.sender("ok", "sent: queued owner-dm via results/x.txt")
+        batch = self.handle("ask Qingyun about the venue", now=1000.0, send=False)
+        self.assertTrue(self.deliver(batch, failed, now=1001.0)[1].startswith("not sent:"))
+        self.assertEqual(self.deliver(batch, ok, now=1002.0), (0, "acked 1"))
+        ws._untake(self.ws, "no-such-claim", "x")  # a claim already gone is left alone
+
+    def test_a_caller_never_clears_another_callers_sending_mark(self):
+        ok = self.sender("ok", "sent: queued owner-dm via results/x.txt")
+        batch = self.handle("ask Qingyun about the venue", now=1000.0, send=False)
+        self.assertEqual(ws._take(self.ws, batch["claim"], 1001.0, 120, "first")[0], "ok")
+        ws._untake(self.ws, batch["claim"], "second")
+        self.assertTrue(ws.deliver(self.ws, batch["claim"], "t", None, 1002.0,
+                                   ask_owner=ok).startswith("sending"))
+        self.assertFalse((self.ws / "ok.argv").exists(), "nothing sent while the first holds it")
+        ws._untake(self.ws, batch["claim"], "first")
+        self.assertEqual(self.deliver(batch, ok, now=1003.0), (0, "acked 1"))
 
     def test_deliver_refuses_a_claim_too_close_to_its_lease(self):
         ok = self.sender("ok", "sent: queued owner-dm via results/x.txt")
