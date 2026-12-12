@@ -228,6 +228,17 @@
    "canonical_for": "the extract/classify/index/confirm procedure for owner-taught preferences and workflows",
    "last_verified": "2026-08-17"
   },
+  "docs/memory-guard.md": {
+   "title": "Memory guard",
+   "audience": [
+    "agents",
+    "operators",
+    "contributors"
+   ],
+   "status": "canonical",
+   "canonical_for": "optional memory-guard skill: reading the container's cgroup v2 memory limit and stopping a heavy command before the container reaches it",
+   "last_verified": "2026-12-08"
+  },
   "docs/migration-transition-window.md": {
    "title": "Migration transition window (moved from CLAUDE.md)",
    "audience": [
