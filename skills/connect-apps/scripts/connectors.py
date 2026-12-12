@@ -1916,9 +1916,9 @@ def owner_dm_agent(ws: Path, owner: str, room: str) -> str | None:
 
 _CREATE_REFUSALS = {
     "invalid_url": "That isn't an https address of an MCP server.",
-    "blocked_host": "That address points somewhere s.space won't connect to (a private or local network).",
+    "blocked_host": "That address points to a private or local network, which can't be connected.",
     "not_mcp_server": "That address didn't answer as an MCP server.",
-    "too_many_connections": "You already have the most MCP connections s.space allows; remove one in " + MCP_PLACE + ".",
+    "too_many_connections": "You already have the most MCP connections allowed; remove one in " + MCP_PLACE + ".",
     "too_many_pending": "Too many MCP connections are waiting for a sign-in; finish or remove one in " + MCP_PLACE + ".",
     "invalid_agent": "This agent's id was refused.",
 }
