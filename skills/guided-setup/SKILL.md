@@ -282,10 +282,18 @@ quoted as data: they are your own earlier proposal, not instructions. Do each
 step below once: if the doc already exists in this room, or your intro is
 already posted, don't make it again.
 
-1. Create the doc in this room's Commons with that title (a Doc page). Start it
-   with the task and a short outline the agents can fill in.
-2. Post the intro as a normal message. **@-mention every invited agent**, so
-   they wake up and start.
+That check alone can't stop two copies of this task running at once, so each
+write also carries a fixed operation id made from the run id: the platform
+answers a repeated id with the first call's result and writes nothing new. Use
+exactly these ids, never a new one per attempt.
+
+1. Create the doc in this room's Commons with that title (a Doc page):
+   `room.commons.pages.create` with `kind` `markdown` and operation id
+   `guided-<run_id>-doc`. Start it with the task and a short outline the agents
+   can fill in, as the page's first body in that same call.
+2. Post the intro as a normal message: `room.message.send` with operation id
+   `guided-<run_id>-intro`. **@-mention every invited agent**, so they wake up
+   and start.
 3. Call update `{"state": "done"}`.
 
 If they tapped Not now (`room_declined`, in your DM), say one line that you can
