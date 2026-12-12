@@ -35,6 +35,7 @@ from workspace_default import status_path
 
 OUTBOX_DIR = "pending-questions-outbox"
 CLOSED_DIR = "closed"
+ROOM_ASKS_DIR = "room-asks"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -149,6 +150,30 @@ class Outbox:
 
     def delete_close(self, ask_id: str) -> None:
         self._closed.delete(safe_ask_id(ask_id))
+
+
+class RoomAsks:
+    """Questions handed to the asking agent to post as room questions, until it links the
+    question id or reports the ask failed. Record: {"question": {...}, "room", "operation_id",
+    "link", "saved_at"}; the file stem is the ask id. Not a held question: nothing counts it."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ASKS_DIR
+        self._recs = RecordDir(self.dir, _held_ident)
+
+    def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
+             now: Optional[float] = None) -> Path:
+        ask_id = safe_ask_id((question or {}).get("ask_id"))
+        return self._recs.write(ask_id, {
+            "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
+            "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def get(self, ask_id: str) -> Optional[dict]:
+        p = self._recs.path(safe_ask_id(ask_id))
+        return self._recs.read_file(p) if p.is_file() and self._recs.contains(p) else None
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
 
 
 def waiting_item(ask_id: str, title: str, body: str, asked_at: Optional[float], in_room: bool,

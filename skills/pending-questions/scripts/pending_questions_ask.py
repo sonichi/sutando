@@ -21,10 +21,19 @@ owner's own AG2 Space DM is posted in that DM, so his click returns to the sessi
 Once a card exists no text is sent; text is the ask only when the card cannot be built or stored.
 Nothing here sees the DM, so the reminder never texts beside a live card. The clicks are
 `pending_questions_clicks`'s.
+
+A question with a default or options for an owner-tier task from the owner's own AG2 Space DM,
+served with turn context, is a room question instead: the question is held and its row written
+first, naming `room question requested`, and the asking agent (core or pool worker) posts it
+with `room.question.ask` on that task through its own MCP tool, so its turn journal sees the
+task wait and the answer wakes the same task. `room_question_linked` then names the question id
+on the row; `room_question_failed` asks it as text. A request never linked is due after
+ROOM_QUESTION_LINK_GRACE_SEC, so it is re-raised, never silent.
 """
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 import subprocess
@@ -42,7 +51,7 @@ for _p in (REPO / "src", HERE):
         sys.path.insert(0, str(_p))
 from local_record import new_name, write_text_whole
 from sutando_config import resolve_macos_notifications
-from pending_questions_outbox import Outbox, one_line_title
+from pending_questions_outbox import Outbox, RoomAsks, one_line_title
 from proactive_routing import BRIDGE_CHANNELS, proactive_filename, should_claim_proactive
 from result_markers import neutralize_markers
 from undelivered_quarantine import quarantine_dir
@@ -69,6 +78,19 @@ SENT_RE = re.compile(
 CARD_SENT_RE = re.compile(
     r"^\*\*Sent:\*\*\s+card\s+(?P<card>hitl_\S+)\s+for\s+.*?\s+at\s+"
     r"(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$", re.MULTILINE)
+# A room question's delivery record: `requested (<operation id>)` until the asker links its id.
+ROOM_Q_SENT_RE = re.compile(
+    r"^\*\*Sent:\*\*\s+room question\s+(?:requested\s+\((?P<op>[A-Za-z0-9._-]+)\)|(?P<qid>[A-Za-z0-9._:-]{1,128}))"
+    r"\s+for\s+.*?\s+at\s+(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$", re.MULTILINE)
+QUESTION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+# A requested question not linked this long after it was recorded is due: the reminder re-raises it.
+ROOM_QUESTION_LINK_GRACE_SEC = 1800
+# The platform's default expiry for a room question; past it the question is due again.
+ROOM_QUESTION_TTL_SEC = 86400
+# The platform's limits on a room question.
+QUESTION_MAX_OPTIONS, QUESTION_PROMPT_MAX, QUESTION_LABEL_MAX = 10, 2000, 120
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_MXID_RE = re.compile(r"^@[^\s:]+:[^\s]+$")
 # Bridges whose drain honours a `[channel:]` room redirect (telegram drops it).
 _ROOM_MARKER_BRIDGES = frozenset({"discord", "slack", "ag2space"})
 MACOS_FIX = ("allow notifications for your terminal app under System Settings > "
@@ -88,6 +110,7 @@ _DM_EVIDENCE = {
 class Destination:
     bridge: Optional[str] = None     # None: the owner's last-active bridge
     channel: Optional[str] = None    # the task's conversation; only an owner DM qualifies
+    question: Optional[dict] = None  # the task's room-question facts; only an AG2 Space owner DM
 
 
 def _iso(now: float) -> str:
@@ -165,6 +188,9 @@ def sent_at(body: str, workspace: Optional[Path] = None) -> Optional[float]:
     q = queued_send(body)
     if q is not None:
         return q[1]
+    r = room_question_sent(body)
+    if r is not None:
+        return r[2]
     c = card_sent(body)
     if c is None:
         return None
@@ -345,6 +371,11 @@ def asked_recently(body: str, results_dir: Path, now: Optional[float] = None,
     leaves the entry due."""
     q = queued_send(body)
     if q is None:
+        r = room_question_sent(body)
+        if r is not None:
+            # An open room question is the ask until it expires; an unlinked request for a grace only.
+            age = (time.time() if now is None else now) - r[2]
+            return age < (ROOM_QUESTION_TTL_SEC if r[0] else ROOM_QUESTION_LINK_GRACE_SEC)
         c = card_sent(body)
         # A live card (or one the store cannot rule out) is the ask: never text beside it.
         return c is not None and card_state(Path(results_dir).parent, c[0])[0] != "gone"
@@ -368,8 +399,64 @@ def destination_from_task(text: str, workspace: Optional[Path] = None) -> Destin
     tier = (h.get("access_tier") or "").strip().lower()
     channel = (h.get("channel_id") or h.get("source_room_id") or h.get("chat_id") or "").strip()
     if tier == "owner" and channel and _DM_EVIDENCE[source](h):
-        return Destination(bridge=source, channel=channel)
+        facts = room_question_facts(h, text) if source == CARD_BRIDGE else None
+        return Destination(bridge=source, channel=channel, question=facts)
     return Destination(bridge=source)
+
+
+def room_question_facts(h: dict, text: str) -> Optional[dict]:
+    """What a room question on this task needs, or None: the broker task and generation, the owner
+    who sent it, and where it was asked. Only a task served with turn context carries the rule
+    naming its own task id, so only there does the asker's journal see the task wait."""
+    tid = (h.get("task_id") or "").strip()
+    gen = (h.get("execution_generation") or "").strip()
+    owner = (h.get("user_id") or "").strip()
+    if not (_TASK_ID_RE.match(tid) and gen.isdigit() and int(gen) >= 1 and _MXID_RE.match(owner)):
+        return None
+    if f"top-level `task_id` `{tid}`" not in text:
+        return None
+    msg = (h.get("source_message_id") or "").strip() or None
+    return {"task_id": tid, "execution_generation": int(gen), "owner": owner, "reply_to": msg,
+            "thread_root": (h.get("thread_root") or "").strip() or msg}
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
+
+
+def room_question_call(ask_id: str, question: str, context: Optional[str], default_action: Optional[str],
+                       reason: Optional[str], options, dest: Destination, link: Optional[str] = None) -> dict:
+    """The `room.action.execute` call that asks this question on the task: Approve (the default)
+    first, then the options, each button `Label: what it does`; ValueError when it cannot be one."""
+    facts = dest.question or {}
+    if dest.bridge != CARD_BRIDGE or not dest.channel or not facts:
+        raise ValueError("not an owner DM task served with turn context")
+    choices = card_choices(default_action, options)
+    if not choices or len(choices) > QUESTION_MAX_OPTIONS:
+        raise ValueError(f"{len(choices)} choices; a room question takes 1 to {QUESTION_MAX_OPTIONS}")
+    buttons = [{"id": aid, "label": _clip(f"{label}: {what}" if what else label, QUESTION_LABEL_MAX)}
+               for (aid, _), (label, what) in zip(card_actions(default_action, options), choices)]
+    prompt = _clip(card_message(question, context, default_action, reason, options, link), QUESTION_PROMPT_MAX)
+    args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets"}
+    for key in ("reply_to", "thread_root"):
+        if facts.get(key):
+            args[key] = facts[key]
+    return {"action": "room.question.ask", "room_id": dest.channel, "task_id": facts["task_id"],
+            "execution_generation": facts["execution_generation"], "operation_id": f"pq-{ask_id}",
+            "arguments": args}
+
+
+def room_question_sent(body: str):
+    """(question id or None, operation id or None, epoch) of a room-question record; None without one.
+    A linked record carries the question id; a requested one only the operation id."""
+    m = ROOM_Q_SENT_RE.search(body or "")
+    if not m:
+        return None
+    try:
+        ts = datetime.strptime(m.group("ts"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return m.group("qid"), m.group("op"), ts
 
 
 def proactive_body(question: str, context: Optional[str], host: str,
@@ -540,7 +627,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
     ask_id = new_ask_id(now)
     out = {"ask_id": ask_id, "heading": entry_heading(question, now), "workspace": str(ws), "host": host,
            "bridge": None, "channel": None, "where": None, "proactive_file": None, "send_error": None,
-           "card": None, "card_error": None,
+           "card": None, "card_error": None, "room_question": None, "question_error": None,
            "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None,
            "question": question_dict(ask_id, question, context, now, default_action, reason, options, priority)}
     dest = Destination()
@@ -549,6 +636,9 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
             dest = destination_from_task(Path(task_file).read_text(encoding="utf-8"), ws)
         except (OSError, UnicodeDecodeError) as e:
             out["send_error"] = f"task file unreadable ({e}); queued for the owner's DM instead"
+    if wants_card(default_action, options) and dest.question:
+        if _ask_in_room(out, question, context, default_action, reason, options, dest, link, now):
+            return out
     card = None
     if wants_card(default_action, options) and card_reaches_owner(dest, ws):
         try:
@@ -581,6 +671,72 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
             out["outbox"] = str(Outbox(ws).save(out["question"], out["sent_line"], now))
         except Exception as e:  # noqa: BLE001 — reported; the caller must not proceed as if held
             out["outbox_error"] = f"outbox: {type(e).__name__}: {e}"
+    return out
+
+
+def _ask_in_room(out: dict, question, context, default_action, reason, options, dest: Destination,
+                 link, now: float) -> bool:
+    """Hold the question as a room question the asking agent posts: its call, then the request
+    record and the held question. False (with `question_error`) leaves the ask to the card or text."""
+    ws = Path(out["workspace"])
+    try:
+        call = room_question_call(out["ask_id"], question, context, default_action, reason, options, dest, link)
+        name = published_name(ws, proactive_filename(out["ask_id"], dest.bridge))
+        out["question"]["asked_by"] = asked_by(ws, name)
+        RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now)
+    except Exception as e:  # noqa: BLE001 — asked as a card or text instead
+        out["question_error"] = f"{type(e).__name__}: {e}"
+        return False
+    where = f"{CARD_BRIDGE} {dest.channel}"
+    sent = f"**Sent:** room question requested ({call['operation_id']}) for {where} at {_iso(time.time())}"
+    try:
+        out["outbox"] = str(Outbox(ws).save(out["question"], sent, now))
+    except Exception as e:  # noqa: BLE001 — no durable question: not asked in the room either
+        RoomAsks(ws).delete(out["ask_id"])
+        out["outbox_error"] = f"outbox: {type(e).__name__}: {e}"
+        out["question_error"] = "the question could not be held, so it was not asked in the room"
+        return False
+    out.update(bridge=CARD_BRIDGE, channel=dest.channel, where=f"{where} (room question)", sent_line=sent,
+               room_question=call)
+    return True
+
+
+def _held_room_ask(ws: Path, ask_id: str) -> dict:
+    rec = RoomAsks(ws).get(ask_id)
+    if rec is None:
+        raise LookupError(f"no room question {ask_id} is waiting to be linked here")
+    return rec
+
+
+def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional[float] = None) -> dict:
+    """The asker posted it: hold the question again naming its id, flagged `redeliver`, so its row
+    takes this record (the caller's reconcile, or the next one). Raises on an unknown ask or id."""
+    ws = Path(workspace)
+    if not isinstance(question_id, str) or not QUESTION_ID_RE.match(question_id):
+        raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
+    rec = _held_room_ask(ws, ask_id)
+    now = time.time() if now is None else now
+    sent = f"**Sent:** room question {question_id} for {CARD_BRIDGE} {rec['room']} at {_iso(now)}"
+    out = {"ask_id": ask_id, "question": rec["question"], "sent_line": sent, "question_id": question_id,
+           "where": f"{CARD_BRIDGE} {rec['room']} (room question)", "outbox": None, "outbox_error": None}
+    out["outbox"] = str(Outbox(ws).save(rec["question"], sent, redeliver=True))
+    RoomAsks(ws).delete(ask_id)
+    return out
+
+
+def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] = None) -> dict:
+    """The asker could not post it: ask it as text in the same DM, as the asker, and hold the
+    question again naming that file (`card_to_text`). Raises on an unknown ask."""
+    ws = Path(workspace)
+    rec = _held_room_ask(ws, ask_id)
+    q = rec["question"]
+    out = {"ask_id": ask_id, "heading": entry_heading(q.get("question", ""), float(q.get("asked_at") or 0)),
+           "workspace": str(ws), "host": host or host_label(), "bridge": None, "channel": None, "where": None,
+           "proactive_file": None, "send_error": None, "card": None,
+           "card_error": f"room question not asked ({' '.join(str(why or 'no reason given').split())[:200]})",
+           "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None, "question": q}
+    card_to_text(out, Destination(bridge=CARD_BRIDGE, channel=rec["room"]), rec.get("link"), None, as_session=True)
+    RoomAsks(ws).delete(ask_id)
     return out
 
 
@@ -709,7 +865,17 @@ def report_lines(out: dict) -> list:
         lines.append(f"recorded: FAILED — {out.get('db_error')} (NOT recorded anywhere; ask by hand)")
     if out.get("link"):
         lines.append(f"row: {out['link']}")
-    if out.get("card"):
+    if out.get("room_question"):
+        call = json.dumps(out["room_question"], ensure_ascii=False)
+        lines.append(f"asked: NOT YET — post it now as a room question for {out['where']}: call your s-space "
+                     f"MCP tool room.action.execute with exactly {call}")
+        lines.append(f"then: python3 scripts/ask-owner.py --asked {out['ask_id']} --question-id <its question_id>; "
+                     f"if the call is refused or the tool is unavailable: python3 scripts/ask-owner.py "
+                     f"--not-asked {out['ask_id']} --why '<the error>' (asks it as text in the same DM)")
+        lines.append("after asking: this task waits for the answer; write its result file with a one-line note "
+                     "(it is not posted while the question is open). The answer comes back as a new turn of "
+                     "this task: run `python3 src/pending_questions_reader.py answered --task-file <that task>`")
+    elif out.get("card"):
         lines.append(f"stored, not yet shown: decision card {out['card']} for {out['where']} — the gateway "
                      "posts it; nothing here sees the DM. His click arrives as a `hitl_click` task: run "
                      "`src/pending_questions_reader.py clicks`")
@@ -722,6 +888,8 @@ def report_lines(out: dict) -> list:
         lines.append(f"sent: FAILED — {out.get('send_error')} (the record stands; ask by hand)")
     if out.get("send_error") and (out.get("proactive_file") or out.get("card")):
         lines.append(f"note: {out['send_error']}")
+    if out.get("question_error"):
+        lines.append(f"note: room question not used ({out['question_error']})")
     if out.get("card_error") and out.get("undeliverable"):
         lines.append(f"note: decision card not used ({out['card_error']}); not asked as text either")
     elif out.get("card_error"):

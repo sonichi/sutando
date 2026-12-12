@@ -89,6 +89,29 @@ count (`python3 src/pending_questions_reader.py summary`).
   completes that single ask: every pass, flagless included, sends the pointer for a decision
   card the gateway never posted (see The reminder, below).
 
+## Room questions (the ask, on an owner DM task)
+
+A question with `--default-action` and/or `--option` whose task is owner-tier, from the owner's own
+s.space DM, and served with turn context (its file carries the relay's rule naming its `task_id`)
+is a room question, for the core and every pool worker alike:
+
+- **Order.** The question is held and its row written as for any ask, with the delivery record
+  `**Sent:** room question requested (pq-<ask id>) for ag2space <room> at <time>`. The report
+  prints the exact `room.action.execute` call (`room.question.ask` on that task and generation, in
+  that DM, Approve first then the options, targeted at the owner, answerable by targets, placed on
+  the asking message). The asking agent makes it through its own MCP tool, so its turn journal
+  records the task waiting and the answer wakes that same task, whichever agent it is.
+- **Link.** `ask-owner.py --asked <ask id> --question-id <id>` re-holds the question naming the id
+  (`**Sent:** room question <id> for …`) and reconciles, so the row carries it.
+  `--not-asked <ask id> --why <error>` asks it as text in the same DM instead (`card_to_text`).
+- **Answer.** On the woken task, `src/pending_questions_reader.py answered --task-file <task>` reads
+  the answers the relay appended and closes each linked row Answered; an expired question stays open.
+- **Reminder.** A linked question is not re-raised while it is open (the platform's 24-hour expiry);
+  a request never linked is due after 30 minutes, so it is re-raised as text, never silent.
+
+Any other question with choices bound for s.space (no task, another conversation, no turn context,
+more than ten choices) is a decision card, as below.
+
 ## Decision cards (the ask)
 
 A question asked with `--default-action` and/or `--option` whose destination is s.space (its

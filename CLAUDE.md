@@ -179,7 +179,7 @@ When you need the owner's word or are blocked:
 
 `python3 src/pending_questions_reader.py list` is read-only, only when the owner asks or you are blocked; `… resolve <id>` when he answers. `python3 src/check-pending-questions.py` reconciles and lists, and sends the one text pointer owed for a decision card the gateway never posted; `--notify` reminds, on demand only; no reminder is scheduled or surfaced per pass.
 
-With `--default` or `--option`, a question bound for s.space is asked as a decision card, not text. A task headed `hitl_click: true` is the owner's click on such a card: run `python3 src/pending_questions_reader.py clicks`, act only on a `chose` line (ack within 10 minutes or it is re-offered once), then `… ack <ask-id> --token <token>` with the token it printed, and answer `[no-send]`. A `chose` can arrive twice: before acting, re-check the current state (already merged, already resolved, already done) and skip what is.
+With `--default`/`--option` on an owner-tier task from the owner's s.space DM, any agent asks a room question: make the `room.question.ask` call it prints with your MCP tool, then `--asked`/`--not-asked`; the answer is the next turn: run `… answered --task-file <task>`. Otherwise it is a decision card: on a `hitl_click: true` task run `… clicks`, act only on a `chose` line (ack in 10 min or it is re-offered once), then `… ack <ask-id> --token <token>`, answer `[no-send]`. A `chose` can arrive twice: re-check state first.
 
 ## Task progress notifications
 

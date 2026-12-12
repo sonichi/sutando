@@ -446,6 +446,63 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
     return out
 
 
+def _reconcile_now(ws: Path, out: dict) -> None:
+    """Apply a re-held question to its row now; a failure leaves it held for the next reconcile."""
+    from util_paths import host_label
+    store, where = room_store(ws)
+    if store is None:
+        out["db_error"] = f"room database: not used ({where}); held in the outbox"
+        return
+    try:
+        with getattr(store, "operation", nullcontext)():
+            out["reconcile"] = reconcile_pending(store, ws, host_label())
+            if out["ask_id"] in out["reconcile"].get("flushed", []):
+                out["outbox"], out["record"] = None, store.where(out["ask_id"])
+    except Exception as e:  # noqa: BLE001
+        out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
+
+
+def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict:
+    """The asker posted the room question: its row names the question id from now on."""
+    ws = Path(workspace)
+    out = core_ask.room_question_linked(ws, ask_id, question_id)
+    _reconcile_now(ws, out)
+    return out
+
+
+def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
+    """The asker could not post it: asked as text in the same DM; its row names that file."""
+    ws = Path(workspace)
+    out = core_ask.room_question_failed(ws, ask_id, why)
+    _reconcile_now(ws, out)
+    return out
+
+
+def room_question_answered(workspace: Path, answers: list) -> list:
+    """Close the row of each answered room question this workspace asked: [(question id, ask id or
+    None, message)]. An expired question stays open, and the reminder re-raises it."""
+    ws = Path(workspace)
+    g = gather(ws)
+    if g.get("unavailable"):
+        return [(a["question_id"], None, f"not closed: {g.get('reason')}") for a in answers]
+    by_qid = {}
+    for it in g["waiting"]:
+        r = core_ask.room_question_sent(it.get("body", ""))
+        if r is not None and r[0]:
+            by_qid.setdefault(r[0], it["ask_id"])
+    out = []
+    for a in answers:
+        qid, ask_id = a["question_id"], by_qid.get(a["question_id"])
+        if ask_id is None:
+            out.append((qid, None, "no open pending question names it"))
+        elif a.get("outcome") != "answered":
+            out.append((qid, ask_id, f"left open: the question {a.get('outcome') or 'was not answered'}; "
+                                     "the reminder re-raises it"))
+        else:
+            out.append((qid, ask_id, resolve(ws, ask_id, "Answered")[1]))
+    return out
+
+
 def report_lines(out: dict) -> list:
     lines = core_ask.report_lines(out)
     rec = out.get("reconcile") or {}

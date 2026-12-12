@@ -7,6 +7,8 @@ Usage:
       [--task-file <workspace>/tasks/task-<id>.txt] \
       [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA"] \
       [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>]
+  python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
+  python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
 
 The ask belongs to the store adapter an installed skill declares, resolved here across the
 installed roots (src/skill_roots.py; --store-adapter overrides): with --task-file it routes
@@ -14,7 +16,12 @@ the question to that task's own conversation, records it as a row of the owner's
 database, holds it in the workspace outbox while the room is unreachable, and reminds.
 With --default and/or --option, a question bound for AG2 Space is asked as a decision card
 (one button per choice) instead of text; the owner's click comes back as a `hitl_click: true`
-task, and `python3 src/pending_questions_reader.py clicks` hands it to the core.
+task, and `python3 src/pending_questions_reader.py clicks` hands it to the core. For an owner-tier
+task from the owner's own AG2 Space DM served with turn context, it is a room question instead,
+for any agent: the row is written, and the report gives the exact `room.question.ask` call for
+the asking agent to make through its own MCP tool, then `--asked` (or `--not-asked`, which asks
+it as text). Its answer is a new turn of that task, and `pending_questions_reader.py answered`
+closes the row.
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
@@ -132,9 +139,45 @@ def ask_without_store(question: str, context, ws: Path, why: str, default=None, 
     return lines
 
 
+def _workspace(args) -> Path:
+    if args.workspace:
+        return Path(args.workspace)
+    from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
+    return resolve_workspace(migrate=False)
+
+
+def follow_up(ap, args) -> int:
+    """--asked / --not-asked: what became of a room question this command handed to its asker."""
+    if bool(args.asked) == bool(args.not_asked):
+        ap.error("give one of --asked or --not-asked")
+    if args.asked and not args.question_id:
+        ap.error("--asked needs --question-id")
+    ws = _workspace(args)
+    mod, why = reader._adapter(declared(reader.DECLARATION, ws, override=args.store_adapter))
+    hook = "room_question_linked" if args.asked else "room_question_failed"
+    if mod is None or not hasattr(mod, hook):
+        print(f"ask-owner: not recorded — {why if mod is None else f'adapter {why} has no {hook}'}", file=sys.stderr)
+        return 1
+    try:
+        out = (mod.room_question_linked(ws, args.asked, args.question_id) if args.asked
+               else mod.room_question_failed(ws, args.not_asked, args.why or ""))
+    except (LookupError, ValueError) as e:
+        print(f"ask-owner: {e}; nothing changed", file=sys.stderr)
+        return 1
+    if args.asked:
+        print(f"linked: [{args.asked}] is room question {args.question_id} in {out['where']}; its answer comes "
+              "back as a new turn of the task: run `python3 src/pending_questions_reader.py answered "
+              "--task-file <that task>`")
+    else:
+        print("\n".join(mod.report_lines({"record": out.get("outbox") and f"outbox {out['outbox']}", **out})))
+    if out.get("db_error"):
+        print(f"room database: {out['db_error']}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Send a pending question to the owner and record it.")
-    ap.add_argument("question")
+    ap.add_argument("question", nargs="?", default="")
     ap.add_argument("--context", default=None, help="one or two lines of why; choices go in --option")
     ap.add_argument("--urgency", choices=("live", "durable"), default="live",
                     help="live also fires the macOS notification; durable sends and records only")
@@ -150,8 +193,16 @@ def main(argv=None) -> int:
                     help="file nothing when an open question already has this title")
     ap.add_argument("--store-adapter", default=None,
                     help="a store adapter file; default: the one an installed skill declares")
+    ap.add_argument("--asked", metavar="ASK_ID", default=None,
+                    help="the room question this ask printed was posted; with --question-id")
+    ap.add_argument("--question-id", default=None, help="the question_id room.question.ask returned")
+    ap.add_argument("--not-asked", metavar="ASK_ID", default=None,
+                    help="the room question could not be posted; with --why; asks it as text instead")
+    ap.add_argument("--why", default=None, help="why the room question could not be posted")
     ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.asked or args.not_asked:
+        return follow_up(ap, args)
     if not args.question.strip():
         print("ask-owner: the question is empty", file=sys.stderr)
         return 2
@@ -160,11 +211,7 @@ def main(argv=None) -> int:
               "text with nothing to press; pass each as --option 'Label=what it does' (and --default "
               "for the one you propose). Nothing was sent.", file=sys.stderr)
         return 2
-    if args.workspace:
-        ws = Path(args.workspace)
-    else:
-        from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
-        ws = resolve_workspace(migrate=False)
+    ws = _workspace(args)
     mod, why = reader._adapter(declared(reader.DECLARATION, ws, override=args.store_adapter))
     if mod is None or not hasattr(mod, "ask_owner"):
         why = why if mod is None else f"adapter {why} has no ask_owner"
