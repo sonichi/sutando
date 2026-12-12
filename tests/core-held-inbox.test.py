@@ -271,7 +271,7 @@ class HandOver(HeldInbox):
         self.assertFalse(self.request().exists())
 
     def test_a_hold_binding_again_before_the_loop_reads_the_request_keeps_it_serving(self):
-        # Review: a newer hold's own watcher exits on this loop's lock, so this loop must not leave it.
+        # A newer hold's own watcher exits on this loop's lock, so this loop must not leave it.
         box, held = self.inbox(), chi._lock(self.ws)
         self.addCleanup(held.close)
         chi.stand_down(self.ws, clock=lambda: self.t)
@@ -293,7 +293,7 @@ class HandOver(HeldInbox):
         self.assertEqual(self.launches, [])
 
     def test_a_hold_set_while_the_loop_waited_for_the_launch_keeps_it_serving(self):
-        # Review: the request and a fresh refusal's hold can both land between the loop's first read
+        # The request and a fresh refusal's hold can both land between the loop's first read
         # and its launch; that hold's own watcher exits on this loop's lock.
         box, real = self.inbox(), chi.reserve_launch
 
@@ -309,8 +309,8 @@ class HandOver(HeldInbox):
         self.assertEqual(box.step(), "held")
 
     def test_a_request_landing_after_a_stale_read_of_the_hold_still_ends_the_loop(self):
-        # Review: the switch clears the hold and asks the loop to end between the loop's read of the hold
-        # and its taking the request; judged by that stale read, the request was dropped and the loop launched.
+        # The switch can clear the hold and ask the loop to end between the loop's read of the hold and
+        # its taking the request; the request is judged by a fresh read, never that stale one.
         self.hold()
         box, real, reads = self.inbox(), chi.HeldInbox.binding, []
 
@@ -329,7 +329,7 @@ class HandOver(HeldInbox):
         self.assertEqual((states[-1], self.launches), ("stood-down", []), states)
 
     def test_a_loop_claiming_the_inbox_while_a_switch_probes_it_is_still_current(self):
-        # Review: the probe holds CURRENT for an instant; a loop claiming then must not come up without it.
+        # The probe holds CURRENT for an instant; a loop claiming then must not come up without it.
         probe, slept = chi._lock(self.ws, chi.CURRENT), []
 
         def sleep(s):
@@ -357,7 +357,7 @@ class HandOver(HeldInbox):
         self.assertTrue(self.request().exists())
 
     def test_a_hold_set_as_the_loop_stands_down_is_served_by_it(self):
-        # Review: a fresh refusal's own watcher exits while this loop still holds the lock, so the loop
+        # A fresh refusal's own watcher exits while this loop still holds the lock, so the loop
         # reads the hold again once it has let the lock go.
         from unittest import mock
         steps, probes = [], []
@@ -377,7 +377,7 @@ class HandOver(HeldInbox):
         self.assertFalse(chi.watching(self.ws))
 
     def test_a_request_posted_as_the_loop_claims_the_inbox_is_for_it(self):
-        # Review: the loop's start was dated after its claim, so a request made in between read as older.
+        # The loop's start is dated before its claim, so a request made in between reads as newer.
         from unittest import mock
         self.hold(status="cleared")
         real, launched = chi.claim_inbox, []

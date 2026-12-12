@@ -237,6 +237,20 @@ class Decide(unittest.TestCase):
                     self.assertIsNone(got)
                     self.assertEqual(clh.read_hold(self.ws), before, "nothing written")
 
+    def test_reinstate_puts_back_only_the_clear_made_in_its_name(self):
+        # A put-back must not undo a clear someone else made, such as the owner's own "retry now".
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        clh.clear(self.ws, now + 1, by="owner-retry", mirror=False)
+        cleared = clh.read_hold(self.ws)
+        for by in ("runtime-switch:other", None):
+            with self.subTest(by=by):
+                self.assertEqual(clh.reinstate(self.ws, now + 2, by=by, mirror=False), cleared)
+                self.assertEqual(clh.read_hold(self.ws), cleared, "another's clear stands")
+        back = clh.reinstate(self.ws, now + 3, by="owner-retry", mirror=False)
+        self.assertEqual((back["status"], back["reinstated_at"]), ("held", now + 3))
+        self.assertNotIn("cleared_by", clh.read_hold(self.ws))
+
     def test_hold_writers_wait_for_the_guard(self):
         import threading
         now = 1_800_000_000.0
@@ -272,7 +286,7 @@ class Decide(unittest.TestCase):
         self.assertEqual((hold["status"], hold["actions"][0].get("answered")), ("cleared", True))
 
     def test_an_owner_action_pass_never_writes_back_a_hold_cleared_meanwhile(self):
-        # Review: a write built on the pass's earlier read put a cleared hold back in force.
+        # A write amends the record as it stands, so a hold cleared since the pass's read stays cleared.
         from unittest import mock
         now = 1_800_000_000.0
         clh.decide(self.ws, now, quota=limited_record(now))
@@ -889,8 +903,8 @@ class AccountChange(unittest.TestCase):
         self.assertEqual((released["status"], released["cleared_by"]), ("cleared", "account-change"))
 
     def test_a_pause_for_the_account_signed_in_meanwhile_is_not_released_in_the_old_ones_name(self):
-        # Review: the release read A's hold, resolved the account in use, then cleared whatever stood by
-        # then; a pause for B written in between was lifted as an account change.
+        # The release clears only A's hold it read: a pause for B written while it resolved the
+        # account in use is not lifted as an account change.
         import os
         from unittest import mock
         self.sign_in("acct-a", "a@example.com")

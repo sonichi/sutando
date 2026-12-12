@@ -1220,7 +1220,7 @@ class AccountSwitch(SeatCase):
                 s.close_server()
 
     def test_a_hold_written_after_the_seat_read_one_is_not_lifted_for_the_login_change(self):
-        # Review: the seat read a held record, then cleared whatever stood by then.
+        # The seat clears only the held record it read, never one written since.
         import core_limit_hold
         held = {"status": "held", "kind": "usage-limit", "model": None, "evidence_at": 1, "set_at": 1,
                 "until": 4102444800, "strikes": 1, "reason": "paused"}

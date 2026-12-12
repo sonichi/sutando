@@ -1252,10 +1252,12 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                 try:
                     hand_back(ws, launch, up, clock)
                 finally:
-                    for mark in marks:
-                        mark.unlink(missing_ok=True)
-                    release(ws, rec)
-                    unlock_fd(fd)
+                    try:
+                        for mark in marks:
+                            mark.unlink(missing_ok=True)
+                    finally:
+                        release(ws, rec)
+                        unlock_fd(fd)
     finally:
         os.close(fd)
     return _emit({**told, "restart": "requested", "rc": rc}, 0 if told["outcome"] == "done" else 1)

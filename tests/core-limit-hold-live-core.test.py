@@ -520,7 +520,7 @@ class HoldFromTheScreen(_Base):
         self.assertIsNotNone(clh.active_hold(self.ws, now + 1))
 
     def test_a_hold_that_replaces_the_screens_while_it_is_released_stays(self):
-        # Review: the release read the screen's hold, then cleared whatever stood by then.
+        # The release clears only the screen's hold it read, never one written since.
         from unittest import mock
         now = time.time()
         clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", now)

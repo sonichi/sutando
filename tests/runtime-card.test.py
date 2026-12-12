@@ -2085,9 +2085,9 @@ class SwitchEdges(Base):
 
 
 class SwitchUnderALimitHold(Base):
-    """Live 2026-12-09: switched back to Claude Code while a provider-limit hold stood, every launch was refused by
-    the Claude launcher's gate (exit 75) and rolled back to Codex; only the owner's "retry now" lifted it. A switch
-    onto Claude Code is that retry: the gate below is the real one (core_limit_hold.decide)."""
+    """A switch onto Claude Code under a provider-limit hold is the owner's "retry now": without the lift, the Claude
+    launcher's gate (exit 75) refuses every launch and the switch rolls back to Codex. The gate below is the real one
+    (core_limit_hold.decide)."""
 
     def setUp(self):
         super().setUp()
@@ -2178,7 +2178,7 @@ class SwitchUnderALimitHold(Base):
         self.assertIn("the restart did not finish cleanly (exit 1)", out["say"])
 
     def test_an_error_after_the_lift_puts_the_hold_back_and_hands_the_launch_back(self):
-        # Review: an error before the core was seen up left the hold lifted, so the held inbox launched by itself.
+        # An error before the core is seen up puts the hold back, or the held inbox would launch by itself.
         import core_held_inbox as chi
 
         def boom(*a, **k):
@@ -2198,24 +2198,34 @@ class SwitchUnderALimitHold(Base):
                 self.assertIsNotNone(free, "the inbox has its launch back")
                 free.close()
 
-    def test_a_failed_stand_down_after_the_core_came_up_still_clears_the_switch(self):
-        # Review: a stand-down write that raised skipped the cleanup after it, leaving this attempt's record.
+    def test_a_failed_cleanup_step_after_the_core_came_up_still_releases_the_switch(self):
+        # Whatever fails in the cleanup after the core came up, this attempt's record is still released.
         import core_held_inbox as chi
+        handoff, unlink = self.ws.joinpath(*rtc.HANDOFF_DIR), Path.unlink
 
-        def boom(*a, **k):
+        def stand_down(*a, **k):
             raise OSError("stand-down write failed")
-        with mock.patch.object(chi, "stand_down", boom), self.assertRaises(OSError):
-            self.carded()
-        self.assertEqual((self.restarts, self.hold()["status"]), (["claude"], "cleared"), "the switch came up")
-        self.assertFalse(self.ws.joinpath(*rtc.RUNNING).exists(), "the switch-attempt record is released")
-        self.assertEqual(list(self.ws.joinpath(*rtc.HANDOFF_DIR).glob(f"{self.attempt}-*")), [],
-                         "its handoff marks are removed")
-        free = chi.reserve_launch(self.ws)
-        self.assertIsNotNone(free, "the inbox has its launch back")
-        free.close()
+
+        def unlink_mark(path, missing_ok=False):
+            if path.parent == handoff:
+                raise PermissionError("handoff mark not removed")
+            return unlink(path, missing_ok=missing_ok)
+        for where, patch in (("stand-down", mock.patch.object(chi, "stand_down", stand_down)),
+                             ("mark", mock.patch.object(Path, "unlink", unlink_mark))):
+            with self.subTest(where):
+                self.rearm()
+                with patch, self.assertRaises(OSError):
+                    self.carded()
+                self.assertEqual((self.restarts[-1], self.hold()["status"]), ("claude", "cleared"), "it came up")
+                self.assertFalse(self.ws.joinpath(*rtc.RUNNING).exists(), "the switch-attempt record is released")
+                if where == "stand-down":
+                    self.assertEqual(list(handoff.glob(f"{self.attempt}-*")), [], "its handoff marks are removed")
+                free = chi.reserve_launch(self.ws)
+                self.assertIsNotNone(free, "the inbox has its launch back")
+                free.close()
 
     def test_an_error_while_taking_over_the_launch_lets_it_go(self):
-        # Review: an error right after the launch was reserved left its handle open.
+        # An error right after the launch is reserved still closes its handle.
         import core_held_inbox as chi
         real, handles = chi.reserve_launch, []
 
@@ -2237,7 +2247,7 @@ class SwitchUnderALimitHold(Base):
                 self.assertEqual(self.hold()["status"], "held")
 
     def test_the_held_inbox_launch_is_held_from_before_the_lift_until_the_switch_settles(self):
-        # Review: an inbox left by an earlier refusal launches Claude Code as soon as the hold lifts,
+        # An inbox left by an earlier refusal would launch Claude Code as soon as the hold lifts,
         # killing the running core before this switch's drained restart.
         import core_held_inbox as chi
         seen, real = [], chi.reserve_launch
@@ -2303,7 +2313,7 @@ class SwitchUnderALimitHold(Base):
         self.restarts.clear()
 
     def test_a_hold_that_changes_while_the_switch_takes_over_is_not_lifted_in_its_name(self):
-        # Review: the clear must be the hold the switch checked, judged by the launch identity it sees then.
+        # The clear must be the hold the switch checked, judged by the launch identity it sees then.
         checked = self.hold()
         newer = dict(checked, set_at=T0 - 5, evidence_at=T0 - 5, started_at=T0 - 5, until=T0 + 2 * 3600)
         released = dict(checked, status="cleared", released_at=T0 - 5, cleared_by="account-change")
@@ -2340,7 +2350,7 @@ class SwitchUnderALimitHold(Base):
                     self.assertEqual((rc, self.restarts), (0, ["claude"]), out.get("say"))
 
     def test_a_watcher_starting_during_the_switch_never_launches(self):
-        # Review: once the old watcher is gone, a new one (a launcher's refusal starts one) can take the
+        # Once the old watcher is gone, a new one (a launcher's refusal starts one) can take the
         # inbox, see the hold lifted and launch beside this switch's restart.
         import core_held_inbox as chi
         real = getattr(chi, "reserve_launch", None)
@@ -2368,7 +2378,7 @@ class SwitchUnderALimitHold(Base):
                 self.assertFalse(any(w and not w[0].closed for w in loops), "the watchers end once the core is up")
 
     def test_a_switch_that_does_not_come_up_leaves_the_held_watcher_serving_the_hold(self):
-        # Review: a watcher handed over to this switch is never restarted, so the hold put back has none.
+        # A watcher handed over to this switch is never restarted, so the hold put back has none.
         cases = {"not restarted": (5, ()),
                  "refused again": (0, (self.clh.Limit("usage-limit", T0 - 60, T0 + 20 * 3600, None,
                                                        "cli-transcript"),))}
@@ -2389,8 +2399,8 @@ class SwitchUnderALimitHold(Base):
                     lock.close()
 
     def test_a_failed_launch_with_no_runtime_to_go_back_to_puts_the_hold_back_for_the_watcher(self):
-        # Review: with no previous runtime known there is no rollback, so the hold stayed lifted and the
-        # watcher was told to stop though no core started.
+        # With no previous runtime known there is no rollback; the hold still goes back, and the
+        # watcher is not told to stop when no core started.
         import core_held_inbox as chi
         self.panes = ()
         self.ws.joinpath(*rtc.RECORD).unlink()
@@ -2410,8 +2420,8 @@ class SwitchUnderALimitHold(Base):
         self.assertEqual((self.tick(loops), launched), (["held"], []))
 
     def test_the_rollback_point_is_read_after_waiting_for_the_held_inbox(self):
-        # Review: another restart can bring Codex up while the switch waits for the inbox's launch; a
-        # rollback point read before that wait knows no runtime to go back to.
+        # Another restart can bring Codex up while the switch waits for the inbox's launch, so the
+        # rollback point is read after that wait.
         import core_held_inbox as chi
         self.panes = ()
         self.ws.joinpath(*rtc.RECORD).unlink()
@@ -2435,8 +2445,8 @@ class SwitchUnderALimitHold(Base):
         self.assertEqual((self.hold()["status"], out["limit_hold"]), ("held", "put-back"))
 
     def test_a_loop_from_before_an_update_is_never_launched_around(self):
-        # Review: a loop started by an older revision holds the inbox but never waits for the switch's
-        # launch reservation, so lifting the hold lets it launch beside the drained restart.
+        # A loop started by an older revision never waits for the switch's launch reservation, so
+        # lifting the hold under it would launch beside the drained restart.
         import core_held_inbox as chi
         older, launched = chi._lock(self.ws), []
         self.addCleanup(older.close)
