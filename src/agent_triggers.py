@@ -47,6 +47,8 @@ EVENT_PLAYBOOKS = {
     "commons.summon": "summon",
     "commons.app_request": "app-request",
     "email.received": "email",
+    "onboarding.welcome": "guided-setup",
+    "onboarding.step": "guided-setup",
 }
 EVENT_TYPES = frozenset(EVENT_PLAYBOOKS)
 # A well-formed event type: two to four dotted lowercase segments, e.g. "commons.summon".
