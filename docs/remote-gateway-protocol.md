@@ -475,14 +475,16 @@ model the row runs, and the plan name must be a few plain words. `plan.account` 
 hex digits of the signed-in account's digest, never a name or address. Between beats the block is
 re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
-a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
-only if that beat is refused too are `health.recovery` and `health.quota` dropped.
+a beat gets the same beat again at once with one optional part fewer, in this order, and beats
+without that part for the next hour: `health.quota`'s `weekly_scoped` lanes (the rest of the quota
+block stays), then the profile, and only if that beat is refused too `health.recovery` and
+`health.quota`. After the hour the part is sent again.
 
 `health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
 the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
 the core's when the worker shares the core's Claude folder, else the account its current run was
 launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
-block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default off), the block may also carry
+block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the default), the block may also carry
 `weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
 report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
 `contracts/quota_status.v1/heartbeat-scoped.json`.
