@@ -1,6 +1,6 @@
 {
   "name": "task-sequencing",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
@@ -11,7 +11,7 @@
     "secrets": "none"
   },
   "contract": {
-    "inputs": ["version-1 JSON task plan", "optional JSON task-outcome snapshot"],
+    "inputs": ["version-1 JSON task plan", "optional JSON task-outcome snapshot", "optional target task ids"],
     "outputs": ["JSON ready, blocked and terminal task sets with deterministic dependency order"],
     "guarantees": ["No task submission, execution or state mutation", "Invalid graphs or states exit 2 without a partial plan"]
   },

@@ -24,6 +24,51 @@ def plan(*tasks):
     return {"version": 1, "tasks": [dict(t) if isinstance(t, dict) else {"id": t} for t in tasks]}
 
 
+class TargetTests(unittest.TestCase):
+    def test_overlapping_targets_keep_only_their_prerequisite_union_in_plan_order(self):
+        p = plan({"id": "review", "depends_on": ["draft"]}, "expenses", "research",
+                 {"id": "draft", "depends_on": ["research"]}, "package",
+                 {"id": "release", "depends_on": ["draft", "package"]},
+                 {"id": "archive", "depends_on": ["release"]})
+        states = {"research": "completed", "package": "cancelled", "expenses": "running"}
+        targets = ["release", "review", "research"]
+        before = copy.deepcopy((p, states, targets))
+        expected = {
+            "version": 1,
+            "ready": ["draft"],
+            "running": [],
+            "completed": ["research"],
+            "failed": [],
+            "cancelled": ["package"],
+            "blocked": [
+                {"id": "review", "waiting_for": ["draft"], "blocked_by": []},
+                {"id": "release", "waiting_for": ["draft", "package"], "blocked_by": ["package"]},
+            ],
+            "order": ["research", "package", "draft", "review", "release"],
+            "waves": [["research", "package"], ["draft"], ["review", "release"]],
+        }
+        self.assertEqual(planner.plan_sequence(p, states, targets=targets), expected)
+        self.assertEqual(planner.plan_sequence(p, states, targets=tuple(reversed(targets))), expected)
+        self.assertEqual((p, states, targets), before)
+
+    def test_deep_selection_preserves_transitive_failure_and_omits_later_waves(self):
+        tasks = [{"id": f"t{i}", "depends_on": [f"t{i-1}"] if i else []}
+                 for i in range(planner.MAX_TASKS)]
+        last_target = f"t{planner.MAX_TASKS - 2}"
+        result = planner.plan_sequence(plan(*tasks), {"t0": "failed"}, targets=[last_target])
+        self.assertEqual(result["order"], [t["id"] for t in tasks[:-1]])
+        self.assertEqual(result["ready"], [])
+        self.assertEqual(result["waves"][-1], [last_target])
+        self.assertEqual(result["blocked"][-1], {
+            "id": last_target, "waiting_for": [f"t{planner.MAX_TASKS - 3}"], "blocked_by": ["t0"],
+        })
+
+    def test_supplied_empty_or_non_sequence_targets_are_refused(self):
+        for targets in ([], (), "a", {"a": True}):
+            with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, "nonempty list or tuple"):
+                planner.plan_sequence(plan("a"), targets=targets)
+
+
 class FrontierTests(unittest.TestCase):
     def setUp(self):
         self.plan = plan("fetch", "lint", {"id": "build", "depends_on": ["fetch"]},
@@ -215,6 +260,49 @@ class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(SCRIPTS / "sequence.py"), *map(str, args)],
                               text=True, capture_output=True, timeout=15)
+
+    def test_actual_cli_replans_selected_deliverables_without_releasing_unrelated_work(self):
+        self.plan_file.write_text(json.dumps(plan(
+            "expenses", "research", {"id": "draft", "depends_on": ["research"]},
+            {"id": "publish", "depends_on": ["draft"]})))
+        base = self.run_cli(self.plan_file)
+        initial = self.run_cli(self.plan_file, "--target", "publish", "--target", "draft")
+        self.outcomes.write_text('{"research":"completed"}')
+        before = {p.name: p.read_bytes() for p in self.directory.iterdir()}
+        next_step = self.run_cli(self.plan_file, "--outcomes", self.outcomes, "--target", "publish")
+        self.assertEqual([(r.returncode, r.stderr) for r in (base, initial, next_step)],
+                         [(0, ""), (0, ""), (0, "")])
+        self.assertEqual(json.loads(base.stdout)["ready"], ["expenses", "research"])
+        self.assertEqual(json.loads(initial.stdout)["ready"], ["research"])
+        self.assertEqual(json.loads(next_step.stdout)["ready"], ["draft"])
+        self.assertEqual(json.loads(next_step.stdout)["order"], ["research", "draft", "publish"])
+        self.assertEqual({p.name: p.read_bytes() for p in self.directory.iterdir()}, before)
+
+    def test_target_errors_exit_two_with_empty_stdout(self):
+        cases = (
+            (["missing"], "unknown target task: missing"),
+            (["a", "a"], "duplicate target task: a"),
+            (["a\nb"], "target must be a plain identifier"),
+        )
+        for targets, message in cases:
+            args = [str(self.plan_file), *(f"--target={target}" for target in targets)]
+            with self.subTest(targets=targets):
+                rc, out, err = self.call_main(args)
+                self.assertEqual((rc, out), (2, ""))
+                self.assertIn(message, err)
+                self.assertEqual(len(err.splitlines()), 1)
+
+    def test_target_does_not_hide_invalid_outcomes_or_cycles_outside_the_selection(self):
+        args = [str(self.plan_file), "--target", "a"]
+        self.outcomes.write_text('{"b":"completed"}')
+        rc, out, err = self.call_main([*args, "--outcomes", str(self.outcomes)])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("b is completed before its dependencies completed", err)
+        self.plan_file.write_text(json.dumps(plan(
+            "a", {"id": "b", "depends_on": ["c"]}, {"id": "c", "depends_on": ["b"]})))
+        rc, out, err = self.call_main(args)
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("cycle", err)
 
     def test_main_without_outcomes_outputs_only_roots(self):
         rc, out, err = self.call_main([str(self.plan_file)])
