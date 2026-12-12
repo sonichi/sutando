@@ -96,6 +96,20 @@ class TestConfig(unittest.TestCase):
                           "https://sutando.s.space", True, "config"))
         self.assertTrue(d.is_dotspace)
 
+    def test_app_origins_are_registry_fields_independent_of_relay(self):
+        expected = {"ag2.space": "https://chat.ag2.space", "s.space": "https://chat.s.space",
+                    "dev.ag2.space": "https://dev-chat.ag2.space", "dev.s.space": "https://dev-chat.s.space"}
+        self.assertEqual({d.server: d.app_origin for d in ds.registered_instances({})}, expected)
+        entry = {"server": "custom.example", "gateway_host": "relay.custom.example",
+                 "app_origin": "https://web.custom.example/client"}
+        self.assertEqual(ds.dotspace_for("custom.example", fetch=ds.NO_FETCH,
+                                        config={"instances": [entry]}).app_origin, "https://web.custom.example")
+        for value in (None, "not-a-url", "https://user:pass@web.custom.example"):
+            with self.subTest(value=value):
+                self.assertEqual(ds.dotspace_for("custom.example", fetch=ds.NO_FETCH,
+                    config={"instances": [{**entry, "app_origin": value}]}).app_origin, "")
+        self.assertEqual(ds.dotspace_for("unknown.example", fetch=ds.NO_FETCH, config={}).app_origin, "")
+
     def test_each_built_in_instance_names_its_mcp_url(self):
         got = {d.server: d.mcp_url for d in ds.registered_instances({})}
         self.assertEqual(got, {"ag2.space": "https://mcp.ag2.space/mcp", "dev.ag2.space": "https://dev-mcp.ag2.space/mcp",
@@ -458,7 +472,8 @@ class TestPerServer(unittest.TestCase):
         self.assertEqual(ds.cloud_origin_for("@a:ag2.space", fetch=ds.NO_FETCH), "https://sutando.s.space")
         self.assertEqual(ds.cloud_origin_for("@a:s.space", fetch=ds.NO_FETCH), "")
         self.assertEqual(ds.trusted_cloud_hosts(),
-                         frozenset({"sutando.s.space", "sutando.ag2.space", "dev-sutando.ag2.space", ds.LEGACY_CLOUD_HOST}))
+                         frozenset({"sutando.s.space", "sutando.ag2.space", "dev-sutando.ag2.space", "dev-sutando.s.space",
+                                    ds.LEGACY_CLOUD_HOST}))
         import ag2space_links as links
         self.assertEqual(links.room_link("!r:ag2.space"), "https://matrix.to/#/!r:ag2.space?via=ag2.space")
         self.assertEqual(links.room_link("!r:s.space", "$e"), "https://matrix.to/#/!r:s.space/$e?via=s.space")
@@ -482,6 +497,11 @@ class TestPerServer(unittest.TestCase):
         self.assertEqual(ds.default_cloud_origin({"REMOTE_TASK_TOKEN": "https://chat.s.space|x"}),
                          "https://sutando.s.space")
         self.assertEqual(ds.default_cloud_origin({"AGENT_MXID": "@a:dev.ag2.space"}), "https://dev-sutando.ag2.space")
+        # dev.s.space has its own Cloud, which the desktop keys a dev sign-in's session by.
+        self.assertEqual(ds.default_cloud_origin({"AGENT_MXID": "@a:dev.s.space"}), "https://dev-sutando.s.space")
+        self.assertEqual(ds.default_cloud_origin({}, primary_server="dev.s.space"), "https://dev-sutando.s.space")
+        self.assertEqual(ds.default_cloud_origin({}, primary_server="dev-chat.s.space"), "https://dev-sutando.s.space")
+        self.assertEqual(ds.default_cloud_origin({}, primary_server="s.space"), "https://sutando.s.space")
         # An unknown install falls back to the legacy instance, never to "".
         self.assertEqual(ds.default_cloud_origin({}), "https://sutando.s.space")
         self.assertEqual(ds.default_link_via({}), "ag2.space")
@@ -507,7 +527,8 @@ class TestAg2SpaceInstallUnchanged(unittest.TestCase):
             self.assertEqual(ds.current_server(), "ag2.space")
             self.assertEqual(ds.default_cloud_origin(), "https://sutando.s.space")
             self.assertEqual(ds.trusted_cloud_hosts(),
-                             frozenset({"sutando.ag2.ai", "sutando.ag2.space", "sutando.s.space", "dev-sutando.ag2.space"}))
+                             frozenset({"sutando.ag2.ai", "sutando.ag2.space", "sutando.s.space", "dev-sutando.ag2.space",
+                                        "dev-sutando.s.space"}))
             import ag2space_links as links
             self.assertEqual(links.DEFAULT_VIA, "ag2.space")
             self.assertEqual(links.room_link("!r:ag2.space"), "https://matrix.to/#/!r:ag2.space?via=ag2.space")

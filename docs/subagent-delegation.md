@@ -48,6 +48,11 @@ choose a more expensive model.
 
 - **Claude core** — the `Agent` tool with `run_in_background: true`. A foreground `Agent` call
   blocks the thread just as inline work does.
+  When the subagent will answer a queued task, first run
+  `python3 src/task_delegation.py mark <task-file> --ttl <seconds>` so neither the Stop hook nor
+  `scripts/unanswered-tasks.py` reports that task until the TTL expires (default 1800 s, max 4 h);
+  past it, or once the task file is rewritten for a new turn, the task blocks again. Publishing the
+  task's result through `src/result_publish.py` clears the marker.
 - **Codex core** — Codex's built-in multi-agent tools: `spawn_agent`, then `wait_agent` with a short
   timeout at the checkpoint, and `close_agent` when done. They come from the `multi_agent` feature;
   `codex features list` shows whether it is enabled on a host. This was observed on one host, so a
@@ -56,6 +61,30 @@ choose a more expensive model.
   `pool_ask.py`.
 
 The quota tier applies to these tools as it does to delegation generally: it gates the autonomous loop and is guidance for work the owner asked for (see above).
+
+## Delegation marker ownership
+
+`src/task_delegation.py` owns the marker writer and release contract. Every marker
+write, including `mark`, gets a fresh opaque `lease_token`; `acquire` returns that
+token, which callers pass unchanged to `release`. `delegated_at` remains the
+wall-clock timestamp used for TTL and task-rewrite checks. Repeating that timestamp
+does not give a previous holder permission to remove a replacement marker.
+
+The replacement-preservation guarantee requires compare-and-unlink serialization
+with `fcntl.flock`. Without `fcntl`, including on Windows, writers are not
+serialized: tokens remain unique, but a concurrent replacement can still land
+between a release's comparison and removal.
+
+Legacy markers without `lease_token` keep their TTL and holder behavior, and a
+finite numeric timestamp token can still release such a marker. Once the field
+is present, only its matching valid token can release it; a malformed field never
+falls back to timestamp matching. Administrative `clear` stays unconditional.
+
+Older readers ignore the extra field, but older writers and release code do not
+enforce this ownership fence. Finish old holder processes before relying on the
+new release guarantee during an upgrade or rollback. A new release refuses an
+old timestamp token against a replacement marker, which remains until its normal
+TTL expires, its result is published, or it is explicitly cleared.
 
 ## When no delegation mechanism is available
 

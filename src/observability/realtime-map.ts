@@ -109,10 +109,10 @@ function phoneActor(isOwner?: boolean): Actor {
 	};
 }
 
-/** Per-emission usage_id suffix: `:b<sec>` for a tick, else `:t<ms>` — so repeated
- *  one-shots for one session don't collapse onto a single id. */
+/** Per-emission usage_id suffix: `:b<ms>` for a tick, else `:t<ms>`. Milliseconds, because a
+ *  restarted ticker can open a bucket within a second of the last one, and the receiver dedups on the id. */
 function uniqueSuffix(bucketStartMs: number | undefined, ts: number): string {
-	return bucketStartMs === undefined ? `:t${Math.round(ts * 1000)}` : `:b${Math.floor(bucketStartMs / 1000)}`;
+	return bucketStartMs === undefined ? `:t${Math.round(ts * 1000)}` : `:b${Math.floor(bucketStartMs)}`;
 }
 
 function makeRecord(f: Omit<UsageRecord, 'schema' | 'tenant_id'>): UsageRecord {

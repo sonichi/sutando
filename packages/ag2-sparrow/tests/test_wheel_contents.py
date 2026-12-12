@@ -37,7 +37,9 @@ DATA_FILES = ("ag2_sparrow/tmux-pane-keys.sh",
               # the plugin claude-local loads when no --plugin-dir is given
               "ag2_sparrow/adapters/claude_code/ag2space-inbox/.claude-plugin/plugin.json",
               "ag2_sparrow/adapters/claude_code/ag2space-inbox/hooks/hooks.json",
-              "ag2_sparrow/adapters/claude_code/ag2space-inbox/hooks/register.ts")
+              "ag2_sparrow/adapters/claude_code/ag2space-inbox/hooks/register.ts",
+              # the plugin's state contract, which its plugin.json names: without it the plugin does not load
+              "ag2_sparrow/adapters/claude_code/ag2space-inbox/types/index.d.ts")
 
 
 def _expected_packages():
@@ -101,6 +103,11 @@ def main():
                            text=True, cwd=d, env=env, timeout=60)
         assert r.returncode == 0 and "install" in r.stdout, f"{r.stdout}\n{r.stderr}"
         print("PASS installed ag2-sparrow-hatch runs the Hatch adapter")
+        r = subprocess.run([str(bindir / "ag2-sparrow-mcp"), "headers"], capture_output=True,
+                           text=True, cwd=d, env=env, timeout=60)
+        assert r.returncode == 1 and r.stdout == "", f"{r.stdout}\n{r.stderr}"
+        assert "REMOTE_TASK_TOKEN" in r.stderr, f"expected the missing-token message:\n{r.stderr}"
+        print("PASS installed ag2-sparrow-mcp fails cleanly without a token")
         # install runs with a PATH that lacks the venv's bin, as a Hatch worker's may.
         home = d / "home"
         home.mkdir()

@@ -127,6 +127,13 @@ out="$(GR_WS="$WS4" GR_SYNC_CMD="false" GR_POLL_S=1 bash "$GR" --dry-run 2>&1)";
 echo "$out" | grep -q "DRY-RUN — would exec" && say FAIL "must NOT restart" || say ok "did not restart"
 [ -f "$WS4/state/restart-prep-failed.json" ] && say ok "failed sentinel written" || say FAIL "failed sentinel written"
 
+echo "4a. a sync that pushed but could not finish its pull (exit 4) → the restart goes ahead"
+WS4A="$TMP/ws4a"; mkws "$WS4A"
+out="$(GR_WS="$WS4A" GR_SYNC_CMD="exit 4" GR_POLL_S=1 bash "$GR" --dry-run 2>&1)"; rc=$?
+[ "$rc" = "$DRY_OK" ] && say ok "exit $DRY_OK (dry run)" || say FAIL "exit $DRY_OK (got $rc): $out"
+echo "$out" | grep -q "DRY-RUN — would exec" && say ok "restarted despite the incomplete pull" || say FAIL "restarted despite the incomplete pull: $out"
+[ -f "$WS4A/state/restart-prep-failed.json" ] && say FAIL "no failed sentinel" || say ok "no failed sentinel"
+
 echo "4b. prep sync FAILURE is diagnosable: nonzero exit vs timeout, with command output"
 WS4B="$TMP/ws4b"; mkws "$WS4B"
 GR_WS="$WS4B" GR_STEP_TIMEOUT=2 GR_SYNC_CMD="printf 'boom-detail\n' >&2; exit 7" \

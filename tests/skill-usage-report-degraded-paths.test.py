@@ -83,7 +83,7 @@ def _load_reporter():
         posted.append(json.loads(req.data.decode()))
         return _Resp()
 
-    ru.urllib.request.urlopen = _fake_urlopen
+    ru._open = _fake_urlopen
     return ru, posted
 
 

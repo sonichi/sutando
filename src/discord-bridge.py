@@ -117,6 +117,7 @@ if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 from workspace_default import resolve_workspace  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
+from channel_auth_exit import exit_auth_rejected  # noqa: E402
 import discord_config  # noqa: E402  — Sutando workspace-local discord config (#1147)
 from util_paths import claude_home_path, personal_path, shared_personal_path, write_private_text  # noqa: E402
 import gateway_sessions  # noqa: E402
@@ -161,7 +162,8 @@ def _is_discord_channel_id(value: str) -> bool:
 from result_markers import parse_markers, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import engage_rulebook, DISCORD_PROVENANCE  # noqa: E402
-from policy.egress.result import guard_result_for_tier, resolve_route_tier  # noqa: E402
+from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
+                                  guard_result_for_tier, resolve_route_tier)
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
@@ -226,7 +228,8 @@ from task_envelope import stamp_text  # noqa: E402
 import progress_stream  # noqa: E402  — pure helpers for the progress-streamer (poll_progress)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
 from chat_redaction import redact_chat_body  # noqa: E402
-from core_restart_intent import parse_restart_command, write_intent  # noqa: E402
+from core_restart_intent import chat_request as restart_chat_request  # noqa: E402
+from core_restart_intent import reply_recorded as restart_reply_recorded  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 REPO = resolve_workspace()
 
@@ -928,6 +931,18 @@ def load_tier_map() -> dict:
         return tier_map if isinstance(tier_map, dict) else {}
     except Exception:
         return {}
+
+
+def _redirect_destination_tier(channel, owner_dm_id) -> str:
+    """The audience tier of a `[channel:]` redirect target: the owner's DM is owner, another DM is
+    its recipient's tierMap tier, and anything else (or an unmapped recipient) is guest."""
+    if getattr(channel, "id", None) == owner_dm_id:
+        return "owner"
+    recipient = getattr(channel, "recipient", None)
+    if recipient is None:
+        return "guest"
+    tier = load_tier_map().get(str(getattr(recipient, "id", "")))
+    return local_task_protocol.canonical_access_tier(tier) if tier else "guest"
 
 
 def ensure_tier_map_seeded() -> bool:
@@ -2771,7 +2786,7 @@ def _log_gateway_reasons(stream=None) -> None:
 def _run_bridge() -> None:
     _single_instance_acquire("discord-bridge")
     _log_gateway_reasons()
-    client.run(TOKEN, log_handler=None)
+    _run_gateway()
 
 
 @client.event
@@ -3140,21 +3155,17 @@ async def _handle_restart_command(message, text, access_tier, username, workspac
     that merely mentions restarting can't trigger it."""
     if not text or access_tier != "owner":
         return False
-    action = parse_restart_command(text)
-    if not action:
+    message_id = getattr(message, "id", None)
+    done = restart_chat_request(workspace, text, "discord", message_id=message_id)
+    if not done:
         return False
-    try:
-        write_intent(workspace, action, "discord")
-        ack = ("Restart requested — the app will relaunch the core in a few "
-               "seconds (authenticated, GUI session). I'll be back once it's up."
-               if action == "restart" else
-               "Stop requested — the app will stop the core in a few seconds. "
-               "It stays stopped until you say `restart core`.")
-    except Exception as exc:
-        ack = f"Couldn't write the {action} request ({type(exc).__name__}) — not queued."
+    action, ack = done
     print(f"  [core-restart] owner {action} command from @{username}", flush=True)
+    if ack is None:
+        return True
     try:
         await message.channel.send(ack)
+        restart_reply_recorded(workspace, "discord", message_id)
     except Exception as send_exc:
         print(f"  [core-restart] ack send failed: {send_exc}", flush=True)
     return True
@@ -5677,6 +5688,13 @@ async def poll_proactive():
                                     flush=True,
                                 )
                             if _target_ch is not None and hasattr(_target_ch, 'send'):
+                                _dest_tier = _redirect_destination_tier(_target_ch, dm.id)
+                                _safe, _withheld = guard_proactive_for_destination(
+                                    text, str(_target_id), str(dm.id), _dest_tier, REPO)
+                                if _withheld:
+                                    print(f"  [team-guard] withheld proactive {f.name} for "
+                                          f"{_target_id} (tier={_dest_tier}): {_withheld}", flush=True)
+                                    _redirect_text, files = _safe, []
                                 try:
                                     if _redirect_text:
                                         await asyncio.to_thread(
@@ -5708,7 +5726,8 @@ async def poll_proactive():
                                         elif _outcome == _ATTACH_REFUSED:
                                             # Authorization denial, not absence: silence
                                             # here reads as a successful attach.
-                                            await _target_ch.send(f"(file not allowed: {fpath})")
+                                            await _target_ch.send(
+                                                f"(file not allowed: {attachment_notice_name(fpath, _dest_tier)})")
                                             print(
                                                 f"  [proactive channel-redirect] REJECTED file "
                                                 f"(not in allowlist): {fpath}",
@@ -6051,6 +6070,13 @@ async def poll_dm_fallback():
                             # File markers (parity with poll_results 2761-2784).
                             text_only = clean_body  # _parsed_fb.body already stripped
                             file_list = [a.value for a in _parsed_fb.actions if a.kind == "attach"]
+                            _fb_tier = _redirect_destination_tier(target_channel, None)
+                            _fb_safe, _fb_withheld = guard_proactive_for_destination(
+                                _peek, str(target_channel_id), None, _fb_tier, REPO)
+                            if _fb_withheld:
+                                print(f"  [team-guard] withheld {f.name} for {target_channel_id} "
+                                      f"(tier={_fb_tier}): {_fb_withheld}", flush=True)
+                                text_only, file_list = _fb_safe, []
                             if text_only:
                                 for chunk in _chunk_for_discord(text_only):
                                     await target_channel.send(chunk)
@@ -6082,7 +6108,8 @@ async def poll_dm_fallback():
                                     print("  [dm-fallback channel-redirect] file marker with "
                                           "EMPTY path — malformed, surfaced", flush=True)
                                 elif _outcome == _ATTACH_REFUSED:
-                                    await target_channel.send(f"(file not allowed: {fpath})")
+                                    await target_channel.send("(file not allowed: "
+                                        f"{attachment_notice_name(fpath, _fb_tier)})")
                                     print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
                             print(f"  [dm-fallback channel-redirect] sent {f.name} to channel {target_channel_id}", flush=True)
                             _task_file = TASKS_DIR / f"{_task_id}.txt"
@@ -6278,6 +6305,18 @@ def _send_cli_body(argv: list) -> str:
     if not body.strip():
         raise SystemExit(f"ERROR: --body-file {argv[1]!r} is empty — refusing to send")
     return body
+
+
+def _run_gateway() -> None:
+    """Run the gateway client; a rejected token exits EXIT_AUTH_REJECTED, never a crash."""
+    try:
+        client.run(TOKEN, log_handler=None)
+    except discord.LoginFailure:
+        exit_auth_rejected("discord", "DISCORD_BOT_TOKEN")
+    except discord.HTTPException as e:
+        if getattr(e, "status", None) == 401:
+            exit_auth_rejected("discord", "DISCORD_BOT_TOKEN")
+        raise
 
 
 if __name__ == "__main__":

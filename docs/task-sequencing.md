@@ -1,0 +1,69 @@
+# Task dependency planning
+
+The optional [`task-sequencing` skill](../skills/task-sequencing/SKILL.md) computes
+which tasks can run next from a dependency graph and a supplied outcome snapshot.
+It is a read-only planning tool. It does not execute or submit tasks, maintain a
+checkpoint, poll another agent, or change the live watcher's priority/FIFO policy.
+
+## Plan and outcomes
+
+Create a version-1 JSON plan, with tasks in the preferred order among independent
+tasks. IDs must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` and be unique. Each
+`depends_on` list names prerequisites from the same plan; omitted means none.
+
+```json
+{
+  "version": 1,
+  "tasks": [
+    {"id": "research"},
+    {"id": "draft", "depends_on": ["research"]},
+    {"id": "review", "depends_on": ["draft"]}
+  ]
+}
+```
+
+An optional outcomes file maps IDs to `pending`, `running`, `completed`, `failed`
+or `cancelled`. Omitted tasks are pending. Only `completed` satisfies a dependency.
+For example, `{"research":"completed"}` makes `draft` ready. A task reported
+running or completed must have all direct prerequisites reported completed; an
+inconsistent snapshot is refused. Cancelled work does not count as successful.
+
+```bash
+python3 skills/task-sequencing/scripts/sequence.py plan.json --outcomes outcomes.json
+```
+
+Without `--outcomes`, the first frontier is returned. After the execution surface
+confirms outcomes, supply a refreshed snapshot and replan. Supplied outcomes are
+trusted observations, not verified execution or authorization. Before dispatch,
+the agent still applies the execution surface's own acceptance, authority and
+completion checks. Changing a plan or snapshot can change the answer; this tool
+does not fence concurrent execution or certify that a task was completed.
+
+## Result contract
+
+Stdout is one JSON object with:
+
+- `ready`, `running`, `completed`, `failed`, `cancelled`: task ID lists in plan
+  declaration order. `ready` contains pending tasks whose prerequisites completed.
+- `blocked`: pending tasks with unfinished prerequisites. Each entry has `id`,
+  `waiting_for` (direct unfinished dependencies, in their declared order) and
+  `blocked_by` (failed/cancelled ancestors, including transitive ones, in plan order).
+  An empty `blocked_by` means the task is waiting, not blocked by terminal failure.
+- `order`: a deterministic topological order for the entire plan.
+- `waves`: dependency stages for the entire plan, ignoring current outcomes;
+  declaration order breaks ties inside each stage. These are not dispatch batches
+  or a resource/concurrency limit.
+- `version`: result contract version, currently `1`.
+
+Unknown fields, missing required fields, wrong types, duplicate JSON keys or IDs,
+repeated/unknown/self dependencies, cycles, unknown outcome IDs/states and
+inconsistent running/completed states are rejected before any result is printed.
+The limits are 1,000 tasks, 10,000 dependency edges, and 1 MiB per input file.
+Graph ordering is iterative; JSON parser nesting limits depend on the interpreter.
+Malformed/unreadable input exits `2`, with a diagnostic on stderr and empty stdout.
+A valid plan exits `0`, including when all work is blocked or complete.
+
+The tool reads only the specified files and writes no files or runtime state.
+Worst case, an invalid or outdated snapshot prevents useful planning; correct the
+named field or obtain fresh outcomes and retry. Removing the optional skill does
+not affect core task execution, and there is no state migration or service restart.

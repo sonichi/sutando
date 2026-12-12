@@ -22,7 +22,10 @@ pipeline as voice / Discord / Telegram.
 4. **Event Subscriptions**: turn the **Enable Events** toggle ON at the
    top of the page. Leave the Request URL field blank — Socket Mode
    delivers events over the WebSocket, no public webhook needed. Under
-   **Subscribe to bot events**, add `message.im` and `app_mention`.
+   **Subscribe to bot events**, add `message.im`, `app_mention`,
+   `message.channels` and `message.groups`. The last two let a plain
+   (no @mention) reply in a channel thread the bot started, or was
+   @-mentioned in, reach the bot; without them only @mentions work in channels.
    Click **Save Changes**.
 
 5. **App Home → Messages Tab**: in the left sidebar pick **App Home**,
@@ -111,6 +114,20 @@ bash src/startup.sh     # restart (and all other bridges)
 ```
 
 Logs land in `logs/slack-bridge.log`.
+
+### Automatic reconnect restart
+
+When the bridge runs under its supervisor (`src/launchd/channel-bridge-wrapper.sh`,
+the launchd path), and the Socket Mode connection stays down or keeps churning
+through sessions for 5 minutes while the process is alive, the bridge exits with
+code 76 and the supervisor restarts it. A bridge launched bare by `startup.sh`
+never exits this way, since nothing would restart it; it logs that the exit is
+disarmed. Time the host spends asleep does not count toward the 5 minutes. The owner gets
+one notice per cooldown saying it is restarting to reconnect and that messages
+sent meanwhile may not have arrived. A bridge that has never connected since it started waits
+6x as long, so an outage that predates the start does not cause a restart loop.
+Change the window with `env.SLACK_UNHEALTHY_EXIT_SEC` in
+`sutando.config.local.json`; `0` turns it off, and values under 60 are raised to 60.
 
 ## Install gotchas hit during real installs
 
