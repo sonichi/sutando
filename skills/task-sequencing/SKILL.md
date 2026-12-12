@@ -18,6 +18,10 @@ execution surface confirms new outcomes, supply that updated snapshot and replan
 `blocked[].waiting_for` names direct unfinished prerequisites; `blocked_by` names
 failed or cancelled prerequisites, including transitive ones.
 
+Use repeatable `--retry TASK_ID` flags to preview explicitly failed tasks as
+pending. Check `retry_requested` against `ready` and `blocked`. After an actual
+retry completes, refresh the observed outcomes before planning dependent work.
+
 Keep the existing task execution surface's authority, acceptance and completion
 checks. This tool trusts the supplied observations, grants no authority, does not
 write a checkpoint, and does not make the live watcher enforce dependencies.

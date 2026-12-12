@@ -11,9 +11,9 @@
     "secrets": "none"
   },
   "contract": {
-    "inputs": ["version-1 JSON task plan", "optional JSON task-outcome snapshot"],
-    "outputs": ["JSON ready, blocked and terminal task sets with deterministic dependency order"],
-    "guarantees": ["No task submission, execution or state mutation", "Invalid graphs or states exit 2 without a partial plan"]
+    "inputs": ["version-1 JSON task plan", "optional JSON task-outcome snapshot", "optional failed task IDs to preview as pending"],
+    "outputs": ["JSON ready, blocked and terminal task sets with deterministic dependency order", "retry_requested IDs when a retry preview was requested"],
+    "guarantees": ["No task submission, execution or state mutation", "Invalid graphs, states or retry selections exit 2 without a partial plan"]
   },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
