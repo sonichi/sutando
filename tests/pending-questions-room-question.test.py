@@ -323,5 +323,107 @@ class Cli(_Ws):
         self.assertIn("nothing changed", err)
 
 
+class Edges(_Ws):
+    """Each refusal and degraded path says what happened and changes nothing it should not."""
+
+    def test_records_with_a_bad_stamp_or_none_read_as_no_record(self):
+        self.assertIsNone(pqa.room_question_sent("**Sent:** room question rq_1 for ag2space !r at 2026-13-99T99:99:99Z"))
+        self.assertIsNone(pqa.room_question_sent("no record"))
+        body = "**Sent:** room question rq_1 for ag2space !r at 2026-12-13T00:00:00Z"
+        self.assertEqual(pqa.sent_at(body), pqa.room_question_sent(body)[2])
+
+    def test_the_call_refuses_a_task_that_is_not_an_owner_dm_with_turn_context(self):
+        with self.assertRaises(ValueError):
+            pqa.room_question_call("ask-1", "q", None, "do it", None, [], pqa.Destination(bridge="ag2space"))
+
+    def test_a_question_that_cannot_be_held_is_not_asked_in_the_room(self):
+        with mock.patch.object(pqa.Outbox, "save", side_effect=[OSError("disk full")] + [mock.DEFAULT] * 5):
+            out = pqa.queue_question("Merge?", task_file=self.task(), workspace=self.ws, host=HOST,
+                                     default_action="merge it")
+        self.assertIsNone(out["room_question"])
+        self.assertIn("could not be held", out["question_error"])
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(out["ask_id"]), "its request record is gone")
+        self.assertIn("note: room question not used", "\n".join(pqa.report_lines(out)))
+
+    def test_linking_with_no_store_or_an_unreachable_one_keeps_it_held(self):
+        for label, store in (("no store", (None, "not configured")), ("unreachable", None)):
+            with self.subTest(label):
+                out = self.ask(self.task(name=f"{label}.txt"))
+                patch = (mock.patch.object(room_db, "room_store", return_value=store) if store else
+                         mock.patch.object(room_db, "reconcile_pending", side_effect=OSError("offline")))
+                with patch:
+                    linked = room_db.room_question_linked(self.ws, out["ask_id"], "rq_x")
+                self.assertTrue(linked["db_error"], linked)
+                self.assertTrue(Path(linked["outbox"]).is_file(), "held for the next reconcile")
+
+    def test_answers_with_no_readable_store_close_nothing(self):
+        with mock.patch.object(room_db, "gather", return_value={"unavailable": True, "reason": "offline"}):
+            got = room_db.room_question_answered(self.ws, [{"question_id": "rq_1", "outcome": "answered"}])
+        self.assertEqual(got, [("rq_1", None, "not closed: offline")])
+
+    def test_a_wake_line_cut_short_or_not_json_is_no_answer(self):
+        cut = reader.WAKE_LEAD + 'question_id "q1", outcome "answered", answered_by "@o:x": chose "A"'
+        self.assertEqual(reader.wake_answers(cut), [])
+        bad = reader.WAKE_LEAD + 'question_id "\\q", outcome "answered", answered_by "@o:x": chose "A".]'
+        self.assertEqual(reader.wake_answers(bad), [])
+
+    def test_the_reader_refuses_with_no_adapter_or_a_failing_one(self):
+        with mock.patch.object(reader, "_adapter", return_value=(None, "none installed")):
+            self.assertEqual(reader.room_question_answered(self.ws, []), (None, "no store: none installed"))
+        broken = mock.Mock(room_question_answered=mock.Mock(side_effect=OSError("boom")))
+        with mock.patch.object(reader, "_adapter", return_value=(broken, "x")):
+            done, why = reader.room_question_answered(self.ws, [])
+        self.assertIsNone(done)
+        self.assertIn("adapter failed (OSError: boom)", why)
+
+    def run_reader(self, *argv, adapter=(room_db, "fixture")):
+        buf, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(reader, "_adapter", return_value=adapter), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            try:
+                rc = reader.main([*argv, "--workspace", str(self.ws)])
+            except SystemExit as e:
+                rc = e.code
+        return rc, buf.getvalue() + err.getvalue()
+
+    def test_the_reader_cli_refusals(self):
+        self.assertEqual(self.run_reader("answered")[0], 2, "needs --task-file")
+        rc, out = self.run_reader("answered", "--task-file", str(self.ws / "tasks" / "absent.txt"))
+        self.assertEqual(rc, 1)
+        self.assertIn("task file unreadable", out)
+        rc, out = self.run_reader("answered", "--task-file", self.task())
+        self.assertEqual(rc, 1)
+        self.assertIn("carries no answered room question", out)
+        tf = self.ws / "tasks" / "w.txt"
+        tf.write_text(task_attempts.render_wake("x", {"resolved_blockers": [
+            {"question_id": "q1", "outcome": "answered", "answered_by": OWNER,
+             "answer": {"kind": "choice", "option_id": "a"}}]}))
+        rc, out = self.run_reader("answered", "--task-file", str(tf), adapter=(None, "none installed"))
+        self.assertEqual(rc, 1)
+        self.assertIn("not closed — no store: none installed", out)
+
+    def run_cli(self, *argv, adapter=(room_db, "fixture")):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ask_owner_cli.reader, "_adapter", return_value=adapter), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = ask_owner_cli.main([*argv, "--workspace", str(self.ws)])
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_the_follow_up_cli_refusals_and_a_store_note(self):
+        self.assertEqual(self.run_cli("--asked", "a", "--not-asked", "b")[0], 2)
+        self.assertEqual(self.run_cli("--asked", "a")[0], 2)
+        rc, out = self.run_cli("--asked", "a", "--question-id", "q", adapter=(None, "none installed"))
+        self.assertEqual(rc, 1)
+        self.assertIn("not recorded — none installed", out)
+        a = self.ask(self.task())["ask_id"]
+        with mock.patch.object(room_db, "reconcile_pending", side_effect=OSError("offline")):
+            rc, out = self.run_cli("--asked", a, "--question-id", "rq_1")
+        self.assertEqual(rc, 0)
+        self.assertIn("room database: room database unreachable", out)
+
+
 if __name__ == "__main__":
     unittest.main()
