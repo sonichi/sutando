@@ -13,6 +13,12 @@ printed:
 
 `reply_to` is where the answer goes: the task's own room (`room`) unless the room is the owner's DM.
 
+A remote MCP server's https address in the message (`connect https://mcp.example.com`) earns an
+`mcp_server=` part and the `connectors.py mcp-add` command. After a Station tool call (PostToolUse) whose
+answer is the gateway's connect_required (with `mcp_connect`), reauth_required or not_granted for an MCP
+server, one line names the command that posts the Connect card for the session's current task, so the
+request resumes after sign-in without the owner asking again.
+
 The same script is declared for PreToolUse and PostToolUse (manifest.json): Claude Code documents
 `additionalContext` for PostToolUse, and the PreToolUse copy reaches the agent on versions that honor
 it there too; each event speaks once per task per session (state/connect-precheck.sessions.json,
@@ -47,6 +53,9 @@ TASK_FILE = re.compile(rf"((?:/[^\s\"'`]*?/)?tasks/({TASK_ID})\.txt)\b")
 HEADER_LINE = re.compile(r"^([A-Za-z_]+): ?(.*)$")
 BELOW_TASK_FIELD = re.compile(r"^[a-z_]+: ")
 EVENTS = ("PreToolUse", "PostToolUse")
+# An https URL in the message that names an MCP server: an mcp. host, an /mcp or /sse path, or "mcp" nearby.
+URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[^\s\"'<>()]*)?")
+STATION_TOOL = re.compile(r"(?:__station_(?:find|call)|__mcp-[a-z0-9-]+__\w+)$")
 
 
 def load_json(path: Path, default):
@@ -161,6 +170,33 @@ def card_eligible(fields: dict) -> bool:
             and "collaborator" not in fields and bool(fields.get("source_message_id")))
 
 
+def mcp_urls(text: str) -> list[str]:
+    """The MCP server addresses the message names, at most three, in order."""
+    out: list[str] = []
+    says_mcp = re.search(r"(?<![a-z0-9])mcp(?![a-z0-9])", text.lower()) is not None
+    for url in URL_RE.findall(text):
+        url = url.rstrip(".,;:!?")
+        rest = url[len("https://"):]
+        host, _, path = rest.partition("/")
+        if host.lower().startswith("mcp.") or re.search(r"(?:^|/)(?:mcp|sse)(?:/|$)", path.lower()) or says_mcp:
+            if url not in out:
+                out.append(url)
+    return out[:3]
+
+
+def mcp_line(urls: list[str], fields: dict, tid: str) -> str:
+    """The precheck part for MCP server addresses: the mcp-add command for the owner's DM, else text only."""
+    part = "mcp_server=" + ",".join(urls)
+    if card_eligible(fields) and room_kind(fields) == "dm":
+        room = fields.get("source_room_id") or fields.get("channel_id") or "<room>"
+        return (f"{part}; run: python3 {SCRIPT} mcp-add '{urls[0]}' --room '{room}' --reply-to "
+                f"'{fields.get('source_message_id')}' --task {tid} --owner-from-task --request-file - "
+                "(heredoc: the owner request, verbatim); then post its message with room.message.send")
+    if card_eligible(fields):
+        return f"{part}; run: the MCP Connect card goes only to the owner's DM (connectors.py mcp-add there)"
+    return f"{part}; run: no card (not the owner's own AG2 Space message): say it isn't connected, text only"
+
+
 # --------------------------------------------------------------------------- the cache (read-only)
 
 
@@ -242,6 +278,69 @@ def context_line(hits: list[dict], connected: set[str] | None, fields: dict, tid
     return "connect-apps precheck: " + "; ".join(parts)
 
 
+def session_task(ws: Path, sid: str) -> str | None:
+    """The task this session touched last, from the first-touch file; None when it touched none."""
+    sessions = load_json(ws / "state" / SESSIONS_NAME, {}).get("sessions")
+    entry = sessions.get(sid) if isinstance(sessions, dict) else None
+    tasks = entry.get("tasks") if isinstance(entry, dict) else None
+    ids = [t for t in tasks if isinstance(t, str)] if isinstance(tasks, dict) else []
+    return ids[-1] if ids else None
+
+
+def load_connectors():
+    import importlib.util  # noqa: PLC0415
+
+    spec = importlib.util.spec_from_file_location("connect_apps_connectors", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def jit_line(hint: dict, fields: dict, tid: str) -> str:
+    """What to do about a gateway answer for an MCP server: the Connect card, or telling the owner."""
+    what = hint.get("host") or hint.get("slug") or hint.get("server_url") or "an MCP server"
+    head = f"connect-apps: the Station gateway answered {hint['code']} for {what}"
+    if hint["code"] == "not_granted":
+        return (f"{head}: it is connected, but not for this agent. No Connect card: tell the owner to allow it "
+                "in Settings → Integrations (the integrations local card), then ask again.")
+    key = hint.get("connection_id") or hint.get("slug")
+    target = f"--connection '{key}'" if key else f"'{hint.get('server_url') or 'https://' + str(hint.get('host'))}'"
+    if not (card_eligible(fields) and room_kind(fields) == "dm"):
+        return (f"{head}. No card from here: the MCP Connect card goes only to the owner's own AG2 Space DM; "
+                "say it needs connecting, text only.")
+    room = fields.get("source_room_id") or fields.get("channel_id") or "<room>"
+    return (f"{head}. Run: python3 {SCRIPT} mcp-add {target} --room '{room}' --reply-to "
+            f"'{fields.get('source_message_id')}' --task {tid} --owner-from-task --request-file - "
+            "(heredoc: the owner request, verbatim); post its message with room.message.send and write the "
+            "result: the request resumes by itself after sign-in.")
+
+
+def handle_tool_result(payload: dict, now: float) -> str | None:
+    """A Station tool's answer that names an MCP server to connect: one line per (session, task, server)."""
+    if payload.get("hook_event_name") != "PostToolUse" or not STATION_TOOL.search(str(payload.get("tool_name") or "")):
+        return None
+    resp = payload.get("tool_response")
+    text = resp if isinstance(resp, str) else json.dumps(resp, ensure_ascii=False)
+    if not any(c in text for c in ("connect_required", "reauth_required", "not_granted")):
+        return None
+    hint = load_connectors().mcp_hint(text)
+    if hint is None:
+        return None
+    ws = workspace_for("")
+    sid = payload.get("session_id")
+    tid = session_task(ws, sid) if ws is not None and isinstance(sid, str) and sid else None
+    if tid is None:
+        return None
+    try:
+        text = (ws / "tasks" / f"{tid}.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    key = hint.get("connection_id") or hint.get("slug") or hint.get("host") or hint.get("server_url")
+    if not first_touch(ws, sid, tid, f"jit:{hint['code']}:{key}", now):
+        return None
+    return jit_line(hint, task_fields(text), tid)
+
+
 def workspace_for(path_as_written: str) -> Path | None:
     """The workspace from an absolute tasks/… path; else the configured one, resolved lazily."""
     if path_as_written.startswith("/"):
@@ -264,7 +363,7 @@ def handle(payload: dict, now: float | None = None, table: list[dict] | None = N
         return None
     refs = task_refs(json.dumps(inp, ensure_ascii=False))
     if not refs:
-        return None
+        return handle_tool_result(payload, now)
     path_as_written, tid = refs[0]
     ws = workspace_for(path_as_written)
     if ws is None:
@@ -277,6 +376,11 @@ def handle(payload: dict, now: float | None = None, table: list[dict] | None = N
         return None
     fields = task_fields(text)
     hits = match_apps(fields.get("text") or "", load_table() if table is None else table)
+    urls = mcp_urls(fields.get("text") or "")
+    if urls:
+        line = mcp_line(urls, fields, tid)
+        return (context_line(hits, connected_set(ws, now), fields, tid) + "; " + line) if hits \
+            else "connect-apps precheck: " + line
     if not hits:
         return None
     return context_line(hits, connected_set(ws, now), fields, tid)
