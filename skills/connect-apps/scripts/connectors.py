@@ -2009,6 +2009,8 @@ def cmd_mcp_add(
     """Connect any remote MCP server from chat: a pending platform connection, a wait, and the Connect card
     for the owner's DM. The owner signs in (or enters an API key) on the card; the waiter resumes the request."""
     args.slugs, args.private, args.switch, args.line = [], False, False, []
+    if args.error_file == "-" and args.request_file == "-":
+        raise Setup("invalid_arguments", "--error-file and --request-file can't both read stdin")
     a = wait_args(args, min_slugs=0)
     task_owner = origin_owner(ws, a["task"])
     if a["owner"] is None:
@@ -2020,8 +2022,6 @@ def cmd_mcp_add(
         raise Setup("not_owner_dm", "An MCP Connect card goes only to the owner's DM with this agent: post it there, "
                                     "and in any other room say only that you sent it to them in your DM.")
     hint = None
-    if args.error_file == "-" and args.request_file == "-":
-        raise Setup("invalid_arguments", "--error-file and --request-file can't both read stdin")
     if args.error_file is not None:
         raw = sys.stdin.read(MAX_REQUEST_READ) if args.error_file == "-" else Path(args.error_file).read_text()
         hint = mcp_hint(raw)
