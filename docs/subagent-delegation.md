@@ -62,6 +62,30 @@ choose a more expensive model.
 
 The quota tier applies to these tools as it does to delegation generally: it gates the autonomous loop and is guidance for work the owner asked for (see above).
 
+## Delegation marker ownership
+
+`src/task_delegation.py` owns the marker writer and release contract. Every marker
+write, including `mark`, gets a fresh opaque `lease_token`; `acquire` returns that
+token, which callers pass unchanged to `release`. `delegated_at` remains the
+wall-clock timestamp used for TTL and task-rewrite checks. Repeating that timestamp
+does not give a previous holder permission to remove a replacement marker.
+
+The replacement-preservation guarantee requires compare-and-unlink serialization
+with `fcntl.flock`. Without `fcntl`, including on Windows, writers are not
+serialized: tokens remain unique, but a concurrent replacement can still land
+between a release's comparison and removal.
+
+Legacy markers without `lease_token` keep their TTL and holder behavior, and a
+finite numeric timestamp token can still release such a marker. Once the field
+is present, only its matching valid token can release it; a malformed field never
+falls back to timestamp matching. Administrative `clear` stays unconditional.
+
+Older readers ignore the extra field, but older writers and release code do not
+enforce this ownership fence. Finish old holder processes before relying on the
+new release guarantee during an upgrade or rollback. A new release refuses an
+old timestamp token against a replacement marker, which remains until its normal
+TTL expires, its result is published, or it is explicitly cleared.
+
 ## When no delegation mechanism is available
 
 The rule in `CLAUDE.md` bans deferring and bans handing the work back, and the "unless you have a

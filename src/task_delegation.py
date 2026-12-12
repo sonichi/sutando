@@ -43,6 +43,7 @@ import os
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 try:
@@ -112,13 +113,16 @@ def mark(workspace, task_id: str, ttl_s: float = DEFAULT_TTL_S, *, now: float | 
         raise ValueError(f"ttl must be between 1 and {MAX_TTL_S} seconds")
     path = marker_path(workspace, task_id)
     with _store_lock(path.parent):
-        return _write(path, task_id, ttl_s, time.time() if now is None else now)
+        _write(path, task_id, ttl_s, time.time() if now is None else now)
+    return path
 
 
-def _write(path: Path, task_id: str, ttl_s: float, now: float) -> Path:
+def _write(path: Path, task_id: str, ttl_s: float, now: float) -> str:
     _prune_expired(path.parent, now)
+    token = uuid.uuid4().hex
     body = json.dumps({"task_id": task_id, "task_file": f"tasks/{task_id}.txt",
-                       "delegated_at": now, "ttl_s": float(ttl_s)}, separators=(",", ":"))
+                       "delegated_at": now, "ttl_s": float(ttl_s), "lease_token": token},
+                      separators=(",", ":"))
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{task_id}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -132,7 +136,7 @@ def _write(path: Path, task_id: str, ttl_s: float, now: float) -> Path:
         except OSError:
             pass
         raise
-    return path
+    return token
 
 
 def is_delegated(workspace, task_id: str, *, task_file=None, now: float | None = None) -> bool:
@@ -169,9 +173,9 @@ def holder(workspace, task_id: str, *, task_file=None, worker_holder=None,
 
 
 def acquire(workspace, task_id: str, ttl_s: float = DEFAULT_TTL_S, *, task_file=None,
-            now: float | None = None) -> float | None:
-    """Mark the task only when no live marker holds it: the new marker's delegated_at (the token
-    `release` needs), or None when another holder's live marker stands. A failed write raises."""
+            now: float | None = None) -> str | None:
+    """Mark the task only when no live marker holds it and return its opaque release token.
+    Return None when another holder's live marker stands. A failed write raises."""
     if not _finite(ttl_s) or not 1 <= ttl_s <= MAX_TTL_S:
         raise ValueError(f"ttl must be between 1 and {MAX_TTL_S} seconds")
     path = marker_path(workspace, task_id)
@@ -179,12 +183,16 @@ def acquire(workspace, task_id: str, ttl_s: float = DEFAULT_TTL_S, *, task_file=
         if is_delegated(workspace, task_id, task_file=task_file, now=now):
             return None
         now = time.time() if now is None else now
-        _write(path, task_id, ttl_s, now)
-        return now
+        return _write(path, task_id, ttl_s, now)
 
 
-def release(workspace, task_id: str, token: float) -> bool:
-    """Clear the marker only while it is still the one `acquire` wrote (same delegated_at)."""
+def _valid_token(token) -> bool:
+    return (isinstance(token, str) and len(token) == 32
+            and all(c in "0123456789abcdef" for c in token))
+
+
+def release(workspace, task_id: str, token: str | float) -> bool:
+    """Clear only the matching lease; timestamp tokens apply solely to legacy markers."""
     path = marker_path(workspace, task_id)
     with _store_lock(path.parent, create=False) as store:
         if not store:
@@ -193,7 +201,15 @@ def release(workspace, task_id: str, token: float) -> bool:
             d = _read_marker(path)
         except (OSError, ValueError):
             return False
-        if not isinstance(d, dict) or d.get("delegated_at") != token:
+        if not isinstance(d, dict) or d.get("task_id") != task_id:
+            return False
+        if "lease_token" in d:
+            matches = (_valid_token(token) and _valid_token(d["lease_token"])
+                       and d["lease_token"] == token)
+        else:
+            matches = (_finite(token) and _finite(d.get("delegated_at"))
+                       and d["delegated_at"] == token)
+        if not matches:
             return False
         return _unlink(path)
 

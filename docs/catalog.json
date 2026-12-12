@@ -359,8 +359,8 @@
     "agents"
    ],
    "status": "active",
-   "canonical_for": "subagent delegation triggers beyond the explicit at-background rule, the do-not-delegate list, and per-spawn model selection",
-   "last_verified": "2026-11-06"
+   "canonical_for": "subagent delegation triggers, marker ownership and compatibility, the do-not-delegate list, and per-spawn model selection",
+   "last_verified": "2026-12-09"
   },
   "docs/testing-coverage.md": {
    "title": "Unit-test coverage gate",
