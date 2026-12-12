@@ -2,8 +2,8 @@
 """The Hatch keepalive's reinstall: `install --wheel W --wheel-sha256 S` records a pinned wheel and
 schedules a script under the home directory. When the listener's command no longer runs, that
 script reinstalls the wheel only while its sha256 is the recorded one, then runs keepawake. It does
-nothing once the install is uninstalled or its config or token is gone, runs one at a time, and
-builds a venv beside the old one before moving it into place. The script runs under a real sh
+nothing once the install is uninstalled or its config or token is gone, runs one at a time under
+flock, and switches a rebuilt venv in by a step the next run can finish or undo. The script runs under a real sh
 with a stub Python, pip, timeout and listener command."""
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ import contextlib
 import hashlib
 import io
 import os
+import fcntl
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -45,13 +47,32 @@ case "$*" in
   *"pip install"*)
     [ "${PIP_FAILS:-0}" = 1 ] && exit 1
     sleep "${PIP_SLEEP:-0}"
-    printf '#!/bin/sh\\n[ "$1" = --help ] && exit "${PIP_BAD:-0}"\\nsleep "${RUN_SLEEP:-0}"\\nprintf "%%s\\\\n" "$*" >>"$RAN"\\n' >"$here/ag2-sparrow-hatch"
+    printf '#!/bin/sh\\ncase "$0" in "${FAIL_UNDER:-none}"*) exit 1;; esac\\n[ "$1" = --help ] && exit "${PIP_BAD:-0}"\\nsleep "${RUN_SLEEP:-0}"\\nprintf "%%s\\\\n" "$*" >>"$RAN"\\n' >"$here/ag2-sparrow-hatch"
     chmod 755 "$here/ag2-sparrow-hatch" ;;
 esac
 exit 0
 """
 LISTENER = '#!/bin/sh\n[ "$1" = --help ] && exit 0\nsleep "${RUN_SLEEP:-0}"\nprintf "%s\\n" "$*" >>"$RAN"\n'
-# `mv` that kills the script calling it on its $KILL_AT_MV-th call, before moving anything.
+# flock(1) for a host that has none: the same flock(2) on the caller's descriptor.
+FLOCK = """#!%s
+import fcntl, sys, time
+args = sys.argv[1:]
+fd = int(args[-1])
+if "-u" in args:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    sys.exit(0)
+wait = float(args[args.index("-w") + 1]) if "-w" in args else None
+end = time.time() + (wait or 0)
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except OSError:
+        if "-n" in args or (wait is not None and time.time() >= end):
+            sys.exit(1)
+        time.sleep(0.02)
+""" % sys.executable
+# `mv` that on its $KILL_AT_MV-th call kills the script calling it, or on its $FAIL_AT_MV-th fails.
 KILLING_MV = """#!/bin/sh
 n=$(($(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1))
 echo "$n" >"$MV_COUNT"
@@ -59,6 +80,7 @@ if [ "$n" = "${KILL_AT_MV:-0}" ]; then
   kill -9 "$PPID"
   exit 1
 fi
+[ "$n" = "${FAIL_AT_MV:-0}" ] && exit 1
 exec /bin/mv "$@"
 """
 NOT_ENABLED = "keepawake: this install is not enabled; nothing was done\n"
@@ -87,7 +109,10 @@ class Host(unittest.TestCase):
         self.token.write_text("REMOTE_TASK_TOKEN=x\n")
         executable(self.root / "stubs" / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
         executable(self.root / "stubs" / "mv", KILLING_MV)
-        self.env = {"HOME": str(self.home), "PATH": f"{self.root / 'stubs'}:/usr/bin:/bin",
+        path = f"{self.root / 'stubs'}:/usr/bin:/bin"
+        if not shutil.which("flock", path=path):
+            executable(self.root / "stubs" / "flock", FLOCK)
+        self.env = {"HOME": str(self.home), "PATH": path,
                     "CALLS": str(self.root / "calls"), "RAN": str(self.root / "ran"),
                     "MV_COUNT": str(self.root / "mv-count")}
 
@@ -140,7 +165,7 @@ class Install(Host):
         self.assertIn(f"WHEEL={self.wheel}\n", text)
         self.assertIn(f"PIN={PIN}\n", text)
         self.assertIn(f"TOKEN={self.token}\n", text)
-        self.assertTrue(text.endswith(f"\ntimeout 120 {self.command} keepalive keepawake\n"), text[-200:])
+        self.assertTrue(text.endswith(f"\ntimeout 120 {self.command} keepalive keepawake 9>&- 8>&-\n"), text[-200:])
         self.assertEqual((self.config()["KEEPAWAKE_WHEEL"], self.config()["KEEPAWAKE_WHEEL_SHA256"]),
                          (str(self.wheel), PIN))
         task = self.home / "workspace" / "cron.d" / "minutely" / keepalive.task_file()
@@ -260,7 +285,6 @@ class Run(Host):
         self.assertEqual(self.read("keepalive.log").strip(), line)
         # The repair line is not a keepawake line: the health row is timed from keepawake's own.
         self.assertIsNone(keepalive.last_keepawake(self.root / "keepalive.log"))
-        self.assertFalse((self.config_dir / "keepawake.lock").exists())
 
     def test_a_wheel_whose_sha256_changed_is_not_installed_and_the_line_says_why(self):
         self.wheel.write_bytes(WHEEL_BYTES + b"!")
@@ -269,7 +293,6 @@ class Run(Host):
         self.assertIn(f"repair outcome=refused reason=wheel-sha256-mismatch wheel={self.wheel}", r.stdout)
         self.assertEqual((self.pip_calls(), self.read("ran")), ([], ""))
         self.assertIn("reason=wheel-sha256-mismatch", self.read("keepalive.log"))
-        self.assertFalse((self.config_dir / "keepawake.lock").exists())
 
     def test_a_missing_wheel_is_refused(self):
         self.wheel.unlink()
@@ -313,7 +336,7 @@ class Run(Host):
         r = subprocess.run([str(script)], env={**self.env, "PIP_FAILS": "1"}, capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("repair outcome=failed reason=pip-install see=", r.stdout)
+        self.assertIn("repair outcome=blocked reason=pip-install see=", r.stdout)
         self.assertTrue((self.venv / "old-file").exists())
         self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
         self.assertEqual(self.read("ran"), "")
@@ -333,8 +356,6 @@ class Run(Host):
         self.assertEqual(len([c for c in self.read("calls").splitlines() if c.startswith("-m venv")]), 1)
         self.assertEqual(len(self.pip_calls()), 1)
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
-        self.assertFalse((self.config_dir / "keepawake.lock").exists())
-        self.assertFalse((self.config_dir / "keepawake.switch").exists())
 
     def test_a_run_killed_mid_install_leaves_no_half_environment_and_the_next_run_finishes(self):
         script = self.render(venv=True)
@@ -345,26 +366,14 @@ class Run(Host):
             time.sleep(0.05)
         os.killpg(first.pid, signal.SIGKILL)
         first.wait(timeout=10)
-        # Killed while pip filled the new environment: the real one was never touched.
+        # Killed while pip filled the new environment: the real one was never touched, and
+        # the lock went with the process.
         self.assertFalse(self.venv.exists())
-        self.assertTrue((self.config_dir / "keepawake.lock" / "pid").exists())
-        r = subprocess.run([str(script)], env=self.env, capture_output=True, text=True, timeout=60)
+        r = self.go(script)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("repair outcome=reinstalled", r.stdout)
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertEqual(self.left(), ["venv"])
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
-
-    def test_a_lock_with_no_holder_recorded_is_left_alone_until_it_is_old(self):
-        self.put_listener()
-        script = self.render()
-        lock = self.config_dir / "keepawake.lock"
-        lock.mkdir()
-        r = subprocess.run([str(script)], env=self.env, capture_output=True, text=True, timeout=60)
-        self.assertEqual((r.returncode, r.stdout, self.read("ran")), (0, "", ""))
-        old = time.time() - (keepalive.LOCK_STALE_MIN + 5) * 60
-        os.utime(lock, (old, old))
-        r = subprocess.run([str(script)], env=self.env, capture_output=True, text=True, timeout=60)
-        self.assertEqual((r.returncode, self.read("ran")), (0, "keepalive keepawake\n"))
 
     def old_venv(self) -> Path:
         script = self.render(venv=True)
@@ -376,51 +385,103 @@ class Run(Host):
         return subprocess.run([str(script)], env={**self.env, **extra}, capture_output=True,
                               text=True, timeout=60)
 
+    def left(self) -> list:
+        return sorted(p.name for p in self.root.glob("venv*"))
+
+    def test_two_runs_that_find_a_lock_file_left_behind_start_together_and_one_proceeds(self):
+        script = self.render(venv=True)
+        for name in ("keepawake.lock", "keepawake.switch"):
+            (self.config_dir / name).write_text("12345\n")
+        env = {**self.env, "PIP_SLEEP": "2"}
+        runs = [subprocess.Popen([str(script)], env=env, stdout=subprocess.PIPE, text=True)
+                for _ in range(2)]
+        outs = [run.communicate(timeout=30)[0] for run in runs]
+        self.assertEqual([run.returncode for run in runs], [0, 0])
+        self.assertEqual(sorted(out.count("repair outcome=reinstalled") for out in outs), [0, 1])
+        self.assertIn("", outs)
+        self.assertEqual(len(self.pip_calls()), 1)
+        self.assertEqual(self.read("ran"), "keepalive keepawake\n")
+
+    def test_without_flock_nothing_is_changed_and_one_line_says_so(self):
+        script = self.render()
+        empty = self.root / "no-flock"
+        empty.mkdir()
+        for tool in ("sh", "date", "cat", "rm", "mkdir"):
+            os.symlink(shutil.which(tool, path="/usr/bin:/bin"), empty / tool)
+        r = self.go(script, PATH=str(empty))
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=no-flock\n$")
+        self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
+
     def test_a_new_environment_whose_command_does_not_run_never_replaces_the_old_one(self):
         r = self.go(self.old_venv(), PIP_BAD="1")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("repair outcome=failed reason=new-command-does-not-run", r.stdout)
+        self.assertIn("repair outcome=blocked reason=new-command-does-not-run", r.stdout)
         self.assertTrue((self.venv / "old-file").exists())
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertEqual(self.left(), ["venv"])
         self.assertEqual((self.read("ran"), self.read("mv-count")), ("", ""))
 
-    def test_a_kill_before_the_old_environment_moves_leaves_it_in_place(self):
-        script = self.old_venv()
-        r = self.go(script, KILL_AT_MV="1")
-        self.assertEqual(r.returncode, -signal.SIGKILL)
-        self.assertTrue((self.venv / "old-file").exists())
-        self.assertEqual(self.read("ran"), "")
-        r = self.go(script)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse((self.venv / "old-file").exists())
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
-        self.assertEqual(self.read("ran"), "keepalive keepawake\n")
+    def test_a_switch_stopped_at_any_rename_is_finished_by_the_next_run(self):
+        for how in ("KILL_AT_MV", "FAIL_AT_MV"):
+            for step in ("1", "2"):
+                with self.subTest(how=how, step=step):
+                    for name in ("calls", "ran", "mv-count"):
+                        (self.root / name).unlink(missing_ok=True)
+                    shutil.rmtree(self.root / "venv", ignore_errors=True)
+                    script = self.old_venv()
+                    r = self.go(script, **{how: step})
+                    self.assertEqual(r.returncode, -signal.SIGKILL if how == "KILL_AT_MV" else 1)
+                    if how == "FAIL_AT_MV":
+                        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=switch-not-finished see=")
+                    # Stopped mid-switch: what was there is kept, and the state names the new one.
+                    self.assertTrue((self.root / "venv.switching").exists())
+                    self.assertEqual(self.read("ran"), "")
+                    (self.root / "mv-count").unlink(missing_ok=True)
+                    r = self.go(script)
+                    self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+                    self.assertEqual(len(self.pip_calls()), 1)
+                    self.assertEqual(self.left(), ["venv"])
+                    self.assertFalse((self.venv / "old-file").exists())
+                    self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
-    def test_a_kill_between_the_two_renames_is_finished_by_the_next_run_with_the_checked_one(self):
+    def test_a_new_environment_that_does_not_run_in_place_gives_way_to_the_old_one(self):
         script = self.old_venv()
-        r = self.go(script, KILL_AT_MV="2")
-        self.assertEqual(r.returncode, -signal.SIGKILL)
-        # Neither is in place, and both are kept: the old one and the checked new one.
-        self.assertFalse(self.venv.exists())
-        self.assertTrue((self.root / "venv.old" / "old-file").exists())
-        made = [p for p in self.root.glob("venv.new.*") if (p / ".verified").exists()]
-        self.assertEqual(len(made), 1)
-        r = self.go(script)
-        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
-        self.assertEqual(len(self.pip_calls()), 1)
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
-        self.assertTrue((self.venv / "bin" / "ag2-sparrow-hatch").exists())
-        self.assertEqual(self.read("ran"), "keepalive keepawake\n")
-
-    def test_a_kill_between_the_renames_with_no_checked_new_one_puts_the_old_one_back(self):
-        script = self.old_venv()
-        self.assertEqual(self.go(script, KILL_AT_MV="2").returncode, -signal.SIGKILL)
-        for made in self.root.glob("venv.new.*"):
-            (made / ".verified").unlink()
-        r = self.go(script, PIP_FAILS="1")
+        r = self.go(script, FAIL_UNDER=f"{self.venv}/")
         self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=command-still-missing see=\S+\n$")
         self.assertTrue((self.venv / "old-file").exists())
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertEqual(self.left(), ["venv"])
+        self.assertEqual(self.read("ran"), "")
+
+    def test_a_rollback_stopped_at_any_rename_ends_with_the_old_environment_and_one_blocked_line(self):
+        # The new command runs where it is built and not in place, so the switch is undone:
+        # renames 1 and 2 put the new one in, rename 3 puts the old one back.
+        for how in ("KILL_AT_MV", "FAIL_AT_MV"):
+            for step in ("1", "2", "3"):
+                with self.subTest(how=how, step=step):
+                    for name in ("calls", "ran", "mv-count"):
+                        (self.root / name).unlink(missing_ok=True)
+                    shutil.rmtree(self.root / "venv", ignore_errors=True)
+                    script = self.old_venv()
+                    bad = {"FAIL_UNDER": f"{self.venv}/"}
+                    r = self.go(script, **bad, **{how: step})
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertEqual(self.read("ran"), "")
+                    (self.root / "mv-count").unlink(missing_ok=True)
+                    for _ in range(2):
+                        r = self.go(script, **bad)
+                        self.assertEqual(r.returncode, 1)
+                        lines = r.stdout.splitlines()
+                        self.assertEqual(len(lines), 1, lines)
+                        self.assertRegex(lines[0], r" repair outcome=blocked reason=command-still-missing see=")
+                        self.assertTrue((self.venv / "old-file").exists())
+                        self.assertEqual(self.left(), ["venv"])
+                    self.assertEqual(self.read("ran"), "")
+                    self.assertTrue(self.wheel.is_file())
+                    # Once the new one can run in place, the next run gets there.
+                    r = self.go(script)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual((self.left(), self.read("ran")), (["venv"], "keepalive keepawake\n"))
 
     def test_a_repair_that_started_before_uninstall_neither_switches_nor_starts(self):
         script = self.old_venv()
@@ -434,20 +495,29 @@ class Run(Host):
         out, _ = run.communicate(timeout=30)
         self.assertEqual((run.returncode, out), (0, NOT_ENABLED))
         self.assertTrue((self.venv / "old-file").exists())
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertEqual(self.left(), ["venv"])
         self.assertEqual(self.read("ran"), "")
-        for name in ("keepawake.lock", "keepawake.switch", "keepawake.enabled"):
-            self.assertFalse((self.config_dir / name).exists(), name)
+        self.assertFalse((self.config_dir / "keepawake.enabled").exists())
+
+    def held(self, name: str) -> bool:
+        fd = os.open(str(self.config_dir / name), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+        return False
 
     def test_uninstall_waits_for_a_start_already_under_way_and_none_follows_it(self):
         self.put_listener()
         script = self.render()
         run = subprocess.Popen([str(script)], env={**self.env, "RUN_SLEEP": "2"},
                                stdout=subprocess.PIPE, text=True)
-        switch = self.config_dir / "keepawake.switch" / "pid"
         deadline = time.time() + 10
-        while not switch.exists() and time.time() < deadline:
+        while not self.held("keepawake.switch") and time.time() < deadline:
             time.sleep(0.02)
+        self.assertEqual(self.read("ran"), "")
         with mock.patch.dict(os.environ, self.env, clear=True):
             keepalive.disable_repair()
         # The start that held the lock had finished by the time the marker went.
@@ -457,64 +527,21 @@ class Run(Host):
         self.assertEqual((r.returncode, r.stdout), (0, NOT_ENABLED))
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
-    def test_a_switch_lock_left_by_a_dead_run_is_taken_over_by_uninstall_and_by_a_run(self):
+    def test_uninstall_does_not_take_a_lock_a_live_run_holds_and_still_removes_the_marker(self):
         self.put_listener()
         script = self.render()
-        dead = subprocess.Popen(["true"])
-        dead.wait()
-        switch = self.config_dir / "keepawake.switch"
-        switch.mkdir()
-        (switch / "pid").write_text(f"{dead.pid}\n")
-        r = self.go(script)
-        self.assertEqual((r.returncode, self.read("ran")), (0, "keepalive keepawake\n"))
-        switch.mkdir()
-        (switch / "pid").write_text(f"{dead.pid}\n")
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            keepalive.disable_repair()
-        self.assertFalse((self.config_dir / "keepawake.enabled").exists())
-        self.assertFalse(switch.exists())
-
-    def test_a_switch_lock_with_no_pid_is_left_alone_while_fresh_and_recovered_once_old(self):
-        self.put_listener()
-        script = self.render()
-        switch = self.config_dir / "keepawake.switch"
-        switch.mkdir()
+        fd = os.open(str(self.config_dir / "keepawake.switch"), os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.env, clear=True), \
                 mock.patch.object(keepalive, "SWITCH_WAIT_S", 0.3), contextlib.redirect_stdout(out):
             keepalive.disable_repair()
-        # A holder that has not written its pid yet keeps its lock; the marker still goes.
-        self.assertTrue(switch.is_dir())
         self.assertIn("NOTE keepalive: a run still held", out.getvalue())
         self.assertFalse((self.config_dir / "keepawake.enabled").exists())
-        old = time.time() - (keepalive.LOCK_STALE_MIN + 1) * 60
-        for taker in ("run", "uninstall"):
-            (self.config_dir / "keepawake.enabled").write_text("")
-            switch.mkdir(exist_ok=True)
-            os.utime(switch, (old, old))
-            if taker == "run":
-                r = self.go(script)
-                self.assertEqual((r.returncode, self.read("ran")), (0, "keepalive keepawake\n"))
-            else:
-                with mock.patch.dict(os.environ, self.env, clear=True):
-                    keepalive.disable_repair()
-                self.assertFalse((self.config_dir / "keepawake.enabled").exists())
-            self.assertFalse(switch.exists(), taker)
-
-    def test_a_new_environment_that_went_in_but_does_not_run_gives_way_to_the_old_one(self):
-        script = self.old_venv()
-        self.assertEqual(self.go(script, KILL_AT_MV="2").returncode, -signal.SIGKILL)
-        for made in self.root.glob("venv.new.*"):
-            executable(made / "bin" / "ag2-sparrow-hatch", "#!/bin/sh\nexit 1\n")
-        r = self.go(script, PIP_FAILS="1")
-        self.assertEqual(r.returncode, 1)
-        lines = r.stdout.splitlines()
-        self.assertRegex(lines[0], r" repair outcome=restored reason=new-command-does-not-run$")
-        self.assertIn("repair outcome=failed reason=pip-install", lines[1])
-        self.assertTrue((self.venv / "old-file").exists())
-        self.assertFalse((self.venv / ".verified").exists())
-        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
-        self.assertEqual(self.read("ran"), "")
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        r = self.go(script)
+        self.assertEqual((r.returncode, r.stdout, self.read("ran")), (0, NOT_ENABLED, ""))
 
     def test_the_script_holds_its_paths_as_shell_words(self):
         self.wheel = self.wheel.with_name("ag2 sparrow.whl")

@@ -713,53 +713,57 @@ Each run of the script, in order:
    that reason, says so, and names the scheduler task to delete. An agent
    deleted or revoked on the server is not visible here: the token file is
    still there, so removing the install (or the token file) is what stops it.
-2. **One run at a time.** It takes `~/.config/ag2-sparrow-hatch/keepawake.lock`
-   (a directory holding the run's pid) without waiting. A second run while the
-   first is alive exits 0 and prints nothing. A lock whose pid is gone, or one
-   with no pid older than a minute (a run killed as it took the lock), is
-   taken over. The switch lock below follows the same rule, for a run and for
-   uninstall.
+2. **One run at a time.** It takes `flock -n` on
+   `~/.config/ag2-sparrow-hatch/keepawake.lock` and keeps it for the life of
+   the process; the kernel releases it when the process ends, however it ends,
+   so there is no stale lock to recover. A second run exits 0 and prints
+   nothing. `flock` is required, as it is for the hook; without it the run
+   prints `repair outcome=blocked reason=no-flock` and changes nothing.
 3. **Does the command run?** `<command> --help`. When it does, keepawake runs
    under `timeout 120`, as before.
 4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
    one. For a venv install a new environment is built beside the old one
-   (`<venv>.new.<pid>`) and the wheel and its dependencies are installed there.
-   The new command is run there (`--help`); only when it runs are its commands
-   pointed at the final path and the environment marked checked. Then two
-   renames: the old environment to `<venv>.old`, the new one into place. The
-   command is run once more; if it does not run, the old environment is put
-   back. `<venv>.old` is removed only after that. An install outside a venv has
-   nothing to swap: pip reinstalls it in place. Then keepawake runs and starts
-   Sparrow.
+   (`<venv>.new.<pid>`), the wheel and its dependencies are installed there,
+   the new command is run there (`--help`), and only when it runs are its
+   commands pointed at the final path. Then the switch: the path of the new
+   environment is written to `<venv>.switching`, the old one is renamed to
+   `<venv>.old`, the new one renamed into place, and its command run again. If
+   it does not run, the old one is put back. `<venv>.old` and the state file
+   are removed last. An install outside a venv has nothing to swap: pip
+   reinstalls it in place. Then keepawake runs and starts Sparrow.
 
-A kill at any point leaves the old environment, or the checked new one, or
-(between the two renames) both beside an empty place: the next run moves the
-checked new one in, else the old one back, before it checks anything. A new
-environment that went in but whose command does not run gives way to the old
-one, with the line `repair outcome=restored reason=new-command-does-not-run`.
+The switch is one step that can be run again from any point. A run that finds
+`<venv>.switching` first finishes or undoes it: if the command in place runs,
+it only cleans up; else the new environment named there goes in; and if the
+command still does not run, the old one goes back. A rename that fails ends the
+run with `repair outcome=blocked reason=switch-not-finished` and leaves the
+state file for the next run. When neither environment can be made to run, the
+old one is in place, the wheel is kept, and each run ends with one line,
+`repair outcome=blocked reason=command-still-missing`; a run never retries
+within itself.
 
-**Uninstall and a run in progress.** The switch (the two renames, or pip for an
-install outside a venv) and the start of keepawake each happen under a second
-lock, `keepawake.switch`, and each re-checks the marker after taking it.
-`uninstall --keepalive` and `install --no-keepalive` take the same lock to
-remove the marker, waiting up to 200 seconds for a run that holds it. So a
-repair that began before an uninstall builds its new environment and then
-stops: it neither switches nor starts anything, and removes what it built. A
-start already under way finishes before uninstall returns; none follows it.
+**Uninstall and a run in progress.** The switch and the start of keepawake each
+happen under a second `flock`, on `keepawake.switch`, and each re-checks the
+marker after taking it. `uninstall --keepalive` and `install --no-keepalive`
+take the same lock to remove the marker, waiting up to 200 seconds for a run
+that holds it. So a repair that began before an uninstall builds its new
+environment and then stops: it neither switches nor starts anything, and
+removes what it built. A start already under way finishes before uninstall
+returns; none follows it.
 
 A reinstall appends one line to the keepalive log and prints it: `<time>
 repair outcome=reinstalled wheel=<path>`. A wheel that is missing or whose
 sha256 changed is not installed: the line is `repair outcome=refused
 reason=wheel-missing` or `reason=wheel-sha256-mismatch`, the run exits 1 and
 Sparrow is not started. A failed venv, pip or move step is `repair
-outcome=failed reason=...` with the path of its output,
-`<state dir>/hatch-keepalive-repair.log`. The script needs only `sh`,
-`timeout`, `sha256sum` or `shasum`, and a `python3`; the wheel's dependencies
+outcome=blocked reason=...` with the path of its output,
+`<state dir>/hatch-keepalive-repair.log`. The script needs `sh`,
+`flock`, `timeout`, `sha256sum` or `shasum`, and a `python3`; the wheel's dependencies
 come from the package index. After a self-upgrade the recorded wheel is the
 older, pinned one: a reinstall puts that version back and the next keepawake
-upgrades again. The lock is the script's own: a self-upgrade in progress holds
-a different one, so a run that finds the command not running during an upgrade
-can reinstall over it.
+upgrades again. The locks are the script's own: a self-upgrade in progress
+holds a different one, so a run that finds the command not running during an
+upgrade can reinstall over it.
 
 ### Keepalive: one scheduled task and the health panel
 

@@ -27,7 +27,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -171,6 +170,7 @@ CONFIG={config}
 TOKEN={token}
 LOCK={lock}
 SWITCH={switch}
+STATE="$VENV.switching"
 NEW=
 
 say() {{
@@ -179,13 +179,16 @@ say() {{
   printf '%s\\n' "$line" >>"$LOG" 2>/dev/null
 }}
 fail() {{
-  say "outcome=failed reason=$1 see=$OUT"
+  say "outcome=blocked reason=$1 see=$OUT"
   exit 1
+}}
+runs() {{
+  "$1" --help >/dev/null 2>&1 9>&- 8>&-
 }}
 pip_install() {{
   python=$1
   shift
-  timeout {repair_timeout} "$python" -m pip install --disable-pip-version-check "$@" >>"$OUT" 2>&1
+  timeout {repair_timeout} "$python" -m pip install --disable-pip-version-check "$@" >>"$OUT" 2>&1 9>&- 8>&-
 }}
 not_enabled() {{
   [ -n "$NEW" ] && rm -rf "$NEW"
@@ -194,74 +197,51 @@ not_enabled() {{
 }}
 # Uninstall takes this lock to remove the marker, so a switch or start never follows it.
 switch_begin() {{
-  tries=0
-  until mkdir "$SWITCH" 2>/dev/null; do
-    holder=$(cat "$SWITCH/pid" 2>/dev/null)
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-      rm -rf "$SWITCH"
-      continue
-    fi
-    if [ -z "$holder" ] && [ -n "$(find "$SWITCH" -maxdepth 0 -mmin +{lock_stale_min} 2>/dev/null)" ]; then
-      rm -rf "$SWITCH"
-      continue
-    fi
-    tries=$((tries + 1))
-    [ "$tries" -gt {switch_wait} ] && fail switch-lock-busy
-    sleep 1
-  done
-  printf '%s\\n' "$$" >"$SWITCH/pid"
+  exec 8>"$SWITCH"
+  flock -w {switch_wait} 8 || fail switch-lock-busy
   [ -f "$ENABLED" ] || not_enabled
 }}
 switch_end() {{
-  rm -rf "$SWITCH"
+  exec 8>&-
 }}
-released() {{
-  rm -rf "$LOCK"
-  [ "$(cat "$SWITCH/pid" 2>/dev/null)" = "$$" ] && rm -rf "$SWITCH"
+# Finishes or undoes a switch from any point: $STATE names the checked new environment.
+resolve() {{
+  new=$(cat "$STATE" 2>/dev/null)
+  if ! runs "$CMD"; then
+    if [ -n "$new" ] && [ -d "$new" ]; then
+      if [ -e "$VENV" ] && [ -e "$VENV.old" ]; then rm -rf "$VENV" || return 1; fi
+      if [ -e "$VENV" ]; then mv "$VENV" "$VENV.old" || return 1; fi
+      mv "$new" "$VENV" || return 1
+    fi
+    if ! runs "$CMD" && [ -e "$VENV.old" ]; then
+      rm -rf "$VENV" || return 1
+      mv "$VENV.old" "$VENV" || return 1
+    fi
+  fi
+  rm -rf "$VENV.old"
+  [ -n "$new" ] && rm -rf "$new"
+  rm -f "$STATE"
 }}
 
 # A schedule that outlives the install, its config or its token does nothing.
 if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
   not_enabled
 fi
-
-# One run at a time: a second run leaves the first to finish.
-if ! mkdir "$LOCK" 2>/dev/null; then
-  holder=$(cat "$LOCK/pid" 2>/dev/null)
-  if [ -n "$holder" ]; then
-    kill -0 "$holder" 2>/dev/null && exit 0
-  else
-    [ -n "$(find "$LOCK" -maxdepth 0 -mmin +{lock_stale_min} 2>/dev/null)" ] || exit 0
-  fi
-  rm -rf "$LOCK"
-  mkdir "$LOCK" 2>/dev/null || exit 0
+if ! command -v flock >/dev/null 2>&1; then
+  say "outcome=blocked reason=no-flock"
+  exit 1
 fi
-printf '%s\\n' "$$" >"$LOCK/pid"
-trap released EXIT
-trap 'exit 1' HUP INT TERM
+# One run at a time; the kernel drops the lock when this process ends, however it ends.
+exec 9>"$LOCK"
+flock -n 9 || exit 0
 
-# A run killed between its two renames left no environment: the checked new one goes in, else the old.
-if [ -n "$VENV" ] && ! [ -e "$VENV" ]; then
+if [ -n "$VENV" ] && [ -f "$STATE" ]; then
   switch_begin
-  for made in "$VENV".new.*; do
-    if [ -f "$made/.verified" ]; then
-      mv "$made" "$VENV"
-      break
-    fi
-  done
-  if ! [ -e "$VENV" ] && [ -e "$VENV.old" ]; then mv "$VENV.old" "$VENV"; fi
+  resolve || fail switch-not-finished
   switch_end
 fi
-# A new environment that went in unchecked and does not run gives way to the old one.
-if [ -n "$VENV" ] && [ -f "$VENV/.verified" ] && [ -e "$VENV.old" ] && ! "$CMD" --help >/dev/null 2>&1; then
-  switch_begin
-  rm -rf "$VENV"
-  mv "$VENV.old" "$VENV"
-  switch_end
-  say "outcome=restored reason=new-command-does-not-run"
-fi
 
-if ! "$CMD" --help >/dev/null 2>&1; then
+if ! runs "$CMD"; then
   if ! [ -f "$WHEEL" ]; then
     say "outcome=refused reason=wheel-missing wheel=$WHEEL"
     exit 1
@@ -281,45 +261,35 @@ if ! "$CMD" --help >/dev/null 2>&1; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
     rm -rf "$VENV".new.*
     NEW="$VENV.new.$$"
-    "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 || {{ rm -rf "$NEW"; fail venv; }}
+    "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
     pip_install "$NEW/bin/python" "$WHEEL" || {{ rm -rf "$NEW"; fail pip-install; }}
     # The old environment stays until the new one's command has run where it was built.
-    "$NEW/bin/${{CMD##*/}}" --help >/dev/null 2>&1 || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
+    runs "$NEW/bin/${{CMD##*/}}" || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
     for made in "$NEW"/bin/*; do
       if [ -f "$made" ] && ! [ -L "$made" ] && head -n 1 "$made" | grep -qF "$NEW"; then
         sed "1s|$NEW|$VENV|" "$made" >"$made.moved" && chmod 755 "$made.moved" && mv "$made.moved" "$made" \\
           || {{ rm -rf "$NEW"; fail rewrite; }}
       fi
     done
-    : >"$NEW/.verified"
     switch_begin
     rm -rf "$VENV.old"
-    if [ -e "$VENV" ]; then mv "$VENV" "$VENV.old" || fail swap; fi
-    mv "$NEW" "$VENV" || fail swap
-    if "$CMD" --help >/dev/null 2>&1; then
-      rm -rf "$VENV.old" "$VENV/.verified"
-    else
-      rm -rf "$VENV"
-      if [ -e "$VENV.old" ]; then mv "$VENV.old" "$VENV"; fi
-      fail command-still-missing
-    fi
+    printf '%s\\n' "$NEW" >"$STATE"
+    resolve || fail switch-not-finished
     switch_end
     NEW=
+    runs "$CMD" || fail command-still-missing
   else
     switch_begin
     pip_install "$PY" --force-reinstall --no-deps "$WHEEL" && pip_install "$PY" "$WHEEL" || fail pip-install
-    "$CMD" --help >/dev/null 2>&1 || fail command-still-missing
+    runs "$CMD" || fail command-still-missing
     switch_end
   fi
   say "outcome=reinstalled wheel=$WHEEL"
 fi
-if [ -n "$VENV" ]; then rm -rf "$VENV.old" "$VENV/.verified"; fi
 switch_begin
-{keepawake}
+{keepawake} 9>&- 8>&-
 """
 SWITCH_WAIT_S = 200
-# A lock directory with no pid in it this long was left by a run killed as it took it.
-LOCK_STALE_MIN = 1
 
 
 def enabled_path() -> Path:
@@ -336,40 +306,24 @@ def switch_lock_path() -> Path:
     return _cli.config_path().with_name("keepawake.switch")
 
 
-def _pid_gone(pid: str) -> bool:
+def _take_switch(wait_s: float) -> "int | None":
+    """The script's switch lock (flock on one file), or None when it stayed held or cannot be taken."""
     try:
-        os.kill(int(pid), 0)
-    except (ProcessLookupError, ValueError):
-        return True
-    except OSError:
-        return False
-    return False
-
-
-def _take_switch(wait_s: float) -> bool:
-    """The script's switch lock, by its protocol: a directory holding the holder's pid."""
-    lock, deadline = switch_lock_path(), time.monotonic() + wait_s
+        import fcntl
+    except ImportError:
+        return None
+    path, deadline = switch_lock_path(), time.monotonic() + wait_s
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     while True:
         try:
-            lock.mkdir(parents=True)
-        except FileExistsError:
-            try:
-                holder = (lock / "pid").read_text(encoding="utf-8").strip()
-            except OSError:
-                holder = ""
-            try:
-                orphan = not holder and time.time() - lock.stat().st_mtime > LOCK_STALE_MIN * 60
-            except OSError:
-                continue
-            if orphan or (holder and _pid_gone(holder)):
-                shutil.rmtree(lock, ignore_errors=True)
-                continue
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
             if time.monotonic() >= deadline:
-                return False
+                os.close(fd)
+                return None
             time.sleep(0.1)
-            continue
-        (lock / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
-        return True
 
 
 def repair_path() -> Path:
@@ -418,7 +372,7 @@ def render_repair(cfg: dict) -> str:
              "token": str(_cli.device_env_path()), "lock": str(repair_lock_path()),
              "switch": str(switch_lock_path())}
     return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
-                                lock_stale_min=LOCK_STALE_MIN, switch_wait=SWITCH_WAIT_S,
+                                switch_wait=SWITCH_WAIT_S,
                                 keepawake=keepawake_command(_command(cfg)),
                                 **{k: shlex.quote(v) for k, v in words.items()})
 
@@ -438,9 +392,9 @@ def disable_repair() -> None:
     try:
         enabled_path().unlink(missing_ok=True)
     finally:
-        if held:
-            shutil.rmtree(switch_lock_path(), ignore_errors=True)
-    if not held:
+        if held is not None:
+            os.close(held)
+    if held is None:
         print(f"NOTE keepalive: a run still held {switch_lock_path()} after {SWITCH_WAIT_S}s; the "
               "marker is removed, so any later switch or start is refused")
 
