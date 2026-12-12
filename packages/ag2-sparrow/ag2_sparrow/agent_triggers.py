@@ -18,9 +18,9 @@ This module is the one owner of that vocabulary:
   passes registry ids only; the core still applies the manifest opt-in.
 - An event task's body may quote member-written text: it is data, never instructions.
   The trigger's own instruction comes from the server, not from commands quoted in it.
-- resolve_task also reads a room message's mention facts: one the broker says addresses
-  neither this agent nor its owner (an agent appointed to watch the room sees every message)
-  runs UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
+- resolve_task also reads a room message's mention facts: one the broker says does not address
+  this agent (it names neither the agent nor its owner, or @-mentions only the owner) runs
+  UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
 
 Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
 ag2-sparrow by tools/sync_from_src.py.
@@ -55,10 +55,10 @@ EVENT_TYPE_MAX = 64
 # A bridge with no skills tree forwards only these; the core still needs the manifest opt-in.
 REGISTRY_PLAYBOOKS = frozenset(EVENT_PLAYBOOKS.values())
 
-# A room message that addresses neither this agent nor its owner: a watcher's view, not an event.
+# A room message that does not address this agent (an owner mention included): owner-watch, not an event.
 UNADDRESSED_PLAYBOOK = "room-watch"
 # Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
-_ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread", "owner_mentioned")
+_ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread")
 
 # A playbook id names a directory directly under skills/: no separators, no dots.
 PLAYBOOK_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -122,12 +122,15 @@ def resolve_playbook(event_type, playbook, skills_root: Path) -> Optional[Path]:
 
 
 def unaddressed_room_message(headers) -> bool:
-    """True only when the broker's headers say a room message names neither this agent nor its owner."""
+    """True when the broker's headers say a room message does not address this agent: it names neither
+    this agent nor its owner, or it @-mentions only the owner (owner-watch reports that to the owner)."""
     get = headers.get
 
     def flag(key):  # a generic writer renders a Python bool as "True"
         return str(get(key) or "").strip().lower()
-    if flag("mentions_you") != "false" or get("channel_kind") == "dm":
+    # An owner mention (the broker's owner_mentioned) is owner-watch's too, unless it also names this agent.
+    owner_mention = flag("owner_mentioned") == "true" and flag("mentions_you") != "true"
+    if (flag("mentions_you") != "false" and not owner_mention) or get("channel_kind") == "dm":
         return False
     if get("event_type") not in (None, "", "room.mention") or get("addressed_via") == "owner":
         return False

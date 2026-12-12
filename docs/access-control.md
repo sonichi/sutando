@@ -136,7 +136,11 @@ An agent its owner appointed to watch a room (`room.watch.set`: the card becomes
 `visibility: all, trigger: always`) receives every room message, not only mentions. Watching
 does not raise any tier: an unaddressed message carries its sender's `access_tier` (and
 `collaborator: true` only when the broker attests it), and is handled under that tier exactly as
-a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages.
+a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages,
+and for owner-mention tasks: owner-watch, on by default in every room the agent is in and
+switchable off per room. It never replies in the room. It reports to the owner's DM only when
+someone is looking for the owner or the agent needs the owner's input, at most one DM per room
+per 10 minutes, each message once.
 
 ## A non-owner asking to report a bug
 

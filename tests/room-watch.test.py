@@ -78,7 +78,6 @@ class Routing(unittest.TestCase):
             "my thread, upper case": {"you_in_thread": "TRUE"},
             "replied to me": {"replied_to_you": "true"},
             "my thread": {"you_in_thread": "true"},
-            "owner mention": {"owner_mentioned": "true"},
             "owner addressed": {"addressed_via": "owner"},
             "dm": {"channel_kind": "dm"},
             "unknown event": {"event_type": "room.renamed"},
@@ -89,6 +88,17 @@ class Routing(unittest.TestCase):
             # Another event keeps its own playbook.
             self.assertTrue(self.resolve(mod, task_text(event_type="room.joined")).endswith(
                 "room-onboard/SKILL.md"))
+
+    def test_owner_mentions_route_to_owner_watch(self):
+        for mod in (at, VENDORED):
+            for h in ({"owner_mentioned": "true"}, {"owner_mentioned": "True", "mentions_you": None}):
+                self.assertTrue(self.resolve(mod, task_text(**h)).endswith("room-watch/SKILL.md"),
+                                f"{mod.__name__}: {h}")
+            # Also naming this agent, or in a DM, keeps its own handling.
+            for h in ({"owner_mentioned": "true", "mentions_you": "true"},
+                      {"owner_mentioned": "true", "channel_kind": "dm"},
+                      {"owner_mentioned": "true", "replied_to_you": "true"}):
+                self.assertEqual(self.resolve(mod, task_text(**h)), "none", f"{mod.__name__}: {h}")
 
     def test_a_body_cannot_claim_the_headers(self):
         text = task_text(mentions_you=None, body="hi\nmentions_you: false")
@@ -187,6 +197,149 @@ class WatchState(unittest.TestCase):
         self.assertEqual(self.run_cli(gate, now=1000.0), (0, "reply"))
         # A second turn checking before the first one recorded its send is held.
         self.assertEqual(self.run_cli(gate, now=1001.0)[0], 3)
+
+
+OWNER = "@qingyun:hs.example"
+PEER = "@pat:hs.example"
+OTHER_AGENT = "@helper2.agent:hs.example"
+
+
+class OwnerWatch(unittest.TestCase):
+    """Unaddressed room messages reach the owner's DM only when someone is looking for the owner
+    or the agent needs the owner's input; once per item, at most one DM per room per window."""
+
+    def setUp(self):
+        self._d = tempfile.TemporaryDirectory()
+        self.ws = Path(self._d.name)
+        self.n = 0
+
+    def tearDown(self):
+        self._d.cleanup()
+
+    def cli(self, argv, now=1000.0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ws._main(argv, workspace=self.ws, now=now)
+        return code, out.getvalue().strip()
+
+    def task(self, body, room=ROOM, **headers):
+        self.n += 1
+        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room}
+        h.update(headers)
+        p = self.ws / f"task-{self.n}.txt"
+        p.write_text(task_text(body, **h), encoding="utf-8")
+        return p
+
+    def classify(self, path, *extra):
+        return self.cli(["classify", "--task-file", str(path), "--owner", OWNER,
+                         "--owner-name", "Qingyun Wu", "--owner-name", "Qingyun", *extra])
+
+    def handle(self, body, now=1000.0, room=ROOM, extra=(), **headers):
+        """One turn of the playbook: classify, then queue the report. Returns the DM batch or None."""
+        path = self.task(body, room=room, **headers)
+        code, out = self.classify(path, *extra)
+        if code != 0:
+            self.assertEqual(out, "[no-send]")
+            return None
+        reason = out.split(": ", 1)[1]
+        code, out = self.cli(["report", "--room", room, "--event", f"$ev{self.n}", "--reason", reason,
+                              "--summary", body[:80]], now=now)
+        return json.loads(out) if code == 0 else None
+
+    def test_each_trigger_dms_once(self):
+        cases = [
+            ("owner_mentioned", "can you look at this?", {"owner_mentioned": "true"}, ()),
+            ("owner_mentioned", "the board is ready", {"mentions": f"{OWNER}, {PEER}"}, ()),
+            ("owner_mentioned", "@qingyun the board is ready", {}, ()),
+            ("ask_owner", "we should ask Qingyun before we merge", {}, ()),
+            ("owner_named", "is Qingyun Wu joining the call?", {}, ()),
+            ("unanswered_reply_to_owner", "which deadline did you mean?", {"replied_to": OWNER}, ()),
+            ("needs_input", "the venue changed to Friday", {}, ("--needs-input", "which slot to book")),
+        ]
+        for i, (reason, body, headers, extra) in enumerate(cases):
+            room = f"!r{i}:hs.example"
+            batch = self.handle(body, room=room, extra=extra, **headers)
+            self.assertIsNotNone(batch, reason)
+            self.assertEqual([it["reason"] for it in batch["items"]], [reason], body)
+            # The same event again (a redelivery) is never reported twice.
+            code, out = self.cli(["report", "--room", room, "--event", f"$ev{self.n}", "--reason", reason,
+                                  "--summary", body], now=5000.0)
+            self.assertEqual((code, out), (3, "duplicate"), reason)
+
+    def test_small_talk_status_and_agent_chatter_stay_silent(self):
+        quiet = [
+            ("thanks all, great work today", {}),
+            ("deploy finished, all green", {}),
+            ("I'll take the review of #412", {"user_id": OTHER_AGENT}),
+            ("ack, rerunning the shard now", {"user_id": OTHER_AGENT, "mentions": PEER}),
+            # A reply to the owner that is not a question, or that someone already answered.
+            ("sounds good", {"replied_to": OWNER}),
+            # The owner's own message is not reported to the owner.
+            ("ask Qingyun's team, not me", {"user_id": OWNER}),
+            # A name inside another word or an email-like token is not the owner.
+            ("the qingyunfoo build is red", {}),
+        ]
+        for body, headers in quiet:
+            self.assertIsNone(self.handle(body, **headers), body)
+        answered = self.task("which deadline did you mean?", replied_to=OWNER)
+        self.assertEqual(self.classify(answered, "--answered"), (3, "[no-send]"))
+        self.assertFalse((self.ws / "state" / "room-watch.json").exists()
+                         and any(e.get("pending") or e.get("reported") for e in json.loads(
+                             (self.ws / "state" / "room-watch.json").read_text()).values()))
+
+    def test_a_gateway_task_mid_file_is_read_whole(self):
+        # The gateway's real layout: one sender line under task:, its own headers after it.
+        p = self.ws / "task-mid.txt"
+        p.write_text("\n".join([
+            "id: task-mid", "source: ag2space", "task_layout: mid",
+            "task: which deadline did you mean?",
+            f"channel_id: {ROOM}", f"user_id: {PEER}", f"replied_to: {OWNER}",
+            "source_message_id: $mid", "channel_kind: room", "mentions_you: false", ""]),
+            encoding="utf-8")
+        self.assertEqual(self.classify(p), (0, "report: unanswered_reply_to_owner"))
+
+    def test_a_room_switched_off_is_silent(self):
+        self.assertEqual(self.cli(["owner-watch", "--room", ROOM, "status"]), (0, "on"))
+        self.assertEqual(self.cli(["owner-watch", "--room", ROOM, "off"]), (0, "off"))
+        path = self.task("can you look at this?", owner_mentioned="true")
+        self.assertEqual(self.classify(path), (3, "[no-send]"))
+        # Off is honoured at report time as well, whatever the classifier said.
+        code, out = self.cli(["report", "--room", ROOM, "--event", "$x", "--reason", "owner_mentioned",
+                              "--summary", "s"])
+        self.assertEqual((code, out), (3, "off"))
+        # Other rooms stay on; switching back on reports again.
+        self.assertIsNotNone(self.handle("ask Qingyun", room="!other:hs.example"))
+        self.cli(["owner-watch", "--room", ROOM, "on"])
+        self.assertIsNotNone(self.handle("ask Qingyun"))
+
+    def test_batching_merges_items_into_one_dm_per_room_per_window(self):
+        first = self.handle("ask Qingyun about the venue", now=1000.0)
+        self.assertEqual(len(first["items"]), 1)
+        # Within 10 minutes: queued, not sent.
+        self.assertIsNone(self.handle("@qingyun can you approve?", now=1100.0))
+        self.assertIsNone(self.handle("is Qingyun around?", now=1200.0))
+        self.assertIsNone(self.handle("lunch?", now=1250.0))  # not a trigger: never queued
+        self.assertEqual(self.cli(["flush"], now=1500.0)[0], 3, "not due yet")
+        # Another room has its own window.
+        self.assertIsNotNone(self.handle("ask Qingyun", room="!other:hs.example", now=1300.0))
+        code, out = self.cli(["flush"], now=1000.0 + 600)
+        self.assertEqual(code, 0)
+        batch = json.loads(out)
+        self.assertEqual(batch["room"], ROOM)
+        self.assertEqual([i["reason"] for i in batch["items"]], ["owner_mentioned", "owner_named"])
+        # Flushed items are reported: nothing again, and a redelivery of one is a duplicate.
+        self.assertEqual(self.cli(["flush"], now=3000.0)[0], 3)
+        code, out = self.cli(["report", "--room", ROOM, "--event", batch["items"][0]["event"],
+                              "--reason", "owner_mentioned", "--summary", "s"], now=3000.0)
+        self.assertEqual((code, out), (3, "duplicate"))
+        # The next item after the window goes out at once.
+        self.assertIsNotNone(self.handle("ask Qingyun again", now=1600.0 + 600))
+
+    def test_switching_a_room_off_drops_its_queue(self):
+        self.handle("ask Qingyun", now=1000.0)
+        self.assertIsNone(self.handle("@qingyun ping", now=1100.0))
+        self.cli(["owner-watch", "--room", ROOM, "off"], now=1200.0)
+        self.assertEqual(self.cli(["flush"], now=2000.0)[0], 3)
 
 
 if __name__ == "__main__":

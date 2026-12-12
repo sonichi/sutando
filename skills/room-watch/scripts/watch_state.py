@@ -16,11 +16,25 @@ Usage:
       prints `reply` (exit 0, and the reply is reserved under the lock) or `hold: <why>` (exit 3)
   watch_state.py replied   --room <id> --sender-kind human|agent
       notes that an unaddressed message in the room was answered just now
+
+Owner-watch (on by default in every room; the owner can switch a room off):
+  watch_state.py owner-watch --room <id> on|off|status
+      `off` is honoured before any DM; prints `on` or `off`
+  watch_state.py classify  --task-file <task> --owner <mxid> [--owner-name <name>]...
+                           [--answered] [--needs-input <why>]
+      prints `report: <reason>` (exit 0) or `[no-send]` (exit 3)
+  watch_state.py report    --room <id> --event <event id> --reason <reason> --summary <text>
+                           [--sender <name>] [--link <url>] [--window 600]
+      queues one item for the owner's DM. Prints the batch to send now as JSON (exit 0), or
+      `off`, `duplicate` or `batched: due in <n>s` (exit 3)
+  watch_state.py flush     [--room <id>] [--window 600]
+      prints each room's due batch as one JSON line (exit 0), or nothing (exit 3)
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -31,10 +45,19 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 from file_lock import locked_file  # noqa: E402
 from workspace_default import status_path, write_status  # noqa: E402
+from local_task_protocol import (  # noqa: E402
+    parse_task_headers, parse_task_headers_trusted, sender_words)
 
 STATE_NAME = "room-watch.json"
 HOLD = 3
 WATCH_FIELDS = ("watching", "source", "checked_at", "event_id")
+# Owner-watch: at most one DM per room per window, and how many reported event ids a room keeps.
+DM_WINDOW = 600
+REPORTED_KEEP = 500
+MAX_PENDING = 50
+REASONS = ("owner_mentioned", "owner_named", "ask_owner", "unanswered_reply_to_owner", "needs_input")
+_QUESTION = re.compile(r"\?|^\s*(who|what|when|where|why|how|can|could|would|should|will|do|does|did|is|are)\b",
+                       re.IGNORECASE | re.MULTILINE)
 
 
 def _load(path: Path) -> dict:
@@ -145,6 +168,122 @@ def replied(workspace: Optional[Path], room: str, sender_kind: str, now: float) 
     _update(workspace, room, change)
 
 
+def _flag(headers, key) -> bool:
+    return str(headers.get(key) or "").strip().lower() == "true"
+
+
+def owner_watch_on(workspace: Optional[Path], room: str) -> bool:
+    """On unless the owner switched this room off."""
+    return _entry(workspace, room).get("owner_watch") is not False
+
+
+def set_owner_watch(workspace: Optional[Path], room: str, on: bool) -> None:
+    def change(entry):
+        entry["owner_watch"] = on
+        return entry
+    _update(workspace, room, change)
+
+
+def _names(owner: str, names) -> list:
+    out = [n.strip() for n in names if isinstance(n, str) and len(n.strip()) >= 2]
+    m = re.match(r"^@([^:]+):", owner or "")
+    if m:
+        out.append(m.group(1))
+    return out
+
+
+def owner_watch_reason(headers: dict, body: str, owner: str, names=(), answered: bool = False,
+                       needs_input: Optional[str] = None) -> Optional[str]:
+    """Why an unaddressed room message goes to the owner's DM, or None (stay silent).
+
+    Two cases only: someone is looking for the owner, or this agent needs the owner's input.
+    The facts come from the gateway's headers above `task:`; the body is matched for the owner's
+    name, never trusted for a header. `answered`: the owner (or anyone) already answered it.
+    """
+    if needs_input and needs_input.strip():
+        return "needs_input"
+    sender = str(headers.get("user_id") or "")
+    if (owner and sender == owner) or answered:
+        return None
+    if _flag(headers, "owner_mentioned"):
+        return "owner_mentioned"
+    mentions = [m.strip() for m in str(headers.get("mentions") or "").split(",")]
+    if owner and owner in mentions:
+        return "owner_mentioned"
+    text = body or ""
+    if owner and owner in text:
+        return "owner_mentioned"
+    who = _names(owner, names)
+    for name in who:
+        n = re.escape(name)
+        if re.search(rf"(?<![\w@])@{n}\b", text, re.IGNORECASE):
+            return "owner_mentioned"
+        if re.search(rf"\bask\s+{n}\b", text, re.IGNORECASE):
+            return "ask_owner"
+    for name in who:
+        if re.search(rf"(?<![\w@]){re.escape(name)}\b", text, re.IGNORECASE):
+            return "owner_named"
+    if owner and str(headers.get("replied_to") or "") == owner and _QUESTION.search(text):
+        return "unanswered_reply_to_owner"
+    return None
+
+
+def _batch(room: str, entry: dict, now: float) -> dict:
+    items = entry.pop("pending", [])
+    entry["last_dm_at"] = now
+    reported = [i["event"] for i in items] + list(entry.get("reported") or [])
+    entry["reported"] = reported[:REPORTED_KEEP]
+    return {"room": room, "items": items}
+
+
+def _due(entry: dict, window: float, now: float) -> bool:
+    last = entry.get("last_dm_at")
+    return not isinstance(last, (int, float)) or now - last >= window
+
+
+def report(workspace: Optional[Path], room: str, item: dict, window: float, now: float):
+    """Queue one item; returns (batch to send now or None, why not)."""
+    out: list = []
+
+    def change(entry):
+        if entry.get("owner_watch") is False:
+            out.append((None, "off"))
+            return entry
+        event = item["event"]
+        pending = list(entry.get("pending") or [])
+        if event in (entry.get("reported") or []) or any(p.get("event") == event for p in pending):
+            out.append((None, "duplicate"))
+            return entry
+        entry["pending"] = (pending + [item])[-MAX_PENDING:]
+        if _due(entry, window, now):
+            out.append((_batch(room, entry, now), ""))
+        else:
+            left = int(window - (now - entry["last_dm_at"]))
+            out.append((None, f"batched: due in {left}s"))
+        return entry
+    _update(workspace, room, change)
+    return out[0]
+
+
+def flush(workspace: Optional[Path], room: Optional[str], window: float, now: float) -> list:
+    """Every due batch (one room, or all), each marked reported; a room switched off drops its queue."""
+    path = status_path(STATE_NAME, workspace)
+    rooms = [room] if room else [r for r, e in _load(path).items()
+                                 if isinstance(e, dict) and e.get("pending")]
+    batches = []
+    for r in rooms:
+        def change(entry, r=r):
+            if not entry.get("pending"):
+                return entry
+            if entry.get("owner_watch") is False:
+                entry.pop("pending", None)
+            elif _due(entry, window, now):
+                batches.append(_batch(r, entry, now))
+            return entry
+        _update(workspace, r, change)
+    return batches
+
+
 def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -165,6 +304,26 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     d = sub.add_parser("replied")
     d.add_argument("--room", required=True)
     d.add_argument("--sender-kind", choices=("human", "agent"), required=True)
+    o = sub.add_parser("owner-watch")
+    o.add_argument("--room", required=True)
+    o.add_argument("mode", choices=("on", "off", "status"))
+    c = sub.add_parser("classify")
+    c.add_argument("--task-file", required=True)
+    c.add_argument("--owner", required=True)
+    c.add_argument("--owner-name", action="append", default=[])
+    c.add_argument("--answered", action="store_true")
+    c.add_argument("--needs-input", default=None)
+    p = sub.add_parser("report")
+    p.add_argument("--room", required=True)
+    p.add_argument("--event", required=True)
+    p.add_argument("--reason", choices=REASONS, required=True)
+    p.add_argument("--summary", required=True)
+    p.add_argument("--sender", default="")
+    p.add_argument("--link", default="")
+    p.add_argument("--window", type=float, default=DM_WINDOW)
+    fl = sub.add_parser("flush")
+    fl.add_argument("--room", default=None)
+    fl.add_argument("--window", type=float, default=DM_WINDOW)
     args = ap.parse_args(argv)
     now = time.time() if now is None else now
 
@@ -184,6 +343,40 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
         return 0 if why is None else HOLD
     elif args.cmd == "replied":
         replied(workspace, args.room, args.sender_kind, now)
+    elif args.cmd == "owner-watch":
+        if args.mode != "status":
+            set_owner_watch(workspace, args.room, args.mode == "on")
+        print("on" if owner_watch_on(workspace, args.room) else "off")
+    elif args.cmd == "classify":
+        try:
+            text = Path(args.task_file).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            print("[no-send]")
+            return HOLD
+        parsed = parse_task_headers(text)
+        # A task-mid file (declared above `task:`) is the gateway's: its later lines are headers.
+        mid = (parsed.headers.get("task_layout") or "").strip() == "mid"
+        headers = parse_task_headers_trusted(text).headers if mid else parsed.headers
+        room = str(headers.get("channel_id") or "")
+        why = None
+        if not room or owner_watch_on(workspace, room):
+            why = owner_watch_reason(headers, sender_words(parsed), args.owner, args.owner_name,
+                                     args.answered, args.needs_input)
+        print("[no-send]" if why is None else f"report: {why}")
+        return HOLD if why is None else 0
+    elif args.cmd == "report":
+        item = {"event": args.event, "reason": args.reason, "summary": args.summary[:500],
+                "sender": args.sender[:120], "link": args.link[:500], "at": now}
+        batch, why = report(workspace, args.room, item, args.window, now)
+        if batch is None:
+            print(why)
+            return HOLD
+        print(json.dumps(batch, ensure_ascii=False))
+    elif args.cmd == "flush":
+        batches = flush(workspace, args.room, args.window, now)
+        for b in batches:
+            print(json.dumps(b, ensure_ascii=False))
+        return 0 if batches else HOLD
     return 0
 
 
