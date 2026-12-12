@@ -32,6 +32,7 @@ _hspec.loader.exec_module(hook)
 AGENT = "@owner-agent:ag2.space"
 CID = "0b8f6c1e-2d3a-4b5c-8d9e-0f1a2b3c4d5e"
 URL = "https://mcp.luma.com/mcp"
+REAL_OWNER_DM_AGENT = connectors.owner_dm_agent
 
 
 def row(status="pending", cid=CID, auth="oauth", slug="luma", host="mcp.luma.com"):
@@ -313,6 +314,135 @@ class TestPrecheck(unittest.TestCase):
             self.assertNotIn("mcp-add", line)
             payload["tool_name"] = "Bash"
             self.assertIsNone(hook.handle(payload, now=5.0, table=[]))
+
+
+class TestEdges(Base):
+    def test_cloud_mcp_connection_reads_one_row(self):
+        answers = {"/api/mcp-connections/" + CID: {"connection": row()}}
+
+        def request(base, token, method, path, body=None):
+            if path in answers:
+                return answers[path]
+            raise cloud_auth.CloudError(404 if "missing" not in path else 500, "not_found")
+        cloud = connectors.Cloud(self.ws, read_auth=lambda _ws: ("https://sutando.ag2.space", "sutk_t"), request=request)
+        self.assertEqual(cloud.mcp_connection(CID)["id"], CID)
+        self.assertIsNone(cloud.mcp_connection("not-an-id"))
+        self.assertIsNone(cloud.mcp_connection("1" + CID[1:]))
+        answers["/api/mcp-connections/" + "2" + CID[1:]] = {"connection": "x"}
+        self.assertIsNone(cloud.mcp_connection("2" + CID[1:]))
+        request_500 = lambda *a, **k: (_ for _ in ()).throw(cloud_auth.CloudError(500, "boom"))
+        with self.assertRaises(cloud_auth.CloudError):
+            connectors.Cloud(self.ws, read_auth=lambda _ws: ("https://sutando.ag2.space", "sutk_t"),
+                             request=request_500).mcp_connection(CID)
+
+    def test_hint_skips_broken_json_and_find_takes_a_url(self):
+        h = connectors.mcp_hint('{broken {"code": "reauth_required", "connection_id": "%s", "slug": "luma"}' % CID)
+        self.assertEqual(h["connection_id"], CID)
+        rows = [row(), row("disconnected", cid="1" + CID[1:], host="mcp.gone.io")]
+        self.assertEqual(connectors.find_mcp(rows, "https://MCP.luma.com/mcp")["id"], CID)
+        self.assertIsNone(connectors.find_mcp(rows, "mcp.gone.io"))
+
+    def test_owner_dm_agent_reads_this_machine_s_rows(self):
+        import connections
+        rows = [{"instance": "w", "owner_mxid": OWNER, "worker": "w1", "agent_mxid": "@w:ag2.space"},
+                {"instance": "x", "owner_mxid": OWNER, "agent_mxid": "bad"},
+                {"instance": "a", "owner_mxid": OWNER, "agent_mxid": AGENT}]
+        with mock.patch.object(connections, "read_rows", lambda ws=None: rows), \
+                mock.patch.object(connections, "owner_dm", lambda r, ws=None: ROOM):
+            self.assertEqual(REAL_OWNER_DM_AGENT(self.ws, OWNER, ROOM), AGENT)
+            self.assertIsNone(REAL_OWNER_DM_AGENT(self.ws, "@x:ag2.space", ROOM))
+
+    def test_create_refusals_and_odd_answers(self):
+        cases = [
+            (cloud_auth.CloudError(409, "already_exists", "", {"id": CID}), None),
+            (cloud_auth.CloudError(422, "pkce_unsupported", "", {"message": "No PKCE."}), "mcp_refused"),
+            (cloud_auth.CloudError(404, "not_found"), "unsupported"),
+            (cloud_auth.CloudError(500, "boom"), "cloud_error"),
+        ]
+        for exc, want in cases:
+            cloud = McpCloud(self.ws, create=exc)
+            if want is None:
+                cloud.rows = [row()]
+                cloud.get = (lambda c: (lambda p: {"connections": []} if p == "/api/mcp-connections"
+                                        else McpCloud.get(c, p)))(cloud)
+            code, out = self.run_(add_argv(URL, task="task-abc"), cloud)
+            if want is None:
+                self.assertEqual(code, 0, out)
+            else:
+                self.assertEqual((code, out["error"]), (2, want), exc)
+        cloud = McpCloud(self.ws, create={"id": "nope"})
+        code, out = self.run_(add_argv("https://mcp.other.io"), cloud)
+        self.assertEqual((code, out["error"]), (2, "cloud_error"))
+
+    def test_argument_gates(self):
+        argv = [a for a in add_argv(URL) if a != "--owner-from-task"] + ["--owner", "@someone:ag2.space"]
+        self.assertEqual(self.run_(argv, McpCloud(self.ws))[1]["error"], "not_owner_task")
+        argv = [a for a in add_argv(URL) if a != "--owner-from-task"] + ["--owner", OWNER]
+        self.assertEqual(self.run_(argv, McpCloud(self.ws))[0], 0)
+        argv = ["mcp-add", "--room", ROOM, "--reply-to", "$e", "--task", "task-abc", "--owner-from-task",
+                "--request-file", "-", "--error-file", "-"]
+        self.assertEqual(self.run_(argv, McpCloud(self.ws))[1]["error"], "invalid_arguments")
+        code, out = self.run_(add_argv(error_file=self.error_file("rate limited")), McpCloud(self.ws))
+        self.assertEqual((code, out["reason"]), (1, "not_an_mcp_answer"))
+        code, out = self.run_(add_argv("--connection", "nothing"), McpCloud(self.ws))
+        self.assertEqual((code, out["error"]), (2, "no_such_connection"))
+        self.assertEqual(self.run_(add_argv(URL), McpCloud(self.ws, token=None))[1]["error"], "not_signed_in")
+        code, out = self.run_(add_argv("https://" + "a" * 2100), McpCloud(self.ws))
+        self.assertEqual((code, out["error"]), (2, "mcp_refused"))
+
+    def test_a_removed_connection_and_another_account(self):
+        cloud = McpCloud(self.ws, rows=[row("disconnected")])
+        cloud.get = (lambda c: (lambda p: {"connection": row("disconnected")} if p.endswith(CID)
+                                else McpCloud.get(c, p)))(cloud)
+        with mock.patch.object(connectors, "find_mcp", lambda rows, key: row("disconnected")):
+            code, out = self.run_(add_argv("--connection", CID), cloud)
+        self.assertEqual((code, out["error"]), (2, "no_such_connection"))
+        changed = {"wait_id": None, "reason": "account_changed"}
+        with mock.patch.object(connectors, "station_account_changed", lambda *a: changed):
+            code, out = self.run_(add_argv(URL), McpCloud(self.ws))
+        self.assertEqual((code, out["reason"], out["message"]), (1, "account_changed", None))
+
+    def test_a_card_the_client_would_refuse_becomes_text(self):
+        with mock.patch.object(connectors, "connector_problem", lambda *a: "bad_mcp"):
+            code, out = self.run_(add_argv(URL), McpCloud(self.ws))
+        self.assertEqual((code, out["card_problem"]), (0, "bad_mcp"))
+        self.assertNotIn("extra_content", out["message"])
+
+    def test_another_task_asking_the_same_is_folded_in_and_a_failed_write_releases_it(self):
+        self.origin(task="task-two")
+        _, first = self.run_(add_argv(URL), McpCloud(self.ws, rows=[row()]))
+        _, second = self.run_(add_argv("--connection", CID, task="task-two", request="and tomorrow"),
+                              McpCloud(self.ws, rows=[row()]))
+        self.assertEqual(second["superseded"], [first["wait_id"]])
+        self.assertIn("list my Luma events", connectors.read_marker(self.ws, second["wait_id"])["request"])
+        self.origin(task="task-three")
+        with mock.patch.object(connectors, "write_marker", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.run_(add_argv("--connection", CID, task="task-three"), McpCloud(self.ws, rows=[row()]))
+        self.assertIsNotNone(connectors.read_marker(self.ws, second["wait_id"]), "released back")
+
+
+class TestPrecheckEdges(TestPrecheck):
+    def test_non_owner_and_shared_room_lines(self):
+        fields = {"source": "slack", "access_tier": "owner", "source_message_id": "$e"}
+        self.assertIn("no card", hook.mcp_line(["https://mcp.luma.com"], fields, "task-1"))
+        hint = {"code": "reauth_required", "connection_id": None, "slug": None, "host": "mcp.luma.com",
+                "server_url": None}
+        self.assertIn("No card from here", hook.jit_line(hint, fields, "task-1"))
+        owner = {"source": "ag2space", "access_tier": "owner", "source_message_id": "$e", "channel_kind": "dm"}
+        self.assertIn("mcp-add 'https://mcp.luma.com'", hook.jit_line(hint, owner, "task-1"))
+
+    def test_tool_results_that_name_no_task_or_no_server(self):
+        base = {"session_id": "s9", "hook_event_name": "PostToolUse",
+                "tool_name": "mcp__sutando-station__station_call", "tool_input": {}}
+        with mock.patch.object(hook, "workspace_for", lambda _p: self.ws):
+            self.assertIsNone(hook.handle({**base, "tool_response": "fine"}, now=1.0, table=[]))
+            self.assertIsNone(hook.handle({**base, "tool_response": "reauth_required somewhere"}, now=1.0, table=[]))
+            resp = {"code": "reauth_required", "connection_id": CID, "host": "mcp.luma.com"}
+            self.assertIsNone(hook.handle({**base, "tool_response": resp}, now=1.0, table=[]), "no task yet")
+            (self.ws / "state" / hook.SESSIONS_NAME).write_text(json.dumps(
+                {"version": 1, "sessions": {"s9": {"ts": 1, "tasks": {"task-gone": ["PreToolUse"]}}}}))
+            self.assertIsNone(hook.handle({**base, "tool_response": resp}, now=1.0, table=[]), "task file gone")
 
 
 if __name__ == "__main__":
