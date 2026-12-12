@@ -191,6 +191,22 @@ class TestJustInTime(Base):
         self.assertIsNone(connectors.mcp_hint('{"next_step": "connect_required", "apps": []}'),
                           "composio's connect_required stays the app card's")
 
+    def test_the_gateway_s_own_shapes(self):
+        call = {"isError": True, "content": [{"type": "text", "text": f"not_granted: ask the owner. connection_id={CID}"}],
+                "_meta": {"space.ag2/connect": {"code": "not_granted", "connection_id": CID, "slug": "luma",
+                                                "host": "mcp.luma.com", "status": "active"}}}
+        h = connectors.mcp_hint(json.dumps(call))
+        self.assertEqual((h["code"], h["connection_id"], h["host"]), ("not_granted", CID, "mcp.luma.com"))
+        text_only = connectors.mcp_hint(f"reauth_required: the sign-in for mcp.luma.com has expired. connection_id={CID}")
+        self.assertEqual((text_only["code"], text_only["connection_id"]), ("reauth_required", CID))
+        found = {"next_step": "not_granted", "mcp_connect": {"host": "mcp.luma.com", "server_url": URL,
+                                                             "connection_id": CID, "status": "active"}}
+        self.assertEqual(connectors.mcp_hint(json.dumps(found))["code"], "not_granted")
+        pending = {"next_step": "connect_required", "mcp_connect": {"host": "mcp.luma.com", "server_url": URL,
+                                                                    "connection_id": CID, "status": "reauth_required"}}
+        h = connectors.mcp_hint(json.dumps(pending))
+        self.assertEqual((h["code"], h["connection_id"], h["server_url"]), ("connect_required", CID, URL))
+
     def test_the_resume_path_answers_the_original_request_after_sign_in(self):
         cloud = McpCloud(self.ws)
         _, out = self.run_(add_argv(URL), cloud)

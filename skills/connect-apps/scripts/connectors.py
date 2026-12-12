@@ -1861,15 +1861,15 @@ def mcp_hint(text: str) -> dict | None:
     text = str(text or "")
     for d in (d for v in _json_objects(text) for d in _walk(v)):
         mc = d.get("mcp_connect")
-        if d.get("next_step") == "connect_required" and isinstance(mc, dict):
-            return _hint("connect_required", mc)
+        if d.get("next_step") in MCP_CODES and isinstance(mc, dict):
+            return _hint(str(d["next_step"]), mc)
         if d.get("code") in MCP_CODES and any(k in d for k in ("connection_id", "slug", "host", "server_url")):
             return _hint(str(d["code"]), d)
     code = next((c for c in ("reauth_required", "not_granted") if re.search(rf"\b{c}\b", text)), None)
     tool = MCP_TOOL_RE.search(text)
-    if code and tool:
-        ids = MCP_ID_IN_TEXT.findall(text)
-        return _hint(code, {"slug": tool.group(1), "connection_id": ids[0] if ids else None})
+    ids = MCP_ID_IN_TEXT.findall(text)
+    if code and (tool or ids):
+        return _hint(code, {"slug": tool.group(1) if tool else None, "connection_id": ids[0] if ids else None})
     return None
 
 
