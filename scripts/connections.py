@@ -62,8 +62,9 @@
                                one JSON line for a worker seat's MCP proxy: the worker's own identity
                                and vault token; a worker with no serving identity of its own is refused
                                (exit 1, the reason on stderr), or with --allow-core answered acts_as=core
-                               with the core's own lane and vault token for the seat's server when one
-                               resolves (stdout only)
+                               with the core's own lane and vault token for the seat's server only when
+                               the owner set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and the seat's
+                               own descriptor mints at that row's gateway (stdout only)
   worker-mcp-credential-argv --worker ID --repo DIR [--python PY] [--allow-core]
                                the JSON argv a worker seat exports as AG2_MCP_WORKER_CREDENTIAL
   worker-mcp-config --worker ID --repo DIR [--python PY] [--claude-config FILE]
@@ -370,7 +371,7 @@ def cmd_enabled(args) -> int:
 
 def cmd_worker_mcp_credential(args) -> int:
     """One JSON line telling a worker seat's MCP proxy whose credential to mint with
-    (`connections.worker_mcp_credential`): the worker's own, with its secret, or with --allow-core `acts_as: core` and the core's own when it resolves. The only
+    (`connections.worker_mcp_credential`): the worker's own, with its secret, or with --allow-core `acts_as: core`, with the core's own only under the owner's word and the seat's descriptor (`connections._act_as_core_credential`). The only
     command here that prints a secret, to stdout alone, for the proxy's memory. Exit 1 refused."""
     worker = args.worker or connections.session_worker()
     try:

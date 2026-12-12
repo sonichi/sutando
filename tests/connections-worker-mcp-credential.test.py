@@ -7,7 +7,10 @@ a reason and no secret, for a session that names no worker, a worker with no ide
 or parked row, an unreadable record or a missing token. Only the pool's explicit opt-in
 (`allow_core`, `--allow-core`) answers `acts_as: core` for a worker with no serving identity, carrying the
 core's own lane and token for the seat's server, resolved the same way (the vault's included), so the proxy
-needs no lane env file for it; with no core token to resolve the answer is the bare `acts_as: core`. `scripts/connections.py worker-mcp-credential` prints that one JSON line
+needs no lane env file for it. That core secret leaves only with the owner's word (WORKER_POOL_ACT_AS_CORE in the
+host's .env, never the caller's flag or environment) and the seat's own descriptor (this user's, writable by no
+one else, minting at the core row's gateway); otherwise, or with no core token, the answer is the bare
+`acts_as: core`. `scripts/connections.py worker-mcp-credential` prints that one JSON line
 to stdout for the proxy's memory, and `worker-mcp-credential-argv` the argv the launcher exports.
 
 The record and the vault are fixtures; the CLI runs in a subprocess with a fake vault module.
@@ -123,8 +126,8 @@ class TheResolver(Base):
         reaches the core's agent only for a worker with no identity row at all in a readable record."""
         own = {"worker": W, "acts_as": "worker", "lane": OWN, "server": "alpha-fixture.net", "agent_id": OWN_AGENT,
                "relay": ALPHA, "bearer": OWN_SECRET}
-        core = {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity", "lane": "alpha",
-                "server": "alpha-fixture.net", "agent_id": CORE_AGENT, "relay": ALPHA, "bearer": CORE_SECRET}
+        # The caller's opt-in alone: the bare answer, never the core's secret (the owner's word is not given).
+        core = {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"}
         cases = {
             # state: (fixture, worker, switch off, switch on); a string is the refusal's reason
             "live": (lambda: self.record(rows()), W, own, own),
@@ -205,12 +208,32 @@ class TheResolver(Base):
 
 
 
+BARE_CORE = {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"}
+
+
 class ActingAsTheCore(Base):
     """#7216: a seat acting as the core gets the core's credential from the resolver, vault included, instead of
-    relying on the lane env file the proxy reads, which an update can rewrite without the key its descriptor names."""
+    relying on the lane env file the proxy reads, which an update can rewrite without the key its descriptor names.
+    The core's bearer leaves the resolver only with the owner's word (the host's .env, never the caller's flag
+    or environment) and only for the seat's own descriptor, this user's, minting at that core row's gateway."""
+
+    def setUp(self):
+        super().setUp()
+        self.owner_on = True
+        patcher = mock.patch.object(C, "pool_act_as_core_owner_set", side_effect=lambda *a, **k: self.owner_on)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.desc = C.mcp_descriptor_path(self.ws)
+        self.desc.write_text(json.dumps({"version": 1, "relay": ALPHA, "mint_url": ALPHA + "/mcp/token"}))
+        self.desc.chmod(0o600)
 
     def core(self, **kw):
         return C.worker_mcp_credential(OTHER_W, workspace=self.ws, environ=kw.pop("environ", {}), allow_core=True, **kw)
+
+    def no_secret(self, why, **kw):
+        got = self.core(**kw)
+        self.assertEqual(got, BARE_CORE, why)
+        self.assertNotIn(CORE_SECRET, json.dumps(got), why)
 
     def test_the_cores_token_only_in_the_vault_still_reaches_the_seat(self):
         # Nothing in the environment or the channel env file: the vault alone holds the core's token.
@@ -226,26 +249,89 @@ class ActingAsTheCore(Base):
 
     def test_no_core_token_is_the_bare_answer_never_a_refusal(self):
         del VAULT[C.token_ref_for("alpha")]
-        self.assertEqual(self.core(), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"})
+        self.assertEqual(self.core(), BARE_CORE)
         VAULT[C.token_ref_for("alpha")] = "https://chat.beta-fixture.net/relay|" + CORE_SECRET
-        self.assertEqual(self.core(), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"},
-                         "a token for another gateway is no token for the core's row")
+        self.no_secret("a token for another gateway is no token for the core's row")
+
+    # --- the owner's word -------------------------------------------------------------------------------
+
+    def test_core_fallback_disabled_returns_no_core_secret_whatever_the_caller_says(self):
+        self.owner_on = False
+        self.no_secret("the owner has not turned the fallback on")
+        self.no_secret("the caller's environment is not the owner's word",
+                       environ={C.POOL_ACT_AS_CORE_KEY: "1", C.WORKER_ACT_AS_CORE_ENV: "1"})
+
+    def test_the_owners_word_is_the_host_env_file_alone(self):
+        self.owner_on = None    # unused below: the real reader runs against a fixture checkout
+        repo = self.root / "repo"
+        repo.mkdir()
+        mock.patch.stopall()
+        try:
+            read = lambda: C.pool_act_as_core_owner_set(repo)  # noqa: E731
+            with mock.patch.dict("os.environ", {C.POOL_ACT_AS_CORE_KEY: "1", C.WORKER_ACT_AS_CORE_ENV: "1"}):
+                self.assertFalse(read(), "no .env: off, whatever the caller's environment says")
+                for value, on in (("1", True), ("on", True), ("0", False), ("", False), ("maybe", False)):
+                    with self.subTest(value=value):
+                        (repo / ".env").write_text(f"OTHER=1\n{C.POOL_ACT_AS_CORE_KEY}={value}\n")
+                        self.assertEqual(read(), on)
+        finally:
+            mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.root / "config")}).start()
+
+    # --- the trusted proxy handoff ----------------------------------------------------------------------
+
+    def test_an_untrusted_caller_with_no_seat_descriptor_gets_no_core_secret(self):
+        self.desc.unlink()
+        self.no_secret("no descriptor of the seat's: nothing tells whose proxy is asking")
+        self.no_secret("a descriptor that cannot be read", environ={C.MCP_DESCRIPTOR_ENV: str(self.root / "gone.json")})
+
+    def test_a_descriptor_another_user_may_write_or_a_link_gets_no_core_secret(self):
+        self.desc.chmod(0o666)
+        self.no_secret("a descriptor anyone may write is no proof of the seat's proxy")
+        self.desc.chmod(0o600)
+        link = self.root / "link.json"
+        link.symlink_to(self.desc)
+        self.no_secret("a descriptor reached through a link", environ={C.MCP_DESCRIPTOR_ENV: str(link)})
+        self.desc.write_text(json.dumps({"relay": ALPHA}))
+        self.no_secret("not a descriptor the proxy would read (no version 1)")
+
+    def test_a_descriptor_minting_at_another_gateway_gets_no_core_secret(self):
+        beta = "https://chat.beta-fixture.net/relay"
+        self.desc.write_text(json.dumps({"version": 1, "agent_id": CORE_AGENT, "relay": beta}))
+        self.no_secret("the core's bearer goes only to a proxy minting at the core row's own gateway")
+        self.desc.write_text(json.dumps({"version": 1, "agent_id": CORE_AGENT, "relay": "https://chat.alpha-fixture.net:8443/relay"}))
+        self.no_secret("another port on the same host is another gateway")
+        self.desc.write_text(json.dumps({"version": 1, "agent_id": CORE_AGENT, "mint_url": ALPHA + "/mcp/token"}))
+        self.assertEqual(self.core()["bearer"], CORE_SECRET, "no relay recorded: its mint endpoint decides")
+
+    def test_a_workspace_of_another_user_gets_no_core_secret(self):
+        with mock.patch.object(C.os, "geteuid", return_value=os.geteuid() + 1):
+            self.no_secret("another user's workspace")
+
+    def test_the_secret_is_never_read_before_the_checks_pass(self):
+        self.owner_on = False
+        with mock.patch.object(C, "connection_credential", side_effect=AssertionError("token read")):
+            self.no_secret("owner off: the vault is not read")
+        self.owner_on = True
+        self.desc.unlink()
+        with mock.patch.object(C, "connection_credential", side_effect=AssertionError("token read")):
+            self.no_secret("no descriptor: the vault is not read")
+
+    # --- which core row ---------------------------------------------------------------------------------
 
     def test_the_core_row_on_the_seats_server_is_the_one_answered(self):
         beta = "https://chat.beta-fixture.net/relay"
         self.record(rows() + [row("beta-fixture.net", "beta", beta, "@core:beta-fixture.net")])
         VAULT[C.token_ref_for("beta")] = beta + "|beta-secret"
+        self.assertEqual(self.core()["lane"], "alpha", "no server named: the descriptor's")
+        self.desc.write_text(json.dumps({"version": 1, "agent_id": "@core:beta-fixture.net", "relay": beta}))
         got = self.core(server="beta-fixture.net")
         self.assertEqual((got["lane"], got["relay"], got["bearer"]), ("beta", beta, "beta-secret"))
-        self.assertEqual(self.core()["lane"], "alpha", "no server named: the primary")
-        self.assertEqual(self.core(server="gamma-fixture.net"),
-                         {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"},
-                         "no core row on the seat's server: never another server's token")
+        self.no_secret("no core row on the seat's server: never another server's token", server="gamma-fixture.net")
 
     def test_a_disabled_core_row_or_a_workers_row_is_never_answered(self):
         self.record([row("alpha-fixture.net", "alpha", ALPHA, CORE_AGENT, primary=True, disabled=True),
                      row("alpha-fixture.net", OWN, ALPHA, OWN_AGENT, worker=W)])
-        self.assertEqual(self.core(), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"})
+        self.assertEqual(self.core(), BARE_CORE)
         self.assertNotIn(OWN_SECRET, json.dumps(self.core()))
 
     def test_the_seats_descriptor_names_the_server(self):
@@ -253,11 +339,9 @@ class ActingAsTheCore(Base):
         self.record(rows() + [row("beta-fixture.net", "beta", beta, "@core:beta-fixture.net")])
         VAULT[C.token_ref_for("beta")] = beta + "|beta-secret"
         desc = self.root / "desc.json"
-        desc.write_text(json.dumps({"agent_id": "@core:beta-fixture.net", "relay": beta}))
+        desc.write_text(json.dumps({"version": 1, "agent_id": "@core:beta-fixture.net", "relay": beta}))
         self.assertEqual(self.core(environ={C.MCP_DESCRIPTOR_ENV: str(desc)})["lane"], "beta")
-        self.assertEqual(self.core(environ={C.MCP_DESCRIPTOR_ENV: str(self.root / "gone.json")}),
-                         {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"},
-                         "an unreadable descriptor resolves no server, so no token")
+
 
 class TheCli(Base):
     """The subprocess the proxy runs: stdout carries the one JSON line, stderr the refusal, never a secret."""
@@ -267,6 +351,9 @@ class TheCli(Base):
               "m = types.ModuleType('vault_intercept')\n"
               "m.get_vault_key = lambda var: json.loads(os.environ['FAKE_VAULT'])[var]\n"
               "sys.modules['vault_intercept'] = m\n"
+              "sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), 'src'))\n"
+              "import connections\n"
+              "connections.pool_act_as_core_owner_set = lambda *a, **k: os.environ.get('FAKE_OWNER_ON') == '1'\n"
               "sys.argv = [sys.argv[1]] + sys.argv[2:]\n"
               "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 
@@ -315,17 +402,36 @@ class TheCli(Base):
             self.assertEqual(got, rc, err.getvalue())
             self.assertEqual(bool(out.getvalue()), rc == 0)
 
-    def test_with_the_opt_in_a_worker_with_no_identity_gets_the_cores_credential_on_stdout_only(self):
-        r = self.cli("--worker", OTHER_W, "--allow-core")
+    def test_with_the_owners_word_a_worker_with_no_identity_gets_the_cores_credential_on_stdout_only(self):
+        desc = C.mcp_descriptor_path(self.ws)
+        desc.write_text(json.dumps({"version": 1, "relay": ALPHA}))
+        desc.chmod(0o600)
+        r = self.cli("--worker", OTHER_W, "--allow-core", environ={"FAKE_OWNER_ON": "1"})
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
         self.assertEqual(json.loads(r.stdout), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity",
                                                 "lane": "alpha", "server": "alpha-fixture.net",
                                                 "agent_id": CORE_AGENT, "relay": ALPHA, "bearer": CORE_SECRET})
         self.assertEqual(len(r.stdout.strip().splitlines()), 1)
-        r = self.cli("--worker", OTHER_W, "--allow-core", vault={})
+        r = self.cli("--worker", OTHER_W, "--allow-core", vault={}, environ={"FAKE_OWNER_ON": "1"})
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"worker": OTHER_W, "acts_as": "core", "reason": "no_identity"},
+        self.assertEqual(json.loads(r.stdout), BARE_CORE,
                          "no core token: the bare answer, and the proxy reads the lane env as before")
+
+    def test_the_callers_flag_and_environment_alone_print_no_core_secret(self):
+        desc = C.mcp_descriptor_path(self.ws)
+        desc.write_text(json.dumps({"version": 1, "relay": ALPHA}))
+        desc.chmod(0o600)
+        r = self.cli("--worker", OTHER_W, "--allow-core",
+                     environ={C.POOL_ACT_AS_CORE_KEY: "1", C.WORKER_ACT_AS_CORE_ENV: "1"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        self.assertEqual(json.loads(r.stdout), BARE_CORE)
+        self.assertNotIn(CORE_SECRET, r.stdout + r.stderr)
+
+    def test_an_untrusted_caller_with_the_owners_word_but_no_seat_descriptor_prints_no_core_secret(self):
+        r = self.cli("--worker", OTHER_W, "--allow-core", environ={"FAKE_OWNER_ON": "1"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        self.assertEqual(json.loads(r.stdout), BARE_CORE)
+        self.assertNotIn(CORE_SECRET, r.stdout + r.stderr)
 
     def test_a_refusal_is_exit_1_with_the_reason_and_no_secret_anywhere(self):
         r = self.cli()

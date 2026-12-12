@@ -713,12 +713,18 @@ covers one case only, a pool without per-worker identities: on, both worker laun
 parses answers
 `acts_as: "core"` (`reason: "no_identity"`) and acts through the core's agent. That answer also
 carries the core's own `lane`, `server`, `agent_id`, `relay` and `bearer`: the enabled core row on
-the seat's server (the descriptor's, else the primary when no server can be told), its token
-resolved as every room client resolves one, the vault's included, and handed only to the proxy's
-memory. A proxy that understands it mints with that bearer when its relay is the descriptor's, so
+the seat's server (the descriptor's), its token resolved as every room client resolves one, the
+vault's included, and handed only to the proxy's memory. The bearer leaves the resolver only when,
+checked before the token is read: the owner set `WORKER_POOL_ACT_AS_CORE=1` in the host's `.env`
+(the caller's `--allow-core` and its environment name the mode it asks for, never the owner's
+consent); this user owns the workspace; and the seat's MCP descriptor (`AG2_MCP_DESCRIPTOR`, which
+the proxy keeps, else the workspace's) is a regular file of this user that no other user may write,
+reached without a link, minting at that core row's own gateway (its relay, else its mint endpoint,
+the same scheme, host and port). These are the boundary the core's own vault lanes have
+(`lane-mcp-credential`). A proxy that understands it mints with that bearer when its relay is the descriptor's, so
 the seat no longer depends on the lane env file still holding the key the descriptor names (an
-update that rewrote that file used to leave such a seat with no s.space session). With no core row
-on that server, or no token for its gateway, the answer is the bare `acts_as: "core"`, and the proxy
+update that rewrote that file used to leave such a seat with no s.space session). When any check fails, with no core row
+on that server, or with no token for its gateway, the answer is the bare `acts_as: "core"`, and the proxy
 reads the core's lane env, as every worker did before workers had identities. Even then a missing
 or unreadable record, a disabled or parked identity, or an identity only on another server is
 refused. A worker that holds a serving identity always acts as itself. The

@@ -3084,9 +3084,10 @@ def worker_mcp_credential(worker: str, *, workspace: Optional[Path] = None,
     identity, a disabled or parked one, or a missing or unreadable record is refused (`no_identity`, `disabled`,
     `record_missing`, `record_unreadable`). `allow_core`, the pool's explicit opt-in, covers one case only: a readable record
     holding no identity row for the worker at all answers `{worker, acts_as: "core", reason: "no_identity"}`,
-    with the core's own `lane`, `server`, `agent_id`, `relay` and `bearer` when `_act_as_core_credential`
-    resolves them (the vault's included), so the proxy needs no lane env file for it (#7216); without them the
-    proxy reads the core's lane env as before. A missing or unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
+    with the core's own `lane`, `server`, `agent_id`, `relay` and `bearer` only when the owner turned the
+    fallback on in the host's `.env` and the seat's own descriptor mints at that core row's gateway
+    (`_act_as_core_credential`; the flag alone never releases it); otherwise the bare answer, and the proxy
+    reads the core's lane env as before. A missing or unreadable record, a disabled or parked row, or a row on another server only is still refused. The identity is the one on `server`, else on the server the seat's MCP
     descriptor mints on (`mcp_seat_server`: the proxy's own) when known, so a token is never minted on
     another server's.
     Refused with NoWorkerCredential for no worker, for an enabled identity with no token, and
@@ -3111,19 +3112,57 @@ def _mcp_credential_fields(row: Mapping[str, object], gateway_url: str, token: s
             "bearer": secret_of(token) if gateway_url_of(token) else token.strip()}
 
 
+def pool_act_as_core_owner_set(repo_root: Optional[Path] = None) -> bool:
+    """Whether the owner turned the pool's act-as-core fallback on, as the shared config resolver reads the
+    owner's own persisted word: `WORKER_POOL_ACT_AS_CORE` in the host's `.env` (`skill_config.dotenv_value`, of
+    `repo_root`, else this checkout). Never a caller's flag or environment, which whoever runs the resolver
+    sets, and never the manifest, which only ships the default (off). Anything unreadable is off."""
+    import skill_config
+    try:
+        value = skill_config.dotenv_value(POOL_ACT_AS_CORE_KEY, repo_root or Path(__file__).resolve().parent.parent)
+    except Exception:  # noqa: BLE001 - an unreadable switch is an off switch
+        return False
+    return value in ("1", "true", "yes", "on")
+
+
+def _seat_descriptor(workspace: Optional[Path], environ: Optional[Mapping[str, str]]) -> Optional[dict]:
+    """The seat's MCP descriptor the proxy keeps for this resolver (`MCP_DESCRIPTOR_ENV`, else the workspace's)
+    when it is a regular file of this user that no other user may write (`_engine_lane_descriptor`); else None."""
+    environ = os.environ if environ is None else environ
+    named = str(environ.get(MCP_DESCRIPTOR_ENV) or "")
+    return _engine_lane_descriptor(Path(named) if named else mcp_descriptor_path(workspace))
+
+
 def _act_as_core_credential(workspace: Optional[Path], environ: Optional[Mapping[str, str]], vault,
                             server: Optional[str]) -> dict:
-    """The core's credential for a seat acting as the core: the enabled core row on `server`, else on the
-    seat's MCP descriptor's server (`mcp_seat_server`), else the primary when neither names one, with its token
-    resolved as every room client's (`connection_credential`, the vault's included). {} when there is no such
-    row, no server can be told, or no token for its gateway: the proxy then reads the lane env as before.
-    Never a worker's row, a disabled or parked one, or another server's."""
+    """The core's credential for a seat acting as the core, or {} (the proxy then reads the lane env as before).
+
+    The core's bearer leaves the resolver only when every check below holds, all before its token is read:
+    - the owner turned the fallback on (`pool_act_as_core_owner_set`): the caller's `--allow-core` and its
+      environment name the mode asked for, not the owner's consent;
+    - this user owns the workspace, as for the core's own vault lanes (`lane_mcp_credential`);
+    - the seat's MCP descriptor is this user's, writable by no other (`_seat_descriptor`), and it mints at the
+      core row's own gateway (its relay, else its mint endpoint, the same origin), so the bearer is handed
+      only to a proxy minting where that bearer belongs.
+    The row is the enabled core row on `server`, else on the descriptor's server (`mcp_seat_server`); its token
+    is resolved as every room client's (`connection_credential`, the vault's included). Never a worker's row,
+    a disabled or parked one, or another server's."""
+    if not pool_act_as_core_owner_set():
+        return {}
     try:
+        if _workspace(workspace).stat().st_uid != os.geteuid():
+            return {}
+        desc = _seat_descriptor(workspace, environ)
+        if desc is None:
+            return {}
         seat = (server or mcp_seat_server(workspace, environ)).strip().lower()
-        core = _core_rows(enabled_rows(workspace))
-        row = next((r for r in core if seat in _row_servers(r)), None) if seat else \
-            next((r for r in core if r["primary"]), None)
+        row = next((r for r in _core_rows(enabled_rows(workspace)) if seat in _row_servers(r)), None) \
+            if seat else None
         if row is None:
+            return {}
+        gateway = origin_of_url(str(row.get("gateway_url") or ""))
+        mints_at = origin_of_url(str(desc.get("relay") or "")) or origin_of_url(str(desc.get("mint_url") or ""))
+        if not gateway or mints_at != gateway:
             return {}
         gateway_url, token = connection_credential(row, environ, vault=vault)
     except (ConnectionsError, OSError):
