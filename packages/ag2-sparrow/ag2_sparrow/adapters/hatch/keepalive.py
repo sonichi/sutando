@@ -216,14 +216,14 @@ switch_begin() {{
 switch_end() {{
   exec 8>&-
 }}
-# Writes one line to a file by replacement and reads it back.
+# Writes one line to a file by replacement and reads it back; a wrong read-back is removed.
 record() {{
   tmp="$1.tmp.$$"
-  if printf '%s\\n' "$2" >"$tmp" 2>/dev/null && {{ timeout $KILL {probe_timeout} sync "$tmp" 2>/dev/null || :; }} \\
-      && mv "$tmp" "$1" && [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then
-    return 0
-  fi
-  rm -f "$tmp"
+  if ! {{ printf '%s\\n' "$2" >"$tmp"; }} 2>/dev/null; then rm -f "$tmp"; return 1; fi
+  timeout $KILL {probe_timeout} sync "$tmp" 2>/dev/null || :
+  if ! mv "$tmp" "$1"; then rm -f "$tmp"; return 1; fi
+  [ -f "$1" ] && [ "$(cat "$1")" = "$2" ] && return 0
+  rm -f "$1"
   return 1
 }}
 # The journal; nothing moves unless this returns 0.
@@ -240,7 +240,7 @@ suffix_of() {{
   printf '%s\\n' "$digits"
 }}
 # Finishes or undoes a switch from any point. 0: the command runs and the backup and journal
-# are gone; 1: a step failed; 2: nothing runs, and what is left is kept.
+# are gone; 1: a step failed; 2: nothing runs, and what is left is kept; 3: see $why; 4: no marker.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
   # A journal cut to nothing by a power loss: the staging record names the same environment.
@@ -259,27 +259,42 @@ resolve() {{
       if [ -e "$VENV" ]; then mv "$VENV" "$old" || return 1; fi
       mv "$new" "$VENV" || return 1
     fi
-    # A venv's commands name the path they were installed at, so pip writes them again in place.
-    if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
-      pip_install "$VENV/bin/python" --force-reinstall --no-deps
-    fi
-    if [ -n "$new" ] && [ -e "$old" ] && ! runs "$CMD"; then
-      if [ -e "$VENV" ]; then mv "$VENV" "$new" || return 1; fi
-      mv "$old" "$VENV" || return 1
-      journal restored || return 1
-      rm -rf "$new"
-      new=
-    elif [ -n "$new" ] && ! runs "$CMD"; then
-      # In place with no backup and still not running: one try, then the backoff decides.
-      record "$FAILED" in-place-command-does-not-run
-      rm -f "$STATE"
-      return 2
+  fi
+  # The new environment is in place. A venv's commands name the path they were installed at, so
+  # pip writes them again here; the switch stands only if that install succeeds and the command runs.
+  if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
+    why=
+    pip_install "$VENV/bin/python" --force-reinstall --no-deps || why=in-place-install-failed
+    [ -n "$why" ] || runs "$CMD" || why=in-place-command-does-not-run
+    if [ -n "$why" ]; then
+      if [ -e "$old" ]; then
+        mv "$VENV" "$new" || return 1
+        mv "$old" "$VENV" || return 1
+        journal restored || return 1
+        rm -rf "$new"
+        record "$FAILED" "$why" || return 4
+      else
+        # No backup to go back to: one try, then the backoff decides.
+        record "$FAILED" "$why" || return 4
+        rm -f "$STATE"
+      fi
+      return 3
     fi
   fi
   runs "$CMD" || return 2
   # Only what the journal names goes: this switch's backup and its new environment.
   [ -n "$new" ] && rm -rf "$old" "$new"
   rm -f "$STATE"
+}}
+# What a run does with resolve's answer; a switch that did not stand ends the run with one line.
+resolved() {{
+  case $1 in
+    0) return 0 ;;
+    2) return 2 ;;
+    3) NEW=; say "outcome=blocked reason=$why see=$OUT"; exit 1 ;;
+    4) NEW=; say "outcome=blocked reason=backoff-marker-not-written see=$OUT"; exit 1 ;;
+    *) fail switch-not-finished ;;
+  esac
 }}
 
 # A schedule that outlives the install, its config or its token does nothing.
@@ -303,7 +318,8 @@ mkdir -p "${{OUT%/*}}"
 
 if [ -n "$VENV" ] && [ -f "$STATE" ]; then
   switch_begin
-  resolve || [ $? = 2 ] || fail switch-not-finished
+  resolve
+  resolved $? || :
   switch_end
 fi
 
@@ -334,7 +350,10 @@ if ! runs "$CMD"; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
     # A run killed while building left what it recorded here; nothing else of that name is touched.
     left=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
-    if [ -n "$left" ]; then rm -rf "$VENV.new.$left"; rm -f "$STATE.tmp.$left"; fi
+    if [ -n "$left" ]; then
+      rm -rf "$VENV.new.$left"
+      rm -f "$STATE.tmp.$left" "$STAGING.tmp.$left" "$FAILED.tmp.$left"
+    fi
     NEW="$VENV.new.$$"
     if [ -e "$NEW" ] || [ -e "$VENV.old.$$" ]; then NEW=; fail name-in-use; fi
     record "$STAGING" "$NEW" || {{ NEW=; fail staging-not-recorded; }}
@@ -345,11 +364,7 @@ if ! runs "$CMD"; then
     switch_begin
     journal "$NEW" || {{ rm -rf "$NEW"; fail journal-not-written; }}
     resolve
-    case $? in
-      0) ;;
-      2) NEW=; fail command-still-missing ;;
-      *) fail switch-not-finished ;;
-    esac
+    resolved $? || {{ NEW=; fail command-still-missing; }}
     switch_end
     NEW=
     rm -f "$STAGING"

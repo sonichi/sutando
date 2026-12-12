@@ -761,9 +761,10 @@ Each run of the script, in order:
 5. **A repair that failed is not tried again for 30 minutes.** The reason is
    kept in `keepawake.failed`; until then each run that finds the command not
    running prints `repair outcome=blocked reason=backoff last=<reason>
-   retry-after=30m` and builds nothing. An environment already in place that
-   does not run, with no backup to go back to, gets one try at writing its
-   commands again and then the same backoff. Running `install` again, or a command
+   retry-after=30m` and builds nothing. An environment already in place whose
+   install fails or whose command does not run, with no backup to go back to,
+   gets one try and then the same backoff; if the marker cannot be written the
+   run stops with `reason=backoff-marker-not-written` and keeps the journal. Running `install` again, or a command
    that runs, clears it.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new
@@ -776,7 +777,11 @@ removed, and the line is `repair outcome=blocked reason=journal-not-written`.
 Then the old environment is renamed to `<venv>.old.<pid>`, the backup, and the
 new one into place. A venv's commands name the path they were installed at, so pip writes
 them again in place (the same offline install with `--force-reinstall
---no-deps`), and the command is run. If it does not run, the new one is moved back
+--no-deps`), and the command is run. The switch stands only if that install
+exits 0 and the command runs; a command that still answers after a failed
+install does not count. Otherwise the run ends with `repair outcome=blocked
+reason=in-place-install-failed` or `reason=in-place-command-does-not-run`,
+the backoff applies, and the new one is moved back
 out, the old one is put back, and the journal is rewritten as `restored`.
 
 The backup and the journal are removed only after the command in the final path
