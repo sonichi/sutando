@@ -8926,6 +8926,10 @@ _NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a r
                 "reseated, so a seat started before a change still has its old value")
 
 
+_LINK_WORKERS = ("run python3 skills/worker-pool/scripts/pool_identity.py link --missing: the owner gets one card "
+                 "per worker to approve an agent for it")
+
+
 def check_pool_worker_identity() -> dict:
     """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
     its room tools, progress notes, owner questions and proactive notes are refused, and only its task
@@ -8944,13 +8948,22 @@ def check_pool_worker_identity() -> dict:
         return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
     except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
         return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
+    # A worker with no identity row at all is one the owner can link: the opt-in only lends it the core's agent.
+    try:
+        bare = sorted(w for w in gaps if not connections.worker_identities(w, WORKSPACE_DIR))
+    except Exception:  # noqa: BLE001 - an unreadable record is already each worker's reason below
+        bare = []
     total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
     if not gaps:
+        link = (f"; {len(bare)} of them have no agent of their own and act as the core's ({', '.join(bare)}): "
+                f"to give each its own, {_LINK_WORKERS}") if bare else ""
         return {"name": name, "status": "ok",
                 "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
-                          f"next launch; {_NEXT_LAUNCH}"}
+                          f"next launch; {_NEXT_LAUNCH}{link}"}
     listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
     fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
+    if "no_identity" in gaps.values():
+        fix = f"for no_identity, {_LINK_WORKERS}; or {fix}"
     if "no_identity" in gaps.values() and not opted_in:
         fix += ("; or, for no_identity only, set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and reseat "
                 "(pool_manage.py reseat <worker>)")

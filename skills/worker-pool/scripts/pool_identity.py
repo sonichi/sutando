@@ -23,6 +23,7 @@ all; `rotate` and `remove` act on the one on `--server`, which may be left out w
     python3 pool_identity.py [--workspace WS] provision-abort <worker>
     python3 pool_identity.py [--workspace WS] retire-remote <worker> [--local-anyway]
     python3 pool_identity.py [--workspace WS] card-reply --task-file PATH
+    python3 pool_identity.py [--workspace WS] link [<worker> ...] [--missing] [--lane INSTANCE]
     python3 pool_identity.py [--workspace WS] rooms <worker>
     python3 pool_identity.py [--workspace WS] worked <worker>
     python3 pool_identity.py [--workspace WS] hand-room <worker> --room ROOM [--wait SECONDS]
@@ -48,6 +49,12 @@ approval card (the text note when no card can be posted); once the link expires,
 link" button replies "Get a new link for <worker>", and `card-reply` on that task starts the same flow again
 in the background, for the owner only; a click that matches no card this agent posted prints
 `forged_or_stale_click` with the one line to say, and nothing acts on it.
+
+`link` is for a worker that was created without an agent of its own, or whose approval never landed
+(pool_identity_request.py). `link <worker>` runs the step creation runs: the owner gets the approval
+link now. `link --missing` posts one card per such worker in the owner's DM, each with a "Give <worker>
+its own agent" button that starts that flow on a tap; a worker already asked is not asked again. With
+neither, it lists them. One line per worker, and exit 0 unless one named worker could not be asked.
 
 The `provision-*` verbs need no pasted token (pool_provision.py). `provision-begin` prints the
 SHA-256 the `agent.create` Action takes and a suggested name. `provision-wait` makes that call as
@@ -349,6 +356,36 @@ def cmd_card_reply(args, ws: Path) -> int:
     return 0 if out["status"] == "started" else 1
 
 
+def cmd_link(args, ws: Path) -> int:
+    """Ask the owner for an agent for workers that have none: named ones now, `--missing` by a card each."""
+    import pool_identity_request as pir
+    if args.missing:
+        if args.worker:
+            raise SystemExit("pool_identity: link takes workers or --missing, not both")
+        rows = pir.invite_unlinked(ws, lane=args.lane)
+        for r in rows:
+            said = "card sent" if r.get("card") else "asked in the owner's DM"
+            print(f"{r['label']}: " + (said if r["status"] == "invited" else f"skipped ({r.get('why')})"))
+        if not rows:
+            print("every live pool worker has an agent of its own")
+        return 0
+    if not args.worker:
+        rows = pir.unlinked(ws)
+        for r in rows:
+            print(f"{r['label']}: no agent of its own" + (f" (approval {r['link']})" if r["link"] else ""))
+        print(pir.link_prompt(ws) or "every live pool worker has an agent of its own")
+        return 0
+    rc = 0
+    roster = (pr.load_roster(ws) or {}).get("workers") or {}
+    for name in args.worker:
+        wid = live_worker(ws, name)
+        row = roster.get(wid) or {}
+        out = pir.request(ws, wid, str(row.get("display_label") or row.get("label") or ""), lane=args.lane)
+        print(f"{name}: {pir.describe(out)}")
+        rc = rc or (0 if out.get("status") in ("requested", "approved", "starting") else 1)
+    return rc
+
+
 def cmd_rooms(args, ws: Path) -> int:
     wid = live_worker(ws, args.worker)
     server = str(pool_provision.core_lane(ws, None).get("server") or "")
@@ -424,6 +461,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("retire-remote"); s.add_argument("worker"); s.add_argument("--local-anyway", action="store_true")
     s.set_defaults(fn=cmd_retire_remote)
     s = sub.add_parser("card-reply"); s.add_argument("--task-file", required=True); s.set_defaults(fn=cmd_card_reply)
+    s = sub.add_parser("link"); s.add_argument("worker", nargs="*"); s.add_argument("--missing", action="store_true")
+    s.add_argument("--lane", default=None); s.set_defaults(fn=cmd_link)
     s = sub.add_parser("rooms"); s.add_argument("worker"); s.set_defaults(fn=cmd_rooms)
     s = sub.add_parser("worked"); s.add_argument("worker"); s.set_defaults(fn=cmd_worked)
     for verb, fn in (("hand-room", cmd_hand_room), ("join-room", cmd_join_room), ("return-room", cmd_return_room)):

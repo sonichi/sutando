@@ -643,7 +643,11 @@ seat's `s-space` MCP tools (see below) refuse with the reason rather than act as
 `WORKER_POOL_ACT_AS_CORE` covers it (no row at all, in a record that exists and parses). Its task
 results are unchanged: the lane that queued the task delivers them as that task's agent.
 health-check's `pool-worker-identity` row lists every such roster worker the switch does not cover, with its
-reason (`connections.worker_identity_gap`, the same decision) and the fix; it warns and posts nothing. It
+reason (`connections.worker_identity_gap`, the same decision) and the fix; it warns and posts nothing. For a worker
+with no row at all the fix it names first is `pool_identity.py link --missing`: one card per such worker in the
+owner's DM, whose button starts the approval flow worker creation runs (`pool_device_connect.invite`, then
+`resend`), so a worker is asked once and nothing is started until the owner taps. A worker the switch covers
+is named the same way in the row's `ok` detail: the switch lends it the core's agent, it does not give it one. It
 reads the switch by the launchers' own parser (`connections.pool_act_as_core_configured`, CLI > env > the host's
 .env > the manifest that declares it, read bounded; two declaring manifests make the row unknown), so it
 describes each seat's next launch: a running seat keeps the value it was launched with until reseated.

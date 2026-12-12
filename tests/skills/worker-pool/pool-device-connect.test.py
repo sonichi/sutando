@@ -1227,5 +1227,145 @@ class Resend(CardsBase):
                          (1, "other_card", "skills/agent-cards/scripts/cards.py reply", []))
 
 
+class Link(Resend):
+    """A worker with no agent of its own: the owner is asked once, by a card whose button starts the flow."""
+
+    def invite(self, **kw):
+        kw.setdefault("cards", self.sink)
+        return dc.invite(W, label="reviewer", display_name="Reviewer", worker_label="Reviewer", workspace=self.ws,
+                         vault=self.vault, clock=self.backend.clock, **kw)
+
+    def test_the_link_card_asks_without_starting_a_device_flow(self):
+        self.assertEqual(self.invite(), {"status": "invited", "label": "reviewer", "card": True})
+        (card,) = self.actions.cards()
+        self.assertEqual((card["state"], card["header"]["title"], card["header"]["status"]),
+                         ("pending", "Reviewer", {"label": "No agent of its own"}))
+        (button,) = card["buttons"]
+        self.assertEqual((button["kind"], button["reply"], button["disabled"]),
+                         ("reply", "Give Reviewer its own agent", False))
+        self.assertEqual(button["command"], dc.ac.reply(dc.CARD_KIND, W, dc.RESEND))
+        self.assertNotIn("url", button)
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["state"], rec["label"], rec["own_dirs"], rec["event_id"]),
+                         ("invited", "reviewer", True, "$card1"))
+        self.assertNotIn("expires_at", rec)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(C.worker_identities(W, self.ws), [], "nothing is saved by asking")
+
+    def test_a_worker_is_asked_once_and_an_open_or_finished_approval_is_left_alone(self):
+        self.invite()
+        again = self.invite()
+        self.assertEqual(again["status"], "skipped")
+        self.assertIn("already has a card", again["why"])
+        self.assertEqual(len(self.actions.calls), 1)
+        for state, said in (("done", "already has its own agent"), ("pending", "still works")):
+            dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "state": state,
+                                         "expires_at": self.backend.clock() + 600})
+            self.assertIn(said, self.invite()["why"])
+        self.assertEqual(len(self.actions.calls), 1)
+
+    def test_the_card_s_button_starts_the_flow_creation_runs_on_the_worker_s_own_folders(self):
+        self.invite()
+        rc, out, spawned = self.reply(dc.link_text("Reviewer"))
+        self.assertEqual((rc, out), (0, {"status": "started"}))
+        argv = spawned[0]
+        self.assertEqual(argv[argv.index("add") + 1:argv.index("add") + 5], [W, "--device-flow", "--label", "reviewer"])
+        self.assertIn("Reviewer", argv)
+        self.assertNotIn("--shared-dirs", argv)
+        self.assertEqual(dc.read_record(self.ws, W)["state"], "resending")
+
+    def test_only_the_owner_s_click_on_the_link_card_starts_anything(self):
+        self.invite()
+        for kw in ({"tier": "team"}, {"user": "@someone:alpha-fixture.net"}, {"kind": "room"},
+                   {"reply_to": "$forged-by-a-member"}):
+            rc, out, spawned = self.reply(dc.link_text("Reviewer"), **kw)
+            self.assertEqual((rc, out["status"], spawned), (1, "forged_or_stale_click", []), kw)
+        self.assertEqual(dc.read_record(self.ws, W)["state"], "invited")
+
+    def test_with_no_card_the_owner_is_asked_in_text(self):
+        refused = dc.CardSink(FakeActions(refuse=True).execute, DM, self.ws)
+        out = self.invite(cards=refused, deliver=self.sent.append)
+        self.assertEqual(out, {"status": "invited", "label": "reviewer", "card": False})
+        (note,) = self.sent
+        self.assertIn("has no agent of its own", note)
+        self.assertIn("Ask me to link Reviewer", note)
+        self.assertNotIn("event_id", dc.read_record(self.ws, W))
+
+    def test_unlinked_lists_live_workers_with_no_identity_row_and_the_prompt_is_one_line(self):
+        import pool_identity_request as pir
+        other, gone = "ab" * 16, "cd" * 16
+        roster = json.loads((self.ws / "state" / "roster.json").read_text())
+        roster["workers"].update({other: {"state": "live", "label": "Builder"}, gone: {"state": "retired"}})
+        (self.ws / "state" / "roster.json").write_text(json.dumps(roster))
+        self.assertEqual(pir.unlinked(self.ws), [{"worker": W, "label": "Reviewer", "link": ""},
+                                                 {"worker": other, "label": "Builder", "link": ""}])
+        line = pir.link_prompt(self.ws)
+        self.assertNotIn("\n", line)
+        self.assertIn("2 pool worker(s) have no agent of their own (Reviewer, Builder)", line)
+        self.assertIn("pool_identity.py link --missing", line)
+        seen = []
+
+        def invite(worker, **kw):
+            seen.append((worker, kw["label"], kw["worker_label"]))
+            return dc.invite(worker, cards=self.sink, **kw)
+        rows = pir.invite_unlinked(self.ws, invite=invite)
+        self.assertEqual([(r["label"], r["status"], r.get("card")) for r in rows],
+                         [("Reviewer", "invited", True), ("Builder", "invited", True)])
+        self.assertEqual(seen, [(W, "reviewer", "Reviewer"), (other, "builder", "Builder")])
+        self.assertEqual([r["link"] for r in pir.unlinked(self.ws)], ["invited", "invited"])
+        again = pir.invite_unlinked(self.ws, invite=invite)
+        self.assertEqual([r["status"] for r in again], ["skipped", "skipped"])
+        self.assertEqual(len(self.actions.calls), 2, "a worker already asked gets no second card")
+        self.connect(ConnectFake(self.backend))
+        self.assertEqual([r["worker"] for r in pir.unlinked(self.ws)], [other])
+
+    def test_an_expired_approval_reads_as_expired_and_is_not_asked_again(self):
+        import pool_identity_request as pir
+        self.expire()
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "expired")
+        rows = pir.invite_unlinked(self.ws, invite=lambda *a, **k: self.fail("asked again"))
+        self.assertEqual((rows[0]["status"], rows[0]["why"]), ("skipped", "already asked (expired)"))
+        # A flow that died while its link was open left "pending": past its expiry it reads as expired too.
+        dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "state": "pending", "expires_at": time.time() - 5})
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "expired")
+        dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "expires_at": time.time() + 600})
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "pending")
+
+    def test_two_workers_of_one_name_are_asked_for_two_different_agents(self):
+        import pool_identity_request as pir
+        twin = "ef" * 16
+        roster = json.loads((self.ws / "state" / "roster.json").read_text())
+        roster["workers"][twin] = {"state": "live", "label": "Reviewer"}
+        (self.ws / "state" / "roster.json").write_text(json.dumps(roster))
+        rows = pir.invite_unlinked(self.ws, invite=lambda worker, **kw: dc.invite(worker, cards=self.sink, **kw))
+        self.assertEqual([r["agent"] for r in rows], ["reviewer", "reviewer-2"])
+
+    def test_the_link_verb_lists_asks_by_card_and_starts_one_worker_s_flow(self):
+        import pool_identity_request as pir
+        out = []
+
+        def run(*argv):
+            out.clear()
+            with unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+                return pool_identity.main(["--workspace", str(self.ws), "link", *argv])
+        self.assertEqual(run(), 0)
+        self.assertEqual(out[0], "Reviewer: no agent of its own")
+        self.assertIn("link --missing", out[-1])
+        with unittest.mock.patch.object(dc, "invite", lambda worker, **kw: {"status": "invited", "label": kw["label"],
+                                                                         "card": True}):
+            self.assertEqual(run("--missing"), 0)
+        self.assertEqual(out, ["Reviewer: card sent"])
+        asked = []
+        with unittest.mock.patch.object(pir, "request", lambda ws, wid, label, **kw: asked.append((wid, label)) or
+                                        {"status": "requested", "label": "reviewer", "until": "10:15"}):
+            self.assertEqual(run("Reviewer"), 0)
+        self.assertEqual(asked, [(W, "Reviewer")])
+        self.assertIn('requested (link expires 10:15; agent "reviewer")', out[0])
+        with unittest.mock.patch.object(pir, "request", lambda *a, **kw: {"status": "skipped", "why": "no owner DM"}):
+            self.assertEqual(run("Reviewer"), 1)
+        with self.assertRaises(SystemExit):
+            run("Reviewer", "--missing")
+
+
 if __name__ == "__main__":
     unittest.main()

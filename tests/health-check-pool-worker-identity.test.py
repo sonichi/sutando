@@ -81,6 +81,7 @@ class Probe(unittest.TestCase):
                       f"{BARE} (no_identity), {OFF} (disabled), {PARK} (disabled)", c["detail"])
         self.assertIn("a running seat takes only when reseated", c["detail"])
         self.assertIn("pool_identity.py add <worker> --device-flow", c["detail"])
+        self.assertIn("for no_identity, run python3 skills/worker-pool/scripts/pool_identity.py link --missing", c["detail"])
         self.assertIn("for no_identity only, set WORKER_POOL_ACT_AS_CORE=1", c["detail"])
         self.assertNotIn(OWN, c["detail"])
         self.assertNotIn(GONE, c["detail"], "a retired worker is not listed")
@@ -104,6 +105,11 @@ class Probe(unittest.TestCase):
         ok = self.check("1")
         self.assertEqual(ok["status"], "ok")
         self.assertIn("from its next launch", ok["detail"])
+        self.assertIn(f"1 of them have no agent of their own and act as the core's ({BARE})", ok["detail"])
+        self.assertIn("pool_identity.py link --missing", ok["detail"])
+        self.roster({OWN: {"state": "live"}})
+        self.assertNotIn("link --missing", self.check("1")["detail"], "nothing to link when every worker has its agent")
+        self.roster({OWN: {"state": "live"}, BARE: {"state": "live"}})
         self.assertEqual(self.check()["status"], "warn")
 
     def test_an_unreadable_or_missing_record_names_every_worker(self):
