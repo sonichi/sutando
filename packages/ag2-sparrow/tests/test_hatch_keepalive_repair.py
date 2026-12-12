@@ -658,7 +658,7 @@ class Run(Host):
                         for _ in range(3):
                             r = self.go(script)
                             self.assertEqual(r.returncode, 1)
-                            self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=journal-unrecognized see=\S+\n$")
+                            self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=journal-unrecognized see=\S+ next=\S+ recover\n$")
                         self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
                         self.assertEqual(self.journal(), f"{self.root}/{record}\n")
                         self.assertTrue(all((path / "file").exists() for path in mine))
@@ -845,6 +845,64 @@ class Run(Host):
                 self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=in-place-install-failed see=\S+\n$")
                 self.assertEqual((self.left(), self.read("ran"), len(self.pip_calls())), ([], "", pip + 1))
                 self.assertRegex(self.go(script).stdout, r"reason=backoff last=in-place-install-failed")
+
+    def suspect(self) -> Path:
+        # A journal no run can read, beside an environment that answers but was never verified.
+        script = self.fresh()
+        executable(self.venv / "bin" / "ag2-sparrow-hatch", LISTENER)
+        shutil.copy(self.python, self.venv / "bin" / "python")
+        (self.root / "venv.switching").write_text("disc\n")
+        return script
+
+    def recover(self, script, **extra):
+        return subprocess.run([str(script), "recover"], env={**self.env, **extra}, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_recover_holds_the_lock_quarantines_and_clears_the_journal_after_an_offline_rebuild(self):
+        script = self.suspect()
+        r = self.go(script)
+        self.assertRegex(r.stdout, rf"reason=journal-unrecognized see=\S+ next={script} recover\n$")
+        run = subprocess.Popen([str(script), "recover"], env={**self.env, "PIP_SLEEP": "2"},
+                               stdout=subprocess.PIPE, text=True)
+        deadline = time.time() + 10
+        while not self.held("keepawake.lock") and time.time() < deadline:
+            time.sleep(0.02)
+        r = self.go(script)
+        self.assertEqual((r.returncode, self.read("ran")), (0, ""))
+        self.assertIn("repair outcome=busy", r.stdout)
+        self.assertEqual(self.journal(), "disc\n")
+        out, _ = run.communicate(timeout=30)
+        self.assertEqual(run.returncode, 0, out)
+        self.assertRegex(out, r"^\S+ repair recover outcome=recovered quarantined=\S+/venv\.quarantine\.\d+\n$")
+        # The suspect environment is kept for inspection; the final path holds the fresh build.
+        [quarantined] = self.root.glob("venv.quarantine.*")
+        self.assertTrue((quarantined / "old-file").exists())
+        self.assertFalse((self.venv / "old-file").exists())
+        self.assertEqual(len(self.pip_calls()), 2)
+        self.assertEqual([p.name for p in (self.root / "venv.switching", self.config_dir / "keepawake.staging",
+                                           self.config_dir / "keepawake.failed") if p.exists()], [])
+        self.assertEqual(self.read("ran"), "")
+        r = self.go(script)
+        self.assertEqual((r.returncode, r.stdout, self.read("ran")), (0, "", "keepalive keepawake\n"))
+
+    def test_recover_changes_nothing_without_a_wheelhouse_that_verifies(self):
+        for how in ("wheel-sha256-mismatch", "wheelhouse-missing", "pip-install"):
+            with self.subTest(how=how):
+                self.wheel.write_bytes(WHEEL_BYTES)
+                script = self.suspect()
+                extra = {}
+                if how == "wheel-sha256-mismatch":
+                    self.wheel.write_bytes(b"another build")
+                elif how == "wheelhouse-missing":
+                    shutil.rmtree(self.config_dir / "keepawake.wheels")
+                else:
+                    extra = {"PIP_FAILS": "1"}
+                r = self.recover(script, **extra)
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stdout, rf"outcome=(refused|blocked) reason={how}")
+                self.assertEqual((self.left(), self.journal(), self.read("ran")),
+                                 (["venv", "venv.switching"], "disc\n", ""))
+                self.assertTrue((self.venv / "old-file").exists())
 
     def test_a_backoff_marker_that_cannot_be_written_stops_the_run_and_keeps_the_journal(self):
         script = self.old_venv()

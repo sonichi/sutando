@@ -319,39 +319,15 @@ resolved() {{
     2) return 2 ;;
     3) NEW=; say "outcome=blocked reason=$why see=$OUT"; exit 1 ;;
     4) NEW=; say "outcome=blocked reason=backoff-marker-not-written see=$OUT"; exit 1 ;;
-    6) NEW=; fail journal-unrecognized ;;
+    6) NEW=; record "$FAILED" journal-unrecognized keep
+       say "outcome=blocked reason=journal-unrecognized see=$OUT next=$0 recover"; exit 1 ;;
     5) NEW=; say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"; exit 1 ;;
     *) fail switch-not-finished ;;
   esac
 }}
 
-# A schedule that outlives the install, its config or its token does nothing.
-if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
-  not_enabled
-fi
-# Uninstall's guard on a start is the switch lock, so without flock nothing is started.
-for tool in flock timeout; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    say "outcome=blocked reason=$tool-missing needs=$tool"
-    exit 1
-  fi
-done
-# One run at a time; the kernel drops the lock when this process ends, however it ends.
-exec 9>"$LOCK"
-if ! flock -n 9; then
-  say "outcome=busy reason=another-run-holds-the-lock"
-  exit 0
-fi
-mkdir -p "${{OUT%/*}}"
-
-if [ -n "$VENV" ] && [ -f "$STATE" ]; then
-  switch_begin
-  resolve
-  resolved $? || :
-  switch_end
-fi
-
-if ! runs "$CMD"; then
+# Refuses unless the pinned wheel and its wheelhouse are there as recorded.
+wheel_ok() {{
   if ! [ -f "$WHEEL" ]; then
     say "outcome=refused reason=wheel-missing wheel=$WHEEL"
     exit 1
@@ -370,6 +346,64 @@ if ! runs "$CMD"; then
     say "outcome=refused reason=wheelhouse-missing wheels=$HOUSE"
     exit 1
   fi
+}}
+# By hand, under the run lock: the environment in the final path is never trusted, only set
+# aside; a fresh offline build replaces it, and only then do the journal and staging record go.
+recover() {{
+  [ -n "$VENV" ] || {{ say "recover outcome=refused reason=not-a-venv-install"; exit 1; }}
+  wheel_ok
+  [ -x "$BASE" ] || BASE=$(command -v python3) || {{ say "recover outcome=blocked reason=no-python"; exit 1; }}
+  NEW="$VENV.new.$$" Q="$VENV.quarantine.$$"
+  if [ -e "$NEW" ] || [ -e "$Q" ]; then say "recover outcome=blocked reason=name-in-use"; exit 1; fi
+  stop() {{ rm -rf "$NEW"; say "recover outcome=blocked reason=$1 see=$OUT"; exit 1; }}
+  timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || stop venv
+  pip_install "$NEW/bin/python" || stop pip-install
+  runs "$NEW/bin/${{CMD##*/}}" || stop new-command-does-not-run
+  switch_begin
+  if [ -e "$VENV" ]; then mv "$VENV" "$Q" || stop quarantine-not-moved; fi
+  if ! mv "$NEW" "$VENV"; then
+    [ -e "$Q" ] && mv "$Q" "$VENV"
+    stop switch-not-finished
+  fi
+  # Commands name the path they were installed at, so pip writes them again in the final path.
+  if ! pip_install "$VENV/bin/python" --force-reinstall --no-deps || ! runs "$CMD"; then
+    mv "$VENV" "$NEW" && {{ [ -e "$Q" ] && mv "$Q" "$VENV"; }}
+    stop in-place-install-failed
+  fi
+  rm -f "$STATE" "$STAGING" "$FAILED"
+  switch_end
+  say "recover outcome=recovered quarantined=$Q"
+  exit 0
+}}
+# A schedule that outlives the install, its config or its token does nothing.
+if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
+  not_enabled
+fi
+# Uninstall's guard on a start is the switch lock, so without flock nothing is started.
+for tool in flock timeout; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    say "outcome=blocked reason=$tool-missing needs=$tool"
+    exit 1
+  fi
+done
+# One run at a time; the kernel drops the lock when this process ends, however it ends.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  say "outcome=busy reason=another-run-holds-the-lock"
+  exit 0
+fi
+mkdir -p "${{OUT%/*}}"
+[ "${{1-}}" = recover ] && recover
+
+if [ -n "$VENV" ] && [ -f "$STATE" ]; then
+  switch_begin
+  resolve
+  resolved $? || :
+  switch_end
+fi
+
+if ! runs "$CMD"; then
+  wheel_ok
   if [ -n "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ]; then
     say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"
     exit 1

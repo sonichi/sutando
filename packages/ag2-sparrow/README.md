@@ -806,7 +806,28 @@ drops that switch (its own new environment and the journal), leaves yours, and
 builds again under another name. A journal emptied by a power loss, or holding
 anything other than `discard`, `restored` or a `<venv>.new.<digits>` path, is
 read from the staging record instead; with no such record the run stops with
-`reason=journal-unrecognized`, starts nothing and keeps the journal. The journal, the staging record and the
+`reason=journal-unrecognized ... next=<script> recover`, starts nothing and
+keeps the journal until you recover it.
+
+**Recovering a blocked switch.** Run `~/.config/ag2-sparrow-hatch/keepawake.sh
+recover`. Do not clear the journal by hand on the strength of a probe: the
+command answering `--help`, the venv's Python running and `pip check` passing
+all still hold after a pip install that failed partway, the very case the
+journal guards. The script records no evidence that a pinned install
+completed, so `recover` does not judge the environment in the final path; it
+replaces it. It holds the run lock for the whole recovery (a scheduled run in
+the meantime prints `outcome=busy` and starts nothing); checks the pinned
+wheel's sha256 and the wheelhouse, and refuses with nothing changed if either
+fails; builds a fresh environment offline from the wheelhouse
+(`--require-hashes`, as a repair does) and runs its command there; then, under
+the switch lock, moves the environment in the final path aside to
+`<venv>.quarantine.<pid>` (kept, never removed, for you to inspect or delete),
+moves the new one in, reinstalls in place and runs the command. Only then are
+the journal, the staging record and the backoff marker removed, and the line
+is `repair recover outcome=recovered quarantined=<path>`. If any step fails the
+line is `repair recover outcome=blocked reason=<step>`, the fresh build is
+removed, the quarantined environment is put back, and the journal stays.
+`recover` starts nothing itself; the next scheduled run starts Sparrow. The journal, the staging record and the
 backoff marker are each written by temporary file, rename and read-back. A run that finds the journal first finishes or undoes the switch by
 the same rules before it checks anything else. A rename that fails ends the
 run with `repair outcome=blocked reason=switch-not-finished`. When neither
