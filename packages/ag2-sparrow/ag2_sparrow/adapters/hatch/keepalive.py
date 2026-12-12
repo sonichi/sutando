@@ -188,7 +188,7 @@ say() {{
 }}
 # A failed repair is not tried again for {backoff} minutes; its reason is kept for the line.
 fail() {{
-  record "$FAILED" "$1"
+  record "$FAILED" "$1" keep
   say "outcome=blocked reason=$1 see=$OUT"
   exit 1
 }}
@@ -216,21 +216,21 @@ switch_begin() {{
 switch_end() {{
   exec 8>&-
 }}
-# Writes one line to a file by replacement and reads it back; a wrong read-back is removed.
+# Writes one line to a file by replacement and reads it back. A failed rename keeps the old file;
+# a wrong read-back is removed, unless $3 is keep: then it stays and the call still fails.
 record() {{
   tmp="$1.tmp.$$"
   if ! {{ printf '%s\\n' "$2" >"$tmp"; }} 2>/dev/null; then rm -f "$tmp"; return 1; fi
   timeout $KILL {probe_timeout} sync "$tmp" 2>/dev/null || :
   if ! mv "$tmp" "$1"; then rm -f "$tmp"; return 1; fi
   [ -f "$1" ] && [ "$(cat "$1")" = "$2" ] && return 0
-  rm -f "$1"
+  [ "$3" = keep ] || rm -f "$1"
   return 1
 }}
-# The journal; nothing moves unless this returns 0.
+# The journal; nothing moves unless this returns 0. Inside a switch, keep: a failed write leaves the
+# journal it replaces, or one cut to nothing that resolve reads through the staging record.
 journal() {{
-  record "$STATE" "$1" && return 0
-  [ -f "$STATE" ] && [ "$(cat "$STATE")" != "$1" ] && rm -f "$STATE"
-  return 1
+  record "$STATE" "$1" "$2"
 }}
 # A recorded path is this script's only as <venv>.new.<digits>: prints the digits, or nothing.
 suffix_of() {{
@@ -240,7 +240,7 @@ suffix_of() {{
   printf '%s\\n' "$digits"
 }}
 # Finishes or undoes a switch from any point. 0: the command runs and the backup and journal
-# are gone; 1: a step failed; 2: nothing runs, and what is left is kept; 3: see $why; 4: no marker.
+# are gone; 1: a step failed; 2: nothing runs, and what is left is kept; 3: see $why; 4: no marker; 5: backoff.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
   if [ "$new" = discard ]; then
@@ -267,6 +267,10 @@ resolve() {{
   # The new environment is in place. A venv's commands name the path they were installed at, so
   # pip writes them again here; the switch stands only if that install succeeds and the command runs.
   if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
+    # An in-place step that failed is not tried again before the backoff ends; nothing starts.
+    case $(cat "$FAILED" 2>/dev/null) in
+      in-place-*) [ -z "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ] || return 5 ;;
+    esac
     why=
     pip_install "$VENV/bin/python" --force-reinstall --no-deps || why=in-place-install-failed
     [ -n "$why" ] || runs "$CMD" || why=in-place-command-does-not-run
@@ -274,15 +278,17 @@ resolve() {{
       if [ -e "$old" ]; then
         mv "$VENV" "$new" || return 1
         mv "$old" "$VENV" || return 1
-        journal restored || return 1
+        journal restored keep || return 1
         rm -rf "$new"
-        record "$FAILED" "$why" || return 4
+        record "$FAILED" "$why" keep || return 4
         return 3
       fi
       # No backup to go back to, and a command that may still answer: it is taken out, so
       # nothing starts it. The staging record and the journal say so before it moves.
-      record "$STAGING" "$new" || return 1
-      journal discard || return 1
+      if ! record "$STAGING" "$new" || ! journal discard keep; then
+        record "$FAILED" "$why" keep || return 4
+        return 3
+      fi
       discard
       return $?
     fi
@@ -298,7 +304,7 @@ discard() {{
   [ -n "$out" ] || return 1
   if [ -e "$VENV" ] && ! [ -e "$VENV.new.$out" ]; then mv "$VENV" "$VENV.new.$out" || return 1; fi
   why=${{why:-in-place-install-failed}}
-  record "$FAILED" "$why" || return 4
+  record "$FAILED" "$why" keep || return 4
   rm -rf "$VENV.new.$out"
   rm -f "$STATE"
   return 3
@@ -310,6 +316,7 @@ resolved() {{
     2) return 2 ;;
     3) NEW=; say "outcome=blocked reason=$why see=$OUT"; exit 1 ;;
     4) NEW=; say "outcome=blocked reason=backoff-marker-not-written see=$OUT"; exit 1 ;;
+    5) NEW=; say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"; exit 1 ;;
     *) fail switch-not-finished ;;
   esac
 }}

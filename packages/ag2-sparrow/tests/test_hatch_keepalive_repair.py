@@ -801,6 +801,38 @@ class Run(Host):
                 self.assertEqual(self.read("ran"), "")
                 self.assertRegex(self.go(script).stdout, r"reason=backoff last=in-place-install-failed")
 
+    def test_a_discard_that_cannot_be_journaled_keeps_the_old_journal_and_starts_nothing(self):
+        # Renames here: 1 the new one in, 2 the staging record, 3 the journal's discard, 4 the marker.
+        for how in ("FAIL_AT_MV", "TRUNCATE_AT_MV"):
+            with self.subTest(how=how):
+                script = self.fresh()
+                shutil.rmtree(self.venv)
+                new = self.root / "venv.new.1"
+                executable(new / "bin" / "ag2-sparrow-hatch", LISTENER)
+                shutil.copy(self.python, new / "bin" / "python")
+                (self.root / "venv.switching").write_text(f"{new}\n")
+                fault = {"PIP_FAILS": "1", how: "3"}
+                r = self.go(script, **fault)
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=in-place-install-failed see=\S+\n$")
+                # The failed environment is in the final path; what the journal held still names it.
+                kept = f"{new}\n" if how == "FAIL_AT_MV" else ""
+                self.assertEqual((self.left(), self.journal()), (["venv", "venv.switching"], kept))
+                pip = len(self.pip_calls())
+                for _ in range(2):
+                    r = self.go(script, **fault)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=backoff "
+                                               r"last=in-place-install-failed retry-after=30m\n$")
+                    self.assertEqual((self.read("ran"), len(self.pip_calls()), self.journal()), ("", pip, kept))
+                # Without the fault, the next run after the backoff finishes the discard.
+                (self.root / "mv-count").unlink()
+                self.expire_backoff()
+                r = self.go(script, PIP_FAILS="1")
+                self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=in-place-install-failed see=\S+\n$")
+                self.assertEqual((self.left(), self.read("ran"), len(self.pip_calls())), ([], "", pip + 1))
+                self.assertRegex(self.go(script).stdout, r"reason=backoff last=in-place-install-failed")
+
     def test_a_backoff_marker_that_cannot_be_written_stops_the_run_and_keeps_the_journal(self):
         script = self.old_venv()
         shutil.copy(self.python, self.venv / "bin" / "python")
@@ -843,11 +875,9 @@ class Run(Host):
                         self.assertRegex(lines[0], r" repair outcome=blocked reason=(in-place-command-does-not-run see=|backoff last=)")
                         self.assertTrue((self.venv / "old-file").exists())
                         self.assertEqual(list(self.root.glob("venv.old*")), [])
-                        if (how, step) != ("FAIL_AT_MV", "7"):
-                            # (A journal that could not be rewritten is dropped; the old one is in place.)
-                            # (A journal temporary file a killed run left goes at the next rebuild.)
-                            self.assertEqual(([n for n in self.left() if ".tmp." not in n], self.journal()),
-                                             (["venv", "venv.switching"], "restored\n"))
+                        # (A journal temporary file a killed run left goes at the next rebuild.)
+                        self.assertEqual(([n for n in self.left() if ".tmp." not in n], self.journal()),
+                                         (["venv", "venv.switching"], "restored\n"))
                     self.assertEqual(self.read("ran"), "")
                     self.assertTrue(self.wheel.is_file())
                     # Once the new one can run in place, the next run gets there.

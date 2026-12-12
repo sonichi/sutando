@@ -769,7 +769,10 @@ Each run of the script, in order:
    gone, so a run killed in between is finished by the next one. The same
    backoff follows, and after it a fresh build. If the marker cannot be
    written the run stops with `reason=backoff-marker-not-written` and keeps
-   the journal. Running `install` again, or a command
+   the journal. If `discard` itself cannot be written, the journal it was
+   replacing stays (or one cut to nothing, read from the staging record), the
+   run ends blocked with the install's reason, and until the backoff is over
+   later runs neither reinstall in place nor start anything. Running `install` again, or a command
    that runs, clears it.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new
