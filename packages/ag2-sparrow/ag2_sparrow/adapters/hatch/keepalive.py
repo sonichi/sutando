@@ -245,13 +245,10 @@ resolve() {{
 if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
   not_enabled
 fi
+# Uninstall's guard on a start is the switch lock, so without flock nothing is started.
 if ! command -v flock >/dev/null 2>&1; then
-  # A command that runs is started without the locks; a repair is not attempted without them.
-  if [ -f "$STATE" ] || ! runs "$CMD"; then
-    say "outcome=blocked reason=flock-missing needs=flock"
-    exit 1
-  fi
-  exec {keepawake}
+  say "outcome=blocked reason=flock-missing needs=flock"
+  exit 1
 fi
 # One run at a time; the kernel drops the lock when this process ends, however it ends.
 exec 9>"$LOCK"

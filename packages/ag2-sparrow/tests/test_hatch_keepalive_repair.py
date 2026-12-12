@@ -53,7 +53,7 @@ case "$*" in
 esac
 exit 0
 """
-LISTENER = '#!/bin/sh\n[ "$1" = --help ] && exit 0\nsleep "${RUN_SLEEP:-0}"\nprintf "%s\\n" "$*" >>"$RAN"\n'
+LISTENER = '#!/bin/sh\n[ "$1" = --help ] && sleep "${PROBE_SLEEP:-0}" && exit 0\nsleep "${RUN_SLEEP:-0}"\nprintf "%s\\n" "$*" >>"$RAN"\n'
 # flock(1) for a host that has none: the same flock(2) on the caller's descriptor.
 FLOCK = """#!%s
 import fcntl, sys, time
@@ -414,23 +414,31 @@ class Run(Host):
         os.symlink(self.root / "stubs" / "timeout", empty / "timeout")
         return str(empty)
 
-    def test_without_flock_a_repair_is_not_attempted_and_the_line_names_flock(self):
+    def test_without_flock_nothing_is_started_or_repaired_and_the_line_names_flock(self):
+        # Uninstall's guard on a start is the lock, so a host without flock gets no unguarded start.
         script = self.render()
-        r = self.go(script, PATH=self.no_flock_path())
-        self.assertEqual(r.returncode, 1)
-        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=flock-missing needs=flock\n$")
-        self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
+        for healthy in (False, True):
+            if healthy:
+                self.put_listener()
+            r = self.go(script, PATH=self.no_flock_path())
+            self.assertEqual(r.returncode, 1)
+            self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=flock-missing needs=flock\n$")
+            self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
 
-    def test_without_flock_a_command_that_runs_is_still_started(self):
+    def test_an_uninstall_that_completes_while_a_healthy_run_probes_the_command_stops_its_start(self):
         self.put_listener()
         script = self.render()
-        r = self.go(script, PATH=self.no_flock_path())
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-        self.assertEqual((self.read("calls"), self.read("ran")), ("", "keepalive keepawake\n"))
-        # Uninstalled, it is not started, with or without the locks.
-        (self.config_dir / "keepawake.enabled").unlink()
-        r = self.go(script, PATH=self.no_flock_path())
-        self.assertEqual((r.stdout, self.read("ran")), (NOT_ENABLED, "keepalive keepawake\n"))
+        run = subprocess.Popen([str(script)], env={**self.env, "PROBE_SLEEP": "2"},
+                               stdout=subprocess.PIPE, text=True)
+        deadline = time.time() + 10
+        while not self.held("keepawake.lock") and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(self.held("keepawake.switch"))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            keepalive.disable_repair()
+        self.assertIsNone(run.poll())
+        out, _ = run.communicate(timeout=30)
+        self.assertEqual((run.returncode, out, self.read("ran")), (0, NOT_ENABLED, ""))
 
     def test_a_new_environment_whose_command_does_not_run_never_replaces_the_old_one(self):
         r = self.go(self.old_venv(), PIP_BAD="1")

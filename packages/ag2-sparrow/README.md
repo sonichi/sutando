@@ -717,9 +717,11 @@ Each run of the script, in order:
    `~/.config/ag2-sparrow-hatch/keepawake.lock` and keeps it for the life of
    the process; the kernel releases it when the process ends, however it ends,
    so there is no stale lock to recover. A second run exits 0 and prints
-   nothing. Without `flock` on the host a command that runs is still started,
-   with neither lock; a repair is not attempted, and the run prints `repair
-   outcome=blocked reason=flock-missing needs=flock`.
+   nothing. Without `flock` on the host the script starts and repairs nothing
+   and prints `repair outcome=blocked reason=flock-missing needs=flock`: a
+   start is guarded against a concurrent uninstall by the second lock below,
+   so it is not made without one. A host without `flock` cannot run the
+   listener through this script.
 3. **Does the command run?** `<command> --help`. When it does, keepawake runs
    under `timeout 120`, as before.
 4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
