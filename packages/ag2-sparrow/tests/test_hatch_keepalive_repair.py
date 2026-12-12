@@ -95,7 +95,7 @@ except subprocess.TimeoutExpired:
         child.kill()
     sys.exit(124)
 """ % sys.executable
-# `mv` that on its n-th call kills the script calling it, fails, or empties what it moves.
+# `mv` that on its n-th call kills the script calling it, fails, empties or garbles what it moves.
 KILLING_MV = """#!/bin/sh
 n=$(($(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1))
 echo "$n" >"$MV_COUNT"
@@ -105,6 +105,7 @@ if [ "$n" = "${KILL_AT_MV:-0}" ]; then
 fi
 [ "$n" = "${FAIL_AT_MV:-0}" ] && exit 1
 [ "$n" = "${TRUNCATE_AT_MV:-0}" ] && : >"$1"
+[ "$n" = "${GARBLE_AT_MV:-0}" ] && printf '%s\\n' "$GARBLE" >"$1"
 exec /bin/mv "$@"
 """
 NOT_ENABLED = "keepawake: this install is not enabled; nothing was done\n"
@@ -652,6 +653,17 @@ class Run(Host):
                         (path / "file").write_text("")
                     target = (self.root if where == "venv.switching" else self.config_dir) / where
                     target.write_text(f"{self.root}/{record}\n")
+                    if where == "venv.switching":
+                        # No staging record to read it from: nothing starts and the journal stays.
+                        for _ in range(3):
+                            r = self.go(script)
+                            self.assertEqual(r.returncode, 1)
+                            self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=journal-unrecognized see=\S+\n$")
+                        self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
+                        self.assertEqual(self.journal(), f"{self.root}/{record}\n")
+                        self.assertTrue(all((path / "file").exists() for path in mine))
+                        target.unlink()
+                        self.expire_backoff()
                     r = self.go(script)
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertIn("repair outcome=reinstalled", r.stdout)
@@ -803,20 +815,21 @@ class Run(Host):
 
     def test_a_discard_that_cannot_be_journaled_keeps_the_old_journal_and_starts_nothing(self):
         # Renames here: 1 the new one in, 2 the staging record, 3 the journal's discard, 4 the marker.
-        for how in ("FAIL_AT_MV", "TRUNCATE_AT_MV"):
-            with self.subTest(how=how):
+        garbled = ("disc", "\x01\x7fzz", "venv.new.1/../kept")
+        for how, kept in [("FAIL_AT_MV", None), ("TRUNCATE_AT_MV", "")] + [("GARBLE_AT_MV", g) for g in garbled]:
+            with self.subTest(how=how, kept=kept):
                 script = self.fresh()
                 shutil.rmtree(self.venv)
                 new = self.root / "venv.new.1"
                 executable(new / "bin" / "ag2-sparrow-hatch", LISTENER)
                 shutil.copy(self.python, new / "bin" / "python")
                 (self.root / "venv.switching").write_text(f"{new}\n")
-                fault = {"PIP_FAILS": "1", how: "3"}
+                fault = {"PIP_FAILS": "1", how: "3", "GARBLE": kept or ""}
                 r = self.go(script, **fault)
                 self.assertEqual(r.returncode, 1)
                 self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=in-place-install-failed see=\S+\n$")
                 # The failed environment is in the final path; what the journal held still names it.
-                kept = f"{new}\n" if how == "FAIL_AT_MV" else ""
+                kept = f"{new}\n" if kept is None else kept + "\n" if kept else ""
                 self.assertEqual((self.left(), self.journal()), (["venv", "venv.switching"], kept))
                 pip = len(self.pip_calls())
                 for _ in range(2):

@@ -239,16 +239,19 @@ suffix_of() {{
   case "$digits" in ''|*[!0-9]*) return ;; esac
   printf '%s\\n' "$digits"
 }}
-# Finishes or undoes a switch from any point. 0: the command runs and the backup and journal
-# are gone; 1: a step failed; 2: nothing runs, and what is left is kept; 3: see $why; 4: no marker; 5: backoff.
+# Finishes or undoes a switch from any point. 0: runs, backup and journal gone; 1: a step failed;
+# 2: nothing runs, the rest kept; 3: see $why; 4: no marker; 5: backoff; 6: unreadable journal, kept.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
   if [ "$new" = discard ]; then
     discard
     return $?
   fi
-  # A journal cut to nothing by a power loss: the staging record names the same environment.
-  if [ -f "$STATE" ] && ! [ -s "$STATE" ]; then new=$(cat "$STAGING" 2>/dev/null); fi
+  # A journal cut or torn to anything else is read from the staging record; with none, nothing runs.
+  if [ "$new" != restored ] && [ -z "$(suffix_of "$new")" ]; then
+    new=$(cat "$STAGING" 2>/dev/null)
+    [ -n "$(suffix_of "$new")" ] || return 6
+  fi
   suffix=$(suffix_of "$new")
   if [ -n "$suffix" ]; then old="$VENV.old.$suffix"; else new= old=; fi
   if ! runs "$CMD"; then
@@ -316,6 +319,7 @@ resolved() {{
     2) return 2 ;;
     3) NEW=; say "outcome=blocked reason=$why see=$OUT"; exit 1 ;;
     4) NEW=; say "outcome=blocked reason=backoff-marker-not-written see=$OUT"; exit 1 ;;
+    6) NEW=; fail journal-unrecognized ;;
     5) NEW=; say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"; exit 1 ;;
     *) fail switch-not-finished ;;
   esac

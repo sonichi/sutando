@@ -803,8 +803,10 @@ touched, with or without a journal. A recorded path counts only as
 one, is ignored and nothing is removed. If a directory of yours has the very
 name this switch's backup would take while a switch is pending, the script
 drops that switch (its own new environment and the journal), leaves yours, and
-builds again under another name. A journal emptied by a power loss is read
-from the staging record instead. The journal, the staging record and the
+builds again under another name. A journal emptied by a power loss, or holding
+anything other than `discard`, `restored` or a `<venv>.new.<digits>` path, is
+read from the staging record instead; with no such record the run stops with
+`reason=journal-unrecognized`, starts nothing and keeps the journal. The journal, the staging record and the
 backoff marker are each written by temporary file, rename and read-back. A run that finds the journal first finishes or undoes the switch by
 the same rules before it checks anything else. A rename that fails ends the
 run with `repair outcome=blocked reason=switch-not-finished`. When neither
