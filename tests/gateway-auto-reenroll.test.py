@@ -651,7 +651,7 @@ class _RecoverLoop(unittest.TestCase):
         names = ("TOKEN_FILE", "TOKEN", "AUTH_RECHECK_INTERVAL", "REENROLL_ENABLED",
                  "_reload_rotated_token", "_heartbeat_singleton", "_auth_probe",
                  "_emit_gateway_status", "_log", "REENROLL_PROBE_EVERY",
-                 "URL") + tuple(saved_extra)
+                 "URL", "_credential_verdict") + tuple(saved_extra)
         saved = {n: getattr(gw, n) for n in names}
         env = {k: gw.os.environ.get(k)
                for k in ("AGENT_MXID", "AGENT_ID", "AG2_DEVICE_ENV",
@@ -666,6 +666,8 @@ class _RecoverLoop(unittest.TestCase):
         gw.REENROLL_PROBE_EVERY = 1
         gw._reload_rotated_token = lambda: False
         gw._emit_gateway_status = lambda *a, **k: None
+        # The server says no record holds this key: the one verdict a relink claim may follow.
+        gw._credential_verdict = lambda: None
         return saved, env
 
     def _restore(self, saved, env):
@@ -895,7 +897,7 @@ class _Refused(unittest.TestCase):
         saved = {n: getattr(gw, n) for n in
                  ("TOKEN_FILE", "AUTH_RECHECK_INTERVAL", "REENROLL_PROBE_EVERY",
                   "_reload_rotated_token", "_heartbeat_singleton", "_auth_probe",
-                  "_reenroll_claim", "_emit_gateway_status")}
+                  "_reenroll_claim", "_emit_gateway_status", "_credential_verdict")}
 
         def refuse_once():
             if not gw._reenroll_state.get("refused"):
@@ -915,6 +917,7 @@ class _Refused(unittest.TestCase):
             gw._heartbeat_singleton = beat
             gw._auth_probe = lambda: beats["n"] >= 2
             gw._reenroll_claim = refuse_once
+            gw._credential_verdict = lambda: None
             gw._emit_gateway_status = lambda c, **k: errors.append(k.get("error"))
             self.assertTrue(gw._recover_auth(401))
         finally:
@@ -959,6 +962,7 @@ class _Deleted(unittest.TestCase):
         self.checks = []
         gw._bearer_check = lambda: self.checks.append("refused") or "refused"   # the deleted bearer, refused
         self.claims = []
+        self.mints = []
         _reset()
 
     def tearDown(self):
@@ -970,14 +974,29 @@ class _Deleted(unittest.TestCase):
             gw.os.environ["AGENT_MXID"] = self._env
         _reset()
 
-    def _answer(self, status, body):
+    def _answer(self, status, body, checks=()):
+        """The claim is answered `status`/`body`. The key check first gets each of `checks` (HTTP
+        statuses), then the server's answer for a key no record holds."""
+        early = list(checks)
+
         def opener(req, timeout=0):
+            if req.full_url.endswith(gw.AGENT_ACCESS_MINT_PATH):
+                self.mints.append(req.full_url)
+                if early:
+                    raise urllib.error.HTTPError(req.full_url, early.pop(0), "x", {}, io.BytesIO(b""))
+                raise urllib.error.HTTPError(req.full_url, 401, "x", {}, io.BytesIO(
+                    b'{"code":"AGENT_CREDENTIAL_UNKNOWN","credential_record":"absent"}'))
             if req.full_url.endswith("/connect/reenroll"):
                 self.claims.append(req.full_url)
             raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(body))
         real = gw.urllib.request.urlopen
         gw.urllib.request.urlopen = opener
         self.addCleanup(setattr, gw.urllib.request, "urlopen", real)
+
+    def _key_unknown(self):
+        """The key check is answered without a request: no record holds this key."""
+        self.addCleanup(setattr, gw, "_credential_verdict", gw._credential_verdict)
+        gw._credential_verdict = lambda: None
 
     def _status(self):
         return json.loads(gw.GATEWAY_STATUS_FILE.read_text())
@@ -1017,6 +1036,24 @@ class _Deleted(unittest.TestCase):
         self.assertEqual(gw.TOKEN, "12" * 24)
         self.assertNotIn("deleted", gw._reenroll_state)
         self.assertIsNone(gw.os.environ.get("AGENT_MXID"), "the deleted id no longer names this process")
+
+    def test_deletion_is_learned_only_after_the_key_check_settles(self):
+        self._answer(410, b'{"error":"agent_deleted"}', checks=(502, 503))
+        gw._auth_probe = lambda: False
+        seen = []
+
+        def beat():
+            seen.append((len(self.mints), len(self.claims), dict(gw._reenroll_state.get("deleted") or {})))
+            return len(seen) < 4
+        gw._heartbeat_singleton = beat
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        # Two unanswered checks claim nothing; the third names the key unknown and the claim hears 410.
+        self.assertEqual([(m, c) for m, c, _ in seen[:2]], [(1, 0), (2, 0)])
+        self.assertEqual(len(self.mints), 3)
+        self.assertEqual(len(self.claims), 1, "a deleted agent is claimed once, never again")
+        self.assertEqual(seen[2][2].get("agent_id"), "@gone.agent:ag2.space")
+        self.assertEqual(self._status()["binding"], "deleted")
 
     def test_other_refusals_keep_the_binding(self):
         for status, body in ((410, b'{"error":"gone"}'), (403, b'{"error":"reenroll_blocked"}'),
@@ -1104,6 +1141,7 @@ class _Deleted(unittest.TestCase):
         saved = gw._reenroll_claim
         gw._reenroll_claim = claim
         self.addCleanup(setattr, gw, "_reenroll_claim", saved)
+        self._key_unknown()
         gw._auth_probe = lambda: False
         beats = {"n": 0}
 
@@ -1367,6 +1405,7 @@ class _Deleted(unittest.TestCase):
         saved = gw._req
         gw._req = req
         self.addCleanup(setattr, gw, "_req", saved)
+        self._key_unknown()
         beats = {"n": 0}
 
         def beat():   # bounded: a regression that retires exits instead of hanging
@@ -1411,6 +1450,24 @@ class _Deleted(unittest.TestCase):
         self.addCleanup(gw._AUTH_HEADERS.__setitem__, "Authorization", f"Bearer {self._saved['TOKEN']}")
         self.assertEqual(gw._bearer_check(), "accepted")
         self.assertEqual(sent, [f"Bearer {self.SECRET}"])
+
+# The mint's two refusals for a bearer it does not serve, as it sends them (the backend's
+# test_mcp_agent_access.py pins the same status, code and keys on its side).
+MINT_CHECK_UNAVAILABLE_BODY = json.dumps({
+    "code": "AGENT_CREDENTIAL_CHECK_UNAVAILABLE", "recoverable": True, "suggested_action": "retry later",
+    "message": "agent runtime credential was refused; the reason is unavailable",
+    "correlation_id": "0" * 32}).encode()
+_UNKNOWN = {"code": "AGENT_CREDENTIAL_UNKNOWN", "recoverable": False,
+            "suggested_action": "refresh the agent runtime credential",
+            "message": "agent runtime credential is invalid or inactive", "correlation_id": "0" * 32}
+# Confirmed absence: the registry looked and holds no record of the bearer.
+MINT_ABSENT_BODY = json.dumps({**_UNKNOWN, "credential_record": "absent"}).encode()
+# The same code with no proof: an older mint, a lost or malformed header, an unclassified refusal.
+MINT_LEGACY_UNKNOWN_BODY = json.dumps(_UNKNOWN).encode()
+MINT_DELETED_BODY = json.dumps({
+    "code": "AGENT_CREDENTIAL_DELETED", "recoverable": False, "suggested_action": "set up a new agent",
+    "message": "agent runtime credential belonged to a deleted agent", "correlation_id": "0" * 32}).encode()
+
 
 class _ReplacedKey(unittest.TestCase):
     """A 401 for a key the server replaced (a newer one issued, or the sign-in that issued it
@@ -1480,6 +1537,10 @@ class _ReplacedKey(unittest.TestCase):
     def _refused(self, code):
         return urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(json.dumps({"code": code}).encode()))
 
+    def _absent(self):
+        """The mint's confirmed absence: the one answer a relink claim may follow."""
+        return urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(MINT_ABSENT_BODY))
+
     def _claims(self):
         return [u for u in self.calls if u.endswith("/connect/reenroll")]
 
@@ -1507,21 +1568,192 @@ class _ReplacedKey(unittest.TestCase):
         self._assert_no_relink("revoked")
 
     def test_an_unknown_key_still_claims_a_relink(self):
-        self._serve(self._refused("AGENT_CREDENTIAL_UNKNOWN"))
+        self._serve(self._absent())
         self.assertTrue(gw._recover_auth(401))
         self.assertEqual(len(self._claims()), 1)
         self.assertEqual(gw._reenroll_state.get("credential"), None)
 
-    def test_an_unreachable_mint_still_claims_a_relink(self):
-        for mint in (OSError("down"), urllib.error.HTTPError("u", 502, "x", {}, io.BytesIO(b"")),
-                     urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(
-                         b'{"code":"AGENT_CREDENTIAL_STALE"}'))):
-            self.calls.clear()
-            _reset()
-            self.setUp()
-            self._serve(mint)
-            self.assertTrue(gw._recover_auth(401))
-            self.assertEqual(len(self._claims()), 1, mint)
+    def _http(self, status, body=b""):
+        return lambda: urllib.error.HTTPError("u", status, "x", {}, io.BytesIO(body))
+
+    def test_an_inconclusive_key_check_retries_and_never_claims(self):
+        """Only the server naming the key unknown may start a relink: no answer, a 5xx, an edge's
+        answer, an unreadable 401 and a key the server still holds are each asked again."""
+        cases = (
+            (lambda: OSError("down"), "mint_unreachable"),
+            (lambda: TimeoutError("timed out"), "mint_unreachable"),
+            (self._http(502), "mint_unavailable"),
+            (self._http(503), "mint_unavailable"),
+            (self._http(403, b'{"code":"AGENT_CREDENTIAL_STALE"}'), "mint_unrecognized"),
+            (self._http(404), "mint_unrecognized"),
+            (self._http(401, b"not json"), "mint_unrecognized"),
+            (self._http(401, b"[]"), "mint_unrecognized"),
+            (self._http(401, b'{"code": 7}'), "mint_unrecognized"),
+            (self._http(401, b'{"code":"SOMETHING_NEW"}'), "mint_unrecognized"),
+            (self._http(401, b'{"code":"AGENT_CREDENTIAL_INELIGIBLE"}'), "key_current"),
+            (self._http(503, MINT_CHECK_UNAVAILABLE_BODY), "mint_check_unavailable"),
+            (self._http(401, MINT_CHECK_UNAVAILABLE_BODY), "mint_check_unavailable"),
+            (self._http(401, MINT_LEGACY_UNKNOWN_BODY), "mint_absence_unproven"),
+            (self._http(401, b'{"code":"AGENT_CREDENTIAL_UNKNOWN"}'), "mint_absence_unproven"),
+            (self._http(401, b'{"code":"AGENT_CREDENTIAL_UNKNOWN","credential_record":"present"}'),
+             "mint_absence_unproven"),
+            (self._http(401, b'{"code":"AGENT_CREDENTIAL_UNKNOWN","credential_record":true}'),
+             "mint_absence_unproven"),
+            (self._http(403, MINT_ABSENT_BODY), "mint_unrecognized"),
+            (self._http(401, b'{"code":"AGENT_CREDENTIAL_REVOKED_V2","credential_record":"absent"}'),
+             "mint_unrecognized"),
+            (lambda: {"access_token": "t", "expires_in": 60}, "key_current"),
+        )
+        for mint, category in cases:
+            with self.subTest(category=category, mint=mint()):
+                self.calls.clear()
+                _reset()
+                self.setUp()
+                reasons = []
+                rotations = iter([False, False, False, True])
+
+                def reload():
+                    reasons.append((gw._reenroll_state.get("check") or {}).get("reason"))
+                    return next(rotations)
+                gw._reload_rotated_token = reload
+                self._serve(mint)
+                self.assertTrue(gw._recover_auth(401))
+                self.assertEqual(self._claims(), [], "an unanswered key check started a relink claim")
+                self.assertEqual(len(self._mints()), 3, "the key check was not asked again each cycle")
+                self.assertEqual(reasons, [None, category, category, category])
+                self.assertNotIn("check", gw._reenroll_state, "the episode's end keeps no check")
+                self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+                named = [m for m in self.logs if f"inconclusive ({category})" in m]
+                self.assertEqual(len(named), 1, self.logs)
+                self.assertIn("before any relink claim", named[0])
+
+    def test_a_mint_whose_reason_lookup_failed_is_retried_and_never_claimed(self):
+        """The mint-to-listener boundary, on the bodies the mint sends: a refusal whose reason
+        lookup failed (503 AGENT_CREDENTIAL_CHECK_UNAVAILABLE) is not a missing registration."""
+        gw._reload_rotated_token = lambda: False
+        beats = []
+
+        def beat():
+            beats.append((len(self._mints()), len(self._claims())))
+            return len(beats) < 5
+        gw._heartbeat_singleton = beat
+        self._serve(self._http(503, MINT_CHECK_UNAVAILABLE_BODY))
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        self.assertEqual(beats, [(n, 0) for n in range(1, 6)], "it asks again each cycle and claims nothing")
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(gw._reenroll_state["check"]["reason"], "mint_check_unavailable")
+        self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+        self.assertEqual(len([m for m in self.logs if "inconclusive (mint_check_unavailable)" in m]), 1)
+
+    def test_a_mint_that_looked_and_found_no_record_is_claimed_once(self):
+        """The other side of the same boundary: the lookup answered, so 401
+        AGENT_CREDENTIAL_UNKNOWN with "credential_record": "absent" is the registry's word, and
+        the relink claim follows, once."""
+        answers = iter([self._http(503, MINT_CHECK_UNAVAILABLE_BODY)(),
+                        self._http(503, MINT_CHECK_UNAVAILABLE_BODY)(),
+                        self._http(401, MINT_ABSENT_BODY)()])
+        gw._reload_rotated_token = lambda: False
+        gw._auth_probe = lambda: bool(gw._reenroll_state["code"])   # accepted once the relink is parked
+        seen = []
+
+        def beat():
+            seen.append((len(self._mints()), len(self._claims())))
+            return True
+        gw._heartbeat_singleton = beat
+        self._serve(answers.__next__)
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(seen[:2], [(1, 0), (2, 0)], "no claim while the mint could not look")
+        self.assertEqual(len(self._mints()), 3)
+        self.assertEqual(len(self._claims()), 1, "the authoritative answer is claimed exactly once")
+        self.assertTrue([m for m in self.logs if "RELINK PENDING" in m], self.logs)
+        self.assertNotIn("check", gw._reenroll_state)
+
+    def test_an_older_mint_without_the_proof_is_never_claimed(self):
+        """Compatibility: a mint that answers plain AGENT_CREDENTIAL_UNKNOWN (no proof key) gives
+        this listener nothing to claim on, however long it is asked."""
+        gw._reload_rotated_token = lambda: False
+        beats = []
+
+        def beat():
+            beats.append((len(self._mints()), len(self._claims())))
+            return len(beats) < 8
+        gw._heartbeat_singleton = beat
+        self._serve(self._http(401, MINT_LEGACY_UNKNOWN_BODY))
+        with self.assertRaises(SystemExit):
+            gw._recover_auth(401)
+        self.assertEqual(beats, [(n, 0) for n in range(1, 9)])
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(gw._reenroll_state["check"]["reason"], "mint_absence_unproven")
+        self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+
+    def test_a_deleted_agents_key_reaches_the_deletion_terminal_without_a_claim(self):
+        """The mint says the bearer's agent was deleted (AGENT_CREDENTIAL_DELETED): the listener
+        takes the same terminal a claim's 410 agent_deleted reaches, and claims nothing."""
+        gw._reload_rotated_token = lambda: False
+        self.addCleanup(setattr, gw, "_bearer_check", gw._bearer_check)
+        gw._bearer_check = lambda: "unknown"     # the relay says nothing new about the bearer
+        beats = []
+
+        def beat():
+            beats.append(json.loads(gw.GATEWAY_STATUS_FILE.read_text()))
+            return len(beats) < 3
+        gw._heartbeat_singleton = beat
+        self._serve(self._http(401, MINT_DELETED_BODY))
+        with self.assertRaises(SystemExit) as stop:
+            gw._recover_auth(401)
+        self.assertIn("deletion", str(stop.exception))
+        self.assertEqual(self._claims(), [], "a deleted agent's key started a relink claim")
+        self.assertEqual(len(self._mints()), 1, "the answer is final: it is not asked again")
+        self.assertEqual(beats[0]["binding"], "deleted")
+        self.assertEqual({k: beats[0]["reenroll"][k] for k in ("pending", "deleted", "agent_id")},
+                         {"pending": False, "deleted": True, "agent_id": "@probe.agent:ag2.space"})
+        self.assertTrue([m for m in self.logs if "AGENT DELETED" in m], self.logs)
+        self.assertFalse([m for m in self.logs if "registration was" in m], self.logs)
+
+    def test_an_inconclusive_check_names_only_its_category(self):
+        self._serve(self._http(502, b'{"detail":"upstream said ' + gw.TOKEN.encode() + b'"}'))
+        self.assertTrue(gw._recover_auth(401))
+        said = " ".join(self.logs) + gw.GATEWAY_STATUS_FILE.read_text()
+        self.assertNotIn(gw.TOKEN, said)
+        self.assertNotIn("upstream said", said)
+        self.assertNotIn("@probe.agent", said)
+        self.assertIn("checking the key with the server", gw.GATEWAY_STATUS_FILE.read_text())
+
+    def test_an_inconclusive_check_then_unknown_claims_once(self):
+        answers = iter([OSError("down"), urllib.error.HTTPError("u", 503, "x", {}, io.BytesIO(b"")),
+                        self._absent()])
+        self._serve(answers.__next__)
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._mints()), 3)
+        self.assertEqual(len(self._claims()), 1)
+        self.assertTrue([m for m in self.logs if "RELINK PENDING" in m], self.logs)
+
+    def test_an_inconclusive_check_then_a_retired_key_asks_for_a_new_sign_in(self):
+        answers = iter([OSError("down"), self._refused("AGENT_CREDENTIAL_REVOKED")])
+        gw._reload_rotated_token = iter([False, False, False, True]).__next__
+        self._serve(answers.__next__)
+        self.assertTrue(gw._recover_auth(403))
+        self.assertEqual(self._claims(), [])
+        self.assertTrue([m for m in self.logs if "the server revoked this agent's key" in m], self.logs)
+
+    def test_an_inconclusive_check_resumes_when_the_gateway_accepts_the_key(self):
+        gw._reload_rotated_token = lambda: False
+        gw._auth_probe = lambda: True
+        self._serve(lambda: OSError("down"))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._mints()), 1)
+        self.assertTrue([m for m in self.logs if "accepted again" in m], self.logs)
+        self.assertNotIn("recovered_at", gw._reenroll_state, "nothing was relinked")
+
+    def test_with_relink_off_an_inconclusive_check_keeps_the_fatal_exit(self):
+        gw.TOKEN_FILE = ""
+        gw.REENROLL_ENABLED = False
+        self._serve(lambda: OSError("down"))
+        self.assertFalse(gw._recover_auth(401))
+        self.assertEqual(self._claims(), [])
+        self.assertEqual(len(self._mints()), 1)
 
     def test_a_new_episode_asks_the_server_again(self):
         gw._reload_rotated_token = iter([False, True, False, True]).__next__
@@ -1579,7 +1811,7 @@ class _ReplacedKey(unittest.TestCase):
 
     def test_a_rate_limited_check_then_unknown_claims_once(self):
         answers = iter([urllib.error.HTTPError("u", 429, "x", {}, io.BytesIO(b"")),
-                        self._refused("AGENT_CREDENTIAL_UNKNOWN")])
+                        self._absent()])
         self._serve(answers.__next__)
         self.assertTrue(gw._recover_auth(401))
         self.assertEqual(len(self._mints()), 2)
@@ -1592,15 +1824,6 @@ class _ReplacedKey(unittest.TestCase):
         self._serve(refused)
         self.assertEqual(gw._credential_verdict(), "replaced")
         self.assertEqual(closed, [1])
-
-    def test_an_unreadable_401_still_claims_a_relink(self):
-        for body in (b"not json", b"[]", b'{"code": 7}'):
-            self.calls.clear()
-            _reset()
-            self.setUp()
-            self._serve(urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(body)))
-            self.assertTrue(gw._recover_auth(401))
-            self.assertEqual(len(self._claims()), 1, body)
 
     def test_a_key_accepted_again_resumes_without_a_new_one(self):
         gw._reload_rotated_token = lambda: False

@@ -2956,6 +2956,7 @@ def _reenroll_clear(recovered: bool = False) -> None:
     _reenroll_state.pop("refused", None)
     _reenroll_state.pop("deleted", None)
     _reenroll_state.pop("credential", None)
+    _reenroll_state.pop("check", None)
     if not was_pending:
         # No claim was granted this episode — preserve its cadence, or a
         # probe-only resume lets every future episode re-claim immediately.
@@ -3739,24 +3740,33 @@ def _recover_auth(code: int) -> bool:
     _reenroll_state.pop("recovered_at", None)
     _reenroll_state.pop("refused", None)
     _reenroll_state.pop("credential", None)
+    _reenroll_state.pop("check", None)
     if _reload_rotated_token():
         _log("auth rejected but token file already rotated — resuming with new token")
         _reenroll_clear()
         return True
     credential = _credential_verdict()
-    cycle = 0
-    while credential == _NO_VERDICT_YET:
-        # A 429 on the mint is no answer: a relink claim now could be wrong, so ask again later.
-        if cycle == 0:
-            _log(f"gateway auth rejected (HTTP {code}) — the key check is rate-limited; asking the "
+    cycle, named = 0, None
+    while _check_inconclusive(credential):
+        # No answer about this key: a relink claim now could be wrong, so ask again later.
+        if credential != named:
+            named = credential
+            why = "rate-limited" if credential == _NO_VERDICT_YET else f"inconclusive ({credential})"
+            _log(f"gateway auth rejected (HTTP {code}) — the key check is {why}; asking the "
                  f"server again in {AUTH_RECHECK_INTERVAL}s before any relink claim")
+        _reenroll_state["check"] = {"reason": credential, "at": int(time.time())}
         _emit_gateway_status(False, error=f"auth rejected HTTP {code} — checking the key with the server")
         cycle += 1
         if _recheck_refused_key(cycle, "checking the key"):
             return True
         credential = _credential_verdict()
-    if credential:
+    _reenroll_state.pop("check", None)
+    if credential in _RETIRED_CREDENTIAL.values():
         return _wait_for_new_credential(code, credential)
+    if credential == _KEY_DELETED:
+        # The mint's word about this bearer: the same terminal a claim's 410 reaches, with no claim.
+        _reenroll_state["deleted"] = {"at": int(time.time()), "agent_id": _reenroll_identity()}
+        return _wait_after_deletion(code)
     _reenroll_claim()
     if _reenroll_state.get("deleted"):
         return _wait_after_deletion(code)
@@ -3852,32 +3862,77 @@ def _forget_deleted_identity(agent_id: str) -> None:
 # another key, so a fresh sign-in is the remedy; a relink is only for a record that is gone.
 _RETIRED_CREDENTIAL = {"AGENT_CREDENTIAL_STALE": "replaced", "AGENT_CREDENTIAL_REVOKED": "revoked"}
 _NO_VERDICT_YET = "rate-limited"
+# Absence is proven by this code AND this body key. The code alone proves nothing (a lost
+# header, an older mint), so it never starts a claim.
+_UNKNOWN_CREDENTIAL = "AGENT_CREDENTIAL_UNKNOWN"
+_ABSENCE_PROOF = ("credential_record", "absent")
+
+# The mint's 401 code for a retired bearer whose agent was deleted: final, and never a claim.
+_DELETED_CREDENTIAL = "AGENT_CREDENTIAL_DELETED"
+_KEY_DELETED = "deleted"
+
+# Key checks that settle nothing, by category. Each is asked again; none starts a relink claim.
+_MINT_UNREACHABLE = "mint_unreachable"
+_MINT_UNAVAILABLE = "mint_unavailable"
+_MINT_UNRECOGNIZED = "mint_unrecognized"
+_MINT_CHECK_UNAVAILABLE = "mint_check_unavailable"
+_MINT_ABSENCE_UNPROVEN = "mint_absence_unproven"
+_KEY_CURRENT = "key_current"
+_INCONCLUSIVE_CHECKS = frozenset({_NO_VERDICT_YET, _MINT_UNREACHABLE, _MINT_UNAVAILABLE,
+                                  _MINT_UNRECOGNIZED, _MINT_CHECK_UNAVAILABLE,
+                                  _MINT_ABSENCE_UNPROVEN, _KEY_CURRENT})
+_KEY_CURRENT_CODE = "AGENT_CREDENTIAL_INELIGIBLE"
+
+# The mint's code for a refusal whose reason lookup failed, read at any status: never "unknown".
+_CHECK_UNAVAILABLE_CODE = "AGENT_CREDENTIAL_CHECK_UNAVAILABLE"
+
 # Where a new relay token comes from, named the way the owner finds it.
 _NEW_KEY_SOURCE = "issue a new relay token from the agent's Access token card (or relay.token.issue)"
 
 
+def _check_inconclusive(credential: "str | None") -> bool:
+    """True when this key check must be asked again before anything else: always on a 429, and
+    for every other inconclusive category wherever a relink claim could otherwise follow it."""
+    if credential == _NO_VERDICT_YET:
+        return True
+    return credential in _INCONCLUSIVE_CHECKS and bool(REENROLL_ENABLED and TOKEN)
+
+
 def _credential_verdict() -> "str | None":
     """Why the server refuses this bearer, asked of the MCP access-token mint: "replaced" or
-    "revoked" when the registry retired it, _NO_VERDICT_YET on a 429, None when it cannot say (a
-    bearer it never knew, any other answer, or no answer)."""
+    "revoked" when the registry retired it; _KEY_DELETED when its agent was deleted; None only
+    on the mint's explicit proof that no record holds it (_ABSENCE_PROOF: a relink claim may
+    follow); otherwise one of _INCONCLUSIVE_CHECKS, a category and nothing else."""
     try:
         _req("POST", AGENT_ACCESS_MINT_PATH, None, timeout=10, origin=True)
-        return None
+        return _KEY_CURRENT
     except urllib.error.HTTPError as e:
         try:
             if e.code == 429:
                 return _NO_VERDICT_YET
-            if e.code != 401:
-                return None
             try:
-                code = json.loads(_http_error_body(e) or "{}").get("code")
+                body = json.loads(_http_error_body(e) or "{}")
+                code = body.get("code")
             except (ValueError, AttributeError):
-                return None
-            return _RETIRED_CREDENTIAL.get(code) if isinstance(code, str) else None
+                body, code = {}, None
+            if code == _CHECK_UNAVAILABLE_CODE:
+                return _MINT_CHECK_UNAVAILABLE
+            if e.code >= 500:
+                return _MINT_UNAVAILABLE
+            if e.code != 401 or not isinstance(code, str):
+                return _MINT_UNRECOGNIZED
+            if code == _UNKNOWN_CREDENTIAL:
+                return None if body.get(_ABSENCE_PROOF[0]) == _ABSENCE_PROOF[1] \
+                    else _MINT_ABSENCE_UNPROVEN
+            if code == _DELETED_CREDENTIAL:
+                return _KEY_DELETED
+            if code == _KEY_CURRENT_CODE:
+                return _KEY_CURRENT
+            return _RETIRED_CREDENTIAL.get(code, _MINT_UNRECOGNIZED)
         finally:
             e.close()
-    except Exception:  # noqa: BLE001 - no answer is no verdict
-        return None
+    except Exception:  # noqa: BLE001 - no answer settles nothing
+        return _MINT_UNREACHABLE
 
 
 def _wait_for_new_credential(code: int, credential: str) -> bool:
