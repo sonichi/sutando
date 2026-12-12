@@ -239,6 +239,11 @@ suffix_of() {{
   case "$digits" in ''|*[!0-9]*) return ;; esac
   printf '%s\\n' "$digits"
 }}
+# 0 when only recover may act: a recovery record, or a journal and a staging record no run can read.
+stuck() {{
+  case $(cat "$STATE" 2>/dev/null) in "recovering "*) return 0 ;; discard|restored) return 1 ;; esac
+  [ -z "$(suffix_of "$(cat "$STATE" 2>/dev/null)")" ] && [ -z "$(suffix_of "$(cat "$STAGING" 2>/dev/null)")" ]
+}}
 # Finishes or undoes a switch from any point. 0: runs, backup and journal gone; 1: a step failed;
 # 2: nothing runs, the rest kept; 3: see $why; 4: no marker; 5: backoff; 6: unreadable journal, kept.
 resolve() {{
@@ -247,11 +252,9 @@ resolve() {{
     discard
     return $?
   fi
-  # A journal cut or torn to anything else is read from the staging record; with none, nothing runs.
-  if [ "$new" != restored ] && [ -z "$(suffix_of "$new")" ]; then
-    new=$(cat "$STAGING" 2>/dev/null)
-    [ -n "$(suffix_of "$new")" ] || return 6
-  fi
+  stuck && return 6
+  # A journal cut or torn to anything else is read from the staging record.
+  if [ "$new" != restored ] && [ -z "$(suffix_of "$new")" ]; then new=$(cat "$STAGING" 2>/dev/null); fi
   suffix=$(suffix_of "$new")
   if [ -n "$suffix" ]; then old="$VENV.old.$suffix"; else new= old=; fi
   if ! runs "$CMD"; then
@@ -350,16 +353,32 @@ wheel_ok() {{
 # By hand, under the run lock: the environment in the final path is never trusted, only set
 # aside; a fresh offline build replaces it, and only then do the journal and staging record go.
 recover() {{
+  NEW= Q=
+  stop() {{ [ -n "$NEW" ] && rm -rf "$NEW"; say "recover outcome=blocked reason=$1 see=$OUT"; exit 1; }}
   [ -n "$VENV" ] || {{ say "recover outcome=refused reason=not-a-venv-install"; exit 1; }}
+  if ! [ -f "$STATE" ] || ! stuck; then say "recover outcome=refused reason=nothing-to-recover"; exit 1; fi
   wheel_ok
-  [ -x "$BASE" ] || BASE=$(command -v python3) || {{ say "recover outcome=blocked reason=no-python"; exit 1; }}
+  [ -x "$BASE" ] || BASE=$(command -v python3) || stop no-python
+  was=$(cat "$STATE") n=
+  case "$was" in "recovering "*) n=${{was#recovering }}; case "$n" in ''|*[!0-9]*) n= ;; esac ;; esac
+  # A recovery cut short: its own build goes and the environment it set aside comes back first.
+  if [ -n "$n" ]; then
+    switch_begin
+    rm -rf "$VENV.new.$n"
+    if [ -e "$VENV.quarantine.$n" ]; then
+      if [ -e "$VENV" ]; then mv "$VENV" "$VENV.new.$n" || stop unfinished-recovery; rm -rf "$VENV.new.$n"; fi
+      mv "$VENV.quarantine.$n" "$VENV" || stop unfinished-recovery
+    fi
+    switch_end
+  fi
   NEW="$VENV.new.$$" Q="$VENV.quarantine.$$"
-  if [ -e "$NEW" ] || [ -e "$Q" ]; then say "recover outcome=blocked reason=name-in-use"; exit 1; fi
-  stop() {{ rm -rf "$NEW"; say "recover outcome=blocked reason=$1 see=$OUT"; exit 1; }}
+  if [ -e "$NEW" ] || [ -e "$Q" ]; then NEW=; stop name-in-use; fi
   timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || stop venv
   pip_install "$NEW/bin/python" || stop pip-install
   runs "$NEW/bin/${{CMD##*/}}" || stop new-command-does-not-run
   switch_begin
+  # The record names both moves before either is made, and stays until the command has run in place.
+  journal "recovering $$" keep || stop record-not-written
   if [ -e "$VENV" ]; then mv "$VENV" "$Q" || stop quarantine-not-moved; fi
   if ! mv "$NEW" "$VENV"; then
     [ -e "$Q" ] && mv "$Q" "$VENV"
@@ -367,7 +386,7 @@ recover() {{
   fi
   # Commands name the path they were installed at, so pip writes them again in the final path.
   if ! pip_install "$VENV/bin/python" --force-reinstall --no-deps || ! runs "$CMD"; then
-    mv "$VENV" "$NEW" && {{ [ -e "$Q" ] && mv "$Q" "$VENV"; }}
+    mv "$VENV" "$NEW" && {{ ! [ -e "$Q" ] || mv "$Q" "$VENV"; }} && journal "$was" keep
     stop in-place-install-failed
   fi
   rm -f "$STATE" "$STAGING" "$FAILED"

@@ -815,19 +815,27 @@ command answering `--help`, the venv's Python running and `pip check` passing
 all still hold after a pip install that failed partway, the very case the
 journal guards. The script records no evidence that a pinned install
 completed, so `recover` does not judge the environment in the final path; it
-replaces it. It holds the run lock for the whole recovery (a scheduled run in
+replaces it. It acts only on a blocked switch (a journal no run can read with
+no readable staging record, or its own recovery record); otherwise it prints
+`repair recover outcome=refused reason=nothing-to-recover` and changes
+nothing. It holds the run lock for the whole recovery (a scheduled run in
 the meantime prints `outcome=busy` and starts nothing); checks the pinned
 wheel's sha256 and the wheelhouse, and refuses with nothing changed if either
 fails; builds a fresh environment offline from the wheelhouse
 (`--require-hashes`, as a repair does) and runs its command there; then, under
-the switch lock, moves the environment in the final path aside to
+the switch lock, writes the recovery record `recovering <pid>` to the journal
+before moving anything, moves the environment in the final path aside to
 `<venv>.quarantine.<pid>` (kept, never removed, for you to inspect or delete),
 moves the new one in, reinstalls in place and runs the command. Only then are
-the journal, the staging record and the backoff marker removed, and the line
+the journal (the recovery record), the staging record and the backoff marker removed, and the line
 is `repair recover outcome=recovered quarantined=<path>`. If any step fails the
 line is `repair recover outcome=blocked reason=<step>`, the fresh build is
 removed, the quarantined environment is put back, and the journal stays.
-`recover` starts nothing itself; the next scheduled run starts Sparrow. The journal, the staging record and the
+`recover` starts nothing itself; the next scheduled run starts Sparrow. A
+recovery cut short at any point leaves its record: every scheduled run stays
+blocked with `next=<script> recover` and never trusts the probe, and the next
+`recover` removes that run's build, puts the environment it set aside back,
+and starts over. The journal, the staging record and the
 backoff marker are each written by temporary file, rename and read-back. A run that finds the journal first finishes or undoes the switch by
 the same rules before it checks anything else. A rename that fails ends the
 run with `repair outcome=blocked reason=switch-not-finished`. When neither

@@ -52,6 +52,8 @@ case "$*" in
     cp "$0" "$3/bin/python" ;;
   *"pip install"*)
     [ "${PIP_FAILS:-0}" = 1 ] && exit 1
+    case "$0" in "${PIP_FAIL_UNDER:-none}"*) exit 1 ;; esac
+    case "$0" in "${KILL_ON_PIP_UNDER:-none}"*) kill -9 "$(cat "$SCRIPT_PID")"; exit 1 ;; esac
     sleep "${PIP_SLEEP:-0}"
     printf '#!/bin/sh\\ncase "$0" in "${FAIL_UNDER:-none}"*) exit 1;; esac\\n[ "$1" = --help ] && exit "${PIP_BAD:-0}"\\nsleep "${RUN_SLEEP:-0}"\\nprintf "%%s\\\\n" "$*" >>"$RAN"\\n' >"$here/ag2-sparrow-hatch"
     chmod 755 "$here/ag2-sparrow-hatch" ;;
@@ -903,6 +905,61 @@ class Run(Host):
                 self.assertEqual((self.left(), self.journal(), self.read("ran")),
                                  (["venv", "venv.switching"], "disc\n", ""))
                 self.assertTrue((self.venv / "old-file").exists())
+
+    def recover_killed(self, script, **extra):
+        pidfile = self.root / "script-pid"
+        wrapper = f'echo $$ >"{pidfile}"; exec "{script}" recover'
+        return subprocess.run(["/bin/sh", "-c", wrapper], env={**self.env, "SCRIPT_PID": str(pidfile), **extra},
+                              capture_output=True, text=True, timeout=60)
+
+    def test_recover_refuses_and_changes_nothing_unless_a_switch_is_blocked(self):
+        for journal in (None, "venv.new.5", "restored"):
+            with self.subTest(journal=journal):
+                script = self.fresh()
+                if journal:
+                    (self.root / "venv.switching").write_text(f"{self.root}/{journal}\n" if "new" in journal
+                                                              else journal + "\n")
+                before = (self.left(), self.journal())
+                r = self.recover(script)
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stdout, r"^\S+ repair recover outcome=refused reason=nothing-to-recover\n$")
+                self.assertEqual((self.left(), self.journal(), self.read("calls")), (*before, ""))
+
+    # Renames in recover: 1 the record, 2 the environment aside, 3 the build in; then pip in place.
+    def test_a_recover_cut_short_at_any_step_blocks_every_run_until_recover_finishes_it(self):
+        for step in ("2", "3", "pip"):
+            with self.subTest(step=step):
+                script = self.suspect()
+                fault = {"KILL_ON_PIP_UNDER": f"{self.venv}/"} if step == "pip" else {"KILL_AT_MV": step}
+                self.assertEqual(self.recover_killed(script, **fault).returncode, -signal.SIGKILL)
+                self.assertRegex(self.journal(), r"^recovering \d+\n$")
+                record = self.journal()
+                (self.root / "mv-count").unlink()
+                pip = len(self.pip_calls())
+                for _ in range(2):
+                    r = self.go(script)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertRegex(r.stdout, r"reason=journal-unrecognized see=\S+ next=\S+ recover\n$")
+                    self.assertEqual((self.read("ran"), self.journal(), len(self.pip_calls())), ("", record, pip))
+                r = self.recover(script)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("recover outcome=recovered", r.stdout)
+                # The environment first set aside is the one kept; nothing else of this run is left.
+                [kept] = self.root.glob("venv.quarantine.*")
+                self.assertTrue((kept / "old-file").exists())
+                self.assertEqual([n for n in self.left() if not n.startswith("venv.quarantine.")], ["venv"])
+                r = self.go(script)
+                self.assertEqual((r.returncode, self.read("ran")), (0, "keepalive keepawake\n"))
+
+    def test_a_recover_whose_install_in_place_fails_puts_everything_back(self):
+        script = self.suspect()
+        r = self.recover(script, PIP_FAIL_UNDER=f"{self.venv}/")
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"^\S+ repair recover outcome=blocked reason=in-place-install-failed see=\S+\n$")
+        self.assertEqual((self.left(), self.journal(), self.read("ran")), (["venv", "venv.switching"], "disc\n", ""))
+        self.assertTrue((self.venv / "old-file").exists())
+        self.assertRegex(self.go(script).stdout, r"reason=journal-unrecognized")
+        self.assertIn("recover outcome=recovered", self.recover(script).stdout)
 
     def test_a_backoff_marker_that_cannot_be_written_stops_the_run_and_keeps_the_journal(self):
         script = self.old_venv()
