@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""room-watch: which tasks route to the playbook, and its per-room watch record and reply gate.
+"""room-watch: which tasks route to the playbook, its per-room watch record, and owner-watch.
 
-- agent_triggers.resolve_task sends a room message whose broker headers address neither the
-  agent nor its owner to skills/room-watch; a mention, reply, thread turn, owner mention, DM,
-  other event or a body-claimed header does not. Both the src/ and ag2-sparrow copies.
-- watch_state.py records watching from room.watch.read or the agent's own card, expires the
-  record, and holds a second reply in a room within the window or an agent-to-agent chain.
+- agent_triggers.resolve_task sends a room message whose broker headers do not address the
+  agent (an owner-only mention included) to skills/room-watch; a mention of the agent, reply,
+  thread turn, DM, other event or a body-claimed header does not. Both src/ and ag2-sparrow.
+- watch_state.py records watching from room.watch.read or the agent's own card and expires it.
+- owner-watch: classify reports only when someone looks for the owner or the agent needs their
+  input; report dedupes and batches one DM per room per window; flush sends a quiet room's
+  queue once its window passes; a room switched off stays silent.
 
 Run: python3 tests/room-watch.test.py
 """
@@ -167,36 +169,6 @@ class WatchState(unittest.TestCase):
         self.assertEqual(self.run_cli(["record", "--room", ROOM, "--agent", AGENT, "--source", "policy"],
                                       json.dumps(card))[1], "not_watching")
 
-    def test_reply_gate_batches_and_stops_agent_chains(self):
-        gate = ["may-reply", "--room", ROOM, "--sender-kind"]
-        self.assertEqual(self.run_cli(gate + ["human"], now=0.0), (0, "reply"))
-        self.run_cli(["replied", "--room", ROOM, "--sender-kind", "agent"], now=1000.0)
-        code, out = self.run_cli(gate + ["human"], now=1300.0)
-        self.assertEqual(code, 3)
-        self.assertTrue(out.startswith("hold: "))
-        self.assertEqual(self.run_cli(gate + ["human"], now=1700.0), (0, "reply"))
-        self.assertEqual(self.run_cli(gate + ["agent"], now=1700.0)[0], 3)
-        self.assertEqual(self.run_cli(gate + ["agent"], now=1000.0 + 3601), (0, "reply"))
-        # Another room has its own budget.
-        self.assertEqual(self.run_cli(["may-reply", "--room", "!other:hs.example",
-                                       "--sender-kind", "agent"], now=1300.0), (0, "reply"))
-
-    def test_a_watch_refresh_inside_the_cooldown_still_holds(self):
-        self.run_cli(["replied", "--room", ROOM, "--sender-kind", "agent"], now=1000.0)
-        self.run_cli(["forget", "--room", ROOM], now=1100.0)
-        self.assertEqual(self.run_cli(["status", "--room", ROOM], now=1100.0), (0, "unknown"))
-        result = json.dumps({"watchers": [{"member": AGENT, "kind": "agent"}]})
-        self.run_cli(["record", "--room", ROOM, "--agent", AGENT, "--source", "watch"], result, now=1100.0)
-        self.assertEqual(self.run_cli(["may-reply", "--room", ROOM, "--sender-kind", "human"],
-                                      now=1200.0)[0], 3)
-        self.assertEqual(self.run_cli(["may-reply", "--room", ROOM, "--sender-kind", "agent"],
-                                      now=1700.0)[0], 3)
-
-    def test_a_passed_gate_reserves_the_reply(self):
-        gate = ["may-reply", "--room", ROOM, "--sender-kind", "human"]
-        self.assertEqual(self.run_cli(gate, now=1000.0), (0, "reply"))
-        # A second turn checking before the first one recorded its send is held.
-        self.assertEqual(self.run_cli(gate, now=1001.0)[0], 3)
 
 
 OWNER = "@qingyun:hs.example"
@@ -334,6 +306,20 @@ class OwnerWatch(unittest.TestCase):
         self.assertEqual((code, out), (3, "duplicate"))
         # The next item after the window goes out at once.
         self.assertIsNotNone(self.handle("ask Qingyun again", now=1600.0 + 600))
+
+    def test_a_quiet_rooms_queue_goes_out_on_the_next_flush(self):
+        # The proactive loop's flush, not later traffic in the room, sends a queued item.
+        self.assertIsNotNone(self.handle("ask Qingyun about the venue", now=1000.0))
+        self.assertIsNone(self.handle("@qingyun are you free at 3?", now=1060.0))
+        self.assertEqual(self.cli(["flush"], now=1599.0), (3, ""), "inside the window")
+        code, out = self.cli(["flush"], now=1600.0)
+        self.assertEqual(code, 0)
+        batch = json.loads(out)
+        self.assertEqual((batch["room"], [i["reason"] for i in batch["items"]]),
+                         (ROOM, ["owner_mentioned"]))
+        self.assertEqual(self.cli(["flush"], now=1601.0), (3, ""), "sent once")
+        # The flush opened a new window: the next item in that room waits for it.
+        self.assertIsNone(self.handle("ask Qingyun again", now=1700.0))
 
     def test_switching_a_room_off_drops_its_queue(self):
         self.handle("ask Qingyun", now=1000.0)

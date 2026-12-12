@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""room-watch's per-room record: whether this agent watches a room, and its reply budget there.
+"""room-watch's per-room record: whether this agent watches a room, and its owner-watch queue there.
 
 The record lives in <workspace>/state/room-watch.json, one entry per room id. It is a cache
 of what the room says (room.watch.read, or the agent's own card from room.agent_policy.read),
@@ -12,10 +12,6 @@ Usage:
       prints the verdict it stored
   watch_state.py forget    --room <id>
       drops the watch verdict only; the room's reply history stays
-  watch_state.py may-reply --room <id> --sender-kind human|agent [--window 600] [--agent-window 3600]
-      prints `reply` (exit 0, and the reply is reserved under the lock) or `hold: <why>` (exit 3)
-  watch_state.py replied   --room <id> --sender-kind human|agent
-      notes that an unaddressed message in the room was answered just now
 
 Owner-watch (on by default in every room; the owner can switch a room off):
   watch_state.py owner-watch --room <id> on|off|status
@@ -131,40 +127,6 @@ def forget(workspace: Optional[Path], room: str) -> None:
         for field in WATCH_FIELDS:
             entry.pop(field, None)
         return entry or None
-    _update(workspace, room, change)
-
-
-def _hold_reason(entry: dict, sender_kind: str, window: float, agent_window: float,
-                 now: float) -> Optional[str]:
-    last = entry.get("last_reply_at")
-    if isinstance(last, (int, float)):
-        if now - last < window:
-            return f"replied in this room {int(now - last)}s ago; batch into the next reply"
-        if (sender_kind == "agent" and entry.get("last_reply_to") == "agent"
-                and now - last < agent_window):
-            return "last unaddressed reply here answered an agent; no agent-to-agent chain"
-    return None
-
-
-def may_reply(workspace: Optional[Path], room: str, sender_kind: str, window: float,
-              agent_window: float, now: float) -> Optional[str]:
-    """None when an unaddressed reply may go out now (and reserve it), else why it is held."""
-    verdict = []
-
-    def change(entry):
-        why = _hold_reason(entry, sender_kind, window, agent_window, now)
-        verdict.append(why)
-        if why is None:
-            entry.update(last_reply_at=now, last_reply_to=sender_kind)
-        return entry
-    _update(workspace, room, change)
-    return verdict[0]
-
-
-def replied(workspace: Optional[Path], room: str, sender_kind: str, now: float) -> None:
-    def change(entry):
-        entry.update(last_reply_at=now, last_reply_to=sender_kind)
-        return entry
     _update(workspace, room, change)
 
 
@@ -296,14 +258,6 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     r.add_argument("--source", choices=("watch", "policy"), required=True)
     f = sub.add_parser("forget")
     f.add_argument("--room", required=True)
-    m = sub.add_parser("may-reply")
-    m.add_argument("--room", required=True)
-    m.add_argument("--sender-kind", choices=("human", "agent"), required=True)
-    m.add_argument("--window", type=float, default=600)
-    m.add_argument("--agent-window", type=float, default=3600)
-    d = sub.add_parser("replied")
-    d.add_argument("--room", required=True)
-    d.add_argument("--sender-kind", choices=("human", "agent"), required=True)
     o = sub.add_parser("owner-watch")
     o.add_argument("--room", required=True)
     o.add_argument("mode", choices=("on", "off", "status"))
@@ -337,12 +291,6 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
         print(record(workspace, args.room, args.agent, args.source, result, now))
     elif args.cmd == "forget":
         forget(workspace, args.room)
-    elif args.cmd == "may-reply":
-        why = may_reply(workspace, args.room, args.sender_kind, args.window, args.agent_window, now)
-        print("reply" if why is None else f"hold: {why}")
-        return 0 if why is None else HOLD
-    elif args.cmd == "replied":
-        replied(workspace, args.room, args.sender_kind, now)
     elif args.cmd == "owner-watch":
         if args.mode != "status":
             set_owner_watch(workspace, args.room, args.mode == "on")

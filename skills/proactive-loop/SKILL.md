@@ -59,8 +59,8 @@ caps this file and refuses date stamps in it).
    archive their own claims.
    Before idle: `python3 scripts/unanswered-tasks.py --workspace "$WORKSPACE" && bash scripts/core-status.sh idle "" --loop-complete`
    (1 = a task got no result, so idle does not run).
-1.5. **Connect waits.** `python3 skills/connect-apps/scripts/connectors.py rearm` restarts the waiter of
-   any pending connector wait that lost it; idempotent, and a failure never blocks the pass.
+1.5. **Connect waits.** `python3 skills/connect-apps/scripts/connectors.py rearm`.
+1.6. **Owner-watch.** `python3 skills/room-watch/scripts/watch_state.py flush`; each line is one DM (room-watch step 4).
 2. **Questions.** A question reaches the owner once, when asked (`scripts/ask-owner.py`). Flagless,
    `src/check-pending-questions.py` files the outbox and sends a stored card's one-time pointer, no
    reminders; `--notify` reminds only when he asks. `src/pending_questions_reader.py list` only when
