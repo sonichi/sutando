@@ -620,6 +620,38 @@ class Heartbeat(unittest.TestCase):
         self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
         self.assertEqual(rgb._quota_scoped_refused_until, 0.0)
 
+    def test_an_answer_other_than_400_or_422_sets_no_lane_hold(self):
+        self._scoped()
+        for code in (500, 503, 429, 401):
+            def fail(body, code=code):
+                raise urllib.error.HTTPError("u", code, "no", {}, io.BytesIO(b""))
+            rgb._last_core_health = None
+            try:
+                self.assertIsNone(self.beat(core_row(), force=True, req=fail))
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 401, "only an auth refusal leaves the beat as an error")
+            self.assertEqual(len(self.sent), 1, f"HTTP {code}: no resend")
+            self.assertIn("weekly_scoped", self.sent[0]["health"]["quota"])
+            self.assertEqual((rgb._quota_scoped_refused_until, rgb._quota_status_refused_until), (0.0, 0.0))
+            rgb._heartbeat_retry_at = 0.0
+            nxt = self.beat(core_row(), force=True)
+            self.assertEqual(nxt["health"]["quota"], self.block, f"HTTP {code}: lanes on the next beat")
+
+    def test_the_largest_block_the_recorder_can_write_fits_the_bound(self):
+        import quota_record as qr
+        now = 1_800_000_000.0
+        rows = [{"kind": "weekly_scoped", "percent": 99.9 - i, "resets_at": qr.iso(now + 86400),
+                 "scope": {"model": {"display_name": "M" * 60}}} for i in range(qr.MAX_SCOPED_LANES + 5)]
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+        self.assertEqual([len(r["model"]) for r in lanes["weekly_scoped"]], [40] * qr.MAX_SCOPED_LANES)
+        rec = {"utilization_5h": 9.9999, "resets_at_5h": qr.iso(now + 3600), "utilization_7d": 9.9999,
+               "resets_at_7d": qr.iso(now + 86400), "limit_state": "rejected",
+               "rejected_until": qr.iso(now + 86400), "last_checked": qr.iso(now),
+               "usage_report": {**lanes, "read_at": qr.iso(now), "stale_after_s": 1800}}
+        block = qs.project(rec, now=now + 60, scoped=True)
+        self.assertEqual(len(block["weekly_scoped"]), qr.MAX_SCOPED_LANES)
+        self.assertLessEqual(len(json.dumps(block)), rgb.QUOTA_STATUS_MAX_BYTES)
+
     def test_a_held_block_does_not_beat_early_and_a_moved_one_does(self):
         clock = [1000.0]
         value = [block()]
