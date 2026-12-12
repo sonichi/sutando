@@ -26,7 +26,6 @@ from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
-CI = bool(os.environ.get("CI"))
 isolate_os_environ()
 import fcntl  # noqa: E402
 import importlib.util  # noqa: E402
@@ -38,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ag2_sparrow.adapters.hatch import cli as hatch_cli, keepalive  # noqa: E402
 
 AGENT = "@agent-a:ag2.space"
+CI = bool(os.environ.get("CI"))
 WHEEL_BYTES = b"a released wheel"
 PIN = hashlib.sha256(WHEEL_BYTES).hexdigest()
 
