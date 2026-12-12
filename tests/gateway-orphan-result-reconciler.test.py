@@ -519,7 +519,7 @@ class GuardDelegation(_Base):
         would honour markers on unscanned non-owner output."""
         self._archived_task()
         self._result("the reply")
-        gw._guarded_result_body = lambda tid, body: (None, "guard unavailable")
+        gw._guarded_result_body = lambda tid, body, **_kw: (None, "guard unavailable")
         self._sweep()
         self.assertEqual(self.posted, [], "posted an unguarded orphan result")
         self.assertTrue((gw.RESULTS_DIR / f"{TID}.txt").exists(),
@@ -530,7 +530,7 @@ class GuardDelegation(_Base):
     def test_the_guarded_body_ships_not_the_raw_file(self):
         self._archived_task()
         self._result("RAW_SENDER_PROSE")
-        gw._guarded_result_body = lambda tid, body: ("guarded replacement", "tier=team")
+        gw._guarded_result_body = lambda tid, body, **_kw: ("guarded replacement", "tier=team")
         self._sweep()
         self.assertEqual(len(self.posted), 1)
         body = self.posted[0][2]["body"]

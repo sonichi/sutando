@@ -744,11 +744,16 @@ def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
     return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room(hint, identity)
 
 
-def _gateway_owner() -> str:
+def _gateway_owner(timeout: "int | None" = None) -> str:
     global _GATEWAY_OWNER_DM_HINT
     _GATEWAY_OWNER_DM_HINT = ""  # a lookup that never reaches a row leaves no reading behind for the caller
-    owner, _GATEWAY_OWNER_DM_HINT = _registry_owner()
+    owner, _GATEWAY_OWNER_DM_HINT = _registry_owner(timeout)
     return owner
+
+
+# Every guarded task is verified by its own lookup: a kept reading cannot see an owner that changed
+# and changed back.
+INTAKE_OWNER_TIMEOUT_S = 10
 
 
 # A resolved owner is re-read after the TTL so a re-linked agent's former owner loses
@@ -811,54 +816,112 @@ def _owner_dm_is_private(room: str, owner: str) -> "bool | None":
     return bool(members) and members <= {agent, owner}
 
 
+_REFUSED_REVIEW_ROOMS_KEPT = 8
+# Per owner: (delay s, next allowed monotonic time) for asking the gateway for a new review room.
+_REVIEW_ROOM_CREATE_BACKOFF: "dict[str, tuple[float, float]]" = {}
+_REVIEW_ROOM_CREATE_MAX_S = 600.0
+
+
+def _refused_review_rooms(cached: dict) -> list:
+    """Rooms that refused a review send; they expire when the owner-DM hint moves to another room."""
+    rooms = cached.get("refused")
+    hint = _GATEWAY_OWNER_DM_HINT
+    if not isinstance(rooms, list) or (hint and hint != cached.get("refused_hint", hint)):
+        return []
+    return [r for r in rooms if isinstance(r, str)][-_REFUSED_REVIEW_ROOMS_KEPT:]
+
+
+def _cache_review_room(owner: str, room: str, cached: dict) -> None:
+    data = {"owner": owner, "room_id": room, "private": True}
+    refused = _refused_review_rooms(cached)
+    if refused:
+        data.update(refused=refused, refused_hint=_GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", ""))
+    _atomic_private_json(_WITHHELD_DM_CACHE, data)
+
+
 def _owner_review_dm(owner: str) -> str:
-    if _GATEWAY_OWNER_DM_HINT and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True:
-        _atomic_private_json(_WITHHELD_DM_CACHE,
-                             {"owner": owner, "room_id": _GATEWAY_OWNER_DM_HINT, "private": True})
-        return _GATEWAY_OWNER_DM_HINT
+    """The owner's private review room, never one that refused a review send."""
     cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+    refused = set(_refused_review_rooms(cached))
+    if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
+            and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True):
+        _cache_review_room(owner, _GATEWAY_OWNER_DM_HINT, cached)
+        return _GATEWAY_OWNER_DM_HINT
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
-    if cached.get("owner") == owner and room and cached.get("private") is True:
+    if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
         return room  # an unmarked cache predates the membership check and may name a shared room
+    delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
+    if time.monotonic() < due:
+        raise RuntimeError("a new private review room is not due yet")
+    # Recorded before the request, so a create that raises waits too; a usable room clears it.
+    delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
+    _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
     answer = _req("POST", "/v1/room", {
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
         "topic": "Owner-only review of results withheld from shared rooms.",
     }, timeout=_ROOM_POST_TIMEOUT_S)
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
-    if not room:
-        raise RuntimeError("gateway did not return a private review room")
-    _atomic_private_json(_WITHHELD_DM_CACHE, {"owner": owner, "room_id": room, "private": True})
+    if not room or room in refused:
+        raise RuntimeError("gateway did not return a new private review room")
+    _REVIEW_ROOM_CREATE_BACKOFF.pop(owner, None)
+    _cache_review_room(owner, room, cached)
     return room
 
 
 def _forget_review_room() -> None:
-    """Unmark the cached review room as private, so the next review opens a new one."""
+    """Record the cached review room as refused and unmark it, so the next review opens a new one;
+    the cache names the room every review send used, hint or not."""
     cached = _read_private_json(_WITHHELD_DM_CACHE)
-    if cached and cached.get("private") is True:
-        _atomic_private_json(_WITHHELD_DM_CACHE, {**cached, "private": False})
+    if not cached:
+        return
+    room = str(cached.get("room_id") or "")
+    refused = [r for r in _refused_review_rooms(cached) if r != room] + ([room] if room else [])
+    _atomic_private_json(_WITHHELD_DM_CACHE, {
+        **cached, "private": False, "refused": refused[-_REFUSED_REVIEW_ROOMS_KEPT:],
+        "refused_hint": _GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", "")})
 
 
-def _reroute_refused_review(artifact: Path, verdict, refused: int):
-    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, send the same review once
-    to a new private room. -> the verdict to settle on, or None to leave the result for the next pass."""
+def _review_room_upgraded(exc: BaseException) -> bool:
+    """A 400 saying the review room was upgraded: no resend to that room can succeed."""
+    return (isinstance(exc, urllib.error.HTTPError) and exc.code == 400
+            and _room_upgraded_to(_http_error_body(exc)) is not None)
+
+
+def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False):
+    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, send the
+    same review once to a new private room. -> the verdict to settle on, or None to leave the result
+    for the next pass."""
+    why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
+           else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
         _forget_review_room()
         if _route_withheld_review(artifact):
-            _log(f"withheld review {artifact.stem}: the review room refused the agent {refused} times "
-                 "(HTTP 403, not in the room); sent to a new private review room")
+            _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
+    except ReviewOwnerChanged:
+        return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed")
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
-        if not (isinstance(exc, urllib.error.HTTPError) and room_refused_sender(exc)):
+        # room_refused_sender buffers the body that _review_room_upgraded then reads.
+        if not (isinstance(exc, urllib.error.HTTPError)
+                and (room_refused_sender(exc) or _review_room_upgraded(exc))):
             _log(f"withheld review {artifact.stem}: the re-route to a new private review room failed: "
                  f"{diagnostics.describe(exc)}; retried on the next pass")
             return None
-    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room and a new "
-         f"one both refused the agent (HTTP 403, not in the room); the record stays at {artifact}")
+    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
+         f"and the next one refused the send too; the record stays at {artifact}")
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
+
+
+def _hold_review(artifact: Path, verdict, why: str):
+    """Settle a review not bound to the agent's current owner: sent nowhere, its record kept."""
+    _log(f"withheld review {artifact.stem}: HELD, not sent: {why}; the record stays at {artifact}")
+    return verdict._replace(reason=(
+        f"{verdict.reason}; owner review {artifact.stem} held: not bound to the agent's current owner; "
+        f"the record stays at {artifact}"))
 
 
 def _review_messages(record: dict) -> list[str]:
@@ -913,6 +976,10 @@ def _review_buttons(review_id: str) -> dict:
     }
 
 
+class ReviewOwnerChanged(RuntimeError):
+    """The agent's owner is not the one recorded on a withheld review, or none is recorded."""
+
+
 def _route_withheld_review(path: Path) -> bool:
     record = _read_review_json(path)
     if not record:
@@ -920,9 +987,14 @@ def _route_withheld_review(path: Path) -> bool:
     if record.get("status") != "pending_dm":
         return True
     version = team_result_guard.record_version(record)
+    recorded = str(record.get("review_owner") or "")
+    if not recorded:  # no owner was verified when it was withheld: no later lookup may bind one
+        raise ReviewOwnerChanged("the review record carries no verified owner")
     owner = _gateway_owner()
     if not owner:
         raise RuntimeError("gateway returned no registered owner")
+    if owner != recorded:
+        raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
     room = _owner_review_dm(owner)
     answer = None
     messages = _review_messages(record)
@@ -1791,7 +1863,50 @@ def _sweep_orphan_result_labels(now: float) -> None:
         _archive_result_labels(stem)
 
 
-def _guarded_result_body(tid: str, body: str):
+# Task id -> the agent's owner verified when this process accepted it ("" when none was). Only a
+# withheld result whose task is here, with that same owner verified again now, may be bound to it.
+_ACCEPTED_TASKS: "dict[str, str]" = {}
+# Past this many records the oldest are dropped, down to half, but never a task's that is still live.
+ACCEPTED_TASKS_KEPT = 1024
+
+
+def _accepted_task_live(tid: str, held: dict) -> bool:
+    """Whether a result of this accepted task may still reach the guard: the task is staged, queued
+    or claimed, or a result of it is waiting, being sent or being retired. Unknown reads as live."""
+    return (tid in held or tid in _HELD_TASKS or tid in _RETIRING or tid in _SETTLE_PENDING
+            or _task_pending(tid)
+            or _on_disk(RESULTS_DIR / f"{tid}.txt") is not False
+            or _on_disk(disposal.pin_path(RESULTS_DIR, tid)) is not False
+            or any(RESULTS_DIR.glob(f"{glob.escape(tid)}.sending*")))
+
+
+def _mark_accepted(tid: str, owner: str) -> None:
+    _ACCEPTED_TASKS.pop(tid, None)  # accepted again: the newest record, so the last to be dropped
+    _ACCEPTED_TASKS[tid] = owner
+    if len(_ACCEPTED_TASKS) <= ACCEPTED_TASKS_KEPT:
+        return
+    held = _load_held()
+    if held is None:
+        return  # the staged tasks cannot be read: nothing is dropped on this pass
+    for old in list(_ACCEPTED_TASKS):
+        if len(_ACCEPTED_TASKS) <= ACCEPTED_TASKS_KEPT // 2:
+            break
+        if old != tid and not _accepted_task_live(old, held):
+            _ACCEPTED_TASKS.pop(old, None)
+
+
+def _intake_owner(sender_tier: str) -> str:
+    """The agent's owner as verified at intake, for a task whose result may be withheld; "" when the
+    lookup fails or returns none, which later holds that result."""
+    if not team_result_guard.is_guarded_tier(sender_tier):
+        return ""
+    try:
+        return _gateway_owner(timeout=INTAKE_OWNER_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - unverified at intake: its withheld result is held
+        return ""
+
+
+def _guarded_result_body(tid: str, body: str, queued: bool = False):
     """Scan a non-owner result BEFORE any marker is interpreted.
 
     Returns (safe_body, withheld_reason), or (None, reason) when the guard
@@ -1830,9 +1945,29 @@ def _guarded_result_body(tid: str, body: str):
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
+    owner, unverified = "", ""
+    if is_leak:  # an owner not verified now is never bound later: the review is held instead
+        try:
+            owner = _gateway_owner()
+        except Exception as exc:  # noqa: BLE001 - held below, unless the record already has its owner
+            unverified = f"the owner could not be looked up ({diagnostics.describe(exc)})"
+        else:
+            unverified = "" if owner else "the gateway returned no owner"
+        if _unbindable(tid, body):  # an earlier pass could neither verify the owner nor record a hold
+            owner, unverified = "", unverified or "an earlier pass could not verify the owner"
+        elif owner and queued:  # bound only to the owner verified when this process accepted the task
+            existing = review_artifact(_STATE, tid, body)
+            if not (existing.is_file() and (_read_review_json(existing) or {}).get("review_owner")):
+                intake = _ACCEPTED_TASKS.get(tid)
+                why = ("this bridge did not accept its task" if intake is None
+                       else "no owner was verified when its task was accepted" if not intake
+                       else "the agent's owner changed since its task was accepted" if intake != owner
+                       else "")
+                if why:
+                    owner, unverified = "", f"{why}, and no owner is bound to it"
     verdict = materialize(
         verdict, body, _STATE, tid, context=context, agent_id=agent_id,
-        now=time.time())
+        now=time.time(), owner=owner)
     if guarded_tier(tier) and suppression_only(
             body, skip_after_channel=DELIVERY_SKIP_AFTER_CHANNEL):
         # Honouring a guarded close without recording it is the accountability
@@ -1843,7 +1978,14 @@ def _guarded_result_body(tid: str, body: str):
     if is_leak:
         artifact = review_artifact(_STATE, tid, body)
         if not artifact.is_file():
+            if unverified:
+                return None, _mark_unbindable(tid, body, unverified)
             return None, verdict.reason
+        if unverified:
+            if (_read_review_json(artifact) or {}).get("review_owner"):
+                return None, f"{verdict.reason}; {unverified}; retried on the next pass"
+            verdict = _hold_review(artifact, verdict, f"{unverified} when the result was withheld")
+            return _settle_withheld(cached, verdict)
         refused, due = _REVIEW_ROOM_REFUSALS.get(artifact.stem, (0, 0.0))
         if time.monotonic() < due:
             return None, f"{verdict.reason}; private review room refused the agent, next send not due yet"
@@ -1851,20 +1993,70 @@ def _guarded_result_body(tid: str, body: str):
             if not _route_withheld_review(artifact):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
+        except ReviewOwnerChanged:
+            verdict = _hold_review(artifact, verdict, "the review is not bound to the agent's current owner")
         except urllib.error.HTTPError as exc:
-            if not room_refused_sender(exc):
+            upgraded = not room_refused_sender(exc) and _review_room_upgraded(exc)
+            if not (upgraded or room_refused_sender(exc)):
                 return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
             refused += 1
-            if refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
+            if not upgraded and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
                 _REVIEW_ROOM_REFUSALS[artifact.stem] = (refused, time.monotonic() + 2.0 * 2 ** (refused - 1))
                 return None, (f"{verdict.reason}; private review room refused the agent "
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
-            verdict = _reroute_refused_review(artifact, verdict, refused)
+            verdict = _reroute_refused_review(artifact, verdict, refused, upgraded)
             if verdict is None:
                 return None, "private owner review failed in its new room; retried on the next pass"
         except Exception as exc:  # noqa: BLE001 — retain result file for retry
             return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
+    return _settle_withheld(cached, verdict)
+
+
+_UNBINDABLE: "set[str]" = set()
+
+
+def _unbindable_paths(tid: str, body: str) -> "list[Path]":
+    key = hashlib.sha256(f"{tid}\0{source_digest(body)}".encode()).hexdigest()[:32]
+    return [_STATE / "withheld-unbindable" / f"{key}.json", RESULTS_DIR / ".withheld-unbindable" / f"{key}.json"]
+
+
+def _unbindable(tid: str, body: str) -> bool:
+    """Whether this result was marked never to be bound to an owner; a mark that cannot be checked
+    counts as present."""
+    paths = _unbindable_paths(tid, body)
+    if paths[0].stem in _UNBINDABLE:
+        return True
+    for path in paths:
+        try:
+            os.stat(path)
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _mark_unbindable(tid: str, body: str, why: str) -> str:
+    """Neither the owner nor a hold could be recorded: mark the result so that no later pass binds it
+    to whoever owns the agent then. Memory, then the state dir, then the results dir."""
+    paths = _unbindable_paths(tid, body)
+    _UNBINDABLE.add(paths[0].stem)
+    for path in paths:
+        try:
+            _atomic_private_json(path, {"task_id": tid, "at": time.time(), "why": why})
+            _log(f"withheld result {tid}: UNBINDABLE: {why}, and its hold could not be recorded; "
+                 f"marked so it is never bound to an owner, and left unsettled")
+            return f"unbindable: {why}; its hold could not be recorded; nothing sent, retried as a hold only"
+        except Exception:  # noqa: BLE001 - try the next location
+            continue
+    _log(f"withheld result {tid}: UNBINDABLE, NOT RECORDED ON DISK: {why}, and neither its hold nor its "
+         "mark could be written; held in memory only, nothing sent, left unsettled")
+    return f"unbindable: {why}; nothing could be recorded; nothing sent"
+
+
+def _settle_withheld(cached: tuple, verdict) -> tuple:
     result = (verdict.body, verdict.reason)
     if verdict.reason is not None:
         _WITHHELD_TASK_OUTPUT[cached] = result
@@ -5771,6 +5963,7 @@ def _publish_owed_run(wire_tid: str, inflight: "set[str]") -> None:
         # An adopted run publishes the copy saved for the serve's candidate run, under the run's own id.
         owner = ref.get("run") if isinstance(ref, dict) else run
         task = {**_read_reserve(wire_tid, ref, owner, rec.get("lease_id")), "id": wire_tid}
+        intake = task.pop(RESERVE_INTAKE_OWNER, "")  # from the copy just validated; none in a legacy one
     except _ReserveLost as e:
         with _ATTEMPTS.transition(wire_tid) as t:
             if isinstance(t.rec, dict) and t.rec.get("owed_publish") == run and _fail_unanswered(
@@ -5781,7 +5974,8 @@ def _publish_owed_run(wire_tid: str, inflight: "set[str]") -> None:
         _log_backoff((run, "reserve-unread"), f"task {run}: its served task cannot be read now "
                      f"({diagnostics.describe(e)}) — not published yet, retried next beat")
         return
-    if not _write_task(task, run=run, rerun=rerun, woken=rec.get("wake_episode")):
+    if not _write_task(task, run=run, rerun=rerun, woken=rec.get("wake_episode"),
+                       intake_owner=intake if isinstance(intake, str) else ""):
         _log_backoff((run, "unpublished"), f"task {run}: its run is not published yet — retried next beat")
         return
     with _ATTEMPTS.transition(wire_tid) as t:
@@ -7060,7 +7254,8 @@ def _edit_ts(value) -> "int | None":
 
 
 def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
-                rerun: "str | None" = None, woken: "str | None" = None) -> "tuple[str, bool] | None":
+                rerun: "str | None" = None, woken: "str | None" = None,
+                intake_owner: "str | None" = None) -> "tuple[str, bool] | None":
     """Serialize a gateway task into tasks/task-<id>.txt (same schema as bridges).
     Returns (task id, durable) — `durable` says the queue write and its sidecar
     committed, which is what an ack may claim — or None when nothing was queued.
@@ -7085,6 +7280,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             task.pop("requested_worker")
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
+    task.pop(RESERVE_INTAKE_OWNER, None)        # handed over as `intake_owner`, never read from the task
+    task.pop(RESERVE_OWNER_VERIFIED, None)
     task.pop(QUESTION_REDACTED, None)
     # Before any durable writer (the reserve, the task file, the one-time store): a card's typed value
     # that did not come sealed for the agent is dropped here, where the task arrives.
@@ -7097,6 +7294,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         task["room_question"], question_found = (_redacted_question(task["room_question"])
                                                  if TURN_CONTEXT else (None, ()))
         task[QUESTION_REDACTED] = list(question_found)
+    # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
+    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
+    # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
+    intake_owner = _intake_owner(sender_tier) if run is None else (intake_owner or "")
     if run is not None:
         tid = run                               # a run its generation's ack owed a publication
         task = {**task, "id": tid}
@@ -7107,7 +7308,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     elif _ATTEMPTS is not None:
         # Decided before any local shortcut: running a wake without its answer, or closing it as a
         # redelivery, would lose the answer.
-        served = _serve_attempt(broker_tid, tid, task, hold)
+        served = _serve_attempt(broker_tid, tid, task, hold, intake_owner)
         if served is None:
             return None
         tid, woken, held = served
@@ -7135,11 +7336,6 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         _log(f"{duplicate} ({tid})")
         return tid, durable
     TASKS_DIR.mkdir(parents=True, exist_ok=True)
-    # Promote only the exact broker boolean plus Team request; the legacy Guest
-    # wire tier keeps old nodes restricted and body text cannot opt itself in.
-    # One shared helper decides this — see _sender_tier_and_collaborator — so this
-    # write and every other tier read (vault, owner-activity) can never disagree.
-    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     edit_of = _edited_original(task)
     lines = []
     # Which instance took delivery (shared-room fan-out: each Sutando writes its own
@@ -7353,11 +7549,15 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         _log(f"media sidecar FAILED for {tid} — not queued, not acked")
         return None
     if hold:
-        return _hold_staged(tid, tmp, task_text, task, sender_tier)
+        staged = _hold_staged(tid, tmp, task_text, task, sender_tier)
+        if staged:
+            _mark_accepted(tid, intake_owner)
+        return staged
     if not _publish_task(tid, tmp, dest):  # atomic publish: never a partial file
         tmp.unlink(missing_ok=True)
         return None
     _mark_published(tid)
+    _mark_accepted(tid, intake_owner)
     _on_published(tid, dest, task_text, task, sender_tier)
     return tid, True
 
@@ -7380,7 +7580,8 @@ def _task_held(tid: str) -> bool:
             or (RESULTS_DIR / f"{tid}.txt").exists() or _delivered_copy_exists(tid))
 
 
-def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tuple[str, str | None, bool] | None":
+def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool,
+                   intake_owner: str = "") -> "tuple[str, str | None, bool] | None":
     """In the task's transition: the local run this serve publishes under, the wake episode it
     opens, and whether it is held unpublished (a new lease for a run that may already execute);
     None, with the serve left unacked, when it is not run here or cannot be recorded. A run is
@@ -7396,7 +7597,7 @@ def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tupl
                 rec = t.rec
                 if (isinstance(rec, dict) and episode and rec.get("wake_episode") == episode
                         and rec.get("run") and rec.get("lease_id") != lease):
-                    return _hold_reserve(t, first, task, lease)   # the same episode under a new lease
+                    return _hold_reserve(t, first, task, lease, intake_owner)   # the same episode under a new lease
                 if _earlier_run_settling(t, first, episode):
                     _log_backoff((first, "wake-settling"), f"wake for {first}: its earlier run is still "
                                  "settling here — left unacked until the broker serves it again")
@@ -7426,7 +7627,7 @@ def _serve_attempt(broker_tid: str, first: str, task: dict, hold: bool) -> "tupl
                 return None
             rec = t.rec
             if isinstance(rec, dict) and rec.get("run") and rec.get("lease_id") != lease:
-                return _hold_reserve(t, first, task, lease)   # never rebound to the earlier run
+                return _hold_reserve(t, first, task, lease, intake_owner)   # never rebound to the earlier run
             tid = _serve_run(t, first)
             if tid is None:
                 _log_backoff((first, "unrecorded"), f"task {first}: its attempt could not be recorded "
@@ -7458,8 +7659,14 @@ _RESERVE_ID_RE = re.compile(r"v[12]-[0-9a-f]{32}")
 
 # A saved serve's copy whose envelope says it was redacted: its render must not redact it again.
 RESERVE_CLEANED = "reserve_cleaned"
+# Inside a saved serve's hashed body: the agent's owner verified when that serve was accepted.
+RESERVE_INTAKE_OWNER = "reserve_intake_owner"
+# Beside it in the hashed body, so the hash covers what makes that owner authoritative.
+RESERVE_OWNER_VERIFIED = "reserve_owner_verified"
 # 2: the copy is redacted, and the envelope's `cleaned` lists what was found.
 _RESERVE_FORMAT = 2
+# The envelope's copy of that mark; earlier readers ignore both, so a rollback still reads every copy.
+_RESERVE_OWNER_FLAG = "owner_verified"
 # What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
 QUESTION_REDACTED = "room_question_redacted"
 
@@ -7486,7 +7693,8 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     markers included, and its wake redacted, never storing a vault command (the owner's is told to
     resend); its room question was redacted as the task came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
-    out = {k: v for k, v in _sealed_click_only(task).items() if k not in (RESERVE_CLEANED, QUESTION_REDACTED)}
+    out = {k: v for k, v in _sealed_click_only(task).items()
+           if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
@@ -7501,7 +7709,8 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     return out, sorted(found)
 
 
-def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict) -> "dict | None":
+def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
+                  intake_owner: str = "") -> "dict | None":
     """Save one held serve as an immutable envelope owned by (task, candidate run, lease); the
     reference the ledger keeps for it, or None when it could not be saved or a different one holds
     its name. The same lease is the same serve: a copy already there is kept."""
@@ -7518,10 +7727,11 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict) -> "
         path.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(path):
             return kept()
-        body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
+        body, cleaned = _reserve_body(wire_tid, task, intake_owner)
         digest = _digest(body)
         text = json.dumps({"format": _RESERVE_FORMAT, "owner": {"task": wire_tid, "candidate_run": run, "lease": lease},
-                           "sha256": digest, "cleaned": cleaned, "task": body}, sort_keys=True)
+                           "sha256": digest, "cleaned": cleaned, "task": body,
+                           **({_RESERVE_OWNER_FLAG: True} if intake_owner else {})}, sort_keys=True)
         if task_attempts.write_if_absent(path, text, mode=0o600) is None:
             return kept()
     except (OSError, ValueError, _ReserveLost) as e:
@@ -7529,6 +7739,15 @@ def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict) -> "
                      f"({diagnostics.describe(e)})")
         return None
     return {"id": rid, "run": run, "lease": lease, "sha256": digest}
+
+
+def _reserve_body(wire_tid: str, task: dict, intake_owner: str = "") -> "tuple[dict, list]":
+    """The body a held serve's copy is saved with, and its redaction record; nothing is written."""
+    body, cleaned = _cleaned_for_reserve({**task, "id": wire_tid})
+    if intake_owner:
+        body[RESERVE_INTAKE_OWNER] = intake_owner
+        body[RESERVE_OWNER_VERIFIED] = True
+    return body, cleaned
 
 
 def _digest(body: dict) -> str:
@@ -7549,7 +7768,8 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
             task = json.loads(_reserve_path(wire_tid).read_text())
             if not isinstance(task, dict) or task.get("id") != wire_tid or _lease_id_of(task) != lease:
                 raise _ReserveLost("the task-wide saved serve is not this serve's")
-            return {k: v for k, v in task.items() if k != RESERVE_CLEANED}
+            return {k: v for k, v in task.items()
+                    if k not in (RESERVE_CLEANED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
         if (not isinstance(ref, dict) or type(ref.get("id")) is not str or not _RESERVE_ID_RE.fullmatch(ref["id"])
                 or ref.get("run") != run or ref.get("lease") != lease):
             raise _ReserveLost("its reference is not this serve's")
@@ -7559,7 +7779,11 @@ def _read_reserve(wire_tid: str, ref, run: str, lease: "str | None") -> dict:
         if (not isinstance(body, dict) or env.get("owner") != owner or env.get("sha256") != ref.get("sha256")
                 or _digest(body) != ref.get("sha256")):
             raise _ReserveLost("the saved serve is not the one its reference names")
-        body = {k: v for k, v in body.items() if k != RESERVE_CLEANED}
+        # Verified only when the hashed body and the envelope both say so; any other copy: owner unknown.
+        verified = (ref["id"].startswith("v2-") and env.get(_RESERVE_OWNER_FLAG) is True
+                    and body.get(RESERVE_OWNER_VERIFIED) is True)
+        body = {k: v for k, v in body.items() if k not in (RESERVE_CLEANED, RESERVE_OWNER_VERIFIED)
+                and (verified or k != RESERVE_INTAKE_OWNER)}
         if ref["id"].startswith("v2-"):
             if env.get("format") != _RESERVE_FORMAT or not isinstance(env.get("cleaned"), list):
                 raise _ReserveLost("a redacted serve's copy without its redaction record")
@@ -7585,23 +7809,30 @@ def _drop_reserve(wire_tid: str, ref) -> None:
                             f"task {wire_tid}: the removal of its saved serve")
 
 
-def _same_held_copy(t, pending: dict, lease: "str | None", task: dict) -> bool:
-    """Whether the held serve's saved copy is this serve's, made again when it is gone. A v1- copy an
-    earlier bridge saved is kept while it reads as this serve's; a lost one is replaced redacted."""
+def _same_held_copy(t, pending: dict, lease: "str | None", task: dict, intake_owner: str = "") -> bool:
+    """Whether the held serve's saved copy is this serve's, rebuilt when it is lost or damaged: under
+    its reference only when the rebuild reproduces it exactly, else re-pointed with no owner (held)."""
     ref, run = pending["reserve"], pending["run"]
-    if not (isinstance(ref, dict) and str(ref.get("id", "")).startswith("v1-")):
-        return _save_reserve(t.wire, run, lease, task) == ref
     try:
         _read_reserve(t.wire, ref, run, lease)
         return True
     except _ReserveLost:
-        new = _save_reserve(t.wire, run, lease, task)
-        return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
+        pass
     except OSError:
         return False
+    rid = _reserve_id(t.wire, run, lease)
+    if isinstance(ref, dict) and ref.get("id") == rid:
+        for owner in dict.fromkeys([intake_owner, ""]):  # the legacy copy recorded no owner
+            if _digest(_reserve_body(t.wire, task, owner)[0]) == ref.get("sha256"):
+                _unlink_reserve(_reserve_dir() / f"{rid}.json")  # a damaged copy under its name
+                return _save_reserve(t.wire, run, lease, task, intake_owner=owner) == ref
+    _unlink_reserve(_reserve_dir() / f"{rid}.json")
+    new = _save_reserve(t.wire, run, lease, task)  # the original owner cannot be shown: held
+    return new is not None and bool(t.put(pending_serve={**pending, "reserve": new}))
 
 
-def _hold_reserve(t, first: str, task: dict, lease: "str | None") -> "tuple[str, None, bool] | None":
+def _hold_reserve(t, first: str, task: dict, lease: "str | None",
+                  intake_owner: str = "") -> "tuple[str, None, bool] | None":
     """A new lease for a run that may already be executing: the run keeps its generation and nothing
     is published. The serve, with a run allocated for it, waits for its ack to name the generation:
     the same one rotates the lease onto the run, a newer one replaces the run."""
@@ -7609,7 +7840,7 @@ def _hold_reserve(t, first: str, task: dict, lease: "str | None") -> "tuple[str,
     pending = rec.get("pending_serve") if isinstance(rec.get("pending_serve"), dict) else {}
     if pending.get("lease") == lease and pending.get("run"):
         # The same held serve, delivered again: its saved copy is checked, or made again, first.
-        if "reserve" not in pending or _same_held_copy(t, pending, lease, task):
+        if "reserve" not in pending or _same_held_copy(t, pending, lease, task, intake_owner):
             return rec["run"], None, True
         _log_backoff((first, "unrecorded"), f"task {first}: its held serve's saved copy is not this serve "
                      "— left unacked for a re-serve")
@@ -7620,7 +7851,7 @@ def _hold_reserve(t, first: str, task: dict, lease: "str | None") -> "tuple[str,
         _log_backoff((first, "unrecorded"), f"task {first}: its re-serve could not be recorded "
                      "— left unacked for a re-serve")
         return None
-    ref = _save_reserve(t.wire, cand, lease, task)
+    ref = _save_reserve(t.wire, cand, lease, task, intake_owner=intake_owner)
     if ref is None or not t.hold_serve(lease, cand, task_attempts.serve_context(task)["source_event_id"],
                                        _wake_episode_of(task), reserve=ref):
         _log_backoff((first, "unrecorded"), f"task {first}: its re-serve could not be recorded "
@@ -10387,7 +10618,7 @@ def _quarantine_unsent(result_file, tid: str, item_id: str, generation=None) -> 
                                     f"{REVIEW_UNSENT}; it answers an owner-mention task, so it may "
                                     "only ever reach the owner's DM, never a room"))
         return
-    body, withheld = _guarded_result_body(tid, raw)
+    body, withheld = _guarded_result_body(tid, raw, queued=True)
     if body is None:
         _log(f"result {tid}: {why}; the result guard is unavailable ({withheld}), left for the next pass")
         return
@@ -11119,9 +11350,10 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         return changed
     # The guard honours suppression on every tier now, so there is no stub
     # to pre-apply; the ordinary guarded path returns the body unchanged.
-    body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw)
+    body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw, queued=True)
     if body is None:
-        _log(f"result guard unavailable for {tid} — leaving for retry")
+        _log_backoff((tid, "guard-unavailable"),
+                     f"result guard unavailable for {tid} — leaving for retry: {_withheld}")
         return changed
     if _withheld:
         _log(f"withheld non-owner result for {tid}: {_withheld}")
@@ -11583,9 +11815,10 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
             continue
         # Recovery is still a delivery: the ordinary path's guard runs BEFORE
         # any marker is interpreted, so tier + suppression cannot be skipped.
-        body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw)
+        body, _withheld = ("[no-send]", None) if mention else _guarded_result_body(tid, raw, queued=True)
         if body is None:
-            _log(f"orphan sweep: result guard unavailable for {tid} — leaving for retry")
+            _log_backoff((tid, "orphan-guard-unavailable"),
+                         f"orphan sweep: result guard unavailable for {tid} — leaving for retry: {_withheld}")
             continue
         if _withheld:
             _log(f"orphan sweep: withheld non-owner result for {tid}: {_withheld}")
