@@ -637,12 +637,21 @@ when Sparrow is not running and 11 when it is running but not connected. The
   the agent's Access token card (or `relay.token.issue` from a re-authorized
   MCP connection) saved in the token file, which Sparrow picks up without a
   restart. With no token file Sparrow waits 60 seconds, then exits for a
-  restart with the new `REMOTE_TASK_TOKEN`. A 429 from the mint is no answer:
-  Sparrow asks again every re-check, makes no claim meanwhile, and resumes once
-  the gateway accepts the key again. Only a key
-  the server cannot place starts a re-link claim, shown as `"pending": true`
-  with its approval code. The server is asked once per rejection episode, so a
-  record that is lost later in the same episode is not noticed until the next
+  restart with the new `REMOTE_TASK_TOKEN`. An answer that does not settle the
+  key is no verdict: a 429, no answer at all, a 5xx, a refusal whose reason the
+  server could not look up (`AGENT_CREDENTIAL_CHECK_UNAVAILABLE`), any answer
+  Sparrow does not recognise, a key the server still holds, and
+  `AGENT_CREDENTIAL_UNKNOWN` without `"credential_record": "absent"` in its
+  body. Sparrow then asks again every re-check, makes no claim meanwhile, logs
+  only the category, and resumes once the gateway accepts the key again. A key
+  whose agent was deleted (`AGENT_CREDENTIAL_DELETED`) is shown as deleted,
+  like a claim answered `agent_deleted`, and no claim is made. Only the
+  server's explicit answer that it holds no record of the key
+  (`AGENT_CREDENTIAL_UNKNOWN` with `"credential_record": "absent"`) starts a
+  re-link claim, shown as `"pending": true` with its approval code. A server
+  that does not send that proof is never claimed against. Once the server has
+  settled the key it is not asked again in that rejection episode, so a record
+  that is lost later in the same episode is not noticed until the next
   rejection.
 - Any other result (the check itself failed) logs `ag2-sparrow-hatch sparrow
   check failed` with its exit code and leaves the heartbeat as it is.
