@@ -721,7 +721,9 @@ Each run of the script, in order:
    and prints `repair outcome=blocked reason=flock-missing needs=flock`: a
    start is guarded against a concurrent uninstall by the second lock below,
    so it is not made without one. A host without `flock` cannot run the
-   listener through this script.
+   listener through this script. So before served setup text passes `--wheel`
+   on a hosted machine, a run there has to show that it has `flock` and that
+   the script brings the listener back; neither has been shown yet.
 3. **Does the command run?** `<command> --help`. When it does, keepawake runs
    under `timeout 120`, as before.
 4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
@@ -733,8 +735,11 @@ Each run of the script, in order:
    keepawake runs and starts Sparrow.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new
-environment's path: to a temporary file beside it, synced, renamed into place
-and read back. If any of that fails nothing is moved, the new environment is
+environment's path: to a temporary file beside it, renamed into place and read
+back. Before the rename the script asks for a sync, best effort: `sync` may be
+missing or do nothing on the host, and its result is not checked, so the
+journal is not promised to survive a power loss. What is checked is the rename
+and the read-back. If any of that fails nothing is moved, the new environment is
 removed, and the line is `repair outcome=blocked reason=journal-not-written`.
 Then the old environment is renamed to `<venv>.old` and the new one into
 place, and its command is run. If it does not run, the new one is moved back
