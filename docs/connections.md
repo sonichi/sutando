@@ -1080,6 +1080,16 @@ deliberate restart as in step 1, then `launchctl kickstart -k gui/$(id -u)/com.s
 The wrapper stops sparrowd with its bridge and goes back to launching the bridge itself. Any other
 `sparrowd.py --core` drops its core on its next scan (within 30 s).
 
+## Sparrow MCP stdio boundary
+
+Sparrow's `mcp_name_shim` adapts granted MCP tool names for clients with restricted
+identifier alphabets. A client method name must be a string: other values receive
+the existing method-not-allowed error when a reply is requested, or are dropped
+as notifications. Non-string tool names in a server's `tools/list` answer are
+omitted. Both cases leave later valid traffic usable on the same connection;
+tool and per-turn grants still apply. This changes no credential or connection
+configuration. See the [package MCP guide](../packages/ag2-sparrow/README.md).
+
 ## Known servers
 
 `known_servers()` is the Add picker's offer: every DotSpace the resolver registers

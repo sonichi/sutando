@@ -282,6 +282,10 @@ or the vault, because the proxy mints from that file alone.
 Check it with `ag2.whoami`: it answers `Authenticated as @<agent> (agent)`. Agents
 whose kind is `sutando` or `acp` can make the exchange; others get a 401 naming the reason.
 
+The stdio name shim used by Sparrow's MCP clients refuses non-string method names and drops
+non-string tool names from a server's list without ending the connection. This applies to every
+engine using the shim; valid calls still require the same tool and turn grants.
+
 ## Meta Hatch agents (`ag2-sparrow[hatch]`)
 
 A Meta Hatch agent (for example Muse) can let Sparrow do the receiving and keep

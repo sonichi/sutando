@@ -169,7 +169,8 @@ class Names:
         """Keep only granted tools, renamed in place; an alias once handed out keeps its server tool across pages
         and later lists."""
         with self.lock:
-            tools[:] = [t for t in tools if isinstance(t, dict) and t.get("name") in self.allowed]
+            tools[:] = [t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)
+                        and t["name"] in self.allowed]
             taken = dict(self.to_server)
             for tool in tools:
                 name = tool["name"]
@@ -211,7 +212,7 @@ def _error(id_, code, message):
 
 
 def _method_ok(method):
-    return method in METHODS or (isinstance(method, str) and method.startswith("notifications/"))
+    return isinstance(method, str) and (method in METHODS or method.startswith("notifications/"))
 
 
 def _refused(m, names):
