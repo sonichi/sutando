@@ -11,7 +11,6 @@ import contextlib
 import hashlib
 import io
 import os
-import fcntl
 import shlex
 import shutil
 import signal
@@ -28,6 +27,8 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
+import fcntl  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ag2_sparrow.adapters.hatch import cli as hatch_cli, keepalive  # noqa: E402
 
