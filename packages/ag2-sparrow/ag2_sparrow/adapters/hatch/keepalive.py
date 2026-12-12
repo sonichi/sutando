@@ -243,6 +243,10 @@ suffix_of() {{
 # are gone; 1: a step failed; 2: nothing runs, and what is left is kept; 3: see $why; 4: no marker.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
+  if [ "$new" = discard ]; then
+    discard
+    return $?
+  fi
   # A journal cut to nothing by a power loss: the staging record names the same environment.
   if [ -f "$STATE" ] && ! [ -s "$STATE" ]; then new=$(cat "$STAGING" 2>/dev/null); fi
   suffix=$(suffix_of "$new")
@@ -273,18 +277,31 @@ resolve() {{
         journal restored || return 1
         rm -rf "$new"
         record "$FAILED" "$why" || return 4
-      else
-        # No backup to go back to: one try, then the backoff decides.
-        record "$FAILED" "$why" || return 4
-        rm -f "$STATE"
+        return 3
       fi
-      return 3
+      # No backup to go back to, and a command that may still answer: it is taken out, so
+      # nothing starts it. The staging record and the journal say so before it moves.
+      record "$STAGING" "$new" || return 1
+      journal discard || return 1
+      discard
+      return $?
     fi
   fi
   runs "$CMD" || return 2
   # Only what the journal names goes: this switch's backup and its new environment.
   [ -n "$new" ] && rm -rf "$old" "$new"
   rm -f "$STATE"
+}}
+# Takes the environment the staging record names out of the final path and removes it.
+discard() {{
+  out=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
+  [ -n "$out" ] || return 1
+  if [ -e "$VENV" ] && ! [ -e "$VENV.new.$out" ]; then mv "$VENV" "$VENV.new.$out" || return 1; fi
+  why=${{why:-in-place-install-failed}}
+  record "$FAILED" "$why" || return 4
+  rm -rf "$VENV.new.$out"
+  rm -f "$STATE"
+  return 3
 }}
 # What a run does with resolve's answer; a switch that did not stand ends the run with one line.
 resolved() {{

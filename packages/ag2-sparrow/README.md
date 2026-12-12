@@ -763,8 +763,13 @@ Each run of the script, in order:
    running prints `repair outcome=blocked reason=backoff last=<reason>
    retry-after=30m` and builds nothing. An environment already in place whose
    install fails or whose command does not run, with no backup to go back to,
-   gets one try and then the same backoff; if the marker cannot be written the
-   run stops with `reason=backoff-marker-not-written` and keeps the journal. Running `install` again, or a command
+   gets one try. It is then moved back out to its `<venv>.new.<digits>` name
+   and removed, so a command that still answers after a failed install cannot
+   be started; the journal says `discard` from before the move until it is
+   gone, so a run killed in between is finished by the next one. The same
+   backoff follows, and after it a fresh build. If the marker cannot be
+   written the run stops with `reason=backoff-marker-not-written` and keeps
+   the journal. Running `install` again, or a command
    that runs, clears it.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new

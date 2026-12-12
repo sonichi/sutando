@@ -701,8 +701,7 @@ class Run(Host):
             self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=backoff "
                                        r"last=in-place-command-does-not-run retry-after=30m\n$")
         self.assertEqual(len(self.pip_calls()), 1)
-        self.assertFalse((self.root / "venv.switching").exists())
-        self.assertTrue((self.venv / "old-file").exists())
+        self.assertEqual((self.left(), self.read("ran")), ([], ""))
 
     def test_a_probe_that_ignores_the_stop_signal_is_killed(self):
         executable(self.command, "#!/bin/sh\ntrap '' TERM\n[ \"$1\" = --help ] && sleep 60\n")
@@ -756,22 +755,65 @@ class Run(Host):
                     self.assertTrue((self.venv / "old-file").exists())
                     self.assertEqual((self.left(), self.journal()), (["venv", "venv.switching"], "restored\n"))
                 else:
-                    self.assertEqual(self.left(), ["venv"])
-                # The backoff applies while the command does not run.
+                    # Nothing to go back to: the environment is taken out, so nothing can start it.
+                    self.assertEqual(self.left(), [])
+                # A second run starts nothing and prints the backoff line.
+                pip = len(self.pip_calls())
+                r = self.go(script)
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=backoff "
+                                           r"last=in-place-install-failed retry-after=30m\n$")
+                self.assertEqual((self.read("ran"), len(self.pip_calls())), ("", pip))
                 if kept == "backup":
-                    r = self.go(script)
-                    self.assertRegex(r.stdout, r"repair outcome=blocked reason=backoff last=in-place-install-failed")
                     self.assertTrue((self.venv / "old-file").exists())
+                else:
+                    self.assertEqual(self.left(), [])
+                # Once the backoff is over a fresh build goes through.
+                self.expire_backoff()
+                r = self.go(script)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("repair outcome=reinstalled", r.stdout)
+                self.assertEqual((self.left(), self.read("ran")), (["venv"], "keepalive keepawake\n"))
+
+    def test_a_run_killed_while_taking_a_failed_environment_out_is_finished_by_the_next(self):
+        # Renames here: 1 the new one in, 2 the staging record, 3 the journal, 4 it out again, 5 the marker.
+        for step in ("4", "5"):
+            with self.subTest(step=step):
+                script = self.fresh()
+                shutil.rmtree(self.venv)
+                new = self.root / "venv.new.1"
+                executable(new / "bin" / "ag2-sparrow-hatch", LISTENER)
+                shutil.copy(self.python, new / "bin" / "python")
+                theirs = [self.root / "venv.new.7", self.root / "venv.old.1"]
+                for path in theirs[:1]:
+                    path.mkdir()
+                    (path / "file").write_text("")
+                (self.root / "venv.switching").write_text(f"{new}\n")
+                self.assertEqual(self.go(script, PIP_FAILS="1", KILL_AT_MV=step).returncode, -signal.SIGKILL)
+                self.assertEqual(self.journal(), "discard\n")
+                (self.root / "mv-count").unlink()
+                r = self.go(script)
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=in-place-install-failed see=\S+\n$")
+                # Only the directory the record names went; the final path holds nothing to start.
+                self.assertEqual(self.left(), ["venv.new.7"])
+                self.assertTrue((theirs[0] / "file").exists())
+                self.assertEqual(self.read("ran"), "")
+                self.assertRegex(self.go(script).stdout, r"reason=backoff last=in-place-install-failed")
 
     def test_a_backoff_marker_that_cannot_be_written_stops_the_run_and_keeps_the_journal(self):
         script = self.old_venv()
         shutil.copy(self.python, self.venv / "bin" / "python")
         (self.root / "venv.switching").write_text(f"{self.root}/venv.new.5\n")
-        r = self.go(script, FAIL_UNDER=f"{self.venv}/", FAIL_AT_MV="1")
+        r = self.go(script, FAIL_UNDER=f"{self.venv}/", FAIL_AT_MV="4")
         self.assertEqual(r.returncode, 1)
         self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=backoff-marker-not-written see=\S+\n$")
-        self.assertEqual(self.journal(), f"{self.root}/venv.new.5\n")
-        self.assertEqual((len(self.pip_calls()), list(self.root.glob("venv.new.*"))), (1, []))
+        # The environment is already out of the final path; the journal still says what is owed.
+        self.assertEqual((self.journal(), self.venv.exists(), len(self.pip_calls())), ("discard\n", False, 1))
+        (self.root / "mv-count").unlink()
+        r = self.go(script)
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=in-place-install-failed see=\S+\n$")
+        self.assertEqual((self.left(), self.read("ran"), len(self.pip_calls())), ([], "", 1))
 
     def test_a_staging_record_that_cannot_be_written_builds_nothing(self):
         for how in ("FAIL_AT_MV", "TRUNCATE_AT_MV"):
