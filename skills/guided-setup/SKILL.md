@@ -89,7 +89,11 @@ Before any side effect, call `account.onboarding.guided.read` with the trusted
 run id. Go on only if:
 
 - `start`: `current` is `true`, `closed` is `false`, `state` is `pending` or
-  `in_progress`, and `started_by` is `server`. Then read the profile
+  `in_progress`, and `started_by` is `server`. If `state` is already `in_progress`,
+  you started: check `step` before any other call. A `start` task may read the
+  profile only while `step` is `welcome` and the run is under 10 minutes old, so
+  past `welcome`, or if that read is refused, don't read the profile: wait for your
+  owner's next message, which may read it, and resume from there. Otherwise read the profile
   (`lead.agent` is you, `lead.run_id` equals the run id) and go to "Step 1". The
   task's text has no answers: use only what the profile holds. Hard rule: on a `start` task, post
   your Step 1 greeting first, and your very next call (before any other call) is update

@@ -216,6 +216,37 @@ for label, step, read, want in (
     got = decide(step, read)
     check(f"step table: {label} -> {want}", got == want, f"got {got}")
 
+# 7. Resuming a start task. The platform lets a start task read the profile only while the run is at
+# `welcome` (core-api _on_start_task), so a lead resuming past it must not lead with that read.
+START_READ_GATE = r"A `start` task may read the profile only while `(\w+)` is `(\w+)`"
+
+
+def start_first_move(read):
+    """A start task's first move after the run read, as the bullet orders it: read the profile, or wait."""
+    if decide("start", read) != "act":
+        return "nothing"
+    gate = re.search(START_READ_GATE, start)
+    if not gate or "Otherwise read the profile" not in start \
+            or start.index(gate.group(0)) > start.index("Otherwise read the profile"):
+        return "read profile"
+    field, at = gate.groups()
+    return "wait for owner" if read["state"] == "in_progress" and read.get(field) != at else "read profile"
+
+
+gate = re.search(START_READ_GATE, start)
+check("start names the step a start task's profile read needs: welcome",
+      bool(gate) and gate.groups() == ("step", "welcome"), str(gate and gate.groups()))
+check("past welcome, or on a refused read, start waits for the owner's next message",
+      "past `welcome`, or if that read is refused, don't read the profile: wait for your owner's next message"
+      in start)
+for label, read, want in (
+        ("a new server run", {**SERVER, "step": None}, "read profile"),
+        ("an in_progress run still at welcome", {**SERVER, "state": "in_progress", "step": "welcome"}, "read profile"),
+        ("an in_progress run at agents", {**SERVER, "state": "in_progress", "step": "agents"}, "wait for owner"),
+        ("an in_progress run at room", {**SERVER, "state": "in_progress", "step": "room"}, "wait for owner")):
+    got = start_first_move(read)
+    check(f"start resume: {label} -> {want}", got == want, f"got {got}")
+
 print()
 import task_envelope  # noqa: E402
 check("the bridge signs with a key in the scratch workspace", task_envelope.key_path().is_relative_to(tmp),

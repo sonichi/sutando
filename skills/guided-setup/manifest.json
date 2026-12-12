@@ -14,6 +14,6 @@
     "source_path": "services/cloud-agent/ag2-assistant/skills/guided-setup/SKILL.md",
     "source_commit": "0791beaa0d19224ebd4234890402bc9413e16c79",
     "upstream_intent": "candidate-contribution",
-    "local_changes": "Step 5: fixed operation ids guided-<run_id>-doc and guided-<run_id>-intro on the doc create and the intro send, so a concurrent redelivery makes one of each."
+    "local_changes": "Step 5: fixed operation ids guided-<run_id>-doc and guided-<run_id>-intro on the doc create and the intro send, so a concurrent redelivery makes one of each. start: an in_progress run checks `step` first and, past `welcome`, waits for the owner's next message, since the platform refuses a start task's profile read there."
   }
 }
