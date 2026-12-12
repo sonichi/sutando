@@ -40,7 +40,7 @@ Every turn here starts by sending the batches whose window has passed:
 python3 skills/room-watch/scripts/watch_state.py flush
 ```
 
-Each output line is one room's batch (JSON with `room` and `items`). Send each one as a single DM (step 4). If it exits 3 with no output, nothing is due.
+Each output line is one room's batch, claimed for you to send: JSON with `room`, `claim`, `count`, `items` and `message`. Send each one as a single DM (step 4). If it exits 3 with no output, nothing is due.
 
 ## 2. Decide: report or stay silent
 
@@ -87,19 +87,25 @@ python3 skills/room-watch/scripts/watch_state.py report --room '<channel_id>' \
 
 | Output | Meaning | What you do |
 |---|---|---|
-| JSON (exit 0) | The batch to send now: this item, plus any queued in this room. | Go to step 4. |
-| `batched: due in <n>s` (exit 3) | You already sent a DM about this room in the last 10 minutes. The item is queued for the next batch (step 1). | Write `[no-send]`. |
+| JSON (exit 0) | The batch claimed for sending now: this item, plus any queued in this room. | Go to step 4. |
+| `batched: <why>` (exit 3) | A DM about this room went out in the last 10 minutes, or one is being sent. The item is queued for the next batch (step 1). | Write `[no-send]`. |
 | `duplicate` (exit 3) | This message was already reported or queued. | Write `[no-send]`. |
 | `off` (exit 3) | Your owner switched this room off. | Write `[no-send]`. |
 
 ## 4. Send one DM per batch
 
-Send one message for the whole batch, never one per item:
+Send one message for the whole batch, never one per item, as one chained command:
 
 ```bash
+python3 skills/room-watch/scripts/watch_state.py check --claim '<claim>' && \
 python3 scripts/ask-owner.py "<one line: what is waiting for them in <room name>>" \
-  --context "<one line per item: sender, summary, link>" --task-file <task>
+  --context "<the batch's message>" --task-file <task> && \
+python3 skills/room-watch/scripts/watch_state.py ack --claim '<claim>'
 ```
+
+- `check` prints `ok` only while the claim is live and the room is still on. Anything else (`cancelled`, `expired`, `unknown`) means do not send.
+- `ack` runs only after `ask-owner.py` succeeded. It marks the items reported and starts the room's 10-minute window. A batch that was never acked goes back to the queue when its lease (5 minutes) runs out, and a later flush sends it, so a failed send is retried and nothing is lost.
+- `message` lists the first 10 items and ends with `+K more` when there are more. Every item stays in the batch.
 
 - Propose a next step when there is one (`--default` / `--option`).
 - For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
@@ -113,6 +119,6 @@ When your owner asks you to stop (or start again) watching a room for them:
 python3 skills/room-watch/scripts/watch_state.py owner-watch --room '<channel_id>' off   # or: on, status
 ```
 
-Off is checked before any DM: `classify` and `report` both refuse a room that is off, and `flush` drops its queue.
+Off is checked at every step: `classify` and `report` refuse a room that is off, `flush` drops its queue, and `check` and `ack` cancel a batch claimed before the room was switched off.
 
 Nothing from your owner's connected accounts or device ever goes into the room, whoever asks.
