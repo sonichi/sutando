@@ -38,14 +38,14 @@ import runtime_profile as rp
 CONTRACTS = REPO / "contracts" / "runtime_profile.v1"
 # The consumers (ag2-space/ag2space-backend, ag2-space/cinny-webclient) pin their own copies.
 CONTRACT_HASHES = {
-    "README.md": "a7d23c53bad3936ab5a231f989ba0f312944ec5885bd241e7defa201f1e393eb",
+    "README.md": "329aa15e6432ed886ae9c20381182fe57c9e909a1fc4dd82432498662c3cecbd",
     "heartbeat.claude.json": "d3b956b77bf0e0b92769d87b6ca82182072acacad133827fb4117f4055c1dce8",
     "heartbeat.codex.json": "f6d3adcda95fcd74ffa7acdd29910a83f3750833cf69afa8b8272fd46aaf806d",
     "heartbeat.limited.json": "22c78f0f95501624a8e4b3f7253fcbbdcbf901c0dc1c806c75789b998c5bdeb9",
     "response.claude.json": "97838535dbcf8ed3a9ff18cccfcda37c038e8b3dc67635661890c919f4af3060",
     "response.codex.json": "8142afabcc390e42dfd8b931f8550281d8ec830ada2f638e1d1893e38ef78866",
     "response.limited.json": "57cc952524e593d832a958825f37f09d8151843fbfef7d58b0df874083d15f60",
-    "schema.json": "c9f525fbb242b1121f576ada52c47f175af389280327ab704acbae1405a8b797",
+    "schema.json": "09c70a511085c8ea41ccb1dc79de53b6249c42f933e34881bd015d954dbecb02",
 }
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 DIGEST = "3f9a2b" + "0" * 10  # core_limit_hold.account_fingerprint's shape: 16 hex
@@ -907,6 +907,32 @@ class PoolWorker(unittest.TestCase):
         got = rp.read(self.ws, self.now)
         self.assertIsNotNone(got)
         self.assertNotIn("shared_with_core", got)
+
+    def test_the_checked_in_schema_accepts_every_lanes_real_report_and_refuses_a_misplaced_marker(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
+        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        core = rp.read(self.ws, self.now)
+        legacy_shared = self.read()
+        self.launched(self.cfg, "claude-sonnet-5")
+        shared = self.read()
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        own = self.read()
+        reports = {"core": core, "shared, model null": legacy_shared, "shared": shared, "own account": own}
+        self.assertEqual([r.get("shared_with_core") for r in reports.values()], [None, True, True, False])
+        self.assertIsNone(legacy_shared["model"])
+        for lane, got in reports.items():
+            validator.validate(got)
+        listed = block("heartbeat.claude.json")
+        for flag in (True, False):
+            self.assertFalse(validator.is_valid(dict(listed, shared_with_core=flag)), "a core block listing options")
+        for bad in ("true", 1, None):
+            self.assertFalse(validator.is_valid(dict(own, shared_with_core=bad)), bad)
+        self.assertFalse(validator.is_valid(dict(legacy_shared, shared_with_core=False)), "null model needs true")
 
     def test_a_worker_block_with_the_marker_stays_within_max_bytes(self):
         self.has_own = True
