@@ -738,7 +738,10 @@ Each run of the script, in order:
    on a hosted machine, a run there has to show that it has `flock` and that
    the script brings the listener back; neither has been shown yet.
 3. **Does the command run?** `<command> --help`, cut off after 20 seconds; a
-   command that hangs counts as one that does not run. When it runs, keepawake
+   command that hangs counts as one that does not run. Where the host's
+   `timeout` takes `-k`, a command that ignores the stop signal is killed 10
+   seconds later; where it does not, such a command holds the run until it
+   ends, and later runs print the busy line. When it runs, keepawake
    runs under `timeout 120`, as before.
 4. **Otherwise, reinstall, offline.** The wheel's sha256 is checked against the
    recorded one. Then pip installs only what `keepawake.requirements` lists,
@@ -758,7 +761,18 @@ Each run of the script, in order:
 5. **A repair that failed is not tried again for 30 minutes.** The reason is
    kept in `keepawake.failed`; until then each run that finds the command not
    running prints `repair outcome=blocked reason=backoff last=<reason>
-   retry-after=30m` and builds nothing. Running `install` again, or a command
+   retry-after=30m` and builds nothing. An environment already in place whose
+   install fails or whose command does not run, with no backup to go back to,
+   gets one try. It is then moved back out to its `<venv>.new.<digits>` name
+   and removed, so a command that still answers after a failed install cannot
+   be started; the journal says `discard` from before the move until it is
+   gone, so a run killed in between is finished by the next one. The same
+   backoff follows, and after it a fresh build. If the marker cannot be
+   written the run stops with `reason=backoff-marker-not-written` and keeps
+   the journal. If `discard` itself cannot be written, the journal it was
+   replacing stays (or one cut to nothing, read from the staging record), the
+   run ends blocked with the install's reason, and until the backoff is over
+   later runs neither reinstall in place nor start anything. Running `install` again, or a command
    that runs, clears it.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new
@@ -771,7 +785,11 @@ removed, and the line is `repair outcome=blocked reason=journal-not-written`.
 Then the old environment is renamed to `<venv>.old.<pid>`, the backup, and the
 new one into place. A venv's commands name the path they were installed at, so pip writes
 them again in place (the same offline install with `--force-reinstall
---no-deps`), and the command is run. If it does not run, the new one is moved back
+--no-deps`), and the command is run. The switch stands only if that install
+exits 0 and the command runs; a command that still answers after a failed
+install does not count. Otherwise the run ends with `repair outcome=blocked
+reason=in-place-install-failed` or `reason=in-place-command-does-not-run`,
+the backoff applies, and the new one is moved back
 out, the old one is put back, and the journal is rewritten as `restored`.
 
 The backup and the journal are removed only after the command in the final path
@@ -780,7 +798,45 @@ they stay. The script removes only directories it recorded: the backup and the
 new environment the journal names, and a new environment left by a run killed
 while building, which that run recorded in `keepawake.staging` first. A
 directory of yours with a similar name, `<venv>.old` for one, is never
-touched, with or without a journal. A run that finds the journal first finishes or undoes the switch by
+touched, with or without a journal. A recorded path counts only as
+`<venv>.new.<digits>`: one with anything else after `.new.`, a `/../` for
+one, is ignored and nothing is removed. If a directory of yours has the very
+name this switch's backup would take while a switch is pending, the script
+drops that switch (its own new environment and the journal), leaves yours, and
+builds again under another name. A journal emptied by a power loss, or holding
+anything other than `discard`, `restored` or a `<venv>.new.<digits>` path, is
+read from the staging record instead; with no such record the run stops with
+`reason=journal-unrecognized ... next=<script> recover`, starts nothing and
+keeps the journal until you recover it.
+
+**Recovering a blocked switch.** Run `~/.config/ag2-sparrow-hatch/keepawake.sh
+recover`. Do not clear the journal by hand on the strength of a probe: the
+command answering `--help`, the venv's Python running and `pip check` passing
+all still hold after a pip install that failed partway, the very case the
+journal guards. The script records no evidence that a pinned install
+completed, so `recover` does not judge the environment in the final path; it
+replaces it. It acts only on a blocked switch (a journal no run can read with
+no readable staging record, or its own recovery record); otherwise it prints
+`repair recover outcome=refused reason=nothing-to-recover` and changes
+nothing. It holds the run lock for the whole recovery (a scheduled run in
+the meantime prints `outcome=busy` and starts nothing); checks the pinned
+wheel's sha256 and the wheelhouse, and refuses with nothing changed if either
+fails; builds a fresh environment offline from the wheelhouse
+(`--require-hashes`, as a repair does) and runs its command there; then, under
+the switch lock, writes the recovery record `recovering <pid>` to the journal
+before moving anything, moves the environment in the final path aside to
+`<venv>.quarantine.<pid>` (kept, never removed, for you to inspect or delete),
+moves the new one in, reinstalls in place and runs the command. Only then are
+the journal (the recovery record), the staging record and the backoff marker removed, and the line
+is `repair recover outcome=recovered quarantined=<path>`. If any step fails the
+line is `repair recover outcome=blocked reason=<step>`, the fresh build is
+removed, the quarantined environment is put back, and the journal stays.
+`recover` starts nothing itself; the next scheduled run starts Sparrow. A
+recovery cut short at any point leaves its record: every scheduled run stays
+blocked with `next=<script> recover` and never trusts the probe, and the next
+`recover` removes that run's build, puts the environment it set aside back,
+and starts over. The journal, the staging record and the
+backoff marker are each written by temporary file, rename and read-back. A run that finds the journal first finishes or undoes the switch by
 the same rules before it checks anything else. A rename that fails ends the
 run with `repair outcome=blocked reason=switch-not-finished`. When neither
 environment can be made to run, the old one is in place, the wheel and the
