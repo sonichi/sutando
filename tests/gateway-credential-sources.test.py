@@ -194,6 +194,41 @@ class PureContractCases:
             self.assertIsNone(self.c.revision_field(value, registry), value)
         self.assertIsNone(self.c.revision_field("query-secret-3", None, URL_SECRET_URL))
 
+    def test_mxid_field_trusts_only_an_exact_public_server(self):
+        url = "https://chat.s.space/relay?token=" + "cd" * 20
+        cid = "@sutando-concierge:s.space"
+        # (value, gateway url, trusted servers) -> passes
+        rows = [
+            (cid, url, ("s.space",), True),
+            (cid, url, (), False),
+            ("@sutando-concierge:chat.s.space", url, ("s.space",), False),
+            ("@sutando-concierge:s.space:8448", "https://chat.s.space:8448/relay", ("s.space",), False),
+            ("@sutando-concierge:s.space:8448", "https://chat.s.space:8448/relay", ("s.space:8448",), True),
+            ("@sutando-concierge:127.0.0.1", "https://127.0.0.1/relay", ("127.0.0.1",), False),
+            ("@sutando-concierge:localhost", "https://localhost/relay", ("localhost",), False),
+            ("@sutando-concierge:evil.example", url, (), True),
+            ("@s.space:s.space", url, ("s.space",), False),
+            ("@" + "cd" * 20 + ":s.space", url, ("s.space",), False),
+            ("@token=" + "cd" * 20 + ":s.space", url, ("s.space",), False),
+            ("see https://chat.s.space/relay", url, ("s.space",), False),
+            ("@Sutando:s.space", url, ("s.space",), False),
+            (7, url, ("s.space",), False),
+        ]
+        for value, gw, trusted, ok in rows:
+            with self.subTest(value=value, trusted=trusted):
+                self.assertEqual(self.c.mxid_field(value, None, gw, trusted), value if ok else None)
+        self.assertIsNone(self.c.code_field("s.space", None, url))
+        registry = self.c.SecretRegistry()
+        registry.register("tok-zq7xk9p2.example-s.space-tail")
+        gw = "https://chat.s.space/relay"
+        # A non-exempt server part that is a piece of a registered secret is refused; the exempt host passes.
+        self.assertIsNone(self.c.mxid_field("@sutando-concierge:zq7xk9p2.example", registry, gw))
+        self.assertIsNone(self.c.mxid_field("@sutando-concierge:zq7xk9p2.example", registry, gw, ("s.space",)))
+        self.assertEqual(self.c.mxid_field(cid, registry, gw, ("s.space",)), cid)
+        registry.register("ef" * 20)
+        self.assertIsNone(self.c.mxid_field("@sutando-concierge:" + "ef" * 20 + ".example", registry, gw))
+        self.assertIsNone(self.c.mxid_field("@" + "ef" * 20 + ":s.space", registry, gw, ("s.space",)))
+
     def test_url_parts_are_registered_and_redacted(self):
         registry = self.c.SecretRegistry()
         registry.register_gateway_url(URL_SECRET_URL)

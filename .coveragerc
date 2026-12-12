@@ -22,6 +22,7 @@ source =
     packages/ag2-sparrow
     src
     scripts
+    shared
     skills
 
 omit =

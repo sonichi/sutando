@@ -397,6 +397,34 @@ def version_field(value: Any, registry: "SecretRegistry | None" = None) -> "str 
     return None if registry is not None and registry.contains(value) else value
 
 
+_MXID_RE = re.compile(r"@([a-z0-9._=\-/]+):([A-Za-z0-9.\-]+(?::\d+)?)")
+_PUBLIC_HOST_RE = re.compile(r"(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
+
+
+def mxid_field(value: Any, registry: "SecretRegistry | None" = None, gateway_url: str = "",
+               trusted_servers: "tuple[str, ...]" = ()) -> "str | None":
+    """A gateway-supplied Matrix user id shown as a structured field (the concierge to DM).
+    The one exception to code_field: a server part that is exactly one of `trusted_servers` (a
+    caller's verified endpoint map) and a public hostname may occur in the gateway URL. Any
+    other server part, and every localpart, must pass code_field's URL and secret-piece checks;
+    the whole id holds no registered secret."""
+    m = _MXID_RE.fullmatch(value) if isinstance(value, str) and len(value) <= 255 else None
+    if not m:
+        return None
+    local, server = m.group(1), m.group(2)
+    url = str(gateway_url or "")
+    url_forms = {url, urllib.parse.unquote(url), urllib.parse.unquote(urllib.parse.unquote(url))}
+    host = server.partition(":")[0]
+    trusted = server in trusted_servers and bool(_PUBLIC_HOST_RE.fullmatch(host))
+    for part in (local,) if trusted else (local, server):
+        if any(fold(part) in fold(form) for form in url_forms if form):
+            return None
+    if registry is not None and (registry.contains(value)
+                                 or any(registry.holds_or_is_piece(p) for p in ((local,) if trusted else (local, server)))):
+        return None
+    return value
+
+
 def revision_field(value: Any, registry: "SecretRegistry | None" = None, gateway_url: str = "") -> "str | None":
     """A gateway-supplied setup revision as a structured field: an integer (never a bool) is its
     decimal text, and the text must pass code_field. None otherwise. The heartbeat hint and the
