@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import calendar
 import datetime
+import hashlib
 import math
 import json
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -146,20 +149,137 @@ def keepawake_command(command: str) -> str:
     return f"timeout {RUN_TIMEOUT_S} {_cli.command_line(command, 'keepalive', 'keepawake')}"
 
 
+REPAIR_NAME = "keepawake.sh"
+REPAIR_MARKER = "# Written by ag2-sparrow-hatch install; re-run install to update it."
+REPAIR_TIMEOUT_S = 600
+# Placeholders are shell words install fills; the script runs with no ag2-sparrow importable.
+REPAIR_SCRIPT = """#!/bin/sh
+{marker}
+# The scheduled keepalive. When the listener's command or package is gone it reinstalls the
+# wheel recorded here, only while that wheel's sha256 is the recorded one, then runs keepawake.
+CMD={cmd}
+PY={py}
+BASE={base}
+VENV={venv}
+WHEEL={wheel}
+PIN={pin}
+LOG={log}
+OUT={out}
+
+say() {{
+  line="$(date -u +%Y-%m-%dT%H:%M:%SZ) repair $*"
+  printf '%s\\n' "$line"
+  printf '%s\\n' "$line" >>"$LOG" 2>/dev/null
+}}
+
+if ! [ -x "$CMD" ] || ! "$PY" -c 'import ag2_sparrow' >/dev/null 2>&1; then
+  if ! [ -f "$WHEEL" ]; then
+    say "outcome=refused reason=wheel-missing wheel=$WHEEL"
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$WHEEL")
+  else
+    got=$(shasum -a 256 "$WHEEL")
+  fi
+  got=${{got%% *}}
+  if [ "$got" != "$PIN" ]; then
+    say "outcome=refused reason=wheel-sha256-mismatch wheel=$WHEEL"
+    exit 1
+  fi
+  mkdir -p "${{OUT%/*}}"
+  if [ -n "$VENV" ]; then
+    [ -x "$BASE" ] || BASE=$(command -v python3) || {{ say "outcome=failed reason=no-python"; exit 1; }}
+    "$BASE" -m venv "$VENV" >>"$OUT" 2>&1 || {{ say "outcome=failed reason=venv see=$OUT"; exit 1; }}
+  fi
+  timeout {repair_timeout} "$PY" -m pip install --disable-pip-version-check --force-reinstall --no-deps "$WHEEL" >>"$OUT" 2>&1 \\
+    && timeout {repair_timeout} "$PY" -m pip install --disable-pip-version-check "$WHEEL" >>"$OUT" 2>&1 \\
+    || {{ say "outcome=failed reason=pip-install see=$OUT"; exit 1; }}
+  [ -x "$CMD" ] || {{ say "outcome=failed reason=command-still-missing command=$CMD"; exit 1; }}
+  say "outcome=reinstalled wheel=$WHEEL"
+fi
+exec {keepawake}
+"""
+
+
+def repair_path() -> Path:
+    """The home-persistent script the scheduler runs when install recorded a pinned wheel."""
+    return _cli.config_path().with_name(REPAIR_NAME)
+
+
+def pinned_wheel(cfg: dict) -> "tuple[str, str] | None":
+    """(wheel path, sha256) install recorded for the keepalive's reinstall, or None."""
+    wheel, pin = cfg.get("KEEPAWAKE_WHEEL") or "", cfg.get("KEEPAWAKE_WHEEL_SHA256") or ""
+    return (wheel, pin) if wheel and pin else None
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def wheel_problem(wheel: str, pin: str) -> str:
+    """Why `wheel` cannot be the keepalive's pinned wheel; '' when its sha256 is `pin`."""
+    if not wheel or not pin:
+        return "--wheel and --wheel-sha256 go together"
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        return "--wheel-sha256 is not 64 lowercase hex characters"
+    path = Path(wheel).expanduser()
+    try:
+        got = file_sha256(path)
+    except OSError as e:
+        return f"{path} cannot be read ({diagnostics.describe(e)})"
+    if got != pin:
+        return f"{path} has sha256 {got}, not the pinned {pin}; nothing was installed"
+    return ""
+
+
+def render_repair(cfg: dict) -> str:
+    wheel, pin = pinned_wheel(cfg)
+    venv = sys.prefix if sys.prefix != sys.base_prefix else ""
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    words = {"cmd": _command(cfg), "py": cfg.get("SPARROW_PYTHON") or sys.executable,
+             "base": base if venv else "", "venv": venv, "wheel": wheel, "pin": pin,
+             "log": str(log_path(cfg)), "out": str(_state_dir(cfg) / "hatch-keepalive-repair.log")}
+    return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
+                                keepawake=keepawake_command(_command(cfg)),
+                                **{k: shlex.quote(v) for k, v in words.items()})
+
+
+def scheduled_command(cfg: dict) -> str:
+    """What the scheduler runs: the repair script when a pinned wheel is recorded, else keepawake."""
+    if pinned_wheel(cfg):
+        return shlex.quote(str(repair_path()))
+    return keepawake_command(_command(cfg))
+
+
+def install_repair(cfg: dict) -> None:
+    """Write the repair script for a recorded pinned wheel; without one, remove ours."""
+    path = repair_path()
+    if pinned_wheel(cfg):
+        _cli._install_file(path, render_repair(cfg), 0o700, refuse_drift=False, force=True)
+    elif path.is_file() and REPAIR_MARKER in path.read_text(encoding="utf-8", errors="replace"):
+        path.unlink()
+        print(f"removed: {path} (no pinned wheel is recorded)")
+
+
 def register_step(cfg: dict) -> str:
     """What the agent must do: Hatch's scheduler does not run task files dropped on disk."""
     return (f"create a scheduled task through your scheduler (a file on disk is not enough): "
             f"name {task_name()}, every {INTERVAL_MIN} minutes, running exactly: "
-            f"{keepawake_command(_command(cfg))} ; then confirm it appears in your scheduled "
+            f"{scheduled_command(cfg)} ; then confirm it appears in your scheduled "
             "task list")
 
 
-def render_task(command: str) -> str:
+def render_task(command: str, scheduled: str = "") -> str:
     return (f"{TASK_MARKER}\n# {task_name()} (every {INTERVAL_MIN} minutes)\n\n"
             "Run this command once, then stop. It keeps this agent awake, restarts the AG2 "
             "Space listener (Sparrow) only if it is down, and appends one line to the "
             "keepalive log. Change nothing else, retry nothing, and post nothing anywhere.\n\n"
-            f"```sh\n{keepawake_command(command)}\n```\n")
+            f"```sh\n{scheduled or keepawake_command(command)}\n```\n")
 
 
 def _command(cfg: dict) -> str:
@@ -284,12 +404,13 @@ def _remove_old_tasks(directory: Path, force: bool) -> None:
 def install_tasks(cfg: dict, force: bool) -> None:
     """Install the keepawake task and remove the ones it replaces. Never fails the install."""
     directory = cron_dir(cfg)
-    if _install_task(directory, render_task(_command(cfg)), force):
+    install_repair(cfg)
+    if _install_task(directory, render_task(_command(cfg), scheduled_command(cfg)), force):
         print(f"keepalive: {directory / task_file()} (install record), log {log_path(cfg)}")
     if not _cli.instance():
         _remove_old_tasks(directory, force)
     print(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
-          f"{keepawake_command(_command(cfg))} (register it through your scheduler)")
+          f"{scheduled_command(cfg)} (register it through your scheduler)")
 
 
 def uninstall_tasks(cfg: dict) -> int:

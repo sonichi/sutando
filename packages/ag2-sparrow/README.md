@@ -427,6 +427,7 @@ minute before it exits, so its service manager does not restart it in a loop.
 | `~/.config/systemd/user/ag2-sparrow.service` | the Sparrow user service (see [Keeping Sparrow running](#keeping-sparrow-running)), only where `systemctl --user` works and unless you pass `--no-service` |
 | `~/workspace/cron.d/minutely/sparrow-keepawake__interval@15m.md` | the keepalive's install record (see [Keepalive](#keepalive-one-scheduled-task-and-the-health-panel)): health is timed from it until the first run, and it holds the command. Hatch's scheduler does not run it; the agent registers the task itself. Not written with `--no-keepalive`; install removes the `sparrow-watchdog` and `keepalive-probe` files an earlier install wrote |
 | `~/keepalive-probe.log` | one line per keepawake run, appended by the task (`--keepalive-log` moves it) |
+| `~/.config/ag2-sparrow-hatch/keepawake.sh` | only with `--wheel` and `--wheel-sha256`: the command the scheduler runs, which reinstalls the pinned wheel when the listener's command is gone (see [A host that loses the install](#a-host-that-loses-the-install)); mode 700 |
 
 `TASK_DIR`, `RESULT_DIR` and `STATE_DIR` are resolved the way `ag2-sparrow`
 resolves them (`AGENT_CONNECT_TASK_DIR` / `AGENT_CONNECT_RESULT_DIR` /
@@ -678,6 +679,45 @@ and connected, written by the process now running (after the unit's last start,
 or after install started it), and exits non-zero with an `error:` line saying
 why when it does not, for example a rejected token. `--no-start` skips this step;
 the keepawake task then starts Sparrow on its next run.
+
+### A host that loses the install
+
+Some hosts keep the home directory and reset everything else, so a copy of
+`ag2-sparrow` installed into the system Python disappears while the config, the
+relay token and the hook stay. The scheduled keepawake then names a command that
+is no longer there, and nothing restarts Sparrow. Two things prevent that:
+
+- Install under the home directory: `python3 -m venv ~/.ag2-sparrow/venv`, then
+  `~/.ag2-sparrow/venv/bin/pip install "<wheel>[hatch]"` and
+  `~/.ag2-sparrow/venv/bin/ag2-sparrow-hatch install --mxid ...`. `install`
+  records the commands by absolute path, so the keepawake and the hook name
+  files under the home directory.
+- Give `install` the wheel it came from and that wheel's released sha256:
+  `--wheel ~/.ag2-sparrow/wheel/ag2_sparrow-<version>-py3-none-any.whl
+  --wheel-sha256 <sha256>`. `install` refuses a wheel whose sha256 differs
+  (exit 2, nothing written). Otherwise it records both in the config
+  (`KEEPAWAKE_WHEEL`, `KEEPAWAKE_WHEEL_SHA256`), writes
+  `~/.config/ag2-sparrow-hatch/keepawake.sh`, and the `REQUIRED keepalive:`
+  line names that script in place of the keepawake command. A later `install`
+  that names no wheel keeps the recorded one.
+
+Each run of the script first checks that the recorded command is an executable
+file and that its Python imports `ag2_sparrow`. When both hold it runs
+keepawake under `timeout 120`, as before. When either fails it checks the
+wheel's sha256 against the recorded one, recreates the venv when the install
+was in one, runs `pip install` on that wheel (the wheel itself with
+`--force-reinstall --no-deps`, then once more for missing dependencies), and
+runs keepawake, which starts Sparrow. It appends one line to the keepalive log
+and prints it: `<time> repair outcome=reinstalled wheel=<path>`. A wheel that
+is missing or whose sha256 changed is not installed: the line is `repair
+outcome=refused reason=wheel-missing` or `reason=wheel-sha256-mismatch`, the
+run exits 1 and Sparrow is not started. A failed venv or pip step is `repair
+outcome=failed reason=...` with the path of its output,
+`<state dir>/hatch-keepalive-repair.log`. The script needs only `sh`,
+`timeout`, `sha256sum` or `shasum`, and a `python3`; the wheel's dependencies
+come from the package index when they are missing too. After a self-upgrade
+the recorded wheel is the older, pinned one: a reinstall puts that version
+back and the next keepawake upgrades again.
 
 ### Keepalive: one scheduled task and the health panel
 
