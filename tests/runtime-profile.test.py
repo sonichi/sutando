@@ -835,7 +835,7 @@ class PoolWorker(unittest.TestCase):
                          "a null model only with the shared marker")
 
     def test_a_null_model_is_refused_unless_the_block_is_a_shared_workers(self):
-        good = block("heartbeat.claude.json")
+        good = dict(block("heartbeat.claude.json"), switch_options=[], workers=[])
         self.assertIsNone(rp.coerce(dict(good, model=None)))
         self.assertIsNotNone(rp.coerce(dict(good, model=None, shared_with_core=True)))
 
@@ -884,8 +884,13 @@ class PoolWorker(unittest.TestCase):
             self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
 
     def test_the_marker_is_a_boolean_on_a_worker_block_and_absent_on_the_cores(self):
-        good = block("heartbeat.claude.json")
+        listed = block("heartbeat.claude.json")
+        good = dict(listed, switch_options=[], workers=[])
         for flag in (True, False):
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag, switch_options=listed["switch_options"])),
+                              "a worker block lists no switches")
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag, workers=listed["workers"])),
+                              "a worker block lists no workers")
             self.assertIs(rp.coerce(dict(good, shared_with_core=flag), worker=True)["shared_with_core"], flag)
             self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag), worker=False), "never on the core's block")
         self.assertIsNone(rp.coerce(good, worker=True), "a worker block without the flag")
@@ -895,6 +900,22 @@ class PoolWorker(unittest.TestCase):
                 self.assertIsNone(rp.coerce(dict(good, shared_with_core=bad), worker=lane), bad)
         self.assertIsNone(rp.coerce(dict(good, model=None, shared_with_core=False), worker=True),
                           "a null model only on a shared worker's block")
+
+    def test_coerce_and_the_checked_in_schema_agree_on_every_marker_shape(self):
+        validator = schema_validator(self)
+        listed = block("heartbeat.claude.json")
+        absent = object()
+        shapes = 0
+        for flag in (absent, True, False, "true", 1, 0, None):
+            for model in (listed["model"], None):
+                for options in ([], listed["switch_options"]):
+                    for workers in ([], listed["workers"]):
+                        b = dict(listed, model=model, switch_options=options, workers=workers)
+                        if flag is not absent:
+                            b["shared_with_core"] = flag
+                        self.assertEqual(rp.coerce(b) is not None, validator.is_valid(b), b)
+                        shapes += 1
+        self.assertEqual(shapes, 56)
 
     def test_the_cores_own_block_never_carries_the_marker(self):
         core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)

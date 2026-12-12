@@ -178,6 +178,8 @@ def coerce(block: Any, *, worker: Optional[bool] = None) -> Optional[dict]:
         return None
     if worker is not None and ("shared_with_core" in block) != worker:
         return None
+    if "shared_with_core" in block and (block["switch_options"] != [] or block["workers"] != []):
+        return None  # a worker's own block lists no switches and no workers
     if "identity" in block and not _identity_ok(block["identity"]):
         return None
     # A null model only on a shared worker's block: it has no launch-time evidence of its model.
