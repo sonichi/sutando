@@ -371,6 +371,14 @@ class Gather(unittest.TestCase):
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
 
+    def test_a_team_seat_with_no_plan_display_name_reports_its_org_type(self):
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationType": "claude_team"}}))
+        self.assertEqual(rp.read(self.ws)["plan"]["name"], "Team")
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationType": "claude_unknown"}}))
+        self.assertIsNone(rp.read(self.ws)["plan"], "an org type with no known plan stays unreported")
+
     def test_the_identity_is_the_signed_in_accounts_and_absent_when_it_names_none(self):
         self.model_list()
         (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
@@ -775,6 +783,30 @@ class PoolWorker(unittest.TestCase):
             self.launched(self.own, bad)
             self.assertIsNone(self.read(), bad)
 
+    def test_a_shared_worker_on_an_alias_nothing_versions_reports_it_by_family(self):
+        """The core runs another family and lists no models: the alias still names the worker's model."""
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.launched(self.cfg, "fable[1m]")
+        got = self.read()
+        self.assertEqual(got["model"], {"id": "fable[1m]", "display_name": "Claude Fable", "runtime": "claude"})
+        self.assertIs(got["shared_with_core"], True)
+        self.assertEqual(got["plan"]["name"], "Claude Max")
+        self.assertEqual(rp.coerce(got), got)
+
+    def test_a_worker_switched_in_place_reports_the_model_it_switched_to(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.launched(self.cfg, "fable[1m]")
+        switch = {"model": "opus[1m]", "accepted": True,
+                  "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))}
+        (self.ws / "state" / "workers" / "w1" / "model-switch.json").write_text(json.dumps(switch))
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-opus-5-5[1m]", "the switched-to model, versioned by the core's")
+        self.assertIs(got["shared_with_core"], True)
+        self.launched(self.cfg, "fable[1m]", run="i1")
+        (self.ws / "state" / "workers" / "w1" / "model-switch.json").write_text(json.dumps(
+            dict(switch, ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)))))
+        self.assertEqual(self.read()["model"]["id"], "fable[1m]", "a switch older than the run's launch: the launch")
+
     def test_an_own_folder_worker_whose_quota_account_is_unknown_sends_no_plan_or_identity(self):
         self.has_own = True
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.own), run="i1",
@@ -829,11 +861,11 @@ class PoolWorker(unittest.TestCase):
                                               seat=self.SEAT, config_dir=str(self.own), run="i1")
         self.assertIsNone(self.read(), "its own folder recorded with no model: nothing either")
 
-    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
+    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_no_version(self):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertIsNone(self.read(), "no recorded model, and the core's own model unknown")
         self.launched(self.cfg, "opus")
-        self.assertIsNone(self.read(), "a bare alias with nothing to version it is unknown")
+        self.assertEqual(self.read()["model"]["id"], "opus", "a bare alias nothing versions: named by family")
         self.launched(self.cfg, "claude-opus-5-5", run="i0")
         self.assertIsNone(self.read(), "another run's record never speaks for this one")
         self.run_record("i2", runtime="codex")

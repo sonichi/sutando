@@ -799,6 +799,17 @@ class DiscoveryCases:
         self.assertRegex(self.o.mint_gateway_instance(), r"^[0-9a-f]{32}$")
         self.assertNotEqual(self.o.mint_gateway_instance(), self.o.mint_gateway_instance())
 
+    def test_the_relay_token_writer_replaces_only_the_token_lines(self):
+        old = ("# keep\nAGENT_MXID=@a:example.org\nREMOTE_TASK_TOKEN=old\nexport AG2_REMOTE_TOKEN=older\n"
+               "REMOTE_TASK_URL=https://x\nbare-token-line\nOTHER=1\n")
+        self.assertEqual(self.o.relay_env_with_token(old, GW, "new-bearer-JJJJ0000"),
+                         f"# keep\nAGENT_MXID=@a:example.org\nOTHER=1\nREMOTE_TASK_TOKEN={GW}|new-bearer-JJJJ0000\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "relay.env"
+            self.o.write_relay_token(str(path), "", relay_url=GW, bearer="new-bearer-JJJJ0000")
+            self.assertEqual(path.read_text(), f"REMOTE_TASK_TOKEN={GW}|new-bearer-JJJJ0000\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_a_seat_bridge_environment_exports_the_seat_and_clears_what_it_inherits(self):
         values = {"AGENT_MXID": "@a:example.org", "GATEWAY_INSTANCE": "a" * 32,
                   "REMOTE_TASK_TOKEN_FILE": "/s/token", "REMOTE_TASK_TIER": "team"}
@@ -2895,9 +2906,14 @@ class Guard(unittest.TestCase):
         tree2 = ast.parse((PKG / "ag2_sparrow" / "adapters" / "hatch" / "keepalive.py").read_text(encoding="utf-8"))
         calls = [n for t in (tree, tree2) for n in ast.walk(t) if isinstance(n, ast.Call) and _callee(n) == "_systemctl"]
         names = {e.value for n in calls for e in n.args[0].elts if e.value.endswith(".service")}
-        self.assertEqual(names, {"ag2-sparrow.service"})
-        self.assertGreaterEqual(len(calls), 10)
+        self.assertEqual(names, set(), "the unit goes in unit=, which the helper checks against UNIT_RE")
+        units = [ast.unparse(k.value) for n in calls for k in n.keywords if k.arg == "unit"]
+        self.assertEqual(set(units), {"service_name()", "_cli.service_name()"})
+        self.assertGreaterEqual(len(units), 10)
         self.assertIn("SERVICE_NAME = 'ag2-sparrow.service'", ast.unparse(tree))
+        # The per-install unit is SERVICE_NAME, a named install's carrying its instance.
+        self.assertIn("return SERVICE_NAME.replace('.service', f'{gateway_instance.suffix(instance())}.service')",
+                      ast.unparse(tree))
 
     def test_the_vendored_and_generated_copies_match_their_sources(self):
         for cmd in ([sys.executable, str(PKG / "tools" / "sync_from_src.py"), "--check"],

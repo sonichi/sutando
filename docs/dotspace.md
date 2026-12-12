@@ -60,8 +60,8 @@ instance is a config entry.
    (default: true). When the section is absent the built-in list applies — ag2.space,
    dev.ag2.space, s.space, dev.s.space with their `chat.` / `dev-chat.` gateways and their MCP
    endpoints (`mcp.` / `dev-mcp.` under ag2.space and s.space, path `/mcp`); `cloud_origin` only
-   on ag2.space (`https://sutando.s.space`, the shared production Cloud) and dev.ag2.space
-   (`https://dev-sutando.ag2.space`)
+   on ag2.space (`https://sutando.s.space`, the shared production Cloud), dev.ag2.space
+   (`https://dev-sutando.ag2.space`) and dev.s.space (`https://dev-sutando.s.space`)
    — so today's installs behave as before. The registry is the one place a per-server endpoint
    is written down: a caller takes `dotspace_for(<its primary connection's server>).mcp_url`,
    never a literal URL (`docs/codex-core.md` shows the lookup). The most specific server wins (`chat.dev.s.space`
@@ -80,7 +80,8 @@ instance is a config entry.
      {"server": "dev.ag2.space", "gateway_host": "dev-chat.ag2.space",
       "cloud_origin": "https://dev-sutando.ag2.space", "mcp_url": "https://dev-mcp.ag2.space/mcp"},
      {"server": "s.space", "gateway_host": "chat.s.space", "mcp_url": "https://mcp.s.space/mcp"},
-     {"server": "dev.s.space", "gateway_host": "dev-chat.s.space", "mcp_url": "https://dev-mcp.s.space/mcp"},
+     {"server": "dev.s.space", "gateway_host": "dev-chat.s.space",
+      "cloud_origin": "https://dev-sutando.s.space", "mcp_url": "https://dev-mcp.s.space/mcp"},
      {"server": "localhost", "gateway_host": "localhost", "allow_local": true}
    ]}}}
    ```
@@ -97,7 +98,7 @@ instance is a config entry.
    listing or `whoami` must still name an agent of the declared server. Nothing a token or a
    server says can turn this on (`connections.local_server_for`).
 
-   **Sutando Cloud is undecided** (per DotSpace or shared), so the s.space defaults carry no
+   **Sutando Cloud is undecided** (per DotSpace or shared), so the s.space entry carries no
    `cloud_origin`: `cloud_origin_for("s.space")` is `""` and callers fall back to the shared
    production Cloud, `PRODUCTION_CLOUD_ORIGIN` (`https://sutando.s.space`) — a constant, so
    an instances list that registers ag2.space without a `cloud_origin` cannot empty it. An
@@ -157,6 +158,15 @@ with `https://sutando.s.space` on every install, never with the current instance
 dev.ag2.space install therefore never sends a production bearer to `dev-sutando.ag2.space`, and
 no install sends one to a retired host. Only a NEW session (`normalize_base("")`, the env override unset)
 takes this install's own Cloud.
+
+The Keychain session the desktop host stores is keyed by the Cloud of the homeserver it signed in
+to, and the desktop gives the core neither `AGENT_MXID` nor `AG2_CLOUD_ORIGIN`. So
+`cloud_auth.resolve_cloud_origin()` reads it per call as `default_cloud_origin(primary_server=…)`
+of the install's primary connection (`connections.primary_server`, from the workspace
+`read_cloud_auth` was given): a desktop signed in on dev.s.space reads the
+`https://dev-sutando.s.space` key, one on s.space the production key. An identity variable or
+`AG2_CLOUD_ORIGIN` still outranks the primary connection, and the primary connection only picks
+among configured entries, so it never adds a trusted host.
 
 ## Adding a sibling
 

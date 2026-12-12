@@ -588,19 +588,11 @@ else
 fi
 
 echo "Checking permissions..."
-# macOS 15+ silently writes a tiny PNG when Screen Recording is denied (exit 0).
-# Discriminator: real captures are hundreds-of-KB to MB; denied artifacts <2KB.
-# An all-black 5120x2880 PNG compresses to ~43KB (PNG handles flat colors well),
-# so 5KB is the safe floor — well above any denied output, well below any real
-# capture even on a locked / dark / blank desktop.
+# Preflight only: a real screencapture here makes macOS show its Screen Recording prompt.
+SCREEN_PERM=unknown
+[ -n "$PY" ] && SCREEN_PERM="$("$PY" "$REPO/src/sutando_platform.py" screen-recording-permission 2>/dev/null || echo unknown)"
 PERM_OK=1
-screencapture -x /tmp/sutando-permcheck.png 2>/dev/null || PERM_OK=0
-if [ "$PERM_OK" -eq 1 ]; then
-  # wc -c is portable across BSD (macOS) and GNU coreutils (Homebrew may override).
-  permcheck_size=$(wc -c < /tmp/sutando-permcheck.png 2>/dev/null | tr -d ' ' || echo 0)
-  if [ "${permcheck_size:-0}" -lt 5000 ]; then PERM_OK=0; fi
-fi
-rm -f /tmp/sutando-permcheck.png
+[ "$SCREEN_PERM" = "denied" ] && PERM_OK=0
 if [ "$PERM_OK" -eq 0 ]; then
   echo "  ⚠ Screen Recording not granted (or stale)"
   echo "    → System Settings → Privacy & Security → Screen & System Audio Recording"
@@ -610,8 +602,10 @@ if [ "$PERM_OK" -eq 0 ]; then
     echo "    → A screen-capture server is already running on :7845 with the old (denied) perm."
     echo "      Kill it before re-running: lsof -ti:7845 | xargs kill"
   fi
-else
+elif [ "$SCREEN_PERM" = "granted" ]; then
   echo "  ✓ Screen Recording"
+else
+  echo "  ~ Screen Recording could not be checked"
 fi
 
 # Check Accessibility (needed for context drop shortcut)

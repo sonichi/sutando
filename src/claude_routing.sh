@@ -13,10 +13,13 @@ claude_proxy_url_is_local() {
   return 1
 }
 
-# Prints switch $1: env first, else manifest config (reads REPO and PY; before forwarding).
+# Prints switch $1: env, else the host .env, else manifest config (reads REPO and PY).
 claude_routing_switch() {
   if eval "[ -n \"\${$1+x}\" ]"; then
     eval "printf '%s' \"\${$1}\""
+  elif _crs_v="$("${PY:-false}" "${REPO:-.}/src/skill_config.py" dotenv "$1" "${REPO:-.}" 2>/dev/null)" \
+    && [ -n "$_crs_v" ]; then
+    printf '%s' "$_crs_v"
   elif command -v skill_manifest_config_pending > /dev/null 2>&1; then
     skill_manifest_config_pending "${REPO:-}" "${PY:-}" 2>/dev/null | tr '\0' '\n' \
       | sed -n "s/^$1=//p" | head -n 1

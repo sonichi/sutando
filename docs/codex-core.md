@@ -14,9 +14,17 @@ Save it as `sutando.config.local.json`, then run:
 
 > **Never run `--restart` from inside the sutando-core session** — it kills the core's
 > window, which is the agent running the command. Run it from a terminal outside the core,
-> or have the owner type `restart core` in a **Discord** DM — that is the only adapter wired
-> to it (`src/discord-bridge.py:3032`; slack and telegram do not import
-> `core_restart_intent`), and it needs Sutando.app running to consume the intent.
+> or have the owner type `restart core` (or `stop core`) in a **Discord** DM or in their
+> **s.space** DM with one of their own agents (the core's, or a pool worker's). Those are the two
+> adapters wired to it: `src/discord-bridge.py`, and the gateway bridge through the
+> `OWNER_DM_COMMAND` hook that `src/remote-gateway-bridge.py` installs; slack and telegram do not
+> import `core_restart_intent`. It needs Sutando.app running to consume the intent. In s.space only
+> the owner's own new top-level message in that DM counts, sent within the last 5 minutes: a
+> room, a reply, an edit or a late redelivery stays an ordinary message. Each message is claimed
+> by its own id (`<workspace>/state/core-restart-claims/`, kept 10 minutes) before the intent is
+> written, so a message the bridge handles twice acts at most once and is answered once. If the
+> bridge was interrupted between the claim and the intent, the answer says the request was
+> interrupted and the owner sends the command again as a new message.
 >
 > The intent *policy* itself lives in two places, not one: `src/core_restart_intent.py` and a
 > hand-written Swift mirror in `src/Sutando/main.swift` (`:427`, `:2661` — "mirror
@@ -376,6 +384,25 @@ startup reconciliation paths run as before. The flag is Codex-only, takes no val
 and is not persisted: pass it again on each invocation, including `--restart`.
 Authentication, helper checks, the notifier and core startup remain active.
 The flag does not isolate the Codex home or change helper ownership by itself.
+
+## The core monitor follows the code on disk
+
+The core supervisor's monitor (`src/core-input-watch.py`) runs outside the core's session and
+outlives a core restart. Both runtime launchers start it through `src/agent/core-monitor.sh`,
+which stamps it (`--launch-stamp`) with a version of every file under `src/` it loads in its
+own process (`python3 src/core_monitor_reload.py files` lists them), the interpreter and its
+arguments. A later launcher run that finds the monitor on another stamp stops that one process
+and starts a new one. Reading what runs, stopping and starting happen under one lock per
+socket and session (`<workspace>/state/locks/core-monitor-<key>.lock`, an flock the kernel
+releases when its holder exits), so two launcher runs at once leave one monitor; a run that
+cannot have the lock in 20 seconds starts nothing and says so. A process check that cannot answer
+(`pgrep` failing with anything but "no match", an unreadable command line) is never read as
+"nothing runs": nothing is stopped or started, and one line says why. It is left running, with one line saying why, when it is not this
+socket's and session's core monitor, when it is the process that started the launch, or while
+it holds something open: a gate on the core's pane, an answer it has just typed, a limit hold
+or an account continue. The next launcher run after that replaces it. A worker seat's monitor
+is not covered: it runs in the seat's own companion session and ends with the seat. An
+externally managed monitor (below) is the host's to restart.
 
 ## Blocked-dialog hooks (on by default)
 

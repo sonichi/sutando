@@ -45,14 +45,16 @@ def iso(epoch: float) -> str:
 
 
 def limited_record(now: float, *, reset_in: float = 3600, rejected: bool = True,
-                   model: str = "claude-opus-5-5", ago: float = 30) -> dict:
-    """The proxy's record after the CLI's request was refused."""
+                   model: str = "claude-opus-5-5", ago: float = 30, lane: str = "7d_oi") -> dict:
+    """The proxy's record after the CLI's request was refused. `lane` is the window that ran out:
+    by default one model's own weekly lane, which another model can go on from; `7d` and `5h`
+    are the account-wide windows."""
     status = "rejected" if rejected else "allowed"
     headers = {
         "anthropic-ratelimit-unified-status": status,
-        "anthropic-ratelimit-unified-7d-status": status,
-        "anthropic-ratelimit-unified-7d-utilization": "1.0",
-        "anthropic-ratelimit-unified-7d-reset": str(int(now + reset_in)),
+        f"anthropic-ratelimit-unified-{lane}-status": status,
+        f"anthropic-ratelimit-unified-{lane}-utilization": "1.0",
+        f"anthropic-ratelimit-unified-{lane}-reset": str(int(now + reset_in)),
     }
     return {
         "available": not rejected,
@@ -136,7 +138,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(hold["kind"], "usage-limit")
         self.assertEqual(hold["model"], "claude-opus-5-5")
         self.assertEqual(hold["reset_at"], now + 3600)
-        self.assertIn("core paused: usage limit on claude-opus-5-5, resets", hold["reason"])
+        self.assertIn("core paused: weekly usage limit on claude-opus-5-5, resets", hold["reason"])
         status = json.loads((self.ws / "state" / "core-status.json").read_text())
         self.assertEqual((status["status"], status["step"]), ("paused", hold["reason"]))
         # Revives every two minutes until the reset: none launches.
@@ -358,7 +360,7 @@ class Launcher(unittest.TestCase):
             rc, out, healed = self.revive()
             self.assertEqual(rc, 75, out[-600:])
             self.assertFalse(healed, "a held core was relaunched")
-            self.assertIn("core paused: usage limit on claude-opus-5-5, resets", out)
+            self.assertIn("core paused: weekly usage limit on claude-opus-5-5, resets", out)
         hold = json.loads((self.ws / "state" / clh.HOLD_FILE).read_text())
         # The reset passes: move the hold's end into the past, nothing else.
         hold["until"] = time.time() - 1
@@ -467,7 +469,7 @@ class StatusSurfaces(unittest.TestCase):
         self.assertEqual(d["health"], "paused")
         self.assertEqual(rh.severity_of("paused"), "warn")
         self.assertEqual(rh.severity_gate({"health": "paused", "confirm": 9}), "report")
-        self.assertIn("core paused: usage limit on claude-opus-5-5", d["detail"])
+        self.assertIn("core paused: weekly usage limit on claude-opus-5-5", d["detail"])
 
     def test_health_check_recovery_holds(self):
         hc = self._load("hc_limit", "src/health-check.py")
@@ -586,7 +588,7 @@ class EdgePaths(unittest.TestCase):
             self.assertEqual(clh.main(["clear"]), 0)
             self.assertEqual(clh.main(["gate"]), 0)
         text = out.getvalue()
-        self.assertIn("core paused: usage limit", text)
+        self.assertIn("core paused: weekly usage limit", text)
         self.assertIn("hold lifted", text)
         self.assertIn("no hold in force", text)
 
@@ -629,10 +631,15 @@ class ReviewFixes(unittest.TestCase):
 
     def test_far_reset_is_rechecked(self):
         now = 1_800_000_000.0
-        far = clh.Limit("usage-limit", now, now + 5 * 86400, None, "provider-record")
+        far = clh.Limit("rate-limit", now, now + 5 * 86400, None, "provider-record")
         self.assertEqual(clh._hold_until(far, 1, now), now + 6 * 3600)
         near = clh.Limit("usage-limit", now, now + 7200, None, "provider-record")
         self.assertEqual(clh._hold_until(near, 1, now), now + 7200 + clh.RESET_GRACE_S)
+
+    def test_a_usage_limit_waits_for_its_own_far_reset(self):
+        now = 1_800_000_000.0
+        weekly = clh.Limit("usage-limit", now, now + 5 * 86400, None, "provider-record")
+        self.assertEqual(clh._hold_until(weekly, 1, now), now + 5 * 86400 + clh.RESET_GRACE_S)
 
     def test_429_must_be_a_status(self):
         now = time.time()
@@ -1325,7 +1332,9 @@ class ModelSwitchWayOut(unittest.TestCase):
             self.assertEqual(argv[1:4], [str(entry), "present", "core-model"])
             self.assertIn("usage limit on claude-opus-5-5", argv[5])
             self.assertEqual(argv[5].count("resets"), 1, argv[5])
-            self.assertEqual(argv[6:], ["--ttl", str(clh.LONG_RESET_RECHECK_S)])
+            # The card lasts as long as the hold, which waits for the usage limit's own reset.
+            self.assertEqual(argv[6], "--ttl")
+            self.assertAlmostEqual(int(argv[7]), 3 * 86400 + clh.RESET_GRACE_S, delta=2)
             self.assertTrue(kw["start_new_session"])
             self.assertTrue(clh.read_hold(ws)["card_presented"])
         with tempfile.TemporaryDirectory() as td:

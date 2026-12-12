@@ -282,7 +282,7 @@ class Pool(unittest.TestCase):
 
     def cycle(self, advance=60.0, before=None):
         """One pass, then the children it dispatched."""
-        out = self.run_pass(advance)
+        out = self.last = self.run_pass(advance)
         self.run_children(before)
         return out
 
@@ -300,7 +300,10 @@ class Pool(unittest.TestCase):
         return max(cards, key=lambda r: (r.created_at, not r.terminal)) if cards else None
 
     def row(self, w):
-        return next(ln for ln in self.card().message.splitlines() if ln.startswith(LABELS[w] + ":"))
+        """The worker's line: on the card, or in the pass's own answer when it raised none."""
+        last = getattr(self, "last", None) or {}
+        text = last["rows"] if last.get("result") == "adopting" else self.card().message
+        return next(ln for ln in text.splitlines() if ln.startswith(LABELS[w] + ":"))
 
     def on(self, w):
         return clh.running_account(self.ws, self.session(w))
@@ -713,16 +716,19 @@ class OneMessage(Pool):
         self.assertEqual(ops[0], ("message", None), "posted once")
         self.assertEqual(set(ops[1:]), {("edit", "$m1")}, "every later change edits that one message")
 
-    def test_no_email_or_account_id_anywhere(self):
+    def test_no_account_id_anywhere_and_the_card_names_only_the_new_account(self):
         self.panes[self.session(W2)] = BACKGROUND
         self.sign_in("B")
         self.cycle()
         self.cycle()
         files = "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
         said = files + self.printed + json.dumps(self.sent)
-        for uuid, email in ACCOUNTS.values():
-            for secret in (uuid, email, "org-A", "org-B", "org-C"):
-                self.assertNotIn(secret, said)
+        for uuid, _ in ACCOUNTS.values():
+            self.assertNotIn(uuid, said)
+        self.assertIn(f"is now on {ACCOUNTS['B'][1]}", self.sent[0]["body"])
+        for which, (_, email) in ACCOUNTS.items():
+            if which != "B":
+                self.assertNotIn(email, said)
 
 
 class Edges(Pool):
@@ -784,6 +790,10 @@ class Edges(Pool):
         self.assertEqual(pam.unsafe("Do you want to proceed?\n❯ 1. Yes\n  2. No\n")[0], pam.DIALOG)
         row = "  ◯ general-purpose  Reviewing the diff · 3m 1s · ↓ 1.2k tokens\n"
         self.assertEqual(pam.background_work(row + "no prompt here\n"), "an agent")
+        flow = "  ◯ nightly-report  ▰▰▰▰▰▰▰▰▰▰▱▱  ↓ 1.7m\n"
+        self.assertEqual(pam.background_work("❯ \n" + FOOTER + flow), "an agent")
+        # Rows quoted in the transcript above the composer are history: only the footer counts.
+        self.assertEqual(pam.background_work(flow + row + IDLE), "")
         self.assertEqual(pam.capture("s", "x", lambda *a, **k: (_ for _ in ()).throw(OSError())), "")
 
     def test_rows_for_a_stopped_and_an_unanswering_worker(self):
@@ -870,11 +880,11 @@ class Adoption(Pool):
         self.assertEqual((self.kills, self.spawned, self.dispatched, self.typed), ([], [], [], []))
         for w in (W1, W2):
             self.assertEqual(self.row(w), f"{LABELS[w]}: will use the new account from its next request")
-        msg = self.card().message
+        msg = self.last["rows"]
         self.assertIn("The core: will use the new account from its next request", msg)
         for claim in ("restarting", "until it restarts", "on the new account ✓", "Move now"):
             self.assertNotIn(claim, msg)
-        self.assertEqual([a.id for a in self.card().actions], [pam.CHECK])
+        self.assertIsNone(self.card(), "sessions that follow by themselves ask the owner nothing: no card")
 
     def test_a_worker_parked_at_its_limit_is_sent_continue_exactly_once(self):
         self.panes[self.session(W1)] = BANNER
@@ -906,7 +916,7 @@ class Adoption(Pool):
         self.cycle()
         self.assertEqual(len(self.continues()), 2, "A to B, then B back to A")
         self.assertIn("sent continue", self.row(W1))
-        self.assertNotIn("on the new account ✓", self.card().message, "its launch on A is from before")
+        self.assertNotIn("on the new account ✓", self.last["rows"], "its launch on A is from before")
 
     def test_switching_back_and_forth_sends_one_per_switch(self):
         self.panes[self.session(W1)] = BANNER
@@ -936,7 +946,7 @@ class Adoption(Pool):
         self.cycle()
         self.assertEqual(len(self.continues()), 1, "the menu closed, then one continue")
         self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
-        self.assertNotIn("usage-limit menu", self.card().message)
+        self.assertNotIn("usage-limit menu", self.row(W1))
         self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["continue"], "already")
 
     def test_a_banner_long_after_the_switch_is_not_its_doing(self):
@@ -999,13 +1009,27 @@ class Adoption(Pool):
 
     def test_the_card_closes_once_nothing_is_left_to_send_and_is_not_raised_again(self):
         self.panes[self.session(W1)] = BANNER
+        self.send_code = 5  # the sender refuses: the worker stays stopped, which the owner is shown
         self.sign_in("B")
         self.assertEqual(self.cycle()["result"], "carded")
+        self.send_code = None
         self.assertEqual(self.cycle()["result"], "closed")
         self.assertTrue(self.card().terminal)
+        asked = len(self.continues())
         for _ in range(3):
             self.assertEqual(self.cycle(advance=900.0)["result"], "settled")
+        self.assertEqual(len(self.continues()), asked, "nothing typed once it went through")
+
+    def test_a_switch_every_session_follows_by_itself_raises_no_card(self):
+        self.panes[self.session(W1)] = BANNER
+        self.panes[self.session(W2)] = WORKING
+        self.sign_in("B")
+        for _ in range(3):
+            self.assertEqual(self.cycle()["result"], "adopting")
+        self.assertIsNone(self.card(), "one continue went through; nothing is asked of the owner")
         self.assertEqual(len(self.continues()), 1)
+        self.project()
+        self.assertEqual(self.sent, [], "nothing is posted")
 
     def test_with_a_stored_signin_file_it_falls_back_to_restarting(self):
         (self.cfg / ".credentials.json").write_text("{}")
@@ -1404,8 +1428,9 @@ class AdoptionEdges(Pool):
         sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))
         self.assertEqual(self.cycle()["result"], "settled", "every session is on it already")
         self.sign_in("C")
-        self.panes[self.session(W1)] = WORKING
-        self.cycle()
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        self.assertEqual(self.cycle()["result"], "carded")
         self.panes[self.session(W1)] = IDLE
         with patch.object(clh, "write_status", side_effect=OSError):
             self.assertEqual(self.cycle()["result"], "closed", "an unkept close record still closes it")
@@ -1513,6 +1538,24 @@ class CardWording(unittest.TestCase):
         self.assertIn(pam.FALLBACK_WHY, pam.render({"mode": R, "core": None, "workers": {}})[0])
         self.assertNotIn("restart", pam.render({"mode": A, "core": pam.OLD, "workers": {}})[0].replace(
             "nothing restarted", ""))
+
+    def test_the_card_names_the_account_it_moves_to(self):
+        for mode in (pam.ADOPT, pam.RESTART):
+            head = pam.render({"mode": mode, "core": None, "workers": {}, "to_label": "a@x.ai · X"})[0]
+            self.assertIn("is now on a@x.ai · X.", head)
+            self.assertIn("now on another account", pam.render({"mode": mode, "core": None, "workers": {}})[0])
+
+    def test_the_label_never_carries_an_organisation_id(self):
+        acct = {"accountUuid": "u-1", "emailAddress": "a@x.ai", "organizationUuid": "0f1e2d3c-4b5a-6978"}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+            import claude_account
+            key = claude_account.account_digest(acct)
+            with patch("core_limit_hold.launch_config_dir", return_value=td):
+                self.assertEqual(pam._label(key), "a@x.ai")
+                acct["organizationName"] = "X"
+                (Path(td) / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+                self.assertEqual(pam._label(key), "a@x.ai \u00b7 X")
 
 
 class StoredSigninCheck(unittest.TestCase):

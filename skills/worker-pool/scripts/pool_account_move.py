@@ -85,17 +85,16 @@ def background_work(plain: str, own_watcher: bool = False) -> str:
     """What the pane's footer says runs in the background ("2 shells, 1 agent"), "" for nothing.
     Only the lines below the last prompt row are read, so the conversation above never counts.
     `own_watcher`: one monitor is the seat's own task watcher, which a restart starts again."""
-    lines = plain.splitlines()
-    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    rows = wc.footer(plain)
     found = []
-    for n, what in _BACKGROUND.findall("\n".join(lines[last + 1:])):
+    for n, what in _BACKGROUND.findall(rows):
         n = int(n)
         if own_watcher and what.startswith("monitor"):
             n, own_watcher = n - 1, False
             what = "monitor" if n == 1 else "monitors"
         if n > 0:
             found.append(f"{n} {what}")
-    if not found and wc.BACKGROUND_AGENT_ROW.search(plain):
+    if not found and wc.BACKGROUND_AGENT_ROW.search(rows):
         found = ["an agent"]
     return ", ".join(found)
 
@@ -528,12 +527,13 @@ def render(state: dict) -> tuple:
         if mode != ADOPT and offers_move_now(w):
             actions.append({"id": MOVE + wid, "label": f"Move {w['label']} now"[:LABEL_MAX + 9],
                             "kind": "confirmation"})
+    now_on = f"now on {state['to_label']}" if state.get("to_label") else "now on another account"
     if mode == ADOPT:
-        head = ("The sign-in folder these sessions share is now on another account. Each session picks it "
+        head = (f"The sign-in folder these sessions share is {now_on}. Each session picks it "
                 "up by itself from its next request, with nothing restarted; one stopped at its usage limit "
                 "is sent \"continue\" once.")
     else:
-        head = ("The sign-in folder these sessions share is now on another account. " + FALLBACK_WHY + " A "
+        head = (f"The sign-in folder these sessions share is {now_on}. " + FALLBACK_WHY + " A "
                 "worker restarts by itself once its turn and background work have ended.")
     actions.append({"id": CHECK, "label": "Check again", "kind": "confirmation"})
     return head + "\n\n" + "\n".join(rows), actions
@@ -549,6 +549,11 @@ def offers_move_now(w: dict) -> bool:
 def settled(state: dict) -> bool:
     return state.get("core") != OLD and all(w["status"] in (ON_NEW, NOT_RUNNING, UNKNOWN)
                                         for w in state["workers"].values())
+
+
+def needs_owner(state: dict) -> bool:
+    """Whether a session that adopts the new sign-in by itself is stuck where only the owner can help."""
+    return any(w["status"] in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
 
 
 def _card(manager, to: str, switch=None):
@@ -649,6 +654,14 @@ def _remind(workspace, waiting: list) -> bool:
         return False
 
 
+def _label(to: str) -> str:
+    """"email · organisation" of the account `to` names, read while the folder still holds it; else ""."""
+    import core_limit_hold as clh
+    from claude_account import LABEL_SEPARATOR, identity_for
+    who = identity_for(str(clh.launch_config_dir() or ""), to) or {}
+    return LABEL_SEPARATOR.join(p for p in (who.get("email", ""), who.get("organization", "")) if p)
+
+
 def _adopted(workspace) -> str:
     """The switch whose adoption card already closed, "" when none."""
     import core_limit_hold as clh
@@ -683,6 +696,7 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     seen = look(workspace, to, runner)
     fresh = clh.switch_due(switch, now)
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
+    subj.setdefault("to_label", _label(to))
     continued = dict(subj.get("continued") or {})
     sent = []
     for wid, w in seen["workers"].items():
@@ -717,13 +731,15 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
         if settled(state) or _adopted(workspace) == key:
             return {"result": "settled", "to": to, "continued": sent}
+        # Sessions that pick the sign-in up by themselves ask nothing of the owner: no card for them.
+        if not needs_owner(state):
+            return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False)
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
     pressed = card.status == STATUS_IN_PROGRESS
-    done = (all(w["status"] not in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
-            or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S)
+    done = not needs_owner(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
     if pressed or changed or state != card.subject:
         _set(manager, card, message, actions, state, reopen=pressed or (changed and not done))
@@ -760,6 +776,7 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     if card is None and settled(seen):
         return {"result": "settled", "to": to}
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "started": now}
+    subj.setdefault("to_label", _label(to))
     tries, asked, since, notes = (dict(subj.get(k) or {}) for k in ("tries", "asked", "since", "notes"))
     pressed = card.chosen_action if card is not None and card.status == STATUS_IN_PROGRESS else None
     moved = []

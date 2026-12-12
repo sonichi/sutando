@@ -122,8 +122,17 @@ def limit_holds(workspace, req, worker_id, runner=None, owes_work=None) -> bool:
     return tui_gate.limit_card_holds(req, text, worker_runtime(workspace, worker_id), outrun)
 
 
-# Claude Code's footer row for a background agent still running ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
-BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*\d+[ms](?: \d+s)? · [↓↑]", re.MULTILINE)
+# Claude Code's footer row for a background agent ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens")
+# or workflow ("◯ name  ▰▰▱▱  ↓ 1.7m") still running.
+BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:\d+[ms](?: \d+s)? · |[▰▱]+\s+)[↓↑]", re.MULTILINE)
+
+
+def footer(plain: str) -> str:
+    """The rows below the last prompt row, where Claude Code lists work running beside the turn.
+    Rows above it are transcript, which can quote a finished one; with no prompt row, all of it."""
+    lines = plain.splitlines()
+    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    return "\n".join(lines[last + 1:])
 
 
 def live_owed_tasks(workspace, worker_id) -> list[str]:
@@ -187,8 +196,8 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
     elif which == ps.CARD_UNDELIVERED:
         if pane != ps.PANE_IDLE:
             return {"worker_id": worker_id, "outcome": "cleared", "pane": pane}
-        if BACKGROUND_AGENT_ROW.search(text):
-            # The turn ended but a background agent it started is still running.
+        if BACKGROUND_AGENT_ROW.search(footer(text)):
+            # The turn ended but a background agent or workflow it started is still running.
             return {"worker_id": worker_id, "outcome": "cleared", "pane": "background-agent"}
         if not live_owed_tasks(workspace, worker_id):
             # Owed only by sentinels whose task is archived or gone: nothing to deliver.
