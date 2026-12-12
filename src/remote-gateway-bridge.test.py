@@ -1064,8 +1064,8 @@ def main() -> int:
                                     run="i2", model="claude-haiku-5")
         _hbw = _w1beat()
         _w1p = _w1prof(_hbw) or {}
-        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and "shared_with_core" not in _w1p,
-              "an own-folder worker's profile is its own launched model, never marked shared")
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and _w1p.get("shared_with_core") is False,
+              "an own-folder worker's profile is its own launched model, marked not shared")
     _lane_worker = _conn.lane_worker
     try:
         _conn.lane_worker = lambda inst, ws=None: None
