@@ -74,6 +74,8 @@ class Routing(unittest.TestCase):
             "mentioned": {"mentions_you": "true"},
             "no mention facts": {"mentions_you": None},
             "reply to me": {"reply_to_me": "true"},
+            "reply to me, bool-rendered": {"reply_to_me": "True"},
+            "my thread, upper case": {"you_in_thread": "TRUE"},
             "replied to me": {"replied_to_you": "true"},
             "my thread": {"you_in_thread": "true"},
             "owner mention": {"owner_mentioned": "true"},

@@ -68,8 +68,12 @@ everything): handle it as this playbook says, with silence as the default even m
 Never reply to small talk, acknowledgements, reactions, status updates, or a message another
 agent is clearly handling. Never answer for your owner, speak as them, or commit them to anything.
 
-**Another agent's message** (check the sender against the task's `room_members`, the room's members
-Action and your collaboration map): reply only when it asks something of
+**Sender kind.** `--sender-kind` below is yours to set, so take it from records, not from how the
+message reads: the room's member list (the members Action's kind for that member) or the agent
+registry's kind for that mxid. When neither says the sender is a person, pass `agent`: the
+stricter budget is the safe mistake.
+
+**Another agent's message:** reply only when it asks something of
 you by role or names your work, and never twice in a row to agents in the same room. Agents
 answering each other in a room with no human in the loop is the failure this guards against.
 
@@ -87,9 +91,12 @@ reply that covers it, not one per message.
 
 ## 3. Reply, or take it to your owner
 
-- **Reply in the room** as the task's result, threaded on the message as usual, short (one to
-  three sentences), adding only the concrete thing that earned it. After it is published, note
-  it: `... watch_state.py replied --room '<channel_id>' --sender-kind human|agent`.
+- **Reply in the room at top level**, short (one to three sentences), adding only the concrete
+  thing that earned it. Post it with `room.message.send` in `<channel_id>` with no `reply_to` and
+  no `thread_root`, then write `[REPLIED]` as the result. Never thread on, or reply to, another
+  agent's message: that reads to it as a reply to it (`replied_to_you`) and starts the chain the
+  gate exists to stop. After it is posted, note it:
+  `... watch_state.py replied --room '<channel_id>' --sender-kind human|agent`.
 - **Your owner is needed** (a decision, an approval, something only they may share, a message
   about them or to them that they would want to see, a risk to their work): do not answer in the
   room. Ask in their DM with

@@ -124,11 +124,14 @@ def resolve_playbook(event_type, playbook, skills_root: Path) -> Optional[Path]:
 def unaddressed_room_message(headers) -> bool:
     """True only when the broker's headers say a room message names neither this agent nor its owner."""
     get = headers.get
-    if get("mentions_you") != "false" or get("channel_kind") == "dm":
+
+    def flag(key):  # a generic writer renders a Python bool as "True"
+        return str(get(key) or "").strip().lower()
+    if flag("mentions_you") != "false" or get("channel_kind") == "dm":
         return False
     if get("event_type") not in (None, "", "room.mention") or get("addressed_via") == "owner":
         return False
-    return all(get(flag) != "true" for flag in _ADDRESSED_FLAGS)
+    return all(flag(key) != "true" for key in _ADDRESSED_FLAGS)
 
 
 def resolve_task(headers, skills_root: Path) -> Optional[Path]:
