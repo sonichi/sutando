@@ -27,6 +27,8 @@ upload sink.
 
 Moved verbatim from CLAUDE.md "Vault — secure secret storage" (2026-10-16 context-budget diet):
 
+Interception: the s.space gateway bridge, Slack, Discord and Telegram bridges intercept `vault set KEY VALUE` from the owner (on s.space, the owner's DM with the agent) and store it in the Keychain before the task reaches the agent; on s.space a non-owner's `vault set` is redacted, not stored. As with any chat, the message itself stays in that conversation's history on the service. To keep a value out of chat entirely, run `python3 skills/secret-vault/secret-vault.py set KEY` on the Mac; it reads the value from stdin.
+
 Python: import `get_vault_key`/`list_vault_keys` from `src/vault_intercept.py` (path-bootstrap snippet: [Vault python usage](#vault-python-usage)).
 
 **CLI (for subprocesses):**
