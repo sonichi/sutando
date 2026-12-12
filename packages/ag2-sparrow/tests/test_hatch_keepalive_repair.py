@@ -28,6 +28,10 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
 import fcntl  # noqa: E402
+import importlib.util  # noqa: E402
+
+import tarfile  # noqa: E402
+import zipfile  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ag2_sparrow.adapters.hatch import cli as hatch_cli, keepalive  # noqa: E402
@@ -73,6 +77,14 @@ while True:
             sys.exit(1)
         time.sleep(0.02)
 """ % sys.executable
+# timeout(1) for a host that has none: the command's exit code, or 124 once the seconds are up.
+TIMEOUT = """#!%s
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+""" % sys.executable
 # `mv` that on its n-th call kills the script calling it, fails, or empties what it moves.
 KILLING_MV = """#!/bin/sh
 n=$(($(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1))
@@ -109,11 +121,13 @@ class Host(unittest.TestCase):
         self.token = self.home / ".config" / "ag2-sparrow" / "relay.env"
         self.token.parent.mkdir(parents=True)
         self.token.write_text("REMOTE_TASK_TOKEN=x\n")
-        executable(self.root / "stubs" / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
         executable(self.root / "stubs" / "mv", KILLING_MV)
         path = f"{self.root / 'stubs'}:/usr/bin:/bin"
-        if not shutil.which("flock", path=path):
-            executable(self.root / "stubs" / "flock", FLOCK)
+        for tool, stub in (("flock", FLOCK), ("timeout", TIMEOUT)):
+            if not shutil.which(tool, path=path):
+                executable(self.root / "stubs" / tool, stub)
+        self.config_dir = self.home / ".config" / "ag2-sparrow-hatch"
+        self.reqs = self.config_dir / "keepawake.requirements"
         self.env = {"HOME": str(self.home), "PATH": path,
                     "CALLS": str(self.root / "calls"), "RAN": str(self.root / "ran"),
                     "MV_COUNT": str(self.root / "mv-count")}
@@ -125,6 +139,12 @@ class Host(unittest.TestCase):
         path = self.root / name
         return path.read_text() if path.exists() else ""
 
+    def expire_backoff(self):
+        old = time.time() - (keepalive.BACKOFF_MIN + 1) * 60
+        failed = self.config_dir / "keepawake.failed"
+        if failed.exists():
+            os.utime(failed, (old, old))
+
     def pip_calls(self) -> list:
         return [line for line in self.read("calls").splitlines() if "pip install" in line]
 
@@ -134,9 +154,18 @@ class Install(Host):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, self.env, clear=True), \
                 mock.patch.object(hatch_cli, "find_reply_command", lambda: str(self.command)), \
+                mock.patch.object(keepalive, "_pip_download", self.fetched), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = hatch_cli.main(list(argv))
         return rc, out.getvalue(), err.getvalue()
+
+    def fetched(self, wheel, dest):
+        """What pip download leaves: the wheel and one dependency wheel; or what `self.fetch` says."""
+        shutil.copy(wheel, dest)
+        (dest / "Dep_Thing-2.0-py3-none-any.whl").write_bytes(b"a dependency")
+        for name, data in getattr(self, "extra", {}).items():
+            (dest / name).write_bytes(data)
+        return subprocess.CompletedProcess([], getattr(self, "fetch_rc", 0), "", "")
 
     def install(self, *flags):
         return self.cli("install", "--mxid", AGENT, "--no-service", "--no-start", *flags)
@@ -166,6 +195,13 @@ class Install(Host):
         text = script.read_text()
         self.assertIn(f"WHEEL={self.wheel}\n", text)
         self.assertIn(f"PIN={PIN}\n", text)
+        house = self.config_dir / "keepawake.wheels"
+        self.assertIn(f"HOUSE={house}\nREQS={self.reqs}\n", text)
+        self.assertEqual(sorted(p.name for p in house.iterdir()),
+                         ["Dep_Thing-2.0-py3-none-any.whl", self.wheel.name])
+        self.assertEqual(self.reqs.read_text(),
+                         f"dep-thing==2.0 --hash=sha256:{hashlib.sha256(b'a dependency').hexdigest()}\n"
+                         f"ag2-sparrow==9.9.9 --hash=sha256:{PIN}\n")
         self.assertIn(f"TOKEN={self.token}\n", text)
         self.assertTrue(text.endswith(f"\ntimeout 120 {self.command} keepalive keepawake 9>&- 8>&-\n"), text[-200:])
         self.assertEqual((self.config()["KEEPAWAKE_WHEEL"], self.config()["KEEPAWAKE_WHEEL_SHA256"]),
@@ -197,6 +233,19 @@ class Install(Host):
             self.assertEqual(rc, 2, flags)
             self.assertIn(shown, err)
         self.assertFalse(self.script().exists())
+
+    def test_dependency_wheels_that_cannot_be_fetched_or_are_not_wheels_refuse_the_install(self):
+        self.put_listener()
+        self.fetch_rc = 1
+        rc, out, err = self.pinned()
+        self.assertEqual(rc, 2)
+        self.assertIn("could not be fetched (pip download exited 1); nothing was installed", err)
+        self.fetch_rc, self.extra = 0, {"dep-1.0.tar.gz": b"a source archive"}
+        rc, out, err = self.pinned()
+        self.assertEqual(rc, 2)
+        self.assertIn("dep-1.0.tar.gz is not a wheel", err)
+        self.assertNotIn("REQUIRED", out)
+        self.assertFalse(self.script().exists() or self.reqs.exists())
 
     def test_without_a_wheel_the_scheduled_command_is_keepawake_itself(self):
         self.put_listener()
@@ -258,11 +307,13 @@ class Run(Host):
         cfg = {"REPLY_COMMAND": str(self.command), "SPARROW_PYTHON": str(self.python),
                "KEEPAWAKE_WHEEL": str(self.wheel), "KEEPAWAKE_WHEEL_SHA256": PIN,
                "KEEPALIVE_LOG": str(self.root / "keepalive.log"), "STATE_DIR": str(self.root / "state")}
-        self.config_dir = self.home / ".config" / "ag2-sparrow-hatch"
         self.config_dir.mkdir(parents=True, exist_ok=True)
         (self.config_dir / "config").write_text("")
+        (self.config_dir / "keepawake.wheels").mkdir(exist_ok=True)
+        self.reqs.write_text("")
         (self.config_dir / "keepawake.enabled").write_text("")
         with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(keepalive, "PROBE_TIMEOUT_S", getattr(self, "probe_timeout", 20)), \
                 mock.patch.object(sys, "prefix", str(self.venv) if venv else sys.base_prefix), \
                 mock.patch.object(sys, "_base_executable", str(self.python), create=True):
             text = keepalive.render_repair(cfg)
@@ -276,9 +327,10 @@ class Run(Host):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         pip = self.pip_calls()
-        self.assertEqual(len(pip), 2, pip)
-        self.assertTrue(pip[0].endswith(f"--force-reinstall --no-deps {self.wheel}"), pip[0])
-        self.assertTrue(pip[1].endswith(f"--disable-pip-version-check {self.wheel}"), pip[1])
+        house = self.config_dir / "keepawake.wheels"
+        self.assertEqual(pip, ["-m pip install --isolated --disable-pip-version-check --no-index "
+                               f"--find-links {house} --only-binary :all: --require-hashes "
+                               f"--force-reinstall -r {self.reqs}"])
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
         self.assertTrue((self.root / "state" / "hatch-keepalive-repair.log").is_file())
         line = r.stdout.strip()
@@ -325,8 +377,10 @@ class Run(Host):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         calls = self.read("calls").splitlines()
         self.assertRegex(calls[0], rf"^-m venv {self.venv}\.new\.\d+$")
-        self.assertTrue(calls[1].endswith(f"--disable-pip-version-check {self.wheel}"), calls[1])
-        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1].endswith(f"--require-hashes -r {self.reqs}"), calls[1])
+        # Once in place, pip writes the commands again, so they name the final path.
+        self.assertTrue(calls[2].endswith(f"--require-hashes --force-reinstall --no-deps -r {self.reqs}"), calls[2])
+        self.assertEqual(len(calls), 3)
         self.assertFalse((self.venv / "old-file").exists())
         self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
@@ -343,7 +397,7 @@ class Run(Host):
         self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
         self.assertEqual(self.read("ran"), "")
 
-    def test_two_runs_at_once_install_once_and_the_second_exits_quietly(self):
+    def test_two_runs_at_once_install_once_and_the_second_says_it_is_busy(self):
         script = self.render(venv=True)
         env = {**self.env, "PIP_SLEEP": "2"}
         first = subprocess.Popen([str(script)], env=env, stdout=subprocess.PIPE, text=True)
@@ -351,12 +405,13 @@ class Run(Host):
         while not self.pip_calls() and time.time() < deadline:
             time.sleep(0.05)
         second = subprocess.run([str(script)], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual((second.returncode, second.stdout, second.stderr), (0, "", ""))
+        self.assertEqual((second.returncode, second.stderr), (0, ""))
+        self.assertRegex(second.stdout, r"^\S+ repair outcome=busy reason=another-run-holds-the-lock\n$")
         out, _ = first.communicate(timeout=30)
         self.assertEqual(first.returncode, 0)
         self.assertEqual(out.count("repair outcome=reinstalled"), 1)
         self.assertEqual(len([c for c in self.read("calls").splitlines() if c.startswith("-m venv")]), 1)
-        self.assertEqual(len(self.pip_calls()), 1)
+        self.assertEqual(len(self.pip_calls()), 2)
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
     def test_a_run_killed_mid_install_leaves_no_half_environment_and_the_next_run_finishes(self):
@@ -400,8 +455,8 @@ class Run(Host):
         outs = [run.communicate(timeout=30)[0] for run in runs]
         self.assertEqual([run.returncode for run in runs], [0, 0])
         self.assertEqual(sorted(out.count("repair outcome=reinstalled") for out in outs), [0, 1])
-        self.assertIn("", outs)
-        self.assertEqual(len(self.pip_calls()), 1)
+        self.assertEqual(sorted(out.count("repair outcome=busy") for out in outs), [0, 1])
+        self.assertEqual(len(self.pip_calls()), 2)
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
     def no_flock_path(self) -> str:
@@ -485,6 +540,7 @@ class Run(Host):
                 else:
                     self.assertFalse((self.root / "venv.switching").exists())
                 (self.root / "mv-count").unlink()
+                self.expire_backoff()
                 r = self.go(script)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual((self.left(), self.read("ran")), (["venv"], "keepalive keepawake\n"))
@@ -504,7 +560,7 @@ class Run(Host):
                     (self.root / "mv-count").unlink()
                     r = self.go(script)
                     self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
-                    self.assertEqual(len(self.pip_calls()), 1)
+                    self.assertEqual(len(self.pip_calls()), 2)
                     # The command ran in place, and only then did the backup and the journal go.
                     self.assertEqual(self.left(), ["venv"])
                     self.assertFalse((self.venv / "old-file").exists())
@@ -535,10 +591,11 @@ class Run(Host):
         new = self.root / "venv.new.1"
         executable(new / "bin" / "ag2-sparrow-hatch", "#!/bin/sh\nexit 1\n")
         executable(self.root / "venv.old" / "bin" / "ag2-sparrow-hatch", LISTENER)
+        shutil.copy(self.python, new / "bin" / "python")
         (self.root / "venv.switching").write_text(f"{new}\n")
-        r = self.go(script)
+        r = self.go(script, FAIL_UNDER=f"{self.venv}/")
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
-        self.assertEqual((self.left(), self.pip_calls()), (["venv"], []))
+        self.assertEqual((self.left(), len(self.pip_calls())), (["venv"], 1))
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
     def test_a_rollback_stopped_at_any_rename_ends_with_the_old_environment_and_one_blocked_line(self):
@@ -556,13 +613,17 @@ class Run(Host):
                         self.assertEqual(r.returncode, 1)
                         lines = r.stdout.splitlines()
                         self.assertEqual(len(lines), 1, lines)
-                        self.assertRegex(lines[0], r" repair outcome=blocked reason=command-still-missing see=")
+                        self.assertRegex(lines[0], r" repair outcome=blocked reason=(command-still-missing see=|backoff last=)")
                         self.assertTrue((self.venv / "old-file").exists())
-                        self.assertEqual((self.left(), self.journal()),
-                                         (["venv", "venv.switching"], "restored\n"))
+                        self.assertFalse((self.root / "venv.old").exists())
+                        if (how, step) != ("FAIL_AT_MV", "6"):
+                            # (A journal that could not be rewritten is dropped; the old one is in place.)
+                            self.assertEqual((self.left(), self.journal()),
+                                             (["venv", "venv.switching"], "restored\n"))
                     self.assertEqual(self.read("ran"), "")
                     self.assertTrue(self.wheel.is_file())
                     # Once the new one can run in place, the next run gets there.
+                    self.expire_backoff()
                     r = self.go(script)
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertEqual((self.left(), self.read("ran")), (["venv"], "keepalive keepawake\n"))
@@ -627,12 +688,172 @@ class Run(Host):
         r = self.go(script)
         self.assertEqual((r.returncode, r.stdout, self.read("ran")), (0, NOT_ENABLED, ""))
 
+    def test_a_repair_that_failed_is_not_tried_again_until_the_backoff_is_over(self):
+        script = self.old_venv()
+        r = self.go(script, PIP_FAILS="1")
+        self.assertIn("repair outcome=blocked reason=pip-install see=", r.stdout)
+        calls = self.read("calls")
+        r = self.go(script)
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, rf"^\S+ repair outcome=blocked reason=backoff last=pip-install "
+                                   rf"retry-after={keepalive.BACKOFF_MIN}m\n$")
+        self.assertEqual((self.read("calls"), self.read("ran")), (calls, ""))
+        self.expire_backoff()
+        r = self.go(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("repair outcome=reinstalled", r.stdout)
+        self.assertFalse((self.config_dir / "keepawake.failed").exists())
+
+    def test_a_probe_that_hangs_is_cut_off_counts_as_not_running_and_frees_the_lock(self):
+        self.put_listener()
+        self.probe_timeout = 1
+        script = self.render()
+        began = time.time()
+        r = self.go(script, PROBE_SLEEP="60")
+        self.assertLess(time.time() - began, 30)
+        # The hung command counts as not running, so it is reinstalled; the new one answers.
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=reinstalled wheel=\S+\n$")
+        self.assertEqual((len(self.pip_calls()), self.read("ran")), (1, "keepalive keepawake\n"))
+        self.assertFalse(self.held("keepawake.lock") or self.held("keepawake.switch"))
+
+    def test_a_recorded_wheelhouse_that_is_gone_is_refused(self):
+        script = self.render()
+        self.reqs.unlink()
+        r = self.go(script)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("repair outcome=refused reason=wheelhouse-missing", r.stdout)
+        self.assertEqual((self.pip_calls(), self.read("ran")), ([], ""))
+
     def test_the_script_holds_its_paths_as_shell_words(self):
         self.wheel = self.wheel.with_name("ag2 sparrow.whl")
         self.wheel.write_bytes(WHEEL_BYTES)
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"WHEEL={shlex.quote(str(self.wheel))}\n", (self.root / "keepawake.sh").read_text())
+
+
+def make_wheel(directory: Path, name: str, version: str, requires=(), console=False) -> Path:
+    """A pure-Python wheel pip installs; with `console`, it carries the listener's command."""
+    info = f"{name}-{version}.dist-info"
+    files = {f"{name}/__init__.py": (
+        "import os, sys\n\n\ndef main():\n    if sys.argv[1:] == ['--help']:\n        return 0\n"
+        "    with open(os.environ['RAN'], 'a') as fh:\n        fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "    return 0\n"),
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        + "".join(f"Requires-Dist: {r}\n" for r in requires),
+        f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
+    if console:
+        files[f"{info}/entry_points.txt"] = f"[console_scripts]\nag2-sparrow-hatch = {name}:main\n"
+    files[f"{info}/RECORD"] = "".join(f"{path},,\n" for path in [*files, f"{info}/RECORD"])
+    wheel = directory / f"{name}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for path, text in files.items():
+            archive.writestr(path, text)
+    return wheel
+
+
+@unittest.skipUnless(importlib.util.find_spec("pip") and importlib.util.find_spec("ensurepip"),
+                     "needs pip and venv with pip")
+class RealPip(Host):
+    """The script with a real venv and a real pip, against wheels made here; no network."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.root / "index"
+        self.source.mkdir()
+        make_wheel(self.source, "demo_dep", "1.0")
+        self.wheel = make_wheel(self.wheel.parent, "demo_listener", "1.0", ["demo_dep==1.0"], console=True)
+        self.venv = self.root / "venv"
+        self.command = self.venv / "bin" / "ag2-sparrow-hatch"
+        self.config_dir.mkdir(parents=True)
+        (self.config_dir / "config").write_text("")
+        (self.config_dir / "keepawake.enabled").write_text("")
+        (self.venv / "old-file").parent.mkdir()
+        (self.venv / "old-file").write_text("")
+        self.house = self.config_dir / "keepawake.wheels"
+        # pip download at install time reads the index its environment names: here, a directory.
+        fetch = {**self.env, "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(self.source)}
+        with mock.patch.dict(os.environ, fetch, clear=True):
+            self.assertEqual(keepalive.build_wheelhouse(str(self.wheel), keepalive.file_sha256(self.wheel)), "")
+        cfg = {"REPLY_COMMAND": str(self.command), "SPARROW_PYTHON": str(self.venv / "bin" / "python"),
+               "KEEPAWAKE_WHEEL": str(self.wheel), "KEEPAWAKE_WHEEL_SHA256": keepalive.file_sha256(self.wheel),
+               "KEEPALIVE_LOG": str(self.root / "keepalive.log"), "STATE_DIR": str(self.root / "state")}
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(sys, "prefix", str(self.venv)):
+            self.script = executable(self.root / "keepawake.sh", keepalive.render_repair(cfg))
+
+    def go(self, **extra):
+        return subprocess.run([str(self.script)], env={**self.env, **extra}, capture_output=True,
+                              text=True, timeout=300)
+
+    def refused(self, r):
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=pip-install see=\S+\n$")
+        self.assertTrue((self.venv / "old-file").exists())
+        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertEqual(self.read("ran"), "")
+
+    def test_the_wheelhouse_holds_the_wheel_and_its_dependency_each_by_sha256(self):
+        self.assertEqual(sorted(p.name for p in self.house.iterdir()),
+                         ["demo_dep-1.0-py3-none-any.whl", "demo_listener-1.0-py3-none-any.whl"])
+        self.assertEqual(self.reqs.read_text(), "".join(
+            f"{name}==1.0 --hash=sha256:{keepalive.file_sha256(self.house / wheel)}\n"
+            for name, wheel in (("demo-dep", "demo_dep-1.0-py3-none-any.whl"),
+                                ("demo-listener", "demo_listener-1.0-py3-none-any.whl"))))
+
+    def test_the_reinstalled_command_names_the_final_path_and_runs(self):
+        r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr + self.read("state/hatch-keepalive-repair.log"))
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=reinstalled wheel=\S+\n$")
+        launcher = self.command.read_text()
+        self.assertIn(str(self.venv / "bin" / "python"), launcher.split("\n", 3)[0] + launcher.split("\n", 3)[1])
+        self.assertNotIn("venv.new.", launcher)
+        self.assertEqual(self.read("ran"), "keepalive keepawake\n")
+        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertFalse((self.venv / "old-file").exists())
+
+    def test_a_dependency_wheel_whose_bytes_changed_is_refused(self):
+        with (self.house / "demo_dep-1.0-py3-none-any.whl").open("ab") as fh:
+            fh.write(b"\n")
+        self.refused(self.go())
+
+    def test_a_dependency_offered_only_by_a_configured_index_is_refused(self):
+        # The wheelhouse lacks the dependency; the environment and a pip config file both name
+        # a place that has the very same wheel. Neither is read.
+        (self.house / "demo_dep-1.0-py3-none-any.whl").unlink()
+        conf = self.root / "pip.conf"
+        conf.write_text(f"[global]\nfind-links = {self.source}\n")
+        for env in ({"PIP_CONFIG_FILE": str(conf)}, {"PIP_FIND_LINKS": str(self.source)},
+                    {"PIP_EXTRA_INDEX_URL": f"file://{self.source}", "PIP_NO_INDEX": "0"}):
+            with self.subTest(env=sorted(env)):
+                (self.config_dir / "keepawake.failed").unlink(missing_ok=True)
+                self.refused(self.go(**env))
+
+    def test_another_build_of_a_dependency_is_refused_wherever_it_comes_from(self):
+        # Same name and version, other bytes, in the wheelhouse itself: its sha256 is not the recorded one.
+        other = self.root / "other"
+        other.mkdir()
+        make_wheel(other, "demo_dep", "1.0", ["demo_listener"])
+        shutil.copy(other / "demo_dep-1.0-py3-none-any.whl", self.house)
+        self.refused(self.go())
+
+    def test_a_dependency_there_only_as_a_source_archive_is_refused(self):
+        (self.house / "demo_dep-1.0-py3-none-any.whl").unlink()
+        sdist = self.house / "demo_dep-1.0.tar.gz"
+        with tarfile.open(sdist, "w:gz") as archive:
+            setup = self.root / "setup.py"
+            setup.write_text("from setuptools import setup\nsetup(name='demo_dep', version='1.0')\n")
+            archive.add(setup, "demo_dep-1.0/setup.py")
+        self.reqs.write_text(self.reqs.read_text().replace(
+            self.reqs.read_text().splitlines()[0],
+            f"demo-dep==1.0 --hash=sha256:{keepalive.file_sha256(sdist)}"))
+        self.refused(self.go())
+        # pip never opened the archive: to it there was no such distribution at all.
+        said = self.read("state/hatch-keepalive-repair.log")
+        self.assertIn("No matching distribution found for demo-dep==1.0", said)
+        self.assertNotIn("setup.py", said)
+        self.assertNotIn("build", said.lower())
 
 
 if __name__ == "__main__":

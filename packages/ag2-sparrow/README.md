@@ -695,11 +695,23 @@ is no longer there, and nothing restarts Sparrow. Two things prevent that:
 - Give `install` the wheel it came from and that wheel's released sha256:
   `--wheel ~/.ag2-sparrow/wheel/ag2_sparrow-<version>-py3-none-any.whl
   --wheel-sha256 <sha256>`. `install` refuses a wheel whose sha256 differs
-  (exit 2, nothing written). Otherwise it records both in the config
+  (exit 2, nothing written). Otherwise it fetches the wheel's dependency
+  wheels once, with `pip download --only-binary :all:`, into
+  `~/.config/ag2-sparrow-hatch/keepawake.wheels/` beside a copy of the wheel,
+  and writes `keepawake.requirements`: one line per wheel there, each with its
+  exact version and sha256 (exit 2 if they cannot be fetched or one is not a
+  wheel). It records the wheel and its sha256 in the config
   (`KEEPAWAKE_WHEEL`, `KEEPAWAKE_WHEEL_SHA256`), writes
   `~/.config/ag2-sparrow-hatch/keepawake.sh`, and the `REQUIRED keepalive:`
   line names that script in place of the keepawake command. A later `install`
-  that names no wheel keeps the recorded one.
+  that names no wheel keeps what is recorded.
+
+What the sha256 values protect: the wheel's is the one you pass, which the
+served setup takes from the release; it is kept beside the wheel, not shipped
+inside the package, so it shows that the wheel has not changed since install,
+not who made it. The dependency wheels' values are taken when `install`
+fetches them, from whatever index pip is configured with at that moment, the
+same trust as the first `pip install`. After that nothing is fetched again.
 
 Each run of the script, in order:
 
@@ -716,23 +728,37 @@ Each run of the script, in order:
 2. **One run at a time.** It takes `flock -n` on
    `~/.config/ag2-sparrow-hatch/keepawake.lock` and keeps it for the life of
    the process; the kernel releases it when the process ends, however it ends,
-   so there is no stale lock to recover. A second run exits 0 and prints
-   nothing. Without `flock` on the host the script starts and repairs nothing
+   so there is no stale lock to recover. A second run exits 0 with one line,
+   `repair outcome=busy reason=another-run-holds-the-lock`. Without `flock` on the host the script starts and repairs nothing
    and prints `repair outcome=blocked reason=flock-missing needs=flock`: a
    start is guarded against a concurrent uninstall by the second lock below,
    so it is not made without one. A host without `flock` cannot run the
    listener through this script. So before served setup text passes `--wheel`
    on a hosted machine, a run there has to show that it has `flock` and that
    the script brings the listener back; neither has been shown yet.
-3. **Does the command run?** `<command> --help`. When it does, keepawake runs
-   under `timeout 120`, as before.
-4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
-   one. For a venv install a new environment is built beside the old one
-   (`<venv>.new.<pid>`), the wheel and its dependencies are installed there,
-   the new command is run there (`--help`), and only when it runs are its
-   commands pointed at the final path. Then the switch, below. An install
-   outside a venv has nothing to swap: pip reinstalls it in place. Then
-   keepawake runs and starts Sparrow.
+3. **Does the command run?** `<command> --help`, cut off after 20 seconds; a
+   command that hangs counts as one that does not run. When it runs, keepawake
+   runs under `timeout 120`, as before.
+4. **Otherwise, reinstall, offline.** The wheel's sha256 is checked against the
+   recorded one. Then pip installs only what `keepawake.requirements` lists,
+   only from `keepawake.wheels/`: `pip install --isolated --no-index
+   --find-links <wheels> --only-binary :all: --require-hashes -r
+   <requirements>`, with `PIP_CONFIG_FILE=/dev/null`. No index is contacted, no
+   source archive is built, pip's environment variables and the user's pip
+   configuration are not read, and a wheel whose sha256 is not the recorded one
+   is refused, whichever directory it sits in. (A machine-wide pip
+   configuration file is still read by pip; it cannot make pip accept a file
+   with another sha256.) For a venv install a new environment is built beside
+   the old one (`<venv>.new.<pid>`), the wheels are installed there and the new
+   command is run there (`--help`). Then the switch, below. An install outside
+   a venv has nothing to swap: pip reinstalls it in place. Then keepawake runs
+   and starts Sparrow. The venv step and each pip run are cut off after 10
+   minutes.
+5. **A repair that failed is not tried again for 30 minutes.** The reason is
+   kept in `keepawake.failed`; until then each run that finds the command not
+   running prints `repair outcome=blocked reason=backoff last=<reason>
+   retry-after=30m` and builds nothing. Running `install` again, or a command
+   that runs, clears it.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new
 environment's path: to a temporary file beside it, renamed into place and read
@@ -742,7 +768,9 @@ journal is not promised to survive a power loss. What is checked is the rename
 and the read-back. If any of that fails nothing is moved, the new environment is
 removed, and the line is `repair outcome=blocked reason=journal-not-written`.
 Then the old environment is renamed to `<venv>.old` and the new one into
-place, and its command is run. If it does not run, the new one is moved back
+place. A venv's commands name the path they were installed at, so pip writes
+them again in place (the same offline install with `--force-reinstall
+--no-deps`), and the command is run. If it does not run, the new one is moved back
 out, the old one is put back, and the journal is rewritten as `restored`.
 
 The backup and the journal are removed only after the command in the final path
@@ -770,8 +798,7 @@ reason=wheel-missing` or `reason=wheel-sha256-mismatch`, the run exits 1 and
 Sparrow is not started. A failed venv, pip or move step is `repair
 outcome=blocked reason=...` with the path of its output,
 `<state dir>/hatch-keepalive-repair.log`. The script needs `sh`,
-`flock`, `timeout`, `sha256sum` or `shasum`, and a `python3`; the wheel's dependencies
-come from the package index. After a self-upgrade the recorded wheel is the
+`flock`, `timeout`, `find`, `sha256sum` or `shasum`, and a `python3`. After a self-upgrade the recorded wheel is the
 older, pinned one: a reinstall puts that version back and the next keepawake
 upgrades again. The locks are the script's own: a self-upgrade in progress
 holds a different one, so a run that finds the command not running during an

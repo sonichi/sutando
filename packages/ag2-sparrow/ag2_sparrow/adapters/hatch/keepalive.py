@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -152,17 +153,20 @@ def keepawake_command(command: str) -> str:
 REPAIR_NAME = "keepawake.sh"
 REPAIR_MARKER = "# Written by ag2-sparrow-hatch install; re-run install to update it."
 REPAIR_TIMEOUT_S = 600
+PROBE_TIMEOUT_S = 20
+BACKOFF_MIN = 30
 # Placeholders are shell words install fills; the script runs with no ag2-sparrow importable.
 REPAIR_SCRIPT = """#!/bin/sh
 {marker}
-# The scheduled keepalive. When the listener's command no longer runs it reinstalls the wheel
-# recorded here, only while that wheel's sha256 is the recorded one, then runs keepawake.
+# Runs keepawake; when its command no longer runs, first reinstalls the recorded wheels offline.
 CMD={cmd}
 PY={py}
 BASE={base}
 VENV={venv}
 WHEEL={wheel}
 PIN={pin}
+HOUSE={house}
+REQS={reqs}
 LOG={log}
 OUT={out}
 ENABLED={enabled}
@@ -170,6 +174,7 @@ CONFIG={config}
 TOKEN={token}
 LOCK={lock}
 SWITCH={switch}
+FAILED={failed}
 STATE="$VENV.switching"
 NEW=
 
@@ -178,17 +183,21 @@ say() {{
   printf '%s\\n' "$line"
   printf '%s\\n' "$line" >>"$LOG" 2>/dev/null
 }}
+# A failed repair is not tried again for {backoff} minutes; its reason is kept for the line.
 fail() {{
+  printf '%s\\n' "$1" >"$FAILED" 2>/dev/null
   say "outcome=blocked reason=$1 see=$OUT"
   exit 1
 }}
 runs() {{
-  "$1" --help >/dev/null 2>&1 9>&- 8>&-
+  timeout {probe_timeout} "$1" --help >/dev/null 2>&1 9>&- 8>&-
 }}
+# Only the recorded wheels, each by its sha256: no index, no source build, no pip configuration.
 pip_install() {{
   python=$1
   shift
-  timeout {repair_timeout} "$python" -m pip install --disable-pip-version-check "$@" >>"$OUT" 2>&1 9>&- 8>&-
+  PIP_CONFIG_FILE=/dev/null timeout {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
+    --find-links "$HOUSE" --only-binary :all: --require-hashes "$@" -r "$REQS" >>"$OUT" 2>&1 9>&- 8>&-
 }}
 not_enabled() {{
   [ -n "$NEW" ] && rm -rf "$NEW"
@@ -207,7 +216,7 @@ switch_end() {{
 # Writes the journal by replacement and reads it back; nothing moves unless this returns 0.
 journal() {{
   tmp="$STATE.tmp.$$"
-  if printf '%s\\n' "$1" >"$tmp" && {{ sync "$tmp" 2>/dev/null || sync 2>/dev/null || :; }} \\
+  if printf '%s\\n' "$1" >"$tmp" && {{ timeout {probe_timeout} sync "$tmp" 2>/dev/null || :; }} \\
       && mv "$tmp" "$STATE" && [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$1" ]; then
     return 0
   fi
@@ -225,6 +234,10 @@ resolve() {{
       if [ -e "$VENV" ] && [ -e "$VENV.old" ]; then rm -rf "$VENV" || return 1; fi
       if [ -e "$VENV" ]; then mv "$VENV" "$VENV.old" || return 1; fi
       mv "$new" "$VENV" || return 1
+    fi
+    # A venv's commands name the path they were installed at, so pip writes them again in place.
+    if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
+      pip_install "$VENV/bin/python" --force-reinstall --no-deps
     fi
     if ! runs "$CMD" && [ -e "$VENV.old" ]; then
       if [ -n "$new" ] && [ -e "$VENV" ]; then mv "$VENV" "$new" || return 1; fi
@@ -252,7 +265,11 @@ if ! command -v flock >/dev/null 2>&1; then
 fi
 # One run at a time; the kernel drops the lock when this process ends, however it ends.
 exec 9>"$LOCK"
-flock -n 9 || exit 0
+if ! flock -n 9; then
+  say "outcome=busy reason=another-run-holds-the-lock"
+  exit 0
+fi
+mkdir -p "${{OUT%/*}}"
 
 if [ -n "$VENV" ] && [ -f "$STATE" ]; then
   switch_begin
@@ -275,21 +292,22 @@ if ! runs "$CMD"; then
     say "outcome=refused reason=wheel-sha256-mismatch wheel=$WHEEL"
     exit 1
   fi
-  mkdir -p "${{OUT%/*}}"
+  if ! [ -f "$REQS" ] || ! [ -d "$HOUSE" ]; then
+    say "outcome=refused reason=wheelhouse-missing wheels=$HOUSE"
+    exit 1
+  fi
+  if [ -n "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ]; then
+    say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"
+    exit 1
+  fi
   if [ -n "$VENV" ]; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
     rm -rf "$VENV".new.* "$STATE".tmp.*
     NEW="$VENV.new.$$"
-    "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
-    pip_install "$NEW/bin/python" "$WHEEL" || {{ rm -rf "$NEW"; fail pip-install; }}
+    timeout {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
+    pip_install "$NEW/bin/python" || {{ rm -rf "$NEW"; fail pip-install; }}
     # The old environment stays until the new one's command has run where it was built.
     runs "$NEW/bin/${{CMD##*/}}" || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
-    for made in "$NEW"/bin/*; do
-      if [ -f "$made" ] && ! [ -L "$made" ] && head -n 1 "$made" | grep -qF "$NEW"; then
-        sed "1s|$NEW|$VENV|" "$made" >"$made.moved" && chmod 755 "$made.moved" && mv "$made.moved" "$made" \\
-          || {{ rm -rf "$NEW"; fail rewrite; }}
-      fi
-    done
     switch_begin
     rm -rf "$VENV.old"
     journal "$NEW" || {{ rm -rf "$NEW"; fail journal-not-written; }}
@@ -303,12 +321,14 @@ if ! runs "$CMD"; then
     NEW=
   else
     switch_begin
-    pip_install "$PY" --force-reinstall --no-deps "$WHEEL" && pip_install "$PY" "$WHEEL" || fail pip-install
+    pip_install "$PY" --force-reinstall || fail pip-install
     runs "$CMD" || fail command-still-missing
     switch_end
   fi
   say "outcome=reinstalled wheel=$WHEEL"
 fi
+rm -f "$FAILED"
+if [ -n "$VENV" ]; then rm -rf "$VENV.old" "$VENV/.verified"; fi
 switch_begin
 {keepawake} 9>&- 8>&-
 """
@@ -347,6 +367,57 @@ def _take_switch(wait_s: float) -> "int | None":
                 os.close(fd)
                 return None
             time.sleep(0.1)
+
+
+def wheelhouse_path() -> Path:
+    """The wheels a reinstall may use: the pinned wheel and its dependencies, fetched by install."""
+    return _cli.config_path().with_name("keepawake.wheels")
+
+
+def requirements_path() -> Path:
+    """One line per wheel in the wheelhouse, each with its sha256."""
+    return _cli.config_path().with_name("keepawake.requirements")
+
+
+def failed_path() -> Path:
+    return _cli.config_path().with_name("keepawake.failed")
+
+
+def _pip_download(wheel: Path, dest: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "pip", "download", "--disable-pip-version-check",
+                           "--only-binary", ":all:", "--dest", str(dest), str(wheel)],
+                          capture_output=True, text=True, timeout=REPAIR_TIMEOUT_S)
+
+
+def build_wheelhouse(wheel: str, pin: str) -> str:
+    """Fetch `wheel`'s dependency wheels beside it and record every sha256, so a later
+    reinstall needs no index. '' when done, else why not; the wheel itself keeps `pin`."""
+    house, source = wheelhouse_path(), Path(wheel).expanduser()
+    fresh = house.with_name(house.name + ".new")
+    shutil.rmtree(fresh, ignore_errors=True)
+    fresh.mkdir(parents=True)
+    try:
+        fetched = _pip_download(source, fresh)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"the dependency wheels could not be fetched ({diagnostics.describe(e)})"
+    if fetched.returncode:
+        return f"the dependency wheels could not be fetched (pip download exited {fetched.returncode})"
+    lines = []
+    for path in sorted(fresh.iterdir()):
+        parts = path.name.split("-")
+        if path.suffix != ".whl" or len(parts) < 5:
+            return f"{path.name} is not a wheel; only wheels are installed by a reinstall"
+        digest = file_sha256(path)
+        if path.name == source.name and digest != pin:
+            return f"the fetched copy of {path.name} has sha256 {digest}, not the pinned {pin}"
+        name = re.sub(r"[-_.]+", "-", parts[0]).lower()
+        lines.append(f"{name}=={parts[1]} --hash=sha256:{digest}\n")
+    if not (fresh / source.name).is_file():
+        return f"pip download did not keep {source.name}"
+    shutil.rmtree(house, ignore_errors=True)
+    fresh.rename(house)
+    _cli._write(requirements_path(), "".join(lines), 0o600)
+    return ""
 
 
 def repair_path() -> Path:
@@ -393,9 +464,11 @@ def render_repair(cfg: dict) -> str:
              "log": str(log_path(cfg)), "out": str(_state_dir(cfg) / "hatch-keepalive-repair.log"),
              "enabled": str(enabled_path()), "config": str(_cli.config_path()),
              "token": str(_cli.device_env_path()), "lock": str(repair_lock_path()),
-             "switch": str(switch_lock_path())}
+             "switch": str(switch_lock_path()), "house": str(wheelhouse_path()),
+             "reqs": str(requirements_path()), "failed": str(failed_path())}
     return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
-                                switch_wait=SWITCH_WAIT_S,
+                                switch_wait=SWITCH_WAIT_S, probe_timeout=PROBE_TIMEOUT_S,
+                                backoff=BACKOFF_MIN,
                                 keepawake=keepawake_command(_command(cfg)),
                                 **{k: shlex.quote(v) for k, v in words.items()})
 
@@ -425,6 +498,7 @@ def disable_repair() -> None:
 def install_repair(cfg: dict) -> None:
     """Write the repair script for a recorded pinned wheel; without one, remove ours."""
     path = repair_path()
+    failed_path().unlink(missing_ok=True)
     if pinned_wheel(cfg):
         _cli._write(enabled_path(), "", 0o600)
         _cli._install_file(path, render_repair(cfg), 0o700, refuse_drift=False, force=True)

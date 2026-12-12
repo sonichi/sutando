@@ -958,6 +958,10 @@ def _install(args) -> int:
             print(f"error: {problem}", file=sys.stderr)
             return 2
         wheel, wheel_sha256 = str(Path(named[0]).expanduser().resolve()), named[1]
+        problem = keepalive.build_wheelhouse(wheel, wheel_sha256)
+        if problem:
+            print(f"error: {problem}; nothing was installed", file=sys.stderr)
+            return 2
     if instance and not _INSTANCE["name"]:
         print(f"NOTE instance: GATEWAY_INSTANCE {instance} is kept under the unsuffixed names an "
               "earlier install used for it")
