@@ -52,12 +52,14 @@ task-last; until then both parsers exist and are named for their trust model.
 
 from __future__ import annotations
 
+import bisect
 import glob
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -963,6 +965,77 @@ def _month_partitions(archive_root: Path) -> list[str]:
             _MONTH_DIRS_CACHE.clear()
         _MONTH_DIRS_CACHE[str(archive_root)] = (mtime_ns, months)
     return months
+
+
+# A hit needs the same directory (device, inode, ctime: a restore can set mtime back, never
+# ctime) and mtime, scanned over a tick after both so no same-tick change hides.
+_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int, int], int, tuple[str, ...],
+                                       tuple[str, ...], tuple[str, ...]]] = {}
+_ARCHIVE_LISTING_CACHE_MAX = 128
+_MTIME_TICK_NS = 2_000_000_000
+
+
+def _entry_type(entry: os.DirEntry) -> bool | None:
+    """Whether the entry is a directory, or None when that can change without
+    the parent's mtime (a symlink) or could not be read: never cached."""
+    try:
+        if entry.is_symlink():
+            return None
+        return entry.is_dir()
+    except OSError:
+        return None
+
+
+def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """(sorted entry names, sorted subdirectory names, sorted names whose type
+    `_entry_type` left open) of `directory`, cached against its identity, mtime and
+    ctime; a missing or unreadable directory is empty and drops its cached listing."""
+    key = str(directory)
+    try:
+        st = directory.stat()
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        stamp = None
+    hit = _ARCHIVE_LISTING_CACHE.get(key) if stamp is not None else None
+    if hit is not None and hit[0] == stamp and hit[1] - max(stamp[2], stamp[3]) > _MTIME_TICK_NS:
+        return hit[2], hit[3], hit[4]
+    scanned_at = time.time_ns()
+    try:
+        with os.scandir(directory) as entries:
+            found = [(e.name, _entry_type(e)) for e in entries]
+    except (OSError, ValueError):
+        _ARCHIVE_LISTING_CACHE.pop(key, None)
+        return (), (), ()
+    names = tuple(sorted(name for name, _ in found))
+    subdirs = tuple(sorted(name for name, is_dir in found if is_dir))
+    unsettled = tuple(sorted(name for name, is_dir in found if is_dir is None))
+    if stamp is not None:
+        if len(_ARCHIVE_LISTING_CACHE) >= _ARCHIVE_LISTING_CACHE_MAX:
+            _ARCHIVE_LISTING_CACHE.clear()
+        _ARCHIVE_LISTING_CACHE[key] = (stamp, scanned_at, names, subdirs, unsettled)
+    return names, subdirs, unsettled
+
+
+def archive_names_with_prefix(directory: Path, prefix: str) -> list[str]:
+    """Entry names in `directory` that start with `prefix`, ascending.
+    Literal: no glob metacharacters, so an id can never widen the match."""
+    names = _archive_listing(directory)[0]
+    i = bisect.bisect_left(names, prefix)
+    out = []
+    while i < len(names) and names[i].startswith(prefix):
+        out.append(names[i])
+        i += 1
+    return out
+
+
+def archive_subdirs(directory: Path) -> tuple[str, ...]:
+    """Subdirectory names of `directory` (any name, not only months), ascending.
+    Symlinks and entries whose type could not be read are checked on every call."""
+    _, subdirs, unsettled = _archive_listing(directory)
+    if not unsettled:
+        return subdirs
+    live = tuple(name for name in unsettled if os.path.isdir(os.path.join(directory, name)))
+    return tuple(sorted(subdirs + live)) if live else subdirs
 
 
 def find_archived_task(tasks_dir: Path, task_id: str, *, include_live: bool = True) -> Path | None:
