@@ -15,7 +15,7 @@ contracts are in [`docs/worker-pool-design.md`](../../docs/worker-pool-design.md
 - `pool_beat.py` — refresh liveness; worker writers watch the tmux CLI PID each second and check PID reuse before each refresh. Unreadable process metadata is nonfatal.
 - `spawn_worker.py` — mint a worker: identity records, delivery folder, tmux session, watcher, detached worker beat; refuses before any side effect, rolls back on a launcher failure.
 - `create_worker.py` — the one command that spawns and registers under the roster lock, so the roster cannot go stale. By default it then starts the worker's own s.space identity (below).
-- `pool_identity_request.py` — that default identity step: picks the agent's label and runs `pool_identity.py add --device-flow` in the background.
+- `pool_identity_request.py` — that default identity step: picks the agent's label and runs `pool_identity.py add --device-flow` in the background. It also finds the workers that still have no agent of their own (`unlinked`) and asks the owner for them: `pool_identity.py link --missing` posts one card per such worker in the owner's DM, and its "Give <worker> its own agent" button starts the same approval flow; `pool_identity.py link <worker>` sends the approval link at once. A worker is asked once.
 - `rename_worker.py` — change a worker's base routing alias after creation: `python3 skills/worker-pool/scripts/rename_worker.py --worker <id-or-label> --label "<new alias>" [--workspace W]`. The id and its tmux session name stay.
 - `apply_profile_label_overrides.py` — apply an s.space profile's complete worker display-label map from JSON stdin with `--workspace W --profile-mxid M --config-version N`.
 - `worker_bootstrap.py` — a worker session's first-turn decision (worker vs core mode) from its env.
@@ -207,7 +207,9 @@ disabled or parked, read the `pool-worker-identity` row of `python3 src/health-c
 pool worker with no serving identity of its own that the switch does not cover, with its reason (`no_identity`,
 `disabled`, `record_missing`, `record_unreadable`) and the fix (give it its own agent; for `no_identity` only, the
 switch plus a reseat). It reads the host's current switch, so it says what each seat gets from its next launch; a
-running seat keeps the value it was launched with until it is reseated. The
+running seat keeps the value it was launched with until it is reseated. A worker the switch covers still has no
+agent of its own: the row, still `ok`, names each one and the command that asks the owner to link it
+(`pool_identity.py link --missing`). The
 proxy re-runs the resolver at most every 30 s, so a record or checkout change reaches a running seat within 30 s
 with no reseat, while the switch takes effect only after a reseat. With no resolver the proxy refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`

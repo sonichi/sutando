@@ -294,6 +294,35 @@ def expired_card(worker: str, worker_label: str, label: str, expires_at: float, 
                                       f"at {until}; nothing was set up. Ask me for a new link."))
 
 
+def link_text(worker_label: str) -> str:
+    """What the owner's click on a link card says."""
+    return f"Give {worker_label} its own agent"
+
+
+def link_note(worker_label: str, label: str) -> str:
+    """The owner's DM when no link card can be posted: what is missing and what to ask for."""
+    worker_label, label = _md(worker_label), _md(label)
+    return (f"[dm-only]\n**Your worker {worker_label} has no agent of its own**\n\nIt answers through your main "
+            f"agent, or not at all in rooms. Ask me to link {worker_label} and I send you an approval link for "
+            f"its own agent, \"{label}\".")
+
+
+def link_card(worker: str, worker_label: str, label: str, *, server: str, subtitle: str) -> tuple:
+    """(body, card) for a worker with no agent of its own: one tap starts the approval flow creation runs."""
+    return ac.build(card_id(worker, server), "pending", title=worker_label, subtitle=subtitle,
+                    avatar_=ac.avatar(seed=label), status="No agent of its own",
+                    text=f"{worker_label} has no agent of its own, so it answers through your main agent, or "
+                         "not at all in rooms. With its own agent it works in rooms as itself.",
+                    fields=[{"label": "Agent", "value": label}] + ([{"label": "Server", "value": server}]
+                                                                    if server else []),
+                    buttons=[ac.button(link_text(worker_label), "reply", style="primary",
+                                       reply=link_text(worker_label), command=ac.reply(CARD_KIND, worker, RESEND),
+                                       disabled=False)],
+                    note="You get an approval link that works for 15 minutes.", note_tone="dim",
+                    body=ac.body_line(f"Pool worker {worker_label} has no agent of its own. Ask me to link "
+                                      f"{worker_label} for an approval link."))
+
+
 @dataclass
 class CardSink:
     """Approval cards in the owner's checked DM, posted as the core's own agent on connection `lane`;
@@ -364,6 +393,8 @@ def _record_lock(workspace: Optional[Path], worker: str):
 
 RESEND_STALE_S = 15 * 60
 WITHDRAWN, RETIRED_AFTER_APPROVAL = "withdrawn", "retired_after_approval"
+# A link card was posted and no device flow has started: its button starts one (`resend`).
+INVITED = "invited"
 
 
 def withdrawn_note(worker_label: str, label: str) -> str:
@@ -542,6 +573,46 @@ def resend_failed(workspace: Optional[Path], worker: str, resend_id: str, why: s
     send(f"[dm-only]\nI couldn't make a new approval link for {who}: {why}. Tap \"{resend_text(who)}\" on the "
          "card to try again.")
     return True
+
+
+def invite(worker: str, *, label: str, display_name: str = "", worker_label: str = "",
+           workspace: Optional[Path] = None, vault=None, lane: Optional[str] = None,
+           deliver: Optional[Callable[[str], object]] = None, cards: Optional[CardSink] = None,
+           clock=time.time) -> dict:
+    """Ask the owner to give `worker` its own agent, without starting a device flow: a link card in their
+    DM whose one button starts the flow `resend` runs (the text note when no card can be posted).
+    {status: invited, label, card} once, and {status: skipped, why} for a worker that already has an
+    approval record, so a worker is asked at most once and an open or finished approval is left alone."""
+    core = pp.core_lane(workspace, lane)
+    server, who = str(core.get("server") or ""), worker_label or worker
+    with _record_lock(workspace, worker):
+        rec = read_record(workspace, worker)
+        if rec.get("label"):
+            return {"status": "skipped", "why": _why_not(worker, rec, clock())
+                    or f"{rec.get('worker_label') or who} already has a card to get a link from"}
+        record = {"label": label, "display_name": display_name, "worker_label": who, "rotate": False,
+                  "lane": core.get("instance"), "server": server, "own_dirs": True, "state": INVITED,
+                  "invited_at": clock()}
+        write_record(workspace, worker, record)
+    if cards is None and deliver is None:
+        cards = default_cards(workspace, core, vault)
+    shown = ""
+    if cards is not None:
+        try:
+            shown = cards.show(*link_card(worker, who, label, server=server,
+                                          subtitle=worker_subtitle(workspace, worker)),
+                               f"{CARD_KIND}:{worker}:{secrets.token_hex(6)}:{INVITED}")
+        except (ac.CardError, OSError):
+            shown = ""
+    if shown:
+        with _record_lock(workspace, worker):
+            now = read_record(workspace, worker)
+            if now.get("state") == INVITED:
+                write_record(workspace, worker, {**now, "room": cards.room, "event_id": shown})
+    else:
+        (deliver or (lambda text: send_to_owner(workspace or connections._workspace(None), text)))(
+            link_note(who, label))
+    return {"status": INVITED, "label": label, "card": bool(shown)}
 
 
 def connect(worker: str, *, label: str, display_name: str = "", worker_label: str = "", rotate: bool = False,

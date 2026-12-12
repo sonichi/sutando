@@ -35,7 +35,7 @@ FLAG = "WORKER_POOL_IDENTITY_ON_CREATE"
 DEFAULT_WAIT_S = 20.0
 MAX_LABEL = 32
 # Approval records in these states name an agent that exists or may still be approved.
-_HOLDS_LABEL = ("pending", "resending", "done")
+_HOLDS_LABEL = ("pending", "resending", "done", "invited")
 
 
 def on_by_default(environ=None) -> bool:
@@ -168,6 +168,62 @@ def _request(ws: Path, wid: str, worker_label: str, *, repo, lane, wait_s, spawn
             return {"status": "starting", "label": label,
                     "why": f"the approval link was not confirmed within {int(wait_s)}s; see {log}"}
         sleep(0.25)
+
+
+LINK_COMMAND = "python3 skills/worker-pool/scripts/pool_identity.py link --missing"
+
+
+def unlinked(workspace: Path) -> list:
+    """The live roster workers with no agent identity row at all, in roster order:
+    [{worker, label, link}], `link` the state of the approval already asked for ("" when none was:
+    "invited", "pending", "expired", "failed", ...). A worker whose identity is disabled or parked has one."""
+    import connections
+    import pool_device_connect as dc
+    import pool_roster as pr
+    rows = (pr.load_roster(workspace) or {}).get("workers") or {}
+    out = []
+    for wid, row in rows.items():
+        if not isinstance(row, dict) or row.get("state") == "retired" or connections.worker_identities(wid, workspace):
+            continue
+        rec = dc.read_record(workspace, wid)
+        state = str(rec.get("state") or "") if rec.get("label") else ""
+        if state == "pending" and float(rec.get("expires_at") or 0) <= time.time():
+            state = "expired"
+        out.append({"worker": wid, "label": str(row.get("display_label") or row.get("label") or wid), "link": state})
+    return out
+
+
+def invite_unlinked(workspace: Path, *, lane: Optional[str] = None, invite=None) -> list:
+    """A link card (`pool_device_connect.invite`) for every `unlinked` worker that has no approval record
+    yet: [{worker, label, status, agent?, card?, why?}], `label` the worker's name and `agent` the agent's
+    label. Nothing is started for a worker already asked."""
+    import pool_device_connect as dc
+    import pool_provision as pp
+    invite = invite or dc.invite
+    out = []
+    for row in unlinked(workspace):
+        wid, name = row["worker"], row["label"]
+        if row["link"]:
+            out.append({"worker": wid, "label": name, "status": "skipped", "why": f"already asked ({row['link']})"})
+            continue
+        try:
+            agent = free_label(slug(name, wid), *taken_labels(workspace, wid))
+            got = invite(wid, label=agent, display_name="" if name == wid else name[:64], worker_label=name,
+                         workspace=workspace, lane=lane)
+        except (pp.ProvisionError, ValueError, OSError) as e:
+            got = {"status": "skipped", "why": f"{type(e).__name__}: {e}"[:300]}
+        out.append({**got, "worker": wid, "label": name, **({"agent": got["label"]} if got.get("label") else {})})
+    return out
+
+
+def link_prompt(workspace: Path) -> str:
+    """One line naming the workers with no agent of their own and the command that asks the owner; "" for none."""
+    rows = unlinked(workspace)
+    if not rows:
+        return ""
+    names = ", ".join(r["label"] for r in rows)
+    return (f"{len(rows)} pool worker(s) have no agent of their own ({names}); `{LINK_COMMAND}` sends the owner "
+            "one card each to approve an agent for it")
 
 
 def describe(out: dict) -> str:
