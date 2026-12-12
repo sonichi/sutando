@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The bridge's archive lookups (`_delivered_copy_exists`, `_archived_task_file`)
-run per in-flight task on every poll pass. Each lookup used to list the whole
+"""The bridge's archive lookups (`_delivered_copy_exists`, `_archived_task_file`,
+`_task_archived`) run per in-flight task on every poll pass. Each lookup used to list the whole
 archive root (~31k results / ~20k tasks on a long-lived host), several times a
 call. A repeated lookup against an unchanged archive must not list the root
 again, and must answer exactly what the glob-based lookups answered.
@@ -111,6 +111,13 @@ class RepeatedLookupsDoNotRelistTheRoot(_Base):
         self.assertEqual(n, 0, f"tasks archive root re-listed {n} times across 5 lookups "
                                "of an unchanged archive")
 
+    def test_task_archived_lookup(self):
+        # Asked for every replayed task on reconnect: a miss must not list the root.
+        gw._task_archived(TID)
+        n = self._count_root_listings(self.tasks, lambda: gw._task_archived(TID))
+        self.assertEqual(n, 0, f"tasks archive root re-listed {n} times across 5 "
+                               "_task_archived lookups of an unchanged archive")
+
 
 class AnswersMatchTheGlobLookups(_Base):
     LAYOUTS = {
@@ -151,6 +158,7 @@ class AnswersMatchTheGlobLookups(_Base):
                     (self.tasks / rel).write_text("task")
                 try:
                     self.assertEqual(gw._archived_task_file(TID), _old_archived(self.tasks, TID))
+                    self.assertEqual(gw._task_archived(TID), _old_archived(self.tasks, TID) is not None)
                 finally:
                     for rel in rels:
                         (self.tasks / rel).unlink()
@@ -173,12 +181,14 @@ class AFreshArchiveEntryIsSeenAtOnce(_Base):
     def test_new_month_partition_after_warmup(self):
         self.assertFalse(gw._delivered_copy_exists(TID))
         self.assertIsNone(gw._archived_task_file(TID))
+        self.assertFalse(gw._task_archived(TID))
         for d in (self.results, self.tasks):
             (d / "2027-01").mkdir()
         (self.results / "2027-01" / f"{TID}.txt").write_text("reply")
         (self.tasks / "2027-01" / f"{TID}.txt").write_text("task")
         self.assertTrue(gw._delivered_copy_exists(TID))
         self.assertEqual(gw._archived_task_file(TID), self.tasks / "2027-01" / f"{TID}.txt")
+        self.assertTrue(gw._task_archived(TID))
 
     def test_write_in_the_same_tick_as_the_scan(self):
         st = self.results.stat()

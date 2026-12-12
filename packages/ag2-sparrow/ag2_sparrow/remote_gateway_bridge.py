@@ -7364,8 +7364,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
 
 def _task_archived(tid: str) -> bool:
     """Flat `tasks/archive/<tid>.txt` or month-partitioned `tasks/archive/YYYY-MM/<tid>.txt`."""
-    archive = TASKS_DIR / "archive"
-    return (archive / f"{tid}.txt").exists() or next(archive.glob(f"*/{tid}.txt"), None) is not None
+    return _archived_task_file(tid) is not None
 
 
 def _staged_live(tid: str) -> bool:
