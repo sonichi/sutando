@@ -150,6 +150,8 @@ ALLOWLIST = {
     "src/core_lineage.py",
     # roster_membership's "state" is a roster row's field name, not a path; it reads no file.
     "src/roster_membership.py",
+    # work-request-rules' "notes" is a word in a spoken-request word list, not a path.
+    "src/work-request-rules.ts",
     # the seat's host declaration: "results" and "state" are its JSON keys, and every
     # directory is the absolute path the launcher wrote there; it resolves no workspace.
     "src/agent/codex/app-server/supervised_host.py",
