@@ -175,6 +175,7 @@ TOKEN={token}
 LOCK={lock}
 SWITCH={switch}
 FAILED={failed}
+STAGING={staging}
 STATE="$VENV.switching"
 NEW=
 
@@ -196,7 +197,7 @@ runs() {{
 pip_install() {{
   python=$1
   shift
-  PIP_CONFIG_FILE=/dev/null timeout {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
+  PIP_CONFIG_FILE=/dev/null PYTHONPATH= timeout {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
     --find-links "$HOUSE" --only-binary :all: --require-hashes "$@" -r "$REQS" >>"$OUT" 2>&1 9>&- 8>&-
 }}
 not_enabled() {{
@@ -228,29 +229,29 @@ journal() {{
 # are gone; 1: a step failed; 2: nothing runs, and what is left is kept.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
-  case "$new" in "$VENV".new.*) ;; *) new= ;; esac
+  case "$new" in "$VENV".new.*) old="$VENV.old.${{new##*.new.}}" ;; *) new= old= ;; esac
   if ! runs "$CMD"; then
     if [ -n "$new" ] && [ -d "$new" ]; then
-      if [ -e "$VENV" ] && [ -e "$VENV.old" ]; then rm -rf "$VENV" || return 1; fi
-      if [ -e "$VENV" ]; then mv "$VENV" "$VENV.old" || return 1; fi
+      # Both the environment and this switch's backup beside the new one: not a state it made.
+      if [ -e "$VENV" ] && [ -e "$old" ]; then return 1; fi
+      if [ -e "$VENV" ]; then mv "$VENV" "$old" || return 1; fi
       mv "$new" "$VENV" || return 1
     fi
     # A venv's commands name the path they were installed at, so pip writes them again in place.
     if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
       pip_install "$VENV/bin/python" --force-reinstall --no-deps
     fi
-    if ! runs "$CMD" && [ -e "$VENV.old" ]; then
-      if [ -n "$new" ] && [ -e "$VENV" ]; then mv "$VENV" "$new" || return 1; fi
-      rm -rf "$VENV" || return 1
-      mv "$VENV.old" "$VENV" || return 1
+    if [ -n "$new" ] && [ -e "$old" ] && ! runs "$CMD"; then
+      if [ -e "$VENV" ]; then mv "$VENV" "$new" || return 1; fi
+      mv "$old" "$VENV" || return 1
       journal restored || return 1
-      [ -n "$new" ] && rm -rf "$new"
+      rm -rf "$new"
       new=
     fi
   fi
   runs "$CMD" || return 2
-  rm -rf "$VENV.old"
-  [ -n "$new" ] && rm -rf "$new"
+  # Only what the journal names goes: this switch's backup and its new environment.
+  [ -n "$new" ] && rm -rf "$old" "$new"
   rm -f "$STATE"
 }}
 
@@ -259,10 +260,12 @@ if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
   not_enabled
 fi
 # Uninstall's guard on a start is the switch lock, so without flock nothing is started.
-if ! command -v flock >/dev/null 2>&1; then
-  say "outcome=blocked reason=flock-missing needs=flock"
-  exit 1
-fi
+for tool in flock timeout; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    say "outcome=blocked reason=$tool-missing needs=$tool"
+    exit 1
+  fi
+done
 # One run at a time; the kernel drops the lock when this process ends, however it ends.
 exec 9>"$LOCK"
 if ! flock -n 9; then
@@ -302,14 +305,17 @@ if ! runs "$CMD"; then
   fi
   if [ -n "$VENV" ]; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
-    rm -rf "$VENV".new.* "$STATE".tmp.*
+    # A run killed while building left what it recorded here; nothing else of that name is touched.
+    left=$(cat "$STAGING" 2>/dev/null)
+    case "$left" in "$VENV".new.*) rm -rf "$left"; rm -f "$STATE.tmp.${{left##*.new.}}" ;; esac
     NEW="$VENV.new.$$"
+    if [ -e "$NEW" ] || [ -e "$VENV.old.$$" ]; then NEW=; fail name-in-use; fi
+    printf '%s\n' "$NEW" >"$STAGING" || {{ NEW=; fail staging-not-recorded; }}
     timeout {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
     pip_install "$NEW/bin/python" || {{ rm -rf "$NEW"; fail pip-install; }}
     # The old environment stays until the new one's command has run where it was built.
     runs "$NEW/bin/${{CMD##*/}}" || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
     switch_begin
-    rm -rf "$VENV.old"
     journal "$NEW" || {{ rm -rf "$NEW"; fail journal-not-written; }}
     resolve
     case $? in
@@ -319,6 +325,7 @@ if ! runs "$CMD"; then
     esac
     switch_end
     NEW=
+    rm -f "$STAGING"
   else
     switch_begin
     pip_install "$PY" --force-reinstall || fail pip-install
@@ -328,7 +335,6 @@ if ! runs "$CMD"; then
   say "outcome=reinstalled wheel=$WHEEL"
 fi
 rm -f "$FAILED"
-if [ -n "$VENV" ]; then rm -rf "$VENV.old" "$VENV/.verified"; fi
 switch_begin
 {keepawake} 9>&- 8>&-
 """
@@ -465,7 +471,8 @@ def render_repair(cfg: dict) -> str:
              "enabled": str(enabled_path()), "config": str(_cli.config_path()),
              "token": str(_cli.device_env_path()), "lock": str(repair_lock_path()),
              "switch": str(switch_lock_path()), "house": str(wheelhouse_path()),
-             "reqs": str(requirements_path()), "failed": str(failed_path())}
+             "reqs": str(requirements_path()), "failed": str(failed_path()),
+             "staging": str(failed_path().with_name("keepawake.staging"))}
     return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
                                 switch_wait=SWITCH_WAIT_S, probe_timeout=PROBE_TIMEOUT_S,
                                 backoff=BACKOFF_MIN,

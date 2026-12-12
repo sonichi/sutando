@@ -733,7 +733,8 @@ Each run of the script, in order:
    and prints `repair outcome=blocked reason=flock-missing needs=flock`: a
    start is guarded against a concurrent uninstall by the second lock below,
    so it is not made without one. A host without `flock` cannot run the
-   listener through this script. So before served setup text passes `--wheel`
+   listener through this script. The same goes for `timeout`, which bounds
+   every probe: without it the line is `reason=timeout-missing needs=timeout`. So before served setup text passes `--wheel`
    on a hosted machine, a run there has to show that it has `flock` and that
    the script brings the listener back; neither has been shown yet.
 3. **Does the command run?** `<command> --help`, cut off after 20 seconds; a
@@ -767,15 +768,19 @@ missing or do nothing on the host, and its result is not checked, so the
 journal is not promised to survive a power loss. What is checked is the rename
 and the read-back. If any of that fails nothing is moved, the new environment is
 removed, and the line is `repair outcome=blocked reason=journal-not-written`.
-Then the old environment is renamed to `<venv>.old` and the new one into
-place. A venv's commands name the path they were installed at, so pip writes
+Then the old environment is renamed to `<venv>.old.<pid>`, the backup, and the
+new one into place. A venv's commands name the path they were installed at, so pip writes
 them again in place (the same offline install with `--force-reinstall
 --no-deps`), and the command is run. If it does not run, the new one is moved back
 out, the old one is put back, and the journal is rewritten as `restored`.
 
 The backup and the journal are removed only after the command in the final path
 has run, whether that is the new environment or the restored one. Until then
-they stay. A run that finds the journal first finishes or undoes the switch by
+they stay. The script removes only directories it recorded: the backup and the
+new environment the journal names, and a new environment left by a run killed
+while building, which that run recorded in `keepawake.staging` first. A
+directory of yours with a similar name, `<venv>.old` for one, is never
+touched, with or without a journal. A run that finds the journal first finishes or undoes the switch by
 the same rules before it checks anything else. A rename that fails ends the
 run with `repair outcome=blocked reason=switch-not-finished`. When neither
 environment can be made to run, the old one is in place, the wheel and the

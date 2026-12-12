@@ -26,6 +26,7 @@ from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
+CI = bool(os.environ.get("CI"))
 isolate_os_environ()
 import fcntl  # noqa: E402
 import importlib.util  # noqa: E402
@@ -533,7 +534,7 @@ class Run(Host):
                 # Nothing moved: the one rename tried was the journal's own.
                 self.assertEqual(self.read("mv-count").strip(), "1")
                 self.assertTrue((self.venv / "old-file").exists())
-                self.assertFalse((self.root / "venv.old").exists())
+                self.assertEqual(list(self.root.glob("venv.old*")), [])
                 self.assertEqual(self.read("ran"), "")
                 if how == "in-the-way":
                     shutil.rmtree(self.root / "venv.switching")
@@ -585,12 +586,52 @@ class Run(Host):
         self.assertTrue((self.venv / "old-file").exists())
         self.assertEqual(self.read("ran"), "keepalive keepawake\n")
 
+    def test_a_directory_named_like_a_backup_that_the_script_did_not_make_is_left_alone(self):
+        # An operator's own copies, with no journal: healthy runs and a repair both leave them.
+        script = self.old_venv()
+        mine = [self.root / "venv.old", self.root / "venv.old.7", self.root / "venv.new.7"]
+        for path in mine:
+            path.mkdir()
+            (path / "kept").write_text("")
+        r = self.go(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("repair outcome=reinstalled", r.stdout)
+        for _ in range(2):
+            self.assertEqual(self.go(script).stdout, "")
+        self.assertEqual(self.left(), ["venv", "venv.new.7", "venv.old", "venv.old.7"])
+        self.assertTrue(all((path / "kept").exists() for path in mine))
+        self.assertEqual(self.read("ran"), "keepalive keepawake\n" * 3)
+
+    def test_a_backup_the_journal_names_goes_only_after_the_final_path_has_run(self):
+        # Stopped after both renames, before the command in place has run: the backup is still there.
+        script = self.old_venv()
+        self.assertEqual(self.go(script, KILL_AT_MV="4", FAIL_UNDER=f"{self.venv}/").returncode, -signal.SIGKILL)
+        backups = list(self.root.glob("venv.old.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertTrue((backups[0] / "old-file").exists())
+        (self.root / "mv-count").unlink()
+        r = self.go(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.left(), self.read("ran")), (["venv"], "keepalive keepawake\n"))
+
+    def test_without_timeout_nothing_is_probed_and_the_line_names_timeout(self):
+        self.put_listener()
+        script = self.render()
+        bare = self.root / "no-timeout"
+        bare.mkdir()
+        for tool in ("sh", "date", "cat", "rm", "mkdir", "flock"):
+            os.symlink(shutil.which(tool, path=self.env["PATH"]), bare / tool)
+        r = self.go(script, PATH=str(bare))
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"^\S+ repair outcome=blocked reason=timeout-missing needs=timeout\n$")
+        self.assertEqual((self.read("calls"), self.read("ran")), ("", ""))
+
     def test_a_restore_keeps_the_backup_until_the_restored_command_has_run(self):
         # A journal naming a new environment that does not run, beside a backup that does.
         script = self.render(venv=True)
         new = self.root / "venv.new.1"
         executable(new / "bin" / "ag2-sparrow-hatch", "#!/bin/sh\nexit 1\n")
-        executable(self.root / "venv.old" / "bin" / "ag2-sparrow-hatch", LISTENER)
+        executable(self.root / "venv.old.1" / "bin" / "ag2-sparrow-hatch", LISTENER)
         shutil.copy(self.python, new / "bin" / "python")
         (self.root / "venv.switching").write_text(f"{new}\n")
         r = self.go(script, FAIL_UNDER=f"{self.venv}/")
@@ -615,7 +656,7 @@ class Run(Host):
                         self.assertEqual(len(lines), 1, lines)
                         self.assertRegex(lines[0], r" repair outcome=blocked reason=(command-still-missing see=|backoff last=)")
                         self.assertTrue((self.venv / "old-file").exists())
-                        self.assertFalse((self.root / "venv.old").exists())
+                        self.assertEqual(list(self.root.glob("venv.old*")), [])
                         if (how, step) != ("FAIL_AT_MV", "6"):
                             # (A journal that could not be rewritten is dropped; the old one is in place.)
                             self.assertEqual((self.left(), self.journal()),
@@ -753,13 +794,14 @@ def make_wheel(directory: Path, name: str, version: str, requires=(), console=Fa
     return wheel
 
 
-@unittest.skipUnless(importlib.util.find_spec("pip") and importlib.util.find_spec("ensurepip"),
-                     "needs pip and venv with pip")
 class RealPip(Host):
     """The script with a real venv and a real pip, against wheels made here; no network."""
 
     def setUp(self):
         super().setUp()
+        if not (importlib.util.find_spec("pip") and importlib.util.find_spec("ensurepip")):
+            # Under CI a missing pip fails; these are the only tests that run the real one.
+            (self.fail if CI else self.skipTest)("needs pip and a venv with pip")
         self.source = self.root / "index"
         self.source.mkdir()
         make_wheel(self.source, "demo_dep", "1.0")
