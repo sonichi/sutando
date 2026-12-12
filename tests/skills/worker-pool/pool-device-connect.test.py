@@ -1400,5 +1400,124 @@ class Link(Resend):
             run("Reviewer", "--missing")
 
 
+def dead_pid() -> int:
+    """The pid of a process that has exited: an interrupted run's."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+class LinkDelivery(CardsBase):
+    """An invite counts as sent only once the owner can see it: a registered card or a queued note."""
+
+    invite = Link.invite
+
+    refused = property(lambda self: dc.CardSink(FakeActions(refuse=True).execute, DM, self.ws))
+
+    def no_note(self, text):
+        raise OSError("results folder is read-only")
+
+    def test_a_failed_text_note_leaves_the_invite_pending_and_the_next_pass_delivers_it(self):
+        import pool_identity_request as pir
+        out = self.invite(cards=self.refused, deliver=self.no_note)
+        self.assertEqual(out, {"status": "undelivered", "label": "reviewer",
+                               "why": "the note was not queued (OSError)"})
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["state"], rec["delivery"]), ("invited", "pending"))
+        self.assertTrue(dc.undelivered(rec))
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "undelivered")
+        # The next pass delivers the same invite: the same agent label, now a registered card.
+        (row,) = pir.invite_unlinked(self.ws, invite=lambda worker, **kw: dc.invite(
+            worker, cards=self.sink, **{**kw, "label": "other"}))
+        self.assertEqual((row["status"], row["agent"], row["card"]), ("invited", "reviewer", True))
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["event_id"], rec["label"]), ("card", "$card1", "reviewer"))
+        self.assertNotIn("delivery_pid", rec)
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "invited")
+        self.assertEqual(self.invite()["status"], "skipped", "a delivered invite is not sent again")
+        self.assertEqual(len(self.actions.calls), 1)
+
+    def test_an_interrupted_run_between_record_and_delivery_is_delivered_by_the_next_pass(self):
+        class Interrupted(BaseException):
+            pass
+
+        class Dies:
+            room = DM
+
+            def show(self, *a, **k):
+                raise Interrupted()
+        with self.assertRaises(Interrupted):
+            self.invite(cards=Dies())
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["delivery_pid"]), ("pending", os.getpid()))
+        # While that attempt may still be running, a second pass leaves it alone.
+        again = self.invite()
+        self.assertEqual(again["status"], "skipped")
+        self.assertIn("already on its way", again["why"])
+        self.assertEqual(self.actions.calls, [])
+        # Its process gone, the next pass delivers the same invite, with the same card operation id.
+        dc.write_record(self.ws, W, {**rec, "delivery_pid": dead_pid()})
+        self.assertEqual(self.invite(), {"status": "invited", "label": "reviewer", "card": True})
+        (call,) = self.actions.calls
+        self.assertEqual(call["operation_id"], f"{dc.CARD_KIND}:{W}:{rec['invite_id']}:invited")
+        self.assertEqual(dc.read_record(self.ws, W)["delivery"], "card")
+
+    def test_an_attempt_older_than_the_stale_window_is_retried_even_with_its_process_unknown(self):
+        self.invite(cards=self.refused, deliver=self.no_note)
+        rec = dc.read_record(self.ws, W)
+        dc.write_record(self.ws, W, {**rec, "delivery_at": self.backend.clock(), "delivery_pid": None})
+        self.assertEqual(self.invite()["status"], "skipped", "a fresh attempt of unknown process is live")
+        dc.write_record(self.ws, W, {**rec, "delivery_at": self.backend.clock() - dc.RESEND_STALE_S - 1,
+                                     "delivery_pid": None})
+        self.assertEqual(self.invite()["card"], True)
+
+    def test_a_card_whose_button_cannot_be_registered_falls_back_to_the_text_note(self):
+        for broken in (lambda *a, **k: False, unittest.mock.Mock(side_effect=OSError("disk full"))):
+            dc.record_path(self.ws, W).unlink(missing_ok=True)
+            self.sent.clear()
+            with unittest.mock.patch.object(dc.issued_cards, "record", broken):
+                out = self.invite(deliver=self.sent.append)
+            self.assertEqual(out, {"status": "invited", "label": "reviewer", "card": False})
+            (note,) = self.sent
+            self.assertIn("Ask me to link Reviewer", note)
+            rec = dc.read_record(self.ws, W)
+            self.assertEqual(rec["delivery"], "note")
+            self.assertNotIn("event_id", rec)
+
+    def test_the_ordinary_card_sender_still_counts_a_posted_card_whose_button_was_not_recorded(self):
+        with unittest.mock.patch.object(dc.issued_cards, "record", lambda *a, **k: False):
+            self.assertEqual(self.sink.show(*dc.link_card(W, "Reviewer", "reviewer", server="", subtitle=""), "op"),
+                             "$card1")
+            self.assertEqual(self.sink.show(*dc.link_card(W, "Reviewer", "reviewer", server="", subtitle=""), "op2",
+                                            registered=True), "")
+
+    def test_the_queued_note_s_name_is_kept_and_a_late_finish_does_not_overwrite_a_newer_attempt(self):
+        self.invite(cards=self.refused, deliver=lambda text: "worker-connect-1.txt")
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["note"]), ("note", "worker-connect-1.txt"))
+        dc.record_path(self.ws, W).unlink()
+
+        def overtaken(text):  # another pass took the invite over while this note was being queued
+            dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "delivery_at": 1.0})
+            return "worker-connect-2.txt"
+        self.invite(cards=self.refused, deliver=overtaken)
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["delivery_at"]), ("pending", 1.0))
+
+    def test_the_link_verb_says_an_undelivered_invite_and_exits_non_zero(self):
+        out = []
+        with unittest.mock.patch.object(dc, "invite", lambda worker, **kw: {
+                "status": "undelivered", "label": kw["label"], "why": "the note was not queued (OSError)"}), \
+                unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link", "--missing"]), 1)
+        self.assertEqual(out, ["Reviewer: not delivered (the note was not queued (OSError)); run this again to retry"])
+        out.clear()
+        skipped = {"status": "skipped", "why": "no core lane"}
+        with unittest.mock.patch.object(dc, "invite", lambda worker, **kw: skipped), \
+                unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link", "--missing"]), 0)
+        self.assertEqual(out, ["Reviewer: skipped (no core lane)"])
+
+
 if __name__ == "__main__":
     unittest.main()

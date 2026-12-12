@@ -53,8 +53,10 @@ in the background, for the owner only; a click that matches no card this agent p
 `link` is for a worker that was created without an agent of its own, or whose approval never landed
 (pool_identity_request.py). `link <worker>` runs the step creation runs: the owner gets the approval
 link now. `link --missing` posts one card per such worker in the owner's DM, each with a "Give <worker>
-its own agent" button that starts that flow on a tap; a worker already asked is not asked again. With
-neither, it lists them. One line per worker, and exit 0 unless one named worker could not be asked.
+its own agent" button that starts that flow on a tap; a worker already asked is not asked again, but
+an invite that was recorded and never reached the owner (an interrupted run, a note that could not be
+queued) is delivered again. With neither, it lists them. One line per worker, and exit 0 unless one named
+worker could not be asked or one invite could not be delivered.
 
 The `provision-*` verbs need no pasted token (pool_provision.py). `provision-begin` prints the
 SHA-256 the `agent.create` Action takes and a suggested name. `provision-wait` makes that call as
@@ -365,10 +367,14 @@ def cmd_link(args, ws: Path) -> int:
         rows = pir.invite_unlinked(ws, lane=args.lane)
         for r in rows:
             said = "card sent" if r.get("card") else "asked in the owner's DM"
-            print(f"{r['label']}: " + (said if r["status"] == "invited" else f"skipped ({r.get('why')})"))
+            if r["status"] == "undelivered":
+                said = f"not delivered ({r.get('why')}); run this again to retry"
+            elif r["status"] != "invited":
+                said = f"skipped ({r.get('why')})"
+            print(f"{r['label']}: {said}")
         if not rows:
             print("every live pool worker has an agent of its own")
-        return 0
+        return 1 if any(r["status"] == "undelivered" for r in rows) else 0
     if not args.worker:
         rows = pir.unlinked(ws)
         for r in rows:

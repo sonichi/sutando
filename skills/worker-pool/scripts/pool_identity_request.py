@@ -171,12 +171,14 @@ def _request(ws: Path, wid: str, worker_label: str, *, repo, lane, wait_s, spawn
 
 
 LINK_COMMAND = "python3 skills/worker-pool/scripts/pool_identity.py link --missing"
+UNDELIVERED = "undelivered"
 
 
 def unlinked(workspace: Path) -> list:
     """The live roster workers with no agent identity row at all, in roster order:
     [{worker, label, link}], `link` the state of the approval already asked for ("" when none was:
-    "invited", "pending", "expired", "failed", ...). A worker whose identity is disabled or parked has one."""
+    "invited", "undelivered" (recorded, never shown to the owner), "pending", "expired", "failed", ...).
+    A worker whose identity is disabled or parked has one."""
     import connections
     import pool_device_connect as dc
     import pool_roster as pr
@@ -189,13 +191,16 @@ def unlinked(workspace: Path) -> list:
         state = str(rec.get("state") or "") if rec.get("label") else ""
         if state == "pending" and float(rec.get("expires_at") or 0) <= time.time():
             state = "expired"
+        elif dc.undelivered(rec):
+            state = UNDELIVERED
         out.append({"worker": wid, "label": str(row.get("display_label") or row.get("label") or wid), "link": state})
     return out
 
 
 def invite_unlinked(workspace: Path, *, lane: Optional[str] = None, invite=None) -> list:
     """A link card (`pool_device_connect.invite`) for every `unlinked` worker that has no approval record
-    yet: [{worker, label, status, agent?, card?, why?}], `label` the worker's name and `agent` the agent's
+    yet, or whose invite was recorded but never delivered (it is delivered again, with the same agent label):
+    [{worker, label, status, agent?, card?, why?}], `label` the worker's name and `agent` the agent's
     label. Nothing is started for a worker already asked."""
     import pool_device_connect as dc
     import pool_provision as pp
@@ -203,7 +208,7 @@ def invite_unlinked(workspace: Path, *, lane: Optional[str] = None, invite=None)
     out = []
     for row in unlinked(workspace):
         wid, name = row["worker"], row["label"]
-        if row["link"]:
+        if row["link"] and row["link"] != UNDELIVERED:
             out.append({"worker": wid, "label": name, "status": "skipped", "why": f"already asked ({row['link']})"})
             continue
         try:
