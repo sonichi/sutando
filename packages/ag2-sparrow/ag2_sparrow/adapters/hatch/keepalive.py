@@ -178,6 +178,8 @@ FAILED={failed}
 STAGING={staging}
 STATE="$VENV.switching"
 NEW=
+# Kill a command that ignores the stop signal, where this timeout can.
+if timeout -k 1 5 true >/dev/null 2>&1; then KILL="-k 10"; else KILL=; fi
 
 say() {{
   line="$(date -u +%Y-%m-%dT%H:%M:%SZ) repair $*"
@@ -186,18 +188,18 @@ say() {{
 }}
 # A failed repair is not tried again for {backoff} minutes; its reason is kept for the line.
 fail() {{
-  printf '%s\\n' "$1" >"$FAILED" 2>/dev/null
+  record "$FAILED" "$1"
   say "outcome=blocked reason=$1 see=$OUT"
   exit 1
 }}
 runs() {{
-  timeout {probe_timeout} "$1" --help >/dev/null 2>&1 9>&- 8>&-
+  timeout $KILL {probe_timeout} "$1" --help >/dev/null 2>&1 9>&- 8>&-
 }}
 # Only the recorded wheels, each by its sha256: no index, no source build, no pip configuration.
 pip_install() {{
   python=$1
   shift
-  PIP_CONFIG_FILE=/dev/null PYTHONPATH= timeout {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
+  PIP_CONFIG_FILE=/dev/null PYTHONPATH= timeout $KILL {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
     --find-links "$HOUSE" --only-binary :all: --require-hashes "$@" -r "$REQS" >>"$OUT" 2>&1 9>&- 8>&-
 }}
 not_enabled() {{
@@ -214,26 +216,46 @@ switch_begin() {{
 switch_end() {{
   exec 8>&-
 }}
-# Writes the journal by replacement and reads it back; nothing moves unless this returns 0.
-journal() {{
-  tmp="$STATE.tmp.$$"
-  if printf '%s\\n' "$1" >"$tmp" && {{ timeout {probe_timeout} sync "$tmp" 2>/dev/null || :; }} \\
-      && mv "$tmp" "$STATE" && [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$1" ]; then
+# Writes one line to a file by replacement and reads it back.
+record() {{
+  tmp="$1.tmp.$$"
+  if printf '%s\\n' "$2" >"$tmp" 2>/dev/null && {{ timeout $KILL {probe_timeout} sync "$tmp" 2>/dev/null || :; }} \\
+      && mv "$tmp" "$1" && [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then
     return 0
   fi
   rm -f "$tmp"
+  return 1
+}}
+# The journal; nothing moves unless this returns 0.
+journal() {{
+  record "$STATE" "$1" && return 0
   [ -f "$STATE" ] && [ "$(cat "$STATE")" != "$1" ] && rm -f "$STATE"
   return 1
+}}
+# A recorded path is this script's only as <venv>.new.<digits>: prints the digits, or nothing.
+suffix_of() {{
+  case "$1" in "$VENV".new.*) ;; *) return ;; esac
+  digits=${{1#"$VENV".new.}}
+  case "$digits" in ''|*[!0-9]*) return ;; esac
+  printf '%s\\n' "$digits"
 }}
 # Finishes or undoes a switch from any point. 0: the command runs and the backup and journal
 # are gone; 1: a step failed; 2: nothing runs, and what is left is kept.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
-  case "$new" in "$VENV".new.*) old="$VENV.old.${{new##*.new.}}" ;; *) new= old= ;; esac
+  # A journal cut to nothing by a power loss: the staging record names the same environment.
+  if [ -f "$STATE" ] && ! [ -s "$STATE" ]; then new=$(cat "$STAGING" 2>/dev/null); fi
+  suffix=$(suffix_of "$new")
+  if [ -n "$suffix" ]; then old="$VENV.old.$suffix"; else new= old=; fi
   if ! runs "$CMD"; then
+    # The environment, a new one and a backup of this switch's name all at once is no state of
+    # this script's: the backup is someone's own, so the switch is dropped and it is left alone.
+    if [ -n "$new" ] && [ -d "$new" ] && [ -e "$VENV" ] && [ -e "$old" ]; then
+      rm -rf "$new"
+      rm -f "$STATE"
+      return 2
+    fi
     if [ -n "$new" ] && [ -d "$new" ]; then
-      # Both the environment and this switch's backup beside the new one: not a state it made.
-      if [ -e "$VENV" ] && [ -e "$old" ]; then return 1; fi
       if [ -e "$VENV" ]; then mv "$VENV" "$old" || return 1; fi
       mv "$new" "$VENV" || return 1
     fi
@@ -247,6 +269,11 @@ resolve() {{
       journal restored || return 1
       rm -rf "$new"
       new=
+    elif [ -n "$new" ] && ! runs "$CMD"; then
+      # In place with no backup and still not running: one try, then the backoff decides.
+      record "$FAILED" in-place-command-does-not-run
+      rm -f "$STATE"
+      return 2
     fi
   fi
   runs "$CMD" || return 2
@@ -306,12 +333,12 @@ if ! runs "$CMD"; then
   if [ -n "$VENV" ]; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
     # A run killed while building left what it recorded here; nothing else of that name is touched.
-    left=$(cat "$STAGING" 2>/dev/null)
-    case "$left" in "$VENV".new.*) rm -rf "$left"; rm -f "$STATE.tmp.${{left##*.new.}}" ;; esac
+    left=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
+    if [ -n "$left" ]; then rm -rf "$VENV.new.$left"; rm -f "$STATE.tmp.$left"; fi
     NEW="$VENV.new.$$"
     if [ -e "$NEW" ] || [ -e "$VENV.old.$$" ]; then NEW=; fail name-in-use; fi
-    printf '%s\n' "$NEW" >"$STAGING" || {{ NEW=; fail staging-not-recorded; }}
-    timeout {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
+    record "$STAGING" "$NEW" || {{ NEW=; fail staging-not-recorded; }}
+    timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
     pip_install "$NEW/bin/python" || {{ rm -rf "$NEW"; fail pip-install; }}
     # The old environment stays until the new one's command has run where it was built.
     runs "$NEW/bin/${{CMD##*/}}" || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}

@@ -738,7 +738,10 @@ Each run of the script, in order:
    on a hosted machine, a run there has to show that it has `flock` and that
    the script brings the listener back; neither has been shown yet.
 3. **Does the command run?** `<command> --help`, cut off after 20 seconds; a
-   command that hangs counts as one that does not run. When it runs, keepawake
+   command that hangs counts as one that does not run. Where the host's
+   `timeout` takes `-k`, a command that ignores the stop signal is killed 10
+   seconds later; where it does not, such a command holds the run until it
+   ends, and later runs print the busy line. When it runs, keepawake
    runs under `timeout 120`, as before.
 4. **Otherwise, reinstall, offline.** The wheel's sha256 is checked against the
    recorded one. Then pip installs only what `keepawake.requirements` lists,
@@ -758,7 +761,9 @@ Each run of the script, in order:
 5. **A repair that failed is not tried again for 30 minutes.** The reason is
    kept in `keepawake.failed`; until then each run that finds the command not
    running prints `repair outcome=blocked reason=backoff last=<reason>
-   retry-after=30m` and builds nothing. Running `install` again, or a command
+   retry-after=30m` and builds nothing. An environment already in place that
+   does not run, with no backup to go back to, gets one try at writing its
+   commands again and then the same backoff. Running `install` again, or a command
    that runs, clears it.
 
 **The switch.** First the journal, `<venv>.switching`, is written with the new
@@ -780,7 +785,14 @@ they stay. The script removes only directories it recorded: the backup and the
 new environment the journal names, and a new environment left by a run killed
 while building, which that run recorded in `keepawake.staging` first. A
 directory of yours with a similar name, `<venv>.old` for one, is never
-touched, with or without a journal. A run that finds the journal first finishes or undoes the switch by
+touched, with or without a journal. A recorded path counts only as
+`<venv>.new.<digits>`: one with anything else after `.new.`, a `/../` for
+one, is ignored and nothing is removed. If a directory of yours has the very
+name this switch's backup would take while a switch is pending, the script
+drops that switch (its own new environment and the journal), leaves yours, and
+builds again under another name. A journal emptied by a power loss is read
+from the staging record instead. The journal, the staging record and the
+backoff marker are each written by temporary file, rename and read-back. A run that finds the journal first finishes or undoes the switch by
 the same rules before it checks anything else. A rename that fails ends the
 run with `repair outcome=blocked reason=switch-not-finished`. When neither
 environment can be made to run, the old one is in place, the wheel and the
