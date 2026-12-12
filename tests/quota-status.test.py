@@ -524,6 +524,7 @@ class Heartbeat(unittest.TestCase):
         for name, value in (("_STATE", Path(tmp.name)), ("_heartbeat_retry_at", 0.0),
                             ("_last_heartbeat_at", 0.0), ("_last_core_health", None),
                             ("_core_recovery_refused_until", 0.0), ("_quota_status_refused_until", 0.0),
+                            ("_quota_scoped_refused_until", 0.0),
                             ("_HEALTH_COMMAND", None), ("_core_recovery_logged", None),
                             ("_CORE_RECOVERY_READER", None),
                             ("_QUOTA_STATUS_READER", lambda: self.block)):
@@ -571,6 +572,53 @@ class Heartbeat(unittest.TestCase):
         self.assertEqual(rgb._core_recovery_refused_until, 0.0)
         nxt = self.beat(core_row(), force=True, req=refuse)
         self.assertEqual((len(self.sent), "quota" in nxt["health"]), (1, False), "held back, one POST")
+
+    def _scoped(self):
+        self.block = {**self.block, "weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": 1796547600}]}
+        return {k: v for k, v in self.block.items() if k != "weekly_scoped"}
+
+    @staticmethod
+    def _refuse(key):
+        def req(body):
+            quota = (body.get("health") or {}).get("quota")
+            if quota is not None and (key is None or key in quota):
+                raise urllib.error.HTTPError("u", 422, "bad", {}, io.BytesIO(b""))
+            return {}
+        return req
+
+    def test_refused_scoped_lanes_fall_back_to_the_base_block(self):
+        base = self._scoped()
+        body = self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(body["health"]["quota"], base)
+        self.assertIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
+        self.assertEqual(rgb._quota_status_refused_until, 0.0)
+        nxt = self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        self.assertEqual((len(self.sent), nxt["health"]["quota"]), (1, base), "lanes held back, one POST")
+
+    def test_a_refused_base_block_is_still_omitted_for_the_hour(self):
+        self._scoped()
+        body = self.beat(core_row(), force=True, req=self._refuse(None))
+        self.assertEqual(["quota" in (b.get("health") or {}) for b in self.sent], [True, True, False])
+        self.assertNotIn("weekly_scoped", self.sent[1]["health"]["quota"])
+        self.assertNotIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
+        self.assertGreater(rgb._quota_status_refused_until, time.time())
+        nxt = self.beat(core_row(), force=True, req=self._refuse(None))
+        self.assertEqual((len(self.sent), "quota" in nxt["health"]), (1, False), "held back, one POST")
+
+    def test_scoped_lanes_are_tried_again_after_the_bound(self):
+        self._scoped()
+        self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        later = time.time() + rgb.CORE_RECOVERY_REFUSED_BACKOFF_S + 1
+        with mock.patch.object(rgb.time, "time", return_value=later):
+            body = self.beat(core_row(), force=True)
+        self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
+
+    def test_an_accepting_broker_gets_the_scoped_block_in_one_post(self):
+        self._scoped()
+        body = self.beat(core_row(), force=True)
+        self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
+        self.assertEqual(rgb._quota_scoped_refused_until, 0.0)
 
     def test_a_held_block_does_not_beat_early_and_a_moved_one_does(self):
         clock = [1000.0]
