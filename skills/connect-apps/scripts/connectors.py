@@ -34,6 +34,13 @@ resume their request once the apps are connected.
   verify-account <wait-id>          is the claimed wait's AG2 Cloud account the one signed in and
                                     the one the running core's station acts as?
   rearm                             restart the waiter of every unclaimed wait that has none
+  mcp-add (<url> | --connection C | --error-file PATH|-) --room R --reply-to E --task T
+        (--owner O | --owner-from-task) (--request TEXT | --request-file PATH|-)
+                                    any remote MCP server: registers a pending platform connection (or
+                                    reuses one by id, slug or host, or the one a gateway answer names),
+                                    arms the same wait as `card` and prints "message", a Connect card
+                                    that names the connection only by id; owner's checked DM only
+  mcp-status [id|slug|host]         the owner's MCP connections (id, slug, host, status, auth kind)
 
 Output is one JSON object on stdout. Exit codes: 0 ok; 1 a negative answer (no
 exact match, not every app connected, nothing claimed, the account not the
@@ -123,6 +130,11 @@ MAX_REQUEST_READ = 64 * 1024
 # Pauses between the tries of reading the account a new wait is made under.
 ACCOUNT_RETRY_S = (0.5, 1.0)
 SLUG_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
+# Platform MCP connections: ids are UUIDs, slugs are the gateway's `mcp-<slug>` names.
+MCP_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+MCP_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
+MAX_MCP = 3
+MAX_URL_CHARS = 2048
 WAIT_ID_RE = re.compile(r"^[0-9]{13}-[0-9a-f]{8}\Z")
 # Room ids from room version 12 carry no ":server" part.
 ROOM_RE = re.compile(r"^!\S{1,255}\Z")
@@ -332,6 +344,25 @@ class Cloud:
             self.cache.put_connections(rows)
         return rows
 
+    def mcp_connections(self) -> list[dict]:
+        """The owner's platform MCP connections; never a credential (the cloud sends none)."""
+        rows = self.get("/api/mcp-connections").get("connections") or []
+        return [r for r in rows if isinstance(r, dict)]
+
+    def mcp_connection(self, connection_id: str) -> dict | None:
+        if not MCP_ID_RE.match(connection_id):
+            return None
+        try:
+            row = self.get(f"/api/mcp-connections/{connection_id}").get("connection")
+        except cloud_auth.CloudError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return row if isinstance(row, dict) else None
+
+    def active_mcp(self) -> set[str]:
+        return {str(r.get("id")) for r in self.mcp_connections() if str(r.get("status") or "") == "active"}
+
     def active_connections(self) -> dict[str, set[str]]:
         """Lowercased toolkit -> the ids of its active connections, from one uncached read (the
         waiter, `claim` and the `--switch` baseline decide on it). A toolkit whose active rows
@@ -367,10 +398,16 @@ def active_by_toolkit(rows: Any) -> dict[str, set[str]]:
     return out
 
 
+def mcp_key(connection_id: str) -> str:
+    """An MCP connection's key in the connected view, beside the toolkit slugs."""
+    return f"mcp:{connection_id}"
+
+
 def wait_ready(marker: dict, conns: dict[str, set[str]]) -> bool:
-    """Is every app of the wait there? A plain wait needs each app active; a switch wait needs each
-    app to have an active connection that was not active when the wait was made."""
+    """Is every app of the wait there? A plain wait needs each app (and MCP connection) active; a
+    switch wait needs each app to have an active connection that was not active when the wait was made."""
     slugs = [str(x.get("slug")) for x in marker.get("toolkits") or [] if isinstance(x, dict)]
+    slugs += [mcp_key(str(x.get("connection_id"))) for x in marker.get("mcp") or [] if isinstance(x, dict)]
     if not slugs:
         return False
     baseline = marker.get("switch")
@@ -380,10 +417,15 @@ def wait_ready(marker: dict, conns: dict[str, set[str]]) -> bool:
 
 
 def active_for(cloud: "Cloud", markers: list[dict]) -> dict[str, set[str]]:
-    """One /api/connectors read for these waits: the ids only when a switch wait needs them."""
-    if any(m.get("switch") for m in markers):
-        return cloud.active_connections()
-    return {s: set() for s in cloud.active_toolkits()}
+    """One /api/connectors read for these waits (the ids only when a switch wait needs them), plus one
+    /api/mcp-connections read when a wait is for an MCP server."""
+    out: dict[str, set[str]] = {}
+    if any(m.get("toolkits") for m in markers):
+        out = cloud.active_connections() if any(m.get("switch") for m in markers) \
+            else {s: set() for s in cloud.active_toolkits()}
+    if any(m.get("mcp") for m in markers):
+        out.update({mcp_key(i): set() for i in cloud.active_mcp()})
+    return out
 
 
 def _norm(text: str) -> str:
@@ -469,13 +511,18 @@ def _valid_marker(data: Any, wait_id: str) -> bool:
         return False
     toolkits = data.get("toolkits")
     switch = data.get("switch")
+    mcp = data.get("mcp")
+    mcp_ok = mcp is None or (isinstance(mcp, list) and 1 <= len(mcp) <= MAX_MCP and not switch and all(
+        isinstance(m, dict) and MCP_ID_RE.match(str(m.get("connection_id") or "")) and isinstance(m.get("host"), str)
+        for m in mcp))
     return (
         all(isinstance(data.get(k), str) and data[k] for k in ("room", "reply_to", "task", "owner"))
         and (switch is None or (isinstance(switch, dict) and all(
             isinstance(v, list) and all(isinstance(i, str) for i in v) for v in switch.values())))
         and isinstance(data.get("deadline"), (int, float))
         and isinstance(toolkits, list)
-        and bool(toolkits)
+        and mcp_ok
+        and (bool(toolkits) or bool(mcp))
         and all(isinstance(t, dict) and SLUG_RE.match(str(t.get("slug") or "")) for t in toolkits)
     )
 
@@ -543,7 +590,13 @@ def release(ws: Path, record: dict) -> bool:
 def summary(marker: dict) -> dict:
     keys = ("wait_id", "toolkits", "room", "reply_to", "request", "task", "owner", "deadline_at")
     return {**{k: marker.get(k) for k in keys}, "private": bool(marker.get("private")),
-            "switch": bool(marker.get("switch"))}
+            "switch": bool(marker.get("switch")), "mcp": marker.get("mcp") or []}
+
+
+def wait_names(marker: dict) -> list[str]:
+    """What the wait is for, as the owner reads it: each app's name, then each MCP server's host."""
+    names = [str(t.get("name") or t.get("slug")) for t in marker.get("toolkits") or [] if isinstance(t, dict)]
+    return names + [str(m.get("host")) for m in marker.get("mcp") or [] if isinstance(m, dict)]
 
 
 # --------------------------------------------------------------------------- private cards
@@ -751,7 +804,7 @@ def waiter_alive(ws: Path, wait_id: str) -> bool:
 def resume_text(marker: dict, outcome: str) -> str:
     if marker.get("private"):
         return private_resume_text(marker, outcome)
-    names = [str(t.get("name") or t.get("slug")) for t in marker.get("toolkits") or []]
+    names = wait_names(marker)
     apps = join_names(names)
     wait_id, room, reply_to = marker["wait_id"], marker["room"], marker["reply_to"]
     origin = f"(wait {wait_id}, from task {marker['task']})"
@@ -777,7 +830,7 @@ def resume_text(marker: dict, outcome: str) -> str:
             f"{apps} {is_are} now connected {origin}. "
             f'Answer the owner\'s earlier request "{request}" in room {room} (reply_to {reply_to}). '
             f"First run the connect-apps helper: connectors.py verify-account {wait_id}. Only if it exits 0, "
-            f"get the data with composio_exec and post the answer with room.message.send "
+            f"{fetch_hint(marker)} and post the answer with room.message.send "
             f"(operation_id {wait_id}:answer). Otherwise share no data: tell the owner you didn't check "
             f"their {apps} because a different or unconfirmed AG2 Cloud account is signed in now, and to "
             f"ask again once the right account is (room.message.send, operation_id {wait_id}:account). "
@@ -818,6 +871,18 @@ def resume_text(marker: dict, outcome: str) -> str:
             "[no-send]. Follow the connect-apps skill, Resume."
         )
     return confine_user_content(text)
+
+
+def fetch_hint(marker: dict) -> str:
+    """How a resumed request gets its data: composio_exec for apps, the gateway's mcp-<slug> tools for MCP servers."""
+    parts = []
+    if marker.get("toolkits"):
+        parts.append("get the data with composio_exec")
+    for m in marker.get("mcp") or []:
+        slug = str(m.get("slug") or "")
+        parts.append(f'use {m.get("host")} through station_find {{"tool": "mcp-{slug}"}} and station_call'
+                     if MCP_SLUG_RE.match(slug) else f"use {m.get('host')} through station_find and station_call")
+    return "; ".join(parts) or "get the data"
 
 
 def private_resume_text(marker: dict, outcome: str) -> str:
@@ -1163,10 +1228,10 @@ def account_for_wait(cloud: Cloud, sleep: Callable[[float], None]) -> str | None
     return found
 
 
-def wait_args(args: argparse.Namespace) -> dict:
+def wait_args(args: argparse.Namespace, min_slugs: int = 1) -> dict:
     """The validated common arguments of `await` and `card`; owner is None for --owner-from-task."""
     slugs = list(dict.fromkeys(s.strip().lower() for s in args.slugs))
-    if not 1 <= len(slugs) <= MAX_TOOLKITS or not all(SLUG_RE.match(s) for s in slugs):
+    if not min_slugs <= len(slugs) <= MAX_TOOLKITS or not all(SLUG_RE.match(s) for s in slugs):
         raise Setup("invalid_arguments", f"give 1-{MAX_TOOLKITS} app slugs (a-z, 0-9, _)")
     room = _require(args.room, ROOM_RE, "--room")
     owner = None if getattr(args, "owner_from_task", False) else _require(args.owner, MXID_RE, "--owner")
@@ -1262,7 +1327,9 @@ def arm_wait(
     private, switch, lines = a["private"], a["switch"], a["lines"]
 
     # This task's own waits in the room come first: always reused or merged, so it has one wait per room.
-    same_room = sorted((m for m in list_markers(ws) if m.get("room") == room), key=lambda m: m.get("task") != task)
+    # An MCP server's wait is its own (arm_mcp_wait): folding it in here would drop its connection.
+    same_room = sorted((m for m in list_markers(ws) if m.get("room") == room and not m.get("mcp")),
+                       key=lambda m: m.get("task") != task)
     same_task = [m for m in same_room if m.get("task") == task]
     for marker in same_task:
         if set(slugs) <= {x.get("slug") for x in marker["toolkits"] if isinstance(x, dict)} \
@@ -1405,17 +1472,25 @@ def connector_problem(content: Any, owner: str | None = None) -> str | None:
         return "bad_for"
     if owner is not None and who != owner:
         return "wrong_owner"
-    kits = c.get("toolkits")
-    if not isinstance(kits, list) or not 1 <= len(kits) <= MAX_TOOLKITS or not all(
+    kits = c.get("toolkits", [] if "mcp" in c else None)
+    if not isinstance(kits, list) or len(kits) > MAX_TOOLKITS or not all(
             isinstance(k, dict) and isinstance(k.get("slug"), str) and SLUG_RE.match(k["slug"]) for k in kits):
         return "bad_toolkits"
+    mcp = c.get("mcp", [])
+    if not isinstance(mcp, list) or len(mcp) > MAX_MCP or not all(
+            isinstance(m, dict) and set(m) == {"connection_id"} and isinstance(m["connection_id"], str)
+            and MCP_ID_RE.match(m["connection_id"]) for m in mcp):
+        return "bad_mcp"
+    if not kits and not mcp:
+        return "bad_toolkits"
+    if mcp and c.get("mode") is not None:
+        return "bad_mode"
     return None
 
 
 def fallback_message(wait: dict, task: str, switch: bool) -> dict:
     """Plain text that gets the owner connected when no card shows: it names no card to tap."""
-    toolkits = [x for x in wait.get("toolkits") or [] if isinstance(x, dict)]
-    apps = join_names([str(x.get("name") or x.get("slug")) for x in toolkits])
+    apps = join_names(wait_names(wait))
     if switch:
         body = (f"If you don't see a Switch account button for {apps} above, {INTEGRATIONS_HINT}, find {apps} "
                 "there and sign in with your other account. I'll carry on once that's done.")
@@ -1742,6 +1817,275 @@ def cmd_rearm(
     return EXIT_OK
 
 
+# --------------------------------------------------------------------------- any MCP server
+
+# The gateway's just-in-time answers for an MCP server: never connected, sign-in lapsed, not this agent's.
+MCP_CODES = ("connect_required", "reauth_required", "not_granted")
+MCP_TOOL_RE = re.compile(r"\bmcp-([a-z0-9][a-z0-9-]{0,47})__")
+MCP_ID_IN_TEXT = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+MCP_PLACE = "Settings → Integrations"
+
+
+def _json_objects(text: str) -> list[Any]:
+    """Every JSON value embedded in `text` (a tool result may be JSON, or JSON inside a text block)."""
+    out, dec, i = [], json.JSONDecoder(), 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            return out
+        try:
+            value, end = dec.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        out.append(value)
+        i = end
+
+
+def _walk(value: Any):
+    if isinstance(value, dict):
+        yield value
+        for v in value.values():
+            yield from _walk(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _walk(v)
+    elif isinstance(value, str) and "{" in value:
+        for inner in _json_objects(value):
+            yield from _walk(inner)
+
+
+def mcp_hint(text: str) -> dict | None:
+    """What a gateway answer says about an MCP server, as {code, connection_id, slug, host, server_url}
+    (missing fields None), or None when it is not one of MCP_CODES about an MCP server."""
+    text = str(text or "")
+    for d in (d for v in _json_objects(text) for d in _walk(v)):
+        mc = d.get("mcp_connect")
+        if d.get("next_step") in MCP_CODES and isinstance(mc, dict):
+            return _hint(str(d["next_step"]), mc)
+        if d.get("code") in MCP_CODES and any(k in d for k in ("connection_id", "slug", "host", "server_url")):
+            return _hint(str(d["code"]), d)
+    code = next((c for c in ("reauth_required", "not_granted") if re.search(rf"\b{c}\b", text)), None)
+    tool = MCP_TOOL_RE.search(text)
+    ids = MCP_ID_IN_TEXT.findall(text)
+    if code and (tool or ids):
+        return _hint(code, {"slug": tool.group(1) if tool else None, "connection_id": ids[0] if ids else None})
+    return None
+
+
+def _hint(code: str, d: dict) -> dict:
+    cid, slug = d.get("connection_id"), d.get("slug")
+    host, url = d.get("host"), d.get("server_url")
+    return {"code": code,
+            "connection_id": cid if isinstance(cid, str) and MCP_ID_RE.match(cid) else None,
+            "slug": slug if isinstance(slug, str) and MCP_SLUG_RE.match(slug) else None,
+            "host": host if isinstance(host, str) and host.strip() and len(host) <= 255 else None,
+            "server_url": url if isinstance(url, str) and url.startswith("https://") and len(url) <= MAX_URL_CHARS
+            else None}
+
+
+def mcp_row_view(r: dict) -> dict:
+    return {k: r.get(k) for k in ("id", "slug", "host", "display_name", "status", "auth_kind", "account_label",
+                                  "last_error")} | {"tools": len(r.get("tools") or [])}
+
+
+def find_mcp(rows: list[dict], key: str) -> dict | None:
+    """The live connection whose id, slug or host is `key` (a host may also come as an https URL)."""
+    key = (key or "").strip().lower()
+    if key.startswith("https://"):
+        key = urllib.parse.urlsplit(key).netloc
+    live = [r for r in rows if str(r.get("status") or "") != "disconnected"]
+    for field in ("id", "slug", "host"):
+        hit = next((r for r in live if str(r.get(field) or "").lower() == key), None)
+        if hit:
+            return hit
+    return None
+
+
+def owner_dm_agent(ws: Path, owner: str, room: str) -> str | None:
+    """This machine's own agent whose checked DM with `owner` is `room` (never a worker's), or None."""
+    import connections  # noqa: PLC0415
+
+    for r in connections.read_rows(ws):
+        if not r.get("worker") and r.get("owner_mxid") == owner and connections.owner_dm(r, ws) == room:
+            agent = str(r.get("agent_mxid") or "")
+            if MXID_RE.match(agent):
+                return agent
+    return None
+
+
+_CREATE_REFUSALS = {
+    "invalid_url": "That isn't an https address of an MCP server.",
+    "blocked_host": "That address points to a private or local network, which can't be connected.",
+    "not_mcp_server": "That address didn't answer as an MCP server.",
+    "too_many_connections": "You already have the most MCP connections allowed; remove one in " + MCP_PLACE + ".",
+    "too_many_pending": "Too many MCP connections are waiting for a sign-in; finish or remove one in " + MCP_PLACE + ".",
+    "invalid_agent": "This agent's id was refused.",
+}
+
+
+def create_or_find_mcp(cloud: Cloud, url: str, agent: str) -> dict:
+    """POST a pending connection for `url`; one that exists already (409) is read and returned instead."""
+    try:
+        row = cloud.post("/api/mcp-connections", {"url": url, "created_by_agent": agent}).get("connection")
+    except cloud_auth.CloudError as exc:
+        if exc.status == 409 and exc.code == "already_exists" and MCP_ID_RE.match(str(exc.body.get("id") or "")):
+            row = cloud.mcp_connection(str(exc.body["id"]))
+        elif exc.code == "pkce_unsupported":
+            raise Setup("mcp_refused", str(exc.body.get("message") or "This server's sign-in can't be used.")) from None
+        elif exc.code in _CREATE_REFUSALS:
+            raise Setup("mcp_refused", _CREATE_REFUSALS[exc.code]) from None
+        elif exc.code in ("upstream_unavailable", "network"):
+            raise Setup("mcp_unreachable", "The MCP server could not be reached; try again shortly.") from None
+        elif exc.status == 404:
+            raise Setup("unsupported", "This AG2 Cloud can't connect MCP servers yet.") from None
+        else:
+            raise
+    if not isinstance(row, dict) or not MCP_ID_RE.match(str(row.get("id") or "")):
+        raise Setup("cloud_error", "The cloud did not return the MCP connection.")
+    return row
+
+
+def mcp_card_message(wait: dict, owner: str, task: str, intro: str) -> dict:
+    """The room.message.send payload: the card names each connection by id only; the client shows its host."""
+    hosts = join_names(wait_names(wait))
+    connector = {"version": 1, "for": owner,
+                 "mcp": [{"connection_id": str(m["connection_id"])} for m in wait.get("mcp") or []]}
+    return {
+        "body": f"{intro}\n\nConnect {hosts}: tap Connect on the card, or {INTEGRATIONS_HINT}.",
+        "extra_content": {CONNECTOR_KEY: connector},
+        "reply_to": wait["reply_to"],
+        "operation_id": f"{task}:mcp-card",
+    }
+
+
+def arm_mcp_wait(ws: Path, a: dict, cloud_user_id: str | None, mcp: list[dict], *,
+                 spawn: Callable[[Path, str], int], now: Callable[[], float]) -> dict:
+    """Record an MCP wait. This task's wait for the same connections is reused; another task's in the room,
+    made under the same known account, is folded in so asking twice gets one answer. Apps are never mixed in."""
+    room, task = a["room"], a["task"]
+    ids = {m["connection_id"] for m in mcp}
+    same_room = [m for m in list_markers(ws) if m.get("room") == room and m.get("mcp") and not m.get("toolkits")]
+    for marker in same_room:
+        if marker.get("task") == task and {x["connection_id"] for x in marker["mcp"]} == ids:
+            pid = None if waiter_alive(ws, marker["wait_id"]) else _try_spawn(spawn, ws, marker["wait_id"])
+            return {**summary(marker), "reused": True, "waiter_pid": pid}
+    t = now()
+    requests, taken = [], []
+    for marker in same_room:
+        if {x["connection_id"] for x in marker["mcp"]} != ids or not cloud_user_id \
+                or marker.get("cloud_user_id") != cloud_user_id:
+            continue
+        won = claim(ws, marker["wait_id"], "superseded", t)
+        if won is not None and not won.get("invalid"):
+            requests.append(str(won.get("request") or ""))
+            taken.append(won)
+    wait_id = f"{int(t * 1000):013d}-{secrets.token_hex(4)}"
+    marker = {
+        "version": 1, "wait_id": wait_id, "toolkits": [], "mcp": mcp, "room": room, "reply_to": a["reply_to"],
+        "request": merge_requests(requests + [a["request"]]), "task": task, "owner": a["owner"],
+        "cloud_user_id": cloud_user_id, "superseded": [w["wait_id"] for w in taken], "private": False,
+        "created_at": now_iso(t), "deadline": int(t + WAIT_S), "deadline_at": now_iso(t + WAIT_S),
+    }
+    try:
+        path = write_marker(ws, marker)
+    except OSError:
+        for won in taken:
+            release(ws, won)
+        raise
+    return {**summary(marker), "marker": str(path), "reused": False, "superseded": marker["superseded"],
+            "resumed": [], "waiter_pid": _try_spawn(spawn, ws, wait_id)}
+
+
+def cmd_mcp_add(
+    ws: Path,
+    cloud: Cloud,
+    args: argparse.Namespace,
+    spawn: Callable[[Path, str], int] = spawn_waiter,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    **_: Any,
+) -> int:
+    """Connect any remote MCP server from chat: a pending platform connection, a wait, and the Connect card
+    for the owner's DM. The owner signs in (or enters an API key) on the card; the waiter resumes the request."""
+    args.slugs, args.private, args.switch, args.line = [], False, False, []
+    if args.error_file == "-" and args.request_file == "-":
+        raise Setup("invalid_arguments", "--error-file and --request-file can't both read stdin")
+    a = wait_args(args, min_slugs=0)
+    task_owner = origin_owner(ws, a["task"])
+    if a["owner"] is None:
+        a["owner"] = task_owner
+    elif a["owner"] != task_owner:
+        raise Setup("not_owner_task", f"--owner is not the user of {a['task']}.")
+    agent = owner_dm_agent(ws, a["owner"], a["room"])
+    if agent is None:
+        raise Setup("not_owner_dm", "An MCP Connect card goes only to the owner's DM with this agent: post it there, "
+                                    "and in any other room say only that you sent it to them in your DM.")
+    hint = None
+    if args.error_file is not None:
+        raw = sys.stdin.read(MAX_REQUEST_READ) if args.error_file == "-" else Path(args.error_file).read_text()
+        hint = mcp_hint(raw)
+        if hint is None:
+            emit({"wait_id": None, "reason": "not_an_mcp_answer", "message": None})
+            return EXIT_NO
+    if hint and hint["code"] == "not_granted":
+        emit({"wait_id": None, "reason": "not_granted", "message": None, "connection": hint,
+              "say": f"{hint.get('host') or hint.get('slug') or 'That MCP server'} is connected, but not for me. "
+                     f"Let me use it in {MCP_PLACE}, then ask me again."})
+        return EXIT_NO
+    if not cloud.signed_in():
+        raise cloud.not_signed_in()
+    key = args.connection or (hint and (hint["connection_id"] or hint["slug"] or hint["host"])) or ""
+    url = args.url or (hint and (hint["server_url"] or (hint["host"] and f"https://{hint['host']}"))) or ""
+    rows = cloud.mcp_connections()
+    row = find_mcp(rows, key) if key else None
+    if row is None and url:
+        row = next((r for r in rows if str(r.get("status") or "") != "disconnected"
+                    and str(r.get("server_url") or "").rstrip("/") == url.rstrip("/")), None)
+    if row is None and url:
+        if len(url) > MAX_URL_CHARS or not url.lower().startswith("https://"):
+            raise Setup("mcp_refused", _CREATE_REFUSALS["invalid_url"])
+        row = create_or_find_mcp(cloud, url, agent)
+    if row is None:
+        raise Setup("no_such_connection", f"No MCP connection matches {key[:80]!r}; give the server's https address.")
+    conn = {"connection_id": str(row["id"]), "host": str(row.get("host") or ""), "slug": str(row.get("slug") or ""),
+            "auth_kind": row.get("auth_kind")}
+    view = mcp_row_view(row)
+    if row.get("status") == "active":
+        emit({"wait_id": None, "all_connected": True, "connection": view, "message": None, "owner": a["owner"]})
+        return EXIT_OK
+    if row.get("status") == "disconnected":
+        raise Setup("no_such_connection", "That MCP connection was removed; give the server's https address.")
+    cloud_user_id = account_for_wait(cloud, sleep)
+    changed = station_account_changed(ws, cloud, cloud_user_id)
+    if changed:
+        emit({**changed, "all_connected": False, "connection": view, "message": None})
+        return EXIT_NO
+    payload = arm_mcp_wait(ws, a, cloud_user_id, [conn], spawn=spawn, now=now)
+    host = conn["host"] or "That MCP server"
+    intro = (f"{host} needs signing in again before I can carry on." if row.get("status") == "reauth_required"
+             else f"{host} isn't connected yet, so I can't do that. Connect it here and I'll carry on.")
+    message = mcp_card_message(payload, a["owner"], a["task"], intro)
+    fallback = fallback_message(payload, a["task"], False)
+    problem = connector_problem(message["extra_content"], a["owner"])
+    if problem:
+        message = {**fallback, "body": f"{intro}\n\n{fallback['body']}"}
+    emit({**payload, "all_connected": False, "connection": view, "mode": "dm", "message": message,
+          "fallback": fallback, "card_problem": problem})
+    return EXIT_OK
+
+
+def cmd_mcp_status(ws: Path, cloud: Cloud, args: argparse.Namespace, **_: Any) -> int:
+    """The owner's MCP connections; with a key, exit 0 only when that one is active."""
+    rows = cloud.mcp_connections()
+    if not args.key:
+        emit({"connections": [mcp_row_view(r) for r in rows]})
+        return EXIT_OK
+    row = find_mcp(rows, args.key)
+    emit({"connection": mcp_row_view(row) if row else None})
+    return EXIT_OK if row and row.get("status") == "active" else EXIT_NO
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -1827,6 +2171,21 @@ def parser() -> argparse.ArgumentParser:
     v = sub.add_parser("verify-account")
     v.add_argument("wait_id")
     sub.add_parser("rearm")
+    m = sub.add_parser("mcp-add", help="any remote MCP server: a pending connection and its Connect card")
+    m.add_argument("url", nargs="?", help="the server's https address, e.g. https://mcp.example.com")
+    m.add_argument("--connection", help="an existing connection: its id, slug or host")
+    m.add_argument("--error-file", help="a gateway answer (connect_required / reauth_required / not_granted); - reads stdin")
+    m.add_argument("--room", required=True)
+    m.add_argument("--reply-to", required=True)
+    m.add_argument("--task", required=True)
+    mwho = m.add_mutually_exclusive_group(required=True)
+    mwho.add_argument("--owner")
+    mwho.add_argument("--owner-from-task", action="store_true", help="the owner is the task file's user_id")
+    mreq = m.add_mutually_exclusive_group(required=True)
+    mreq.add_argument("--request")
+    mreq.add_argument("--request-file", help="read the request from this file; - reads stdin")
+    ms = sub.add_parser("mcp-status", help="the owner's MCP connections")
+    ms.add_argument("key", nargs="?", help="one connection: its id, slug or host")
     w = sub.add_parser("waiter", help=argparse.SUPPRESS)
     w.add_argument("wait_id")
     return p
@@ -1834,7 +2193,8 @@ def parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"find": cmd_find, "status": cmd_status, "await": cmd_await, "card": cmd_card, "reauth": cmd_reauth,
             "claim": cmd_claim,
-            "verify-account": cmd_verify_account, "note": cmd_note, "set-default": cmd_set_default}
+            "verify-account": cmd_verify_account, "note": cmd_note, "set-default": cmd_set_default,
+            "mcp-add": cmd_mcp_add, "mcp-status": cmd_mcp_status}
 
 
 def main(

@@ -1,6 +1,6 @@
 ---
 name: connect-apps
-description: "Use when the owner asks about their calendar, email, meetings, Linear, Notion, Slack, Google Drive, GitHub or any other third-party app or the data in it ('what's on my calendar', 'any email from Sam', 'my Linear issues', 'find the Drive doc'), asks to connect one, asks to switch or change their <app> account, reconnect <app> or use a different <app> account, asks which apps they are connected to, asks to disconnect <app>, or says 'done' / 'connected' / 'I signed in' / 'switched' after you sent a Connect or Switch account card. Answers through the Superpower Station connector tools (composio_find, composio_exec). When an app isn't connected yet, posts ONE Connect card to the owner (in their DM as a message; in a room with other people privately, under their message, visible only to them), closes the task, and answers by itself once they sign in, with no engine restart."
+description: "Use when the owner asks about their calendar, email, meetings, Linear, Notion, Slack, Google Drive, GitHub or any other third-party app or the data in it ('what's on my calendar', 'any email from Sam', 'my Linear issues', 'find the Drive doc'), asks to connect one (or any remote MCP server by its https address), asks to switch or change their <app> account, reconnect <app> or use a different <app> account, asks which apps they are connected to, asks to disconnect <app>, or says 'done' / 'connected' / 'I signed in' / 'switched' after you sent a Connect or Switch account card. Answers through the Superpower Station connector tools (composio_find, composio_exec). When an app isn't connected yet, posts ONE Connect card to the owner (in their DM as a message; in a room with other people privately, under their message, visible only to them), closes the task, and answers by itself once they sign in, with no engine restart."
 ---
 
 # Connect apps
@@ -498,6 +498,46 @@ When the owner's message was only "done" or "connected", the room gets nothing: 
   with `switch: true` the app is not switched yet: "Linear isn't switched yet: tap Switch account on
   the card and I'll carry on once you've signed in with the other account." The wait stays armed.
 - All three empty: there is no wait; handle the message normally.
+
+## Any MCP server
+
+The owner can connect any remote MCP server ("connect https://mcp.luma.com"), not only catalog apps.
+s.space holds the sign-in; nothing runs in a terminal and nothing restarts. Its tools are then
+`mcp-<slug>__<tool>`, found with `station_find {"tool": "mcp-<slug>"}` and run with `station_call`.
+
+Only from the owner's own s.space DM (Step 0, and the room is the owner's DM with this agent): the card
+is DM-only. From a room with other people, post no card and nothing about signing in: say only that it
+needs connecting first and to ask you in your DM.
+
+```bash
+python3 "$C" mcp-add 'https://mcp.luma.com' --room '<DM room id>' --reply-to '<source_message_id>' \
+  --task '<task id>' --owner-from-task --request-file - <<'SUTANDO_REQUEST'
+<the owner request, verbatim>
+SUTANDO_REQUEST
+python3 "$C" mcp-add --connection '<id | slug | host>' ...   # an existing connection (signed out, pending)
+python3 "$C" mcp-status ['<id | slug | host>']               # the owner's MCP connections
+```
+
+`mcp-add` registers a pending connection for that address (or reuses the one that exists), arms the
+same wait as `card`, and prints `message`: post it with ONE `room.message.send`, verbatim, then
+`card-check` it as in Step 3a. The card names the connection only by id; the owner's client shows its
+host ("Connect to mcp.luma.com") and signs in in the browser, or takes an API key in a secure box.
+Never paste the address, a sign-in link or a key yourself. Then write the result ("Once that's done
+I'll carry on."): the waiter resumes the request after sign-in (Step 5; its text says to use the
+server through `station_find` / `station_call`). Exit 0 with `"all_connected": true`: it is already
+connected, answer now. Exit 2 `mcp_refused` / `mcp_unreachable`: relay `detail` in plain words.
+
+**Just in time.** When a Station call for an MCP server answers:
+
+- `station_find` with `next_step: "connect_required"` and `mcp_connect`, or `station_call` with
+  `reauth_required`: run `mcp-add` with `--connection '<connection_id or slug>'` (or the
+  `server_url`), or pass the whole answer with `--error-file <file>`; post its card and write the
+  result as above. The owner never has to ask again.
+- `not_granted` (from `station_call`, or `station_find` `next_step`): it is connected, but not for this agent. No card: tell the owner to allow this agent
+  for it in Settings → Integrations (present the `integrations` local card), then ask again.
+
+The precheck hook names the exact command for both: an MCP address in the message, and a gateway answer
+after a Station call.
 
 ## Paid cloud tools
 
