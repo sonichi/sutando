@@ -396,7 +396,8 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
 def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Path,
                   python: str, state_dir: Path, gateway_instance: str = "",
                   reply_command: str = "", cron_dir: str = "", keepalive_log: str = "",
-                  auto_upgrade: str = "", hook_fetch: str = "") -> str:
+                  auto_upgrade: str = "", hook_fetch: str = "", wheel: str = "",
+                  wheel_sha256: str = "") -> str:
     rows = (("AGENT_MXID", mxid), ("TASK_DIR", str(task_dir)), ("RESULT_DIR", str(result_dir)),
             ("ACTIVITY_FILE", str(activity_file)), ("SPARROW_PYTHON", python),
             ("STATE_DIR", str(state_dir)), ("GATEWAY_INSTANCE", gateway_instance),
@@ -405,6 +406,7 @@ def render_config(mxid: str, task_dir: Path, result_dir: Path, activity_file: Pa
     # Written only when set, so an owner's AUTO_UPGRADE=0 survives a re-install.
     rows += (("AUTO_UPGRADE", auto_upgrade),) if auto_upgrade else ()
     rows += (("HOOK_FETCH", hook_fetch),) if hook_fetch else ()
+    rows += (("KEEPAWAKE_WHEEL", wheel), ("KEEPAWAKE_WHEEL_SHA256", wheel_sha256)) if wheel else ()
     return "".join(f"{k}={shlex.quote(v)}\n" for k, v in rows)
 
 
@@ -945,6 +947,21 @@ def _install(args) -> int:
               "--state-dir (a named instance defaults to its own)", file=sys.stderr)
         return 2
     activity = Path(args.activity_file) if args.activity_file else _home() / ".muse" / "last_active"
+    # An earlier install's pinned wheel is kept; a new one is recorded only while its sha256 holds.
+    wheel = _installed_config().get("KEEPAWAKE_WHEEL", "")
+    wheel_sha256 = _installed_config().get("KEEPAWAKE_WHEEL_SHA256", "")
+    named = [v if isinstance(v, str) else "" for v in (getattr(args, "wheel", ""),
+                                                        getattr(args, "wheel_sha256", ""))]
+    if any(named):
+        problem = keepalive.wheel_problem(*named)
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
+        wheel, wheel_sha256 = str(Path(named[0]).expanduser().resolve()), named[1]
+        problem = keepalive.build_wheelhouse(wheel, wheel_sha256)
+        if problem:
+            print(f"error: {problem}; nothing was installed", file=sys.stderr)
+            return 2
     if instance and not _INSTANCE["name"]:
         print(f"NOTE instance: GATEWAY_INSTANCE {instance} is kept under the unsuffixed names an "
               "earlier install used for it")
@@ -958,7 +975,7 @@ def _install(args) -> int:
                            activity, sys.executable, state_dir.resolve(), instance,
                            reply_command, cron, keepalive_log,
                            _installed_config().get("AUTO_UPGRADE", ""),
-                           _hook_fetch_value(args))
+                           _hook_fetch_value(args), wheel, wheel_sha256)
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
@@ -986,6 +1003,7 @@ def _install(args) -> int:
                                        reply_command, mxid=args.mxid,
                                        may_start=not (args.no_start or held))
     if args.no_keepalive:
+        keepalive.disable_repair()
         print("skipped: the keepalive task (--no-keepalive)")
     else:
         keepalive.install_tasks(read_config(config_path()), args.force)
@@ -1973,6 +1991,11 @@ def main(argv=None) -> int:
                    "~/workspace/cron.d/minutely)")
     p.add_argument("--keepalive-log", help="the keepalive log (default: "
                    "~/keepalive-probe.log)")
+    p.add_argument("--wheel", help="the ag2-sparrow wheel this install came from, kept under the "
+                   "home directory; with --wheel-sha256 the scheduled keepalive reinstalls it "
+                   "when the listener's command is gone")
+    p.add_argument("--wheel-sha256", help="the released sha256 of --wheel; install refuses a "
+                   "wheel that does not match, and so does the keepalive's reinstall")
     p.add_argument("--hook-fetch", action=argparse.BooleanOptionalAction, default=None,
                    help="prototype: the hook itself fetches tasks from the relay when no Sparrow "
                    "is running (default: as the config already says, else off)")
