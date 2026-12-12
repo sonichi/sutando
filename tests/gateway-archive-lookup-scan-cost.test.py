@@ -35,6 +35,14 @@ def _age(p: Path, seconds: float = OLD) -> None:
     os.utime(p, (ts, ts))
 
 
+_real_time_ns = time.time_ns
+
+
+def _later():
+    """The clock past the tick guard: _age's utime leaves the ctime at now."""
+    return patch("time.time_ns", lambda: _real_time_ns() + 3 * 10**9)
+
+
 # The lookups as they were, before any caching: the oracle the cached ones
 # must agree with on every fixture.
 _SUFFIX = re.compile(r"-\d+(?:-late-duplicate)?(?:\.\d+)?\.txt\Z")
@@ -100,20 +108,23 @@ class _Base(unittest.TestCase):
 
 class RepeatedLookupsDoNotRelistTheRoot(_Base):
     def test_delivered_lookup(self):
-        gw._delivered_copy_exists(TID)                 # a first call may list it
+        with _later():
+            gw._delivered_copy_exists(TID)             # a first call may list it
         n = self._count_root_listings(self.results, lambda: gw._delivered_copy_exists(TID))
         self.assertEqual(n, 0, f"results archive root re-listed {n} times across 5 lookups "
                                "of an unchanged archive")
 
     def test_archived_task_lookup(self):
-        gw._archived_task_file(TID)
+        with _later():
+            gw._archived_task_file(TID)
         n = self._count_root_listings(self.tasks, lambda: gw._archived_task_file(TID))
         self.assertEqual(n, 0, f"tasks archive root re-listed {n} times across 5 lookups "
                                "of an unchanged archive")
 
     def test_task_archived_lookup(self):
         # Asked for every replayed task on reconnect: a miss must not list the root.
-        gw._task_archived(TID)
+        with _later():
+            gw._task_archived(TID)
         n = self._count_root_listings(self.tasks, lambda: gw._task_archived(TID))
         self.assertEqual(n, 0, f"tasks archive root re-listed {n} times across 5 "
                                "_task_archived lookups of an unchanged archive")
@@ -211,6 +222,36 @@ class AFreshArchiveEntryIsSeenAtOnce(_Base):
         os.utime(self.results, ns=(mt, mt))
         self.assertFalse(gw._delivered_copy_exists(TID))
 
+    def _restore_in_place(self, d: Path, change) -> None:
+        # `cp -a backup/. archive/` keeps the inode and sets the mtime back; ctime still moves.
+        st = d.stat()
+        time.sleep(0.05)                                        # past a coarse ctime tick
+        change()
+        os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns))
+        now = d.stat()
+        self.assertEqual((now.st_dev, now.st_ino, now.st_mtime_ns),
+                         (st.st_dev, st.st_ino, st.st_mtime_ns))
+
+    def test_reply_removed_by_an_in_place_restore(self):
+        f = self.results / f"{TID}-1790000002.txt"
+        f.write_text("reply")
+        _age(self.results)
+        with _later():
+            self.assertTrue(gw._delivered_copy_exists(TID))
+        self._restore_in_place(self.results, f.unlink)
+        self.assertFalse(gw._delivered_copy_exists(TID))
+
+    def test_partition_added_by_an_in_place_restore(self):
+        with _later():
+            self.assertFalse(gw._task_archived(TID))
+
+        def add():
+            (self.tasks / "2027-01").mkdir()
+            (self.tasks / "2027-01" / f"{TID}.txt").write_text("task")
+
+        self._restore_in_place(self.tasks, add)
+        self.assertTrue(gw._task_archived(TID))
+
     def test_an_entry_that_cannot_be_read_keeps_the_rest(self):
         (self.results / "2026-12" / f"{TID}-1790000002.txt").write_text("reply")
         (self.tasks / "2026-11" / f"{TID}.txt").write_text("task")
@@ -245,6 +286,8 @@ class AFreshArchiveEntryIsSeenAtOnce(_Base):
         self.assertIsNotNone(_old_archived(self.tasks, TID))   # the old glob finds it
         self.assertTrue(gw._task_archived(TID))
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root ignores directory permissions, so the check would not raise")
     def test_linked_partition_whose_type_check_raised(self):
         # A link behind an unsearchable directory: is_dir() raises EACCES, then recovers.
         locked = Path(self.tmp.name) / "locked"

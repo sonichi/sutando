@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
@@ -30,6 +31,14 @@ OLD = 10.0               # older than any filesystem timestamp granularity
 def _age(p: Path, seconds: float = OLD) -> None:
     ts = time.time() - seconds
     os.utime(p, (ts, ts))
+
+
+_real_time_ns = time.time_ns
+
+
+def _later():
+    """The clock past the tick guard: _age's utime leaves the ctime at now."""
+    return patch("time.time_ns", lambda: _real_time_ns() + 3 * 10**9)
 
 
 class _Base(unittest.TestCase):
@@ -91,7 +100,8 @@ class Answers(_Base):
 
 class Caching(_Base):
     def test_unchanged_directory_is_listed_once(self):
-        n = self.listings(lambda: ltp.archive_names_with_prefix(self.d, "task-a"), calls=5)
+        with _later():
+            n = self.listings(lambda: ltp.archive_names_with_prefix(self.d, "task-a"), calls=5)
         self.assertEqual(n, 1)
 
     def test_fresh_entry_is_seen_at_once(self):
@@ -109,12 +119,14 @@ class Caching(_Base):
         self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-c"), ["task-c-1.txt"])
 
     def test_rescans_only_inside_the_tick_after_a_write(self):
-        # The hot-path cost of the same-tick guard: while the directory's mtime is
-        # within one tick of now, every lookup lists it; after that, one more does.
+        # The hot-path cost of the same-tick guard: while the directory's mtime or ctime
+        # is within one tick of now, every lookup lists it; after that, one more does.
         (self.d / "task-c-1.txt").write_text("x")
         self.assertEqual(self.listings(lambda: ltp.archive_subdirs(self.d), calls=4), 4)
-        _age(self.d)
-        self.assertEqual(self.listings(lambda: ltp.archive_subdirs(self.d), calls=4), 1)
+        _age(self.d)                                            # mtime old, ctime still now
+        self.assertEqual(self.listings(lambda: ltp.archive_subdirs(self.d), calls=4), 4)
+        with _later():
+            self.assertEqual(self.listings(lambda: ltp.archive_subdirs(self.d), calls=4), 1)
 
     def test_cache_is_bounded(self):
         dirs = []
@@ -147,6 +159,37 @@ class DirectoryIdentity(_Base):
         self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-a-"), [])
         self.assertEqual(ltp.archive_subdirs(self.d), ())
 
+    def test_restored_in_place_with_the_same_mtime(self):
+        # `cp -a backup/. archive/` keeps the inode and sets the mtime back; ctime still moves.
+        with _later():
+            self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-b"), ["task-b-1.txt"])
+        st = self.d.stat()
+        time.sleep(0.05)                                        # past a coarse ctime tick
+        (self.d / "task-b-1.txt").unlink()
+        (self.d / "task-c-1.txt").write_text("x")
+        os.utime(self.d, ns=(st.st_atime_ns, st.st_mtime_ns))
+        now = self.d.stat()
+        self.assertEqual((now.st_dev, now.st_ino, now.st_mtime_ns),
+                         (st.st_dev, st.st_ino, st.st_mtime_ns))
+        self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-b"), [])
+        self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-c"), ["task-c-1.txt"])
+
+    def test_change_in_the_same_ctime_tick_as_the_scan(self):
+        # Right after a restore the mtime is old and the ctime new; a coarse ctime can keep
+        # the whole stamp across a second change, so the fresh ctime alone must force a scan.
+        st = self.d.stat()
+        frozen = SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino,
+                                 st_mtime_ns=st.st_mtime_ns, st_ctime_ns=time.time_ns())
+        real_stat = Path.stat
+
+        def stat(p, *a, **k):
+            return frozen if p == self.d else real_stat(p, *a, **k)
+
+        with patch.object(Path, "stat", stat):
+            self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-c"), [])
+            (self.d / "task-c-1.txt").write_text("x")
+            self.assertEqual(ltp.archive_names_with_prefix(self.d, "task-c"), ["task-c-1.txt"])
+
     def test_missing_directory_drops_its_listing(self):
         ltp.archive_subdirs(self.d)                             # warm
         self.assertIn(str(self.d), ltp._ARCHIVE_LISTING_CACHE)
@@ -175,7 +218,8 @@ class TypeChecksAreNotCached(_Base):
         target = self.root / "elsewhere" / "2027-01"
         os.symlink(target, self.d / "2027-01")
         _age(self.d)
-        self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
+        with _later():
+            self.assertEqual(ltp.archive_subdirs(self.d), ("2026-12", "zz-any-name"))
         target.mkdir(parents=True)
         seen = []
         self.assertEqual(self.listings(lambda: seen.append(ltp.archive_subdirs(self.d))), 0)

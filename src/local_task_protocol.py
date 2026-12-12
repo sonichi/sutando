@@ -967,10 +967,10 @@ def _month_partitions(archive_root: Path) -> list[str]:
     return months
 
 
-# A hit needs the same directory (device, inode) at the same mtime, scanned more
-# than one timestamp tick after it: a same-tick write cannot change that mtime.
-_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int], int, tuple[str, ...], tuple[str, ...],
-                                       tuple[str, ...]]] = {}
+# A hit needs the same directory (device, inode, ctime: a restore can set mtime back, never
+# ctime) and mtime, scanned over a tick after both so no same-tick change hides.
+_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int, int], int, tuple[str, ...],
+                                       tuple[str, ...], tuple[str, ...]]] = {}
 _ARCHIVE_LISTING_CACHE_MAX = 128
 _MTIME_TICK_NS = 2_000_000_000
 
@@ -988,16 +988,16 @@ def _entry_type(entry: os.DirEntry) -> bool | None:
 
 def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """(sorted entry names, sorted subdirectory names, sorted names whose type
-    `_entry_type` left open) of `directory`, cached against its identity and
-    mtime; a missing or unreadable directory is empty and drops its cached listing."""
+    `_entry_type` left open) of `directory`, cached against its identity, mtime and
+    ctime; a missing or unreadable directory is empty and drops its cached listing."""
     key = str(directory)
     try:
         st = directory.stat()
-        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns)
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
     except OSError:
         stamp = None
     hit = _ARCHIVE_LISTING_CACHE.get(key) if stamp is not None else None
-    if hit is not None and hit[0] == stamp and hit[1] - stamp[2] > _MTIME_TICK_NS:
+    if hit is not None and hit[0] == stamp and hit[1] - max(stamp[2], stamp[3]) > _MTIME_TICK_NS:
         return hit[2], hit[3], hit[4]
     scanned_at = time.time_ns()
     try:
