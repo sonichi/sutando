@@ -22,6 +22,7 @@ from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ
 
+IN_CI = bool(os.environ.get("CI"))  # read before the environment is isolated
 isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
@@ -80,6 +81,17 @@ def keys_of(value):
     return set()
 
 
+def schema_validator(test):
+    """The checked-in schema's validator; without jsonschema a local run skips and a CI run fails."""
+    try:
+        import jsonschema
+    except ImportError:
+        if IN_CI:
+            test.fail("jsonschema is not installed in CI: the contract's schema checks would not run")
+        test.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
+    return jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+
+
 def claude(now, model="opus", **kw):
     args = dict(runtime="claude", model=rp.claude_model(model, [], "claude-opus-5-5"), offered=[],
                 plan_name="Claude Max", account_digest=DIGEST, now=now)
@@ -100,13 +112,9 @@ class Contract(unittest.TestCase):
             self.assertLessEqual(len(json.dumps(body["runtime_profile"])), rp.MAX_BYTES)
 
     def test_the_schema_accepts_what_the_builder_sends(self):
-        try:
-            import jsonschema
-        except ImportError:
-            self.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
-        schema = json.loads((CONTRACTS / "schema.json").read_text())
-        jsonschema.Draft202012Validator(schema).validate(claude(1789999995))
-        jsonschema.Draft202012Validator(schema).validate(claude(1789999995, signed_in=WHO))
+        validator = schema_validator(self)
+        validator.validate(claude(1789999995))
+        validator.validate(claude(1789999995, signed_in=WHO))
 
     def test_no_contract_file_carries_usage_or_limit_state(self):
         schema = json.loads((CONTRACTS / "schema.json").read_text())
@@ -141,11 +149,7 @@ class Contract(unittest.TestCase):
                {"email": "a@" + "b" * 260 + ".co"}, {"email": "a\x1b[31m@b.co"}, {"email": "a\u202e@b.co"}]
         for who in bad:
             self.assertIsNone(rp.coerce(dict(good, identity=who)), who)
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator = schema_validator(self)
         validator.validate(good)
         for who in ({}, {"email": "owner@example.com", "uuid": "u-1"}, {"email": "not an email"},
                     {"organization": "x" * 121}):
@@ -595,11 +599,8 @@ class SelfRunCore(unittest.TestCase):
         text = json.dumps(got)
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+        validator = schema_validator(self)
+        validator.validate(got)
 
     def test_the_sessions_model_wins_over_settings_and_the_switch_record(self):
         """Settings were rewritten by another session's switch; the record is older still."""
@@ -735,11 +736,8 @@ class PoolWorker(unittest.TestCase):
         self.assertEqual((got["switch_options"], got["workers"]), ([], []))
         self.assertEqual(rp.coerce(got), got)
         self.assertEqual(keys_of(got) & QUOTA_KEYS, set())
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+        validator = schema_validator(self)
+        validator.validate(got)
 
     def test_a_worker_on_its_own_folder_reports_its_own_launched_account_marked_not_shared(self):
         self.has_own = True
@@ -831,11 +829,7 @@ class PoolWorker(unittest.TestCase):
         self.assertEqual(self.read(), got, "a record of this run on the core's folder with no model: the same")
         self.launched(self.cfg, "claude-sonnet-5")
         self.assertEqual(self.read()["model"]["id"], "claude-sonnet-5", "a recorded model is named")
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator = schema_validator(self)
         validator.validate(got)
         self.assertFalse(validator.is_valid({k: v for k, v in got.items() if k != "shared_with_core"}),
                          "a null model only with the shared marker")
@@ -909,11 +903,7 @@ class PoolWorker(unittest.TestCase):
         self.assertNotIn("shared_with_core", got)
 
     def test_the_checked_in_schema_accepts_every_lanes_real_report_and_refuses_a_misplaced_marker(self):
-        try:
-            import jsonschema
-        except ImportError:
-            self.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
-        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator = schema_validator(self)
         core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
         core = rp.read(self.ws, self.now)
         legacy_shared = self.read()
