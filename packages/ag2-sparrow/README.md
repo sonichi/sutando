@@ -716,7 +716,9 @@ Each run of the script, in order:
 2. **One run at a time.** It takes `~/.config/ag2-sparrow-hatch/keepawake.lock`
    (a directory holding the run's pid) without waiting. A second run while the
    first is alive exits 0 and prints nothing. A lock whose pid is gone, or one
-   with no pid older than 30 minutes, is taken over.
+   with no pid older than a minute (a run killed as it took the lock), is
+   taken over. The switch lock below follows the same rule, for a run and for
+   uninstall.
 3. **Does the command run?** `<command> --help`. When it does, keepawake runs
    under `timeout 120`, as before.
 4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
@@ -732,7 +734,9 @@ Each run of the script, in order:
 
 A kill at any point leaves the old environment, or the checked new one, or
 (between the two renames) both beside an empty place: the next run moves the
-checked new one in, else the old one back, before it checks anything.
+checked new one in, else the old one back, before it checks anything. A new
+environment that went in but whose command does not run gives way to the old
+one, with the line `repair outcome=restored reason=new-command-does-not-run`.
 
 **Uninstall and a run in progress.** The switch (the two renames, or pip for an
 install outside a venv) and the start of keepawake each happen under a second

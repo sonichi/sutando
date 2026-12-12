@@ -201,6 +201,10 @@ switch_begin() {{
       rm -rf "$SWITCH"
       continue
     fi
+    if [ -z "$holder" ] && [ -n "$(find "$SWITCH" -maxdepth 0 -mmin +{lock_stale_min} 2>/dev/null)" ]; then
+      rm -rf "$SWITCH"
+      continue
+    fi
     tries=$((tries + 1))
     [ "$tries" -gt {switch_wait} ] && fail switch-lock-busy
     sleep 1
@@ -247,6 +251,14 @@ if [ -n "$VENV" ] && ! [ -e "$VENV" ]; then
   done
   if ! [ -e "$VENV" ] && [ -e "$VENV.old" ]; then mv "$VENV.old" "$VENV"; fi
   switch_end
+fi
+# A new environment that went in unchecked and does not run gives way to the old one.
+if [ -n "$VENV" ] && [ -f "$VENV/.verified" ] && [ -e "$VENV.old" ] && ! "$CMD" --help >/dev/null 2>&1; then
+  switch_begin
+  rm -rf "$VENV"
+  mv "$VENV.old" "$VENV"
+  switch_end
+  say "outcome=restored reason=new-command-does-not-run"
 fi
 
 if ! "$CMD" --help >/dev/null 2>&1; then
@@ -306,7 +318,8 @@ switch_begin
 {keepawake}
 """
 SWITCH_WAIT_S = 200
-LOCK_STALE_MIN = 30
+# A lock directory with no pid in it this long was left by a run killed as it took it.
+LOCK_STALE_MIN = 1
 
 
 def enabled_path() -> Path:
@@ -344,7 +357,11 @@ def _take_switch(wait_s: float) -> bool:
                 holder = (lock / "pid").read_text(encoding="utf-8").strip()
             except OSError:
                 holder = ""
-            if holder and _pid_gone(holder):
+            try:
+                orphan = not holder and time.time() - lock.stat().st_mtime > LOCK_STALE_MIN * 60
+            except OSError:
+                continue
+            if orphan or (holder and _pid_gone(holder)):
                 shutil.rmtree(lock, ignore_errors=True)
                 continue
             if time.monotonic() >= deadline:

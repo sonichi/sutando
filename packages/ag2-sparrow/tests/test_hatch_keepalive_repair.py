@@ -474,6 +474,48 @@ class Run(Host):
         self.assertFalse((self.config_dir / "keepawake.enabled").exists())
         self.assertFalse(switch.exists())
 
+    def test_a_switch_lock_with_no_pid_is_left_alone_while_fresh_and_recovered_once_old(self):
+        self.put_listener()
+        script = self.render()
+        switch = self.config_dir / "keepawake.switch"
+        switch.mkdir()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(keepalive, "SWITCH_WAIT_S", 0.3), contextlib.redirect_stdout(out):
+            keepalive.disable_repair()
+        # A holder that has not written its pid yet keeps its lock; the marker still goes.
+        self.assertTrue(switch.is_dir())
+        self.assertIn("NOTE keepalive: a run still held", out.getvalue())
+        self.assertFalse((self.config_dir / "keepawake.enabled").exists())
+        old = time.time() - (keepalive.LOCK_STALE_MIN + 1) * 60
+        for taker in ("run", "uninstall"):
+            (self.config_dir / "keepawake.enabled").write_text("")
+            switch.mkdir(exist_ok=True)
+            os.utime(switch, (old, old))
+            if taker == "run":
+                r = self.go(script)
+                self.assertEqual((r.returncode, self.read("ran")), (0, "keepalive keepawake\n"))
+            else:
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    keepalive.disable_repair()
+                self.assertFalse((self.config_dir / "keepawake.enabled").exists())
+            self.assertFalse(switch.exists(), taker)
+
+    def test_a_new_environment_that_went_in_but_does_not_run_gives_way_to_the_old_one(self):
+        script = self.old_venv()
+        self.assertEqual(self.go(script, KILL_AT_MV="2").returncode, -signal.SIGKILL)
+        for made in self.root.glob("venv.new.*"):
+            executable(made / "bin" / "ag2-sparrow-hatch", "#!/bin/sh\nexit 1\n")
+        r = self.go(script, PIP_FAILS="1")
+        self.assertEqual(r.returncode, 1)
+        lines = r.stdout.splitlines()
+        self.assertRegex(lines[0], r" repair outcome=restored reason=new-command-does-not-run$")
+        self.assertIn("repair outcome=failed reason=pip-install", lines[1])
+        self.assertTrue((self.venv / "old-file").exists())
+        self.assertFalse((self.venv / ".verified").exists())
+        self.assertEqual(sorted(p.name for p in self.root.glob("venv*")), ["venv"])
+        self.assertEqual(self.read("ran"), "")
+
     def test_the_script_holds_its_paths_as_shell_words(self):
         self.wheel = self.wheel.with_name("ag2 sparrow.whl")
         self.wheel.write_bytes(WHEEL_BYTES)
