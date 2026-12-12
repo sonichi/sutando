@@ -6609,11 +6609,23 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
                 if 300 <= status < 400:
                     raise ValueError(f"authenticated media fetch got a redirect ({status})")
                 data = resp.read(cap + 1)
+                announced = _announced_length(resp)
         else:
-            data = _download_by(req, _NoRedirect, timeout, end, cap + 1)
+            data, announced = _download_by(req, _NoRedirect, timeout, end, cap + 1), None  # it raises on a short body
     if len(data) > cap:
         raise ValueError(f"media exceeds {cap}-byte cap")
+    # read(amt) returns a short body without raising when the connection ends early.
+    if announced is not None and len(data) < announced:
+        raise ValueError(f"media body is short: {len(data)} of {announced} bytes")
     return data
+
+
+def _announced_length(resp) -> "int | None":
+    """The body length a response declared, or None when it is chunked or declares none."""
+    if getattr(resp, "chunked", False):
+        return None
+    value = (resp.headers.get("Content-Length") or "").strip()
+    return int(value) if value.isdigit() else None
 
 
 def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> bytes:
