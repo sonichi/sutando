@@ -536,8 +536,9 @@ class Seat:
             return
         try:
             import core_limit_hold
-            if (core_limit_hold.read_hold(self.workspace) or {}).get("status") == "held":
-                core_limit_hold.clear(self.workspace, by="account-change", mirror=False)
+            hold = core_limit_hold.read_hold(self.workspace)
+            if (hold or {}).get("status") == "held" and core_limit_hold.clear(
+                    self.workspace, by="account-change", mirror=False, expect=hold):
                 log("limit hold lifted: the login on disk changed")
         except Exception as e:  # noqa: BLE001 - advisory
             log(f"limit hold not lifted ({type(e).__name__})")
