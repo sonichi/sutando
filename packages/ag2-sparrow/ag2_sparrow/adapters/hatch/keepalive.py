@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -169,6 +170,8 @@ ENABLED={enabled}
 CONFIG={config}
 TOKEN={token}
 LOCK={lock}
+SWITCH={switch}
+NEW=
 
 say() {{
   line="$(date -u +%Y-%m-%dT%H:%M:%SZ) repair $*"
@@ -184,11 +187,38 @@ pip_install() {{
   shift
   timeout {repair_timeout} "$python" -m pip install --disable-pip-version-check "$@" >>"$OUT" 2>&1
 }}
+not_enabled() {{
+  [ -n "$NEW" ] && rm -rf "$NEW"
+  printf '%s\\n' "keepawake: this install is not enabled; nothing was done"
+  exit 0
+}}
+# Uninstall takes this lock to remove the marker, so a switch or start never follows it.
+switch_begin() {{
+  tries=0
+  until mkdir "$SWITCH" 2>/dev/null; do
+    holder=$(cat "$SWITCH/pid" 2>/dev/null)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -rf "$SWITCH"
+      continue
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -gt {switch_wait} ] && fail switch-lock-busy
+    sleep 1
+  done
+  printf '%s\\n' "$$" >"$SWITCH/pid"
+  [ -f "$ENABLED" ] || not_enabled
+}}
+switch_end() {{
+  rm -rf "$SWITCH"
+}}
+released() {{
+  rm -rf "$LOCK"
+  [ "$(cat "$SWITCH/pid" 2>/dev/null)" = "$$" ] && rm -rf "$SWITCH"
+}}
 
 # A schedule that outlives the install, its config or its token does nothing.
 if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
-  printf '%s\\n' "keepawake: this install is not enabled; nothing was done"
-  exit 0
+  not_enabled
 fi
 
 # One run at a time: a second run leaves the first to finish.
@@ -203,8 +233,21 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   mkdir "$LOCK" 2>/dev/null || exit 0
 fi
 printf '%s\\n' "$$" >"$LOCK/pid"
-trap 'rm -rf "$LOCK"' EXIT
+trap released EXIT
 trap 'exit 1' HUP INT TERM
+
+# A run killed between its two renames left no environment: the checked new one goes in, else the old.
+if [ -n "$VENV" ] && ! [ -e "$VENV" ]; then
+  switch_begin
+  for made in "$VENV".new.*; do
+    if [ -f "$made/.verified" ]; then
+      mv "$made" "$VENV"
+      break
+    fi
+  done
+  if ! [ -e "$VENV" ] && [ -e "$VENV.old" ]; then mv "$VENV.old" "$VENV"; fi
+  switch_end
+fi
 
 if ! "$CMD" --help >/dev/null 2>&1; then
   if ! [ -f "$WHEEL" ]; then
@@ -224,25 +267,45 @@ if ! "$CMD" --help >/dev/null 2>&1; then
   mkdir -p "${{OUT%/*}}"
   if [ -n "$VENV" ]; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
+    rm -rf "$VENV".new.*
     NEW="$VENV.new.$$"
-    OLD="$VENV.old.$$"
-    rm -rf "$VENV".new.* "$VENV".old.*
-    # Built beside the environment and moved into place, so a killed run leaves no half of one.
     "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 || {{ rm -rf "$NEW"; fail venv; }}
     pip_install "$NEW/bin/python" "$WHEEL" || {{ rm -rf "$NEW"; fail pip-install; }}
-    if [ -e "$VENV" ]; then mv "$VENV" "$OLD" || fail swap; fi
+    # The old environment stays until the new one's command has run where it was built.
+    "$NEW/bin/${{CMD##*/}}" --help >/dev/null 2>&1 || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
+    for made in "$NEW"/bin/*; do
+      if [ -f "$made" ] && ! [ -L "$made" ] && head -n 1 "$made" | grep -qF "$NEW"; then
+        sed "1s|$NEW|$VENV|" "$made" >"$made.moved" && chmod 755 "$made.moved" && mv "$made.moved" "$made" \\
+          || {{ rm -rf "$NEW"; fail rewrite; }}
+      fi
+    done
+    : >"$NEW/.verified"
+    switch_begin
+    rm -rf "$VENV.old"
+    if [ -e "$VENV" ]; then mv "$VENV" "$VENV.old" || fail swap; fi
     mv "$NEW" "$VENV" || fail swap
-    rm -rf "$OLD"
-    # A venv's commands name the path they were made at, so they are written again in place.
-    pip_install "$VENV/bin/python" --force-reinstall --no-deps "$WHEEL" || fail pip-install
+    if "$CMD" --help >/dev/null 2>&1; then
+      rm -rf "$VENV.old" "$VENV/.verified"
+    else
+      rm -rf "$VENV"
+      if [ -e "$VENV.old" ]; then mv "$VENV.old" "$VENV"; fi
+      fail command-still-missing
+    fi
+    switch_end
+    NEW=
   else
+    switch_begin
     pip_install "$PY" --force-reinstall --no-deps "$WHEEL" && pip_install "$PY" "$WHEEL" || fail pip-install
+    "$CMD" --help >/dev/null 2>&1 || fail command-still-missing
+    switch_end
   fi
-  "$CMD" --help >/dev/null 2>&1 || fail command-still-missing
   say "outcome=reinstalled wheel=$WHEEL"
 fi
+if [ -n "$VENV" ]; then rm -rf "$VENV.old" "$VENV/.verified"; fi
+switch_begin
 {keepawake}
 """
+SWITCH_WAIT_S = 200
 LOCK_STALE_MIN = 30
 
 
@@ -253,6 +316,43 @@ def enabled_path() -> Path:
 
 def repair_lock_path() -> Path:
     return _cli.config_path().with_name("keepawake.lock")
+
+
+def switch_lock_path() -> Path:
+    """Held by a run while it switches the environment or starts keepawake, and by uninstall."""
+    return _cli.config_path().with_name("keepawake.switch")
+
+
+def _pid_gone(pid: str) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, ValueError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _take_switch(wait_s: float) -> bool:
+    """The script's switch lock, by its protocol: a directory holding the holder's pid."""
+    lock, deadline = switch_lock_path(), time.monotonic() + wait_s
+    while True:
+        try:
+            lock.mkdir(parents=True)
+        except FileExistsError:
+            try:
+                holder = (lock / "pid").read_text(encoding="utf-8").strip()
+            except OSError:
+                holder = ""
+            if holder and _pid_gone(holder):
+                shutil.rmtree(lock, ignore_errors=True)
+                continue
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+            continue
+        (lock / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        return True
 
 
 def repair_path() -> Path:
@@ -298,9 +398,10 @@ def render_repair(cfg: dict) -> str:
              "base": base if venv else "", "venv": venv, "wheel": wheel, "pin": pin,
              "log": str(log_path(cfg)), "out": str(_state_dir(cfg) / "hatch-keepalive-repair.log"),
              "enabled": str(enabled_path()), "config": str(_cli.config_path()),
-             "token": str(_cli.device_env_path()), "lock": str(repair_lock_path())}
+             "token": str(_cli.device_env_path()), "lock": str(repair_lock_path()),
+             "switch": str(switch_lock_path())}
     return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
-                                lock_stale_min=LOCK_STALE_MIN,
+                                lock_stale_min=LOCK_STALE_MIN, switch_wait=SWITCH_WAIT_S,
                                 keepawake=keepawake_command(_command(cfg)),
                                 **{k: shlex.quote(v) for k, v in words.items()})
 
@@ -314,7 +415,17 @@ def scheduled_command(cfg: dict) -> str:
 
 def disable_repair() -> None:
     """Mark this install's keepalive as not meant to run: a schedule that still fires does nothing."""
-    enabled_path().unlink(missing_ok=True)
+    if not enabled_path().exists():
+        return
+    held = _take_switch(SWITCH_WAIT_S)
+    try:
+        enabled_path().unlink(missing_ok=True)
+    finally:
+        if held:
+            shutil.rmtree(switch_lock_path(), ignore_errors=True)
+    if not held:
+        print(f"NOTE keepalive: a run still held {switch_lock_path()} after {SWITCH_WAIT_S}s; the "
+              "marker is removed, so any later switch or start is refused")
 
 
 def install_repair(cfg: dict) -> None:

@@ -721,14 +721,27 @@ Each run of the script, in order:
    under `timeout 120`, as before.
 4. **Otherwise, reinstall.** The wheel's sha256 is checked against the recorded
    one. For a venv install a new environment is built beside the old one
-   (`<venv>.new.<pid>`), the wheel and its dependencies are installed there,
-   and it is moved into place; a run killed before the move leaves the old
-   environment untouched, and the next run removes the leftover. The wheel is
-   then installed once more in place (`--force-reinstall --no-deps`), because a
-   venv's commands name the path they were made at; a run killed there leaves
-   a command that does not run, which step 3 of the next run catches. An
-   install outside a venv has nothing to swap: pip reinstalls it in place.
-   Then keepawake runs and starts Sparrow.
+   (`<venv>.new.<pid>`) and the wheel and its dependencies are installed there.
+   The new command is run there (`--help`); only when it runs are its commands
+   pointed at the final path and the environment marked checked. Then two
+   renames: the old environment to `<venv>.old`, the new one into place. The
+   command is run once more; if it does not run, the old environment is put
+   back. `<venv>.old` is removed only after that. An install outside a venv has
+   nothing to swap: pip reinstalls it in place. Then keepawake runs and starts
+   Sparrow.
+
+A kill at any point leaves the old environment, or the checked new one, or
+(between the two renames) both beside an empty place: the next run moves the
+checked new one in, else the old one back, before it checks anything.
+
+**Uninstall and a run in progress.** The switch (the two renames, or pip for an
+install outside a venv) and the start of keepawake each happen under a second
+lock, `keepawake.switch`, and each re-checks the marker after taking it.
+`uninstall --keepalive` and `install --no-keepalive` take the same lock to
+remove the marker, waiting up to 200 seconds for a run that holds it. So a
+repair that began before an uninstall builds its new environment and then
+stops: it neither switches nor starts anything, and removes what it built. A
+start already under way finishes before uninstall returns; none follows it.
 
 A reinstall appends one line to the keepalive log and prints it: `<time>
 repair outcome=reinstalled wheel=<path>`. A wheel that is missing or whose

@@ -950,12 +950,14 @@ def _install(args) -> int:
     # An earlier install's pinned wheel is kept; a new one is recorded only while its sha256 holds.
     wheel = _installed_config().get("KEEPAWAKE_WHEEL", "")
     wheel_sha256 = _installed_config().get("KEEPAWAKE_WHEEL_SHA256", "")
-    if getattr(args, "wheel", None) or getattr(args, "wheel_sha256", None):
-        problem = keepalive.wheel_problem(args.wheel or "", args.wheel_sha256 or "")
+    named = [v if isinstance(v, str) else "" for v in (getattr(args, "wheel", ""),
+                                                        getattr(args, "wheel_sha256", ""))]
+    if any(named):
+        problem = keepalive.wheel_problem(*named)
         if problem:
             print(f"error: {problem}", file=sys.stderr)
             return 2
-        wheel, wheel_sha256 = str(Path(args.wheel).expanduser().resolve()), args.wheel_sha256
+        wheel, wheel_sha256 = str(Path(named[0]).expanduser().resolve()), named[1]
     if instance and not _INSTANCE["name"]:
         print(f"NOTE instance: GATEWAY_INSTANCE {instance} is kept under the unsuffixed names an "
               "earlier install used for it")
