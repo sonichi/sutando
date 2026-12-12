@@ -8949,10 +8949,7 @@ def check_pool_worker_identity() -> dict:
     except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
         return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
     # A worker with no identity row at all is one the owner can link: the opt-in only lends it the core's agent.
-    try:
-        bare = sorted(w for w in gaps if not connections.worker_identities(w, WORKSPACE_DIR))
-    except Exception:  # noqa: BLE001 - an unreadable record is already each worker's reason below
-        bare = []
+    bare = sorted(w for w in gaps if not connections.worker_identities(w, WORKSPACE_DIR))
     total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
     if not gaps:
         link = (f"; {len(bare)} of them have no agent of their own and act as the core's ({', '.join(bare)}): "

@@ -1291,6 +1291,39 @@ class Link(Resend):
         self.assertIn("Ask me to link Reviewer", note)
         self.assertNotIn("event_id", dc.read_record(self.ws, W))
 
+    def test_the_core_s_own_card_surface_is_the_default_and_a_card_that_cannot_be_built_is_said_in_text(self):
+        with unittest.mock.patch.object(dc, "default_cards", lambda workspace, core, vault=None: self.sink):
+            out = dc.invite(W, label="reviewer", worker_label="Reviewer", workspace=self.ws, vault=self.vault)
+        self.assertEqual((out["card"], len(self.actions.calls)), (True, 1))
+        dc.record_path(self.ws, W).unlink()
+
+        class Broken:
+            room = DM
+
+            def show(self, *a, **k):
+                raise dc.ac.CardError("no card")
+        out = self.invite(cards=Broken(), deliver=self.sent.append)
+        self.assertEqual((out["card"], len(self.sent)), (False, 1))
+
+    def test_a_worker_that_cannot_be_asked_is_reported_and_the_others_still_are(self):
+        import pool_identity_request as pir
+
+        def invite(worker, **kw):
+            raise dc.pp.ProvisionError("no core lane")
+        (row,) = pir.invite_unlinked(self.ws, invite=invite)
+        self.assertEqual((row["status"], row["why"]), ("skipped", "ProvisionError: no core lane"))
+        self.assertEqual(dc.read_record(self.ws, W), {})
+
+    def test_with_every_worker_linked_there_is_nothing_to_ask(self):
+        import pool_identity_request as pir
+        self.connect(ConnectFake(self.backend))
+        self.assertEqual((pir.unlinked(self.ws), pir.link_prompt(self.ws)), ([], ""))
+        out = []
+        with unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link", "--missing"]), 0)
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link"]), 0)
+        self.assertEqual(out, ["every live pool worker has an agent of its own"] * 2)
+
     def test_unlinked_lists_live_workers_with_no_identity_row_and_the_prompt_is_one_line(self):
         import pool_identity_request as pir
         other, gone = "ab" * 16, "cd" * 16
