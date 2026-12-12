@@ -3119,7 +3119,7 @@ def pool_act_as_core_owner_set(repo_root: Optional[Path] = None) -> bool:
     sets, and never the manifest, which only ships the default (off). Anything unreadable is off."""
     import skill_config
     try:
-        value = skill_config.dotenv_value(POOL_ACT_AS_CORE_KEY, repo_root or Path(__file__).resolve().parent.parent)
+        value = skill_config.dotenv_value(POOL_ACT_AS_CORE_KEY, repo_root)
     except Exception:  # noqa: BLE001 - an unreadable switch is an off switch
         return False
     return value in ("1", "true", "yes", "on")
