@@ -12,6 +12,6 @@
   "provenance": {
     "source_repo": "https://github.com/ag2-space/ag2space-backend",
     "source_path": "services/cloud-agent/ag2-assistant/skills/guided-setup/SKILL.md",
-    "source_commit": "630e3dcb651ae9ce7e55178365e3d5ce97469846"
+    "source_commit": "0791beaa0d19224ebd4234890402bc9413e16c79"
   }
 }
