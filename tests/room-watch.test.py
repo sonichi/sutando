@@ -419,6 +419,37 @@ class OwnerWatch(unittest.TestCase):
         batch, _ = report("$first", 1000.0 + 7 * 86400)
         self.assertEqual([i["event"] for i in batch["items"]], ["$first"], "older than a week")
 
+    def test_edge_paths_of_the_delivery_record(self):
+        # The owner's mxid written in the text is a mention; a missing task file is silent.
+        self.assertEqual(self.classify(self.task(f"{OWNER} can you approve?")),
+                         (0, "report: owner_mentioned"))
+        self.assertEqual(self.classify(self.ws / "gone.txt"), (3, "[no-send]"))
+        # While a claim is in flight, a new item waits for it; check after the lease says expired.
+        batch = self.handle("ask Qingyun", now=1000.0, send=False)
+        code, out = self.cli(["report", "--room", ROOM, "--event", "$next", "--reason", "ask_owner",
+                              "--summary", "s"], now=1010.0)
+        self.assertEqual((code, out), (3, "batched: a DM for this room is being sent"))
+        self.assertEqual(self.cli(["check", "--claim", batch["claim"]], now=1300.0), (3, "expired"))
+        self.assertEqual(self.cli(["ack", "--claim", "nope"], now=1300.0), (3, "unknown"))
+        # Released back to the queue but not claimed again (not due): a late ack still counts,
+        # and only for that claim's items.
+        state = self.ws / "state" / "room-watch.json"
+        room = "!late:hs.example"
+        self.handle("ask Qingyun first", room=room, now=1500.0)  # sent and acked: window from 1500
+        late = self.handle("ask Qingyun later", room=room, now=2200.0, send=False)
+        self.assertEqual(self.cli(["flush", "--room", room, "--window", "1e9"], now=2600.0), (3, ""))
+        self.assertEqual(self.cli(["ack", "--claim", late["claim"]], now=2601.0), (0, "acked 1"))
+        self.assertEqual(self.cli(["flush", "--room", room], now=9000.0), (3, ""))
+        # The first format (a bare list of reported ids) and a stray non-dict entry still read.
+        data = json.loads(state.read_text())
+        data[ROOM] = {"reported": ["$old"], "last_dm_at": 0}
+        data["!junk:hs.example"] = "garbage"
+        state.write_text(json.dumps(data))
+        code, out = self.cli(["report", "--room", ROOM, "--event", "$old", "--reason", "ask_owner",
+                              "--summary", "s"], now=9100.0)
+        self.assertEqual((code, out), (3, "duplicate"))
+        self.assertEqual(self.cli(["ack", "--claim", "nope"], now=9100.0), (3, "unknown"))
+
     def test_switching_a_room_off_drops_its_queue(self):
         self.handle("ask Qingyun", now=1000.0)
         self.assertIsNone(self.handle("@qingyun ping", now=1100.0))
