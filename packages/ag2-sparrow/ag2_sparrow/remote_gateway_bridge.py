@@ -3032,6 +3032,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # AgentTrigger context, above "task" so the strict parser reads it: the event
                 # behind this task, its idempotency id and the playbook it names.
                 "event_type", "agent_trigger_id", "playbook",
+                # The guided-setup run behind an onboarding trigger, one JSON line (_CONTEXT_HEADER_KEYS).
+                "onboarding",
                 # The UI-control handle, present only when the owner's message was stamped.
                 # Above "task" so the strict parser reads it and a body cannot claim it.
                 "ui_origin",
@@ -3079,6 +3081,7 @@ _PLATFORM_CARD_KEYS = ("card_url", "card_sha256", "sig", "key_id", "alg")
 _CONTEXT_HEADER_KEYS = {
     "hook": ("hook_id", "fire_id", "caused_by"),
     "summon": ("task_id", "caused_by", "room_id", "database", "row_id"),
+    "onboarding": ("run_id",),
 }
 # Over this the header is dropped whole: a truncated JSON line would not parse.
 _CONTEXT_HEADER_MAX_BYTES = 16 * 1024
@@ -4971,6 +4974,13 @@ _QUOTA_STATUS_READER = globals().get("_SUTANDO_QUOTA_STATUS_READER")
 QUOTA_STATUS_CAPABILITY = "quota_status.v1"
 QUOTA_STATUS_MAX_BYTES = 1024
 _quota_status_refused_until = 0.0
+# The block's optional model-scoped lanes; a broker that refuses them gets the block without them.
+QUOTA_SCOPED_LANES_KEY = "weekly_scoped"
+_quota_scoped_refused_until = 0.0
+
+
+def _without_scoped_lanes(block: dict) -> dict:
+    return {k: v for k, v in block.items() if k != QUOTA_SCOPED_LANES_KEY}
 
 
 def _quota_status() -> "dict | None":
@@ -4979,6 +4989,8 @@ def _quota_status() -> "dict | None":
         return None
     try:
         block = _QUOTA_STATUS_READER()
+        if isinstance(block, dict) and time.time() < _quota_scoped_refused_until:
+            block = _without_scoped_lanes(block)
         if isinstance(block, dict) and len(json.dumps(block)) <= QUOTA_STATUS_MAX_BYTES:
             return block
     except Exception:  # noqa: BLE001 -- the block is advisory; the beat goes out without it
@@ -4992,8 +5004,10 @@ def _profile_key(profile: "dict | None") -> "str | None":
 
 
 def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
-    """POST the beat; a 400/422 drops the profile first, then the recovery and quota blocks."""
+    """POST the beat; a 400/422 drops the quota block's scoped lanes first, then the profile,
+    then the recovery and quota blocks."""
     global _core_recovery_refused_until, _runtime_profile_refused_until, _quota_status_refused_until
+    global _quota_scoped_refused_until
     while True:
         try:
             return _req("POST", "/v1/heartbeat", payload, timeout=10), payload
@@ -5001,7 +5015,13 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
             extra = [k for k in ("recovery", "quota") if k in (payload.get("health") or {})]
             if e.code not in (400, 422):
                 raise
-            if "runtime_profile" in payload:
+            quota = (payload.get("health") or {}).get("quota")
+            if isinstance(quota, dict) and QUOTA_SCOPED_LANES_KEY in quota:
+                _quota_scoped_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
+                _log(f"heartbeat refused with the quota block's {QUOTA_SCOPED_LANES_KEY}: HTTP {e.code}"
+                     " — sending the block without them")
+                payload = {**payload, "health": {**payload["health"], "quota": _without_scoped_lanes(quota)}}
+            elif "runtime_profile" in payload:
                 _runtime_profile_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
                 _log(f"heartbeat refused with {RUNTIME_PROFILE_CAPABILITY}: HTTP {e.code} — sending without it")
                 payload = {k: v for k, v in payload.items() if k != "runtime_profile"}
@@ -7415,8 +7435,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
 
 def _task_archived(tid: str) -> bool:
     """Flat `tasks/archive/<tid>.txt` or month-partitioned `tasks/archive/YYYY-MM/<tid>.txt`."""
-    archive = TASKS_DIR / "archive"
-    return (archive / f"{tid}.txt").exists() or next(archive.glob(f"*/{tid}.txt"), None) is not None
+    return _archived_task_file(tid) is not None
 
 
 def _staged_live(tid: str) -> bool:
@@ -11463,8 +11482,11 @@ def _archived_task_file(tid: str):
     flat = base / f"{tid}.txt"
     if flat.exists():
         return flat
-    hits = sorted(base.glob(f"*/{tid}.txt"))
-    return hits[-1] if hits else None
+    for sub in reversed(local_task_protocol.archive_subdirs(base)):
+        hit = base / sub / f"{tid}.txt"
+        if hit.exists():
+            return hit
+    return None
 
 
 def _task_archived_recently(tid: str) -> bool:
@@ -11498,15 +11520,20 @@ def _delivered_copy_exists(tid: str) -> bool:
     replies to re-delivery (peer-measured 4/50 on a live corpus)."""
     # The id boundary must be unambiguous: a bare `{tid}-*` glob also matches
     # a LONGER valid id's archive entry, so `task-a` reads as delivered.
-    if any(_ARCHIVE_SUFFIX.fullmatch(p.name[len(tid):])
-           for p in ARCHIVE_RESULTS_DIR.glob(f"{tid}-*.txt")):
+    # Cached listings, not globs: each glob listed the whole archive root.
+    def suffixed(d: Path) -> bool:
+        return any(_ARCHIVE_SUFFIX.fullmatch(name[len(tid):])
+                   for name in local_task_protocol.archive_names_with_prefix(d, f"{tid}-"))
+
+    root = ARCHIVE_RESULTS_DIR
+    if suffixed(root):
         return True
-    if (ARCHIVE_RESULTS_DIR / f"{tid}.txt").exists():   # flat bare: retired writer
+    if (root / f"{tid}.txt").exists():   # flat bare: retired writer
         return True
-    if any(ARCHIVE_RESULTS_DIR.glob(f"*/{tid}.txt")):
+    subs = local_task_protocol.archive_subdirs(root)
+    if any((root / sub / f"{tid}.txt").exists() for sub in subs):
         return True
-    return any(_ARCHIVE_SUFFIX.fullmatch(p.name[len(tid):])
-               for p in ARCHIVE_RESULTS_DIR.glob(f"*/{tid}-*.txt"))
+    return any(suffixed(root / sub) for sub in subs)
 
 
 def _names(base: str, tries: int = 64):

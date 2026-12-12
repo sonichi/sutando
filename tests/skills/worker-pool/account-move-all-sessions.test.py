@@ -790,6 +790,10 @@ class Edges(Pool):
         self.assertEqual(pam.unsafe("Do you want to proceed?\n❯ 1. Yes\n  2. No\n")[0], pam.DIALOG)
         row = "  ◯ general-purpose  Reviewing the diff · 3m 1s · ↓ 1.2k tokens\n"
         self.assertEqual(pam.background_work(row + "no prompt here\n"), "an agent")
+        flow = "  ◯ nightly-report  ▰▰▰▰▰▰▰▰▰▰▱▱  ↓ 1.7m\n"
+        self.assertEqual(pam.background_work("❯ \n" + FOOTER + flow), "an agent")
+        # Rows quoted in the transcript above the composer are history: only the footer counts.
+        self.assertEqual(pam.background_work(flow + row + IDLE), "")
         self.assertEqual(pam.capture("s", "x", lambda *a, **k: (_ for _ in ()).throw(OSError())), "")
 
     def test_rows_for_a_stopped_and_an_unanswering_worker(self):

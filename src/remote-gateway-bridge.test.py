@@ -1103,6 +1103,32 @@ def main() -> int:
           and "quota_status.v1" in hbq.get("capabilities", [])
           and "account" not in hbq["health"]["quota"],
           "the adapter's reader puts the core's quota on the heartbeat as health.quota, no account")
+    # The model-scoped weekly lanes ride by default; QUOTA_SCOPED_WEEKLY_PUBLISH=false keeps them off the beat.
+    import datetime as _qdt
+    _qiso = lambda dt: _qdt.datetime.fromtimestamp(time.time() + dt, _qdt.timezone.utc).isoformat()
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "utilization_5h": 0.55, "resets_at_5h": _qiso(3600), "limit_state": "allowed",
+        "last_checked": _qiso(0), **({"account": _qlabel} if _qlabel else {}),
+        "usage_report": {"weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": _qiso(86400)}],
+                         "read_at": _qiso(0), "stale_after_s": 1800}}))
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check([r.get("model") for r in (hbq.get("health") or {}).get("quota", {}).get("weekly_scoped", [])] == ["Opus"],
+          "by default the heartbeat's health.quota carries the model-scoped weekly lanes")
+    os.environ["QUOTA_SCOPED_WEEKLY_PUBLISH"] = "false"
+    try:
+        _sspec = importlib.util.spec_from_file_location("rtc_quota_unscoped", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _srtc = importlib.util.module_from_spec(_sspec)
+        _sspec.loader.exec_module(_srtc)
+    finally:
+        del os.environ["QUOTA_SCOPED_WEEKLY_PUBLISH"]
+    STATE["heartbeats"].clear(); _srtc._last_heartbeat_at = 0.0
+    _srtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbq.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct") == 55.0
+          and "weekly_scoped" not in hbq["health"]["quota"],
+          "QUOTA_SCOPED_WEEKLY_PUBLISH=false: the heartbeat's health.quota has the windows and no lanes")
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
         "utilization_5h": 0.42, "limit_state": "allowed", "account": "acct_0f0f0f"}))
     STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0

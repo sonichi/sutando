@@ -85,17 +85,16 @@ def background_work(plain: str, own_watcher: bool = False) -> str:
     """What the pane's footer says runs in the background ("2 shells, 1 agent"), "" for nothing.
     Only the lines below the last prompt row are read, so the conversation above never counts.
     `own_watcher`: one monitor is the seat's own task watcher, which a restart starts again."""
-    lines = plain.splitlines()
-    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    rows = wc.footer(plain)
     found = []
-    for n, what in _BACKGROUND.findall("\n".join(lines[last + 1:])):
+    for n, what in _BACKGROUND.findall(rows):
         n = int(n)
         if own_watcher and what.startswith("monitor"):
             n, own_watcher = n - 1, False
             what = "monitor" if n == 1 else "monitors"
         if n > 0:
             found.append(f"{n} {what}")
-    if not found and wc.BACKGROUND_AGENT_ROW.search(plain):
+    if not found and wc.BACKGROUND_AGENT_ROW.search(rows):
         found = ["an agent"]
     return ", ".join(found)
 

@@ -173,6 +173,21 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   intent, and that card says so once. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
   `.credentials.json` are never read or written by an add.
+- **Sign in again on a self-run Claude core** (`claude_add.begin(renew=True)`). The signed-out card (`post
+  --signed-out`) leads with a "Sign in again" button (`card:account:core:signin`) on a self-run Claude core whose
+  folder keeps its sign-in in the Keychain. It is the Add account sign-in above, card titled "Sign in again",
+  with two differences: the account the core is already on is signed in too (its saved copy is replaced by the
+  new sign-in, never by the expired one), and on success `claude_signins.put_in_use` writes the new sign-in into
+  the core's folder item in place of the one there (the rest of the item kept, read back), `.claude.json` takes
+  its identity when it names another account, and the account left is saved as a switch saves it. Answer:
+  "Signed in again as <label>. Sessions follow on their next request." Nothing restarts. The core folder's item is
+  marked (a 16-hex hash, never the item) when the tap starts the sign-in; if the item differs from that mark at
+  the end (a switch made while the sign-in page was open), or the saved copy changed meanwhile, the new sign-in
+  is not put in use, and the card says it is saved. The mark is bound to the folder's item name, so the same
+  item copied to another folder does not pass. No Sign in again while the core signs its requests with an API
+  key (an `apiKeyHelper`, ours or another): the button is not offered, and a sign-in that finds one is saved,
+  not put in use, and the card says so. While the core
+  is signed out, the task watcher runs these taps itself (below).
 - **Add API key… on a self-run Claude core** (`scripts/claude_api_keys.py`). A card ("Add API key", its own id)
   shows a box sealed to a key pair made for that one box (`card_seal`), "Save key" and "Cancel"; the owner pastes
   an Anthropic key (`sk-ant-…`), optionally followed by a space and a name. The gateway keeps only ciphertext
