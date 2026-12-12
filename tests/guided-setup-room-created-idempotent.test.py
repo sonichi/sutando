@@ -4,9 +4,10 @@
 "If the doc already exists, don't make it again" is check-then-create: two concurrent copies both
 see no doc and both create one. The playbook therefore gives each write a fixed operation id made
 from the run id, which room.commons.pages.create and room.message.send answer at most once. The
-playbook is prose, so this pins its wording: each write names its Action and its fixed id, the
-ids are distinct from every other id the playbook uses, and the manifest's local_changes (the
-delta over the backend's copy) is still present in SKILL.md, so a re-vendor that drops it fails.
+playbook is prose, so this pins its wording (each write names its Action and its fixed id,
+distinct from every other id the playbook uses), then runs Step 5's writes, as extracted, from two
+and three concurrent copies against a platform that keeps that contract, and checks the manifest's
+local_changes (the delta over the backend's copy), so a re-vendor that drops it fails.
 
 Run: python3 tests/guided-setup-room-created-idempotent.test.py   (exit 0 pass / 1 fail)
 """
@@ -61,6 +62,47 @@ check("each Step 5 id is used once in the playbook",
 others = {i for i in ids if i not in ("guided-<run_id>-doc", "guided-<run_id>-intro")}
 check("no other write shares a Step 5 id",
       not others & {"guided-<run_id>-doc", "guided-<run_id>-intro"} and bool(others), str(sorted(others)))
+
+# Two copies of the room_created task, run against a platform that keeps the Action contract: a write with an
+# operation id it has seen returns the first result; a write without one always writes.
+class Platform:
+    def __init__(self):
+        self.seen, self.writes = {}, {"doc": 0, "intro": 0}
+
+    def write(self, what, op_id):
+        if op_id is not None and op_id in self.seen:
+            return self.seen[op_id]
+        self.writes[what] += 1
+        result = f"{what}-{self.writes[what]}"
+        if op_id is not None:
+            self.seen[op_id] = result
+        return result
+
+
+def op_id_of(item, run_id):
+    m = re.search(r"operation id `guided-<run_id>-([\w-]+)`", item)
+    return f"guided-{run_id}-{m.group(1)}" if m else None
+
+
+def run_concurrently(copies, run_id="gs-3f9a1c0e2b7d"):
+    platform = Platform()
+    # Every copy reads before any writes, so the existence check passes for all of them.
+    plans = [[("doc", op_id_of(doc, run_id)), ("intro", op_id_of(intro, run_id))] for _ in range(copies)]
+    for plan in plans:
+        for what, op in plan:
+            platform.write(what, op)
+    return platform.writes
+
+
+got = run_concurrently(2)
+check("two concurrent room_created copies make one doc and one intro", got == {"doc": 1, "intro": 1}, str(got))
+got = run_concurrently(3)
+check("three concurrent copies still make one of each", got == {"doc": 1, "intro": 1}, str(got))
+other = Platform()
+for run_id in ("gs-a", "gs-b"):
+    for what, item in (("doc", doc), ("intro", intro)):
+        other.write(what, op_id_of(item, run_id))
+check("two different runs each get their own doc and intro", other.writes == {"doc": 2, "intro": 2}, str(other.writes))
 
 manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 prov = manifest.get("provenance", {})

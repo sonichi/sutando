@@ -173,6 +173,49 @@ h = _step_task(onboarding={"run_id": "gs-3f9a1c0e2b7d", "step": "room_created"})
 check("a well-formed step task carries run_id and step",
       json.loads(h.get("onboarding", "{}")) == {"run_id": "gs-3f9a1c0e2b7d", "step": "room_created"})
 
+# 6. The step table, run: each step's read conditions, parsed from SKILL.md and evaluated as the lead would.
+def _conditions(step):
+    bullet = re.search(r"- `" + step + r"`: (.*?\.)(?: |$)", rule)
+    if not bullet:
+        return None
+    conds = []
+    for m in re.finditer(r"`(\w+)` is `(\w+)`(?: or `(\w+)`)?", bullet.group(1)):
+        conds.append((m.group(1), {v for v in m.groups()[1:] if v}))
+    if "`room_id` equals the room the task arrived in" in bullet.group(1):
+        conds.append(("room_id", "@arrived"))
+    return conds
+
+
+def decide(step, read, arrived="!room"):
+    """What the playbook tells the lead to do with an onboarding.step task: act, or nothing."""
+    conds = _conditions(step) if step in expected else None
+    if not conds:
+        return "nothing"
+    for field, want in conds:
+        got = read.get(field)
+        got = str(got).lower() if isinstance(got, bool) else got
+        if (got != arrived) if want == "@arrived" else (got not in want):
+            return "nothing"
+    return "act"
+
+
+SERVER = {"current": True, "closed": False, "state": "pending", "started_by": "server"}
+for label, step, read, want in (
+        ("a server-started run's start task", "start", SERVER, "act"),
+        ("a start task on a server run already in progress resumes", "start", {**SERVER, "state": "in_progress"}, "act"),
+        ("a start task on an app-started run", "start", {**SERVER, "started_by": "app"}, "nothing"),
+        ("a start task on a closed run", "start", {**SERVER, "closed": True}, "nothing"),
+        ("a start task on a replaced run", "start", {**SERVER, "current": False}, "nothing"),
+        ("a start task on a finished run", "start", {**SERVER, "state": "done"}, "nothing"),
+        ("room_created in the created room", "room_created",
+         {"current": True, "closed": False, "room_state": "created", "room_id": "!room"}, "act"),
+        ("room_created from another room", "room_created",
+         {"current": True, "closed": False, "room_state": "created", "room_id": "!other"}, "nothing"),
+        ("room_declined on its closed run", "room_declined", {"current": True, "closed": True, "room_state": "declined"}, "act"),
+        ("an unknown step", "agents", SERVER, "nothing")):
+    got = decide(step, read)
+    check(f"step table: {label} -> {want}", got == want, f"got {got}")
+
 print()
 import task_envelope  # noqa: E402
 check("the bridge signs with a key in the scratch workspace", task_envelope.key_path().is_relative_to(tmp),
