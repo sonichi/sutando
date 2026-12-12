@@ -8926,7 +8926,7 @@ _NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a r
                 "reseated, so a seat started before a change still has its old value")
 
 
-_LINK_WORKERS = ("run python3 skills/worker-pool/scripts/pool_identity.py link --missing: the owner gets one card "
+_LINK_WORKERS = ("run pool_identity.py link --missing: the owner gets one card "
                  "per worker to approve an agent for it")
 
 

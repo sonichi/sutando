@@ -81,7 +81,7 @@ class Probe(unittest.TestCase):
                       f"{BARE} (no_identity), {OFF} (disabled), {PARK} (disabled)", c["detail"])
         self.assertIn("a running seat takes only when reseated", c["detail"])
         self.assertIn("pool_identity.py add <worker> --device-flow", c["detail"])
-        self.assertIn("for no_identity, run python3 skills/worker-pool/scripts/pool_identity.py link --missing", c["detail"])
+        self.assertIn("for no_identity, run pool_identity.py link --missing", c["detail"])
         self.assertIn("for no_identity only, set WORKER_POOL_ACT_AS_CORE=1", c["detail"])
         self.assertNotIn(OWN, c["detail"])
         self.assertNotIn(GONE, c["detail"], "a retired worker is not listed")
