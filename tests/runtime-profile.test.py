@@ -741,12 +741,13 @@ class PoolWorker(unittest.TestCase):
             return
         jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
 
-    def test_a_worker_on_its_own_folder_reports_its_own_launched_account_unmarked(self):
+    def test_a_worker_on_its_own_folder_reports_its_own_launched_account_marked_not_shared(self):
         self.has_own = True
         self.launched(self.own, "claude-sonnet-5")
         got = self.read()
         self.assertEqual(got["model"]["id"], "claude-sonnet-5")
-        self.assertNotIn("shared_with_core", got)
+        self.assertIs(got["shared_with_core"], False, "a worker says it is not shared, never leaves it unknown")
+        self.assertEqual(rp.coerce(got, worker=True), got)
         self.assertEqual((got["plan"]["name"], got["identity"]), ("Claude Pro", {"email": "worker@example.com"}))
         self.assertEqual(got["plan"]["account"],
                          core_recovery_state.account_label(core_limit_hold.account_fingerprint(str(self.own))))
@@ -774,7 +775,7 @@ class PoolWorker(unittest.TestCase):
         got = self.read()
         self.assertEqual(got["model"], {"id": "sonnet", "display_name": "Claude Sonnet", "runtime": "claude"},
                          "own account: the alias by its family, never the core's version")
-        self.assertNotIn("shared_with_core", got)
+        self.assertIs(got["shared_with_core"], False)
         self.launched(self.own, "opus[1m]")
         self.assertEqual(self.read()["model"]["id"], "opus[1m]")
         self.launched(self.own, "claude-haiku-5")
@@ -888,11 +889,33 @@ class PoolWorker(unittest.TestCase):
         with mock.patch.object(core_limit_hold, "seat_launch_run", boom):
             self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
 
-    def test_the_marker_is_exactly_true_or_absent(self):
+    def test_the_marker_is_a_boolean_on_a_worker_block_and_absent_on_the_cores(self):
         good = block("heartbeat.claude.json")
-        self.assertEqual(rp.coerce(dict(good, shared_with_core=True))["shared_with_core"], True)
-        for bad in (False, 1, "true", None):
-            self.assertIsNone(rp.coerce(dict(good, shared_with_core=bad)), bad)
+        for flag in (True, False):
+            self.assertIs(rp.coerce(dict(good, shared_with_core=flag), worker=True)["shared_with_core"], flag)
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag), worker=False), "never on the core's block")
+        self.assertIsNone(rp.coerce(good, worker=True), "a worker block without the flag")
+        self.assertEqual(rp.coerce(good, worker=False), good)
+        for bad in (1, 0, "true", "false", None):
+            for lane in (None, True):
+                self.assertIsNone(rp.coerce(dict(good, shared_with_core=bad), worker=lane), bad)
+        self.assertIsNone(rp.coerce(dict(good, model=None, shared_with_core=False), worker=True),
+                          "a null model only on a shared worker's block")
+
+    def test_the_cores_own_block_never_carries_the_marker(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        got = rp.read(self.ws, self.now)
+        self.assertIsNotNone(got)
+        self.assertNotIn("shared_with_core", got)
+
+    def test_a_worker_block_with_the_marker_stays_within_max_bytes(self):
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        got = self.read()
+        self.assertIs(got["shared_with_core"], False)
+        self.assertLessEqual(len(json.dumps(got)), rp.MAX_BYTES)
+        with mock.patch.object(rp, "MAX_BYTES", len(json.dumps(got)) - 1):
+            self.assertIsNone(self.read(), "an oversized worker block is never sent")
 
 
 if __name__ == "__main__":
