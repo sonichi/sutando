@@ -153,13 +153,15 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
 python3 skills/agent-room-ops/room_ops.py read   '!room:hs' --limit 20 --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py fetch  'mxc://hs/abc' --room '!room:hs' --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --caption 'fig 1' --agent '@a:hs'
-#   -> {"ok":true,"via":"action","thread_root":null,"event_id":...,"mxc":...}. `send` uploads
-#   through the room.media.upload Action; a file whose base64 does not fit the hosted MCP's
-#   16 MiB request body (about 12 MB of file) goes through the gateway's media route
-#   (`"via":"media_route"`). `thread_root` in the output is where the server placed the post:
-#   null means the main timeline. `--task-file` names who asked, as `action execute` does.
+#   -> {"ok":true,"via":"action","placement":"top_level","thread_root":null,"event_id":...}.
+#   `send` uploads through the room.media.upload Action; a file whose base64 does not fit the
+#   hosted MCP's 16 MiB request body (about 12 MB of file) goes through the gateway's media
+#   route (`"via":"media_route"`). `placement` is `thread` or `top_level` only when the server's
+#   answer says so, else `unknown`. `--task-file` names who asked, as `action execute` does.
 python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --thread-root '$evt' --agent '@a:hs'
-#   -> the file posted in that message's thread; same id check as `say --thread-root`.
+#   -> the file posted in that message's thread; same id check as `say --thread-root`, and an
+#   empty value is refused. On the media route a thread the gateway does not confirm comes back
+#   {"ok":false,"state":"uncertain","placement":"unknown"}: it may have posted, so do NOT resend.
 python3 skills/agent-room-ops/room_ops.py react  '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py unreact '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py say    '!room:hs' 'deploy finished, 3 green' --agent '@a:hs'

@@ -148,9 +148,12 @@ def fetch_media(ref, agent_mxid=None, room_id=None, *, gate=None, dest_dir=None)
 
 
 def _placed(res, answer, via):
-    """The send result plus where the server says the post landed (thread_root None = not in a thread)."""
+    """The send result plus where the server says the post landed: `placement` is thread or
+    top_level only when its answer carries `thread_root`, else unknown."""
     answer = answer if isinstance(answer, dict) else {}
-    return {**res, "via": via, "thread_root": answer.get("thread_root"),
+    root = answer.get("thread_root")
+    placement = ("thread" if root else "top_level") if "thread_root" in answer else "unknown"
+    return {**res, "via": via, "thread_root": root, "placement": placement,
             "event_id": answer.get("event_id"), "mxc": answer.get("mxc")}
 
 
@@ -166,6 +169,8 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
     if not room_id:
         return _result(False, reason="no room_id given")
     # Before the gate: a bad id is the caller's typo, and an unthreaded post would be the wrong place.
+    if thread_root is not None and not str(thread_root).strip():
+        return _result(False, room_id=room_id, reason="--thread-root was given empty; nothing was sent")
     try:
         rel = relation_fields(thread_root=thread_root)
     except RelationError as e:
@@ -218,4 +223,10 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         answer = json.loads(body or b"{}")
     except ValueError:
         answer = {}
-    return _placed(_result(True, room_id=room_id, path=path, bytes_=size), answer, "media_route")
+    res = _placed(_result(True, room_id=room_id, path=path, bytes_=size), answer, "media_route")
+    if rel and res["placement"] == "unknown":
+        # A gateway that ignores thread_root posts at the top level and says nothing.
+        res.update(ok=False, state="uncertain",
+                   reason="posted, but the gateway did not confirm the thread, so the file may be in "
+                          "the main timeline; do NOT send it again")
+    return res
