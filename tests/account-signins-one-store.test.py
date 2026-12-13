@@ -220,12 +220,13 @@ class ClaudeImport(Keychain):
         super().setUp()
         self.store = self.app / "accounts" / "claude"
         self.store.mkdir(parents=True)
-        self.answers = {}
+        self.answers, self.asked = {}, []
         who = mock.patch.object(cs, "_profile_get", side_effect=self.profile)
         who.start()
         self.addCleanup(who.stop)
 
     def profile(self, access):
+        self.asked.append(access)
         if access not in self.answers:
             raise OSError("unreachable")
         return 200, json.dumps(profile_of(self.answers[access])).encode()
@@ -279,8 +280,10 @@ class ClaudeImport(Keychain):
         self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_A))), oauth("kept-a"))
         self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_B))), oauth("live-b"))
         self.assertNotIn("dead", cs._index(self.ws)[cs.account_digest(ACCT_B)])
+        self.asked.clear()
         again = cs.import_desktop(self.ws, self.store, retire=True)
         self.assertEqual((again["imported"], again["retired"]), ([], 3))
+        self.assertEqual(self.asked, [], "a copy already looked at is not asked about again")
 
     def test_the_card_moves_the_desktops_copies_in_once_and_retires_nothing(self):
         self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)

@@ -909,6 +909,8 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 
 DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
 DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
+# {desktop key: fingerprint} of copies already taken or found here: not asked about again while unchanged.
+DESKTOP_SEEN = ("state", "claude-signins-desktop-seen.json")
 
 
 def _profile_account(oauth: dict) -> Optional[dict]:
@@ -939,6 +941,14 @@ def _desktop_meta(store: Path, key: str) -> Optional[dict]:
     return meta if account_digest(meta) else None
 
 
+def _read_seen(ws: Path) -> dict:
+    try:
+        data = json.loads(ws.joinpath(*DESKTOP_SEEN).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
+
+
 def _read_desktop_index(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -963,6 +973,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     imported, duplicates, left, moved = [], 0, [], []
     with _locked(ws):
         accounts = _index(ws)
+        seen = _read_seen(ws)
         for dkey in sorted(listed):
             try:
                 oauth = _oauth_of(_read(DESKTOP_PREFIX + dkey))
@@ -973,7 +984,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 left.append({"key": dkey, "why": "its Keychain copy holds no sign-in"})
                 continue
             owner = _owner(accounts, _fp(oauth))
-            if owner is not None:
+            if owner is not None or seen.get(dkey) == _fp(oauth):
                 duplicates += 1
                 moved.append((dkey, None, ""))
                 continue
@@ -988,6 +999,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if entry is not None and entry.get("dead") is not True:
                 duplicates += 1
                 moved.append((dkey, None, ""))
+                seen[dkey] = _fp(oauth)
                 continue
             try:
                 _keep(ws, accounts, key, acct, oauth)
@@ -996,6 +1008,11 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 continue
             imported.append(label_of(acct))
             moved.append((dkey, key, _fp(oauth)))
+        try:
+            from local_record import write_whole
+            write_whole(ws.joinpath(*DESKTOP_SEEN), seen)
+        except OSError:
+            pass  # asked about again next time
         retired = _retire_desktop(store, listed, moved) if retire else 0
     return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired}
 
