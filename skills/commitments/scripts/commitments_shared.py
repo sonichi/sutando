@@ -7,11 +7,14 @@ a stale reminder write cannot undo someone else's Done or Dropped.
 """
 from __future__ import annotations
 
-import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
+
+MANIFEST = Path(__file__).resolve().parents[1] / "manifest.json"
 
 import commitments_store as store
 import commitments_triggers as triggers
@@ -25,15 +28,23 @@ class Pilot:
     repos: frozenset
 
 
+def _value(key: str) -> str:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))  # lint-workspace-resolution: allow-repo-root
+    import skill_config  # noqa: PLC0415
+    return skill_config.config_value(key, MANIFEST)
+
+
 def configured() -> Optional[Pilot]:
-    room = os.environ.get("COMMITMENTS_SHARED_ROOM", "").strip()
+    """Off when the room is empty or any holder id is malformed."""
+    room = _value("COMMITMENTS_SHARED_ROOM")
     if not room:
         return None
-    return Pilot(
-        room, os.environ.get("COMMITMENTS_SHARED_SCANNER_HOST", "").strip(),
-        frozenset(os.environ.get("COMMITMENTS_SHARED_HOLDERS", "").split()),
-        frozenset(os.environ.get("COMMITMENTS_SHARED_PUBLIC_REPOS", "").lower().split()),
-    )
+    holders = _value("COMMITMENTS_SHARED_HOLDERS").split()
+    if any(not _MXID.fullmatch(h) for h in holders):
+        print("commitments: COMMITMENTS_SHARED_HOLDERS has a malformed id; shared pilot off", file=sys.stderr)
+        return None
+    return Pilot(room, _value("COMMITMENTS_SHARED_SCANNER_HOST"), frozenset(holders),
+                 frozenset(_value("COMMITMENTS_SHARED_PUBLIC_REPOS").lower().split()))
 
 
 _ROW = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.~-]{0,159}$")

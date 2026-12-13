@@ -96,12 +96,14 @@ Never copy private wording, private links, or raw instructions. When finished or
 set **Status** to Done or Dropped. The scanner writes **Reminder state** = Due, not Status,
 so a stale write does not reopen a closed row. A reminder never grants permission to act.
 
-The pilot is off by default. Set `COMMITMENTS_SHARED_ROOM` to the approved room; this does
+The pilot is off by default. Its settings are this skill's `manifest.json` `config` keys (an env
+var or the host's `.env` of the same name overrides, per skills/MANIFEST.md); set
+`COMMITMENTS_SHARED_ROOM` to the approved room; this does
 not change the Pending Questions room or move existing local records. Initialize the existing
 Commitments table's `trigger_spec` and `reminder_state` text columns before the first room-only
 test. Set `COMMITMENTS_SHARED_SCANNER_HOST` to one core host label and use one workspace on that
 host. Set `COMMITMENTS_SHARED_HOLDERS` and `COMMITMENTS_SHARED_PUBLIC_REPOS` to space-separated
-allowlists. Do not enable a second scanner or move it without carrying its local claim state.
+allowlists; a malformed holder id turns the pilot off. Do not enable a second scanner or move it without carrying its local claim state.
 The scanner rechecks the room before each send; a close concurrent with an already in-flight
 send can still arrive too late to suppress it. Verify a non-Sutando add, one reminder across
 overlapping passes, and Done suppressing a future notice before expanding beyond the pilot.

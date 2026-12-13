@@ -2,10 +2,13 @@
 """Shared-room pilot regressions using the real local claim lock and fake room actions."""
 import copy
 import importlib
+import io
+import json
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -179,6 +182,51 @@ class Shared(unittest.TestCase):
         self.due()
         self.assertEqual(send.call_count, 1)
 
+
+
+class PilotConfig(unittest.TestCase):
+    KEYS = ("COMMITMENTS_SHARED_ROOM", "COMMITMENTS_SHARED_SCANNER_HOST",
+            "COMMITMENTS_SHARED_HOLDERS", "COMMITMENTS_SHARED_PUBLIC_REPOS")
+
+    def read(self, cfg, env=None):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        manifest = Path(td.name) / "manifest.json"
+        manifest.write_text(json.dumps({"config": cfg}))
+        with mock.patch.object(shared, "MANIFEST", manifest), \
+                mock.patch("skill_config.dotenv_value", return_value=""), \
+                mock.patch.dict("os.environ", env or {}, clear=True):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                return shared.configured(), err.getvalue()
+
+    def test_the_shipped_manifest_declares_every_key_and_is_off(self):
+        declared = json.loads((SCRIPTS.parent / "manifest.json").read_text())["config"]
+        self.assertEqual(set(declared), set(self.KEYS))
+        self.assertEqual(declared["COMMITMENTS_SHARED_ROOM"], "")
+
+    def test_off_by_default(self):
+        cfg = {k: "" for k in self.KEYS}
+        self.assertEqual(self.read(cfg), (None, ""))
+
+    def test_a_manifest_value_turns_it_on(self):
+        cfg = {"COMMITMENTS_SHARED_ROOM": ROOM, "COMMITMENTS_SHARED_SCANNER_HOST": "core",
+               "COMMITMENTS_SHARED_HOLDERS": f"{HOLDER} @b:example.invalid",
+               "COMMITMENTS_SHARED_PUBLIC_REPOS": "Org/Public"}
+        pilot, _ = self.read(cfg)
+        self.assertEqual(pilot, shared.Pilot(ROOM, "core", frozenset({HOLDER, "@b:example.invalid"}),
+                                             frozenset({"org/public"})))
+
+    def test_env_overrides_the_manifest(self):
+        cfg = {"COMMITMENTS_SHARED_ROOM": ROOM, "COMMITMENTS_SHARED_HOLDERS": HOLDER}
+        pilot, _ = self.read(cfg, {"COMMITMENTS_SHARED_ROOM": "!other:example.invalid"})
+        self.assertEqual(pilot.room, "!other:example.invalid")
+
+    def test_a_malformed_holder_fails_closed_and_is_reported(self):
+        cfg = {"COMMITMENTS_SHARED_ROOM": ROOM, "COMMITMENTS_SHARED_HOLDERS": f"{HOLDER} not-an-mxid"}
+        pilot, err = self.read(cfg)
+        self.assertIsNone(pilot)
+        self.assertIn("COMMITMENTS_SHARED_HOLDERS", err)
 
 if __name__ == "__main__":
     unittest.main()
