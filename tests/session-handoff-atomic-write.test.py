@@ -163,7 +163,7 @@ class TestPublishBehaviour(Harness):
         mv.write_text('#!/bin/sh\n[ "$2" = "$FIXTURE_SNAPSHOT" ] && exit 1\ncommand -p mv "$@"\n')
         mv.chmod(0o755)
         failed = self.run_handoff({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
-                                   "FIXTURE_SNAPSHOT": str(self.state)}, hook_input=payload)
+                                   "FIXTURE_SNAPSHOT": str(self.state.resolve())}, hook_input=payload)
         self.assertEqual(failed.returncode, 1)
         self.assertIn("publish failed", failed.stderr)
         self.assertNotIn("Session state saved", failed.stdout)
@@ -222,7 +222,7 @@ command -p tail "$@"
 ''', encoding="utf-8")
         tail.chmod(0o755)
         failed = self.run_handoff({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
-                                   "FIXTURE_SNAPSHOT": str(self.state),
+                                   "FIXTURE_SNAPSHOT": str(self.state.resolve()),
                                    "FIXTURE_REMOVED_MARKER": str(removed)})
         self.assertEqual(removed.read_text(encoding="utf-8"), MARKER + "\n")
         self.assertEqual(failed.returncode, 1)
