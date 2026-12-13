@@ -435,7 +435,7 @@ def drain_attachment(tid, opt_in):
     saved_env = os.environ.get("AG2_DEVICE_ENV")
     os.environ["AG2_DEVICE_ENV"] = str(channel / ".env")
     shot = tempfile.NamedTemporaryFile(prefix="sutando-attach-", suffix=".png",
-                                       dir="/private/tmp", delete=False)
+                                       dir="/tmp", delete=False)
     shot.write(b"png bytes"); shot.close()
     write_task(tasks, tid, "team", channel_id=room,
                collaborator="true", sensitive_data_filter="false")
