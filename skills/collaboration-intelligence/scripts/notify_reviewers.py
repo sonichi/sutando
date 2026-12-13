@@ -705,8 +705,11 @@ def _actor_map(roster) -> dict:
             union(k, other)
     return {k: find(k) for k in parent}
 
-def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30):
+def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30, subjects=None):
     """(refuse, detail) — refuse re-asking the SAME non-responders after `minutes`.
+
+    With `subjects` (the PRs the ask is for), each subject is judged and a PR the
+    body links only as context is not; without, the first PR in `message` is.
 
     The owner's rule is "if they didn't get back in 30min, ask OTHERS — do NOT
     block". Re-requesting the same names is not escalation; the routing tool says
@@ -717,6 +720,12 @@ def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30):
     Fails OPEN on any uncertainty — a notifier that blocks on its own bug is
     worse than one that over-notifies.
     """
+    if subjects is not None:
+        for r, n in sorted(subjects):
+            stale, why = _stale_repeat_ask(f"https://github.com/{r}/pull/{n}", targets, roster, minutes)
+            if stale:
+                return stale, why
+        return False, ""
     refs = _PR_URL.findall(message or "")
     if not refs:
         return False, ""
@@ -853,46 +862,50 @@ def main() -> int:
     # Gates run on RESOLVED targets before any send, so no partial batch notifies
     # one person; plan mode is exempt because only a real ASK can strand a PR.
     # A read-only approval looks identical in the UI and discharges nothing, so
-    # ask the repo named in the message rather than trusting a cached tier.
+    # ask each repo the ask is FOR rather than trusting a cached tier.
     if a.kind == "ask" and targets:
-        refs = _PR_URL.findall(a.message or "")
-        repo = refs[0][0] if refs else a.repo
-        if not repo and not (a.send and not a.no_repo):
+        refs = sorted(subjects)
+        repos = sorted({r for r, _ in refs}) or ([a.repo] if a.repo else [])
+        if not repos and not (a.send and not a.no_repo):
             print("gate capability NOT CHECKED: the message names no "
                   "github.com/<owner>/<repo>/pull/<n> URL, so there is no repo to "
                   "ask about — an unchecked send is not a checked one",
                   file=sys.stderr)
-        if repo:
+        if repos:
             roster_now = load_roster()
             kept = []
             for t in targets:
                 login, why_login = _github_login(t["name"], roster_now)
-                can, why_cap = gate_capability(repo, login)
                 if login != t["name"]:
                     print(f"{t['name']}: probing GitHub as {login} ({why_login})",
                           file=sys.stderr)
-                if can is False:
-                    detail = (why_cap if why_cap == "not a collaborator"
-                              else f"{why_cap}-only")
-                    print(f"CANNOT GATE '{t['name']}': {detail} on {repo} — an "
-                          f"approval from this account does not count toward the "
-                          f"required approvals", file=sys.stderr)
-                    refusal_rc = max(refusal_rc, 7)
-                    continue
-                if can is None and not refs:
-                    # A typed repo whose probe cannot answer may itself be wrong; a URL's
-                    # repo was read from a real PR, so only the flag refuses here.
-                    print(f"REFUSED: --repo {repo}: gate capability {why_cap} for "
-                          f"'{t['name']}' ({login}) — a probe that cannot answer checks "
-                          "nobody. Fix the repo name, or drop --repo and pass "
-                          "--no-repo '<reason>'.",
-                          file=sys.stderr)
-                    return 7
-                if can is None:
-                    print(f"{t['name']}: gate capability {why_cap} on {repo} — "
-                          f"sending, but this is not a confirmation it can approve",
-                          file=sys.stderr)
-                kept.append(t)
+                gated = True
+                for repo in repos:
+                    can, why_cap = gate_capability(repo, login)
+                    if can is False:
+                        detail = (why_cap if why_cap == "not a collaborator"
+                                  else f"{why_cap}-only")
+                        print(f"CANNOT GATE '{t['name']}': {detail} on {repo} — an "
+                              f"approval from this account does not count toward the "
+                              f"required approvals", file=sys.stderr)
+                        refusal_rc = max(refusal_rc, 7)
+                        gated = False
+                        break
+                    if can is None and not refs:
+                        # A typed repo whose probe cannot answer may itself be wrong; a URL's
+                        # repo was read from a real PR, so only the flag refuses here.
+                        print(f"REFUSED: --repo {repo}: gate capability {why_cap} for "
+                              f"'{t['name']}' ({login}) — a probe that cannot answer checks "
+                              "nobody. Fix the repo name, or drop --repo and pass "
+                              "--no-repo '<reason>'.",
+                              file=sys.stderr)
+                        return 7
+                    if can is None:
+                        print(f"{t['name']}: gate capability {why_cap} on {repo} — "
+                              f"sending, but this is not a confirmation it can approve",
+                              file=sys.stderr)
+                if gated:
+                    kept.append(t)
             targets = kept
     if a.send and a.kind == "ask":
         loose = unrecordable_pr_refs(a.message)
@@ -989,7 +1002,8 @@ def main() -> int:
         return refusal_rc if refusal_rc > 0 else 5
     if a.allow_single and len(targets) < 2:
         print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
-    stale, why = _stale_repeat_ask(a.message, targets, load_roster()) if a.kind == "ask" else (False, "")
+    stale, why = (_stale_repeat_ask(a.message, targets, load_roster(), subjects=subjects)
+                  if a.kind == "ask" else (False, ""))
     if stale and not a.widen_override:
         print(f"REFUSED: {why} Re-asking the same people is not escalation — "
               "name someone new, or pass --widen-override '<reason>'.", file=sys.stderr)

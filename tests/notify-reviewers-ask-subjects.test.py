@@ -5,11 +5,13 @@ record_asks() wrote one review-asks.jsonl row per github PR URL in the body. An 
 PR that linked another PR only as context therefore recorded both, and every silence check
 that reads the ledger then saw the context PR as asked-and-ignored. `--pr <url>` now names
 the subject PRs; a body linking exactly one PR is for that PR; a body linking several PRs
-without `--pr` is refused before anything is sent.
+without `--pr` is refused before anything is sent. The interaction records, the code-owner
+gate, the approval-capability probe and the repeat-ask gate judge the subjects too.
 
 Run: python3 tests/notify-reviewers-ask-subjects.test.py   (stdlib only)
 """
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -39,6 +41,10 @@ WITH_CONTEXT = (f"Please review {A} at its head. A related PR, {B}, is red for a
                 "unrelated reason; this ask is not about it.")
 TWO_SUBJECTS = f"Please review {A} and {C}, both at their heads."
 ONE_LINK = f"Please review {A} at its head."
+CONTEXT_FIRST = f"For context, {B} is red for an unrelated reason. Please review {A} at its head."
+OTHER_R = "other/lib"
+X = f"https://github.com/{OTHER_R}/pull/7"
+OTHER_REPO_FIRST = f"This builds on {X}. Please review {A} at its head."
 ROSTER = {
     "alpha": {"stand": "@alpha-stand:x", "room": "!r:x", "allowlisted": True},
     "beta": {"stand": "@beta-stand:x", "room": "!r:x", "allowlisted": True},
@@ -73,8 +79,24 @@ class _Harness(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.ledger = Path(self.tmp.name) / "review-asks.jsonl"
         self.sent, self.log, self.probed = [], _FakeLog(), []
+        self.caps, self.cap_probed = {}, []
 
-    def run_main(self, body, prs=(), send=True, codeowner=False):
+    def seed_old_asks(self, pr, minutes_ago=90):
+        ts = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(self.ledger, "a") as fh:
+            for name in ROSTER:
+                fh.write(json.dumps({"repo": R, "pr": pr, "reviewer": name, "ts": ts,
+                                     "channel": "room"}) + "\n")
+
+    def run_main(self, body, prs=(), send=True, codeowner=False, real_stale=False):
+        def fake_cap(repo, login):
+            self.cap_probed.append(repo)
+            return self.caps.get(repo, (True, "write"))
+
+        m = self.mod
+        stale = m._stale_repeat_ask if real_stale else (lambda *a, **k: (False, ""))
+
         def fake_run(argv, *a, **k):
             if len(argv) > 4 and argv[2] == "mention":
                 self.sent.append(argv)
@@ -92,15 +114,14 @@ class _Harness(unittest.TestCase):
             argv += ["--pr", u]
         if send:
             argv.append("--send")
-        m = self.mod
         out, err = io.StringIO(), io.StringIO()
         with patch.object(m, "ledger_path", return_value=self.ledger), \
              patch.object(m, "load_roster", return_value=dict(ROSTER)), \
              patch.object(m, "_github_login", side_effect=lambda name, roster: (name, "test")), \
-             patch.object(m, "gate_capability", return_value=(True, "write")), \
+             patch.object(m, "gate_capability", side_effect=fake_cap), \
              patch.object(m, "acting_worker", return_value=("", "")), \
              patch.object(m, "stand_present_in_room", return_value=(True, "test")), \
-             patch.object(m, "_stale_repeat_ask", return_value=(False, "")), \
+             patch.object(m, "_stale_repeat_ask", side_effect=stale), \
              patch.object(m, "_correlation", return_value=self.log), \
              patch.object(m, "pr_facts", side_effect=fake_facts), \
              patch.object(m, "fetch_codeowners", return_value=None), \
@@ -172,6 +193,47 @@ class Subjects(_Harness):
         rc, out, err = self.run_main(WITH_CONTEXT, prs=[A], codeowner=True)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.probed, [(R, "101")], err)
+
+
+class SubjectGates(_Harness):
+    """The approval-capability probe and the repeat-ask gate judge the subjects too."""
+
+    def test_capability_probes_the_subject_repo_not_a_context_repo(self):
+        rc, out, err = self.run_main(OTHER_REPO_FIRST, prs=[A])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.cap_probed), {R}, err)
+
+    def test_capability_probes_every_subject_repo(self):
+        rc, out, err = self.run_main(OTHER_REPO_FIRST, prs=[A, X])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(self.cap_probed), sorted([R, OTHER_R] * 2), err)
+
+    def test_a_subject_repo_the_reviewer_cannot_gate_refuses(self):
+        self.caps[OTHER_R] = (False, "read")
+        rc, out, err = self.run_main(OTHER_REPO_FIRST, prs=[A, X])
+        self.assertEqual(rc, 7, err)
+        self.assertIn(f"CANNOT GATE 'alpha': read-only on {OTHER_R}", err)
+        self.assertEqual(self.sent, [])
+
+    def test_old_asks_on_a_context_pr_do_not_block_the_subject(self):
+        self.seed_old_asks(102)
+        rc, out, err = self.run_main(CONTEXT_FIRST, prs=[A], real_stale=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.sent), 2, err)
+
+    def test_old_asks_on_the_subject_still_block(self):
+        self.seed_old_asks(101)
+        rc, out, err = self.run_main(CONTEXT_FIRST, prs=[A], real_stale=True)
+        self.assertEqual(rc, 6, err)
+        self.assertIn(f"already asked on {R}#101", err)
+        self.assertEqual(self.sent, [])
+
+    def test_every_subject_is_judged_for_repeat_asks(self):
+        self.seed_old_asks(103)
+        rc, out, err = self.run_main(TWO_SUBJECTS, prs=[A, C], real_stale=True)
+        self.assertEqual(rc, 6, err)
+        self.assertIn(f"already asked on {R}#103", err)
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":
