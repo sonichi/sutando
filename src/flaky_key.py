@@ -1,8 +1,9 @@
 """The identity of a flaky-test tracker issue, shared by the code that files one and the code that checks one.
 
-scripts/flaky-to-author.py writes `make_key(repo, file, scenario)` into the issue body and publishes
-only `canonical_run()` links; scripts/ask-owner.py reads the key back with `read_key()` to tell the
-tracker of a flake from an unrelated citation. Standard library only.
+scripts/flaky-to-author.py writes `make_key(repo, file, scenario)` into the issue body, publishes
+only `canonical_run()` links and prints the `cite_line()` that names the flake. scripts/ask-owner.py
+reads each cited flake with `parse_cites()` and its tracker's key with `read_key()`, so a question
+reaches the owner only about flakes it names exactly. Standard library only.
 """
 from __future__ import annotations
 
@@ -12,6 +13,8 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 _KEY = re.compile(r"<!--\s*flaky-key\s+(\{.*?\})\s*-->")
+_CITE = re.compile(r"^[ \t]*flaky:[ \t]+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)#([0-9]+)[ \t]+(\S+?)::(.+?)[ \t]*$",
+                   re.M)
 _RUN_PATH = re.compile(r"^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?/?$")
 _RUN_IN_TEXT = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+"
                           r"(?:/job/[0-9]+)?[^\s)>\]\"']*")
@@ -45,6 +48,22 @@ def key_matches(key: Optional[dict], repo: str, file: str, scenario: str) -> boo
         and key["scenario"] == scenario
 
 
+def cite_line(repo: str, number: int, file: str, scenario: str) -> str:
+    """The line a question carries to name one flake and its tracker."""
+    return f"flaky: {repo}#{number} {file}::{scenario}"
+
+
+def parse_cites(text: str) -> list:
+    """{repo, number, file, scenario, line} per `cite_line()` in text, first seen first."""
+    out = []
+    for m in _CITE.finditer(text or ""):
+        cite = {"repo": m.group(1), "number": int(m.group(2)), "file": m.group(3),
+                "scenario": m.group(4), "line": m.group(0).strip()}
+        if cite not in out:
+            out.append(cite)
+    return out
+
+
 def canonical_run(url: str, repo: str) -> Optional[str]:
     """The Actions run (or job) permalink in `repo`, rebuilt from its ids; None for anything else."""
     try:
@@ -58,6 +77,17 @@ def canonical_run(url: str, repo: str) -> Optional[str]:
         return None
     run = f"https://github.com/{repo}/actions/runs/{m.group(3)}"
     return f"{run}/job/{m.group(4)}" if m.group(4) else run
+
+
+def all_runs(text: str) -> list:
+    """Canonical run links for any repo found in free text, first seen first."""
+    out = []
+    for raw in _RUN_IN_TEXT.findall(text or ""):
+        path = urlsplit(raw).path.split("/")
+        run = canonical_run(raw.rstrip(".,;:"), f"{path[1]}/{path[2]}")
+        if run and run not in out:
+            out.append(run)
+    return out
 
 
 def runs_in(text: str, repo: str) -> list:

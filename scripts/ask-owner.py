@@ -17,11 +17,13 @@ With --default and/or --option, a question bound for AG2 Space is asked as a dec
 task, and `python3 src/pending_questions_reader.py clicks` hands it to the core.
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
-A question or --context that mentions a flaky test is refused (exit 3, nothing sent): a flaky
-test goes to its author, through scripts/flaky-to-author.py, not to the owner. The exception is a
-question that cites that flake's tracker (a github.com issue URL or OWNER/NAME#N), which GitHub
-says is an open, assigned issue whose flaky key (src/flaky_key.py) names the test file and scenario
-the question names; every Actions run the question cites must be recorded on it.
+A question or --context that mentions a flaky test in prose (a path such as
+scripts/flaky-to-author.py is not a mention) is refused with exit 3 and nothing sent: a flaky test
+goes to its author, through scripts/flaky-to-author.py, not to the owner. Callers that pass the
+exit code on see 3. The exception names every flake as a line `flaky: OWNER/NAME#N FILE::SCENARIO`
+(flaky-to-author.py prints it; the scenario runs to the end of the line); each cited issue must be that flake's open, assigned tracker by
+its flaky key (src/flaky_key.py), no test file or `test_*` name outside those lines may go
+uncovered, and every Actions run cited must be recorded on one of the trackers.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
@@ -47,7 +49,7 @@ from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
 from result_publish import worker_published_path
 from result_markers import neutralize_markers
-from flaky_key import read_key, runs_in
+from flaky_key import all_runs, key_matches, parse_cites, read_key
 from skill_roots import declared
 from util_paths import host_label
 
@@ -55,26 +57,17 @@ RECORDS = "ask-owner"
 # A line that starts a listed choice: "1." "2)" "A)" "(b)" "Option A:".
 _CHOICE = re.compile(r"^\s*(?:\(?(?:\d{1,2}|[A-Za-z])[.)]|option\s+\w+\s*[:.)-])\s+\S", re.I)
 
-_FLAKY = re.compile(r"\bflak(?:y|ey|e|es|ed|iness)\b", re.I)
-_ISSUE_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
-_ISSUE_REF = re.compile(r"(?<![\w/.-])([\w.-]+/[\w.-]+)#(\d+)\b")
+_FLAKY = re.compile(r"(?<![\w./-])flak(?:y|ey|e|es|ed|iness)(?![\w-]|[./]\w)", re.I)
+# What names a test outside a cite line: a test file path, or a Python test function.
+_TEST_PATH = re.compile(r"(?<![\w./-])[\w./-]*test[\w./-]*\.(?:py|ts|tsx|js|mjs|cjs|sh)(?![\w-])", re.I)
+_TEST_NAME = re.compile(r"(?<![\w./-])test_\w+")
 FLAKY_FIX = ("python3 scripts/flaky-to-author.py --repo <owner/name> --test-file <path> "
              "--scenario <name> --run <url>")
 
 
 def mentions_flaky(*texts) -> bool:
+    """A flaky-test word in prose; one inside a path or file name (flaky-to-author.py) is not."""
     return any(_FLAKY.search(t or "") for t in texts)
-
-
-def cited_issues(*texts) -> list:
-    """(repo, number) per issue URL or OWNER/NAME#N in the texts, first seen first."""
-    found = []
-    for t in texts:
-        for m in list(_ISSUE_URL.finditer(t or "")) + list(_ISSUE_REF.finditer(t or "")):
-            ref = (m.group(1), int(m.group(2)))
-            if ref not in found:
-                found.append(ref)
-    return found
 
 
 def gh_json(path: str):
@@ -85,58 +78,84 @@ def gh_json(path: str):
     return json.loads(p.stdout)
 
 
-def _names(text: str, word: str) -> bool:
-    return re.search(rf"(?<![\w./-]){re.escape(word)}(?![\w-])", text) is not None
-
-
-def tracker_problem(repo: str, number: int, text: str) -> str:
-    """Why issue repo#number is not the open, assigned tracker of the flake `text` asks about."""
-    issue = gh_json(f"repos/{repo}/issues/{number}")
+def tracker_problem(cite: dict) -> "tuple[str, dict]":
+    """(why the cited issue is not this flake's open, assigned tracker or "", the issue)."""
+    issue = gh_json(f"repos/{cite['repo']}/issues/{cite['number']}")
     if "pull_request" in issue:
-        return "is a pull request"
+        return "is a pull request", issue
     if issue.get("state") != "open":
-        return "is not open"
+        return "is not open", issue
     if not [a for a in issue.get("assignees") or [] if (a or {}).get("login")]:
-        return "has no assignee"
+        return "has no assignee", issue
     key = read_key(issue.get("body") or "")
     if key is None:
-        return "is not a flaky-to-author tracker (no flaky key)"
-    if key["repo"].lower() != repo.lower():
-        return "has a key for another repo"
-    if not (_names(text, key["scenario"]) and _names(text, key["file"])):
-        return (f"tracks {key['scenario']} in {key['file']}, and the question does not name "
-                "that scenario and file")
-    asked = runs_in(text, repo)
-    if asked:
-        comments = gh_json(f"repos/{repo}/issues/{number}/comments?per_page=100")
-        seen = runs_in("\n".join([issue.get("body") or ""] +
-                                 [(c or {}).get("body") or "" for c in comments or []]), repo)
-        missing = [r for r in asked if r not in seen]
-        if missing:
-            return f"does not record the run {missing[0]}"
-    return ""
+        return "is not a flaky-to-author tracker (no flaky key)", issue
+    if not key_matches(key, cite["repo"], cite["file"], cite["scenario"]):
+        return f"tracks {key['file']}::{key['scenario']}, not {cite['file']}::{cite['scenario']}", issue
+    return "", issue
+
+
+def undeclared_tests(text: str, cites: list) -> list:
+    """Tests the text names outside its cite lines that no cite line names."""
+    prose = text
+    for c in cites:
+        prose = prose.replace(c["line"], "")
+    files = {c["file"] for c in cites}
+    names = {c["scenario"] for c in cites}
+    out = [m for m in _TEST_PATH.findall(prose) if m not in files]
+    out += [m for m in _TEST_NAME.findall(prose) if m not in names]
+    return list(dict.fromkeys(out))
 
 
 def flaky_refusal(question: str, context) -> str:
-    """Why this flaky-test question may not go to the owner, or "" when it may."""
+    """Why this flaky-test question may not go to the owner, or "" when it may: every flake it is
+    about is named by a cite line whose issue is that flake's open, assigned tracker."""
     if not mentions_flaky(question, context):
         return ""
     text = f"{question or ''}\n{context or ''}"
-    refs = cited_issues(question, context)
+    cites = parse_cites(text)
     problems = []
-    for repo, number in refs:
+    if not cites:
+        problems.append("the question names no flake as a line "
+                        "`flaky: OWNER/NAME#N FILE::SCENARIO`")
+    loose = undeclared_tests(text, cites)
+    if loose:
+        problems.append(f"it names {', '.join(loose[:3])}, which no flaky line covers")
+    trackers = []
+    for c in cites:
         try:
-            why = tracker_problem(repo, number, text)
+            why, issue = tracker_problem(c)
         except Exception as e:  # noqa: BLE001 — an unanswered check refuses, it never passes
-            why = f"could not be checked ({type(e).__name__})"
-        if not why:
-            return ""
-        problems.append(f"{repo}#{number} {why}")
-    why = "; ".join(problems) if problems else "the question cites no flaky issue"
-    return (f"ask-owner: a flaky test goes to its author, not to the owner, and {why}. "
-            f"Run {FLAKY_FIX} ; it files or finds the issue assigned to the author and prints the ask "
-            "for their agent. Cite that issue, with its test file and scenario, only if the owner is "
-            "still needed. Nothing was sent.")
+            why, issue = f"could not be checked ({type(e).__name__})", None
+        if why:
+            problems.append(f"{c['repo']}#{c['number']} {why}")
+        else:
+            trackers.append((c, issue))
+    if not problems:
+        problems += _unrecorded_runs(text, trackers)
+    if not problems:
+        return ""
+    return (f"ask-owner: a flaky test goes to its author, not to the owner, and "
+            f"{'; '.join(problems)}. Run {FLAKY_FIX} for each flake; it files or finds the issue "
+            "assigned to the author, prints the ask for their agent and the `flaky:` line to cite. "
+            "Ask the owner only with every flake cited that way. Nothing was sent.")
+
+
+def _unrecorded_runs(text: str, trackers: list) -> list:
+    """A problem per Actions run the text cites that none of its trackers records."""
+    asked = all_runs(text)
+    if not asked:
+        return []
+    seen = []
+    for c, issue in trackers:
+        try:
+            comments = gh_json(f"repos/{c['repo']}/issues/{c['number']}/comments?per_page=100")
+        except Exception as e:  # noqa: BLE001
+            return [f"{c['repo']}#{c['number']} could not be checked ({type(e).__name__})"]
+        seen += all_runs("\n".join([issue.get("body") or ""] +
+                                   [(x or {}).get("body") or "" for x in comments or []]))
+    missing = [r for r in asked if r.lower() not in {x.lower() for x in seen}]
+    return [f"no cited tracker records the run {missing[0]}"] if missing else []
 
 
 def listed_choices(question: str) -> int:

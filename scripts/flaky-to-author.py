@@ -19,6 +19,8 @@ Steps, all against the repo's default branch on GitHub:
      passes, open "flaky: NAME in PATH" carrying that key. Either way it is assigned to the author
      and records the run. --run must be an Actions run (or job) permalink in --repo; only the link
      rebuilt from its ids is published.
+     It then prints the line `flaky: OWNER/NAME#N PATH::NAME` that a question to the owner about
+     this flake must carry (scripts/ask-owner.py refuses one without it).
   4. Look the author up in the collaboration-intelligence reviewer roster (the loader
      notify_reviewers.py uses), print their agent, and print the notify_reviewers.py command
      that sends them the ask.
@@ -44,7 +46,7 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(REPO / "src"))
-from flaky_key import canonical_run, key_matches, make_key, read_key, runs_in  # noqa: E402
+from flaky_key import canonical_run, cite_line, key_matches, make_key, read_key, runs_in  # noqa: E402
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
@@ -118,13 +120,38 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+def _code(line: str, comment: str) -> str:
+    """The line without its one-line string literals and trailing comment, for bracket counting."""
+    out, quote, escaped = [], "", False
+    for ch in line:
+        if quote:
+            escaped, quote = (False, quote) if escaped else (ch == "\\", "" if ch == quote else quote)
+            continue
+        if ch in "'\"`":
+            quote = ch
+            continue
+        out.append(ch)
+    return "".join(out).split(comment)[0]
+
+
+def _depth(code: str) -> int:
+    return sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}")
+
+
 def _python_extent(lines: list, i: int) -> "tuple[int, int]":
     base, start = _indent(lines[i]), i
-    while start > 0 and lines[start - 1].strip().startswith("@") and _indent(lines[start - 1]) == base:
-        start -= 1
-    j = i
-    while j < len(lines) - 1 and not lines[j].split("#")[0].rstrip().endswith(":"):
+    for k in range(i - 1, -1, -1):
+        text = lines[k].strip()
+        if text.startswith("@") and _indent(lines[k]) == base:
+            start = k
+        elif not text or (_indent(lines[k]) <= base and text[0] not in ")]}"):
+            break
+    j, depth = i, _depth(_code(lines[i], "#"))
+    while depth > 0 and j < len(lines) - 1:
         j += 1
+        depth += _depth(_code(lines[j], "#"))
+    if not _code(lines[j], "#").rstrip().endswith(":"):
+        return start + 1, j + 1
     end = j
     for k in range(j + 1, len(lines)):
         if not lines[k].strip():
@@ -138,7 +165,7 @@ def _python_extent(lines: list, i: int) -> "tuple[int, int]":
 def _bracket_extent(lines: list, i: int) -> "tuple[int, int]":
     depth, opened = 0, False
     for k in range(i, len(lines)):
-        for ch in lines[k]:
+        for ch in _code(lines[k], "//"):
             if ch in "([{":
                 depth, opened = depth + 1, True
             elif ch in ")]}":
@@ -326,6 +353,9 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
     except GhError as e:
         print(f"flaky-to-author: GitHub could not answer: {e}", file=sys.stderr)
         rc = EXIT_GITHUB
+    number = issue_url.rstrip("/").rsplit("/", 1)[-1]
+    if not rc and number.isdigit():
+        print(f"cite: {cite_line(a.repo, int(number), path, a.scenario)}")
 
     try:
         nr = load_notify()

@@ -18,8 +18,10 @@ import contextlib
 import importlib.util
 import io
 import json
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("flaky_to_author", REPO / "scripts" / "flaky-to-author.py")
@@ -126,6 +128,22 @@ class Locate(unittest.TestCase):
         self.assertEqual(fta.locate(TS_FILE, "drains the queue"), (3, 7))
         self.assertEqual(fta.locate(TS_FILE, "other"), (9, 9))
 
+    def test_a_one_line_def_ends_on_its_line(self):
+        src = "class T:\n    def test_a(self): pass\n    def test_b(self):\n        pass\n"
+        self.assertEqual(fta.locate(src, "test_a"), (2, 2))
+        self.assertEqual(fta.locate(src, "test_b"), (3, 4))
+
+    def test_a_multiline_decorator_belongs_to_the_def(self):
+        src = ("class T:\n    def test_a(self):\n        x()\n\n    @mock.patch(\n        \"m(\",\n"
+               "    )\n    @other\n    def test_b(self):\n        y = \")\"\n        z()\n")
+        self.assertEqual(fta.locate(src, "test_b"), (5, 11))
+        self.assertEqual(fta.locate(src, "test_a"), (2, 3))
+
+    def test_brackets_in_strings_and_comments_do_not_count(self):
+        src = 'test("a", () => {\n  s = "})";\n  t = \'\\\'(\';\n  f(); // }\n});\ntest("b", () => {});\n'
+        self.assertEqual(fta.locate(src, "a"), (1, 5))
+        self.assertEqual(fta.locate("test('x', () => {\n  f(\n", "x"), (1, 2))
+
     def test_a_prefix_is_not_the_scenario(self):
         self.assertIsNone(fta.locate(PY_FILE, "test_slow"))
 
@@ -154,6 +172,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("author: alice-gh (3 of 6 lines", out)
         self.assertIn("issue: https://github.com/o/r/issues/77 (opened, assigned to alice-gh)", out)
         self.assertIn("agent: @alice-agent:example.com (roster key alice)", out)
+        self.assertIn("cite: flaky: o/r#77 tests/t.test.py::test_slow_poll", out)
         ask = next(l for l in out.splitlines() if l.startswith("ask: "))
         self.assertIn("notify_reviewers.py --reviewers alice --kind ask --repo o/r", ask)
         self.assertIn("issues/77", ask)
@@ -276,6 +295,98 @@ class EndToEnd(unittest.TestCase):
             rc, _, _ = run(argv, gh)
             self.assertEqual(rc, 1)
         self.assertEqual(gh.calls, [])
+
+
+class Wrappers(unittest.TestCase):
+    """The real gh, duplicate-check and roster seams, with subprocess mocked."""
+
+    def test_run_gh(self):
+        ok = mock.Mock(returncode=0, stdout="out", stderr="")
+        with mock.patch.object(fta.subprocess, "run", return_value=ok) as run_:
+            self.assertEqual(fta.run_gh(["api", "x"]), "out")
+        self.assertEqual(run_.call_args[0][0], ["gh", "api", "x"])
+        bad = mock.Mock(returncode=1, stdout="", stderr="nope")
+        with mock.patch.object(fta.subprocess, "run", return_value=bad), \
+                self.assertRaisesRegex(fta.GhError, "rc=1 nope"):
+            fta.run_gh(["api", "x"])
+        for exc in (OSError("no gh"), subprocess.TimeoutExpired("gh", 60)):
+            with mock.patch.object(fta.subprocess, "run", side_effect=exc), \
+                    self.assertRaises(fta.GhError):
+                fta.run_gh(["api", "x"])
+
+    def test_unparseable_answer_is_a_gh_error(self):
+        with self.assertRaisesRegex(fta.GhError, "unparseable"):
+            fta._json(lambda args: "not json", ["api", "x"])
+
+    def test_run_dup_check(self):
+        done = mock.Mock(returncode=1, stdout="DO NOT FILE\n", stderr="warn\n")
+        with mock.patch.object(fta.subprocess, "run", return_value=done) as run_:
+            self.assertEqual(fta.run_dup_check("o/r", "t"), (1, "DO NOT FILE\nwarn"))
+        argv = run_.call_args[0][0]
+        self.assertEqual(argv[1:], [str(fta.DUP_CHECK), "--repo", "o/r", "--title", "t"])
+        with mock.patch.object(fta, "DUP_CHECK", Path("/nonexistent/gh-duplicate-check.py")):
+            rc, why = fta.run_dup_check("o/r", "t")
+        self.assertEqual(rc, 2)
+        self.assertIn("not installed", why)
+
+    def test_load_notify_is_the_reviewer_notifier(self):
+        nr = fta.load_notify()
+        for name in ("load_roster", "resolve", "roster_login"):
+            self.assertTrue(callable(getattr(nr, name)), name)
+
+    def test_the_default_roster_loader_is_notify_reviewers(self):
+        fake = mock.Mock(load_roster=mock.Mock(return_value=ROSTER), resolve=fta.load_notify().resolve,
+                         roster_login=fta.load_notify().roster_login)
+        with mock.patch.object(fta, "load_notify", return_value=fake):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = fta.main(BASE, gh=FakeGh(ranges=[(1, 20, "alice-gh")]),
+                              dup_check=lambda r, t: (0, ""))
+        self.assertEqual(rc, 0, err.getvalue())
+        fake.load_roster.assert_called_once_with()
+
+    def test_an_unreadable_roster_is_no_agent(self):
+        def boom():
+            raise SystemExit("no roster at any host")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = fta.main(BASE, gh=FakeGh(ranges=[(1, 20, "alice-gh")]), dup_check=lambda r, t: (0, ""),
+                          roster_loader=boom)
+        self.assertEqual(rc, 4)
+        self.assertIn("roster unreadable: no roster at any host", err.getvalue())
+
+    def test_a_blame_answer_without_ranges_is_a_gh_error(self):
+        with self.assertRaisesRegex(fta.GhError, "no ranges"):
+            fta.blame_lines(lambda args: '{"data": {"repository": null}}', "o/r", "main", "t.py")
+
+    def test_a_run_in_the_body_needs_no_comment_lookup(self):
+        def no_calls(args):
+            raise AssertionError(args)
+        self.assertTrue(fta.run_recorded(no_calls, "o/r", {"number": 9, "body": f"run {RUN}"}, RUN))
+
+    def test_the_ask_carries_the_task_id(self):
+        cmd = fta.notify_command("alice", "o/r", "look", task="task-1")
+        self.assertIn("--task task-1 --send", cmd)
+
+    def test_github_down_while_naming_the_author_exits_1(self):
+        def down(args):
+            raise fta.GhError("gh api: rc=1 down")
+        rc, _, err = run(BASE, down)
+        self.assertEqual(rc, 1)
+        self.assertIn("GitHub could not answer", err)
+
+    def test_github_down_while_filing_exits_1_and_prints_no_ask(self):
+        gh = FakeGh(ranges=[(1, 20, "alice-gh")])
+        real = gh.__call__
+
+        def flaky_search(args):
+            if "search/issues" in " ".join(args):
+                raise fta.GhError("search down")
+            return real(args)
+        rc, out, err = run(BASE, flaky_search)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("ask: ", out)
+        self.assertNotIn("cite: ", out)
 
 
 if __name__ == "__main__":

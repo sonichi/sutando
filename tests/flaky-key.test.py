@@ -6,7 +6,9 @@
 - key_matches is exact on file and scenario; only the repo ignores case.
 - canonical_run accepts only https://github.com/<repo>/actions/runs/<id>[/job/<id>] in the given
   repo and rebuilds it from the ids, so query, fragment and trailing slash never survive.
-- runs_in finds those links in prose, canonical and de-duplicated.
+- runs_in / all_runs find those links in prose, canonical and de-duplicated.
+- cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
+  flake; the scenario runs to the end of the line, and only whole lines count.
 """
 import sys
 import unittest
@@ -52,12 +54,33 @@ class Run(unittest.TestCase):
                     "https://github.com/o/r/actions/runs/1/attempts/2", "https://github.com/o/r/actions/runs/abc",
                     "https://github.com/o/r/pull/1", "", None):
             self.assertIsNone(fk.canonical_run(raw, "o/r"), raw)
+        self.assertIsNone(fk.canonical_run("https://[github.com/o/r/actions/runs/1", "o/r"))
 
     def test_runs_in_prose(self):
         text = ("failed in https://github.com/o/r/actions/runs/5?pr=1, again "
                 "(https://github.com/o/r/actions/runs/5/job/6) and https://github.com/x/y/actions/runs/7.")
         self.assertEqual(fk.runs_in(text, "o/r"), ["https://github.com/o/r/actions/runs/5",
                                                     "https://github.com/o/r/actions/runs/5/job/6"])
+
+    def test_all_runs_keeps_each_repo(self):
+        text = ("https://github.com/O/R/actions/runs/5?x=1 and https://github.com/x/y/actions/runs/7/job/8, "
+                "https://github.com/o/r/pull/1")
+        self.assertEqual(fk.all_runs(text), ["https://github.com/O/R/actions/runs/5",
+                                             "https://github.com/x/y/actions/runs/7/job/8"])
+
+
+class Cite(unittest.TestCase):
+    def test_round_trip_and_rest_of_line_scenario(self):
+        line = fk.cite_line("o/r", 12, "tests/t.test.ts", "drains the queue")
+        self.assertEqual(line, "flaky: o/r#12 tests/t.test.ts::drains the queue")
+        text = f"Skip these?\n{line}\n  flaky: a/b#3 tests/x.py::test_x  \n{line}\n"
+        self.assertEqual([(c["repo"], c["number"], c["file"], c["scenario"]) for c in fk.parse_cites(text)],
+                         [("o/r", 12, "tests/t.test.ts", "drains the queue"), ("a/b", 3, "tests/x.py", "test_x")])
+
+    def test_only_whole_lines_count(self):
+        for text in ("see flaky: o/r#12 tests/t.py::test_a", "flaky: o/r 12 tests/t.py::test_a",
+                     "flaky: o/r#12 tests/t.py test_a", "flaky: test_a in tests/t.py"):
+            self.assertEqual(fk.parse_cites(text), [], text)
 
 
 if __name__ == "__main__":

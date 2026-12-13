@@ -496,6 +496,16 @@ class TestProposalDelivery(unittest.TestCase):
         self.assertEqual(len(dms), 1, "ask-owner queues the owner's DM once")
         self.assertTrue(any("recorded:" in line for line in out["ask"]), out)
 
+    def test_a_proposal_naming_flaky_files_still_reaches_the_owner(self):
+        # ask-owner refuses a flaky-test question; a conflict in flaky-named files is not one.
+        self.msg.write_text("merged_sha abc123\nscripts/flaky-to-author.py: hand-merged\n"
+                            "tests/flaky-to-author.test.py: kept both\nsrc/flaky_key.py: theirs\n")
+        d = self.deliver("--room-ops-dir", str(self.stub_room_ops()))
+        self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+        self.assertEqual(out_json(d)["status"], "fallback")
+        [held] = self.held()
+        self.assertIn("scripts/flaky-to-author.py", held["question"]["context"])
+
     def test_post_failure_always_reaches_the_fallback(self):
         for n, (kwargs, want_reason) in enumerate((({"status": 500}, "http-500"),
                                                    ({"explode": True}, "post-failed")), 1):
