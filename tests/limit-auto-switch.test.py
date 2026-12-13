@@ -175,12 +175,14 @@ class Policy(Base):
         (repo / "skills").mkdir(parents=True)
         for part in ("src", "scripts", "skills/model-switch"):
             (repo / part).symlink_to(REPO / part)
-        self.assertEqual(self.setting(repo), "off", "the manifest's default, with no host .env")
+        self.assertEqual(self.setting(repo), "on", "the manifest's default, with no host .env")
         manifest = json.loads((REPO / "skills" / "model-switch" / "manifest.json").read_text())
-        self.assertEqual(manifest["config"]["MODEL_SWITCH_AUTO_ON_LIMIT"], "off")
-        (repo / ".env").write_text("OTHER=1\nMODEL_SWITCH_AUTO_ON_LIMIT=on  # the owner's\n")
-        self.assertEqual(self.setting(repo), "on", "the host .env outranks the manifest")
-        self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "off"}), "off", "and env outranks it")
+        self.assertEqual(manifest["config"]["MODEL_SWITCH_AUTO_ON_LIMIT"], "on")
+        (repo / ".env").write_text("OTHER=1\nMODEL_SWITCH_AUTO_ON_LIMIT=off  # the owner's\n")
+        self.assertEqual(self.setting(repo), "off", "the host .env outranks the manifest")
+        self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "on"}), "on", "and env outranks it")
+        (repo / ".env").write_text("MODEL_SWITCH_AUTO_ON_LIMIT=on\n")
+        self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "off"}), "off", "env off outranks a host .env on")
         self.assertFalse(las.setting_on(lambda *a, **k: (_ for _ in ()).throw(OSError())))
 
     def test_the_setting_is_read_through_skill_config_not_a_copy(self):

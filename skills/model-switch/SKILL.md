@@ -236,9 +236,9 @@ accepted switch when newer than its run's launch, else its launch model. A tap r
 `switch-model.sh <model> --confirm --session <the worker's session> --target worker --shared-folder`
 detached, then `settle --worker <id>`. Its records are under `<workspace>/state/workers/<id>/`.
 
-## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
+## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, on by default)
 
-When on (`on`/`off`; an env or host `.env` value overrides the manifest), a core or worker that stands at a usage
+When on (`on`/`off`; an env or host `.env` value overrides the manifest, and `off` keeps the limit card), a core or worker that stands at a usage
 limit is switched once to the next model its runtime offers that is neither in use nor limited
 (`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
 limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to

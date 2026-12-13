@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # switch-model.sh <model> [--dry-run] [--confirm] [--offline] [--accept-timeout S] [--picker-dismiss-after S] [--state-dir DIR] [--brain DIR] [--session NAME] [--target core|worker] [--socket PATH] [--launcher PATH] [--shared-folder]
-# switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (env > host .env > manifest; default off).
+# switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (env > host .env > manifest; default on).
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
 # Codex core: records the pick core-only (src/codex_core_model.py) for the seat's next turn or the TUI's next start; pool workers keep theirs.
 # A pool worker's session: switched only while it runs in a Claude folder of its own (worker_target.py), recorded under state/workers/<id>/.
@@ -20,7 +20,7 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
 if [ -n "$SETTING" ]; then
   AUTO="$("$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_AUTO_ON_LIMIT "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null)"
-  case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|on) echo on;; *) echo off;; esac
+  case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in ''|1|true|yes|on) echo on;; *) echo off;; esac
   exit 0
 fi
 [ -n "$MODEL" ] || { echo "usage: switch-model.sh <model> [--dry-run]" >&2; exit 2; }

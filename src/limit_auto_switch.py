@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""On a usage limit, switch the session to the next model that has quota, once, when the owner has
-turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scripts/switch-model.sh).
+"""On a usage limit, switch the session to the next model that has quota, once, unless the owner has
+turned that off (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, on by default, read by scripts/switch-model.sh).
 
 The session's monitor (core-input-watch.py) calls `step` each tick its pane stands at a usage limit:
 
