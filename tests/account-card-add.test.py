@@ -292,14 +292,6 @@ class Add(AddBase):
         self.assertTrue(self.gone(claude))
         self.left_nothing()
 
-    def test_a_desktop_switching_the_core_keeps_the_settings_pointer(self):
-        (self.cdir / acc.CONSUMER).write_text(json.dumps(suite.live()))
-        rc, out = self.add()
-        self.assertEqual((rc, out["status"]), (0, "say"))
-        self.assertIn("Settings → Connections", out["say"])
-        self.assertEqual((self.logins(), self.launch.calls), ([], []))
-        self.assertFalse(self.signin_dir.exists() or self.staging.exists())
-
     def test_cancel_ends_the_sign_in_and_says_nothing_changed(self):
         self.add()
         pids = self.pids()

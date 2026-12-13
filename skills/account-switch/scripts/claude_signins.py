@@ -902,3 +902,191 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
     except (KeychainError, OSError) as e:
         return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
     return True, f"Forgot {entry['label']}. It is no longer saved on this computer."
+
+
+# ── one-time move of the desktop app's copies ────────────────────────────────────────────────────
+# Its store: `<app data>/accounts/claude/index.json` (key → label) and Keychain items DESKTOP_PREFIX + key.
+
+DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
+DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
+
+
+def _profile_account(oauth: dict) -> Optional[dict]:
+    """The `oauthAccount`-shaped identity Anthropic's profile names for `oauth`'s access token; None
+    unless a 200 answer names the account id, the organisation id and the email."""
+    try:
+        status, text = _profile_get(oauth["accessToken"])
+    except Exception:  # noqa: BLE001 — no answer is no proof
+        return None
+    data = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text) if status == 200 else None
+    who, org = (data.get(k) if isinstance(data, dict) else None for k in ("account", "organization"))
+    if not (isinstance(who, dict) and isinstance(org, dict)):
+        return None
+    acct = {"accountUuid": who.get("uuid"), "emailAddress": who.get("email"), "organizationUuid": org.get("uuid")}
+    if not all(isinstance(v, str) and v for v in acct.values()):
+        return None
+    if isinstance(org.get("name"), str) and org["name"]:
+        acct["organizationName"] = org["name"]
+    return acct
+
+
+def _desktop_meta(store: Path, key: str) -> Optional[dict]:
+    try:
+        meta = json.loads((store / f"{key}.account.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    meta = _identity(meta)
+    return meta if account_digest(meta) else None
+
+
+def _read_desktop_index(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if KEY_RE.fullmatch(str(k)) and isinstance(v, str)} \
+        if isinstance(data, dict) else {}
+
+
+def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
+    """{imported, duplicates, left, retired}: the desktop app kept the core's sign-ins keyed by the email alone,
+    so one email in two organisations kept one copy. Every copy in the desktop's store added to this one under the
+    account its token is, unless this store already holds that sign-in (same token fingerprint) or a working
+    copy of that account (it is the one the core last kept). The account is the one Anthropic's profile names
+    for the token; with no answer, the identity the desktop kept beside the copy. A copy that holds no
+    sign-in, or whose account cannot be told, is left and reported. Nothing in the Keychain is deleted.
+
+    With `retire`, the desktop's index keeps only what was left: the rest moves to `index.migrated.json`,
+    once each moved copy reads back from this store."""
+    store = Path(store)
+    listed = _read_desktop_index(store / DESKTOP_INDEX)
+    imported, duplicates, left, moved = [], 0, [], []
+    with _locked(ws):
+        accounts = _index(ws)
+        for dkey in sorted(listed):
+            try:
+                oauth = _oauth_of(_read(DESKTOP_PREFIX + dkey))
+            except KeychainError as e:
+                left.append({"key": dkey, "why": f"its Keychain copy could not be read ({e})"})
+                continue
+            if oauth is None:
+                left.append({"key": dkey, "why": "its Keychain copy holds no sign-in"})
+                continue
+            owner = _owner(accounts, _fp(oauth))
+            if owner is not None:
+                duplicates += 1
+                moved.append((dkey, None, ""))
+                continue
+            meta, proven = _desktop_meta(store, dkey), _profile_account(oauth)
+            # The profile says whose the token is; the desktop's kept identity adds names when it agrees.
+            acct = meta if meta and (proven is None or account_digest(meta) == account_digest(proven)) else proven
+            key = account_digest(acct) if acct else None
+            if not key:
+                left.append({"key": dkey, "why": "whose sign-in it is could not be told"})
+                continue
+            entry = accounts.get(key)
+            if entry is not None and entry.get("dead") is not True:
+                duplicates += 1
+                moved.append((dkey, None, ""))
+                continue
+            try:
+                _keep(ws, accounts, key, acct, oauth)
+            except (KeychainError, OSError) as e:
+                left.append({"key": dkey, "why": f"it could not be saved here ({type(e).__name__})"})
+                continue
+            imported.append(label_of(acct))
+            moved.append((dkey, key, _fp(oauth)))
+        retired = _retire_desktop(store, listed, moved) if retire else 0
+    return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired}
+
+
+def _retire_desktop(store: Path, listed: dict, moved: list) -> int:
+    """The desktop's index without the copies this store now holds (each checked by reading it back)."""
+    from local_record import write_text_whole
+    gone = {}
+    for dkey, key, fp in moved:
+        try:
+            holds = key is None or _holds_saved(key, fp)
+        except KeychainError:
+            holds = False
+        if holds:
+            gone[dkey] = listed[dkey]
+    if not gone:
+        return 0
+    before = _read_desktop_index(store / DESKTOP_RETIRED)
+    write_text_whole(store / DESKTOP_RETIRED, json.dumps({**before, **gone}))
+    write_text_whole(store / DESKTOP_INDEX, json.dumps({k: v for k, v in listed.items() if k not in gone}))
+    return len(gone)
+
+
+# ── the CLI the desktop app calls (usage: SKILL.md) ──────────────────────────────────────────────
+# Each verb prints one JSON object, never a secret; --config-dir defaults to the core's Claude folder.
+
+API = 1
+
+
+def main(argv: Optional[list] = None) -> int:
+    import argparse
+    p = argparse.ArgumentParser(description="A Claude core's saved sign-ins (one store).")
+    p.add_argument("--workspace")
+    p.add_argument("--config-dir")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("version")
+    sub.add_parser("list")
+    sub.add_parser("save-current")
+    sw = sub.add_parser("switch")
+    sw.add_argument("key")
+    sw.add_argument("--expect", default="")
+    fg = sub.add_parser("forget")
+    fg.add_argument("key")
+    ad = sub.add_parser("adopt")
+    ad.add_argument("staging")
+    im = sub.add_parser("import-desktop")
+    im.add_argument("store")
+    im.add_argument("--retire", action="store_true")
+    args = p.parse_args(argv)
+    if args.cmd == "version":
+        return _out({"ok": True, "api": API, "store": "claude"})
+    if not args.workspace:
+        return _out({"ok": False, "why": "--workspace is required"}, 2)
+    ws = Path(args.workspace)
+    if args.cmd == "import-desktop":
+        try:
+            return _out({"ok": True, **import_desktop(ws, Path(args.store), retire=args.retire)})
+        except (KeychainError, OSError) as e:
+            return _out({"ok": False, "why": type(e).__name__}, 1)
+    if args.cmd in ("switch", "forget") and not KEY_RE.fullmatch(args.key):
+        return _out({"ok": False, "say": "That is not one of the saved accounts."}, 2)
+    from claude_account import core_config_dir
+    named = args.config_dir or core_config_dir()
+    cdir = Path(named) if named else None
+    if args.cmd == "list":
+        return _out({"ok": True, "current": current_key(cdir), "saved": saved(ws, cdir)})
+    if args.cmd == "save-current":
+        got = save_current(ws, cdir)
+        return _out({"ok": True, **{k: got[k] for k in ("current", "note")}, "saved": saved(ws, cdir, got["current"])})
+    if args.cmd == "forget":
+        ok, words = forget(ws, cdir, args.key)
+        return _out({"ok": ok, "say": words}, 0 if ok else 1)
+    if cdir is None:
+        return _out({"ok": False, "say": "The core's Claude folder is not known here."}, 2)
+    if args.cmd == "switch":
+        ok, words = switch(ws, cdir, args.key, args.expect)
+        return _out({"ok": ok is not False, "already": ok is None, "say": words,
+                     "unchanged": ok is not True and left_unchanged(ok, words)}, 0 if ok is not False else 1)
+    if args.cmd == "adopt":
+        try:
+            got = adopt(ws, Path(args.staging), cdir)
+        except NotAdded as e:
+            return _out({"ok": False, "say": str(e)}, 1)
+        return _out({"ok": True, "key": got["key"], "label": got["label"], "replaced": got["replaced"]})
+    return _out({"ok": False, "why": "unknown verb"}, 2)
+
+
+def _out(obj: dict, rc: int = 0) -> int:
+    print(json.dumps(obj, ensure_ascii=False))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

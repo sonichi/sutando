@@ -5,7 +5,6 @@
                                               [--signed-out] [--lead TEXT]
     python3 account_card.py [--workspace WS] reply --task-file PATH
     python3 account_card.py [--workspace WS] switch --room ROOM --key KEY --attempt ID
-    python3 account_card.py [--workspace WS] await-core --room ROOM --key KEY --nonce NONCE
     python3 account_card.py [--workspace WS] add-watch --room ROOM --nonce NONCE --event EVENT
     python3 account_card.py [--workspace WS] status
 
@@ -19,24 +18,18 @@ names that same DM explicitly (the core's quota notice, src/core_quota_notice.py
 `--lead` puts a line before the card's words, saying why it was sent unasked; with `--signed-out` it
 replaces the "isn't signed in anymore" line.
 
-Saved accounts are the desktop's store for the Sutando core on Codex
-(`<app support>/accounts/codex/<key>.json`, {label, auth}, folder 0700, files 0600; desktop
-ag2space-cinny-desktop#1264). The key is 16 hex of the SHA-256 of "<Codex account id>|<email>", so a
-key on a button names no account. `post` first saves the signed-in account there, as the desktop does, so a
-later sign-in never loses it. The card's choices are two rows any client draws (a phone, a browser, the
-desktop): "Account", a menu of the account in use (marked), each other saved account ("Use" it) and
-"Add account…"; and "Runs on", Claude Code or Codex, whose pick is the core runtime card's own command
-(card:runtime:core:<rt>), which `reply` hands to skills/runtime-switch/scripts/runtime_card.py. A Claude
-core's saved sign-ins are the desktop's Keychain copies, which only the desktop switches. When the desktop
-says it reads requests in the core's Claude folder (its marker `.ag2-switch-consumer.json` there is
-{"v":2,"runtimes":["claude"],"at":<unix s>,"target":"core"}, its `at` at most 300 s old and at most 30 s
-ahead; ag2space-cinny-desktop#1348, #1351), the menu lists the desktop's
-saved Claude accounts (`<app support>/accounts/claude/index.json`, key → label) and a "Use" pick leaves
-the request `.ag2-switch-request.json` ({"v":2,"key","nonce","at","target":"core"}, 0600, created
-exclusively) there; a detached `await-core` tells the desktop's answer (`.ag2-switch-result-<nonce>.json`)
-after the core's restart, and withdraws a request the desktop has not claimed within 90 s.
+Saved accounts are this engine's own stores, the same on every install, with or without the desktop app.
+A Codex core's ChatGPT sign-ins are kept by codex_signins.py beside this file (the Keychain, an index under
+`state/`); the key is 16 hex of the SHA-256 of "<Codex account id>|<email>", so a key on a button names no
+account. `post` first saves the signed-in account there, so a later sign-in never loses it. The card's choices
+are two rows any client draws (a phone, a browser, the desktop): "Account", a menu of the account in use
+(marked), each other saved account ("Use" it) and "Add account…"; and "Runs on", Claude Code or Codex, whose
+pick is the core runtime card's own command (card:runtime:core:<rt>), which `reply` hands to
+skills/runtime-switch/scripts/runtime_card.py. The desktop app reads and writes the same stores through their
+command lines (claude_signins.py, codex_signins.py); copies it kept in its own data folder before are added
+once (`import_desktop`), never dropped.
 
-Without that marker (a self-run core) the core keeps its own sign-ins in this computer's Keychain
+A Claude core keeps its own sign-ins in this computer's Keychain
 (claude_signins.py beside this file): `post` saves the folder's current sign-in, the menu lists the saved
 ones ("Use", the account in use marked), a "Saved" row's "Forget" menu (never the account in use) and, for a
 sign-in new to this computer on an account already saved, "Replace saved sign-in" (the owner's choice), and a
@@ -44,7 +37,7 @@ sign-in new to this computer on an account already saved, "Replace saved sign-in
 the folder's Claude Code Keychain item and verified, and `.claude.json` `oauthAccount` takes its identity.
 Running sessions pick it up on their next request; the outcome opens a fresh card naming the account now in
 use, which replaces the tapped one. While the worker pool's account move would restart
-idle workers (no `adopts` in it), "Use" is held; otherwise its move is started as after a desktop switch.
+idle workers (no `adopts` in it), "Use" is held; otherwise its move is started as after any switch.
 A folder with a `.credentials.json`, or with no Claude Code Keychain item, is refused, untouched.
 "Add API key…" saves an Anthropic key pasted into a sealed box (claude_api_keys.py beside this file), and "Use" on
 it points the folder's `apiKeyHelper` at that key's Keychain item, no restart; "Use" on an account takes it out.
@@ -83,7 +76,6 @@ Every command prints one JSON object. Exit 0 done, 1 a negative answer, 2 refuse
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import os
@@ -92,7 +84,6 @@ import secrets
 import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -109,9 +100,9 @@ import claude_api_keys as api_keys  # noqa: E402
 import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import codex_api_keys as codex_keys  # noqa: E402
+import codex_signins  # noqa: E402
 import issued_cards  # noqa: E402
-from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
-from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
+from ag2_sparrow.desktop_accounts import DataDirUnsettled, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
 # The boxes' own kind: a client that runs "account" taps itself must send these to the core.
@@ -183,8 +174,6 @@ NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you ca
 def already_on(label: str) -> str:
     """The answer to a "Use" tap on the account the core is on: nothing changes."""
     return f"You're already on {label}."
-UNSETTLED = ("The desktop app is moving its data folder, so I can't tell which saved accounts it uses. "
-             "Nothing changed; open the desktop app, then ask me for the account card again.")
 # A button keyed by the workspace id alone: that file may since hold another person of the workspace.
 OLD_CARD = "That card is from before an update, so nothing changed. Ask me for the account card again."
 BUSY = "An account switch is already under way. I'll confirm here when it has finished."
@@ -200,20 +189,8 @@ POOL_RESTARTS = ("I can't switch this core here yet: on this version the worker 
 LOCAL_PICK = ""
 LOCAL_NONE = (" No other account is saved on this computer yet. The account in use is saved each time you ask "
               "for this card.")
-# A Claude core switched by the desktop (ag2space-cinny-desktop#1348): its files in the core's Claude folder.
-CONSUMER, REQUEST = ".ag2-switch-consumer.json", ".ag2-switch-request.json"
-CLAIMED, RESULT = ".ag2-switch-claimed-%s.json", ".ag2-switch-result-%s.json"
-CLAUDE_SUB = ("accounts", "claude", "index.json")
-NONCE_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
-UNCLAIMED_S, CLAIMED_GIVE_UP_S, WATCH_POLL_S = 90.0, 900.0, 1.0
-# After "not known": the watch goes on this long, slower, so an answer the app gives late is still told.
-LATE_WATCH_S, LATE_POLL_S = 3600.0, 5.0
-WAITING = "A switch is already waiting for the app on the computer. I'll confirm here when it has finished."
-UNCLAIMED = "The app on the computer didn't pick this up. Nothing changed."
-UNTOLD = "The app on the computer hasn't said how the switch ended. Ask me for the account card to check."
-# The watcher did not start and the request could not be taken back: the app may have it, so nothing is promised.
-WATCH_UNKNOWN = ("I couldn't keep watch on the switch, and the app on the computer may already be making it. "
-                 "Ask me for the account card in a few minutes to see which account the core is on.")
+# The desktop app's earlier store of the core's Claude sign-ins, moved into claude_signins once.
+CLAUDE_DESKTOP_SUB = ("accounts", "claude")
 # graceful-restart.sh's exit codes, as one short reason the owner reads.
 RESTART_REASONS = {3: "the core could not get ready to restart",
                    4: "the core was busy, so the restart was put off",
@@ -266,42 +243,6 @@ def hosted_app() -> Optional[Path]:
     return Path(app) if app else None
 
 
-def store_dir() -> Optional[Path]:
-    """The desktop's saved-account store for the core on Codex; None when no desktop keeps one for it,
-    or when which data folder the desktop uses cannot be told (`store_unsettled`)."""
-    app = hosted_app()
-    if app:
-        return app.joinpath(*STORE_SUB)
-    try:
-        return external_store_dir()
-    except DataDirUnsettled:
-        return None
-
-
-def store_unsettled() -> bool:
-    """Whether a self-run core's store is withheld because the desktop is moving its data folder."""
-    if hosted_app():
-        return False
-    try:
-        settled_app_data_dir()
-    except DataDirUnsettled:
-        return True
-    return False
-
-
-@contextlib.contextmanager
-def store_write(store: Path):
-    """Held around a write into a self-run core's store: the desktop's move lock, then the store still the
-    one it uses. Raises DataDirUnsettled otherwise. A hosted engine's folder is fixed by its launcher."""
-    if hosted_app():
-        yield
-        return
-    with move_lock():
-        if store_dir() != store:
-            raise DataDirUnsettled("the desktop's data folder changed")
-        yield
-
-
 def external_store_dir(root: Optional[Path] = None, data: Optional[Path] = None) -> Optional[Path]:
     """A self-run core's store, which the desktop keeps apart from the bundled core's: accounts/
     codex-external/<first 16 hex of the SHA-256 of this checkout's real path> under its data folder
@@ -326,33 +267,8 @@ def _claims(jwt: str) -> dict:
     return codex_account._claims(jwt)
 
 
-def identity(auth_text: str) -> Optional[tuple]:
-    """(store key, label) of a ChatGPT sign-in in a Codex `auth.json`, the desktop's rule: the id is
-    "<workspace>|<person>", the workspace Codex's `tokens.account_id` (else the token's account id
-    claim) and the person its email (else `sub`), either alone when the other is missing; the label
-    is the email. None for an API key or anything unreadable. No token is returned."""
-    try:
-        auth = json.loads(auth_text)
-    except (TypeError, ValueError):
-        return None
-    tokens = auth.get("tokens") if isinstance(auth, dict) else None
-    if not isinstance(tokens, dict):
-        return None
-    raw = tokens.get("id_token")
-    raw = raw.get("raw_jwt") if isinstance(raw, dict) else raw
-    claims = _claims(raw) if isinstance(raw, str) else {}
-    auth_claims = claims.get("https://api.openai.com/auth") if isinstance(claims.get("https://api.openai.com/auth"), dict) else {}
-    workspace = next((v for v in (tokens.get("account_id"), auth_claims.get("chatgpt_account_id"))
-                      if isinstance(v, str) and v), "")
-    person = next((v for v in (claims.get("email"), claims.get("sub")) if isinstance(v, str) and v), "")
-    # One ChatGPT workspace id is shared by everyone in it, so the person is part of the key (desktop codex_identity).
-    ident = f"{workspace}|{person}" if workspace and person else (workspace or person)
-    if not ident:
-        return None
-    email = claims.get("email") if isinstance(claims.get("email"), str) else ""
-    plan = auth_claims.get("chatgpt_plan_type") if isinstance(auth_claims.get("chatgpt_plan_type"), str) else ""
-    label = email or "ChatGPT account"  # the email only: no plan name
-    return hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16], label
+# A Codex core's saved sign-ins are this engine's own store (codex_signins.py beside this file), on every install.
+identity = codex_signins.identity
 
 
 def _live_auth(home: Path) -> Optional[str]:
@@ -372,84 +288,48 @@ def _previous_auth(home: Path) -> Optional[str]:
         raise Unreadable(type(e).__name__) from None
 
 
-def _private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-
-
-def save_current(store: Path, auth_text: Optional[str]) -> bool:
-    """Save a ChatGPT sign-in in the store when its copy is missing or different; True when it wrote."""
-    from local_record import write_text_whole
-    ident = identity(auth_text) if auth_text else None
-    if ident is None:
+def save_current(ws: Path, auth_text: Optional[str]) -> bool:
+    """Save a ChatGPT sign-in in the store when its copy is missing or different; True when it wrote. A copy
+    that cannot be kept is False: a switch then refuses, finding it not saved."""
+    try:
+        return codex_signins.save_current(ws, auth_text)
+    except (codex_signins.NotSaved, signins.KeychainError, OSError):
         return False
-    key, label = ident
-    path = store / f"{key}.json"
-    body = json.dumps({"label": label, "auth": auth_text}, separators=(",", ":"))
+
+
+def saved(ws: Optional[Path], current_key: str = "") -> list:
+    """[{key, label, current}] of the store, by label; labels as kept (unmasked)."""
+    return codex_signins.saved(ws, current_key) if ws is not None else []
+
+
+def import_desktop_codex(ws: Path) -> None:
+    """The desktop app's earlier Codex copies, added to this store (copies only: the desktop retires its own
+    files once it reads this store); once per data folder, quietly."""
+    app = hosted_app()
     try:
-        if path.read_text(encoding="utf-8") == body:
-            return False
-    except OSError:
-        pass
-    _private_dir(store)
-    write_text_whole(path, body)
-    return True
-
-
-def _entries(store: Optional[Path]) -> list:
-    """[(file key, auth text, label)] of every readable store file, by file name."""
-    out = []
+        app = app or settled_app_data_dir()
+    except DataDirUnsettled:
+        return
+    if app is None:
+        return
+    stores = [Path(app).joinpath(*STORE_SUB)]
     try:
-        files = sorted(store.iterdir()) if store else []
-    except OSError:
-        files = []
-    for entry in files:
-        key = entry.name[:-5] if entry.name.endswith(".json") else ""
-        if not KEY_RE.fullmatch(key):
-            continue
-        try:
-            data = json.loads(entry.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        auth, label = (data.get("auth"), data.get("label")) if isinstance(data, dict) else (None, None)
-        if isinstance(auth, str) and isinstance(label, str) and label:
-            out.append((key, auth, label))
-    return out
-
-
-def _legacy_key(auth_text: str) -> Optional[str]:
-    """The key an earlier engine filed a sign-in under: the workspace id alone (else `sub`)."""
+        ext = external_store_dir(data=Path(app))
+    except DataDirUnsettled:
+        ext = None
+    stores += [ext] if ext is not None else []
+    stores = [d for d in stores if d.is_dir()]
+    mark = ws / "state" / "codex-signins-imported.json"
+    seen = _read_json(mark).get("stores") or []
+    todo = [d for d in stores if str(d) not in seen]
+    if not todo:
+        return
     try:
-        tokens = json.loads(auth_text).get("tokens") or {}
-        raw = tokens.get("id_token")
-        raw = raw.get("raw_jwt") if isinstance(raw, dict) else raw
-        claims = _claims(raw) if isinstance(raw, str) else {}
-    except (AttributeError, TypeError, ValueError):
-        return None
-    auth_claims = claims.get("https://api.openai.com/auth") if isinstance(claims.get("https://api.openai.com/auth"), dict) else {}
-    ident = next((v for v in (tokens.get("account_id"), auth_claims.get("chatgpt_account_id"), claims.get("sub"))
-                  if isinstance(v, str) and v), "")
-    return hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16] if ident else None
-
-
-def _canonical(file_key: str, auth: str) -> Optional[str]:
-    """The account's key now, for a file filed under it or under its earlier (workspace-only) key."""
-    ident = identity(auth)
-    if ident is None:
-        return None
-    return ident[0] if file_key in (ident[0], _legacy_key(auth)) else None
-
-
-def saved(store: Optional[Path], current_key: str = "") -> list:
-    """[{key, label, current}] of the store, one per account by its current key (a file an earlier
-    engine filed under the workspace-only key included), by label; labels as kept (unmasked)."""
-    seen = {}
-    for file_key, auth, label in _entries(store):
-        key = _canonical(file_key, auth)
-        if key and (key not in seen or file_key == key):
-            seen[key] = label
-    return sorted(({"key": k, "label": v, "current": k == current_key} for k, v in seen.items()),
-                  key=lambda s: s["label"])
+        got = codex_signins.import_desktop(ws, todo)
+        from local_record import write_whole
+        write_whole(mark, {"stores": sorted({*seen, *(str(d) for d in todo)}), "left": len(got["left"])})
+    except (codex_signins.NotSaved, signins.KeychainError, OSError):
+        pass  # tried again on the next card
 
 
 def shown_names(entries: list) -> dict:
@@ -462,56 +342,43 @@ def shown_names(entries: list) -> dict:
 
 
 def local_codex_homes(user_home: Optional[Path] = None) -> list:
-    """CODEX_HOME of every local Codex agent ag2-sparrow set up for this user (each `codex-local.conf`),
-    as the desktop reads them (sparrow_local::recorded_codex_homes)."""
-    root = (user_home or Path.home()) / ".config" / "ag2-sparrow"
-    try:
-        own = sorted(d / "codex-local.conf" for d in (root / "agents").iterdir())
-    except OSError:
-        own = []
-    homes = []
-    for conf in [root / "codex-local.conf", *own]:
-        try:
-            lines = conf.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        raw = next((line[len("CODEX_HOME="):] for line in lines if line.startswith("CODEX_HOME=")), "").strip()
-        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
-            raw = raw[1:-1]
-        if raw and os.path.isabs(raw):
-            homes.append(Path(raw))
-    return homes
+    return codex_signins.local_codex_homes(user_home)
 
 
 def held_elsewhere(core_home: Path, key: str, homes=None) -> bool:
-    """Whether another Codex home here keeps a login of its own for account `key`. A ChatGPT login's refresh
-    token is replaced on each refresh, so two homes holding one login end each other; a home whose
-    `auth.json` links to the core's own file shares it and is not another holder."""
-    own = os.path.realpath(core_home / "auth.json")
-    for home in (local_codex_homes() if homes is None else homes):
-        path = Path(home) / "auth.json"
-        if os.path.realpath(path) == own:
-            continue
-        ident = identity(_live_auth(Path(home)) or "")
-        if ident and ident[0] == key:
-            return True
-    return False
+    return codex_signins.held_elsewhere(core_home, key, local_codex_homes() if homes is None else homes)
 
 
-def _saved_auth(store: Path, key: str) -> Optional[str]:
-    """The saved sign-in of the account whose current key is `key`, from its own file or from one an
-    earlier engine filed under the workspace id alone; the file under the current key is preferred.
-    An earlier key is never resolved: that file was shared by everyone in the workspace."""
-    for file_key, auth, _ in sorted(_entries(store), key=lambda e: e[0] != key):
-        if _canonical(file_key, auth) == key:
-            return auth
-    return None
+def import_desktop_claude(ws: Path) -> None:
+    """The desktop app's earlier copies of the core's Claude sign-ins, added to claude_signins (copies only:
+    the desktop retires its own index once it reads this store); once per data folder, quietly."""
+    app = hosted_app()
+    try:
+        app = app or settled_app_data_dir()
+    except DataDirUnsettled:
+        return
+    store = Path(app).joinpath(*CLAUDE_DESKTOP_SUB) if app else None
+    if store is None or not (store / signins.DESKTOP_INDEX).is_file():
+        return
+    mark = ws / "state" / "claude-signins-imported.json"
+    if str(store) in (_read_json(mark).get("stores") or []):
+        return
+    try:
+        got = signins.import_desktop(ws, store)
+        from local_record import write_whole
+        write_whole(mark, {"stores": [*(_read_json(mark).get("stores") or []), str(store)], "left": len(got["left"])})
+    except (signins.KeychainError, OSError):
+        pass  # tried again on the next card
 
 
-def _old_card_key(store: Path, key: str) -> bool:
-    """Whether `key` is the workspace-only key of a file an earlier engine filed (a card made then)."""
-    return any(file_key == key and _legacy_key(auth) == key and identity(auth) and identity(auth)[0] != key
-               for file_key, auth, _ in _entries(store))
+def _saved_auth(ws: Path, key: str) -> Optional[str]:
+    """The saved sign-in of the account whose key is `key`, None when it is not saved whole."""
+    return codex_signins.auth_of(ws, key)
+
+
+def _old_card_key(ws: Path, key: str) -> bool:
+    """Whether `key` is the workspace-only key an earlier engine filed an account under (a card made then)."""
+    return codex_signins.known_alias(ws, key)
 
 
 def claude_status(run=subprocess.run) -> dict:
@@ -599,75 +466,6 @@ def claude_core_dir() -> Optional[Path]:
         return None
 
 
-def core_consumer(cdir: Optional[Path]) -> bool:
-    """Whether the desktop says it switches the core from `cdir`: its marker there is live
-    (ag2_sparrow.account_request.consumer_live) for Claude, and for the core."""
-    data = _read_json(cdir / CONSUMER) if cdir else {}
-    return consumer_live(data, "claude") and data.get("target") == "core"
-
-
-def claude_index() -> Optional[Path]:
-    """The desktop's saved-account index of the core on Claude Code, beside the Codex store."""
-    app = hosted_app()
-    # A self-run core has no Claude index of its own in the desktop's data folder.
-    return app.joinpath(*CLAUDE_SUB) if app else None
-
-
-def claude_saved(email: str = "") -> list:
-    """[{key, label, current}] of the core's saved Claude accounts (labels as kept), by label; `current`
-    is the one signed in as `email`, by the desktop's key (16 hex of its SHA-256) or its label."""
-    index = claude_index()
-    data = _read_json(index) if index else {}
-    mine = hashlib.sha256(email.encode("utf-8")).hexdigest()[:16] if email else ""
-    out = [{"key": k, "label": v, "current": bool(email) and (k == mine or masked_label(v).lower() == email.lower())}
-           for k, v in data.items() if KEY_RE.fullmatch(k) and isinstance(v, str) and v.strip()]
-    return sorted(out, key=lambda s: s["label"])
-
-
-def write_core_request(cdir: Path, key: str, nonce: str, now: float) -> None:
-    """The core's switch request, whole and 0600, linked in only where there is none (FileExistsError
-    then), as ag2_sparrow's account_remote.write_request writes it, with `"target":"core"`."""
-    path = cdir / REQUEST
-    tmp = cdir / f"{REQUEST}.{nonce}.tmp"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"v": 2, "key": key, "nonce": nonce, "at": int(now), "target": "core"}))
-            f.flush()
-            os.fsync(f.fileno())
-        os.link(str(tmp), str(path))
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def withdraw_core_request(cdir: Path, nonce: str) -> bool:
-    """Take the request back while it is still this nonce's and unclaimed; True when it was taken back."""
-    path = cdir / REQUEST
-    aside = cdir / f"{REQUEST}.withdrawn-{nonce}"
-    try:
-        os.rename(str(path), str(aside))
-    except OSError:
-        return False  # the desktop claimed it meanwhile
-    try:
-        mine = _read_json(aside).get("nonce") == nonce
-        if not mine:
-            try:
-                os.link(str(aside), str(path))  # not ours: put back, unless a newer one is there
-            except OSError:
-                pass
-        return mine
-    finally:
-        aside.unlink(missing_ok=True)
-
-
-def core_claims(cdir: Path) -> bool:
-    """Whether the desktop holds a claim in `cdir` (a switch of the core still under way there)."""
-    try:
-        return any(n.startswith(".ag2-switch-claimed-") for n in os.listdir(cdir))
-    except OSError:
-        return False
-
-
 def _seat_home() -> Optional[Path]:
     """The Codex home the running seat was started with (its own CODEX_HOME), when the launcher's
     resolution is refused from here: an absolute directory holding a sign-in file, else None. Read only."""
@@ -711,7 +509,7 @@ def codex_mode(ws: Path, cur: dict, store: Optional[Path]) -> tuple:
 
 def keys_here(cur: dict) -> bool:
     """Whether the card offers "Add API key…": a self-run Claude core, or a Codex core."""
-    return bool(cur.get("local") or (cur["runtime"] == "codex" and not cur.get("remote")))
+    return bool(cur.get("local") or cur["runtime"] == "codex")
 
 
 def in_use_words(cur: dict) -> str:
@@ -749,8 +547,8 @@ def listed(cur: dict, others: list, signed_out: bool = False) -> tuple:
     """(the account in use is an item, the other saved accounts that are items, how many are left out).
     The menu holds MENU_ITEMS: "Add account…", the account in use when its saved key is known and its
     login was not refused, then the others by label as many as fit."""
-    if cur.get("remote") or cur.get("local"):
-        in_use = bool(cur["signed_in"] and cur.get("shown") and not signed_out and (cur.get("remote") or cur["key"]))
+    if cur.get("local"):
+        in_use = bool(cur["signed_in"] and cur.get("shown") and not signed_out and cur["key"])
     else:
         in_use = bool(cur["runtime"] == "codex" and cur.get("key") and not signed_out)
     room = MENU_ITEMS - (2 if keys_here(cur) else 1) - int(in_use)
@@ -810,7 +608,7 @@ def choice_rows(cur: dict, others: list, names: dict, signed_out: bool = False, 
         rows.append(ac.row(FORGET_ROW, subtitle=f"{len(others) + 1} on this computer",
                            actions=[ac.button("Forget", "menu", items=forget_items(listed(cur, others, signed_out)[1],
                                                                                   names))]))
-    elif cur["runtime"] == "codex" and not cur.get("remote"):
+    elif cur["runtime"] == "codex":
         # A Codex core forgets only its API keys here: the desktop keeps its saved accounts.
         keys = [s for s in listed(cur, others, signed_out)[1] if s["key"].startswith(api_keys.PREFIX)]
         if keys:
@@ -879,7 +677,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
             more += " " + DEAD_NOTE.format(names=ac.md_escape(", ".join(dead)), its="its" if len(dead) == 1 else "their")
         if left:
             more += f" {left} more saved account{'s are' if left > 1 else ' is'} not listed here."
-    elif cur["runtime"] == "codex" or cur.get("remote"):
+    elif cur["runtime"] == "codex":
         _, _, left = listed(cur, others, signed_out)
         more = (" Pick an account to switch to; the core restarts on it." if others else
                 " No other account is saved on this computer yet.")
@@ -982,7 +780,7 @@ def worker_shares(ws: Path) -> Optional[bool]:
 def worker_switches(ws: Path) -> bool:
     """A worker's card may switch only a self-run Claude core's sign-in, and only while it shares it."""
     cdir = claude_core_dir() if runtime() != "codex" else None
-    return cdir is not None and not core_consumer(cdir) and worker_shares(ws) is True
+    return cdir is not None and worker_shares(ws) is True
 
 
 def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
@@ -1227,24 +1025,18 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
     """(the core's account as the card names it, every saved account with `current` marked)."""
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
-    store = store_dir() if rt == "codex" else None
-    if rt == "codex" and store is None and store_unsettled():
-        cur = dict(cur, note=UNSETTLED)
+    store = ws if rt == "codex" else None
     if store is not None:
         import codex_account
+        import_desktop_codex(ws)
         try:
-            with store_write(store):
-                save_current(store, _live_auth(codex_home()))
-        except DataDirUnsettled:
-            store, cur = None, dict(cur, note=UNSETTLED)
+            save_current(store, _live_auth(codex_home()))
         except (OSError, codex_account.NoHome):
             pass  # the card still names the account; only the copy for switching back is missing
     cdir = claude_core_dir() if rt == "claude" else None
-    if rt == "claude" and core_consumer(cdir):
-        every = claude_saved(cur["email"])
-        cur = dict(cur, remote=True, key=next((s["key"] for s in every if s["current"]), ""))
-    elif cdir is not None:
-        # No desktop switches this core: its own sign-ins, saved in this computer's Keychain.
+    if cdir is not None:
+        # The core's own sign-ins, saved in this computer's Keychain, on every install.
+        import_desktop_claude(ws)
         claude_add.sweep(ws, cdir, _log(ws))
         api_keys.sweep(ws)
         got = signins.save_current(ws, cdir)
@@ -1519,7 +1311,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         return _emit({"status": "refused", "say": GONE}, 2)
     if runtime() != "codex":
         cdir = claude_core_dir()
-        if cdir is not None and not core_consumer(cdir):
+        if cdir is not None:
             claude_add.sweep(ws, cdir, _log(ws))
             if verb in (ADD, SIGNIN) or ADD_VERB_RE.fullmatch(verb):
                 return add_reply(ws, headers, verb, cdir, core=core, execute=execute, popen=popen, now=now, run=run)
@@ -1539,18 +1331,13 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     t = now()
     key = verb if KEY_RE.fullmatch(verb) else "-"
     if runtime() != "codex":
-        cdir = claude_core_dir()
-        if not core_consumer(cdir):
-            return local_pick(ws, headers, verb, cdir, t, core=core, execute=execute, now=now, popen=popen, run=run)
-        return claude_pick(ws, headers, verb, cdir, t, core=core, execute=execute, popen=popen, run=run)
+        return local_pick(ws, headers, verb, claude_core_dir(), t, core=core, execute=execute, now=now, popen=popen,
+                          run=run)
     if verb.startswith(FORGET + api_keys.PREFIX):
         return codex_forget(ws, headers, verb[len(FORGET):], t, core=core, execute=execute, now=now)
     kentry = codex_keys.entry(ws, verb[len(api_keys.PREFIX):]) if verb.startswith(api_keys.PREFIX) else None
     key = verb if ENTRY_RE.fullmatch(verb) else "-"
-    store = store_dir()
-    if store is None and store_unsettled():
-        audit(ws, headers, key, "refused:data_dir_moving", t)
-        return _emit({"status": "refused", "say": UNSETTLED}, 2)
+    store = ws
     if not ENTRY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or \
             (store is None if not verb.startswith(api_keys.PREFIX) else kentry is None):
         audit(ws, headers, key, "refused:gone", t)
@@ -2002,127 +1789,6 @@ def cmd_add_watch(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, 
     return _emit({"status": got["outcome"], "say": got["words"], **_where(posted)})
 
 
-# ── a Claude core's pick, switched by the desktop ─────────────────────────────────────────────────
-
-def claude_pick(ws: Path, headers: dict, verb: str, cdir: Path, t: float, *, core=None, execute=None,
-                popen=subprocess.Popen, run=subprocess.run) -> int:
-    """A "Use" tap on a Claude core whose folder the desktop watches: the request left there for the
-    desktop, "switching" posted, and `await-core` started detached to tell the outcome."""
-    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
-    key = verb if KEY_RE.fullmatch(verb) else "-"
-    cur = current("claude", run=run)
-    every = claude_saved(cur["email"])
-    names = shown_names(every)
-    if not KEY_RE.fullmatch(verb) or verb not in offered_keys(ws, event) or verb not in names:
-        audit(ws, headers, key, "refused:gone", t)
-        return _emit({"status": "refused", "say": GONE}, 2)
-    label = names[verb]
-    if any(s["current"] and s["key"] == verb for s in every):
-        audit(ws, headers, key, "already_using", t)
-        return _emit({"status": "say", "say": already_on(label)})
-    tap = str(headers.get("source_message_id") or "")
-    nonce = str(uuid.uuid4())
-    try:
-        if tap and not take_tap(ws, tap, t):
-            audit(ws, headers, key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
-        if core_claims(cdir):
-            raise FileExistsError(REQUEST)
-        write_core_request(cdir, verb, nonce, t)
-    except FileExistsError:
-        release_tap(ws, tap)
-        audit(ws, headers, key, "busy", t)
-        return _emit({"status": "say", "say": WAITING})
-    except OSError as e:
-        release_tap(ws, tap)
-        audit(ws, headers, key, "failed", t)
-        return _emit({"status": "failed", "say": "I couldn't start the switch. Nothing changed.",
-                      "why": type(e).__name__}, 1)
-    say = f"Switching the core to {label}… the core restarts once; I'll confirm here."
-    body, card = notice_card("pending", "Switching", say)
-    posted = _post(ws, room, body, card, f"account-card:{nonce}:switching", reply_to=event, core=core or None,
-                   execute=execute)
-    try:
-        pid = start_watch(ws, room, verb, nonce, popen)
-    except OSError as e:
-        if not withdraw_core_request(cdir, nonce):
-            # Claimed (or answered) already: the request stays for the app and the tap stays taken.
-            audit(ws, headers, key, "unknown:watch_failed", t)
-            return _emit({"status": "unknown", "say": WATCH_UNKNOWN, "why": f"{type(e).__name__}: {e}"}, 1)
-        release_tap(ws, tap)
-        audit(ws, headers, key, "failed", t)
-        return _emit({"status": "failed", "say": "I couldn't start the switch. Nothing changed.",
-                      "why": f"{type(e).__name__}: {e}"}, 1)
-    audit(ws, headers, key, "requested", t)
-    out = {"status": "started", "nonce": nonce, "pid": pid, "say": say}
-    out.update({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})
-    return _emit(out)
-
-
-def start_watch(ws: Path, room: str, key: str, nonce: str, popen=subprocess.Popen) -> int:
-    """Start `await-core` in a session of its own, so it outlives the core's restart; its pid."""
-    log = ws / "logs" / "account-card.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    argv = ["nohup", sys.executable, str(Path(__file__).resolve()), "--workspace", str(ws), "await-core",
-            "--room", room, "--key", key, "--nonce", nonce]
-    with open(log, "ab") as fh:
-        fh.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} core account request ({nonce})\n".encode())
-        fh.flush()
-        proc = popen(argv, cwd=str(_REPO), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
-                     start_new_session=True)
-    return int(proc.pid)
-
-
-def told(result: dict, label: str) -> tuple:
-    """(state, words) of the desktop's answer; its own label (an email) named when it gives one."""
-    name = masked_label(str(result.get("label") or "")) or label
-    if result.get("ok") is True:
-        if result.get("verified") is True:
-            return "done", f"Now using {name}."
-        return "info", f"Switched to {name}; not yet confirmed."
-    why = " ".join(str(result.get("error") or "the app did not say why").split())[:300]
-    return "error", f"Could not switch: {why}"
-
-
-def await_core(cdir: Path, nonce: str, label: str, *, sleep=time.sleep, clock=time.time) -> tuple:
-    """(state, words): the desktop's answer to request `nonce` in `cdir`, its receipt left in place for the
-    caller to remove once that answer is told. A request still unclaimed after UNCLAIMED_S is withdrawn; a
-    claim unanswered after CLAIMED_GIVE_UP_S is told as not known."""
-    claim = cdir / (CLAIMED % nonce)
-    start, seen = clock(), False
-    while True:
-        answer = receipt(cdir, nonce)
-        if answer:
-            return told(answer, label)
-        seen = seen or claim.exists()
-        waited = clock() - start
-        if not seen and waited >= UNCLAIMED_S:
-            if withdraw_core_request(cdir, nonce):
-                return "error", UNCLAIMED
-            seen = True  # claimed (or answered) meanwhile: its answer is read on the next look
-        if waited >= CLAIMED_GIVE_UP_S:
-            return "info", UNTOLD
-        sleep(WATCH_POLL_S)
-
-
-def receipt(cdir: Path, nonce: str) -> dict:
-    """The desktop's answer to request `nonce`, {} while there is none of the contract's shape."""
-    answer = _read_json(cdir / (RESULT % nonce))
-    return answer if answer.get("nonce") == nonce and isinstance(answer.get("ok"), bool) else {}
-
-
-def _tell(ws: Path, room: str, state: str, words: str, op: str, *, core, execute, sleep) -> dict:
-    status = {"done": "Switched", "info": "Switched" if words != UNTOLD else "Not known"}.get(state, "Not switched")
-    body, card = notice_card(state, status, words)
-    out = {"status": "failed"}
-    for i in range(SETTLE_TRIES):
-        out = _post(ws, room, body, card, op, core=core, execute=execute)
-        if out["status"] == "posted" or i + 1 == SETTLE_TRIES:
-            return out
-        sleep(SETTLE_PAUSE_S)
-    return out
-
-
 def pool_adopts() -> bool:
     """Whether a sign-in changed in place moves no worker by restart: no pool installed, or one whose
     account move adopts it (its `adopts`); the sweep runs that move after any change, tapped or not."""
@@ -2156,7 +1822,7 @@ def tap_refusal(ws: Path, cdir: Optional[Path], now: float) -> str:
     while a switch is under way, else the reason (a core the desktop switches, an API key in use, a
     stored sign-in file, a pool that restarts workers)."""
     import limit_switch
-    if cdir is None or core_consumer(cdir):
+    if cdir is None:
         return "not-self-run"
     if api_keys.in_use(cdir) or api_keys.foreign(cdir):
         return "api-key"
@@ -2173,48 +1839,6 @@ def cmd_auto_switch(ws: Path, args, *, popen=subprocess.Popen, clock=time.time) 
     return _emit(limit_switch.run(ws, cdir, seat=args.seat or None, reset_at=args.reset_at, reset=args.reset,
                                   now=clock(), refusal=lambda: tap_refusal(ws, cdir, clock()),
                                   moves=lambda: start_moves(ws, popen)))
-
-
-def cmd_await_core(ws: Path, args, *, core=None, execute=None, sleep=time.sleep, clock=time.time,
-                   popen=subprocess.Popen) -> int:
-    cdir = claude_core_dir()
-    if cdir is None:
-        return _emit({"status": "refused", "why": "the core's Claude folder is not known"}, 2)
-    label = shown_names(claude_saved()).get(args.key) or "that account"
-    path = cdir / (RESULT % args.nonce)
-    state, words = await_core(cdir, args.nonce, label, sleep=sleep, clock=clock)
-    if state in ("done", "info") and words != UNTOLD and start_moves(ws, popen) is not None:
-        words += WORKERS_FOLLOW
-    told_from = receipt(cdir, args.nonce) if words not in (UNTOLD, UNCLAIMED) else {}
-    out = _tell(ws, args.room, state, words, f"account-card:{args.nonce}:outcome", core=core, execute=execute,
-                sleep=sleep)
-    if out["status"] == "posted" and told_from and receipt(cdir, args.nonce) == told_from:
-        # Only the receipt this notice told is let go; one not told yet stays, the record of how the switch ended.
-        path.unlink(missing_ok=True)
-    result = {**out, "outcome": state, "say": words}
-    if words == UNTOLD:
-        late = late_answer(cdir, args.nonce, label, sleep=sleep, clock=clock)
-        if late:
-            state, words = late[0], f"After all: {late[1]}"
-            if state in ("done", "info") and start_moves(ws, popen) is not None:
-                words += WORKERS_FOLLOW
-            lout = _tell(ws, args.room, state, words, f"account-card:{args.nonce}:late", core=core, execute=execute,
-                         sleep=sleep)
-            if lout["status"] == "posted":
-                path.unlink(missing_ok=True)
-            result.update(late={**lout, "outcome": state, "say": words})
-    return _emit(result, 0 if state == "done" else 1)
-
-
-def late_answer(cdir: Path, nonce: str, label: str, *, sleep=time.sleep, clock=time.time) -> tuple:
-    """(state, words) of an answer the desktop gives within LATE_WATCH_S after "not known"; () for none."""
-    start = clock()
-    while clock() - start < LATE_WATCH_S:
-        answer = receipt(cdir, nonce)
-        if answer:
-            return told(answer, label)
-        sleep(LATE_POLL_S)
-    return ()
 
 
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────
@@ -2311,13 +1935,11 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
     import codex_account
     from local_record import write_text_whole
     login = login or codex_keys.login
-    store = store_dir()
+    store = ws
     try:
         home = codex_home()
     except codex_account.NoHome as e:
         return "error", f"Couldn't switch: the core's Codex home is not usable ({e}). Nothing changed."
-    if store is None and store_unsettled():
-        return "error", UNSETTLED
     kid = key[len(api_keys.PREFIX):] if key.startswith(api_keys.PREFIX) else ""
     if kid:
         kentry = codex_keys.entry(ws, kid)
@@ -2344,22 +1966,15 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         return "error", (f"Couldn't switch to {label}: the core's current sign-in is not one I can save to "
                          "switch back to (an API key I don't keep, or an unreadable file), so I left it in place. "
                          "To keep that key, add it with Add API key… first. Nothing changed.")
-    if before is not None and identity(before) is not None and store is None:
-        return "error", (f"Couldn't switch to {label}: there is nowhere on this computer to save the current "
-                         "sign-in to switch back to, so I left it in place. Nothing changed.")
     was = (api_keys.label_of(was_key) if was_key else masked_label(identity(before)[1])) if before else "no account"
     try:
-        with (store_write(store) if store is not None else contextlib.nullcontext()):
-            if store is not None:
-                save_current(store, before)
-            if before is not None and identity(before) and _saved_auth(store, identity(before)[0]) != before:
-                raise OSError("the current sign-in was not saved")
-            if kid:
-                login(home, kid)
-            else:
-                write_text_whole(home / "auth.json", want)
-    except DataDirUnsettled:
-        return "error", UNSETTLED
+        save_current(store, before)
+        if before is not None and identity(before) and _saved_auth(store, identity(before)[0]) != before:
+            raise OSError("the current sign-in was not saved")
+        if kid:
+            login(home, kid)
+        else:
+            write_text_whole(home / "auth.json", want)
     except (OSError, api_keys.Refused) as e:
         why = str(e) if isinstance(e, api_keys.Refused) else f"the sign-in could not be written ({type(e).__name__})"
         try:
@@ -2472,10 +2087,6 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     w.add_argument("--room", required=True)
     w.add_argument("--key", required=True)
     w.add_argument("--attempt", required=True)
-    a = sub.add_parser("await-core")
-    a.add_argument("--room", required=True)
-    a.add_argument("--key", required=True)
-    a.add_argument("--nonce", required=True)
     aw = sub.add_parser("add-watch")
     aw.add_argument("--room", required=True)
     aw.add_argument("--nonce", required=True)
@@ -2499,10 +2110,6 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         if not ENTRY_RE.fullmatch(args.key):
             return _emit({"status": "refused", "why": "that is not a saved account's key"}, 2)
         return cmd_switch(ws, args, core=core, execute=execute, restart=restart, sleep=sleep, ready=ready, live=live)
-    if args.cmd == "await-core":
-        if not KEY_RE.fullmatch(args.key) or not NONCE_RE.fullmatch(args.nonce):
-            return _emit({"status": "refused", "why": "that is not a request this card made"}, 2)
-        return cmd_await_core(ws, args, core=core, execute=execute, sleep=sleep, clock=clock, popen=popen)
     if args.cmd == "add-watch":
         if not re.fullmatch(r"[0-9a-f]{16}", args.nonce):
             return _emit({"status": "refused", "why": "that is not a sign-in this card started"}, 2)
@@ -2511,9 +2118,9 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         return cmd_auto_switch(ws, args, popen=popen, clock=clock)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
-    store = store_dir() if rt == "codex" else None
+    store = ws if rt == "codex" else None
     cdir = claude_core_dir() if rt == "claude" else None
-    if cdir is not None and not core_consumer(cdir):
+    if cdir is not None:
         kid = api_keys.active(cdir)
         every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir)]
         every += api_keys.saved(ws, kid or "")
