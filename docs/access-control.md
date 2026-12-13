@@ -87,10 +87,13 @@ downgrades retain the restricted path. A Discord channel's `collaborators` list 
 Opted-in s.space Team can use the normal configured workspace, tools,
 integrations, environment, and network. It is an owner-capability trust boundary
 with a cautious prompt and final-response delivery-marker guard, not hard
-isolation. The owner can disable only the secret-detection half per room and agent;
+isolation. The owner can disable the secret-detection half per room and agent, which
+is also that room's opt-in for attachments;
 the gateway honors that setting only for an exact Team + Collaborator attestation,
 while missing, malformed, duplicated, or body-authored controls keep scanning on.
-Redirect, attachment, and suppression markers remain guarded in either setting.
+Redirect and suppression markers remain guarded in either setting. With the
+scan off, an attachment passes the final scan, and its path is still checked
+against the send allowlist at upload; task-media tasks keep their folder limit.
 Team can read owner-accessible credentials, mutate the host, and cause
 external side effects before the output scan. Grant it only to rooms whose Team
 members are trusted with that environment. Future s.space monitoring can add
