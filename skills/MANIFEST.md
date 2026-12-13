@@ -274,8 +274,9 @@ returns why an owner question must not be sent, or `""`. `scripts/ask-owner.py`,
 with `skill_roots.declared("owner_question_gate", workspace)` (both installed roots; containment and
 the one-declarer rule are as for `pending_questions_store`; `--question-gate <path>` overrides the
 scan), runs it after its own input checks, and on a refusal prints the reason, sends and records
-nothing, and exits 3. With none declared, a conflict, or a gate that raises, ask-owner says so on
-stderr and asks as it would without one. `skills/flaky-to-author` declares one: a flaky test goes to
+nothing, and exits 3. With none declared it asks as it always has. A gate that is declared but
+cannot run (its script missing or outside the skill, two declarers, a load failure, or it raises)
+holds the question: ask-owner names the problem, sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to
 its author, not to the owner.
 
 ## Orphan reaper (`orphan_reaper`)

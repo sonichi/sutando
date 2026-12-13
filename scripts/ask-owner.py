@@ -19,7 +19,9 @@ A question whose own text lists its choices ("1. … 2. …") without --option o
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
 An installed skill may declare an `owner_question_gate` (skills/MANIFEST.md); a question it
 refuses is not sent or recorded, its reason goes to stderr and the exit is 3, which callers that
-pass the code on see. With no gate installed, or one that cannot run, nothing changes.
+pass the code on see. A gate that is configured but cannot run (declared with its script missing,
+two declarers, a load failure, or it raises) holds the question: nothing is sent or recorded and
+the exit is 4, retryable once the gate is fixed. With no skill declaring a gate, nothing changes.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
@@ -44,7 +46,7 @@ from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
 from result_publish import worker_published_path
 from result_markers import neutralize_markers
-from skill_roots import declared
+from skill_roots import declared, declared_values, skill_roots
 from util_paths import host_label
 
 RECORDS = "ask-owner"
@@ -53,22 +55,43 @@ GATE = "owner_question_gate"
 _CHOICE = re.compile(r"^\s*(?:\(?(?:\d{1,2}|[A-Za-z])[.)]|option\s+\w+\s*[:.)-])\s+\S", re.I)
 
 
-def gate_refusal(question: str, context, found) -> str:
-    """Why the installed question gate (`found`, a skill_roots Declaration) refuses, or "" when it
-    does not, none is installed, or it cannot run; a gate that cannot run is reported, not obeyed."""
-    if found is None or found.script is None:
-        if found is not None and found.reason:
-            print(f"ask-owner: no question gate used ({found.reason})", file=sys.stderr)
+class GateUnavailable(RuntimeError):
+    """The owner-question gate is configured but cannot run; the question waits until it can."""
+
+
+def resolve_gate(ws: Path, override=None):
+    """The question gate's script, or None when none is intentionally installed (no skill declares
+    `owner_question_gate`). A gate that is configured but cannot be found raises GateUnavailable."""
+    if override:
+        if not Path(override).is_file():
+            raise GateUnavailable(f"--question-gate {override} is not a file")
+        return Path(override)
+    found = declared(GATE, ws)
+    if found is None:
+        return None
+    if found.script is not None:
+        return found.script
+    if found.reason:
+        raise GateUnavailable(found.reason)
+    names = [name for name, _ in declared_values(GATE, skill_roots(ws))]
+    if names:
+        raise GateUnavailable(f"{', '.join(names)} declares {GATE} but its script is missing or "
+                              "outside the skill (an incomplete install)")
+    return None
+
+
+def gate_refusal(question: str, context, script) -> str:
+    """Why the gate at `script` refuses, or "" when it does not or there is none; a gate that fails
+    to load or raises is GateUnavailable, never an allow."""
+    if script is None:
         return ""
     try:
-        spec = importlib.util.spec_from_file_location("owner_question_gate", found.script)
+        spec = importlib.util.spec_from_file_location("owner_question_gate", script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return str(mod.refusal(question, context) or "")
-    except Exception as e:  # noqa: BLE001 — a broken optional gate never blocks the ask
-        print(f"ask-owner: question gate {found.script} failed ({type(e).__name__}: {e}); "
-              "asking without it", file=sys.stderr)
-        return ""
+    except Exception as e:  # noqa: BLE001 — any failure of a configured gate holds the question
+        raise GateUnavailable(f"{script} failed ({type(e).__name__}: {e})") from e
 
 
 def listed_choices(question: str) -> int:
@@ -190,8 +213,12 @@ def main(argv=None) -> int:
     else:
         from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
         ws = resolve_workspace(migrate=False)
-    refusal = gate_refusal(args.question, args.context,
-                           declared(GATE, ws, override=args.question_gate))
+    try:
+        refusal = gate_refusal(args.question, args.context, resolve_gate(ws, args.question_gate))
+    except GateUnavailable as e:
+        print(f"ask-owner: QUESTION GATE UNAVAILABLE: {e}. Nothing was sent or recorded; fix or "
+              "reinstall the skill that declares it, then ask again.", file=sys.stderr)
+        return 4
     if refusal:
         print(refusal, file=sys.stderr)
         return 3

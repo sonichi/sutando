@@ -5,12 +5,16 @@
   asked exactly as before, with nothing about a gate on stderr.
 - Skill present (the shipped skills/flaky-to-author, found by the manifest field): the same question
   is refused, exit 3, its reason on stderr naming the skill's command, and nothing is recorded.
-- `--question-gate <path>` overrides the scan; a gate that raises is reported and not obeyed.
+- `--question-gate <path>` overrides the scan.
+- A gate that is configured but cannot run holds the question with exit 4 and nothing recorded: a
+  declared gate whose script is missing (an incomplete install), two declarers, a gate that fails to
+  load, one that raises. With no gate intentionally, an unrelated question still goes through.
 In-process, a temp workspace, no network: the shipped gate refuses this question before any call.
 """
 import contextlib
 import importlib.util
 import io
+import json
 import shutil
 import sys
 import tempfile
@@ -56,33 +60,82 @@ class QuestionGate(unittest.TestCase):
         self.assertIn("python3 skills/flaky-to-author/scripts/flaky-to-author.py --repo", err)
         self.assertEqual(list(self.ws.rglob("*")), [], "nothing recorded or queued")
 
-    def test_with_the_skill_absent_ask_owner_is_unchanged(self):
+    def without_shipped_skills(self):
         empty = self.ws / "no-skills"
-        empty.mkdir()
-        with mock.patch.object(skill_roots, "REPO_SKILLS", empty):
+        empty.mkdir(exist_ok=True)
+        return mock.patch.object(skill_roots, "REPO_SKILLS", empty)
+
+    def owner_skill(self, name, gate=None, write_script=True):
+        d = self.ws / "skills" / name
+        (d / "scripts").mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps({"name": name, "owner_question_gate": "scripts/gate.py"}))
+        if write_script:
+            (d / "scripts" / "gate.py").write_text(gate or "def refusal(question, context):\n    return ''\n")
+
+    def assert_held(self, rc, err, want):
+        self.assertEqual(rc, 4, err)
+        self.assertIn("QUESTION GATE UNAVAILABLE", err)
+        self.assertIn(want, err)
+        self.assertIn("Nothing was sent or recorded", err)
+        self.assertFalse((self.ws / "results").exists() or (self.ws / "state").exists())
+
+    def test_with_the_skill_absent_ask_owner_is_unchanged(self):
+        with self.without_shipped_skills():
             self.assertIsNone(skill_roots.declared(ask_owner.GATE, self.ws).script)
-            rc, err = self.ask()
+            self.assertEqual(self.ask(), ("proceeded", ""))
+            rc, err = ask_owner_main(self, ["Merge #123 despite the absent CLA check?"])
         self.assertEqual((rc, err), ("proceeded", ""))
 
-    def test_an_override_gate_is_used_and_a_broken_one_is_not_obeyed(self):
+    def test_an_override_gate_is_used(self):
         ok = self.ws / "allow.py"
         ok.write_text("def refusal(question, context):\n    return ''\n")
         self.assertEqual(self.ask("--question-gate", str(ok)), ("proceeded", ""))
         no = self.ws / "deny.py"
         no.write_text("def refusal(question, context):\n    return 'not today'\n")
         self.assertEqual(self.ask("--question-gate", str(no)), (3, "not today\n"))
-        broken = self.ws / "broken.py"
-        broken.write_text("raise ImportError('boom')\n")
-        rc, err = self.ask("--question-gate", str(broken))
-        self.assertEqual(rc, "proceeded")
-        self.assertIn("failed (ImportError: boom); asking without it", err)
 
-    def test_two_declarers_are_reported_and_neither_is_obeyed(self):
-        found = skill_roots.Declaration(None, "more than one skill declares owner_question_gate")
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.assertEqual(ask_owner.gate_refusal(QUESTION, None, found), "")
-        self.assertIn("no question gate used (more than one skill declares", err.getvalue())
+    def test_an_incomplete_install_holds_the_question(self):
+        with self.without_shipped_skills():
+            self.owner_skill("half", write_script=False)
+            rc, err = self.ask()
+        self.assert_held(rc, err, "half declares owner_question_gate but its script is missing")
+        rc, err = self.ask("--question-gate", str(self.ws / "gone.py"))
+        self.assert_held(rc, err, "gone.py is not a file")
+
+    def test_a_gate_that_fails_to_load_holds_the_question(self):
+        with self.without_shipped_skills():
+            self.owner_skill("broken", gate="raise ImportError('boom')\n")
+            rc, err = self.ask()
+        self.assert_held(rc, err, "failed (ImportError: boom)")
+        with self.without_shipped_skills():
+            shutil.rmtree(self.ws / "skills")
+            self.owner_skill("nofunc", gate="X = 1\n")
+            rc, err = self.ask()
+        self.assert_held(rc, err, "failed (AttributeError")
+
+    def test_a_gate_that_raises_holds_the_question(self):
+        with self.without_shipped_skills():
+            self.owner_skill("raises", gate="def refusal(question, context):\n    raise RuntimeError('down')\n")
+            rc, err = self.ask()
+        self.assert_held(rc, err, "failed (RuntimeError: down)")
+
+    def test_two_declarers_hold_the_question(self):
+        with self.without_shipped_skills():
+            self.owner_skill("one")
+            self.owner_skill("two")
+            rc, err = self.ask()
+        self.assert_held(rc, err, "more than one skill declares owner_question_gate")
+
+
+def ask_owner_main(case, argv):
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(ask_owner.reader, "_adapter", side_effect=Proceeded), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = ask_owner.main([*argv, "--workspace", str(case.ws)])
+        except Proceeded:
+            rc = "proceeded"
+    return rc, err.getvalue()
 
 
 if __name__ == "__main__":
