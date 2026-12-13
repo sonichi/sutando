@@ -791,14 +791,57 @@ class LastWorkerTeardown(Base):
         foreign = json.dumps({"handler": "/opt/other/handler.py"})
         self.remove(WID)
         self.handler_cfg().write_text(foreign)
-        self.remove(OTHER)
+        out, withdraw = self.remove(OTHER)
         self.assertEqual(self.handler_cfg().read_text(), foreign)
+        self.assertNotIn("task_event_handler", out)
+        withdraw.assert_called_once_with(self.ws)
+
+    def test_an_absent_handler_config_is_a_no_op(self):
+        self.remove(WID)
+        self.handler_cfg().unlink()
+        out, withdraw = self.remove(OTHER)
+        self.assertFalse(self.handler_cfg().exists())
+        self.assertNotIn("task_event_handler", out)
+        withdraw.assert_called_once_with(self.ws)
 
     def test_an_unreadable_handler_config_is_left_in_place(self):
         self.remove(WID)
+        handler_cfg = self.handler_cfg()
+        original = handler_cfg.read_bytes()
+        read_text = Path.read_text
+
+        def fail_handler_read(path, *args, **kwargs):
+            if path == handler_cfg:
+                raise PermissionError("handler read denied")
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", fail_handler_read):
+            out, withdraw = self.remove(OTHER)
+
+        self.assertEqual(handler_cfg.read_bytes(), original)
+        self.assertFalse(out["task_event_handler"]["removed"])
+        self.assertIn("cannot read task-event handler config", out["task_event_handler"]["why"])
+        self.assertIn("handler read denied", out["task_event_handler"]["why"])
+        withdraw.assert_called_once_with(self.ws)
+
+    def test_an_invalid_json_handler_config_is_left_in_place(self):
+        self.remove(WID)
         self.handler_cfg().write_text("{not json")
-        self.remove(OTHER)
+        out, withdraw = self.remove(OTHER)
         self.assertEqual(self.handler_cfg().read_text(), "{not json")
+        self.assertFalse(out["task_event_handler"]["removed"])
+        self.assertIn("malformed task-event handler config", out["task_event_handler"]["why"])
+        withdraw.assert_called_once_with(self.ws)
+
+    def test_a_handler_config_with_no_handler_string_is_left_in_place(self):
+        self.remove(WID)
+        malformed = json.dumps({"handler": []})
+        self.handler_cfg().write_text(malformed)
+        out, withdraw = self.remove(OTHER)
+        self.assertEqual(self.handler_cfg().read_text(), malformed)
+        self.assertFalse(out["task_event_handler"]["removed"])
+        self.assertIn("malformed task-event handler config", out["task_event_handler"]["why"])
+        withdraw.assert_called_once_with(self.ws)
 
     def test_a_worker_registered_after_the_last_removal_republishes_the_handler(self):
         self.remove(WID)

@@ -372,16 +372,26 @@ def publish_task_event_handler(workspace):
     return cfg
 
 
+class HandlerConfigError(Exception):
+    """The handler declaration could not be read or understood."""
+
+
 def unpublish_task_event_handler(workspace) -> bool:
-    """Withdraw this skill's handler declaration. A config naming any other handler, or one
-    that cannot be read, is left in place: it is not this skill's to remove."""
+    """Withdraw this skill's handler declaration, leaving absent or foreign configs alone."""
     handler = str(Path(__file__).resolve().parent / "pool_route_handler.py")
     cfg = task_event_handler_config_path(Path(workspace) / "state")
     try:
         declared = json.loads(cfg.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return False
-    if not isinstance(declared, dict) or declared.get("handler") != handler:
+    except OSError as e:
+        raise HandlerConfigError(f"cannot read task-event handler config: {e}") from e
+    except (ValueError, RecursionError) as e:
+        raise HandlerConfigError("malformed task-event handler config: expected UTF-8 JSON") from e
+    declared_handler = declared.get("handler") if isinstance(declared, dict) else None
+    if not isinstance(declared_handler, str) or not declared_handler:
+        raise HandlerConfigError("malformed task-event handler config: expected a non-empty handler string")
+    if declared_handler != handler:
         return False
     cfg.unlink(missing_ok=True)
     return True
@@ -640,7 +650,7 @@ def remove_worker(workspace, target: str) -> "tuple[str, dict, dict, Optional[st
         if not workers:
             try:
                 unpublish_task_event_handler(workspace)
-            except OSError as e:
+            except (HandlerConfigError, OSError) as e:
                 handler_error = f"{type(e).__name__}: {e}"
         return wid, row, roster, handler_error
 
