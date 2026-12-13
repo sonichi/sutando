@@ -267,8 +267,8 @@ class TestSkillRules(unittest.TestCase):
         self.assertIn("Never promise that a setting keeps memory to one room.", settings)
 
     def test_secrets_check_says_what_off_does(self):
-        """Off skips the Team scan (secrets, raw errors, local paths) and admits attachments the
-        send allowlist permits; the redirect refusal stays (remote_gateway_bridge allow_attach)."""
+        """Off skips the Team scan (secrets, raw errors, local paths); redirects and attachments
+        stay refused, attachments until the room's separate opt-in (remote_gateway_bridge allow_attach)."""
         settings = " ".join(section(self.text, "The settings").split())
         self.assertIn("before the bridge delivers a task's result file to anyone but your owner, Sutando scans it", settings)
         self.assertIn("What you post yourself with room Actions is not part of this scan", settings)
@@ -276,8 +276,8 @@ class TestSkillRules(unittest.TestCase):
                       "the change, skip that scan", settings)
         self.assertIn("Guests' answers are still scanned", settings)
         self.assertIn("only for messages that arrive after the change", settings)
-        self.assertIn("sending to another room is still refused, and an attached file is sent only from a folder "
-                      "Sutando allows sending from", settings)
+        self.assertIn("sending to another room or attaching a file outside the task is still refused (attaching "
+                      "needs a separate switch your owner turns on for that room on this Mac)", settings)
         self.assertIn("It changes nothing for your owner or Guests,", settings)
 
     def test_listed_people_are_joined_members(self):

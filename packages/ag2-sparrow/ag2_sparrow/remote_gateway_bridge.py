@@ -1791,6 +1791,19 @@ def _sweep_orphan_result_labels(now: float) -> None:
         _archive_result_labels(stem)
 
 
+def _room_allows_collaborator_attachments(room_id) -> bool:
+    """The owner's per-room attachment opt-in in this channel's access.json; unreadable is off."""
+    path = _ag2space_access_path()
+    if not path or not room_id:
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return team_result_guard.collaborator_attachments_allowed(data, room_id)
+
+
 def _guarded_result_body(tid: str, body: str):
     """Scan a non-owner result BEFORE any marker is interpreted.
 
@@ -1825,12 +1838,13 @@ def _guarded_result_body(tid: str, body: str):
             pass
     root = _team_task_media_root(tid, tier)
     attach_roots = (root,) if root else ()
-    # The owner's broker-attested filter-off switch is the room's attachment opt-in;
-    # is_path_sendable still authorizes each path at upload.
+    # Filter-off alone admits no attachment: the room also needs the owner's own opt-in.
+    allow_attach = (not scan_sensitive_data
+                    and _room_allows_collaborator_attachments(context.get("channel_id")))
     verdict = classify(
         body, tier, None, secret_filter=filter_chat_secrets,
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots,
-        allow_attach=not scan_sensitive_data)
+        allow_attach=allow_attach)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
     verdict = materialize(

@@ -176,6 +176,14 @@ def sensitive_data_filter_enabled(task_file, tier=None) -> bool:
     return filter_values != ["false"] or collaborator_values != ["true"]
 
 
+def collaborator_attachments_allowed(access_data, channel_id) -> bool:
+    """A channel's owner opt-in, in its access.json `groups` entry, for a collaborator's
+    [file:]/[attach:] markers. Default off; each path is still authorized at upload."""
+    groups = access_data.get("groups") if isinstance(access_data, dict) else None
+    cfg = groups.get(str(channel_id)) if isinstance(groups, dict) and channel_id else None
+    return isinstance(cfg, dict) and cfg.get("collaboratorAttachments") is True
+
+
 def trusted_attach_root(root) -> str | None:
     """Return a real, non-symlink task root or None."""
     try:
