@@ -2134,6 +2134,9 @@ _REFUSED_UNDER_BANNER = ("❯ TASK_FILE: task-1.txt\n  ⎿  You've hit your 5-ho
                          "✻ Worked for 0s\n" + _RULE + "❯ \n" + _RULE
                          + "  ⚠ Usage limit reached · limit resets 8:50pm\n"
                            "  Continuing automatically at 8:50pm · Esc to cancel\n" + _SEAT_FOOTER)
+# The same banner over a turn that ran: only the pool's answer says whether it holds anything.
+_BANNER_OVER_WORK = ("❯ TASK_FILE: task-1.txt\n● Logged the result.\n✻ Worked for 2m 27s · done 6:12 PM\n"
+                     + _REFUSED_UNDER_BANNER.split(_RULE, 1)[1])
 _LIMIT_MENU = ("  ⎿  You've hit your weekly limit · resets Sep 27 at 2am\n"
                "  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n"
                "    2. Switch to extra usage\n  Enter to confirm · Esc to cancel\n")
@@ -2261,7 +2264,9 @@ class TestMonitorLoopRecapturesAfterTheOwesQuery(unittest.TestCase):
             return captured, seen, replied, json.load(f)
 
     def test_a_banner_that_resolves_while_the_query_runs_is_never_acted_on(self):
-        idle = _REFUSED_UNDER_BANNER.split(_RULE, 1)[0] + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER
+        # The seat moved on: a turn ran after the refusal and the banner is gone.
+        idle = (_REFUSED_UNDER_BANNER.split(_RULE, 1)[0] + "❯ TASK_FILE: task-1.txt\n● Picked it up.\n"
+                "✻ Worked for 1m 2s\n" + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER)
 
         def resolves(frames):
             frames[:] = [idle]
@@ -2292,7 +2297,13 @@ class TestWorkerSeatOwesWorkThroughItsPool(unittest.TestCase):
         self.assertEqual(self._state(_owes_cmd("true")), (True, False, ("blocked-human", "usage-limit")))
 
     def test_a_seat_that_owes_nothing_still_outruns_the_banner(self):
-        self.assertEqual(self._state(_owes_cmd("false")), (False, True, ("idle-ready", None)))
+        self.assertEqual(self._state(_owes_cmd("false"), _BANNER_OVER_WORK), (False, True, ("idle-ready", None)))
+        self.assertEqual(self._state(_owes_cmd("true"), _BANNER_OVER_WORK),
+                         (True, False, ("blocked-human", "usage-limit")))
+
+    def test_a_refused_turn_at_the_footer_pages_whatever_the_pool_answers(self):
+        # The banner goes stale, but the refused turn is its own evidence (pane_gate's refusal grammar).
+        self.assertEqual(self._state(_owes_cmd("false")), (False, True, ("blocked-human", "turn-rejected")))
 
     def test_an_unreadable_answer_holds_like_owed(self):
         for name, cmd in (("unknown", _owes_cmd("unknown")), ("failed run", _owes_cmd("true", 1)),
