@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flaky_key import all_runs, key_matches, parse_cites, read_key, scenario_titles  # noqa: E402
+from flaky_key import CITE_HINT, all_runs, key_matches, parse_cites, read_key, scenario_titles  # noqa: E402
 
 _FLAKY = re.compile(r"(?<![\w./-])flak(?:y|ey|e|es|ed|iness)(?![\w-]|[./]\w)", re.I)
 # What names a test outside a cite line: a test file path, or a Python test function.
@@ -137,7 +137,7 @@ def refusal(question: str, context) -> str:
     return (f"ask-owner: a flaky test goes to its author, not to the owner, and "
             f"{'; '.join(problems)}. Run {FLAKY_FIX} for each flake; it files or finds the issue "
             "assigned to the author, prints the ask for their agent and the `flaky:` line to cite. "
-            "Ask the owner only with every flake cited that way. Nothing was sent.")
+            f"{CITE_HINT}. Ask the owner only with every flake cited that way. Nothing was sent.")
 
 
 def _unrecorded_runs(text: str, trackers: list) -> list:

@@ -61,6 +61,7 @@ test("other", () => {});
 """
 
 RUN = "https://github.com/o/r/actions/runs/123"
+BLAME_SHA = "a" * 40
 ROSTER = {
     "alice": {"gh": "alice-gh", "stand": "@alice-agent:example.com", "room": "!room:example.com",
               "allowlisted": True},
@@ -71,9 +72,10 @@ ROSTER = {
 class FakeGh:
     """Answers gh argv by route; records every write."""
 
-    def __init__(self, text=PY_FILE, ranges=None, search=(), assignable=True, issues=None, comments=()):
+    def __init__(self, text=PY_FILE, ranges=None, search=(), assignable=True, issues=None, comments=(), commit_message=""):
         self.text, self.ranges, self.search = text, ranges or [], list(search)
         self.issues, self.comments = issues or {}, list(comments)
+        self.commit_message = commit_message
         self.assignable, self.writes, self.calls = assignable, [], []
 
     def __call__(self, args):
@@ -88,8 +90,10 @@ class FakeGh:
         if args[:2] == ["api", "graphql"]:
             return json.dumps({"data": {"repository": {"object": {"blame": {"ranges": [
                 {"startingLine": a, "endingLine": b,
-                 "commit": {"oid": "x", "author": {"user": {"login": who} if who else None}}}
+                 "commit": {"oid": BLAME_SHA, "author": {"user": {"login": who} if who else None}}}
                 for a, b, who in self.ranges]}}}}})
+        if args[:2] == ["api", f"repos/o/r/commits/{BLAME_SHA}"]:
+            return json.dumps({"commit": {"message": self.commit_message}})
         if "search/issues" in joined:
             return json.dumps({"items": self.search})
         if args[1].endswith("/comments?per_page=100"):
@@ -347,6 +351,70 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(rc, 1)
         self.assertEqual(gh.calls, [])
 
+
+
+class SharedLogin(unittest.TestCase):
+    roster = {
+        "shared": {"gh": "shared", "human": "@owner:example.com",
+                   "identity_caveat": "Shared GitHub login"},
+        "reviewer": {"stand": "@reviewer:example.com", "human": "@owner:example.com",
+                     "room": "!room:example.com", "stand_label": "Echo Act Mini"},
+        "backup": {"stand": "@backup:example.com", "room": "!room:example.com"},
+        "other": {"stand": "@other:example.com", "room": "!other:example.com",
+                  "human": "@other-human:example.com"},
+    }
+
+    def invoke(self, message, default="", roster=None):
+        gh = FakeGh(ranges=[(1, 20, "shared")], commit_message=message)
+        with mock.patch.object(fta, "shared_default", return_value=default):
+            rc, out, err = run(BASE, gh, roster=roster if roster is not None else self.roster)
+        return rc, out, err, gh
+
+    def test_blame_commit_stand_beats_default(self):
+        rc, out, err, gh = self.invoke(
+            "Add test\n\nStand: Echo Act Mini\nSigned-off-by: Someone <a@example.com>", "backup")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("agent: @reviewer:example.com (roster key reviewer) via Stand trailer", out)
+        self.assertIn(f"repos/o/r/commits/{BLAME_SHA}", [a[1] for a in gh.calls])
+        self.assertIn("assignees[]=shared", gh.writes[0])
+        self.assertIn("with nothing after the scenario name", out)
+
+    def test_no_trailer_uses_the_default_but_does_not_claim_authorship(self):
+        rc, out, err, _ = self.invoke("Add test\n\nNo attribution attached.", "backup")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("via shared-login manifest default", out)
+        self.assertIn("default triage agent", out)
+        self.assertNotIn("you as its author", out)
+
+    def test_unmatched_or_unrelated_trailer_uses_the_default(self):
+        for label in ("not-in-roster", "@other:example.com"):
+            rc, out, err, _ = self.invoke(f"Add test\n\nStand: {label}", "backup")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("agent: @backup:example.com", out)
+
+    def test_no_valid_trailer_or_default_keeps_exit_4(self):
+        for message in ("Add test\n\nNo attribution attached.",
+                        "Stand: Echo Act Mini\n\nThis is body prose.",
+                        "Add test\n\nStand: Echo Act Mini\nStand: @reviewer:example.com"):
+            rc, out, err, gh = self.invoke(message)
+            self.assertEqual(rc, 4, out)
+            self.assertIn("agent: NONE", err)
+            self.assertIn("assignees[]=shared", gh.writes[0])
+            self.assertNotIn("ask:", out)
+
+    def test_explicit_refusal_does_not_fall_back(self):
+        roster = dict(self.roster, shared=dict(self.roster["shared"], allowlisted=False))
+        rc, out, err, gh = self.invoke("Add test\n\nStand: Echo Act Mini", "backup", roster)
+        self.assertEqual(rc, 4, err)
+        self.assertNotIn(f"repos/o/r/commits/{BLAME_SHA}", [a[1] for a in gh.calls])
+
+    def test_the_default_is_read_from_the_manifest(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "manifest.json").write_text('{"config":{"default_shared_login_agent":"backup"}}')
+            with mock.patch.object(fta, "__file__", str(root / "scripts" / "flaky-to-author.py")):
+                self.assertEqual(fta.shared_default(), "backup")
 
 class Wrappers(unittest.TestCase):
     """The real gh, duplicate-check and roster seams, with subprocess mocked."""
