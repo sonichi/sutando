@@ -197,6 +197,43 @@ class TestPublishBehaviour(Harness):
         self.assertEqual((notes / "processed" / followup.name).read_bytes(), b"New follow-up\n")
         self.assertEqual((notes / "processed" / decision.name).read_bytes(), b"Keep the previous decision\n")
 
+    def test_incomplete_capture_keeps_the_snapshot_and_pending_relay(self):
+        self.assert_isolated()
+        notes = self.ws / "relay"
+        notes.mkdir()
+        note = notes / "relay-followup.md"
+        note.write_bytes(b"New follow-up\n")
+        prior = f"{PRIOR}\n### {note.name}\nOlder follow-up\n".encode("utf-8")
+        self.state.write_bytes(prior)
+
+        bin_dir = self.repo.parent / "bin"
+        bin_dir.mkdir()
+        removed = self.repo.parent / "removed-marker"
+        tail = bin_dir / "tail"
+        tail.write_text('''#!/bin/sh
+case "$3" in
+    "$FIXTURE_SNAPSHOT".tmp.*)
+        command -p tail -n 1 "$3" > "$FIXTURE_REMOVED_MARKER" || exit 1
+        sed '$d' "$3" > "$3.partial" || exit 1
+        command -p mv "$3.partial" "$3" || exit 1
+        ;;
+esac
+command -p tail "$@"
+''', encoding="utf-8")
+        tail.chmod(0o755)
+        failed = self.run_handoff({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+                                   "FIXTURE_SNAPSHOT": str(self.state),
+                                   "FIXTURE_REMOVED_MARKER": str(removed)})
+        self.assertEqual(removed.read_text(encoding="utf-8"), MARKER + "\n")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("capture incomplete", failed.stderr)
+        self.assertNotIn("publish failed", failed.stderr)
+        self.assertNotIn("Session state saved", failed.stdout)
+        self.assertEqual(self.state.read_bytes(), prior)
+        self.assertEqual(note.read_bytes(), b"New follow-up\n")
+        self.assertFalse((notes / "processed").exists())
+        self.assertEqual(self.stages(), [])
+
     def test_interrupted_capture_leaves_the_previous_snapshot_intact(self):
         # Synchronise on the staging file: a bare wait(timeout) passes when the
         # script dies early for an unrelated reason, interrupting nothing.
