@@ -62,6 +62,7 @@ test("other", () => {});
 
 RUN = "https://github.com/o/r/actions/runs/123"
 BLAME_SHA = "a" * 40
+DECORATOR_SHA = "b" * 40
 ROSTER = {
     "alice": {"gh": "alice-gh", "stand": "@alice-agent:example.com", "room": "!room:example.com",
               "allowlisted": True},
@@ -90,10 +91,13 @@ class FakeGh:
         if args[:2] == ["api", "graphql"]:
             return json.dumps({"data": {"repository": {"object": {"blame": {"ranges": [
                 {"startingLine": a, "endingLine": b,
-                 "commit": {"oid": BLAME_SHA, "author": {"user": {"login": who} if who else None}}}
-                for a, b, who in self.ranges]}}}}})
+                 "commit": {"oid": oid[0] if oid else BLAME_SHA,
+                            "author": {"user": {"login": who} if who else None}}}
+                for a, b, who, *oid in self.ranges]}}}}})
         if args[:2] == ["api", f"repos/o/r/commits/{BLAME_SHA}"]:
             return json.dumps({"commit": {"message": self.commit_message}})
+        if args[:2] == ["api", f"repos/o/r/commits/{DECORATOR_SHA}"]:
+            return json.dumps({"commit": {"message": "Add decorator\n\nStand: @backup:example.com"}})
         if "search/issues" in joined:
             return json.dumps({"items": self.search})
         if args[1].endswith("/comments?per_page=100"):
@@ -379,6 +383,53 @@ class SharedLogin(unittest.TestCase):
         self.assertIn("assignees[]=shared", gh.writes[0])
         self.assertIn("with nothing after the scenario name", out)
 
+    # Sanitized structure of GitHub squash 3e2afaae: repeated Stand lines
+    # within squashed commit bodies, then GitHub's own attribution footer.
+    squash = (
+        "Change tests (#123)\n\n* Add the scenario\n\n"
+        "Stand: Reviewer (@reviewer:example.com)\nOther-Trailer: first\n\n"
+        "* Rename the fixture\n\n"
+        "Stand: REVIEWER (@REVIEWER:EXAMPLE.COM)\nOther-Trailer: second\n\n"
+        "---------\n\nCo-authored-by: Example <fixture@example.invalid>"
+    )
+
+    def test_github_squash_with_agreeing_stands_selects_the_agent(self):
+        rc, out, err, _ = self.invoke(self.squash, "backup")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("agent: @reviewer:example.com (roster key reviewer) via Stand trailer", out)
+
+    def test_conflicting_squashed_stands_keep_exit_4_without_default(self):
+        text = self.squash.replace("@REVIEWER:EXAMPLE.COM", "@other:example.com")
+        rc, out, err, _ = self.invoke(text)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("agent: NONE", err)
+        self.assertNotIn("ask:", out)
+
+    def test_ordinary_body_is_not_a_trailer(self):
+        text = self.squash.replace("---------\n\n", "")
+        rc, out, err, _ = self.invoke(text)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("agent: NONE", err)
+
+    def test_shared_blame_uses_definition_commit_not_decorator_commit(self):
+        gh = FakeGh(ranges=[(5, 5, "shared", DECORATOR_SHA), (6, 7, "shared", BLAME_SHA)],
+                    commit_message="Add test\n\nStand: Echo Act Mini")
+        argv = ["test_helper" if value == "test_slow_poll" else value for value in BASE]
+        rc, out, err = run(argv, gh, roster=self.roster)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("agent: @reviewer:example.com (roster key reviewer) via Stand trailer", out)
+        self.assertNotIn(f"repos/o/r/commits/{DECORATOR_SHA}", [a[1] for a in gh.calls])
+
+    def test_author_tie_prefers_the_declaration_over_a_decorator(self):
+        ranges = [(5, 5, "decorator"), (6, 6, "author")]
+        self.assertEqual(fta.name_author(ranges, 5, 6, declaration=6)[0], "author")
+
+    def test_bad_blame_oid_and_missing_commit_fall_back_without_guessing(self):
+        def gh(args):
+            raise fta.GhError("commit not readable")
+        self.assertEqual(fta.commit_stand(gh, "o/r", BLAME_SHA), "")
+        self.assertEqual(fta.commit_stand(lambda args: self.fail(args), "o/r", "not-an-oid"), "")
+
     def test_no_trailer_uses_the_default_but_does_not_claim_authorship(self):
         rc, out, err, _ = self.invoke("Add test\n\nNo attribution attached.", "backup")
         self.assertEqual(rc, 0, err)
@@ -415,6 +466,29 @@ class SharedLogin(unittest.TestCase):
             (root / "manifest.json").write_text('{"config":{"default_shared_login_agent":"backup"}}')
             with mock.patch.object(fta, "__file__", str(root / "scripts" / "flaky-to-author.py")):
                 self.assertEqual(fta.shared_default(), "backup")
+
+    def test_blame_commit_takes_a_unique_plurality_and_refuses_a_tie(self):
+        author = "shared"
+        ranges = [(1, 2, "other", "x"), (3, 10, author, "aaa"), (11, 20, author, "bbb")]
+        self.assertEqual(fta.blame_commit(ranges, author, 1, 20), "bbb")
+        self.assertEqual(fta.blame_commit(ranges, author, 1, 18), "")
+
+    def test_commit_stand_reads_nothing_from_a_message_that_is_not_a_trailer_block(self):
+        oid = "a" * 40
+        for message in (123, "Stand: Echo Act Mini"):
+            gh = lambda args, message=message: json.dumps({"commit": {"message": message}})  # noqa: E731
+            self.assertEqual(fta.commit_stand(gh, "o/r", oid), "")
+
+    def test_shared_default_is_blank_without_a_readable_manifest(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            fake = str(root / "scripts" / "flaky-to-author.py")
+            with mock.patch.object(fta, "__file__", fake):
+                self.assertEqual(fta.shared_default(), "")
+            (root / "manifest.json").write_text("not json")
+            with mock.patch.object(fta, "__file__", fake):
+                self.assertEqual(fta.shared_default(), "")
 
 class Wrappers(unittest.TestCase):
     """The real gh, duplicate-check and roster seams, with subprocess mocked."""
