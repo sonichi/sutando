@@ -64,7 +64,7 @@ caps this file and refuses date stamps in it).
 2. **Questions.** A question reaches the owner once, when asked (`scripts/ask-owner.py`). Flagless,
    `src/check-pending-questions.py` files the outbox, sends a stored card's one-time pointer, no
    reminders; `--notify` reminds only on his ask; `src/pending_questions_reader.py list` only on his
-   ask or when blocked on an answer. Then `skills/commitments/scripts/commitments.py due`.
+   ask or when blocked on an answer. Then `python3 skills/commitments/scripts/commitments.py due`.
 3. **Health.** `python3 src/health-check.py`; fix with `--fix` what it can. A warn is a pointer into the
    record: before investigating, `grep -in "<entity from the warn TEXT>" "$H/current-track.md"` and `pending_questions_reader.py list --json | grep -i "<entity>"`
    with `H="$WORKSPACE/hosts/$(bash scripts/sutando-config.sh host-label)"`; a zero means try another
