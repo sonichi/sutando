@@ -370,6 +370,40 @@ def is_port_in_use(port: int) -> bool:
 
 # ---------- Screen capture ----------
 
+_SCREEN_PREFLIGHT = "unset"
+
+
+def screen_capture_permitted() -> bool | None:
+    """True/False from CGPreflightScreenCaptureAccess, or None when unknowable.
+
+    Preflight only: never CGRequestScreenCaptureAccess and never a real capture,
+    both of which make macOS show the Screen Recording prompt.
+    """
+    global _SCREEN_PREFLIGHT
+    if _SCREEN_PREFLIGHT == "unset":
+        try:
+            import ctypes
+            import ctypes.util
+            _cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
+            _fn = _cg.CGPreflightScreenCaptureAccess
+            _fn.restype = ctypes.c_bool
+            _fn.argtypes = []
+            _SCREEN_PREFLIGHT = _fn
+        except Exception:
+            _SCREEN_PREFLIGHT = None
+    if _SCREEN_PREFLIGHT is None:
+        return None
+    try:
+        return bool(_SCREEN_PREFLIGHT())
+    except Exception:
+        return None
+
+
+def screen_capture_permission() -> str:
+    """'granted', 'denied' or 'unknown': screen_capture_permitted() as a word."""
+    return {True: "granted", False: "denied"}.get(screen_capture_permitted(), "unknown")
+
+
 def capture_screen(out_path: str, fmt: str = "png") -> bool:
     """Capture the entire primary display to `out_path`. Returns True on success.
 
@@ -482,3 +516,12 @@ def open_with_default(target: str) -> None:
         subprocess.run(["xdg-open", target], timeout=5.0, capture_output=True, check=False)
     except Exception:
         pass
+
+
+if __name__ == "__main__":
+    # Shell callers ask without prompting: prints granted|denied|unknown, exit 0.
+    if sys.argv[1:] == ["screen-recording-permission"]:
+        print(screen_capture_permission())
+        sys.exit(0)
+    print("usage: sutando_platform.py screen-recording-permission", file=sys.stderr)
+    sys.exit(2)

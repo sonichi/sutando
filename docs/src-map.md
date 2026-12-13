@@ -172,6 +172,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`lane_dedupe.py`** — Cross-lane duplicate guard: one room message becomes one task per agent, answered by its owner lane when known.
 - **`launch_hooks.py`** — Launch hooks: the scripts installed skills declare with the manifest field `on_launch`, each started once per core launch, detached, so no launch waits on or fails because of one.
 - **`limit_auto_switch.py`** — On a usage limit, switch the session to the next model that has quota, once, when the owner has turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scripts/switch-model.sh).
+- **`limit_wording.py`** — The words a CLI uses to name a usage limit ("session", "weekly", "5-hour"), as regex text shared by every reader of a refused turn or a limit banner.
 - **`live-agent-runtime.ts`** — LiveAgentRuntime — step 5a-2 of the interaction-planes refactor.
 - **`local_api_gate.py`** — The one gate for the loopback HTTP services' privileged routes.
 - **`local_record.py`** — Local JSON records: one object per file under a directory, each written whole in one rename and read back only when its file name is a safe single path segment that the record itself names.
@@ -362,6 +363,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`voice-key.ts`** — Shared Gemini API-key resolution for voice surfaces (voice-agent, phone-conversation, and any plugin voice surface).
 - **`voice-lock.ts`** — voice-lock.ts — TS caller of the guarded PID-lock helper (`scripts/voice-lock.py`), used by voice-agent's `acquirePidLock` (impl plan WS1 Step 4, amendments R1/R3/R4).
 - **`voice-mode-resolver.ts`** — Unified base-mode resolver for the voice agent (issue #1410, supersedes partial fixes #1412 + #1413).
+- **`voice-offline-notice.ts`** — Which voice-offline categories the owner has already been told about, kept in the workspace so the notice is owed once per outage, not once per voice-agent process (#6368).
 - **`voice-recovery-config.ts`** — Env settings for bodhi's upstream recovery: whether active-silence recovery is armed and after how many health ticks, and when a stuck dial is replaced.
 - **`voice-session-end.ts`** — When the user hangs up, the core gets a task about that call: when it ran, how it ended, and what was said.
 - **`voice-task-status-writer.ts`** — Writes the relay agent's task table out for the status page, the way bodhi's history stores write the conversation: the table lives in memory and calls back after each change; this writes asynchronously, one write at a time, coalescing changes that arrive while a write is in flight (the last state wins).

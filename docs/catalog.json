@@ -21,7 +21,7 @@
    ],
    "status": "active",
    "canonical_for": "per-channel tier rules: TOFU onboarding, allowFrom/tierMap, Discord contextNotFrom gate, AG2 Space collaborator opt-in, AG2 Space owner-mention tasks, ambient taskify provenance",
-   "last_verified": "2026-10-21"
+   "last_verified": "2026-12-12"
   },
   "docs/adr/0001-pointer-teacher-brain.md": {
    "title": "Pointer Teacher brain: accessibility-first, Gemini-vision fallback",
@@ -76,7 +76,7 @@
    ],
    "status": "canonical",
    "canonical_for": "built-in capability catalog",
-   "last_verified": "2026-11-30"
+   "last_verified": "2026-12-09"
   },
   "docs/census/d1-identity-census.md": {
    "title": "D1 identity/state census — Discord / AG2 Space / Slack",
@@ -277,7 +277,7 @@
    ],
    "status": "canonical",
    "canonical_for": "remote gateway wire protocol",
-   "last_verified": "2026-12-05"
+   "last_verified": "2026-12-12"
   },
   "docs/runtime-dependencies.md": {
    "title": "External runtime dependencies",
@@ -359,8 +359,8 @@
     "agents"
    ],
    "status": "active",
-   "canonical_for": "subagent delegation triggers beyond the explicit at-background rule, the do-not-delegate list, and per-spawn model selection",
-   "last_verified": "2026-11-06"
+   "canonical_for": "subagent delegation triggers, marker ownership and compatibility, the do-not-delegate list, and per-spawn model selection",
+   "last_verified": "2026-12-09"
   },
   "docs/testing-coverage.md": {
    "title": "Unit-test coverage gate",
@@ -504,7 +504,7 @@
    ],
    "status": "canonical",
    "canonical_for": "why each proactive-loop step exists: the measurement, the incident and the reasoning the skill file no longer carries",
-   "last_verified": "2026-11-17"
+   "last_verified": "2026-12-08"
   },
   "docs/recovery-issue-metrics.md": {
    "title": "Recovery issue metrics",
@@ -607,7 +607,7 @@
    ],
    "status": "canonical",
    "canonical_for": "DotSpace resolution: which homeservers are AG2-operated, the well-known block and the core.dotspace config",
-   "last_verified": "2026-10-28"
+   "last_verified": "2026-12-09"
   },
   "docs/task-wedge-detection.md": {
    "title": "Task wedge detection and coverage",
@@ -639,6 +639,17 @@
    "status": "canonical",
    "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
    "last_verified": "2026-12-07"
+  },
+  "docs/mcp-turn-grants.md": {
+   "title": "Sparrow MCP turn grants",
+   "audience": [
+    "contributors",
+    "operators",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "Sparrow MCP per-turn grant loading, expiry validation, byte bounds and recovery after refused state",
+   "last_verified": "2026-12-09"
   }
  }
 }

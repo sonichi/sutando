@@ -1,0 +1,12 @@
+{
+  "name": "room-watch",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "playbook": true,
+  "description": "Playbook for a room message that addresses neither the agent nor its owner, which reaches an agent its owner appointed to watch the room (room.watch.set). Stays silent by default, replies only when it adds something concrete within the sender's tier, batches replies, never chains with other agents, and takes what needs the owner to their DM. The sender's access tier stays the authorization boundary.",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

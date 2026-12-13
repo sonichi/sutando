@@ -472,7 +472,8 @@ class TestPerServer(unittest.TestCase):
         self.assertEqual(ds.cloud_origin_for("@a:ag2.space", fetch=ds.NO_FETCH), "https://sutando.s.space")
         self.assertEqual(ds.cloud_origin_for("@a:s.space", fetch=ds.NO_FETCH), "")
         self.assertEqual(ds.trusted_cloud_hosts(),
-                         frozenset({"sutando.s.space", "sutando.ag2.space", "dev-sutando.ag2.space", ds.LEGACY_CLOUD_HOST}))
+                         frozenset({"sutando.s.space", "sutando.ag2.space", "dev-sutando.ag2.space", "dev-sutando.s.space",
+                                    ds.LEGACY_CLOUD_HOST}))
         import ag2space_links as links
         self.assertEqual(links.room_link("!r:ag2.space"), "https://matrix.to/#/!r:ag2.space?via=ag2.space")
         self.assertEqual(links.room_link("!r:s.space", "$e"), "https://matrix.to/#/!r:s.space/$e?via=s.space")
@@ -496,6 +497,11 @@ class TestPerServer(unittest.TestCase):
         self.assertEqual(ds.default_cloud_origin({"REMOTE_TASK_TOKEN": "https://chat.s.space|x"}),
                          "https://sutando.s.space")
         self.assertEqual(ds.default_cloud_origin({"AGENT_MXID": "@a:dev.ag2.space"}), "https://dev-sutando.ag2.space")
+        # dev.s.space has its own Cloud, which the desktop keys a dev sign-in's session by.
+        self.assertEqual(ds.default_cloud_origin({"AGENT_MXID": "@a:dev.s.space"}), "https://dev-sutando.s.space")
+        self.assertEqual(ds.default_cloud_origin({}, primary_server="dev.s.space"), "https://dev-sutando.s.space")
+        self.assertEqual(ds.default_cloud_origin({}, primary_server="dev-chat.s.space"), "https://dev-sutando.s.space")
+        self.assertEqual(ds.default_cloud_origin({}, primary_server="s.space"), "https://sutando.s.space")
         # An unknown install falls back to the legacy instance, never to "".
         self.assertEqual(ds.default_cloud_origin({}), "https://sutando.s.space")
         self.assertEqual(ds.default_link_via({}), "ag2.space")
@@ -521,7 +527,8 @@ class TestAg2SpaceInstallUnchanged(unittest.TestCase):
             self.assertEqual(ds.current_server(), "ag2.space")
             self.assertEqual(ds.default_cloud_origin(), "https://sutando.s.space")
             self.assertEqual(ds.trusted_cloud_hosts(),
-                             frozenset({"sutando.ag2.ai", "sutando.ag2.space", "sutando.s.space", "dev-sutando.ag2.space"}))
+                             frozenset({"sutando.ag2.ai", "sutando.ag2.space", "sutando.s.space", "dev-sutando.ag2.space",
+                                        "dev-sutando.s.space"}))
             import ag2space_links as links
             self.assertEqual(links.DEFAULT_VIA, "ag2.space")
             self.assertEqual(links.room_link("!r:ag2.space"), "https://matrix.to/#/!r:ag2.space?via=ag2.space")
@@ -635,7 +642,8 @@ class TestAg2SpaceInstallUnchanged(unittest.TestCase):
         v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
         with mock.patch.object(rgb, "_resolve_bounded", return_value=[v6, v4]), \
                 mock.patch.object(rgb, "_PREFER_V4", True):
-            self.assertEqual(rgb._getaddrinfo_prefer_v4("chat.ag2.space", 443), [v4])
+            # IPv4 first, IPv6 kept behind it: an IPv6-only network still connects (#6978).
+            self.assertEqual(rgb._getaddrinfo_prefer_v4("chat.ag2.space", 443), [v4, v6])
             self.assertEqual(rgb._getaddrinfo_prefer_v4("api.anthropic.com", 443), [v6, v4])
 
 

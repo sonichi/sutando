@@ -67,8 +67,22 @@ for d in DRAINS:
           f"{d} has exactly ONE call site (found {len(sites)}: {sites})")
     if sites:
         caller, line = sites[0]
-        check(caller == "_outbound_worker",
-              f"{d}'s only caller is _outbound_worker (found {caller}:{line})")
+        check(caller == "_outbound_cycle",
+              f"{d}'s only caller is _outbound_cycle (found {caller}:{line})")
+
+# The cycle runs from the worker's loop, or once from a one-pass bridge (a thread target there).
+cycle_refs = []
+
+
+class CycleWalker(Walker):
+    def visit_Name(self, node):
+        if node.id == "_outbound_cycle" and isinstance(node.ctx, ast.Load):
+            cycle_refs.append(self.scope[-1] if self.scope else "<module>")
+
+
+CycleWalker().visit(tree)
+check(sorted(cycle_refs) == ["_outbound_once", "_outbound_worker"],
+      f"_outbound_cycle is used only by _outbound_worker and _outbound_once (found {cycle_refs})")
 
 # The worker itself must be started from main() and nowhere else — the
 # lifecycle has one owner, so a second scheduler cannot appear silently.

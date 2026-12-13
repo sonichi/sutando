@@ -1,0 +1,12 @@
+{
+  "name": "flaky-to-author",
+  "version": "1.0.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "A flaky test goes to its author, not to the owner: name the author by blame, find or file the flaky issue assigned to them, print their agent and the ask; and refuse an owner question about a flake that has not gone that way.",
+  "owner_question_gate": "scripts/flaky_gate.py",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

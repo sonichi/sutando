@@ -15,7 +15,9 @@ import io
 import json
 import os
 import re
+import select
 import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -520,6 +522,154 @@ class ShimTurnGrantTest(World, unittest.TestCase):
             for data in ("[]", '"x"', "7", "null"):
                 Path(path).write_text(data)
                 self.assertFalse(shim.Grant(path, "launch-a").allows("room.list"), data)
+
+    def test_a_grant_requires_a_finite_non_boolean_expiry(self):
+        path = Path(self.tmp.name, "grant.json")
+        for expires in (float("inf"), float("-inf"), float("nan"), True, False, None,
+                        "200", [], {}, 10 ** 400):
+            with self.subTest(expires=str(expires)[:30]):
+                path.write_text(json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": expires}))
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=0))
+
+    def test_a_finite_production_grant_keeps_its_launch_tool_and_expiry_rules(self):
+        state = self.tmp.name
+        path = Path(state, mcp_stdio.GRANT_NAME)
+        for ttl in (60, 1.5, 10 ** 12):
+            with self.subTest(ttl=ttl):
+                mcp_stdio.write_grant(state, "launch-a", "owner", {"room.list"}, ttl, now=lambda: 100)
+                self.assertTrue(shim.Grant(path, "launch-a").allows("room.list", now=100))
+                self.assertFalse(shim.Grant(path, "launch-b").allows("room.list", now=100))
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.inspect", now=100))
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100 + ttl))
+
+    def test_grants_are_bounded_by_utf8_bytes_and_invalid_json_denies(self):
+        path = Path(self.tmp.name, "grant.json")
+        grant = json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": 200}).encode()
+        for size in (65535, 65536, 65537):
+            with self.subTest(bytes=size):
+                path.write_bytes(grant + b" " * (size - len(grant)))
+                self.assertEqual(shim.Grant(path, "launch-a").allows("room.list", now=100), size <= 65536)
+        multibyte = json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": 200,
+                               "padding": "\u00e9" * 33000}, ensure_ascii=False).encode()
+        self.assertLess(len(multibyte.decode()), 65536)
+        for raw in (multibyte, b"\xff", b"[" * 10000 + b"]" * 10000, b"{not json"):
+            with self.subTest(prefix=raw[:20]):
+                path.write_bytes(raw)
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100))
+
+    def test_a_grant_read_stops_at_the_byte_budget_even_for_a_large_file(self):
+        path = Path(self.tmp.name, "grant.json")
+        path.write_bytes(b" " * 200000)
+        fdopen, reads = os.fdopen, []
+        test = self
+
+        class ReadBudget:
+            def __init__(self, fd, *args, **kwargs):
+                self.file = fdopen(fd, *args, **kwargs)
+
+            def __enter__(self):
+                self.file.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.file.__exit__(*args)
+
+            def fileno(self):
+                return self.file.fileno()
+
+            def read(self, count=-1):
+                test.assertGreater(count, 0, "never issue an unbounded read")
+                test.assertLessEqual(count, 65537, "the budget plus one byte to detect overflow")
+                reads.append(count)
+                return self.file.read(count)
+
+        with mock.patch.object(shim.os, "fdopen", ReadBudget):
+            self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100))
+        self.assertTrue(reads, "the production reader was exercised")
+
+    def test_nonregular_paths_and_failed_file_inspection_deny(self):
+        path = Path(self.tmp.name, "grant.json")
+        path.mkdir()
+        self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100))
+        path.rmdir()
+        mcp_stdio.write_grant(self.tmp.name, "launch-a", "owner", {"room.list"}, 60)
+        actual = Path(self.tmp.name, mcp_stdio.GRANT_NAME)
+        with mock.patch.object(shim.os, "fstat", side_effect=OSError("cannot inspect")):
+            self.assertFalse(shim.Grant(actual, "launch-a").allows("room.list"))
+        if hasattr(os, "O_NOFOLLOW"):
+            path.symlink_to(actual)
+            self.assertFalse(shim.Grant(path, "launch-a").allows("room.list"), "symlinks remain refused")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires a FIFO")
+    def test_a_fifo_grant_without_a_writer_is_refused_promptly(self):
+        path = Path(self.tmp.name, "grant.json")
+        os.mkfifo(path)
+        script = "from ag2_sparrow.mcp_name_shim import Grant; import sys; print(Grant(sys.argv[1], 'launch-a').allows('room.list'))"
+        done = subprocess.run([sys.executable, "-c", script, str(path)], cwd=str(PKG_ROOT),
+                              capture_output=True, text=True, timeout=2)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "False"), done.stderr)
+        writer = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer, json.dumps({"launch": "launch-a", "tools": ["room.list"],
+                                        "expires": time.time() + 60}).encode())
+            done = subprocess.run([sys.executable, "-c", script, str(path)], cwd=str(PKG_ROOT),
+                                  capture_output=True, text=True, timeout=2)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, "False"), "a valid body does not make a FIFO a grant")
+            self.assertFalse(shim.Grant(path, "launch-a").allows("room.list"))
+        finally:
+            os.close(writer)
+
+    @unittest.skipUnless(os.name == "posix", "requires pipe readiness selection")
+    def test_bad_grants_never_reach_the_child_and_each_recovers_on_the_same_connection(self):
+        from test_mcp_name_shim import Session
+        state = self.tmp.name
+        path = Path(state, mcp_stdio.GRANT_NAME)
+        env = dict(mcp_stdio.grant_env(state, "launch-a"), **{shim.TOOLS_ENV: "room.list"})
+        sess = Session(names=["room.list"], grant=env)
+
+        def cleanup():
+            if sess.p.poll() is None:
+                sess.p.stdin.close()
+                try:
+                    sess.p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    sess.p.kill()
+                    sess.p.wait(timeout=2)
+            sess.p.stdout.close()
+            sess.dir.cleanup()
+
+        self.addCleanup(cleanup)
+
+        def ask(n):
+            sess.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                                          "params": {"name": "room.list"}}) + "\n")
+            sess.p.stdin.flush()
+            self.assertTrue(select.select([sess.p.stdout], [], [], 2)[0], "the shim must answer promptly")
+            return json.loads(sess.p.stdout.readline())
+
+        cases = {"infinite expiry": json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": float("inf")}).encode(),
+                 "oversized": b" " * 65537, "non-UTF-8": b"\xff",
+                 "deep JSON": b"[" * 10000 + b"]" * 10000, "directory": None, "FIFO": None}
+        for n, (why, raw) in enumerate(cases.items()):
+            with self.subTest(state=why):
+                if path.exists():
+                    path.unlink()
+                if why == "directory":
+                    path.mkdir()
+                elif why == "FIFO":
+                    os.mkfifo(path)
+                else:
+                    path.write_bytes(raw)
+                self.assertEqual(ask(2 * n)["error"]["code"], shim.NOT_GRANTED)
+                self.assertEqual(len(sess.received()), n, "refused calls never reach the child")
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+                mcp_stdio.write_grant(state, "launch-a", "owner", {"room.list"}, 60)
+                self.assertEqual(ask(2 * n + 1)["result"]["content"][0]["text"], "room.list")
+        self.assertEqual(sess.close(), 0)
+        self.assertEqual(sess.got, [("tools/call", "room.list")] * len(cases))
 
     def test_grant_env_set_but_empty_allows_nothing_and_unset_keeps_the_per_launch_grant(self):
         self.assertFalse(shim.grant_of({shim.GRANT_ENV: ""}).allows("room.list"))

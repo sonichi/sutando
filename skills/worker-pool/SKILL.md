@@ -52,6 +52,7 @@ worker, or a worker that still owes work).
 
 ```bash
 python3 skills/worker-pool/scripts/pool_manage.py list [--json]
+python3 skills/worker-pool/scripts/pool_manage.py owes   <worker>   # true, false or unknown
 python3 skills/worker-pool/scripts/pool_manage.py stop   <worker id or label> [--force]
 python3 skills/worker-pool/scripts/pool_manage.py retire <worker> [--unbind] [--hand-off]
 python3 skills/worker-pool/scripts/pool_manage.py enable <worker> [--no-start]
@@ -62,6 +63,10 @@ python3 skills/worker-pool/scripts/pool_manage.py bind   <room id> <worker id or
 python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
 ```
 
+- `owes` prints whether the worker owes a reply (`pool_supervise.work_outstanding`).
+  Each seat's input watcher runs it as `--owes-work-cmd`, so a limit banner on a
+  seat that owes work holds it as a usage limit (auto-switch, limit hold) instead
+  of reading as idle; `unknown` holds like owed.
 - `stop` writes the worker's pause (`pool_supervise.set_paused`) under the remedy
   lock, then kills its `-watcher` supervisor, `-input` watcher and seat sessions
   on the socket it last ran on, and closes its open run as `killed`. A paused

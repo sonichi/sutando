@@ -502,7 +502,7 @@ def _hold(task_file: Path, workspace: Path, held: list) -> Optional[str]:
     return ""
 
 
-def _release(task_file: Path, workspace: Path, token: float) -> None:
+def _release(task_file: Path, workspace: Path, token: str) -> None:
     try:
         import task_delegation
         task_delegation.release(workspace, Path(task_file).stem, token)
