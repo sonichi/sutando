@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_ephemeral_port_pressure: warn on the symptom (stuck sockets over half the ephemeral range), not on uptime."""
+"""check_ephemeral_port_pressure: count LOCAL ephemeral-port sockets, warn only when sustained."""
 
 from _helpers.hermetic_env import isolate_os_environ
 
@@ -16,6 +16,8 @@ DAY = 86400
 NOW = 2_000_000_000.0
 FIRST, LAST = 49152, 65535  # 16384 ports inclusive; half = 8192
 RANGE = {"net.inet.ip.portrange.first": FIRST, "net.inet.ip.portrange.last": LAST}
+HEADER = ("Active Internet connections (including servers)\n"
+          "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n")
 
 
 def _load():
@@ -25,64 +27,129 @@ def _load():
     return mod
 
 
+def line(local, state="ESTABLISHED", foreign="1.2.3.4.443", proto="tcp4"):
+    return f"{proto}       0      0  {local:<22} {foreign:<22} {state}\n"
+
+
+def ephemeral(n, state="ESTABLISHED"):
+    return HEADER + "".join(line(f"10.0.0.1.{FIRST + i}", state) for i in range(n))
+
+
+def fixed_port(n):
+    return HEADER + "".join(line("10.0.0.1.443", foreign=f"9.9.{i // 250}.{i % 250}.5000") for i in range(n))
+
+
 class TestPortPressure(unittest.TestCase):
     def setUp(self):
         self.hc = _load()
 
-    def _run(self, counts, platform="darwin", up_days=59):
-        reads = list(counts)
+    def _run(self, outputs, platform="darwin", up_days=59):
+        outs = list(outputs)
         sleeps = []
-
-        def sysctl(key):
-            return RANGE[key] if key in RANGE else reads.pop(0)
-
-        r = self.hc.check_ephemeral_port_pressure(platform=platform, sysctl=sysctl, sleep=sleeps.append,
-                                              boottime=lambda: NOW - up_days * DAY, now=NOW)
+        r = self.hc.check_ephemeral_port_pressure(
+            platform=platform, sysctl=RANGE.get, netstat=lambda: outs.pop(0), sleep=sleeps.append,
+            boottime=lambda: NOW - up_days * DAY, now=NOW)
         return r, sleeps
 
+    def test_many_connections_to_one_fixed_server_port_do_not_warn(self):
+        r, sleeps = self._run([fixed_port(40000)])
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual(sleeps, [])
+
+    def test_many_sockets_sharing_few_local_ports_do_not_warn(self):
+        shared = HEADER + "".join(line(f"10.0.0.1.{FIRST + i % 5}", "TIME_WAIT", f"8.8.{i // 250}.{i % 250}.443")
+                                  for i in range(30000))
+        r, sleeps = self._run([shared])
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual(self.hc.ephemeral_socket_counts(shared, FIRST, LAST), (5, 30000))
+        self.assertEqual(sleeps, [])
+
+    def test_high_time_wait_over_few_ports_reports_context_but_never_triggers(self):
+        few = HEADER + "".join(line(f"10.0.0.1.{FIRST + i % 3}", "TIME_WAIT") for i in range(20000))
+        self.assertEqual(self._run([few])[0]["status"], "ok")
+        flat = ephemeral(9000, "ESTABLISHED")
+        r, _ = self._run([flat, flat])
+        self.assertEqual(r["status"], "warn")
+        self.assertIn("0 sockets in TIME_WAIT", r["detail"])
+
     def test_long_uptime_with_healthy_count_does_not_warn(self):
-        r, _ = self._run([500], up_days=59)
+        r, _ = self._run([ephemeral(500)], up_days=59)
         self.assertEqual(r["status"], "ok", r)
 
-    def test_high_count_that_drains_gives_no_warning(self):
-        r, _ = self._run([31000, 20000])
+    def test_high_ephemeral_count_that_drains_gives_no_warning(self):
+        r, _ = self._run([ephemeral(10000), ephemeral(6000)])
         self.assertEqual(r["status"], "ok", r)
 
-    def test_high_count_that_stays_flat_warns(self):
-        r, _ = self._run([31000, 31000], up_days=59)
+    def test_high_ephemeral_count_that_stays_flat_warns(self):
+        r, _ = self._run([ephemeral(10000, "TIME_WAIT")] * 2, up_days=59)
         self.assertEqual(r["status"], "warn", r)
-        for word in ("sustained ephemeral-port pressure", "TIME_WAIT", "leaking", "EADDRNOTAVAIL", "reboot", "59 days"):
+        for word in ("estimated sustained local ephemeral-port pressure", "10000 distinct local ports in use",
+                     "of 16384 (61%)", "10000 sockets in TIME_WAIT",
+                     "leaking", "EADDRNOTAVAIL", "reboot", "59 days", "some macOS builds"):
             self.assertIn(word, r["detail"])
-        self.assertIn("some macOS builds", r["detail"])
 
     def test_exactly_at_threshold_is_ok_and_range_is_inclusive(self):
-        self.assertEqual(self._run([8192])[0]["status"], "ok")
-        self.assertEqual(self._run([8193, 8193])[0]["status"], "warn")
+        self.assertEqual(self._run([ephemeral(8192)])[0]["status"], "ok")
+        self.assertEqual(self._run([ephemeral(8193)] * 2)[0]["status"], "warn")
+        self.assertEqual(self.hc.ephemeral_socket_counts(
+            HEADER + line(f"10.0.0.1.{FIRST}") + line(f"10.0.0.1.{LAST}") + line(f"10.0.0.1.{FIRST - 1}"),
+            FIRST, LAST), (2, 0))
+
+
+    def test_sleep_only_when_over_threshold(self):
+        self.assertEqual(self._run([ephemeral(100)])[1], [])
+        self.assertEqual(self._run([ephemeral(9000)] * 2)[1], [self.hc.PORT_RECHECK_S])
+
+    def test_real_sleep_not_called_on_a_healthy_host(self):
+        with mock.patch.object(self.hc.time, "sleep") as sl:
+            self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=RANGE.get,
+                                                  netstat=lambda: ephemeral(5))
+        sl.assert_not_called()
+
+    def test_parses_ipv6_wildcard_and_header_lines(self):
+        text = (HEADER
+                + line("::1.50123", proto="tcp6")
+                + line("fe80::1%lo0.50124", proto="tcp6")
+                + line("2601:600:8582:4a.52887", proto="tcp6", state="TIME_WAIT")
+                + line("*.443", state="LISTEN", foreign="*.*")
+                + line("*.*", state="CLOSED", foreign="*.*")
+                + "garbage line\n")
+        self.assertEqual(self.hc.ephemeral_socket_counts(text, FIRST, LAST), (3, 1))
+
+    def test_no_parsable_data_lines_is_none(self):
+        self.assertIsNone(self.hc.ephemeral_socket_counts(HEADER, FIRST, LAST))
+        self.assertIsNone(self.hc.ephemeral_socket_counts("tcp4 x y z", FIRST, LAST))
 
     def test_non_darwin_skipped(self):
         r, _ = self._run([], platform="linux")
         self.assertEqual((r["status"], r["detail"]), ("ok", "not macOS — skipped"))
 
-    def test_failed_sysctl_is_warn_did_not_run(self):
-        r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=lambda k: None)
-        self.assertEqual(r["status"], "warn")
-        self.assertIn("did not run", r["detail"])
+    def test_failed_sysctl_or_netstat_is_warn_did_not_run(self):
+        for kw in ({"sysctl": lambda k: None, "netstat": lambda: ephemeral(5)},
+                   {"sysctl": RANGE.get, "netstat": lambda: None},
+                   {"sysctl": RANGE.get, "netstat": lambda: HEADER}):
+            r = self.hc.check_ephemeral_port_pressure(platform="darwin", **kw)
+            self.assertEqual(r["status"], "warn", kw)
+            self.assertIn("did not run", r["detail"])
 
     def test_failed_second_read_is_warn_did_not_run(self):
-        seq = iter([31000, None])
-        r = self.hc.check_ephemeral_port_pressure(
-            platform="darwin", sleep=lambda s: None,
-            sysctl=lambda k: RANGE[k] if k in RANGE else next(seq))
+        outs = iter([ephemeral(9000), None])
+        r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=RANGE.get,
+                                                  netstat=lambda: next(outs), sleep=lambda s: None)
         self.assertEqual(r["status"], "warn")
         self.assertIn("did not run", r["detail"])
 
-    def test_sysctl_int_parses_and_rejects(self):
+    def test_readers_parse_and_fail_closed(self):
         with mock.patch.object(self.hc.subprocess, "run", return_value=mock.Mock(stdout="123\n")):
             self.assertEqual(self.hc._sysctl_int("x"), 123)
         with mock.patch.object(self.hc.subprocess, "run", return_value=mock.Mock(stdout="junk")):
             self.assertIsNone(self.hc._sysctl_int("x"))
+        with mock.patch.object(self.hc.subprocess, "run", return_value=mock.Mock(stdout="t", returncode=0)):
+            self.assertEqual(self.hc._netstat_tcp(), "t")
+        with mock.patch.object(self.hc.subprocess, "run", return_value=mock.Mock(stdout="t", returncode=1)):
+            self.assertIsNone(self.hc._netstat_tcp())
         with mock.patch.object(self.hc.subprocess, "run", side_effect=FileNotFoundError):
-            self.assertIsNone(self.hc._sysctl_int("x"))
+            self.assertIsNone(self.hc._netstat_tcp())
 
     def test_boottime_parser(self):
         out = "{ sec = 1700000000, usec = 123 } Tue Nov 14 22:13:20 2023\n"
@@ -91,20 +158,17 @@ class TestPortPressure(unittest.TestCase):
         with mock.patch.object(self.hc.subprocess, "run", return_value=mock.Mock(stdout="garbage")):
             self.assertIsNone(self.hc._boottime_epoch())
 
-    def test_sleep_only_when_over_threshold(self):
-        self.assertEqual(self._run([100])[1], [])
-        self.assertEqual(self._run([31000, 31000])[1], [self.hc.PORT_RECHECK_S])
-
-    def test_real_sleep_not_called_on_a_healthy_host(self):
-        with mock.patch.object(self.hc.time, "sleep") as sl:
-            self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=lambda k: RANGE.get(k, 5))
-        sl.assert_not_called()
-
     def test_registered_in_run_all_checks(self):
         tree = ast.parse((REPO / "src" / "health-check.py").read_text())
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_all_checks")
         called = {c.func.id for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
         self.assertIn("check_ephemeral_port_pressure", called)
+
+    def test_name_listed_in_health_causes(self):
+        import sys
+        sys.path.insert(0, str(REPO / "src"))
+        import recovery_issues
+        self.assertIn("ephemeral-port-pressure", recovery_issues.HEALTH_CAUSES)
 
 
 if __name__ == "__main__":

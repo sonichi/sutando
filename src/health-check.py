@@ -8360,36 +8360,77 @@ def _boottime_epoch() -> "int | None":
     return int(m.group(1)) if m else None
 
 
-def check_ephemeral_port_pressure(platform: Optional[str] = None, sysctl=None, boottime=None,
-                              sleep=None, now: Optional[float] = None) -> dict:
-    """WARN on sustained ephemeral-port pressure: TCP socket count above half the range on two reads.
+def _netstat_tcp() -> "str | None":
+    """`netstat -an -p tcp` output (BSD format); None when it cannot run."""
+    try:
+        r = subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
 
-    The range is inclusive (last - first + 1). Uptime is context in the detail, never the trigger.
+
+def ephemeral_socket_counts(text: str, first: int, last: int) -> "tuple[int, int] | None":
+    """(distinct in-range LOCAL ports, in-range TIME_WAIT sockets); None when no data line parses.
+
+    Local address is `ip.port` (v4, v6, `*.443`): the port is the last dot-separated field.
+    """
+    parsed = waiting = 0
+    ports = set()
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 6 or not f[0].startswith("tcp"):
+            continue
+        port = f[3].rsplit(".", 1)[-1]
+        if not port.isdigit():
+            continue
+        parsed += 1
+        if first <= int(port) <= last:
+            ports.add(int(port))
+            waiting += f[-1] == "TIME_WAIT"
+    return (len(ports), waiting) if parsed else None
+
+
+def check_ephemeral_port_pressure(platform: Optional[str] = None, sysctl=None, netstat=None, boottime=None,
+                                  sleep=None, now: Optional[float] = None) -> dict:
+    """WARN on estimated sustained ephemeral-port pressure: distinct local ports in use above half the range on two reads.
+
+    The range is inclusive (last - first + 1); portrange.hifirst/hilast serve only explicit
+    IP_PORTRANGE_HIGH binds, so they are not counted. Uptime is context in the detail, never the trigger.
     """
     name = "ephemeral-port-pressure"
     if (sys.platform if platform is None else platform) != "darwin":
         return {"name": name, "status": "ok", "detail": "not macOS — skipped"}
     read = sysctl or _sysctl_int
-    first, last, count = (read("net.inet.ip.portrange.first"), read("net.inet.ip.portrange.last"),
-                          read("net.inet.tcp.pcbcount"))
-    if None in (first, last, count) or last < first:
-        return {"name": name, "status": "warn", "detail": "sysctl unreadable — port pressure probe did not run"}
-    limit = (last - first + 1) * PORT_USE_WARN_FRACTION
-    if count <= limit:
-        return {"name": name, "status": "ok", "detail": f"{count} TCP sockets, limit {int(limit)}"}
+    first, last = read("net.inet.ip.portrange.first"), read("net.inet.ip.portrange.last")
+    broken = {"name": name, "status": "warn", "detail": "sysctl/netstat unreadable — port pressure probe did not run"}
+    if first is None or last is None or last < first:
+        return broken
+    get = netstat or _netstat_tcp
+
+    def measure():
+        text = get()
+        return None if not text else ephemeral_socket_counts(text, first, last)
+
+    now_counts = measure()
+    if now_counts is None:
+        return broken
+    size = last - first + 1
+    limit = size * PORT_USE_WARN_FRACTION
+    if now_counts[0] <= limit:
+        return {"name": name, "status": "ok", "detail": f"{now_counts[0]} distinct local ports in use, limit {int(limit)}"}
     (sleep or time.sleep)(PORT_RECHECK_S)
-    again = read("net.inet.tcp.pcbcount")
+    again = measure()
     if again is None:
-        return {"name": name, "status": "warn", "detail": "sysctl unreadable — port pressure probe did not run"}
-    if again < count:
-        return {"name": name, "status": "ok", "detail": f"{count} TCP sockets and draining ({again})"}
+        return broken
+    if again[0] < now_counts[0]:
+        return {"name": name, "status": "ok", "detail": f"{now_counts[0]} distinct local ports in use and draining ({again[0]})"}
     boot = (boottime or _boottime_epoch)()
-    up = "" if boot is None else f" (up {((time.time() if now is None else now) - boot) / 86400:.0f} days)"
+    up = "" if boot is None else f", up {((time.time() if now is None else now) - boot) / 86400:.0f} days"
     return {"name": name, "status": "warn",
-            "detail": (f"sustained ephemeral-port pressure: {again} TCP sockets, over half the range{up}. "
-                       "Possible causes: stuck TIME_WAIT (a long-uptime bug on some macOS builds), a leaking "
-                       "client, a connection storm; risks EADDRNOTAVAIL and failed downloads. "
-                       "Find/stop the source or reboot at a convenient time")}
+            "detail": (f"estimated sustained local ephemeral-port pressure: {again[0]} distinct local ports in use "
+                       f"of {size} ({100 * again[0] // size}%), {again[1]} sockets in TIME_WAIT{up}. Possible causes: stuck TIME_WAIT (a long-uptime bug on some "
+                       "macOS builds), a leaking client, a connection storm; risks EADDRNOTAVAIL and failed "
+                       "downloads. Find/stop the source or reboot at a convenient time")}
 
 
 def installed_skills_dir() -> Path:
