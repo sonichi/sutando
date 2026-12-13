@@ -17,7 +17,9 @@ With --default and/or --option, a question bound for AG2 Space is asked as a dec
 task, and `python3 src/pending_questions_reader.py clicks` hands it to the core.
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
-Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
+Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. A question or --context that mentions a flaky test is refused (exit 3, nothing sent) unless it
+cites a flaky issue (a github.com issue URL or OWNER/NAME#N) that GitHub says has an assignee:
+a flaky test goes to its author, through scripts/flaky-to-author.py, not to the owner. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
 
@@ -29,7 +31,9 @@ routing it implies need the skill) and keeps one generic local record of the ask
 report says so.
 """
 import argparse
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -46,6 +50,59 @@ from util_paths import host_label
 RECORDS = "ask-owner"
 # A line that starts a listed choice: "1." "2)" "A)" "(b)" "Option A:".
 _CHOICE = re.compile(r"^\s*(?:\(?(?:\d{1,2}|[A-Za-z])[.)]|option\s+\w+\s*[:.)-])\s+\S", re.I)
+
+_FLAKY = re.compile(r"\bflak(?:y|ey|e|es|ed|iness)\b", re.I)
+_ISSUE_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)")
+_ISSUE_REF = re.compile(r"(?<![\w/.-])([\w.-]+/[\w.-]+)#(\d+)\b")
+FLAKY_FIX = ("python3 scripts/flaky-to-author.py --repo <owner/name> --test-file <path> "
+             "--scenario <name> --run <url>")
+
+
+def mentions_flaky(*texts) -> bool:
+    return any(_FLAKY.search(t or "") for t in texts)
+
+
+def cited_issues(*texts) -> list:
+    """(repo, number) per issue URL or OWNER/NAME#N in the texts, first seen first."""
+    found = []
+    for t in texts:
+        for m in list(_ISSUE_URL.finditer(t or "")) + list(_ISSUE_REF.finditer(t or "")):
+            ref = (m.group(1), int(m.group(2)))
+            if ref not in found:
+                found.append(ref)
+    return found
+
+
+def issue_assignees(repo: str, number: int) -> list:
+    """The issue's assignee logins, from GitHub; raises when GitHub cannot say."""
+    p = subprocess.run(["gh", "api", f"repos/{repo}/issues/{number}"],
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(f"gh rc={p.returncode} {p.stderr.strip()[:120]}")
+    issue = json.loads(p.stdout)
+    if "pull_request" in issue:
+        return []
+    return [a.get("login", "") for a in issue.get("assignees") or [] if a.get("login")]
+
+
+def flaky_refusal(question: str, context) -> str:
+    """Why this flaky-test question may not go to the owner, or "" when it may."""
+    if not mentions_flaky(question, context):
+        return ""
+    refs = cited_issues(question, context)
+    unchecked = []
+    for repo, number in refs:
+        try:
+            if issue_assignees(repo, number):
+                return ""
+        except Exception as e:  # noqa: BLE001 — an unanswered check refuses, it never passes
+            unchecked.append(f"{repo}#{number} ({type(e).__name__})")
+    why = ("the question cites no flaky issue" if not refs else
+           "GitHub could not check " + ", ".join(unchecked) if unchecked else
+           "no cited issue has an assignee")
+    return (f"ask-owner: a flaky test goes to its author, not to the owner, and {why}. "
+            f"Run {FLAKY_FIX} ; it files or finds the issue assigned to the author and prints the ask "
+            "for their agent. Cite that issue only if the owner is still needed. Nothing was sent.")
 
 
 def listed_choices(question: str) -> int:
@@ -160,6 +217,10 @@ def main(argv=None) -> int:
               "text with nothing to press; pass each as --option 'Label=what it does' (and --default "
               "for the one you propose). Nothing was sent.", file=sys.stderr)
         return 2
+    refusal = flaky_refusal(args.question, args.context)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
     if args.workspace:
         ws = Path(args.workspace)
     else:

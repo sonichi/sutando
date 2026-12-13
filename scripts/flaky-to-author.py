@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Send a flaky test to the test's author, not to the owner.
+
+Usage:
+  python3 scripts/flaky-to-author.py --repo OWNER/NAME --test-file PATH --scenario NAME \\
+      --run URL [--issue N] [--not-a-duplicate REASON] [--task ID] [--dry-run]
+
+Steps, all against the repo's default branch on GitHub:
+  1. Find the scenario in the test file: a Python `def NAME` / `class NAME` (its body runs to the
+     next line indented no deeper), or else the first line quoting NAME, as in `test("NAME", ...)`
+     or `it('NAME', ...)` (its extent runs until that line's brackets close).
+  2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
+     commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
+     scenario's first line (its definition). Lines from commits with no linked GitHub account, or
+     from a `[bot]` account, count for nobody.
+  3. Find the open issue whose title has "flaky" and NAME, or, after the duplicate-check gate
+     (skills/proactive-loop/scripts/gh-duplicate-check.py) passes, open "flaky: NAME in PATH".
+     Either way it is assigned to the author and links the run.
+  4. Look the author up in the collaboration-intelligence reviewer roster (the loader
+     notify_reviewers.py uses), print their agent, and print the notify_reviewers.py command
+     that sends them the ask.
+
+--dry-run reads GitHub and the roster but opens, assigns and comments on nothing.
+
+Exit: 0 done; 1 GitHub could not answer, or bad input; 3 no author can be named; 4 the author
+has no agent in the roster (the issue is still filed); 5 the duplicate-check gate did not pass.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, Optional
+
+REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
+DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
+NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
+
+EXIT_GITHUB, EXIT_NO_AUTHOR, EXIT_NO_AGENT, EXIT_DUPLICATE = 1, 3, 4, 5
+_REPO_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
+# Local paths, room ids and handles, and host names never go into an issue.
+_PRIVATE = re.compile(r"/(?:Users|home|private)/|![\w-]+:[\w.-]+|@[\w.-]+:[\w.-]+|\b[\w-]+\.local\b")
+
+BLAME_QUERY = """
+query($owner: String!, $name: String!, $ref: String!, $path: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $ref) {
+      ... on Commit {
+        blame(path: $path) {
+          ranges { startingLine endingLine commit { oid author { user { login } } } }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class GhError(RuntimeError):
+    """A gh call failed; the message says which."""
+
+
+def run_gh(args: list) -> str:
+    try:
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise GhError(f"gh {args[0]}: {type(e).__name__}: {e}") from e
+    if p.returncode != 0:
+        raise GhError(f"gh {' '.join(args[:3])}: rc={p.returncode} {p.stderr.strip()[:200]}")
+    return p.stdout
+
+
+def run_dup_check(repo: str, title: str) -> "tuple[int, str]":
+    if not DUP_CHECK.is_file():
+        return 2, f"the duplicate-check gate is not installed ({DUP_CHECK.name} missing)"
+    p = subprocess.run([sys.executable, str(DUP_CHECK), "--repo", repo, "--title", title],
+                       capture_output=True, text=True, timeout=300)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def load_notify():
+    spec = importlib.util.spec_from_file_location("notify_reviewers", REPO / NOTIFY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _json(gh: Callable, args: list):
+    out = gh(args)
+    try:
+        return json.loads(out)
+    except ValueError as e:
+        raise GhError(f"gh {' '.join(args[:3])}: unparseable output") from e
+
+
+def default_branch(gh: Callable, repo: str) -> str:
+    return gh(["api", f"repos/{repo}", "--jq", ".default_branch"]).strip()
+
+
+def file_text(gh: Callable, repo: str, path: str, ref: str) -> str:
+    return gh(["api", "-H", "Accept: application/vnd.github.raw",
+               f"repos/{repo}/contents/{path}?ref={ref}"])
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _python_extent(lines: list, i: int) -> "tuple[int, int]":
+    base, start = _indent(lines[i]), i
+    while start > 0 and lines[start - 1].strip().startswith("@") and _indent(lines[start - 1]) == base:
+        start -= 1
+    j = i
+    while j < len(lines) - 1 and not lines[j].split("#")[0].rstrip().endswith(":"):
+        j += 1
+    end = j
+    for k in range(j + 1, len(lines)):
+        if not lines[k].strip():
+            continue
+        if _indent(lines[k]) <= base:
+            break
+        end = k
+    return start + 1, end + 1
+
+
+def _bracket_extent(lines: list, i: int) -> "tuple[int, int]":
+    depth, opened = 0, False
+    for k in range(i, len(lines)):
+        for ch in lines[k]:
+            if ch in "([{":
+                depth, opened = depth + 1, True
+            elif ch in ")]}":
+                depth -= 1
+        if opened and depth <= 0:
+            return i + 1, k + 1
+    return i + 1, len(lines)
+
+
+def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
+    """1-based inclusive (first, last) line of the scenario, or None when it is not in the file."""
+    lines = text.splitlines()
+    name = re.escape(scenario)
+    define = re.compile(rf"^\s*(?:async\s+)?(?:def|class)\s+{name}\b")
+    for i, line in enumerate(lines):
+        if define.match(line):
+            return _python_extent(lines, i)
+    quoted = re.compile(rf"(['\"`]){name}\1")
+    for i, line in enumerate(lines):
+        if quoted.search(line):
+            return _bracket_extent(lines, i)
+    return None
+
+
+def blame_lines(gh: Callable, repo: str, ref: str, path: str) -> list:
+    """[(first, last, login or "")] for every blame range of the file at ref."""
+    owner, name = repo.split("/", 1)
+    data = _json(gh, ["api", "graphql", "-f", f"query={BLAME_QUERY}", "-f", f"owner={owner}",
+                      "-f", f"name={name}", "-f", f"ref={ref}", "-f", f"path={path}"])
+    try:
+        ranges = data["data"]["repository"]["object"]["blame"]["ranges"]
+    except (KeyError, TypeError) as e:
+        raise GhError(f"blame of {path} at {ref}: no ranges in the answer") from e
+    out = []
+    for r in ranges:
+        user = ((r.get("commit") or {}).get("author") or {}).get("user") or {}
+        out.append((int(r["startingLine"]), int(r["endingLine"]), user.get("login") or ""))
+    return out
+
+
+def name_author(ranges: list, first: int, last: int) -> "tuple[str, dict]":
+    """(author login or "", lines per login) for lines first..last, by the rule in --help."""
+    counts, first_login = {}, ""
+    for lo, hi, login in ranges:
+        if not login or login.lower().endswith("[bot]"):
+            continue
+        n = min(hi, last) - max(lo, first) + 1
+        if n > 0:
+            counts[login] = counts.get(login, 0) + n
+        if lo <= first <= hi:
+            first_login = login
+    if not counts:
+        return "", counts
+    top = max(counts.values())
+    leaders = [k for k, v in counts.items() if v == top]
+    return (first_login if first_login in leaders else sorted(leaders)[0]), counts
+
+
+def issue_title(scenario: str, test_file: str) -> str:
+    return f"flaky: {scenario} in {test_file}"
+
+
+def issue_body(scenario: str, test_file: str, first: int, last: int, run: str) -> str:
+    return (f"The test scenario `{scenario}` in `{test_file}` (lines {first}-{last} on the default "
+            f"branch) failed intermittently.\n\nFailing run: {run}\n\n"
+            "It is assigned to the scenario's main author by `git blame`, who is best placed to "
+            "fix it. Filed by `scripts/flaky-to-author.py`.\n")
+
+
+def find_open_issue(gh: Callable, repo: str, scenario: str) -> Optional[dict]:
+    q = f'repo:{repo} is:issue is:open in:title flaky "{scenario}"'
+    items = _json(gh, ["api", "-X", "GET", "search/issues", "-f", f"q={q}", "-f", "per_page=30"])
+    for it in items.get("items") or []:
+        title = (it.get("title") or "").lower()
+        if "flaky" in title and scenario.lower() in title and "pull_request" not in it:
+            return it
+    return None
+
+
+def _logins(issue: dict) -> list:
+    return [(a or {}).get("login", "") for a in issue.get("assignees") or []]
+
+
+def ensure_assigned(gh: Callable, repo: str, issue: dict, author: str) -> dict:
+    if author.lower() in (x.lower() for x in _logins(issue)):
+        return issue
+    out = _json(gh, ["api", "-X", "POST", f"repos/{repo}/issues/{issue['number']}/assignees",
+                     "-f", f"assignees[]={author}"])
+    if author.lower() not in (x.lower() for x in _logins(out)):
+        raise GhError(f"GitHub did not assign {author} to #{issue['number']} (not assignable in {repo}?)")
+    return out
+
+
+def find_agent(roster: dict, author: str, nr) -> "tuple[str, str, str]":
+    """(roster key, Stand, why) for the author's agent; key "" when none."""
+    keys = [k for k, row in roster.items() if nr.roster_login(row)[0].lower() == author.lower()]
+    keys += [k for k in roster if k.lower() == author.lower() and k not in keys]
+    if not keys:
+        return "", "", f"no roster row names GitHub login {author}"
+    for key in keys:
+        targets, _ = nr.resolve([key], roster)
+        if targets:
+            return key, targets[0]["stand"], ""
+    return "", "", f"roster row(s) {', '.join(keys)} for {author} have no usable agent"
+
+
+def notify_command(key: str, repo: str, message: str, task: str = "") -> str:
+    argv = ["python3", str(NOTIFY), "--reviewers", key, "--kind", "ask", "--repo", repo,
+            "--allow-single", "a flaky test goes to its author", "--message", message]
+    if task:
+        argv += ["--task", task]
+    return " ".join(shlex.quote(a) for a in argv + ["--send"])
+
+
+def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
+         roster_loader: Optional[Callable] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", required=True, help="OWNER/NAME")
+    ap.add_argument("--test-file", required=True, help="the test file, relative to the repo root")
+    ap.add_argument("--scenario", required=True, help="the test's name as written in the file")
+    ap.add_argument("--run", required=True, help="URL of the run where it failed")
+    ap.add_argument("--issue", type=int, default=None, help="use this issue instead of searching")
+    ap.add_argument("--not-a-duplicate", metavar="REASON", default="",
+                    help="open a new issue although the duplicate-check gate named candidates")
+    ap.add_argument("--task", default="", help="task id, passed on to notify_reviewers.py")
+    ap.add_argument("--dry-run", action="store_true", help="open, assign and comment on nothing")
+    a = ap.parse_args(argv)
+    path = a.test_file.strip()
+    path = path[2:] if path.startswith("./") else path
+    if not _REPO_SLUG.match(a.repo) or path.startswith("/") or not a.run.startswith("https://"):
+        print("flaky-to-author: --repo must be OWNER/NAME, --test-file repo-relative and --run an "
+              "https URL", file=sys.stderr)
+        return EXIT_GITHUB
+    if _PRIVATE.search(" ".join((path, a.scenario, a.run))):
+        print("flaky-to-author: an argument carries a local path, room id or host name; it would "
+              "be published in the issue. Nothing was done.", file=sys.stderr)
+        return EXIT_GITHUB
+    try:
+        ref = default_branch(gh, a.repo)
+        span = locate(file_text(gh, a.repo, path, ref), a.scenario)
+        if span is None:
+            print(f"flaky-to-author: no scenario {a.scenario!r} in {path} on {ref}; no author can "
+                  "be named", file=sys.stderr)
+            return EXIT_NO_AUTHOR
+        first, last = span
+        author, counts = name_author(blame_lines(gh, a.repo, ref, path), first, last)
+    except GhError as e:
+        print(f"flaky-to-author: GitHub could not answer: {e}", file=sys.stderr)
+        return EXIT_GITHUB
+    print(f"scenario: {path}:{first}-{last} on {ref}")
+    if not author:
+        print(f"flaky-to-author: no line of {a.scenario} has a GitHub login in blame; no author "
+              "can be named. Ask the team, not the owner.", file=sys.stderr)
+        return EXIT_NO_AUTHOR
+    print(f"author: {author} ({counts[author]} of {last - first + 1} lines; others: "
+          + (", ".join(f"{k} {v}" for k, v in sorted(counts.items()) if k != author) or "none") + ")")
+
+    rc, issue_url = 0, ""
+    try:
+        issue_url, rc = _issue(a, gh, dup_check, path, first, last, author)
+    except GhError as e:
+        print(f"flaky-to-author: GitHub could not answer: {e}", file=sys.stderr)
+        rc = EXIT_GITHUB
+
+    try:
+        nr = load_notify()
+        roster = roster_loader() if roster_loader else nr.load_roster()
+        key, stand, why = find_agent(roster, author, nr)
+    except (SystemExit, Exception) as e:  # noqa: BLE001 — a missing roster is "no agent", said why
+        key, stand, why = "", "", f"roster unreadable: {e}"
+    if not key:
+        print(f"agent: NONE — {why}. Add the author's row to the reviewer roster, or reach them "
+              "on GitHub through the issue.", file=sys.stderr)
+        return rc or EXIT_NO_AGENT
+    print(f"agent: {stand} (roster key {key})")
+    where = issue_url or "(no issue yet)"
+    msg = (f"Flaky test {a.scenario} in {path} is assigned to you as its author: {where} "
+           f"(failing run: {a.run}). Could you take a look?")
+    print(f"ask: {notify_command(key, a.repo, msg, a.task)}")
+    return rc
+
+
+def _issue(a, gh: Callable, dup_check: Callable, path: str, first: int, last: int,
+           author: str) -> "tuple[str, int]":
+    """(issue URL or "", exit code) after finding or opening the issue, assigned to author."""
+    if a.issue is not None:
+        issue = _json(gh, ["api", f"repos/{a.repo}/issues/{a.issue}"])
+        if "pull_request" in issue:
+            raise GhError(f"#{a.issue} is a pull request, not an issue")
+    else:
+        issue = find_open_issue(gh, a.repo, a.scenario)
+    if issue is not None:
+        url = issue.get("html_url", "")
+        if a.dry_run:
+            print(f"issue: {url} (dry run: would assign {author} and link the run)")
+            return url, 0
+        issue = ensure_assigned(gh, a.repo, issue, author)
+        if a.run not in (issue.get("body") or ""):
+            comment = f"Failed again: {a.run}"
+            gh(["api", "-X", "POST", f"repos/{a.repo}/issues/{issue['number']}/comments",
+                "-f", f"body={comment}"])
+        print(f"issue: {url} (assigned to {author})")
+        return url, 0
+    title = issue_title(a.scenario, path)
+    body = issue_body(a.scenario, path, first, last, a.run)
+    if a.not_a_duplicate:
+        print(f"duplicate check skipped: {a.not_a_duplicate}")
+    else:
+        drc, out = dup_check(a.repo, title)
+        if out:
+            print(out)
+        if drc != 0:
+            print("flaky-to-author: the duplicate-check gate did not pass; nothing was opened. If a "
+                  "candidate is this scenario's issue, re-run with --issue N; if none is, re-run "
+                  "with --not-a-duplicate '<reason>'.", file=sys.stderr)
+            return "", EXIT_DUPLICATE
+    if a.dry_run:
+        print(f"issue: none open (dry run: would open {title!r} assigned to {author})")
+        return "", 0
+    made = _json(gh, ["api", "-X", "POST", f"repos/{a.repo}/issues", "-f", f"title={title}",
+                      "-f", f"body={body}", "-f", f"assignees[]={author}"])
+    made = ensure_assigned(gh, a.repo, made, author)
+    url = made.get("html_url", "")
+    print(f"issue: {url} (opened, assigned to {author})")
+    return url, 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.exit(main())
