@@ -8336,7 +8336,17 @@ def check_disk_space() -> dict:
     return {"name": name, "status": "ok", "detail": where}
 
 
-UPTIME_WARN_DAYS = 40
+PORT_USE_WARN_FRACTION = 0.5
+PORT_RECHECK_S = 3.0
+
+
+def _sysctl_int(key: str) -> "int | None":
+    """Integer value of `sysctl -n <key>`; None when it fails or does not parse."""
+    try:
+        out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _boottime_epoch() -> "int | None":
@@ -8350,20 +8360,36 @@ def _boottime_epoch() -> "int | None":
     return int(m.group(1)) if m else None
 
 
-def check_host_uptime(platform: Optional[str] = None, boottime=None, now: Optional[float] = None) -> dict:
-    """WARN when a macOS host has been up longer than UPTIME_WARN_DAYS."""
-    name = "host-uptime"
+def check_ephemeral_port_pressure(platform: Optional[str] = None, sysctl=None, boottime=None,
+                              sleep=None, now: Optional[float] = None) -> dict:
+    """WARN on sustained ephemeral-port pressure: TCP socket count above half the range on two reads.
+
+    The range is inclusive (last - first + 1). Uptime is context in the detail, never the trigger.
+    """
+    name = "ephemeral-port-pressure"
     if (sys.platform if platform is None else platform) != "darwin":
         return {"name": name, "status": "ok", "detail": "not macOS — skipped"}
+    read = sysctl or _sysctl_int
+    first, last, count = (read("net.inet.ip.portrange.first"), read("net.inet.ip.portrange.last"),
+                          read("net.inet.tcp.pcbcount"))
+    if None in (first, last, count) or last < first:
+        return {"name": name, "status": "warn", "detail": "sysctl unreadable — port pressure probe did not run"}
+    limit = (last - first + 1) * PORT_USE_WARN_FRACTION
+    if count <= limit:
+        return {"name": name, "status": "ok", "detail": f"{count} TCP sockets, limit {int(limit)}"}
+    (sleep or time.sleep)(PORT_RECHECK_S)
+    again = read("net.inet.tcp.pcbcount")
+    if again is None:
+        return {"name": name, "status": "warn", "detail": "sysctl unreadable — port pressure probe did not run"}
+    if again < count:
+        return {"name": name, "status": "ok", "detail": f"{count} TCP sockets and draining ({again})"}
     boot = (boottime or _boottime_epoch)()
-    if boot is None:
-        return {"name": name, "status": "warn", "detail": "could not read kern.boottime — uptime probe did not run"}
-    days = ((time.time() if now is None else now) - boot) / 86400
-    if days > UPTIME_WARN_DAYS:
-        return {"name": name, "status": "warn",
-                "detail": (f"up {days:.0f} days; macOS stops expiring TIME_WAIT sockets near 49.7 days, "
-                           "exhausting ports (EADDRNOTAVAIL) — reboot at a convenient time")}
-    return {"name": name, "status": "ok", "detail": f"up {days:.0f} days"}
+    up = "" if boot is None else f" (up {((time.time() if now is None else now) - boot) / 86400:.0f} days)"
+    return {"name": name, "status": "warn",
+            "detail": (f"sustained ephemeral-port pressure: {again} TCP sockets, over half the range{up}. "
+                       "Possible causes: stuck TIME_WAIT (a long-uptime bug on some macOS builds), a leaking "
+                       "client, a connection storm; risks EADDRNOTAVAIL and failed downloads. "
+                       "Find/stop the source or reboot at a convenient time")}
 
 
 def installed_skills_dir() -> Path:
@@ -14285,7 +14311,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_runtime_identity())
     checks.append(check_live_tree_drift())
     checks.append(check_disk_space())
-    checks.append(check_host_uptime())
+    checks.append(check_ephemeral_port_pressure())
     checks.append(check_system_load())
 
     # Last, and only when this host declares any: a user probe must never
