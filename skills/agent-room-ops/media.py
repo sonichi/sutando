@@ -175,7 +175,8 @@ def _threaded(res, rel):
 def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, thread_root=None,
                operation_id=None):
     """Upload a local file and post it as the agent: through the room.media.upload Action when its
-    arguments fit ACTION_BODY_MAX, else through the gateway's media route.
+    arguments fit ACTION_BODY_MAX, else through the gateway's media route, which takes no thread
+    and no operation id.
 
     `thread_root` posts it in that message's thread instead of the main timeline; the output's
     `thread_root` is the placement the server reports. `operation_id` makes a re-sent Action the same
@@ -223,11 +224,20 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
                       reason=None if out.get("ok") else out.get("reason"))
         res.update({k: out[k] for k in ("state", "code", "operation_id") if k in out})
         return _threaded(_placed(res, out.get("result"), "action"), rel)
+    # The media route cannot be asked whether it honours a thread or an operation id before it posts.
+    if rel:
+        return _result(False, room_id=room_id, path=path,
+                       reason="file too large for the room.media.upload Action, and posting a file "
+                              "this large into a thread is not supported yet; nothing was sent")
+    if operation_id:
+        return _result(False, room_id=room_id, path=path,
+                       reason="file too large for the room.media.upload Action, and the media route "
+                              "cannot honour --operation-id; nothing was sent")
     base, headers = gateway(room_id)
     if not base:
         return _result(False, room_id=room_id, reason="no gateway configured")
     headers = {**headers, "Content-Type": "application/json"}
-    payload = json.dumps({"filename": name, "content_b64": b64, "caption": caption, **rel}).encode()
+    payload = json.dumps({"filename": name, "content_b64": b64, "caption": caption}).encode()
     url = f"{base}/v1/rooms/{quote(room_id)}/media"
     try:
         _, body, _ = http_request("POST", url, headers, data=payload)
@@ -239,5 +249,4 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         answer = json.loads(body or b"{}")
     except ValueError:
         answer = {}
-    return _threaded(_placed(_result(True, room_id=room_id, path=path, bytes_=size), answer,
-                             "media_route"), rel)
+    return _placed(_result(True, room_id=room_id, path=path, bytes_=size), answer, "media_route")

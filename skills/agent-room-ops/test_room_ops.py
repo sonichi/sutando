@@ -426,19 +426,6 @@ class MediaTests(EnvCase):
                              (1, False, state, placement))
             self.assertIn("do NOT send it again", printed["reason"])
 
-    def test_send_over_the_action_cap_into_a_thread_placed_top_level_is_a_mismatch(self):
-        os.environ["RELAY_URL"] = "https://r"
-        body = json.dumps({"ok": True, "event_id": "$m", "thread_root": None}).encode()
-        out = io.StringIO()
-        with mock.patch.object(md, "ACTION_BODY_MAX", 10), contextlib.redirect_stdout(out), \
-                mock.patch.object(md, "http_request", return_value=(200, body, {})) as req:
-            rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
-        printed = json.loads(out.getvalue())
-        self.assertEqual(req.call_count, 1)
-        self.assertEqual((rc, printed["ok"], printed["state"], printed["via"], printed["placement"]),
-                         (1, False, "placement_mismatch", "media_route", "top_level"))
-        self.assertIn("do NOT send it again", printed["reason"])
-
     def test_send_reports_a_held_or_refused_upload_as_not_ok(self):
         with mock.patch.object(md._action, "run", return_value={
                 "ok": False, "state": "held", "operation_id": "ro-2", "reason": "waiting for its approval"}):
@@ -447,54 +434,47 @@ class MediaTests(EnvCase):
                          (False, "held", None, "unknown"))
         self.assertIn("approval", res["reason"])
 
-    def test_send_over_the_action_cap_goes_through_the_media_route_with_thread_root(self):
-        os.environ["RELAY_URL"] = "https://r"
-        cap = {}
-
-        def fake(method, url, headers=None, data=None):
-            cap["url"], cap["data"] = url, data
-            return 200, json.dumps({"ok": True, "event_id": "$m", "thread_root": EV}).encode(), {}
-
-        with mock.patch.object(md, "ACTION_BODY_MAX", 10), \
-                mock.patch.object(md._action, "run", side_effect=AssertionError("Action over the cap")), \
-                mock.patch.object(md, "http_request", side_effect=fake):
-            res = md.send_media(ROOM, self.f, HS, gate=None, thread_root=EV)
-        self.assertTrue(cap["url"].endswith("/media"))
-        sent = json.loads(cap["data"])
-        self.assertEqual((base64.b64decode(sent["content_b64"]), sent["thread_root"]), (b"IMG", EV))
-        self.assertEqual((res["ok"], res["via"], res["thread_root"], res["placement"]),
-                         (True, "media_route", EV, "thread"))
-
     def test_send_over_the_action_cap_without_the_flag_leaves_the_payload_unthreaded(self):
         os.environ["RELAY_URL"] = "https://r"
-        cap = {}
+        for body in (b"", b"ok"):
+            cap = {}
 
-        def fake(method, url, headers=None, data=None):
-            cap["data"] = data
-            return 200, b"", {}
+            def fake(method, url, headers=None, data=None):
+                cap["url"], cap["data"] = url, data
+                return 200, body, {}
 
-        with mock.patch.object(md, "ACTION_BODY_MAX", 10), mock.patch.object(md, "http_request", side_effect=fake):
-            res = md.send_media(ROOM, self.f, HS, gate=None)
-        self.assertNotIn("thread_root", json.loads(cap["data"]))
-        # The answer names no placement: the upload is ok, where it landed is not claimed.
-        self.assertEqual((res["ok"], res["thread_root"], res["placement"]), (True, None, "unknown"))
+            with self.subTest(body=body), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action over the cap")), \
+                    mock.patch.object(md, "http_request", side_effect=fake):
+                res = md.send_media(ROOM, self.f, HS, gate=None)
+            self.assertTrue(cap["url"].endswith("/media"))
+            sent = json.loads(cap["data"])
+            self.assertEqual(base64.b64decode(sent["content_b64"]), b"IMG")
+            self.assertNotIn("thread_root", sent)
+            # The answer names no placement: the upload is ok, where it landed is not claimed.
+            self.assertEqual((res["ok"], res["via"], res["thread_root"], res["placement"]),
+                             (True, "media_route", None, "unknown"))
+
+    def test_send_over_the_action_cap_refuses_a_thread_or_operation_id_before_any_upload(self):
+        os.environ["RELAY_URL"] = "https://r"
+        for flags, said in ((["--thread-root", EV], "into a thread is not supported yet"),
+                            (["--operation-id", "op-7"], "cannot honour --operation-id")):
+            out = io.StringIO()
+            with self.subTest(flags=flags), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                    contextlib.redirect_stdout(out), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action called")), \
+                    mock.patch.object(md, "http_request", side_effect=AssertionError("media route called")):
+                rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, *flags])
+            printed = json.loads(out.getvalue())
+            self.assertEqual((rc, printed["ok"]), (1, False))
+            self.assertIn("too large for the room.media.upload Action", printed["reason"])
+            self.assertIn(said, printed["reason"])
 
     def test_send_over_the_action_cap_with_no_gateway_posts_nothing(self):
         with mock.patch.object(md, "ACTION_BODY_MAX", 10), \
                 mock.patch.object(md, "http_request", side_effect=AssertionError("posted")):
             res = md.send_media(ROOM, self.f, HS, gate=None)
         self.assertEqual((res["ok"], res["reason"]), (False, "no gateway configured"))
-
-    def test_send_over_the_action_cap_with_an_unconfirmed_thread_is_not_ok(self):
-        os.environ["RELAY_URL"] = "https://r"
-        for body in (b"ok", json.dumps({"ok": True, "event_id": "$m"}).encode()):
-            with self.subTest(body=body), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
-                    mock.patch.object(md, "http_request", return_value=(200, body, {})) as req:
-                res = md.send_media(ROOM, self.f, HS, gate=None, thread_root=EV)
-            self.assertEqual(req.call_count, 1)   # posted once, never retried
-            self.assertEqual((res["ok"], res["state"], res["via"], res["placement"]),
-                             (False, "uncertain", "media_route", "unknown"))
-            self.assertIn("do NOT send it again", res["reason"])
 
     def test_send_refuses_an_empty_thread_root_before_either_upload_path(self):
         for value in ("", "  "):
