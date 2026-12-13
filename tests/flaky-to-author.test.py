@@ -5,6 +5,9 @@
   name by its brackets); a scenario not in the file names no author (exit 3).
 - The author is the login with the most blamed lines of the scenario; a tie goes to the login
   that wrote its first line; bots and unlinked commits count for nobody (none left: exit 3).
+- The tracker is the open issue whose hidden key names exactly this repo, file and scenario, also
+  for --issue N (else exit 6, nothing written); --run must be an Actions run permalink in --repo,
+  and only the link rebuilt from its ids is published.
 - An open flaky issue is reused and assigned; else the duplicate-check gate runs and a new issue
   is opened, assigned, linking the run; a gate that does not pass opens nothing (exit 5).
 - --dry-run writes nothing to GitHub. The author's agent comes from the roster, with the exact
@@ -22,6 +25,7 @@ REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("flaky_to_author", REPO / "scripts" / "flaky-to-author.py")
 fta = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fta)
+KEY = fta.make_key("o/r", "tests/t.test.py", "test_slow_poll")
 
 PY_FILE = """import unittest
 
@@ -64,8 +68,9 @@ ROSTER = {
 class FakeGh:
     """Answers gh argv by route; records every write."""
 
-    def __init__(self, text=PY_FILE, ranges=None, search=(), assignable=True):
+    def __init__(self, text=PY_FILE, ranges=None, search=(), assignable=True, issues=None, comments=()):
         self.text, self.ranges, self.search = text, ranges or [], list(search)
+        self.issues, self.comments = issues or {}, list(comments)
         self.assignable, self.writes, self.calls = assignable, [], []
 
     def __call__(self, args):
@@ -82,6 +87,10 @@ class FakeGh:
                 for a, b, who in self.ranges]}}}}})
         if "search/issues" in joined:
             return json.dumps({"items": self.search})
+        if args[1].endswith("/comments?per_page=100"):
+            return json.dumps(self.comments)
+        if args[0] == "api" and args[1] in self.issues:
+            return json.dumps(self.issues[args[1]])
         if "-X" in args and "POST" in args:
             self.writes.append(args)
             fields = dict(a.split("=", 1) for a in args if "=" in a)
@@ -153,6 +162,8 @@ class EndToEnd(unittest.TestCase):
         fields = dict(a.split("=", 1) for a in create if "=" in a)
         self.assertEqual(fields["assignees[]"], "alice-gh")
         self.assertIn(RUN, fields["body"])
+        self.assertTrue(fta.key_matches(fta.read_key(fields["body"]), "o/r", "tests/t.test.py",
+                                        "test_slow_poll"))
         self.assertIsNone(fta._PRIVATE.search(fields["body"] + fields["title"]))
 
     def test_dry_run_writes_nothing(self):
@@ -162,19 +173,69 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(gh.writes, [])
         self.assertIn("dry run: would open", out)
         gh = FakeGh(ranges=[(1, 20, "alice-gh")], search=[
-            {"number": 9, "title": "Flaky test: test_slow_poll in x", "html_url": "u9", "assignees": []}])
+            {"number": 9, "state": "open", "title": "flaky: test_slow_poll", "html_url": "u9",
+             "assignees": [], "body": KEY}])
         rc, out, _ = run(BASE + ["--dry-run"], gh)
         self.assertEqual((rc, gh.writes), (0, []))
+        self.assertIn("issue: u9", out)
 
     def test_an_open_issue_is_reused_assigned_and_told_of_the_run(self):
+        other_file = fta.make_key("o/r", "tests/other.test.py", "test_slow_poll")
         gh = FakeGh(ranges=[(1, 20, "alice-gh")], search=[
-            {"number": 8, "title": "test_slow_poll is slow", "html_url": "u8"},
-            {"number": 9, "title": "Flaky test: test_slow_poll in x", "html_url": "u9", "assignees": []}])
+            {"number": 7, "state": "open", "title": "flaky: test_slow_poll", "html_url": "u7"},
+            {"number": 8, "state": "open", "title": "flaky: test_slow_poll", "html_url": "u8",
+             "body": other_file},
+            {"number": 9, "state": "open", "title": "flaky: test_slow_poll in tests/t.test.py",
+             "html_url": "u9", "assignees": [], "body": KEY}])
         rc, out, _ = run(BASE, gh, dup=(1, "should not run"))
         self.assertEqual(rc, 0)
         self.assertIn("issue: u9 (assigned to alice-gh)", out)
         self.assertTrue(gh.writes[0][3].endswith("/issues/9/assignees"))
         self.assertIn(f"body=Failed again: {RUN}", gh.writes[1])
+
+    def test_a_run_already_on_the_tracker_gets_no_second_comment(self):
+        hit = {"number": 9, "state": "open", "title": "flaky: test_slow_poll", "html_url": "u9",
+               "assignees": [{"login": "alice-gh"}], "body": KEY}
+        gh = FakeGh(ranges=[(1, 20, "alice-gh")], search=[hit],
+                    comments=[{"body": f"Failed again: {RUN}?check_suite_focus=true"}])
+        self.assertEqual(run(BASE, gh)[0], 0)
+        self.assertEqual(gh.writes, [])
+
+    def test_issue_n_must_be_this_scenarios_open_tracker(self):
+        base = {"number": 9, "state": "open", "html_url": "u9", "assignees": [], "body": KEY}
+        bad = {"another scenario": {**base, "body": fta.make_key("o/r", "tests/t.test.py", "test_other")},
+               "another file": {**base, "body": fta.make_key("o/r", "tests/x.test.py", "test_slow_poll")},
+               "no flaky key": {**base, "body": "flaky, see logs"},
+               "not open": {**base, "state": "closed"},
+               "pull request": {**base, "pull_request": {}}}
+        for why, issue in bad.items():
+            gh = FakeGh(ranges=[(1, 20, "alice-gh")], issues={"repos/o/r/issues/9": issue})
+            rc, out, err = run(BASE + ["--issue", "9"], gh)
+            self.assertEqual((rc, gh.writes), (6, []), why)
+            self.assertNotIn("ask: ", out)
+            self.assertIn("is not the open tracker", err)
+        # A keyless tracker is told the exact line that adopts it.
+        self.assertIn(KEY, fta.tracker_problem(bad["no flaky key"], "o/r", "tests/t.test.py", "test_slow_poll"))
+        gh = FakeGh(ranges=[(1, 20, "alice-gh")], issues={"repos/o/r/issues/9": base})
+        rc, out, _ = run(BASE + ["--issue", "9"], gh)
+        self.assertEqual(rc, 0)
+        self.assertIn("issue: u9 (assigned to alice-gh)", out)
+
+    def test_the_run_is_a_permalink_in_the_repo_rebuilt_from_its_ids(self):
+        gh = FakeGh(ranges=[(1, 20, "alice-gh")])
+        messy = "https://github.com/O/R/actions/runs/123/job/456/?pr=9#step:3:1"
+        rc, out, _ = run(BASE[:-1] + [messy], gh)
+        self.assertEqual(rc, 0)
+        body = dict(a.split("=", 1) for a in gh.writes[0] if "=" in a)["body"]
+        self.assertIn("Failing run: https://github.com/o/r/actions/runs/123/job/456\n", body)
+        self.assertNotIn("pr=9", body + out)
+        self.assertNotIn("step:3", body + out)
+        for bad in ("https://github.com/x/y/actions/runs/123", "http://github.com/o/r/actions/runs/1",
+                    "https://github.com/o/r/pull/5", "https://evil.example/o/r/actions/runs/1",
+                    "https://github.com/o/r/actions/runs/1/attempts/2"):
+            gh = FakeGh()
+            self.assertEqual(run(BASE[:-1] + [bad], gh)[0], 1, bad)
+            self.assertEqual(gh.calls, [])
 
     def test_a_gate_that_does_not_pass_opens_nothing(self):
         for dup in ((1, "DO NOT FILE #5"), (2, "CANNOT ANSWER")):

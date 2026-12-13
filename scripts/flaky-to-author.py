@@ -13,9 +13,12 @@ Steps, all against the repo's default branch on GitHub:
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
      scenario's first line (its definition). Lines from commits with no linked GitHub account, or
      from a `[bot]` account, count for nobody.
-  3. Find the open issue whose title has "flaky" and NAME, or, after the duplicate-check gate
-     (skills/proactive-loop/scripts/gh-duplicate-check.py) passes, open "flaky: NAME in PATH".
-     Either way it is assigned to the author and links the run.
+  3. Find the open tracker issue: its body carries the hidden key (src/flaky_key.py) naming exactly
+     this repo, PATH and NAME. --issue N must be such a tracker too, or nothing is written. With
+     none, after the duplicate-check gate (skills/proactive-loop/scripts/gh-duplicate-check.py)
+     passes, open "flaky: NAME in PATH" carrying that key. Either way it is assigned to the author
+     and records the run. --run must be an Actions run (or job) permalink in --repo; only the link
+     rebuilt from its ids is published.
   4. Look the author up in the collaboration-intelligence reviewer roster (the loader
      notify_reviewers.py uses), print their agent, and print the notify_reviewers.py command
      that sends them the ask.
@@ -23,7 +26,8 @@ Steps, all against the repo's default branch on GitHub:
 --dry-run reads GitHub and the roster but opens, assigns and comments on nothing.
 
 Exit: 0 done; 1 GitHub could not answer, or bad input; 3 no author can be named; 4 the author
-has no agent in the roster (the issue is still filed); 5 the duplicate-check gate did not pass.
+has no agent in the roster (the issue is still filed); 5 the duplicate-check gate did not pass;
+6 --issue N is not this scenario's open tracker.
 """
 from __future__ import annotations
 
@@ -39,9 +43,12 @@ from typing import Callable, Optional
 
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
+sys.path.insert(0, str(REPO / "src"))
+from flaky_key import canonical_run, key_matches, make_key, read_key, runs_in  # noqa: E402
+
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
-EXIT_GITHUB, EXIT_NO_AUTHOR, EXIT_NO_AGENT, EXIT_DUPLICATE = 1, 3, 4, 5
+EXIT_GITHUB, EXIT_NO_AUTHOR, EXIT_NO_AGENT, EXIT_DUPLICATE, EXIT_NOT_TRACKER = 1, 3, 4, 5, 6
 _REPO_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 # Local paths, room ids and handles, and host names never go into an issue.
 _PRIVATE = re.compile(r"/(?:Users|home|private)/|![\w-]+:[\w.-]+|@[\w.-]+:[\w.-]+|\b[\w-]+\.local\b")
@@ -194,21 +201,42 @@ def issue_title(scenario: str, test_file: str) -> str:
     return f"flaky: {scenario} in {test_file}"
 
 
-def issue_body(scenario: str, test_file: str, first: int, last: int, run: str) -> str:
+def issue_body(repo: str, scenario: str, test_file: str, first: int, last: int, run: str) -> str:
     return (f"The test scenario `{scenario}` in `{test_file}` (lines {first}-{last} on the default "
             f"branch) failed intermittently.\n\nFailing run: {run}\n\n"
             "It is assigned to the scenario's main author by `git blame`, who is best placed to "
-            "fix it. Filed by `scripts/flaky-to-author.py`.\n")
+            "fix it. Filed by `scripts/flaky-to-author.py`.\n\n"
+            f"{make_key(repo, test_file, scenario)}\n")
 
 
-def find_open_issue(gh: Callable, repo: str, scenario: str) -> Optional[dict]:
+def tracker_problem(issue: dict, repo: str, test_file: str, scenario: str) -> str:
+    """Why `issue` is not this scenario's open tracker, or "" when it is."""
+    if "pull_request" in issue:
+        return "it is a pull request"
+    if issue.get("state") != "open":
+        return "it is not open"
+    key = read_key(issue.get("body") or "")
+    if key is None:
+        return f"its body has no flaky key; add the line {make_key(repo, test_file, scenario)} to adopt it"
+    if not key_matches(key, repo, test_file, scenario):
+        return f"its key names {key['file']} / {key['scenario']}"
+    return ""
+
+
+def find_open_issue(gh: Callable, repo: str, test_file: str, scenario: str) -> Optional[dict]:
     q = f'repo:{repo} is:issue is:open in:title flaky "{scenario}"'
     items = _json(gh, ["api", "-X", "GET", "search/issues", "-f", f"q={q}", "-f", "per_page=30"])
     for it in items.get("items") or []:
-        title = (it.get("title") or "").lower()
-        if "flaky" in title and scenario.lower() in title and "pull_request" not in it:
+        if not tracker_problem(it, repo, test_file, scenario):
             return it
     return None
+
+
+def run_recorded(gh: Callable, repo: str, issue: dict, run: str) -> bool:
+    if run in runs_in(issue.get("body") or "", repo):
+        return True
+    comments = _json(gh, ["api", f"repos/{repo}/issues/{issue['number']}/comments?per_page=100"])
+    return any(run in runs_in((c or {}).get("body") or "", repo) for c in comments or [])
 
 
 def _logins(issue: dict) -> list:
@@ -261,10 +289,13 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
     a = ap.parse_args(argv)
     path = a.test_file.strip()
     path = path[2:] if path.startswith("./") else path
-    if not _REPO_SLUG.match(a.repo) or path.startswith("/") or not a.run.startswith("https://"):
-        print("flaky-to-author: --repo must be OWNER/NAME, --test-file repo-relative and --run an "
-              "https URL", file=sys.stderr)
+    run = canonical_run(a.run, a.repo) if _REPO_SLUG.match(a.repo) else None
+    if run is None or path.startswith("/"):
+        print("flaky-to-author: --repo must be OWNER/NAME, --test-file repo-relative and --run a "
+              "run permalink in that repo (https://github.com/OWNER/NAME/actions/runs/ID[/job/ID])",
+              file=sys.stderr)
         return EXIT_GITHUB
+    a.run = run
     if _PRIVATE.search(" ".join((path, a.scenario, a.run))):
         print("flaky-to-author: an argument carries a local path, room id or host name; it would "
               "be published in the issue. Nothing was done.", file=sys.stderr)
@@ -307,6 +338,8 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
               "on GitHub through the issue.", file=sys.stderr)
         return rc or EXIT_NO_AGENT
     print(f"agent: {stand} (roster key {key})")
+    if rc:
+        return rc
     where = issue_url or "(no issue yet)"
     msg = (f"Flaky test {a.scenario} in {path} is assigned to you as its author: {where} "
            f"(failing run: {a.run}). Could you take a look?")
@@ -319,24 +352,27 @@ def _issue(a, gh: Callable, dup_check: Callable, path: str, first: int, last: in
     """(issue URL or "", exit code) after finding or opening the issue, assigned to author."""
     if a.issue is not None:
         issue = _json(gh, ["api", f"repos/{a.repo}/issues/{a.issue}"])
-        if "pull_request" in issue:
-            raise GhError(f"#{a.issue} is a pull request, not an issue")
+        why = tracker_problem(issue, a.repo, path, a.scenario)
+        if why:
+            print(f"flaky-to-author: #{a.issue} is not the open tracker of {a.scenario} in {path}: "
+                  f"{why}. Nothing was written.", file=sys.stderr)
+            return "", EXIT_NOT_TRACKER
     else:
-        issue = find_open_issue(gh, a.repo, a.scenario)
+        issue = find_open_issue(gh, a.repo, path, a.scenario)
     if issue is not None:
         url = issue.get("html_url", "")
         if a.dry_run:
             print(f"issue: {url} (dry run: would assign {author} and link the run)")
             return url, 0
         issue = ensure_assigned(gh, a.repo, issue, author)
-        if a.run not in (issue.get("body") or ""):
+        if not run_recorded(gh, a.repo, issue, a.run):
             comment = f"Failed again: {a.run}"
             gh(["api", "-X", "POST", f"repos/{a.repo}/issues/{issue['number']}/comments",
                 "-f", f"body={comment}"])
         print(f"issue: {url} (assigned to {author})")
         return url, 0
     title = issue_title(a.scenario, path)
-    body = issue_body(a.scenario, path, first, last, a.run)
+    body = issue_body(a.repo, a.scenario, path, first, last, a.run)
     if a.not_a_duplicate:
         print(f"duplicate check skipped: {a.not_a_duplicate}")
     else:

@@ -1,0 +1,70 @@
+"""The identity of a flaky-test tracker issue, shared by the code that files one and the code that checks one.
+
+scripts/flaky-to-author.py writes `make_key(repo, file, scenario)` into the issue body and publishes
+only `canonical_run()` links; scripts/ask-owner.py reads the key back with `read_key()` to tell the
+tracker of a flake from an unrelated citation. Standard library only.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Optional
+from urllib.parse import urlsplit
+
+_KEY = re.compile(r"<!--\s*flaky-key\s+(\{.*?\})\s*-->")
+_RUN_PATH = re.compile(r"^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?/?$")
+_RUN_IN_TEXT = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+"
+                          r"(?:/job/[0-9]+)?[^\s)>\]\"']*")
+
+
+def make_key(repo: str, file: str, scenario: str) -> str:
+    """The hidden marker line naming this tracker's repo, test file and scenario."""
+    data = json.dumps({"repo": repo, "file": file, "scenario": scenario}, sort_keys=True)
+    data = data.replace("-->", "--\\u003e")  # JSON-equal, and cannot close the HTML comment
+    return f"<!-- flaky-key {data} -->"
+
+
+def read_key(body: str) -> Optional[dict]:
+    """The key an issue body carries, or None when it has none or it is malformed."""
+    m = _KEY.search(body or "")
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data.get(k)
+                                             for k in ("repo", "file", "scenario")):
+        return None
+    return data
+
+
+def key_matches(key: Optional[dict], repo: str, file: str, scenario: str) -> bool:
+    """Exact identity; only the repo compares case-insensitively, as GitHub does."""
+    return bool(key) and key["repo"].lower() == repo.lower() and key["file"] == file \
+        and key["scenario"] == scenario
+
+
+def canonical_run(url: str, repo: str) -> Optional[str]:
+    """The Actions run (or job) permalink in `repo`, rebuilt from its ids; None for anything else."""
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.netloc.lower() != "github.com" or parts.username or parts.port:
+        return None
+    m = _RUN_PATH.match(parts.path)
+    if not m or f"{m.group(1)}/{m.group(2)}".lower() != repo.lower():
+        return None
+    run = f"https://github.com/{repo}/actions/runs/{m.group(3)}"
+    return f"{run}/job/{m.group(4)}" if m.group(4) else run
+
+
+def runs_in(text: str, repo: str) -> list:
+    """Canonical run links for `repo` found in free text, first seen first."""
+    out = []
+    for raw in _RUN_IN_TEXT.findall(text or ""):
+        run = canonical_run(raw.rstrip(".,;:"), repo)
+        if run and run not in out:
+            out.append(run)
+    return out

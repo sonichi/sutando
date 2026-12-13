@@ -17,9 +17,12 @@ With --default and/or --option, a question bound for AG2 Space is asked as a dec
 task, and `python3 src/pending_questions_reader.py clicks` hands it to the core.
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
-Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. A question or --context that mentions a flaky test is refused (exit 3, nothing sent) unless it
-cites a flaky issue (a github.com issue URL or OWNER/NAME#N) that GitHub says has an assignee:
-a flaky test goes to its author, through scripts/flaky-to-author.py, not to the owner. With
+A question or --context that mentions a flaky test is refused (exit 3, nothing sent): a flaky
+test goes to its author, through scripts/flaky-to-author.py, not to the owner. The exception is a
+question that cites that flake's tracker (a github.com issue URL or OWNER/NAME#N), which GitHub
+says is an open, assigned issue whose flaky key (src/flaky_key.py) names the test file and scenario
+the question names; every Actions run the question cites must be recorded on it.
+Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
 
@@ -44,6 +47,7 @@ from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
 from result_publish import worker_published_path
 from result_markers import neutralize_markers
+from flaky_key import read_key, runs_in
 from skill_roots import declared
 from util_paths import host_label
 
@@ -73,36 +77,66 @@ def cited_issues(*texts) -> list:
     return found
 
 
-def issue_assignees(repo: str, number: int) -> list:
-    """The issue's assignee logins, from GitHub; raises when GitHub cannot say."""
-    p = subprocess.run(["gh", "api", f"repos/{repo}/issues/{number}"],
-                       capture_output=True, text=True, timeout=60)
+def gh_json(path: str):
+    """GitHub's answer for one API path; raises when GitHub cannot say."""
+    p = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
         raise RuntimeError(f"gh rc={p.returncode} {p.stderr.strip()[:120]}")
-    issue = json.loads(p.stdout)
+    return json.loads(p.stdout)
+
+
+def _names(text: str, word: str) -> bool:
+    return re.search(rf"(?<![\w./-]){re.escape(word)}(?![\w-])", text) is not None
+
+
+def tracker_problem(repo: str, number: int, text: str) -> str:
+    """Why issue repo#number is not the open, assigned tracker of the flake `text` asks about."""
+    issue = gh_json(f"repos/{repo}/issues/{number}")
     if "pull_request" in issue:
-        return []
-    return [a.get("login", "") for a in issue.get("assignees") or [] if a.get("login")]
+        return "is a pull request"
+    if issue.get("state") != "open":
+        return "is not open"
+    if not [a for a in issue.get("assignees") or [] if (a or {}).get("login")]:
+        return "has no assignee"
+    key = read_key(issue.get("body") or "")
+    if key is None:
+        return "is not a flaky-to-author tracker (no flaky key)"
+    if key["repo"].lower() != repo.lower():
+        return "has a key for another repo"
+    if not (_names(text, key["scenario"]) and _names(text, key["file"])):
+        return (f"tracks {key['scenario']} in {key['file']}, and the question does not name "
+                "that scenario and file")
+    asked = runs_in(text, repo)
+    if asked:
+        comments = gh_json(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        seen = runs_in("\n".join([issue.get("body") or ""] +
+                                 [(c or {}).get("body") or "" for c in comments or []]), repo)
+        missing = [r for r in asked if r not in seen]
+        if missing:
+            return f"does not record the run {missing[0]}"
+    return ""
 
 
 def flaky_refusal(question: str, context) -> str:
     """Why this flaky-test question may not go to the owner, or "" when it may."""
     if not mentions_flaky(question, context):
         return ""
+    text = f"{question or ''}\n{context or ''}"
     refs = cited_issues(question, context)
-    unchecked = []
+    problems = []
     for repo, number in refs:
         try:
-            if issue_assignees(repo, number):
-                return ""
+            why = tracker_problem(repo, number, text)
         except Exception as e:  # noqa: BLE001 — an unanswered check refuses, it never passes
-            unchecked.append(f"{repo}#{number} ({type(e).__name__})")
-    why = ("the question cites no flaky issue" if not refs else
-           "GitHub could not check " + ", ".join(unchecked) if unchecked else
-           "no cited issue has an assignee")
+            why = f"could not be checked ({type(e).__name__})"
+        if not why:
+            return ""
+        problems.append(f"{repo}#{number} {why}")
+    why = "; ".join(problems) if problems else "the question cites no flaky issue"
     return (f"ask-owner: a flaky test goes to its author, not to the owner, and {why}. "
             f"Run {FLAKY_FIX} ; it files or finds the issue assigned to the author and prints the ask "
-            "for their agent. Cite that issue only if the owner is still needed. Nothing was sent.")
+            "for their agent. Cite that issue, with its test file and scenario, only if the owner is "
+            "still needed. Nothing was sent.")
 
 
 def listed_choices(question: str) -> int:
