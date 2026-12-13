@@ -9,10 +9,12 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
 - At most one automatic switch per session per limit window (WINDOW_S, the provider's usage window),
   kept in `<workspace>/state/limit-auto-switch.json` before the switch starts, so a crash, a restart of
   the monitor or a fallback model that is limited too never switches again: the normal card follows.
+- Only a model's own limit switches (`model_only`): the limit screen names a model the runtime lists, it
+  is the one in use or that is unknown, and another offered model can go on. A limit naming no model is
+  the account's (the account switch, else the card), never a model switch.
 - The model is the first the runtime offers (runtime_models.offer) that is neither the one in use (a
   worker's own, core_limit_hold.worker_model_in_use) nor the one that hit its limit; it is chosen on the
-  limit screen and kept across that screen's Escape. None, or a limit naming no model on a session whose
-  model is unknown: the card.
+  limit screen and kept across that screen's Escape. None: the card.
 - A limit menu on screen gets one Escape first (a /model cannot be typed under it); the switch runs on a
   later tick of the same session, once it is idle at its composer.
 - The core is switched with `switch-model.sh <model> --confirm`, a pool worker with `--target worker
@@ -111,21 +113,28 @@ def _menu_refusal(prompt: Optional[str], pane: Optional[str]) -> Optional[str]:
     return found[0] if found else None
 
 
+def _own_limit(workspace: Path, runtime: Optional[str], prompt: Optional[str], current: Optional[str],
+               pane: Optional[str] = None):
+    """(the model a limit names, the model to go on with) for a model's own limit, else (None, None)."""
+    import runtime_models
+    try:
+        limited = capped(prompt) or _menu_refusal(prompt, pane)
+        if not limited or not runtime_models.lists(Path(workspace), runtime, limited):
+            return None, None
+        if current and current != "default" and limited.lower() not in current.lower():
+            return None, None
+        choice = pick(workspace, runtime, current, limited)
+        return (limited, choice) if choice else (None, None)
+    except Exception:  # noqa: BLE001 - an unread offer leaves the account switch as before
+        return None, None
+
+
 def model_only(workspace: Path, runtime: Optional[str], prompt: Optional[str], current: Optional[str],
                pane: Optional[str] = None) -> Optional[str]:
     """The model a limit names (its screen, else a refusal in the turn the live limit menu opened under) when
     the runtime lists it, it is the model in use or that is unknown, and another offered model can go on: no
     account switch for it. Else None."""
-    import runtime_models
-    try:
-        limited = capped(prompt) or _menu_refusal(prompt, pane)
-        if not limited or not runtime_models.lists(Path(workspace), runtime, limited):
-            return None
-        if current and current != "default" and limited.lower() not in current.lower():
-            return None
-        return limited if pick(workspace, runtime, current, limited) else None
-    except Exception:  # noqa: BLE001 - an unread offer leaves the account switch as before
-        return None
+    return _own_limit(workspace, runtime, prompt, current, pane)[0]
 
 
 def model_only_note(limited: str) -> str:
@@ -183,9 +192,8 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if "choice" in memo:
         limited, choice = memo["limited"], memo["choice"]   # decided on the limit screen, before its Escape
     else:
-        limited = capped(prompt)
-        # A limited model nothing names is never guessed: no switch, the card.
-        choice = pick(workspace, runtime, current, limited) if (limited or current) else None
+        # Only a model's own limit (model_only) switches the model; one naming no model is the account's.
+        limited, choice = _own_limit(workspace, runtime, prompt, current)
         if choice is None:
             memo["settled"] = True
             return NONE

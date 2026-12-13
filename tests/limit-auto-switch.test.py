@@ -10,6 +10,8 @@ has quota, once (src/limit_auto_switch.py, called by core-input-watch.py's auto_
   switch, or a restarted monitor finds the window spent and the normal card follows; no loop.
 - A worker is switched in place (--target worker --shared-folder) and the line says the core's model is unchanged.
 - A limit menu on screen gets one Escape before the switch.
+- Only a limit that names the model in use (model_only) switches the model; one naming no model is the
+  account's, whatever model is set. A setting that cannot be read is off.
 
 No switch runs: the script call is a fake. Run: python3 tests/limit-auto-switch.test.py
 """
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util as u
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -42,6 +45,9 @@ OFFER = [{"arg": "opus", "label": "Opus"}, {"arg": "sonnet", "label": "Sonnet"}]
 REFUSED = "You've reached your Fable limit · resets 3am"
 MENU = ("  You've hit your session limit · resets 4pm\n"
         "  ❯ 1. Stop and wait for limit to reset\n  Enter to confirm · Esc to cancel\n")
+FABLE_MENU = ("  You've reached your Fable limit · resets 4pm\n"
+              "  ❯ 1. Stop and wait for limit to reset\n  Enter to confirm · Esc to cancel\n")
+LISTED = [{"key": k, "arg": k, "label": k.title(), "model": k.title() + " 5"} for k in ("fable", "opus", "sonnet")]
 
 
 class Runner:
@@ -66,6 +72,9 @@ class Base(unittest.TestCase):
         p = mock.patch.object(runtime_models, "offer",
                               lambda ws, rt, current, limited: self.offered.append((current, limited)) or
                               [r for r in OFFER if r["arg"] not in (current, (limited or "").lower())])
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(runtime_models, "entries", lambda ws, rt: [dict(r) for r in LISTED])
         p.start()
         self.addCleanup(p.stop)
         self.keys = []
@@ -129,9 +138,9 @@ class Policy(Base):
 
     def test_a_menu_gets_one_escape_first(self):
         run, memo = Runner(), {}
-        self.assertEqual(self.step(memo, run, prompt=MENU, menu=True), las.ESCAPED)
+        self.assertEqual(self.step(memo, run, prompt=FABLE_MENU, menu=True), las.ESCAPED)
         self.assertEqual((self.keys, run.switches), (["Escape"], []))
-        self.assertIsNone(self.step(memo, run, prompt=MENU, menu=True), "never a second Escape")
+        self.assertIsNone(self.step(memo, run, prompt=FABLE_MENU, menu=True), "never a second Escape")
         self.assertEqual(self.step(memo, run, prompt=None, menu=False), las.SWITCHED)
         self.assertEqual(self.keys, ["Escape"])
 
@@ -161,6 +170,21 @@ class Policy(Base):
             self.assertEqual(self.step({}, Runner(), seat="W", now=30000.0), las.SWITCHED)
         self.assertEqual(self.lines(), [])
 
+    def test_a_limit_naming_no_model_is_the_accounts_whatever_model_is_set(self):
+        for prompt in ("You've hit your session limit · resets 4pm", "You've hit your usage limit · resets 3am"):
+            for current in ("opus", "fable", None):
+                run, memo = Runner(), {}
+                self.assertEqual(self.step(memo, run, prompt=prompt, current=current), las.NONE, (prompt, current))
+                self.assertEqual((run.switches, self.lines(), self.keys), ([], [], []))
+        self.assertEqual(self.step({}, Runner(), prompt=MENU, menu=True, current="opus"), las.NONE)
+        self.assertEqual(self.keys, [], "no Escape for a menu that names no model")
+        self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0))
+
+    def test_a_limit_naming_another_model_than_the_one_in_use_is_not_its_own(self):
+        run = Runner()
+        self.assertEqual(self.step({}, run, current="opus"), las.NONE)
+        self.assertEqual(run.switches, [])
+
     def test_nothing_offered_is_the_card(self):
         with mock.patch.object(runtime_models, "offer", lambda *a: []):
             self.assertEqual(self.step({}, Runner()), las.NONE)
@@ -184,6 +208,28 @@ class Policy(Base):
         (repo / ".env").write_text("MODEL_SWITCH_AUTO_ON_LIMIT=on\n")
         self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "off"}), "off", "env off outranks a host .env on")
         self.assertFalse(las.setting_on(lambda *a, **k: (_ for _ in ()).throw(OSError())))
+
+    def test_a_setting_that_cannot_be_read_is_off(self):
+        repo = self.ws / "repo"
+        (repo / "skills").mkdir(parents=True)
+        for part in ("scripts", "skills/model-switch"):
+            (repo / part).symlink_to(REPO / part)
+        (repo / "src").mkdir()
+        for f in (REPO / "src").iterdir():
+            if f.name != "skill_config.py":
+                (repo / "src" / f.name).symlink_to(f)
+        (repo / "src" / "skill_config.py").write_text("raise SystemExit(3)\n")
+        self.assertEqual(self.setting(repo), "off", "a resolver that fails is off, not the default")
+        (repo / "src" / "skill_config.py").unlink()
+        (repo / "src" / "skill_config.py").symlink_to(REPO / "src" / "skill_config.py")
+        env = repo / ".env"
+        env.write_text("MODEL_SWITCH_AUTO_ON_LIMIT=off\n")
+        env.chmod(0)
+        self.addCleanup(env.chmod, 0o600)
+        if os.access(env, os.R_OK):
+            self.skipTest("running as a user who can read a mode-000 file")
+        self.assertEqual(self.setting(repo), "off", "an owner's off in an unreadable .env stays off")
+        self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "on"}), "off")
 
     def test_the_setting_is_read_through_skill_config_not_a_copy(self):
         src = (REPO / "skills" / "model-switch" / "scripts" / "switch-model.sh").read_text()
@@ -259,13 +305,15 @@ class Monitor(Base):
             self.assertEqual(self.call({}, "blocked-known", "fable-limit", "Switch to Opus and continue", 1.0)[2], [],
                              "the CLI's own switch row is answered by the auto-answer, as before")
             self.assertEqual(self.call({}, "blocked-human", "usage-limit", "x", 1.0, enabled=False)[0], None)
-            did, memo, got = self.call({}, "blocked-human", "usage-limit", "Usage limit reached · resets 3pm", 1.0)
+            did, _, _ = self.call({}, "blocked-human", "usage-limit", "Usage limit reached · resets 3pm", 1.0)
+            self.assertEqual(did, las.NONE, "a limit naming no model is the account's")
+            did, memo, got = self.call({}, "blocked-human", "usage-limit", REFUSED, 1.0)
         self.assertEqual(did, las.SWITCHED)
         self.assertTrue(memo["settled"])
 
     def test_after_an_escape_it_runs_once_the_menu_is_gone_and_the_memo_expires(self):
         with mock.patch("recovery_actions.current_model", lambda ws: "fable"):
-            did, memo, _ = self.call({}, "blocked-human", "session-limit", MENU, 10.0)
+            did, memo, _ = self.call({}, "blocked-human", "session-limit", FABLE_MENU, 10.0)
             self.assertEqual((did, self.keys), (las.ESCAPED, ["Escape"]))
             did, memo, _ = self.call(memo, "idle-ready", None, None, 11.0)
             self.assertEqual(did, las.SWITCHED)
@@ -325,8 +373,8 @@ class WorkerWatcher(unittest.TestCase):
         return M.auto_switch_step(memo, self.ws, "/s.sock", self.SESSION, "claude", "Worker one", state, kind,
                                   prompt, now, True, step=step, send=self.keys.append)
 
-    def test_a_limit_menu_naming_no_model_escapes_then_switches_past_the_capped_model(self):
-        did, memo = self.tick({}, "blocked-human", "session-limit", MENU, 10.0)
+    def test_a_limit_menu_naming_the_workers_model_escapes_then_switches_past_it(self):
+        did, memo = self.tick({}, "blocked-human", "session-limit", FABLE_MENU, 10.0)
         self.assertEqual((did, self.keys, self.run_.switches), (las.ESCAPED, ["Escape"], []))
         self.assertEqual(memo["choice"]["arg"], "opus", "chosen on the limit screen, the worker's fable excluded")
         did, memo = self.tick(memo, "running", None, None, 11.0)
@@ -337,14 +385,20 @@ class WorkerWatcher(unittest.TestCase):
         switch, = self.run_.switches
         self.assertEqual(switch[2], "opus")
         self.assertEqual(switch[-3:], ["--target", "worker", "--shared-folder"])
-        self.assertEqual(las.spent(self.ws, self.SESSION, 12.0)["from"], "fable")
+        self.assertEqual(las.spent(self.ws, self.SESSION, 12.0)["from"], "Fable")
         # A second tick, and a second limit episode in the window, never pick the capped model.
         self.assertEqual(self.tick(memo, "idle-ready", None, None, 13.0)[0], None)
-        self.assertEqual(self.tick({}, "blocked-human", "session-limit", MENU, 20.0)[0], las.SPENT)
+        self.assertEqual(self.tick({}, "blocked-human", "session-limit", FABLE_MENU, 20.0)[0], las.SPENT)
         self.assertEqual([s[2] for s in self.run_.switches], ["opus"])
 
-    def test_a_refused_turn_naming_no_model_switches_past_the_workers_capped_model(self):
+    def test_a_limit_naming_no_model_is_the_accounts_not_a_model_switch(self):
         did, _ = self.tick({}, "blocked-human", "turn-rejected", "You've hit your usage limit · resets 3am", 10.0)
+        self.assertEqual(did, las.NONE)
+        did, _ = self.tick({}, "blocked-human", "session-limit", MENU, 11.0)
+        self.assertEqual((did, self.keys, self.run_.switches), (las.NONE, [], []))
+
+    def test_a_refused_turn_naming_the_workers_model_switches_past_it(self):
+        did, _ = self.tick({}, "blocked-human", "usage-limit", REFUSED, 10.0)
         self.assertEqual(did, las.SWITCHED)
         self.assertEqual(self.run_.switches[0][2], "opus")
 
