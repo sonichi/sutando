@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as td:
     m._LOG_DIR, m._LOG_FILE, m._LOCK_WS = root / "logs", root / "logs" / "gateway-bridge.log", root
     m._GATEWAY_OWNER_DM_HINT = ""
     m._reenroll_identity = lambda: AGENT
-    m._gateway_owner = lambda: OWNER
+    m._gateway_owner = lambda timeout=None: OWNER
     m._WITHHELD_TASK_OUTPUT.clear()
     m._STATE.mkdir(parents=True)
     m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": LEFT, "private": True}))
@@ -227,12 +227,13 @@ with tempfile.TemporaryDirectory() as td:
                 return refusing_left(method, path, payload, timeout)
 
             refusing_left = refuse_then(f"task-timeout-{n}", new_room, lambda _: None)
+            getattr(m, "_REVIEW_ROOM_CREATE_BACKOFF", {}).clear()
             m._req = times_out_once
             logged, got, escaped = [], [], []
             clock = [1000.0]
             with mock.patch.object(m, "_log", logged.append), \
                     mock.patch.object(m.time, "monotonic", lambda: clock[0]):
-                for _ in range(60):
+                for _ in range(120):  # a failed create waits 30 s before the next one
                     try:
                         got.append(m._guarded_result_body(f"task-timeout-{n}", BODY))
                     except Exception as exc:  # noqa: BLE001 - what escaped is what the poll round sees
@@ -285,6 +286,7 @@ with tempfile.TemporaryDirectory() as td:
         m._WITHHELD_TASK_OUTPUT.clear()
         m._WITHHELD_TASK_OUTPUT.update(saved_output)
         getattr(m, "_REVIEW_ROOM_REFUSALS", {}).clear()
+        getattr(m, "_REVIEW_ROOM_CREATE_BACKOFF", {}).clear()
 
 print("PASS: 0 failure(s)" if not fail else "FAIL: withheld review room refusal")
 sys.exit(fail)
