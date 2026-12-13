@@ -3033,6 +3033,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # reply echoing these back could name a thread it was not asked in.
                 "thread_root", "source_room_id",
                 "room_members", "room_member_count", "channel_kind",
+                # The broker's agent-chain run for an agent-sent message (branch below).
+                "agent_chain_run",
                 "task",
                 # Context enrichment (AG2 broker writer side): human room/sender
                 # names + reply reference. Serialized only when the gateway sends
@@ -7271,6 +7273,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         elif f == "addressed_via":
             if task.get(f) == "owner":  # the broker's one value; anything else is no claim
                 lines.append("addressed_via: owner")
+        elif f == "agent_chain_run":
+            _run = task.get(f)
+            # Length first: int() raises past ~4300 digits, which would wedge the task.
+            if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
+                    and _run.isdigit() and int(_run) > 0):
+                lines.append(f"agent_chain_run: {int(_run)}")
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
