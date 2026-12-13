@@ -8336,6 +8336,36 @@ def check_disk_space() -> dict:
     return {"name": name, "status": "ok", "detail": where}
 
 
+UPTIME_WARN_DAYS = 40
+
+
+def _boottime_epoch() -> "int | None":
+    """Boot time (epoch s) parsed from `sysctl -n kern.boottime`; None when unparsable."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"\bsec\s*=\s*(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def check_host_uptime(platform: Optional[str] = None, boottime=None, now: Optional[float] = None) -> dict:
+    """WARN when a macOS host has been up longer than UPTIME_WARN_DAYS."""
+    name = "host-uptime"
+    if (sys.platform if platform is None else platform) != "darwin":
+        return {"name": name, "status": "ok", "detail": "not macOS — skipped"}
+    boot = (boottime or _boottime_epoch)()
+    if boot is None:
+        return {"name": name, "status": "warn", "detail": "could not read kern.boottime — uptime probe did not run"}
+    days = ((time.time() if now is None else now) - boot) / 86400
+    if days > UPTIME_WARN_DAYS:
+        return {"name": name, "status": "warn",
+                "detail": (f"up {days:.0f} days; macOS stops expiring TIME_WAIT sockets near 49.7 days, "
+                           "exhausting ports (EADDRNOTAVAIL) — reboot at a convenient time")}
+    return {"name": name, "status": "ok", "detail": f"up {days:.0f} days"}
+
+
 def installed_skills_dir() -> Path:
     """Where skills/install.sh links installed skills; the repo's own skills/ is the shipped copy."""
     return Path(claude_home_path("skills"))
@@ -14255,6 +14285,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_runtime_identity())
     checks.append(check_live_tree_drift())
     checks.append(check_disk_space())
+    checks.append(check_host_uptime())
     checks.append(check_system_load())
 
     # Last, and only when this host declares any: a user probe must never
