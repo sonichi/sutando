@@ -5,6 +5,9 @@ Declared as this skill's `result_gate` (skills/MANIFEST.md); `src/result_publish
 `check(path, text)` before publishing. It decides on structured signals only, never on the
 message's words: the result is a `task-*` result, its task file is the owner's (`access_tier`
 owner or absent) and an ordinary message (no cron source, card click or event playbook header).
+Headers come from the strict task-last parse, or, when `task_layout: mid` sits above `task:`, from
+the gateway's trusted task-mid scan: its body is one line and its `access_tier` is written below it,
+last, so a tier typed into the message cannot win.
 Such a body must carry a line `commitment: <id>` for each row this task recorded (the row's
 `from` is the task), and only those, or `commitment: none` when it recorded none. The agent judges intent; the gate only requires that
 the judgement was written down. The marker lines are removed from the published body.
@@ -37,7 +40,12 @@ def _task_headers(path: Path) -> Tuple[Optional[str], Optional[dict]]:
     found = archive.find_task_file(tasks_dir, task_id) or protocol.find_archived_task(tasks_dir, task_id)
     if found is None:
         return task_id, None
-    return task_id, protocol.parse_task_headers(found.read_text(encoding="utf-8")).headers
+    raw = found.read_text(encoding="utf-8")
+    parsed = protocol.parse_task_headers(raw)
+    # Only the gateway's prefix may opt into the trusted task-mid layout.
+    if (parsed.headers.get("task_layout") or "").strip() == "mid":
+        parsed = protocol.parse_task_headers_trusted(raw)
+    return task_id, parsed.headers
 
 
 def _owner_message(h: dict) -> bool:
