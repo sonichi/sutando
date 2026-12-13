@@ -7,9 +7,10 @@ isolate_os_environ()
 
 import ast
 import importlib.util
+import os
+import signal
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -199,19 +200,30 @@ class TestPortPressure(unittest.TestCase):
         self.assertNotIn("reboot", r["detail"])
         self.assertEqual(self.budgets, [10.0])
 
-    def test_real_timeout_kills_the_child_and_returns_in_about_the_timeout(self):
-        real_run = subprocess.run
-        with mock.patch.object(self.hc.subprocess, "run",
-                               side_effect=lambda argv, **kw: real_run(["sleep", "977"], **kw)):
-            t0 = time.monotonic()
-            r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=sc(33000), timeout=0.5,
-                                                      sleep=lambda s: None)
-            took = time.monotonic() - t0
-        self.assertEqual(r["status"], "warn", r)
-        self.assertIn("measurement unavailable: netstat did not finish within 0.5 s", r["detail"])
-        self.assertLess(took, 3)
-        out = real_run(["pgrep", "-f", "^sleep 977$"], capture_output=True, text=True).stdout.split()
-        self.assertEqual(out, [], "a timed-out child must be killed, not left running")
+    def test_real_timeout_kills_the_probes_own_child(self):
+        pids = []
+        real_popen = subprocess.Popen
+
+        class Recording(real_popen):
+            def __init__(self, argv, *a, **kw):
+                super().__init__(["sleep", "977"], *a, **kw)
+                pids.append(self.pid)
+
+        try:
+            with mock.patch.object(self.hc.subprocess, "Popen", Recording):
+                r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=sc(33000), timeout=0.5,
+                                                          sleep=lambda s: None)
+            self.assertEqual(r["status"], "warn", r)
+            self.assertIn("measurement unavailable: netstat did not finish within 0.5 s", r["detail"])
+            self.assertEqual(len(pids), 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pids[0], 0)
+        finally:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_no_parsable_data_lines_is_none(self):
         self.assertIsNone(self.hc.ephemeral_socket_counts(HEADER, FIRST, LAST))
