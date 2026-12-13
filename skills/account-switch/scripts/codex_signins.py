@@ -5,7 +5,7 @@ Each saved sign-in is the whole `auth.json` Codex wrote, kept as generic-passwor
 SAVED_SERVICE. A Codex `auth.json` is larger than one `security -i` line can carry, so it is kept in parts:
 account `<key>.<gen>.<n>` for each part (base64) of one write (`gen`, 8 hex, new per write). The index
 `<workspace>/state/codex-signins.json` (0600) holds per key the label (the email), which write is current
-(`gen`, `parts`), a salted 16-hex fingerprint of the whole sign-in to tell a read whole, and the earlier keys
+(`gen`, `parts`), a domain-separated 16-hex fingerprint of the whole sign-in to tell a read whole, and the earlier keys
 an account was known by (`aliases`); never a token. A new write is read back whole before the index points at
 it, and only then is the previous write's parts removed, so a failed save never loses the copy it replaced.
 
@@ -384,10 +384,10 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
             for path, file_key, auth, label in _desktop_files(Path(store)):
                 ident = identity(auth)
                 if ident is None:
-                    left.append({"file": path.name, "why": "it names no ChatGPT account"})
+                    left.append({"file": path.name, "why": "it names no ChatGPT account", "retry": False})
                     continue
                 if file_key not in (ident[0], legacy_key(auth)):
-                    left.append({"file": path.name, "why": "its name is not that account's"})
+                    left.append({"file": path.name, "why": "its name is not that account's", "retry": False})
                     continue
                 found.append((file_key != ident[0], path, file_key, auth, ident))
         for _, path, file_key, auth, (key, label) in sorted(found, key=lambda f: f[0]):
@@ -403,7 +403,7 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
                         accounts[key] = dict(entry, aliases=sorted({*(entry.get("aliases") or []), file_key}))
                         _write_index(ws, accounts)
             except (NotSaved, OSError) as e:
-                left.append({"file": path.name, "why": str(e) if isinstance(e, NotSaved) else type(e).__name__})
+                left.append({"file": path.name, "why": str(e) if isinstance(e, NotSaved) else type(e).__name__, "retry": True})
                 continue
             if retire and auth_of(ws, key) is not None:
                 done.append(path)

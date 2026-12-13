@@ -313,7 +313,7 @@ def profile_of(acct):
             "organization": {"uuid": acct["organizationUuid"], "name": acct.get("organizationName", "")}}
 
 
-class ClaudeImport(Keychain):
+class ClaudeBase(Keychain):
     def setUp(self):
         super().setUp()
         self.store = self.app / "accounts" / "claude"
@@ -339,6 +339,11 @@ class ClaudeImport(Keychain):
         if proven is not None:
             self.answers[token["accessToken"]] = proven
 
+    def read_saved(self, key):
+        return next(i["p"] for i in self.items() if i["s"] == cs.SAVED_SERVICE and i["a"] == key)
+
+
+class ClaudeImport(ClaudeBase):
     def test_one_email_in_two_organisations_keeps_two_copies(self):
         self.desktop("a" * 16, "alice@example.com", oauth("a1"), meta=ACCT_A, proven=ACCT_A)
         # The desktop kept the identity of the other organisation beside this copy: the token's own wins.
@@ -349,9 +354,6 @@ class ClaudeImport(Keychain):
         self.assertEqual(set(saved), {cs.account_digest(ACCT_A), cs.account_digest(ACCT_A2)})
         self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_A2))), oauth("a2"))
         self.no_secret_in_files("tok-SECRET-")
-
-    def read_saved(self, key):
-        return next(i["p"] for i in self.items() if i["s"] == cs.SAVED_SERVICE and i["a"] == key)
 
     def test_without_a_profile_answer_the_kept_identity_files_it_and_none_leaves_it(self):
         self.desktop("a" * 16, "alice@example.com", oauth("a1"), meta=ACCT_A)
@@ -424,7 +426,64 @@ class ClaudeImport(Keychain):
             json.loads(out.getvalue())
 
 
-class ClaudeEdges(ClaudeImport):
+class ClaudeRetire(ClaudeBase):
+    """A desktop entry is retired only once the copy here that covers it reads back usable now."""
+
+    def drop_saved_item(self, key):
+        self.keychain.write_text(json.dumps([i for i in self.items()
+                                             if not (i["s"] == cs.SAVED_SERVICE and i["a"] == key)]))
+
+    def test_an_index_entry_with_no_readable_item_keeps_the_desktop_entry(self):
+        accounts = cs._index(self.ws)
+        cs._keep(self.ws, accounts, cs.account_digest(ACCT_A), cs._identity(ACCT_A), oauth("kept-a"))
+        with mock.patch.object(cs, "_read", side_effect=cs.KeychainError("security exited 51")):
+            self.assertFalse(cs._covered(self.ws, cs.account_digest(ACCT_A), ""), "an unreadable item proves nothing")
+        self.drop_saved_item(cs.account_digest(ACCT_A))  # listed here, but its item is gone
+        self.desktop("a" * 16, "alice@example.com", oauth("older-a"), proven=ACCT_A)
+        got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual(got["retired"], 0)
+        self.assertEqual([(x["key"], x["retry"]) for x in got["left"]], [("a" * 16, True)])
+        self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {"a" * 16})
+
+    def test_a_destination_forgotten_since_the_first_import_is_not_taken_as_proof(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
+        self.desktop("e" * 16, "alice@example.com", oauth("older-a"), proven=ACCT_A)
+        cs.import_desktop(self.ws, self.store)  # a1 saved; older-a found to be A's and remembered
+        key = cs.account_digest(ACCT_A)
+        self.drop_saved_item(key)
+        got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual(got["retired"], 0, "a remembered account is a shortcut, not a read-back")
+        self.assertEqual(sorted(x["key"] for x in got["left"]), ["a" * 16, "e" * 16])
+        self.assertEqual(len(json.loads((self.store / "index.json").read_text())), 2)
+        accounts = cs._index(self.ws)
+        accounts.pop(key)
+        cs._write_index(self.ws, accounts)  # forgotten here altogether: the desktop's copies are taken again
+        again = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual((again["imported"], again["retired"], again["left"]), (["alice@example.com · Acme"], 2, []))
+
+
+class CardRetries(Keychain):
+    def test_a_folder_is_marked_done_only_when_nothing_left_can_be_taken_later(self):
+        acc = suite.acc
+        store = self.app / "accounts" / "codex"
+        store.mkdir(parents=True)
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        answers = iter([{"left": [{"file": "x.json", "why": "the Keychain refused it", "retry": True}]},
+                        {"left": [{"file": "y.json", "why": "it names no ChatGPT account", "retry": False}]}])
+        calls = []
+
+        def importer(todo):
+            calls.append(todo)
+            return next(answers)
+        acc._import_once(self.ws, mark.name, [store], importer)
+        self.assertFalse(mark.exists(), "a copy left over a passing error is tried on the next card")
+        acc._import_once(self.ws, mark.name, [store], importer)
+        self.assertTrue(mark.exists())
+        acc._import_once(self.ws, mark.name, [store], importer)
+        self.assertEqual(len(calls), 2, "a folder with nothing retryable left is not read again")
+
+
+class ClaudeEdges(ClaudeBase):
     def test_a_partial_or_refused_profile_proves_nothing(self):
         self.assertIsNone(cs._profile_account(oauth("x")), "no answer")
         with mock.patch.object(cs, "_profile_get", return_value=(401, b"")):

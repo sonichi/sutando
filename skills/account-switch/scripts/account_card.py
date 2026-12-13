@@ -312,7 +312,8 @@ def _desktop_data() -> Optional[Path]:
 
 
 def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
-    """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly."""
+    """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly. A
+    folder is marked done only when nothing it left could be taken on a later try."""
     mark = ws / "state" / mark_name
     seen = _read_json(mark).get("stores") or []
     todo = [d for d in stores if d.is_dir() and str(d) not in seen]
@@ -320,6 +321,8 @@ def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
         return
     try:
         got = importer(todo)
+        if any(x.get("retry") for x in got["left"]):
+            return  # a copy left over a passing error (an unreadable item, a failed save) is tried again
         from local_record import write_whole
         write_whole(mark, {"stores": sorted({*seen, *map(str, todo)}), "left": len(got["left"])})
     except (codex_signins.NotSaved, signins.KeychainError, OSError):

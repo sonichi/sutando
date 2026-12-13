@@ -46,7 +46,7 @@ a new key with "Add API key…".
   A Codex core's ChatGPT sign-ins are kept by `scripts/codex_signins.py`: each whole `auth.json` in this
   computer's Keychain (service `Sutando saved Codex sign-in`, in base64 parts because one `security -i` line
   cannot carry a whole one), and `<workspace>/state/codex-signins.json` (0600) naming per key the label (the
-  email), which write is current and a salted fingerprint of it; never a token. A new copy is read back whole
+  email), which write is current and a domain-separated fingerprint of it; never a token. A new copy is read back whole
   before the index names it, and only then is the previous one removed. `post` saves the signed-in account
   first, so a later sign-in never loses it. The other saved accounts are items of the "Account" menu (below).
   The key on a button is 16 hex of a hash of Codex's account id and the person's email (one ChatGPT workspace

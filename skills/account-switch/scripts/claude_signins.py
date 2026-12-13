@@ -909,7 +909,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 
 DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
 DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
-# {desktop key: fingerprint} of copies already taken or found here: not asked about again while unchanged.
+# {desktop key: {fp, key}}: the account a desktop copy was found to be, so it is not asked about again while unchanged.
 DESKTOP_SEEN = ("state", "claude-signins-desktop-seen.json")
 
 
@@ -946,7 +946,7 @@ def _read_seen(ws: Path) -> dict:
         data = json.loads(ws.joinpath(*DESKTOP_SEEN).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
 
 def _read_desktop_index(path: Path) -> dict:
@@ -964,10 +964,12 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     account its token is, unless this store already holds that sign-in (same token fingerprint) or a working
     copy of that account (it is the one the core last kept). The account is the one Anthropic's profile names
     for the token; with no answer, the identity the desktop kept beside the copy. A copy that holds no
-    sign-in, or whose account cannot be told, is left and reported. Nothing in the Keychain is deleted.
+    sign-in, or whose account cannot be told, is left and reported; `retry` says whether a later run may take
+    it (an unreadable item, a failed save, no answer about whose it is). Nothing in the Keychain is deleted.
 
-    With `retire`, the desktop's index keeps only what was left: the rest moves to `index.migrated.json`,
-    once each moved copy reads back from this store."""
+    With `retire`, a desktop entry leaves the desktop's index (for `index.migrated.json`) only once the copy here
+    that covers it, imported or already held, is listed and reads back as a usable sign-in now; one that does not
+    stays in the desktop's index and is reported as left."""
     store = Path(store)
     listed = _read_desktop_index(store / DESKTOP_INDEX)
     imported, duplicates, left, moved = [], 0, [], []
@@ -978,52 +980,69 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             try:
                 oauth = _oauth_of(_read(DESKTOP_PREFIX + dkey))
             except KeychainError as e:
-                left.append({"key": dkey, "why": f"its Keychain copy could not be read ({e})"})
+                left.append({"key": dkey, "why": f"its Keychain copy could not be read ({e})", "retry": True})
                 continue
             if oauth is None:
-                left.append({"key": dkey, "why": "its Keychain copy holds no sign-in"})
+                left.append({"key": dkey, "why": "its Keychain copy holds no sign-in", "retry": False})
                 continue
-            owner = _owner(accounts, _fp(oauth))
-            if owner is not None or seen.get(dkey) == _fp(oauth):
+            fp = _fp(oauth)
+            # The account resolved before is a lookup shortcut only; retiring reads the copy here back regardless.
+            cached = seen.get(dkey) or {}
+            owner = _owner(accounts, fp) or (cached.get("key") if cached.get("fp") == fp else None)
+            if owner in accounts:
                 duplicates += 1
-                moved.append((dkey, None, ""))
+                moved.append((dkey, owner, ""))
                 continue
             meta, proven = _desktop_meta(store, dkey), _profile_account(oauth)
             # The profile says whose the token is; the desktop's kept identity adds names when it agrees.
             acct = meta if meta and (proven is None or account_digest(meta) == account_digest(proven)) else proven
             key = account_digest(acct) if acct else None
             if not key:
-                left.append({"key": dkey, "why": "whose sign-in it is could not be told"})
+                left.append({"key": dkey, "why": "whose sign-in it is could not be told", "retry": True})
                 continue
             entry = accounts.get(key)
             if entry is not None and entry.get("dead") is not True:
                 duplicates += 1
-                moved.append((dkey, None, ""))
-                seen[dkey] = _fp(oauth)
+                moved.append((dkey, key, ""))
+                seen[dkey] = {"fp": fp, "key": key}
                 continue
             try:
                 _keep(ws, accounts, key, acct, oauth)
             except (KeychainError, OSError) as e:
-                left.append({"key": dkey, "why": f"it could not be saved here ({type(e).__name__})"})
+                left.append({"key": dkey, "why": f"it could not be saved here ({type(e).__name__})", "retry": True})
                 continue
             imported.append(label_of(acct))
-            moved.append((dkey, key, _fp(oauth)))
+            moved.append((dkey, key, fp))
         try:
             from local_record import write_whole
             write_whole(ws.joinpath(*DESKTOP_SEEN), seen)
         except OSError:
             pass  # asked about again next time
-        retired = _retire_desktop(store, listed, moved) if retire else 0
+        retired = _retire_desktop(ws, store, listed, moved, left) if retire else 0
     return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired}
 
 
-def _retire_desktop(store: Path, listed: dict, moved: list) -> int:
-    """The desktop's index without the copies this store now holds (each checked by reading it back)."""
+def _covered(ws: Path, key: str, fp: str) -> bool:
+    """Whether `key` is listed here and its saved copy reads back usable now (as the sign-in `fp`, when given)."""
+    if key not in _index(ws):
+        return False
+    if fp:
+        return _holds_saved(key, fp)
+    try:
+        return _usable(_parsed(_read(SAVED_SERVICE, key))) is not None
+    except KeychainError:
+        return False
+
+
+def _retire_desktop(ws: Path, store: Path, listed: dict, moved: list, left: list) -> int:
+    """The desktop's index without the copies this store now covers, each read back first; the rest are left."""
     from local_record import write_text_whole
     gone = {}
     for dkey, key, fp in moved:
-        if key is None or _holds_saved(key, fp):
+        if _covered(ws, key, fp):
             gone[dkey] = listed[dkey]
+        else:
+            left.append({"key": dkey, "why": "its copy here could not be read back", "retry": True})
     if not gone:
         return 0
     before = _read_desktop_index(store / DESKTOP_RETIRED)
