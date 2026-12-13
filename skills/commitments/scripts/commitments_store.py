@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """The owner's deferred commitments: one local cache, the only writer of it, and its room mirror.
 
-A row keeps its source's audience, read only from the `--from` task file's own headers (never a
-caller's word). Its full content (quote, link, action, trigger) is filed only when that task came
-from the commitments room itself; a row from anywhere else (the owner's DM, another
-room) is filed as its id, holder, trigger kind, status, deadline and the `--summary` the agent
-wrote to be shared, and stays local-only without one.
+The quote, link, action and trigger never leave the local cache. A room row carries only the id,
+holder, trigger kind, status, deadline and the `--summary` the agent wrote to be shared; a row
+without a summary stays local-only.
 
 `<workspace>/state/commitments.json` holds every commitment this host recorded. Each change goes
 through `mutate` (a lock, then a staged file renamed whole) and bumps the record's `rev`; a record
@@ -54,22 +52,15 @@ SCHEMA = {
          "options": [_opt("open", "Open", "red", "todo"), _opt("due", "Due", "yellow", "doing"),
                      _opt("done", "Done", "green", "done"), _opt("dropped", "Dropped", "gray", "done")]},
         {"id": "holder", "name": "Holder", "type": "text"},
-        {"id": "asked_by", "name": "Asked by", "type": "text"},
-        {"id": "quote", "name": "Quote", "type": "text"},
-        {"id": "link", "name": "Link", "type": "text"},
-        {"id": "trigger", "name": "Trigger", "type": "text"},
         {"id": "trigger_kind", "name": "Trigger kind", "type": "text"},
         {"id": "deadline", "name": "Deadline", "type": "text"},
-        {"id": "created_at", "name": "Created", "type": "text"},
-        {"id": "fired_at", "name": "Fired", "type": "text"},
-        {"id": "done_at", "name": "Done", "type": "text"},
         {"id": "commitment_id", "name": "Commitment id", "type": "text"},
         {"id": "host", "name": "Host", "type": "text"},
         {"id": "recovery", "name": "Recovery", "type": "text"},
     ],
     "views": [
         {"id": "board", "name": "Board", "layout": "board", "groupBy": "status",
-         "hidden": ["commitment_id", "host", "recovery", "trigger_kind"],
+         "hidden": ["commitment_id", "host", "recovery"],
          "filter": [{"prop": "recovery", "op": "empty"}]},
         {"id": "table", "name": "Table", "layout": "table", "hidden": ["host", "recovery"],
          "filter": [{"prop": "recovery", "op": "empty"}]},
@@ -154,21 +145,6 @@ def _clean(value, name: str, required: bool = True) -> Optional[str]:
     return value or None
 
 
-def task_room(workspace: Path, task_id: str) -> Optional[str]:
-    """The room the task came from (`source_room_id`, else `channel_id`); None when unknown."""
-    import local_task_protocol as protocol  # noqa: PLC0415
-    import task_archive as archive  # noqa: PLC0415
-    tasks = Path(workspace) / "tasks"
-    try:
-        found = archive.find_task_file(tasks, task_id) or protocol.find_archived_task(tasks, task_id)
-        if found is None:
-            return None
-        h = protocol.parse_task_headers(found.read_text(encoding="utf-8")).headers
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
-    return (h.get("source_room_id") or h.get("channel_id") or "").strip() or None
-
-
 def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
         link=None, deadline=None, summary=None) -> dict:
     from commitments_triggers import parse  # noqa: PLC0415
@@ -181,8 +157,6 @@ def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
            "status": "open", "deadline": deadline or None, "created_at": now_iso(), "fired_at": None,
            "done_at": None, "from_task": _clean(from_task, "from"), "rev": 1, "synced_rev": 0,
            "summary": _clean(summary, "summary", False)}
-    room = task_room(workspace, rec["from_task"])
-    rec["source_audience"] = f"room:{room}" if room else "private"
 
     def _add(records):
         ids = {r.get("id") for r in records}
@@ -234,31 +208,17 @@ def row_id(cid: str) -> str:
 SHAREABLE = ("holder", "trigger_kind", "status", "deadline")
 
 
-def shared_in(rec: dict, room: Optional[str]) -> bool:
-    """True when the row came from `room` itself, so the room may hold all of it."""
-    return bool(room) and rec.get("source_audience") == f"room:{room}"
-
-
-def cells(rec: dict, host: str, room: Optional[str] = None) -> Optional[dict]:
-    """The row's cells for `room`; None when it may not be filed there (private, no summary)."""
-    if shared_in(rec, room):
-        out = {k: rec.get(k) for k in FIELDS if k not in ("id", "action")}
-        out["name"] = rec.get("action")
-    elif rec.get("summary"):
-        out = {k: rec.get(k) for k in SHAREABLE}
-        out["name"] = rec["summary"]
-    else:
+def cells(rec: dict, host: str) -> Optional[dict]:
+    """The row's cells for the room: the shareable fields and the summary; None without a summary."""
+    if not rec.get("summary"):
         return None
-    out.update({"commitment_id": rec.get("id"), "host": host})
+    out = {k: rec.get(k) for k in SHAREABLE}
+    out.update({"name": rec["summary"], "commitment_id": rec.get("id"), "host": host})
     return out
 
 
-def body(rec: dict, room: Optional[str] = None) -> str:
-    if not shared_in(rec, room):
-        return f"# Commitment\n\n{rec.get('summary')}\n\nThe ask's own words stay where it was made.\n"
-    quote = "\n".join("> " + ln for ln in (rec.get("quote") or "").splitlines())
-    return (f"# Asked\n\n{quote}\n\n{rec.get('link') or ''}\n\n# Action\n\n{rec.get('action')}\n\n"
-            f"# Trigger\n\n`{rec.get('trigger')}`\n")
+def body(rec: dict) -> str:
+    return f"# Commitment\n\n{rec.get('summary')}\n\nThe ask's own words stay with the agent that recorded it.\n"
 
 
 def room_client(workspace: Path, adapter: Optional[Path] = None) -> Tuple[object, str]:
@@ -279,16 +239,16 @@ def room_client(workspace: Path, adapter: Optional[Path] = None) -> Tuple[object
     return store.client, room
 
 
-def sync(workspace: Path, client, host: str, room: Optional[str] = None) -> Tuple[List[str], List[str]]:
+def sync(workspace: Path, client, host: str) -> Tuple[List[str], List[str]]:
     """(filed ids, errors): each held record pushed to the room, then marked at the rev it pushed;
     a record the room may not hold (`cells` None) is marked without being sent."""
     filed, errors = [], []
     for rec in [r for r in read(workspace) if int(r.get("rev") or 0) > int(r.get("synced_rev") or 0)]:
         rid, rev = row_id(rec["id"]), int(rec.get("rev") or 0)
-        row = cells(rec, host, room)
+        row = cells(rec, host)
         try:
             if row is not None:
-                res = client.add_row(SCHEMA, rid, row, body(rec, room)) or {}
+                res = client.add_row(SCHEMA, rid, row, body(rec)) or {}
                 if not res.get("created"):
                     client.set_cells(SCHEMA, rid, row)
         except Exception as exc:  # noqa: BLE001

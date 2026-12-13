@@ -61,12 +61,10 @@ row of the "Commitments" database in the owner's agents room: the room the insta
 pending-questions store uses, through its room client. While that room is unreachable the change is
 held in the cache and `due` files it later. Rows are evaluated by the host that recorded them.
 
-A row keeps its source's audience. The room gets the quote, link, action and trigger only when the
-ask was made in that room, read only from the `--from` task file's own headers (`source_room_id`,
-else `channel_id`); no flag can set it, and an unresolvable origin is private. From anywhere else, such
-as the owner's DM, the room row carries only the id, holder, trigger kind, status, deadline and the
-`--summary` you wrote to be shared; without `--summary` it stays local. Holder and owner messages
-for such a row use the summary too.
+The quote, link, action and trigger never leave the local cache, whichever room the ask came from.
+The room row carries only the id, holder, trigger kind, status, deadline and the `--summary` you
+wrote to be shared; without `--summary` the row stays local. Holder mentions and owner notices name
+the row by its summary too.
 
 ## The intake gate
 

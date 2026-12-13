@@ -18,7 +18,7 @@ row as `id<TAB>holder<TAB>action`. Exit 2 on bad input or an unreadable cache.
 Each send is claimed first, under the cache lock: one pass wins the claim, and a claim left by a
 pass that died mid-send is never sent again (the send may have happened); after LEASE_SEC it is
 closed as uncertain and reported, while the row keeps printing as due every pass.
-A row that did not come from the commitments room is named there only by its id and `--summary`.
+A room or a notice names a row only by its id and `--summary`, never by the ask's own words.
 """
 from __future__ import annotations
 
@@ -50,17 +50,15 @@ LEASE_SEC = 900
 SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
 
 
-def describe(rec: dict, room: Optional[str]) -> str:
-    """What may be said about the row in `room`: the action only where the ask was made."""
-    if store.shared_in(rec, room):
-        return f"{rec['action']} ({rec['trigger']})"
+def describe(rec: dict) -> str:
+    """What a room or a notice may say about the row: its summary, never the ask's own words."""
     return rec.get("summary") or "details are on the recording host (`commitments.py list --all`)"
 
 
 def _notify_holder(rec: dict, room: Optional[str]) -> str:
     if not room:
         return NOT_SENT
-    text = (f"Commitment {rec['id']} is due: {describe(rec, room)}. "
+    text = (f"Commitment {rec['id']} is due: {describe(rec)}. "
             f"When done: python3 skills/commitments/scripts/commitments.py done {rec['id']}")
     rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
                              "mention", rec["holder"], text, room])
@@ -72,7 +70,7 @@ def _notify_holder(rec: dict, room: Optional[str]) -> str:
 
 
 def _surface_owner(rec: dict, room: Optional[str]) -> str:
-    question = (f"Overdue commitment {rec['id']}: {describe(rec, room)}, deadline {rec['deadline']}. "
+    question = (f"Overdue commitment {rec['id']}: {describe(rec)}, deadline {rec['deadline']}. "
                 "Do it now, or drop it?")
     rc, out = triggers._run([sys.executable, str(REPO / "scripts" / "ask-owner.py"), question,
                              "--unless-open"], timeout=120)
@@ -180,7 +178,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
         _send_once(ws, rec, "surfaced_at", lambda rec=rec: hooks.surface_owner(rec, room), hooks, out,
                    "surfaced", "overdue notice to the owner", lambda r: store.overdue(r, now))
     if client is not None:
-        out["filed"], errs = store.sync(ws, client, hooks.host(), room)
+        out["filed"], errs = store.sync(ws, client, hooks.host())
         out["errors"] += errs
     out["due"] = [r for r in store.read(ws) if r.get("status") == "due"]
     return out
@@ -191,7 +189,7 @@ def _try_sync(ws: Path, hooks: Hooks) -> None:
     if client is None:
         print(f"commitments: held locally, room not reached ({why}); `due` files it", file=sys.stderr)
         return
-    _, errors = store.sync(ws, client, hooks.host(), why)
+    _, errors = store.sync(ws, client, hooks.host())
     for e in errors:
         print(f"commitments: held locally, {e}; `due` files it", file=sys.stderr)
 

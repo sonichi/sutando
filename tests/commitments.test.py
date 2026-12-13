@@ -94,9 +94,9 @@ class _Ws(unittest.TestCase):
             rc = commitments.main(list(argv), workspace=self.ws, hooks=h or hooks())
         return rc, out.getvalue()
 
-    def add(self, trigger="pr:acme/widget#42:deployed", *extra, h=None, shared=True):
-        if shared:
-            (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !agents:hs\ntask: hi\n")
+    def add(self, trigger="pr:acme/widget#42:deployed", *extra, h=None, summary="a shareable line"):
+        if summary is not None:
+            extra = ("--summary", summary) + extra
         rc, out = self.cli("add", *ADD, "--trigger", trigger, *extra, h=h)
         self.assertEqual(rc, 0)
         return out.strip()
@@ -336,57 +336,49 @@ class Due(_Ws):
 
 
 class Privacy(_Ws):
-    def sent(self, room):
-        return json.dumps(room.rows)
+    SECRETS = ("once it's live, share it with the three testers", "https://chat.example/m/1",
+               "share it with the three testers", "pr:acme/widget#42")
 
-    def test_a_private_source_files_only_shareable_fields(self):
+    def assert_nothing_private_sent(self, room):
+        sent = json.dumps(room.rows)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, sent)
+
+    def test_a_dm_source_files_only_shareable_fields(self):
         room = FakeRoom()
         (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !dm:hs\ntask: hi\n")
-        a = self.add(FIRE, "--summary", "share a feature with testers once it ships", "--link",
-                     "https://chat.example/m/1", h=hooks(room=room), shared=False)
-        self.assertEqual(self.rec(a)["source_audience"], "room:!dm:hs")
-        sent = self.sent(room)
-        for secret in ("once it's live, share it with the three testers", "https://chat.example/m/1",
-                       "the three testers\""):
-            self.assertNotIn(secret, sent)
+        a = self.add("pr:acme/widget#42:deployed", "--link", "https://chat.example/m/1", h=hooks(room=room),
+                     summary="ship-follow-up for a feature")
+        self.assert_nothing_private_sent(room)
         row = room.rows[store.row_id(a)]
-        self.assertEqual(row["name"], "share a feature with testers once it ships")
-        self.assertNotIn("quote", row)
-        self.assertNotIn("link", row)
-        self.assertNotIn("trigger", row)
-        self.assertEqual(row["trigger_kind"], "check")
+        self.assertEqual(set(row), {"name", "holder", "trigger_kind", "status", "deadline", "commitment_id", "host"})
+        self.assertEqual((row["name"], row["trigger_kind"]), ("ship-follow-up for a feature", "pr"))
 
-    def test_a_private_source_without_a_summary_stays_local(self):
+    def test_a_same_room_task_still_files_no_quote_or_link(self):
         room = FakeRoom()
-        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room), shared=False)
-        self.assertEqual(self.rec(a)["source_audience"], "private")
+        (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !agents:hs\ntask: hi\n")
+        a = self.add("pr:acme/widget#42:deployed", "--link", "https://chat.example/m/1", h=hooks(room=room))
+        self.assert_nothing_private_sent(room)
+        self.assertIn(store.row_id(a), room.rows)
+        self.assertEqual(self.rec(a)["quote"], ADD[3])
+
+    def test_without_a_summary_the_row_stays_local(self):
+        room = FakeRoom()
+        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room), summary=None)
         self.assertEqual(room.rows, {})
         self.cli("done", a, h=hooks(room=room))
         self.assertEqual(room.rows, {})
 
-    def test_the_holder_message_for_a_private_row_names_no_action(self):
-        a = self.add(FIRE, "--summary", "a shareable line", shared=False)
-        rec = self.rec(a)
-        self.assertEqual(commitments.describe(rec, "!agents:hs"), "a shareable line")
-        self.assertNotIn("testers", commitments.describe(rec, "!agents:hs"))
+    def test_notices_name_the_summary_only(self):
+        a = self.add(FIRE, summary="a shareable line")
+        self.assertEqual(commitments.describe(self.rec(a)), "a shareable line")
+        b = self.add(FIRE, summary=None)
+        self.assertNotIn("testers", commitments.describe(self.rec(b)))
 
-    def test_a_row_from_the_commitments_room_is_filed_whole(self):
-        room = FakeRoom()
-        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room))
-        row = room.rows[store.row_id(a)]
-        self.assertEqual((row["quote"], row["link"]), (ADD[3], "https://chat.example/m/1"))
-
-    def test_a_supplied_origin_cannot_widen_the_audience(self):
-        room = FakeRoom()
-        (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !dm:hs\ntask: hi\n")
+    def test_no_flag_sets_an_audience(self):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            self.cli("add", *ADD, "--trigger", FIRE, "--source-room", "!agents:hs", h=hooks(room=room))
-        with self.assertRaises(TypeError):
-            store.add(self.ws, asked_by="o", quote="q", holder="h", trigger=FIRE, action="x",
-                      from_task="task-chat-1", source_room="!agents:hs")
-        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room), shared=False)
-        self.assertEqual(self.rec(a)["source_audience"], "room:!dm:hs")
-        self.assertEqual(room.rows, {})
+            self.cli("add", *ADD, "--trigger", FIRE, "--source-room", "!agents:hs")
+        self.assertEqual(store.read(self.ws), [])
 
 
 class Gate(_Ws):
