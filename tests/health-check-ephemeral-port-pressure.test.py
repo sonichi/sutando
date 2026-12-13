@@ -157,9 +157,21 @@ class TestPortPressure(unittest.TestCase):
         r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=sc(33000),
                                                   netstat=self._timeout_reader(["T"]), sleep=lambda s: None)
         self.assertEqual(r["status"], "warn", r)
-        for word in ("did not finish within 10 s", "pcbcount 33000", "threshold of 8192", "reboot"):
+        for word in ("measurement unavailable", "did not finish within 10 s", "pcbcount is 33000",
+                     "threshold of 8192", "counts all TCP sockets", "check connections manually"):
             self.assertIn(word, r["detail"])
+        for word in ("reboot", "sustained", "TIME_WAIT", "leaking"):
+            self.assertNotIn(word, r["detail"])
         self.assertEqual(self.budgets, [10.0])
+
+    def test_busy_fixed_port_server_with_first_read_timeout_gets_no_pressure_claim(self):
+        self.budgets = []
+        r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=sc(41000),
+                                                  netstat=self._timeout_reader(["T"]))
+        self.assertIn("measurement unavailable", r["detail"])
+        self.assertIn("does not show ephemeral-port pressure", r["detail"])
+        self.assertNotIn("reboot", r["detail"])
+        self.assertNotIn("sustained", r["detail"])
 
     def test_second_netstat_timeout_warns_and_budget_is_shared(self):
         self.budgets = []
@@ -168,8 +180,11 @@ class TestPortPressure(unittest.TestCase):
             platform="darwin", sysctl=sc(33000), monotonic=lambda: next(clock), sleep=lambda s: None,
             netstat=self._timeout_reader([ephemeral(9000), "T"]))
         self.assertEqual(r["status"], "warn", r)
-        self.assertIn("pcbcount 33000", r["detail"])
-        self.assertIn("did not finish", r["detail"])
+        self.assertIn("high but not confirmed sustained", r["detail"])
+        for word in ("9000 distinct local ports in use of 16384 (54%)", "0 sockets in TIME_WAIT",
+                     "second read did not complete", "re-check"):
+            self.assertIn(word, r["detail"])
+        self.assertNotIn("reboot", r["detail"])
         self.assertEqual(self.budgets, [10.0, 6.0])
 
     def test_slow_first_read_skips_second_and_says_so(self):
@@ -179,7 +194,9 @@ class TestPortPressure(unittest.TestCase):
             platform="darwin", sysctl=sc(33000), monotonic=lambda: next(clock), sleep=lambda s: self.fail("slept"),
             netstat=self._timeout_reader([ephemeral(9000)]))
         self.assertEqual(r["status"], "warn", r)
-        self.assertIn("second read skipped", r["detail"])
+        self.assertIn("high but not confirmed sustained", r["detail"])
+        self.assertIn("second read was skipped", r["detail"])
+        self.assertNotIn("reboot", r["detail"])
         self.assertEqual(self.budgets, [10.0])
 
     def test_real_timeout_kills_the_child_and_returns_in_about_the_timeout(self):
@@ -191,7 +208,7 @@ class TestPortPressure(unittest.TestCase):
                                                       sleep=lambda s: None)
             took = time.monotonic() - t0
         self.assertEqual(r["status"], "warn", r)
-        self.assertIn("did not finish within 0.5 s", r["detail"])
+        self.assertIn("measurement unavailable: netstat did not finish within 0.5 s", r["detail"])
         self.assertLess(took, 3)
         out = real_run(["pgrep", "-f", "^sleep 977$"], capture_output=True, text=True).stdout.split()
         self.assertEqual(out, [], "a timed-out child must be killed, not left running")
@@ -205,19 +222,26 @@ class TestPortPressure(unittest.TestCase):
         self.assertEqual((r["status"], r["detail"]), ("ok", "not macOS — skipped"))
 
     def test_failed_sysctl_or_netstat_is_warn_did_not_run(self):
-        for kw in ({"sysctl": lambda k: None, "netstat": lambda t=None: ephemeral(5)},
-                   {"sysctl": sc(), "netstat": lambda t=None: None},
-                   {"sysctl": sc(), "netstat": lambda t=None: HEADER}):
-            r = self.hc.check_ephemeral_port_pressure(platform="darwin", **kw)
-            self.assertEqual(r["status"], "warn", kw)
-            self.assertIn("did not run", r["detail"])
+        r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=lambda k: None,
+                                                  netstat=lambda t=None: ephemeral(5))
+        self.assertEqual(r["status"], "warn")
+        self.assertIn("did not run", r["detail"])
 
-    def test_failed_second_read_is_warn_did_not_run(self):
+    def test_failed_first_netstat_is_unavailable_without_advice(self):
+        for out in (None, HEADER):
+            r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=sc(33000),
+                                                      netstat=lambda t=None, o=out: o)
+            self.assertEqual(r["status"], "warn")
+            self.assertIn("measurement unavailable", r["detail"])
+            self.assertNotIn("reboot", r["detail"])
+
+    def test_failed_second_read_is_unconfirmed_without_reboot_advice(self):
         outs = iter([ephemeral(9000), None])
         r = self.hc.check_ephemeral_port_pressure(platform="darwin", sysctl=sc(),
                                                   netstat=lambda t=None: next(outs), sleep=lambda s: None)
         self.assertEqual(r["status"], "warn")
-        self.assertIn("did not run", r["detail"])
+        self.assertIn("high but not confirmed sustained", r["detail"])
+        self.assertNotIn("reboot", r["detail"])
 
     def test_readers_parse_and_fail_closed(self):
         with mock.patch.object(self.hc.subprocess, "run", return_value=mock.Mock(stdout="123\n")):

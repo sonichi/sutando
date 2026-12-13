@@ -8419,11 +8419,11 @@ def check_ephemeral_port_pressure(platform: Optional[str] = None, sysctl=None, n
     clock = monotonic or time.monotonic
     start = clock()
 
-    def unfinished(extra=""):
+    def unavailable(why):
         return {"name": name, "status": "warn",
-                "detail": (f"netstat did not finish within {timeout:g} s with pcbcount {pcb} above the half-range "
-                           f"threshold of {int(limit)}{extra}: possible ephemeral-port pressure; check "
-                           "connections manually or reboot at a convenient time")}
+                "detail": (f"measurement unavailable: {why}; net.inet.tcp.pcbcount is {pcb} (above the half-range "
+                           f"threshold of {int(limit)}), which counts all TCP sockets, so this does not show "
+                           "ephemeral-port pressure; check connections manually")}
 
     def measure(budget):
         try:
@@ -8434,33 +8434,39 @@ def check_ephemeral_port_pressure(platform: Optional[str] = None, sysctl=None, n
 
     one = measure(timeout)
     if one == "timeout":
-        return unfinished()
+        return unavailable(f"netstat did not finish within {timeout:g} s")
     if one is None:
-        return broken
+        return unavailable("netstat failed or gave no usable output")
     if one[0] <= limit:
         return {"name": name, "status": "ok", "detail": f"{one[0]} distinct local ports in use, limit {int(limit)}"}
     boot = (boottime or _boottime_epoch)()
     up = "" if boot is None else f", up {((time.time() if now is None else now) - boot) / 86400:.0f} days"
 
-    def pressure(counts, note=""):
+    def pressure(counts):
         return {"name": name, "status": "warn",
                 "detail": (f"estimated sustained local ephemeral-port pressure: {counts[0]} distinct local ports in "
-                           f"use of {size} ({100 * counts[0] // size}%), {counts[1]} sockets in TIME_WAIT{up}{note}. "
+                           f"use of {size} ({100 * counts[0] // size}%), {counts[1]} sockets in TIME_WAIT{up}. "
                            "Possible causes: stuck TIME_WAIT (a long-uptime bug on some macOS builds), a leaking "
                            "client, a connection storm; risks EADDRNOTAVAIL and failed downloads. "
                            "Find/stop the source or reboot at a convenient time")}
 
+    def unconfirmed(counts, why):
+        return {"name": name, "status": "warn",
+                "detail": (f"high but not confirmed sustained: {counts[0]} distinct local ports in use of {size} "
+                           f"({100 * counts[0] // size}%), {counts[1]} sockets in TIME_WAIT{up}; the second read "
+                           f"{why}; re-check shortly")}
+
     if clock() - start > timeout / 2:
-        return pressure(one, "; first netstat was slow, second read skipped")
+        return unconfirmed(one, "was skipped (the first netstat was slow)")
     (sleep or time.sleep)(PORT_RECHECK_S)
     left = timeout - (clock() - start)
     if left <= 0:
-        return pressure(one, "; time budget spent, second read skipped")
+        return unconfirmed(one, "was skipped (time budget spent)")
     two = measure(left)
     if two == "timeout":
-        return unfinished(" on the second read")
+        return unconfirmed(one, f"did not complete within the {timeout:g} s budget")
     if two is None:
-        return broken
+        return unconfirmed(one, "failed or gave no usable output")
     if two[0] < one[0]:
         return {"name": name, "status": "ok", "detail": f"{one[0]} distinct local ports in use and draining ({two[0]})"}
     return pressure(two)
