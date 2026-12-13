@@ -7275,7 +7275,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 lines.append("addressed_via: owner")
         elif f == "agent_chain_run":
             _run = task.get(f)
-            if isinstance(_run, str) and _run.isascii() and _run.isdigit() and int(_run) > 0:
+            # Length first: int() raises past ~4300 digits, which would wedge the task.
+            if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
+                    and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
