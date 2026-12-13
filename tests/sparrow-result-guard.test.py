@@ -215,6 +215,24 @@ with tempfile.TemporaryDirectory() as td:
         "task-team-filter-off", BODY_WITH_MARKERS)
     check(controlled_withheld is not None and controlled != BODY_WITH_MARKERS,
           "filter opt-out does not disable delivery-control protection")
+    # The owner's filter-off switch for a room is its opt-in for attachments there;
+    # the transport allowlist still authorizes each path, and a redirect stays withheld.
+    attach_only = "[file: /private/tmp/sutando-shots/members.png]\nscreenshot attached\n"
+    attached, attached_withheld = m._guarded_result_body("task-team-filter-off", attach_only)
+    check(attached_withheld is None and attached == attach_only,
+          "a filter-off room delivers an attachment byte-identical")
+    redirect_only = "[channel: 1530802402603700415]\nrouted output\n"
+    redirected, redirected_withheld = m._guarded_result_body("task-team-filter-off", redirect_only)
+    check(redirected_withheld is not None and redirected != redirect_only,
+          "a filter-off room still withholds a redirect")
+    write_task(tasks, "task-team-filter-on", "team", collaborator="true")
+    scanned, scanned_withheld = m._guarded_result_body("task-team-filter-on", attach_only)
+    check(scanned_withheld is not None and scanned != attach_only,
+          "with the filter on, an attachment outside the task's folder is still withheld")
+    write_task(tasks, "task-team-filter-off-not-collab", "team", sensitive_data_filter="false")
+    lone, lone_withheld = m._guarded_result_body("task-team-filter-off-not-collab", attach_only)
+    check(lone_withheld is not None and lone != attach_only,
+          "a filter-off stamp without the collaborator stamp admits no attachment")
 
     # Absence is NOT owner provenance — a month-archived Team task is exactly
     # the case that would otherwise fall open.

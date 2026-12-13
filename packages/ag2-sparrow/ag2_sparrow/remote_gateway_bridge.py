@@ -1825,9 +1825,12 @@ def _guarded_result_body(tid: str, body: str):
             pass
     root = _team_task_media_root(tid, tier)
     attach_roots = (root,) if root else ()
+    # The owner's broker-attested filter-off switch is the room's attachment opt-in;
+    # is_path_sendable still authorizes each path at upload.
     verdict = classify(
         body, tier, None, secret_filter=filter_chat_secrets,
-        scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots)
+        scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots,
+        allow_attach=not scan_sensitive_data)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
     verdict = materialize(
