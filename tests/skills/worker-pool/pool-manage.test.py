@@ -765,6 +765,28 @@ class LastWorkerTeardown(Base):
         self.assertEqual(out["remedy_timer"], {"removed": True})
         w.assert_called_once_with(self.ws)
 
+    def test_an_unlink_error_is_reported_without_failing_removal_or_skipping_timer(self):
+        self.remove(WID)
+        handler_cfg = self.handler_cfg()
+        unlink = Path.unlink
+
+        def fail_handler_unlink(path, *args, **kwargs):
+            if path != handler_cfg:
+                return unlink(path, *args, **kwargs)
+            roster = pr.load_roster(self.ws)
+            self.assertEqual(roster["workers"], {})
+            self.assertIn(OTHER, roster["removed"])
+            raise PermissionError("handler unlink denied")
+
+        with mock.patch.object(Path, "unlink", fail_handler_unlink):
+            out, withdraw = self.remove(OTHER)
+
+        self.assertTrue(handler_cfg.is_file())
+        self.assertEqual(out["task_event_handler"],
+                         {"removed": False, "why": "PermissionError: handler unlink denied"})
+        self.assertEqual(out["remedy_timer"], {"removed": True})
+        withdraw.assert_called_once_with(self.ws)
+
     def test_a_handler_this_skill_did_not_declare_is_left_in_place(self):
         foreign = json.dumps({"handler": "/opt/other/handler.py"})
         self.remove(WID)

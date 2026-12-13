@@ -94,7 +94,9 @@ python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
   handler) and, on macOS, uninstalls this workspace's remedy timer, unless a
   worker joined in the meantime or one is still being created (an open run under
   `state/workers/` with no roster row); the JSON line reports the timer under
-  `remedy_timer`. The next `create_worker` publishes both again: its spawn
+  `remedy_timer`. If the handler cannot be unlinked, the JSON reports the
+  failure under `task_event_handler` without undoing the removal or skipping
+  timer withdrawal. The next `create_worker` publishes both again: its spawn
   ensures the timer and its registration publishes the handler.
 - `plugins` records an extra Claude Code plugin dir on one Claude worker's roster
   row (`plugin_dirs`, absolute real paths). Every start of that worker (spawn,

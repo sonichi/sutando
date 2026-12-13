@@ -25,6 +25,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # helpers live in the core; repo root is parents[3] from this directory
@@ -618,10 +619,10 @@ def set_worker_state(workspace, target: str, state: str, *, unbind: bool = False
         return wid, old, compile_roster(workspace, workers, bindings), rooms
 
 
-def remove_worker(workspace, target: str) -> "tuple[str, dict, dict]":
+def remove_worker(workspace, target: str) -> "tuple[str, dict, dict, Optional[str]]":
     """Drop a retired worker's row from the roster. Its identity records and
     delivery folder stay on disk as history; the last row gone withdraws the
-    task-event handler. Returns (worker id, row, roster)."""
+    task-event handler. Returns (worker id, row, roster, handler withdrawal error)."""
     with _locked(workspace):
         _, workers, wid = _locked_worker(workspace, target)
         row = workers[wid]
@@ -634,10 +635,14 @@ def remove_worker(workspace, target: str) -> "tuple[str, dict, dict]":
         # The tombstone keeps the retirement fence after the row is gone.
         tombstones = set((_load_existing_roster_strict(workspace) or {}).get("removed") or [])
         roster = compile_roster(workspace, workers, bindings, removed=tombstones | {wid})
+        handler_error = None
         # Under the same lock a registration publishes under, so a worker joining now keeps it.
         if not workers:
-            unpublish_task_event_handler(workspace)
-        return wid, row, roster
+            try:
+                unpublish_task_event_handler(workspace)
+            except OSError as e:
+                handler_error = f"{type(e).__name__}: {e}"
+        return wid, row, roster, handler_error
 
 
 PLUGIN_OK, PLUGIN_MISSING, PLUGIN_INVALID, PLUGIN_REDIRECTED = (

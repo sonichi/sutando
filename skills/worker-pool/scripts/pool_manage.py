@@ -292,9 +292,11 @@ def remove(workspace, target, *, hand_off=False, runner=subprocess.run) -> dict:
         return {"worker_id": wid, "action": "remove", "result": "failed", "sessions": t["sessions"],
                 "why": "tmux could not confirm every session gone; the row was kept"}
     moved = pd.hand_off_to_core(Path(workspace), wid) if hand_off else {"handed_off": []}
-    _, _, roster = pr.remove_worker(workspace, wid)
+    _, _, roster, handler_error = pr.remove_worker(workspace, wid)
     out = {"worker_id": wid, "action": "remove", "result": "removed", "sessions": t["sessions"],
            "label": pr.display_label(row, wid), "handed_off": moved["handed_off"]}
+    if handler_error is not None:
+        out["task_event_handler"] = {"removed": False, "why": handler_error}
     if not roster.get("workers"):
         out["remedy_timer"] = withdraw_remedy_timer(workspace)
     return out
