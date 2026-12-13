@@ -19,8 +19,8 @@ A question whose own text lists its choices ("1. … 2. …") without --option o
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
 An installed skill may declare an `owner_question_gate` (skills/MANIFEST.md); a question it
 refuses is not sent or recorded, its reason goes to stderr and the exit is 3, which callers that
-pass the code on see. A gate that is configured but cannot run (declared with its script missing,
-two declarers, a load failure, or it raises) holds the question: nothing is sent or recorded and
+pass the code on see. A gate that is configured but cannot run (any declaration with its script
+missing, two usable declarers, a load failure, or it raises) holds the question: nothing is sent or recorded and
 the exit is 4, retryable once the gate is fixed. With no skill declaring a gate, nothing changes.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
@@ -46,7 +46,7 @@ from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
 from result_publish import worker_published_path
 from result_markers import neutralize_markers
-from skill_roots import declared, declared_values, skill_roots
+from skill_roots import declared, declared_scripts, declared_values, skill_roots
 from util_paths import host_label
 
 RECORDS = "ask-owner"
@@ -61,23 +61,22 @@ class GateUnavailable(RuntimeError):
 
 def resolve_gate(ws: Path, override=None):
     """The question gate's script, or None when none is intentionally installed (no skill declares
-    `owner_question_gate`). A gate that is configured but cannot be found raises GateUnavailable."""
+    `owner_question_gate`). Every declaration counts: one whose script is missing or outside its
+    skill, or more than one usable, raises GateUnavailable, even when another declaration works."""
     if override:
         if not Path(override).is_file():
             raise GateUnavailable(f"--question-gate {override} is not a file")
         return Path(override)
-    found = declared(GATE, ws)
-    if found is None:
-        return None
-    if found.script is not None:
-        return found.script
-    if found.reason:
-        raise GateUnavailable(found.reason)
-    names = [name for name, _ in declared_values(GATE, skill_roots(ws))]
-    if names:
-        raise GateUnavailable(f"{', '.join(names)} declares {GATE} but its script is missing or "
+    roots = skill_roots(ws)
+    usable = declared_scripts(GATE, roots)
+    broken = sorted({name for name, _ in declared_values(GATE, roots)} - {name for name, _ in usable})
+    if broken:
+        raise GateUnavailable(f"{', '.join(broken)} declares {GATE} but its script is missing or "
                               "outside the skill (an incomplete install)")
-    return None
+    if len(usable) > 1:
+        raise GateUnavailable(f"more than one skill declares {GATE}: "
+                              f"{', '.join(sorted(n for n, _ in usable))}; refusing to pick one")
+    return usable[0][1] if usable else None
 
 
 def gate_refusal(question: str, context, script) -> str:

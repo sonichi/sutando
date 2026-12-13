@@ -6,8 +6,9 @@
 - Skill present (the shipped skills/flaky-to-author, found by the manifest field): the same question
   is refused, exit 3, its reason on stderr naming the skill's command, and nothing is recorded.
 - `--question-gate <path>` overrides the scan.
-- A gate that is configured but cannot run holds the question with exit 4 and nothing recorded: a
-  declared gate whose script is missing (an incomplete install), two declarers, a gate that fails to
+- A gate that is configured but cannot run holds the question with exit 4 and nothing recorded: any
+  declared gate whose script is missing (an incomplete install), even beside a working one, two
+  usable declarers, a gate that fails to
   load, one that raises. With no gate intentionally, an unrelated question still goes through.
 In-process, a temp workspace, no network: the shipped gate refuses this question before any call.
 """
@@ -101,6 +102,15 @@ class QuestionGate(unittest.TestCase):
         self.assert_held(rc, err, "half declares owner_question_gate but its script is missing")
         rc, err = self.ask("--question-gate", str(self.ws / "gone.py"))
         self.assert_held(rc, err, "gone.py is not a file")
+
+    def test_a_working_declaration_does_not_mask_an_incomplete_one(self):
+        with self.without_shipped_skills():
+            self.owner_skill("works")
+            self.owner_skill("half", write_script=False)
+            rc, err = self.ask()
+        self.assert_held(rc, err, "half declares owner_question_gate but its script is missing")
+        rc, err = self.ask()
+        self.assert_held(rc, err, "half declares owner_question_gate")
 
     def test_a_gate_that_fails_to_load_holds_the_question(self):
         with self.without_shipped_skills():
