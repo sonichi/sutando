@@ -8338,6 +8338,7 @@ def check_disk_space() -> dict:
 
 PORT_USE_WARN_FRACTION = 0.5
 PORT_RECHECK_S = 3.0
+NETSTAT_BUDGET_S = 10.0
 
 
 def _sysctl_int(key: str) -> "int | None":
@@ -8360,10 +8361,12 @@ def _boottime_epoch() -> "int | None":
     return int(m.group(1)) if m else None
 
 
-def _netstat_tcp() -> "str | None":
-    """`netstat -an -p tcp` output (BSD format); None when it cannot run."""
+def _netstat_tcp(timeout: float) -> "str | None":
+    """`netstat -an -p tcp` output; None on failure. Raises TimeoutExpired (child killed) on timeout."""
     try:
-        r = subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -8391,46 +8394,76 @@ def ephemeral_socket_counts(text: str, first: int, last: int) -> "tuple[int, int
 
 
 def check_ephemeral_port_pressure(platform: Optional[str] = None, sysctl=None, netstat=None, boottime=None,
-                                  sleep=None, now: Optional[float] = None) -> dict:
-    """WARN on estimated sustained ephemeral-port pressure: distinct local ports in use above half the range on two reads.
+                                  sleep=None, now: Optional[float] = None, timeout: float = NETSTAT_BUDGET_S,
+                                  monotonic=None) -> dict:
+    """WARN on estimated sustained ephemeral-port pressure: distinct local ports in use above half the range.
 
-    The range is inclusive (last - first + 1); portrange.hifirst/hilast serve only explicit
-    IP_PORTRANGE_HIGH binds, so they are not counted. Uptime is context in the detail, never the trigger.
+    pcbcount (an upper bound on in-range sockets) only pre-filters and words the timeout text; netstat
+    is slow on a host with many sockets, so one shared deadline bounds both reads and the sleep.
+    The range is inclusive; hifirst/hilast serve only explicit high binds. Uptime is context only.
     """
     name = "ephemeral-port-pressure"
     if (sys.platform if platform is None else platform) != "darwin":
         return {"name": name, "status": "ok", "detail": "not macOS — skipped"}
     read = sysctl or _sysctl_int
     first, last = read("net.inet.ip.portrange.first"), read("net.inet.ip.portrange.last")
+    pcb = read("net.inet.tcp.pcbcount")
     broken = {"name": name, "status": "warn", "detail": "sysctl/netstat unreadable — port pressure probe did not run"}
-    if first is None or last is None or last < first:
-        return broken
-    get = netstat or _netstat_tcp
-
-    def measure():
-        text = get()
-        return None if not text else ephemeral_socket_counts(text, first, last)
-
-    now_counts = measure()
-    if now_counts is None:
+    if first is None or last is None or pcb is None or last < first:
         return broken
     size = last - first + 1
     limit = size * PORT_USE_WARN_FRACTION
-    if now_counts[0] <= limit:
-        return {"name": name, "status": "ok", "detail": f"{now_counts[0]} distinct local ports in use, limit {int(limit)}"}
-    (sleep or time.sleep)(PORT_RECHECK_S)
-    again = measure()
-    if again is None:
+    if pcb <= limit:
+        return {"name": name, "status": "ok", "detail": f"{pcb} TCP sockets, at most {int(limit)} allowed"}
+    get = netstat or _netstat_tcp
+    clock = monotonic or time.monotonic
+    start = clock()
+
+    def unfinished(extra=""):
+        return {"name": name, "status": "warn",
+                "detail": (f"netstat did not finish within {timeout:g} s with pcbcount {pcb} above the half-range "
+                           f"threshold of {int(limit)}{extra}: possible ephemeral-port pressure; check "
+                           "connections manually or reboot at a convenient time")}
+
+    def measure(budget):
+        try:
+            text = get(budget)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        return None if not text else ephemeral_socket_counts(text, first, last)
+
+    one = measure(timeout)
+    if one == "timeout":
+        return unfinished()
+    if one is None:
         return broken
-    if again[0] < now_counts[0]:
-        return {"name": name, "status": "ok", "detail": f"{now_counts[0]} distinct local ports in use and draining ({again[0]})"}
+    if one[0] <= limit:
+        return {"name": name, "status": "ok", "detail": f"{one[0]} distinct local ports in use, limit {int(limit)}"}
     boot = (boottime or _boottime_epoch)()
     up = "" if boot is None else f", up {((time.time() if now is None else now) - boot) / 86400:.0f} days"
-    return {"name": name, "status": "warn",
-            "detail": (f"estimated sustained local ephemeral-port pressure: {again[0]} distinct local ports in use "
-                       f"of {size} ({100 * again[0] // size}%), {again[1]} sockets in TIME_WAIT{up}. Possible causes: stuck TIME_WAIT (a long-uptime bug on some "
-                       "macOS builds), a leaking client, a connection storm; risks EADDRNOTAVAIL and failed "
-                       "downloads. Find/stop the source or reboot at a convenient time")}
+
+    def pressure(counts, note=""):
+        return {"name": name, "status": "warn",
+                "detail": (f"estimated sustained local ephemeral-port pressure: {counts[0]} distinct local ports in "
+                           f"use of {size} ({100 * counts[0] // size}%), {counts[1]} sockets in TIME_WAIT{up}{note}. "
+                           "Possible causes: stuck TIME_WAIT (a long-uptime bug on some macOS builds), a leaking "
+                           "client, a connection storm; risks EADDRNOTAVAIL and failed downloads. "
+                           "Find/stop the source or reboot at a convenient time")}
+
+    if clock() - start > timeout / 2:
+        return pressure(one, "; first netstat was slow, second read skipped")
+    (sleep or time.sleep)(PORT_RECHECK_S)
+    left = timeout - (clock() - start)
+    if left <= 0:
+        return pressure(one, "; time budget spent, second read skipped")
+    two = measure(left)
+    if two == "timeout":
+        return unfinished(" on the second read")
+    if two is None:
+        return broken
+    if two[0] < one[0]:
+        return {"name": name, "status": "ok", "detail": f"{one[0]} distinct local ports in use and draining ({two[0]})"}
+    return pressure(two)
 
 
 def installed_skills_dir() -> Path:
