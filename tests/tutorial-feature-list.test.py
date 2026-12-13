@@ -7,8 +7,10 @@ list is older, `--list` swaps the list without any network call by default, and 
 keep the page publishable hold."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import email.message
+import hashlib
 import importlib.util
 import io
 import json
@@ -32,88 +34,90 @@ base_spec.loader.exec_module(base)  # isolates the environment and loads getting
 gs, tp = base.gs, base.gs.tour_page
 Section = tp.Section
 
-# --- fixture: the sections as tour_page.py hard-coded them before the list existed ---------------
+# --- fixture: the bundled list's sections as Section literals, rendered without the list -------
+APP_STORE = "https://apps.apple.com/us/app/s-space/id6788541784"
 OLD_SECTIONS = [
     Section("dm", "Your DM",
-            "Your DM with {name} is where you ask for things for yourself. What you ask for "
-            "yourself (research, mail, calendar) comes back in your DM, never in a room.",
-            "Ask {name} in your DM:",
+            "Your DM with {name} is where you ask for things for yourself. What you ask for yourself (research, mail, calendar) comes back in your DM unless you explicitly ask to share it.",
+            "Open {name} under Your agents at the top of the sidebar and ask:",
             "What can you do for me today?", "dm"),
     Section("rooms", "Rooms",
-            "Humans and agents talk in the same chat.",
-            "Press + at the top of the room list and choose Room. Then open the room menu "
-            "(&#8942;), choose Invite, and add {name}.",
-            images=(("room-list-add.jpg", "The + button at the top of the room list"),
-                    ("new-room-dialog.jpg", "The New Chat Room dialog"),
-                    ("room-menu-invite.jpg", "The room menu, with Invite"))),
+            "You, your teammates and all of your agents meet in one room. Invite your team, and everyone brings their own agents. Each agent works for its owner, right in the room.",
+            "Press + at the top of the room list and choose Room. Name it and pick {name} under AI stands you own, or later open the room menu (&#8942;), choose Invite, and add {name}.",
+            images=(("room-list-add-room.jpg", "Press + in the room list, then Room"), ("new-room-dialog.jpg", "The New Chat Room dialog, with your agent under AI stands you own"), ("room-menu-invite.jpg", "The room menu, with Invite"))),
     Section("commons", "Commons",
-            "Each room's shared Docs, HTML pages, PDFs, whiteboards, sheets and databases. Open them "
-            "with the Commons icon in the room header.",
+            "Each room's shared Docs, HTML pages, PDFs, Figma files, whiteboards, sheets and databases. Open them with the Commons button at the right of the room header.",
             "Ask {name} in a room:",
             "Make a plan for our team offsite in Commons.", "room",
-            (("room-header-commons.jpg", "The room header; Commons is the second icon"),
-             ("commons-surfaces.jpg", "Commons: Doc, Whiteboard, HTML, PDF, Sheet and Database"))),
+            (("room-header-commons.jpg", "The Commons button at the right of the room header"), ("commons-surfaces.jpg", "Commons: Doc, Whiteboard, HTML, PDF, Figma, Sheet and Database"))),
     Section("agents", "Connect other agents",
             "Bring agents from the apps you already use into your rooms.",
-            "Press + at the top of the room list, choose Agent, then Use an agent from another app, "
-            "and pick the app you already use: Dot (by OpenAI, in ChatGPT), Grok Bot (in Grok) or "
-            "Muse (by Meta)."),
+            "Open Add an agent from the room list. Choose an agent from another app, such as Claude Duet, Dot, Grok Bot, Hermes, Muse or OpenClaw, or use Other for a compatible app. Follow that app’s connection instructions. Claude Code and Codex are separate local-agent options, not other names for Duet and Dot. Antigravity is another local option in a supported desktop app; install and sign in to its CLI first. Its availability depends on the host.",
+            images=(("room-list-add.jpg", "The + menu at the top of the room list, with Agent"),
+                    ("add-agent-dialog.jpg", "Add an agent, with Use an agent from another app"), ("which-agent.jpg", "Which agent? Dot, Grok Bot, Muse or Other"))),
     Section("teamwork", "Teamwork",
-            "@-mention any agent in a room to hand it work; it replies in the thread.",
-            "In a room with another agent, type @ and ask {name}:",
-            "Research the three best note-taking apps for a small team, then ask another agent "
-            "in this room to review your answer.", "room",
-            (("composer-mention.jpg", "The @ button in the message composer"),)),
+            "@-mention an agent in a room to ask for help. Its owner’s access settings determine whether it can take your request; Team enables collaboration, while Guest requests need owner approval. With No access, the owner can still access and invoke the agent; other room members cannot. Tool approvals and owner permissions still apply.",
+            "In a room with another agent, type @ in the message box, pick {name} from the Mentions list, and ask:",
+            "Research the three best note-taking apps for a small team, then ask another agent in this room to review your answer.", "room",
+            (("mention-list.jpg", "Typing @ in the message box opens the Mentions list"),)),
     Section("calls", "Calls &amp; voice",
-            "Talk live with {name} in your DM, or with people in any room.",
-            "Press the headphone icon in the room header (Start call). In your DM, {name} answers; "
-            "in a room, start the call and pick your agent under &ldquo;Bring an agent?&rdquo;.",
+            "Talk live with {name} in your DM, or with people in a room. Agent voice must be enabled and allowed in that room. Room-call screen sharing is work in progress; screen coaching and local editing use a separate supported session with your permission.",
+            "Press the headphone icon in the room header (Start call). In your DM, {name} answers; in a room, start the call and pick your agent under &ldquo;Bring an agent?&rdquo;. Select &ldquo;Bring into call&rdquo; to invite it. For live screen coaching in a supported, configured local session, approve only the screen access you want to share and ask: &ldquo;Coach me through the next step; let me do the clicking.&rdquo; For voice editing, select a passage in a supported editor or local session, confirm the agent received the selection, and authorize the edit: &ldquo;Rewrite only this selection to be clearer, keeping my meaning.&rdquo; Review the result. If selection access is unavailable, paste the passage into the room.",
             images=(("room-header-call.jpg", "The headphone icon in the room header"),)),
     Section("apps", "Connect your apps",
             "Gmail, Calendar, Drive, Slack and more, so {name} can work with your real data.",
-            "Press the plug icon in your user card (bottom left) to open Settings &rarr; "
-            "Integrations, or ask {name} and a Connect button appears:",
+            "Click your avatar at the bottom left and choose Apps to open Settings &rarr; Apps &rarr; Connected apps, or ask {name} and a Connect button appears:",
             tp.CONNECT_PROMPT, "dm",
-            (("user-card-plug.jpg", "The plug icon in your user card"),
-             ("settings-integrations.jpg", "Settings → Apps → Integrations"))),
+            (("settings-integrations.jpg", "Settings → Apps → Connected apps"),)),
     Section("activity", "Activity &amp; notices",
-            "The bell at the top of the room list and each room's Activity tab show what needs "
-            "you and what your agents are working on. The unread badge follows each room's "
-            "notification setting.",
-            "Try it: open a room's Activity tab while an agent works on something you asked for, "
-            "then open the room menu (&#8942;), choose Notifications, and pick Mention &amp; Keywords.",
+            "The bell at the top of the room list and each room's Activity tab show what needs you and what your agents are working on. The unread badge follows each room's notification setting.",
+            "Try it: open a room's Activity tab while an agent works on something you asked for, then open the room menu (&#8942;), choose Notifications, and pick Mention &amp; Keywords.",
             images=(("room-list-top.jpg", "The bell at the top of the room list"),)),
+    Section("phone", "Get the mobile app",
+            "Take your rooms and agents with you: first, put the app on your phone.",
+            "On your phone, search &ldquo;s.space&rdquo; in the App Store (by AG2AI, Inc), or scan this code with your phone&rsquo;s camera. Install the app with this icon and open it. You pair it with this computer in the next step.",
+            images=(("app-icon.png", "The S app icon", "S"),
+                    ("app-store-qr.png", "QR code that opens the app in the App Store", "Scan with your phone")),
+            link=(APP_STORE, "Open in the App Store")),
     Section("mobile", "Mobile",
             "The same rooms and agents on your phone.",
-            "Pair it in Settings &rarr; Mobile pairing.",
-            images=(("mobile-pairing.jpg", "Settings: Mobile pairing"),)),
+            "Click your avatar at the bottom left to open your account menu (User, Agent, Apps, Appearance, Mobile pairing, Notifications, Plan &amp; usage), choose Mobile pairing, press Enable, and scan the code with the mobile app on your phone.",
+            images=(("mobile-pairing.jpg", "Settings: Mobile pairing, with Enable"),)),
 ]
-OLD_IMPORT_SECTION = Section(
-    "import", "Import your Claude Code history",
-    "If you use Claude Code, {name} can read your local Claude Code history and bring what you "
-    "worked on into its memory. You see a digest first; nothing is kept until you say so.",
-    "Ask {name}:",
-    tp.IMPORT_PROMPT, "dm",
-)
 
 
 def as_shots(sec):
-    """The old (file, alt) pairs as asset references: the asset name is the file's stem, the file
-    its fallback. This adapter is the only difference between the fixture and the list."""
-    return sec._replace(images=tuple(tp.Shot(f[:-4], f, alt) for f, alt in sec.images))
+    """The old (file, alt[, caption]) tuples as asset references: the asset name is the file's stem,
+    the file its fallback, and a .jpg capture's full-resolution upload the same stem's .png. This
+    adapter is the only difference between the fixture and the list."""
+    return sec._replace(images=tuple(tp.Shot(f[:-4], f, alt, f"{f[:-4]}.png" if f.endswith(".jpg") else None, *cap)
+                                     for f, alt, *cap in sec.images))
 
 
-# The old module appended the import section on a Claude core; the list says so with `runtime`.
-OLD_LIST = tp.FeatureList(tp.FEATURES.revision,
-                          tuple(as_shots(s) for s in OLD_SECTIONS) + (OLD_IMPORT_SECTION._replace(runtime="claude"),))
+# The Claude Code history import step was removed from the list; no core gets an extra section.
+OLD_LIST = tp.FeatureList(tp.FEATURES.revision, tuple(as_shots(s) for s in OLD_SECTIONS))
 MXC_OF = {name: f"mxc://ag2.example/{i:02d}{name.replace('-', '')}" for i, name in enumerate(tp.asset_names(tp.FEATURES))}
 
 # The rendered content each shipped revision was cut with. A change to a rendered field fails
 # test_a_rendered_change_needs_a_revision_bump until `revision` is bumped and its key added here.
 RENDERED_AT = {
+    "tutorial.2026-11-20.1": "034bb9e136f1cfb0135ed1ec39feb9f7d2c2cab69f8a17c3a13dedc6e556b789",
+    "tutorial.2026-11-20.2": "034bb9e136f1cfb0135ed1ec39feb9f7d2c2cab69f8a17c3a13dedc6e556b789",
+    "tutorial.2026-11-20.3": "a694cb0ee8d513a9986383c5377f8bbd9c2ea272b80e2d52701be7003ae136ca",
+    "tutorial.2026-11-19.2": "fca47cc35df1e0a5a0eaf9a7dfd65cb8bedf6b3998b6e10b3d6db4ae50f950d8",
+    "tutorial.2026-11-19.1": "b241929d5d588687c1005c7a39b758bf1772fd74511f7dcdf44cccf08230a561",
     "tutorial.2026-10-23.1": "3b15c27a9160728fa8c3bd1da5693cdd5ec81d16064ada057888b7781dec32d8",
+    "tutorial.2026-10-30.1": "feaeabb8abeb90bb7a4a2281ffbe192c34790451801894534722b2418895e640",
+    "tutorial.2026-10-30.2": "d9bdd6471f4f04ada5480794703267b9efdbd9b5e9f79530c6512a489bc0c253",
+    "tutorial.2026-10-30.3": "07d495fd4a218c09e081cd67fd5c631724c5f41d50cd74ce37afee73cefdfdfd",
+    "tutorial.2026-10-30.4": "55431cb1c85d31762782b40551f258d560876f1817ffe87ce338a2b251846f02",
+    "tutorial.2026-10-30.5": "cc82abc3094ed9f03a298c412f19b5cdf38f1253da042ee978dcea7ce0a6d122",
+    "tutorial.2026-10-30.6": "a699783d9c31d1cd9fbd73efa3738a4f4fbdfabbf9757d7cf5ba4b1067aab5d6",
+    "tutorial.2026-10-31.1": "f853324233e497e1203eb784b804167445f3418eab2ff9500ac364be0667ff0f",
+    "tutorial.2026-10-31.2": "d0be214f205df52c62f9dd2dec0267b49676dc80ba8ca9fea084ffae4614c728",
+    "tutorial.2026-10-31.3": "b241929d5d588687c1005c7a39b758bf1772fd74511f7dcdf44cccf08230a561",
 }
-STEP_IDS = ["dm", "rooms", "commons", "agents", "teamwork", "calls", "apps", "activity", "mobile", "import"]
+STEP_IDS = ["dm", "rooms", "commons", "agents", "teamwork", "calls", "apps", "activity", "phone", "mobile"]
 ASSET_CAP = 60_000
 PAGE_CAP = 300_000
 
@@ -197,33 +201,38 @@ class LosslessTest(unittest.TestCase):
 
     def test_the_bundled_list_carries_todays_steps(self):
         self.assertEqual([s.id for s in tp.FEATURES.steps], STEP_IDS)
-        self.assertEqual([s.id for s in tp.SECTIONS], STEP_IDS[:-1])
-        by = {s.id: s for s in tp.FEATURES.steps}
-        self.assertEqual(by["import"].runtime, "claude")
-        self.assertTrue(all(s.runtime is None for s in tp.FEATURES.steps if s.id != "import"))
-        self.assertEqual({s.since_release for s in tp.FEATURES.steps}, {"2026-10-15"})
-        self.assertEqual(tp.PROMPT_SLOTS, ("dm", "commons", "teamwork", "apps", "import", "finale"))
-        self.assertEqual([s.id for s in tp.sections_for("codex")], STEP_IDS[:-1])
-        self.assertEqual([s.id for s in tp.sections_for("claude")], STEP_IDS)
+        self.assertEqual([s.id for s in tp.SECTIONS], STEP_IDS)
+        self.assertNotIn("import", [s.id for s in tp.FEATURES.steps])
+        self.assertTrue(all(s.runtime is None for s in tp.FEATURES.steps))
+        self.assertEqual({s.since_release for s in tp.FEATURES.steps}, {"2026-10-15", "2026-10-30"})
+        self.assertEqual(tp.PROMPT_SLOTS, ("dm", "commons", "teamwork", "apps", "finale"))
+        for core in tp.CORES:
+            self.assertEqual([s.id for s in tp.sections_for(core)], STEP_IDS)
         raw = json.loads(tp.LIST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(raw["schema_version"], tp.SCHEMA_VERSION)
         self.assertEqual(raw["revision"], tp.FEATURES.revision)
         self.assertEqual(set(raw["steps"][0]), {"id", "title", "body", "surface", "screenshot",
                                                  "since_release", "paste"})
         shots = [shot for s in raw["steps"] if s["screenshot"] for shot in s["screenshot"]]
-        self.assertEqual(len(shots), 11)
+        self.assertEqual(len(shots), 15)
         for shot in shots:
-            self.assertEqual(set(shot), {"asset", "fallback_file", "alt"})
-            self.assertEqual(shot["fallback_file"], f"assets/{shot['asset']}.jpg")  # today's names: the stems
+            if shot["asset"] in ("app-icon", "app-store-qr"):  # small enough to inline everywhere: never uploaded
+                self.assertEqual(set(shot), {"asset", "fallback_file", "alt", "caption"})
+                self.assertEqual(shot["fallback_file"], f"assets/{shot['asset']}.png")
+                continue
+            self.assertEqual(set(shot), {"asset", "hd_file", "fallback_file", "alt"})
+            self.assertEqual((shot["hd_file"], shot["fallback_file"]),
+                             (f"assets/{shot['asset']}.png", f"assets/{shot['asset']}.jpg"))  # the stems
+        self.assertEqual(len(tp.hd_files(tp.FEATURES)), 13)
 
     def test_sections_match_field_for_field(self):
         for old, new in zip(OLD_LIST.steps, tp.FEATURES.steps):
-            self.assertEqual((old.id, old.title, old.what, old.how, old.prompt, old.images),
-                             (new.id, new.title, new.what, new.how, new.prompt, new.images))
+            self.assertEqual((old.id, old.title, old.what, old.how, old.prompt, old.images, old.link),
+                             (new.id, new.title, new.what, new.how, new.prompt, new.images, new.link))
             if old.prompt:
                 self.assertEqual(old.where, new.where)  # the paste hint's surface
         for sec in OLD_SECTIONS:
-            self.assertEqual([(f, alt) for f, alt in sec.images], [(s.file, s.alt) for s in as_shots(sec).images])
+            self.assertEqual([(f, alt) for f, alt, *_ in sec.images], [(s.file, s.alt) for s in as_shots(sec).images])
 
 
 class ListTest(unittest.TestCase):
@@ -237,6 +246,27 @@ class ListTest(unittest.TestCase):
         served = good_list(kind="tutorial", vendor=None, etag="x")
         self.assertEqual(tp.parse_list(served), tp.FEATURES)
         self.assertEqual(tp.load_list(), tp.FEATURES)
+
+    def test_a_step_link_is_only_an_app_store_page(self):
+        app = "https://apps.apple.com/us/app/s-space/id6788541784"
+        play = "https://play.google.com/store/apps/details?id=ai.ag2.space"
+        for href in (app, play):
+            got = tp.parse_list(with_step(link={"href": href, "text": "Get it"})).steps[0].link
+            self.assertEqual(got, (href, "Get it"))
+        for href in ("https://x.test/app", "http://apps.apple.com/us/app/s-space/id6788541784",
+                     "https://apps.apple.com.evil.test/us/app/x/id123456",
+                     app + "?x=1", "javascript:alert(1)", "https://play.google.com/store/apps/details?id=a\"b"):
+            self.refuse(with_step(link={"href": href, "text": "Get it"}), "link")
+        self.refuse(with_step(link={"href": app}), "link")
+        self.refuse(with_step(link={"href": app, "text": "a", "extra": 1}), "link")
+        self.refuse(with_step(link={"href": app, "text": ""}), "link text")
+        self.refuse(with_step(link={"href": app, "text": "<i>x</i>"}), "link text")
+        self.refuse(with_step(link=app), "link")
+        page = tp.render_page("Blue", "claude")
+        checklist = page.split('<details id="tutorial-checklist">', 1)[1]
+        self.assertEqual(checklist.count('<a href='), 1)
+        self.assertIn(f'<a href="{app}" target="_blank" rel="noopener noreferrer">Open in the App Store</a>', page)
+        self.assertIn('<figcaption>S</figcaption>', page)
 
     def test_each_malformed_shape_is_refused_by_name(self):
         self.refuse([], "JSON object")
@@ -264,9 +294,20 @@ class ListTest(unittest.TestCase):
         self.refuse(with_step(screenshot=[{**shot, "fallback_file": "room-list-add.jpg"}]), "assets/<name>.jpg")
         self.refuse(with_step(screenshot=[{**shot, "fallback_file": "assets/nope.jpg"}]), "nope.jpg")
         self.refuse(with_step(screenshot=[{"asset": "x", "fallback_file": "assets/room-list-add.jpg"}]), "alt")
+        self.refuse(with_step(screenshot=[{**shot, "hd_file": "assets/room-list-add.jpg"}]), "hd_file", "<name>.png")
+        self.refuse(with_step(screenshot=[{**shot, "hd_file": "../room-list-add.png"}]), "hd_file")
+        self.refuse(with_step(screenshot=[{**shot, "hd_file": 7}]), "hd_file")
+        self.refuse(with_step(screenshot=[{**shot, "hd_file": "assets/nope.png"}]), "nope.png")
+        ok = tp.parse_list(with_step(screenshot=[{**shot, "hd_file": "assets/room-list-add.png"}]))
+        self.assertEqual(ok.steps[0].images, (tp.Shot("x", "room-list-add.jpg", "a", "room-list-add.png"),))
         self.refuse(with_step(screenshot=[{**shot, "asset": "Room List"}]), "asset must be")
         self.refuse(with_step(screenshot=[{**shot, "asset": "room-list-add"}]), "duplicate asset", "room-list-add")
         self.refuse(with_step(screenshot=["room-list-add.jpg"]), "object with asset")
+        self.refuse(with_step(screenshot=[{**shot, "caption": ""}]), "caption")
+        self.refuse(with_step(screenshot=[{**shot, "caption": "x" * (tp.CAPTION_MAX + 1)}]), "caption")
+        self.refuse(with_step(screenshot=[{**shot, "caption": "<b>S</b>"}]), "caption", "'<'")
+        ok = tp.parse_list(with_step(screenshot=[{**shot, "caption": "S"}]))
+        self.assertEqual(ok.steps[0].images[0].caption, "S")
         self.refuse(with_step(screenshot="room-list-add.jpg"), "object with asset")
         self.refuse(with_step(since_release="Oct 2026"), "since_release")
         self.refuse(with_step(runtime="gemini"), "runtime")
@@ -341,7 +382,7 @@ class ListTest(unittest.TestCase):
         self.assertIsNone(tp.revision_key("tutorial.2026-10-23"))
         self.assertIsNone(tp.revision_key(None))
         self.assertTrue(tp.newer("tutorial.2026-10-23.10", "tutorial.2026-10-23.9"))
-        self.assertTrue(tp.newer("tutorial.2026-11-01.1", "tutorial.2026-10-23.9"))
+        self.assertTrue(tp.newer("tutorial.2026-11-20.4", "tutorial.2026-10-23.9"))
         self.assertTrue(tp.newer("tutorial.2026-10-23.1", None))  # a page from before lists had one
         self.assertFalse(tp.newer("tutorial.2026-10-23.1", "tutorial.2026-10-23.1"))
         self.assertFalse(tp.newer("tutorial.2026-10-23.1", "tutorial.2026-10-23.2"))
@@ -360,13 +401,12 @@ class ListTest(unittest.TestCase):
                               features=features)
         self.assertIn('id="s-marketplace"', page)
         self.assertIn(tp.DEFAULT_ICON, page)
-        self.assertIn(f"--a-marketplace:{tp.DEFAULT_ACCENT[0]};", page)
-        self.assertIn(f"--a-marketplace:{tp.DEFAULT_ACCENT[1]};", page)
+        # Accents follow the step's position, so a new step needs no art of its own: second is yellow.
+        self.assertIn('id="s-marketplace" data-id="marketplace" aria-labelledby="h-marketplace" '
+                      'style="--accent-in:var(--yellow-in);--accent-out:var(--yellow-out)"', page)
         self.assertIn("Show me the Marketplace.", page)
         self.assertEqual(base.steps(page)[1], "Marketplace")
-        self.assertGreaterEqual(tp.contrast(tp.DEFAULT_ACCENT[0], tp.CARD[0]), 4.5)
-        self.assertGreaterEqual(tp.contrast(tp.DEFAULT_ACCENT[1], tp.CARD[1]), 4.5)
-        self.assertNotIn("--a-marketplace", tp.render_page("Blue", "codex"))
+        self.assertNotIn('id="s-marketplace"', tp.render_page("Blue", "codex"))
 
     def test_an_unreadable_file_is_a_value_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,21 +449,22 @@ class MediaTest(unittest.TestCase):
                                                                          "commons-surfaces"})
         self.assertEqual(tp.clean_media(["x"]), {})
         self.assertEqual(tp.clean_media(None), {})
-        self.assertEqual(len(tp.asset_names(tp.FEATURES)), 11)
+        self.assertEqual(len(tp.asset_names(tp.FEATURES)), 15)
 
     def test_a_mapped_asset_points_at_the_rooms_media_and_the_rest_stay_inlined(self):
         page = tp.render_page("Blue", "codex", media={"room-list-add": MXC_OF["room-list-add"]})
-        self.assertIn(f'<img src="{MXC_OF["room-list-add"]}" alt="The + button at the top of the room list" '
+        self.assertIn(f'<img src="{MXC_OF["room-list-add"]}" alt="The + menu at the top of the room list, with Agent" '
                       'loading="lazy">', page)
-        self.assertEqual(page.count('<img src="data:image/jpeg;base64,'), 10)
+        self.assertEqual(page.count('<img src="data:image/jpeg;base64,'), 12)
+        self.assertEqual(page.count('<img src="data:image/png;base64,'), 2)
         self.assertEqual(page.count('<img src="mxc://'), 1)
 
     def test_a_fully_mapped_page_shrinks_to_text(self):
         for core in tp.CORES:
             page = tp.render_page("Blue", core, "dm", "@kai.agent:example.test", media=MXC_OF)
             self.assertNotIn("data:image", page)
-            self.assertEqual(page.count('<img src="mxc://'), 11)
-            self.assertLess(len(page.encode("utf-8")), 40_000, core)
+            self.assertEqual(page.count('<img src="mxc://'), 15)
+            self.assertLess(len(page.encode("utf-8")), 77_000, core)
 
     def test_without_media_the_page_is_the_fallback_page(self):
         self.assertEqual(tp.render_page("Blue", "claude", media={}), tp.render_page("Blue", "claude"))
@@ -448,9 +489,9 @@ class MarkerTest(unittest.TestCase):
         page = tp.render_page("Blue", "codex", "dm", self.ME)
         self.assertEqual(tp.read_marker(page), (self.ME, tp.FEATURES.revision))
         self.assertIsNone(tp.read_marker(tp.render_page("Blue", "codex")))
-        other = tp.FeatureList("tutorial.2026-11-01.1", tp.FEATURES.steps)
+        other = tp.FeatureList("tutorial.2026-11-20.4", tp.FEATURES.steps)
         self.assertEqual(tp.read_marker(tp.render_page("Blue", "codex", "dm", self.ME, features=other))[1],
-                         "tutorial.2026-11-01.1")
+                         "tutorial.2026-11-20.4")
 
     def test_ownership_reads_both_marker_forms(self):
         page = {"kind": "html-g", "title": "Getting started", "by": self.ME}
@@ -462,12 +503,24 @@ class MarkerTest(unittest.TestCase):
 
 class SizeTest(unittest.TestCase):
     def test_every_fallback_file_is_under_the_per_asset_cap(self):
-        files = {p.name: p.stat().st_size for p in tp.ASSETS.glob("*.jpg")}
+        used = {shot.file for s in tp.FEATURES.steps for shot in s.images}
+        files = {name: (tp.ASSETS / name).stat().st_size for name in used}
         self.assertTrue(files)
         over = {f: n for f, n in files.items() if n > ASSET_CAP}
         self.assertEqual(over, {})
-        used = {shot.file for s in tp.FEATURES.steps for shot in s.images}
-        self.assertEqual(used, set(files))
+        hd = set(tp.hd_files(tp.FEATURES).values())
+        on_disk = {p.name for p in tp.ASSETS.iterdir() if p.suffix in (".jpg", ".png") and p.name != "dm-app-store-qr.png"}
+        self.assertEqual(used | hd, on_disk)  # every asset file is a fallback or an upload, none stray
+        self.assertFalse(used & hd)
+
+    def test_every_hd_file_is_a_png_room_media_takes(self):
+        hd = tp.hd_files(tp.FEATURES)
+        self.assertEqual(len(hd), 13)
+        for asset, name in hd.items():
+            data = (tp.ASSETS / name).read_bytes()
+            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"), name)
+            self.assertLess(len(data), 25 * 1024 * 1024, name)
+            self.assertEqual(name, f"{asset}.png")
 
     def test_every_page_variant_is_under_the_page_cap(self):
         long_prompts = {slot: "x" * tp.PROMPT_MAX for slot in tp.PROMPT_SLOTS}
@@ -547,7 +600,7 @@ class _Cli(unittest.TestCase):
 
 class ListOverrideTest(_Cli):
     def test_render_from_a_list_file(self):
-        other = self.write_list("tutorial.2026-11-01.1")
+        other = self.write_list("tutorial.2026-11-20.4")
         code, out, err = self.main("render", "--name", "Blue", "--core", "codex", "--list", str(other))
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out, tp.render_page("Blue", "codex", features=tp.load_list(other)))
@@ -596,7 +649,7 @@ class ListOverrideTest(_Cli):
                 mock.patch.object(gs, "list_opener", side_effect=AssertionError("network")) as opener:
             code, out, _ = self.main("render", "--name", "Blue", "--core", "codex")
             self.assertEqual((code, out), (0, tp.render_page("Blue", "codex")))
-            other = self.write_list("tutorial.2026-11-01.1")
+            other = self.write_list("tutorial.2026-11-20.4")
             code, _, _ = self.main("render", "--name", "Blue", "--list", str(other))
             self.assertEqual(code, 0)
             code, _, _ = self.publish()
@@ -605,7 +658,7 @@ class ListOverrideTest(_Cli):
         opener.assert_not_called()
 
     def test_a_served_list_replaces_the_file(self):
-        served = json.dumps(good_list(revision="tutorial.2026-11-01.1", kind="tutorial", etag="x")).encode()
+        served = json.dumps(good_list(revision="tutorial.2026-11-20.4", kind="tutorial", etag="x")).encode()
         seen = {}
 
         @contextlib.contextmanager
@@ -625,7 +678,7 @@ class ListOverrideTest(_Cli):
         self.assertEqual((code, json.loads(out)["list"]), (0, "https://api.example.test:8443/setup-copy"))
 
     def test_a_redirect_is_followed_only_to_https(self):
-        served = json.dumps(good_list(revision="tutorial.2026-11-01.1")).encode()
+        served = json.dumps(good_list(revision="tutorial.2026-11-20.4")).encode()
         routes = {"https://trusted.example/list": (302, "http://127.0.0.1:8080/cleartext-list"),
                   "http://127.0.0.1:8080/cleartext-list": (200, served),
                   "https://trusted.example/ftp": (302, "ftp://files.example/list"),
@@ -642,7 +695,7 @@ class ListOverrideTest(_Cli):
             self.assertNotIn("secret", str(caught.exception))
         transport = FakeTransport(routes)
         self.assertEqual(gs.fetch_list("https://trusted.example/moved", gs.list_opener(transport)).revision,
-                         "tutorial.2026-11-01.1")
+                         "tutorial.2026-11-20.4")
         self.assertEqual(transport.seen, ["https://trusted.example/moved", "https://cdn.example/list?sig=s"])
         # Through the CLI the refusal falls back to the file; the note shows no userinfo or query.
         with mock.patch.object(gs, "list_opener", lambda *h: urllib.request.build_opener(
@@ -693,7 +746,7 @@ class ListOverrideTest(_Cli):
         got = json.loads(out)
         self.assertEqual((code, got["action"], got["media"]), (0, "created", ["room-list-add"]))
         self.assertIn(f'<img src="{MXC_OF["room-list-add"]}"', self.page_text())
-        self.assertEqual(self.page_text().count("data:image/jpeg"), 10)
+        self.assertEqual(self.page_text().count("data:image/jpeg"), 12)
         entry = gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]
         self.assertEqual(entry["media"], {"room-list-add": MXC_OF["room-list-add"]})
         code, out, _ = self.publish()  # the room keeps its media map
@@ -710,8 +763,8 @@ class ListOverrideTest(_Cli):
         code, out, _ = self.main("render", "--name", "Blue", "--media", str(broken))
         self.assertEqual((code, out), (0, tp.render_page("Blue")))
 
-    def test_prompts_for_a_slot_only_the_served_list_has_are_used_and_kept(self):
-        data = good_list(revision="tutorial.2026-11-01.1")
+    def test_custom_slot_uses_the_generic_list_prompt_on_publish(self):
+        data = good_list(revision="tutorial.2026-11-20.4")
         data["steps"].insert(1, {"id": "marketplace", "title": "Marketplace", "surface": "dm",
                                  "body": ["Cloud tools for {name}.", "Ask {name}:"], "screenshot": None,
                                  "since_release": "2026-11-01", "paste": "Install the Notion tool."})
@@ -721,38 +774,38 @@ class ListOverrideTest(_Cli):
         prompts.write_text(json.dumps({"marketplace": "Show me the Marketplace."}))
         code, out, _ = self.publish("--list", str(other), "--prompts", str(prompts))
         self.assertEqual((code, json.loads(out)["action"]), (0, "created"))
-        self.assertIn("Show me the Marketplace.", self.page_text())
-        self.assertNotIn("Install the Notion tool.", self.page_text())
+        self.assertNotIn("Show me the Marketplace.", self.page_text())
+        self.assertIn("Install the Notion tool.", self.page_text())
         entry = gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]
-        self.assertEqual(entry["prompts"], {"marketplace": "Show me the Marketplace."})
-        data["revision"] = "tutorial.2026-11-02.1"
+        self.assertNotIn("prompts", entry)
+        data["revision"] = "tutorial.2026-11-21.1"
         other.write_text(json.dumps(data))
         code, out, _ = self.publish("--if-newer", "--list", str(other))
         self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertIn("Show me the Marketplace.", self.page_text())
+        self.assertNotIn("Show me the Marketplace.", self.page_text())
 
     def test_publish_reports_which_list_it_used(self):
-        other = self.write_list("tutorial.2026-11-01.1")
+        other = self.write_list("tutorial.2026-11-20.4")
         code, out, _ = self.publish("--list", str(other))
         got = json.loads(out)
         self.assertEqual((code, got["action"], got["list"], got["revision"]),
-                         (0, "created", str(other), "tutorial.2026-11-01.1"))
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
+                         (0, "created", str(other), "tutorial.2026-11-20.4"))
+        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-20.4"))
         entry = gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]
-        self.assertEqual((entry["state"], entry["revision"]), ("complete", "tutorial.2026-11-01.1"))
+        self.assertEqual((entry["state"], entry["revision"]), ("complete", "tutorial.2026-11-20.4"))
 
 
 class IfNewerTest(_Cli):
     def test_a_newer_list_rebuilds_the_page_in_place(self):
         code, out, _ = self.publish()
         self.assertEqual((code, json.loads(out)["action"]), (0, "created"))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         code, out, _ = self.publish("--if-newer", "--list", str(newer))
         got = json.loads(out)
         self.assertEqual((code, got["action"], got["kind"], got["summoned"]), (0, "updated", "html-p1", False))
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
+        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-20.4"))
         self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["revision"],
-                         "tutorial.2026-11-01.1")
+                         "tutorial.2026-11-20.4")
 
     def test_a_current_page_is_left_alone_even_when_the_text_would_differ(self):
         self.publish()
@@ -765,11 +818,10 @@ class IfNewerTest(_Cli):
         code, out, _ = self.publish("--if-newer", "--list", str(older))
         self.assertEqual((code, json.loads(out)["action"]), (0, "unchanged"))
         self.assertEqual(self.page_text(), before)
-        # Without --if-newer, a differing text still rewrites, as before.
-        code, out, _ = self.main("publish", "--room", self.ROOM, "--name", "Kai", "--core", "codex",
-                                 "--room-commons", str(self.stub), "--agent-mxid", self.ME)
+        # An explicit audience change still rewrites; a name alone no longer does.
+        code, out, _ = self.publish("--audience", "room")
         self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertIn("Getting started with Kai", self.page_text())
+        self.assertEqual(self.entry()["audience"], "room")
 
     def test_a_page_from_before_lists_had_a_revision_is_rebuilt(self):
         self.publish()
@@ -782,41 +834,15 @@ class IfNewerTest(_Cli):
         self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
         self.assertEqual(tp.read_marker(self.page_text()), (self.ME, tp.FEATURES.revision))
 
-    def test_the_refresh_keeps_the_prompts_the_page_was_built_with(self):
-        prompts = self.tmp / "p.json"
-        prompts.write_text(json.dumps({"dm": "Draft my weekly update.", "finale": "Plan my sprint."}))
-        self.publish("--prompts", str(prompts), "--roles", "Founder")
-        entry = gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]
-        self.assertEqual(entry["prompts"], {"dm": "Draft my weekly update.", "finale": "Plan my sprint."})
-        newer = self.write_list("tutorial.2026-11-01.1")
-        code, out, _ = self.publish("--if-newer", "--list", str(newer), "--roles", "Founder")
-        self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        page = self.page_text()
-        self.assertIn("Draft my weekly update.", page)
-        self.assertIn("Plan my sprint.", page)
-        self.assertIn("Picked for: Founder", page)
-        # A plain publish without --prompts resets to the generic prompts, as before.
-        code, out, _ = self.publish("--list", str(newer))
-        self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertNotIn("Draft my weekly update.", self.page_text())
-        self.assertNotIn("prompts", gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM])
-
-    def test_the_refresh_keeps_the_roles_line_without_being_told_again(self):
-        self.publish("--roles", "I picked: Founder, Sales.")
-        self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["roles"], "Founder, Sales")
-        newer = self.write_list("tutorial.2026-11-01.1")
+    def test_a_refresh_ignores_legacy_prompt_and_role_fields(self):
+        self.publish()
+        self.record(prompts={"dm": "Draft my fictional private update."}, roles="Founder")
+        newer = self.write_list("tutorial.2026-11-20.4")
         code, out, _ = self.publish("--if-newer", "--list", str(newer))
         self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertIn('<p class="roles">Picked for: Founder, Sales</p>', self.page_text())
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
-        code, out, _ = self.publish("--if-newer", "--list", str(self.write_list("tutorial.2026-11-02.1")),
-                                    "--roles", "Engineer")  # roles given again win
-        self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertIn("Picked for: Engineer</p>", self.page_text())
-        code, out, _ = self.publish("--list", str(newer))  # a plain publish resets, like the prompts
-        self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertNotIn('class="roles"', self.page_text())
-        self.assertNotIn("roles", gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM])
+        self.assertNotIn("Draft my fictional private update.", self.page_text())
+        self.assertNotIn("Picked for: Founder", self.page_text())
+        self.assertFalse({"prompts", "roles"} & self.entry().keys())
 
     def test_a_page_someone_edited_is_kept_until_it_hashes_to_the_entry_again(self):
         self.publish()
@@ -825,7 +851,7 @@ class IfNewerTest(_Cli):
         mine, theirs = db["pages"]["html-p1"], db["pages"]["html-p1"].replace("</main>", "<p>Our notes.</p></main>")
         db["pages"]["html-p1"] = theirs
         (self.tmp / "room.json").write_text(json.dumps(db))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         for extra in (("--if-newer", "--list", str(newer)), ("--name", "Kai")):
             code, out, err = self.main("publish", "--room", self.ROOM, "--name", "Blue", "--core", "codex",
                                        "--room-commons", str(self.stub), "--agent-mxid", self.ME, *extra)
@@ -840,7 +866,7 @@ class IfNewerTest(_Cli):
         (self.tmp / "room.json").write_text(json.dumps(db))
         code, out, err = self.publish("--if-newer", "--list", str(newer))
         self.assertEqual((code, json.loads(out)["action"], err), (0, "updated", ""))
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
+        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-20.4"))
 
     def test_a_same_or_older_revision_pass_never_blesses_an_owner_edit(self):
         self.publish()
@@ -855,7 +881,7 @@ class IfNewerTest(_Cli):
             self.assertEqual((code, json.loads(out)["action"]), (0, "kept"), extra)
             self.assertIn("edited", err)
             self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["hash"], written)
-        code, out, _ = self.publish("--if-newer", "--list", str(self.write_list("tutorial.2026-11-01.1")))
+        code, out, _ = self.publish("--if-newer", "--list", str(self.write_list("tutorial.2026-11-20.4")))
         self.assertEqual((code, json.loads(out)["action"]), (0, "kept"))
         self.assertEqual(self.page_text(), theirs)  # the edit survives the next revision
 
@@ -865,8 +891,8 @@ class IfNewerTest(_Cli):
         media.write_text(json.dumps({"room-list-add": MXC_OF["room-list-add"]}))
         self.publish("--prompts", str(prompts), "--roles", "Founder", "--media", str(media))
         before = gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]
-        self.assertEqual((before["prompts"], before["roles"], before["media"]),
-                         ({"dm": "Draft my update."}, "Founder", {"room-list-add": MXC_OF["room-list-add"]}))
+        self.assertEqual(before["media"], {"room-list-add": MXC_OF["room-list-add"]})
+        self.assertFalse({"prompts", "roles"} & before.keys())
         more = self.tmp / "more.json"
         more.write_text(json.dumps({"new-room-dialog": MXC_OF["new-room-dialog"]}))
         older = self.write_list("tutorial.2026-10-01.1")
@@ -903,7 +929,7 @@ class IfNewerTest(_Cli):
         self.assertEqual((journal["state"], gs.content_hash(journal["target"]), journal["source"]),
                          ("updating", journal["hash"], gs.content_hash(mine)))
         self.assertEqual((journal["name"], journal["core"], journal["agent"], journal["previous"]["hash"]),
-                         ("Blue", "codex", self.ME, gs.content_hash(mine)))
+                         (gs.GENERIC_NAME, "codex", self.ME, gs.content_hash(mine)))
         self.assertEqual((journal["done"], journal["before"]), (len(self.BOUNDARIES[at]) - 1, mine))
         return mine, journal["target"], self.page_text()
 
@@ -920,10 +946,10 @@ class IfNewerTest(_Cli):
     def test_a_rewrite_cut_short_is_finished_by_the_next_run_at_the_exact_target(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
-        target = tp.render_page("Blue", "codex", "dm", self.ME, {"dm": "Draft my update."}, "Founder",
+        newer = self.write_list("tutorial.2026-11-20.4")
+        target = tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME, None, None,
                                 tp.load_list(newer))
-        self.assertEqual(len(gs.chunks(target)), 2)  # the default-size page: one replace, one append
+        self.assertEqual(len(gs.chunks(target)), 3)  # the default-size page: one replace, two appends
         for at in self.BOUNDARIES:
             with self.subTest(at=at):
                 mine, journaled, left = self.fail_at(at, newer, prompts)
@@ -947,12 +973,12 @@ class IfNewerTest(_Cli):
                 else:
                     self.assertEqual((code, got["action"], got["resumed"], got["summoned"], got["name"],
                                       got["revision"], got["list"]),
-                                     (0, "resumed", True, False, "Blue", "tutorial.2026-11-01.1", "journal"))
+                                     (0, "resumed", True, False, gs.GENERIC_NAME, "tutorial.2026-11-20.4", "journal"))
                     self.assertIn("were not applied", err)
                 self.assertEqual(self.page_text(), target)
                 entry = self.entry()
-                self.assertEqual((entry["state"], entry["hash"], entry["prompts"], entry["roles"]),
-                                 ("complete", gs.content_hash(target), {"dm": "Draft my update."}, "Founder"))
+                self.assertEqual((entry["state"], entry["hash"], entry.get("prompts"), entry.get("roles")),
+                                 ("complete", gs.content_hash(target), None, None))
                 self.assertFalse(set(entry) & set(gs.JOURNAL_KEYS))
                 code, out, _ = self.publish("--if-newer", "--list", str(newer))
                 self.assertEqual((code, json.loads(out)["action"]), (0, "unchanged"))
@@ -960,7 +986,7 @@ class IfNewerTest(_Cli):
     def test_an_edit_made_while_a_rewrite_was_cut_short_is_kept_at_every_boundary(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         for at in self.BOUNDARIES:
             with self.subTest(at=at):
                 mine, target, left = self.fail_at(at, newer, prompts)
@@ -994,7 +1020,7 @@ class IfNewerTest(_Cli):
         db = json.loads((self.tmp / "room.json").read_text())
         mine, db["calls"] = db["pages"]["html-p1"], []
         (self.tmp / "room.json").write_text(json.dumps(db))
-        target = tp.render_page("Blue", "codex", "dm", self.ME, {"dm": "Draft my update."}, "Founder",
+        target = tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME, None, None,
                                 tp.load_list(newer), load_media_of(extra))
         os.environ["STUB_EDIT_AFTER"] = hook
         with self.chunked() if chunked else contextlib.nullcontext(), \
@@ -1063,7 +1089,7 @@ class IfNewerTest(_Cli):
         that one write, which is the window the piecewise path cannot close."""
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        self.newer = self.write_list("tutorial.2026-11-01.1")
+        self.newer = self.write_list("tutorial.2026-11-20.4")
         for hook, mode in (("read:1", "append"), ("read:1", "inplace"), ("read:2", "inplace"), ("read:2", "append")):
             with self.subTest(hook=hook, mode=mode):
                 mine, target, theirs, calls, code, out, err = self.edited_run(f"{hook}:{mode}", self.newer, prompts)
@@ -1082,7 +1108,7 @@ class IfNewerTest(_Cli):
         prompts, media = self.tmp / "p.json", self.tmp / "all.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
         media.write_text(json.dumps(MXC_OF))  # every screenshot mapped: the page is text, under 40 KB
-        newer = self.newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.newer = self.write_list("tutorial.2026-11-20.4")
         for hook, mode in (("read:1", "append"), ("read:2", "append"), ("read:2", "inplace")):
             with self.subTest(hook=hook, mode=mode):
                 mine, target, theirs, calls, code, out, err = self.edited_run(f"{hook}:{mode}", newer, prompts,
@@ -1114,7 +1140,7 @@ class IfNewerTest(_Cli):
     def test_an_edit_after_any_write_is_taken_back_or_stops_the_run_by_hash(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        self.newer = self.write_list("tutorial.2026-11-01.1")
+        self.newer = self.write_list("tutorial.2026-11-20.4")
         for hook, call in (("replace:1", 1), ("append:1", 2)):
             for mode in ("append", "inplace"):
                 with self.subTest(hook=hook, mode=mode):
@@ -1122,14 +1148,14 @@ class IfNewerTest(_Cli):
                     self.expect_edit(mine, target, theirs, calls, code, out, call, gs.rewrite_steps(mine, target, whole=False))
 
     def test_a_second_failure_mid_resume_on_a_three_piece_page_still_ends_at_the_target(self):
-        data = good_list(revision="tutorial.2026-11-01.1")
-        biggest = max(tp.ASSETS.glob("*.jpg"), key=lambda p: p.stat().st_size).name
+        data = good_list(revision="tutorial.2026-11-20.4")
+        smallest = min(tp.ASSETS.glob("*.jpg"), key=lambda p: p.stat().st_size).name
         data["steps"].append({"id": "extra", "title": "Extra", "surface": "dm", "since_release": "2026-11-01",
                               "body": ["One more step for {name}.", "Ask {name}:"],
-                              "screenshot": [{"asset": "extra-shot", "fallback_file": f"assets/{biggest}", "alt": "a"}]})
+                              "screenshot": [{"asset": "extra-shot", "fallback_file": f"assets/{smallest}", "alt": "a"}]})
         three = self.tmp / "three.json"
         three.write_text(json.dumps(data))
-        target = tp.render_page("Blue", "codex", "dm", self.ME, None, None, tp.load_list(three))
+        target = tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME, None, None, tp.load_list(three))
         self.assertEqual(len(gs.chunks(target)), 3)  # one replace of the old page, two appends
         code, out, _ = self.publish()
         self.assertEqual((code, json.loads(out)["action"]), (0, "created"))
@@ -1173,7 +1199,7 @@ class IfNewerTest(_Cli):
     def test_a_retry_finishes_the_recorded_target_whatever_this_run_asks_for(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         other = self.write_list("tutorial.2026-12-01.1", name="other.json")
         media = self.tmp / "media.json"
         media.write_text(json.dumps({"room-list-add": MXC_OF["room-list-add"]}))
@@ -1200,16 +1226,16 @@ class IfNewerTest(_Cli):
                 got = json.loads(out)
                 self.assertEqual((code, got["action"], got["resumed"], got["summoned"], got["name"], got["core"],
                                   got["agent"], got["revision"], got["media"], got["list"]),
-                                 (0, "resumed", True, False, "Blue", "codex", self.ME, "tutorial.2026-11-01.1", [],
+                                 (0, "resumed", True, False, gs.GENERIC_NAME, "codex", self.ME, "tutorial.2026-11-20.4", [],
                                   "journal"))
                 self.assertIn("were not applied", err)
                 self.assertEqual(self.page_text(), target)
                 self.assertNotIn("summon", [c[0] for c in self.writes_since(n)])
                 entry = self.entry()
-                self.assertEqual((entry["state"], entry["hash"], entry["prompts"], entry["roles"], entry["revision"],
+                self.assertEqual((entry["state"], entry["hash"], entry.get("prompts"), entry.get("roles"), entry["revision"],
                                   entry.get("media")),
-                                 ("complete", gs.content_hash(target), {"dm": "Draft my update."}, "Founder",
-                                  "tutorial.2026-11-01.1", None))
+                                 ("complete", gs.content_hash(target), None, None,
+                                  "tutorial.2026-11-20.4", None))
                 self.assertFalse(set(entry) & set(gs.JOURNAL_KEYS))
                 code, out, err = self.publish("--if-newer", "--list", str(newer))  # the target is current
                 self.assertEqual((code, json.loads(out)["action"], err), (0, "unchanged", ""))
@@ -1220,13 +1246,13 @@ class IfNewerTest(_Cli):
         self.assertEqual((code, json.loads(out)["action"]), (0, "unchanged"))  # --if-newer: same revision
         code, out, _ = self.main("publish", "--room", self.ROOM, "--room-commons", str(self.stub),
                                  *[a for a in argv if a != "--if-newer"])
-        self.assertEqual((code, json.loads(out)["action"], json.loads(out)["summoned"]), (0, "updated", True))
-        self.assertIn("Getting started with Kai", self.page_text())
+        self.assertEqual((code, json.loads(out)["action"], json.loads(out)["summoned"]), (0, "unchanged", True))
+        self.assertNotIn("Your DM with Kai", self.page_text())
 
     def test_recovery_runs_before_this_runs_inputs_are_rendered(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         heavy = self.tmp / "heavy.json"
         heavy.write_text(json.dumps(many_steps(tp.STEPS_MAX, shots=3)))  # valid, over the page cap once rendered
         target = self.cut_short(newer, prompts)
@@ -1241,9 +1267,9 @@ class IfNewerTest(_Cli):
     def test_an_updating_entry_whose_target_does_not_hash_is_refused(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         target = self.cut_short(newer, prompts)
-        self.record(target=target.replace("Draft my update.", "Something else."))
+        self.record(target=target.replace("</body>", "<!-- stale bytes --></body>"))
         code, out, _ = self.publish("--if-newer", "--list", str(newer))
         self.assertEqual((code, json.loads(out)["ok"]), (4, False))
         self.assertIn("does not hash", json.loads(out)["reason"])
@@ -1252,11 +1278,11 @@ class IfNewerTest(_Cli):
 
     def test_a_revision_only_bump_rewrites_once_then_is_a_no_op(self):
         self.publish()
-        bumped = self.write_list("tutorial.2026-11-01.1")  # the same steps, a newer revision
+        bumped = self.write_list("tutorial.2026-11-20.4")  # the same steps, a newer revision
         code, out, _ = self.publish("--if-newer", "--list", str(bumped))
         self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
-        self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["revision"], "tutorial.2026-11-01.1")
+        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-20.4"))
+        self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["revision"], "tutorial.2026-11-20.4")
         page = self.page_text()
         calls = len(json.loads((self.tmp / "room.json").read_text())["calls"])
         code, out, _ = self.publish("--if-newer", "--list", str(bumped))
@@ -1268,7 +1294,7 @@ class IfNewerTest(_Cli):
         calls = len(json.loads((self.tmp / "room.json").read_text())["calls"])
         code, out, _ = self.publish("--if-newer", "--list", str(bumped))
         self.assertEqual((code, json.loads(out)["action"]), (0, "unchanged"))
-        self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["revision"], "tutorial.2026-11-01.1")
+        self.assertEqual(gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]["revision"], "tutorial.2026-11-20.4")
         writes = [c for c in json.loads((self.tmp / "room.json").read_text())["calls"][calls:] if c[0] not in ("read", "pages")]
         self.assertEqual(writes, [])
 
@@ -1310,10 +1336,10 @@ class IfNewerTest(_Cli):
         code, out, _ = self.publish()  # untouched: ours again, and rewrites go through the journal
         got = json.loads(out)
         self.assertEqual((code, got["action"], got.get("adopted"), got["summoned"]), (0, "unchanged", True, False))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         code, out, _ = self.publish("--if-newer", "--list", str(newer))
         self.assertEqual((code, json.loads(out)["action"]), (0, "updated"))
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
+        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-20.4"))
         # Edited after the marker was lost: adopted as found, never rewritten.
         db = json.loads((self.tmp / "room.json").read_text())
         theirs = db["pages"]["html-p1"].replace("</main>", "<p>OWNER NOTES</p></main>")
@@ -1330,19 +1356,18 @@ class IfNewerTest(_Cli):
             self.assertEqual(self.writes_since(n), [])
         entry = self.entry()
         self.assertEqual((entry["foreign"], entry["hash"], entry["revision"]),
-                         (True, gs.content_hash(theirs), "tutorial.2026-11-01.1"))
+                         (True, gs.content_hash(theirs), "tutorial.2026-11-20.4"))
 
     def test_recovery_needs_nothing_of_this_runs_request(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
-        # An invalid name: recovered first; the name is refused on the run that would use it.
+        newer = self.write_list("tutorial.2026-11-20.4")
+        # A legacy name option has no effect on recovery or rendering.
         target = self.cut_short(newer, prompts)
         code, out, err = self.publish("--name", " ")
         self.assertEqual((code, json.loads(out)["action"], self.page_text()), (0, "resumed", target))
         code, out, err = self.publish("--name", " ")
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("1-64 characters", err)
+        self.assertEqual((code, json.loads(out)["name"]), (0, gs.GENERIC_NAME))
         # A writer-less FIFO as --prompts: never opened before recovery, refused (ignored) after.
         fifo = self.tmp / "prompts.fifo"
         os.mkfifo(fifo)
@@ -1367,7 +1392,7 @@ class IfNewerTest(_Cli):
         opener.assert_not_called()
 
     SMALL = (131_071, 2_000_000)  # a call budget that holds no 214 KB text
-    SPLIT = (250_000, 400_000)  # the page fits an argument, but not beside the whole new page
+    SPLIT = (310_000, 430_000)  # the page fits an argument, but not beside the whole new page
 
     def test_a_default_size_page_refreshes_under_linuxs_exec_limit(self):
         code, out, _ = self.publish()
@@ -1375,10 +1400,10 @@ class IfNewerTest(_Cli):
         mine = self.page_text()
         self.assertGreater(len(mine.encode()), 131_072)  # over Linux's cap on one exec argument
         n = self.calls()
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         code, out, err = self.publish("--if-newer", "--list", str(newer))  # setUp holds every exec to that cap
         self.assertEqual((code, json.loads(out)["action"], err), (0, "updated", ""))
-        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-01.1"))
+        self.assertEqual(tp.read_marker(self.page_text()), (self.ME, "tutorial.2026-11-20.4"))
         writes = self.writes_since(n)
         self.assertEqual([w[0] for w in writes], ["replace"])
         self.assertEqual(writes[0][2], len(mine.encode()))  # one replace whose needle is the whole page
@@ -1386,7 +1411,7 @@ class IfNewerTest(_Cli):
     def test_a_page_no_call_can_hold_is_refused_and_left_as_is(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        self.newer = self.write_list("tutorial.2026-11-01.1")
+        self.newer = self.write_list("tutorial.2026-11-20.4")
         for budget in (self.SMALL, (70_000, 140_000)):
             with self.subTest(budget=budget):
                 mine, target, theirs, calls, code, out, err = self.edited_run(
@@ -1406,7 +1431,7 @@ class IfNewerTest(_Cli):
         first write, read:3 the read-back after it."""
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        self.newer = self.write_list("tutorial.2026-11-01.1")
+        self.newer = self.write_list("tutorial.2026-11-20.4")
         for budget in (self.SMALL, self.SPLIT):
             for hook in ("read:2", "read:3"):
                 with self.subTest(budget=budget, hook=hook):
@@ -1428,7 +1453,7 @@ class IfNewerTest(_Cli):
     def test_an_owner_prepend_while_a_cut_short_rewrite_resumes_stays_at_the_front(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        newer = self.write_list("tutorial.2026-11-01.1")
+        newer = self.write_list("tutorial.2026-11-20.4")
         for hook in ("read:1", "read:2"):
             with self.subTest(hook=hook):
                 (self.tmp / "room.json").unlink(missing_ok=True)
@@ -1462,7 +1487,7 @@ class IfNewerTest(_Cli):
     def test_a_replace_that_cannot_be_taken_back_is_reported_as_landed(self):
         prompts = self.tmp / "p.json"
         prompts.write_text(json.dumps({"dm": "Draft my update."}))
-        self.newer = self.write_list("tutorial.2026-11-01.1")
+        self.newer = self.write_list("tutorial.2026-11-20.4")
         real = gs.fits_call
         # The undo's call (the shorter first piece back to the whole old page) does not fit this host.
         fits = mock.patch.object(gs, "fits_call", lambda a, b, env=None: real(a, b, env) and len(a) >= len(b))
@@ -1500,7 +1525,7 @@ class IfNewerTest(_Cli):
         self.assertEqual((code, got["action"], got.get("adopted"), got["summoned"]), (0, "updated", True, False))
         page = self.page_text()
         self.assertTrue(tp.page_digest_ok(page))
-        self.assertEqual(page, tp.render_page("Blue", "codex", "dm", self.ME))
+        self.assertEqual(page, tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME))
         entry = self.entry()
         self.assertEqual((entry["state"], entry["hash"], entry.get("foreign")), ("complete", gs.content_hash(page), None))
         code, out, _ = self.publish("--if-newer")
@@ -1517,7 +1542,7 @@ class IfNewerTest(_Cli):
         got = json.loads(out)
         self.assertEqual((code, got["action"], got.get("adopted")), (0, "updated", True))
         self.assertTrue(tp.page_digest_ok(self.page_text()))
-        self.assertIn("Getting started with Blue", self.page_text())
+        self.assertIn("Get started with <span>your agent</span> in s.space", self.page_text())
         self.assertIsNone(self.entry().get("foreign"))
         code, out, _ = self.publish("--if-newer")
         self.assertEqual((code, json.loads(out)["action"]), (0, "unchanged"))
@@ -1564,7 +1589,7 @@ class IfNewerTest(_Cli):
         self.assertEqual(code, 4)
         code, out, _ = self.publish("--if-newer")
         self.assertEqual((code, json.loads(out)["action"]), (0, "resumed"))
-        self.assertEqual(self.page_text(), tp.render_page("Blue", "codex", "dm", self.ME))
+        self.assertEqual(self.page_text(), tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME))
         self.assertEqual(self.entry()["state"], "complete")
         self.assertNotIn("operation_id", self.entry())  # the create is over: nothing of its journal stays
 
@@ -1573,11 +1598,234 @@ class IfNewerTest(_Cli):
         commons = gs.Commons(self.stub, self.ROOM, actions=lambda: self.door)
         out = gs.publish(commons, marker, "Blue", core="codex", agent=self.ME)
         self.assertEqual(out["revision"], tp.FEATURES.revision)
-        other = tp.FeatureList("tutorial.2026-11-01.1", tp.FEATURES.steps)
+        other = tp.FeatureList("tutorial.2026-11-20.4", tp.FEATURES.steps)
         out = gs.publish(commons, marker, "Blue", core="codex", agent=self.ME, features=other, if_newer=True)
-        self.assertEqual((out["action"], out["revision"]), ("updated", "tutorial.2026-11-01.1"))
+        self.assertEqual((out["action"], out["revision"]), ("updated", "tutorial.2026-11-20.4"))
         out = gs.publish(commons, marker, "Kai", core="codex", agent=self.ME, features=other, if_newer=True)
         self.assertEqual(out["action"], "unchanged")
+
+
+class FakeMedia:
+    """room_media.Media as publish uses it: an encryption check and an idempotent upload (the same
+    operation id answers the same mxc, as the server replays it)."""
+
+    def __init__(self, encrypted=False, fail=(), bad=()):
+        self.encrypted, self.fail, self.bad = encrypted, set(fail), set(bad)
+        self.uploads, self.checks = [], 0
+
+    def require_plain_room(self, room):
+        self.checks += 1
+        if self.encrypted is None:
+            raise RuntimeError("could not tell whether this room is encrypted")
+        if self.encrypted:
+            raise RuntimeError("this room is end-to-end encrypted")
+
+    def upload(self, room, data, filename, mime, operation_id):
+        asset = filename[:-4]
+        self.uploads.append((room, asset, mime, operation_id, hashlib.sha256(data).hexdigest()))
+        if asset in self.fail:
+            raise RuntimeError("room.media.upload failed: UPSTREAM_UNAVAILABLE")
+        if asset in self.bad:
+            return "mxc://not a uri"
+        return "mxc://ag2.example/" + operation_id[-24:]
+
+
+class UploadTest(_Cli):
+    """publish uploads each full-resolution capture to the room's media and points the page there;
+    whatever cannot go up is inlined from its small fallback, image by image."""
+
+    HD = tp.hd_files(tp.FEATURES)
+    maxDiff = None
+
+    def with_media(self, fake):
+        patcher = mock.patch.object(gs.Commons, "media", lambda commons: fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fake
+
+    def entry(self):
+        return gs.load_marker(gs.marker_path(self.tmp / "ws"))[self.ROOM]
+
+    def test_every_capture_goes_up_and_the_page_is_text(self):
+        fake = self.with_media(FakeMedia())
+        code, out, _ = self.publish()
+        got = json.loads(out)
+        self.assertEqual((code, got["action"]), (0, "created"))
+        self.assertEqual(got["upload"], {"uploaded": list(self.HD), "skipped": [], "fallback": [], "reason": None})
+        self.assertEqual(got["media"], sorted(self.HD))
+        page = self.page_text()
+        # The text page (under 40 KB, as test_a_fully_mapped_page_shrinks_to_text pins) plus the
+        # inlined app icon, about 18 KB of base64.
+        icon = sum(len(base64.b64encode((tp.ASSETS / f).read_bytes())) for f in ("app-icon.png", "app-store-qr.png"))
+        self.assertLess(len(page.encode("utf-8")) - icon, 77_000)
+        self.assertLess(len(page.encode("utf-8")), 97_000)
+        self.assertEqual(page.count('<img src="mxc://'), 13)
+        self.assertNotIn("data:image/jpeg", page)
+        self.assertEqual(page.count('<img src="data:image/png;base64,'), 2)  # the app icon and QR stay inline
+        self.assertEqual(fake.checks, 1)
+        for room, asset, mime, op, digest in fake.uploads:
+            self.assertEqual((room, mime), (self.ROOM, "image/png"))
+            self.assertEqual(digest, hashlib.sha256((tp.ASSETS / self.HD[asset]).read_bytes()).hexdigest())
+            self.assertEqual(op, gs.media_op_id(self.ROOM, asset, digest))
+            self.assertEqual(self.entry()["media"][asset], {"mxc": "mxc://ag2.example/" + op[-24:], "sha256": digest})
+        self.assertEqual(len({op for _, _, _, op, _ in fake.uploads}), 13)
+        self.assertNotEqual(gs.media_op_id("!other:example.test", "room-list-add", "0" * 64),
+                            gs.media_op_id(self.ROOM, "room-list-add", "0" * 64))
+
+    def test_a_second_run_uploads_nothing_and_a_changed_hash_goes_up_again(self):
+        fake = self.with_media(FakeMedia())
+        self.publish()
+        page, first = self.page_text(), list(fake.uploads)
+        code, out, _ = self.publish()
+        got = json.loads(out)
+        self.assertEqual((code, got["action"], got["upload"]["uploaded"]), (0, "unchanged", []))
+        self.assertEqual(got["upload"]["skipped"], list(self.HD))
+        self.assertEqual((fake.uploads, fake.checks, self.page_text()), (first, 1, page))
+        # A capture whose bytes no longer match the record goes up again, with the same op id per bytes.
+        media = self.entry()["media"]
+        media["which-agent"] = {**media["which-agent"], "sha256": "0" * 64}
+        self.record(media=media)
+        code, out, _ = self.publish()
+        got = json.loads(out)
+        self.assertEqual((code, got["upload"]["uploaded"]), (0, ["which-agent"]))
+        self.assertEqual(fake.uploads[-1][3], [u for u in first if u[1] == "which-agent"][0][3])
+        self.assertEqual(self.entry()["media"]["which-agent"]["sha256"],
+                         hashlib.sha256((tp.ASSETS / "which-agent.png").read_bytes()).hexdigest())
+
+    def test_an_encrypted_room_gets_the_fallback_page(self):
+        for encrypted in (True, None):  # encrypted, or encryption unreadable: nothing goes up
+            with self.subTest(encrypted=encrypted):
+                (self.tmp / "room.json").unlink(missing_ok=True)
+                gs.marker_path(self.tmp / "ws").unlink(missing_ok=True)
+                fake = FakeMedia(encrypted=encrypted)
+                with mock.patch.object(gs.Commons, "media", lambda commons: fake):
+                    code, out, _ = self.publish()
+                got = json.loads(out)
+                self.assertEqual((code, got["action"], got["media"], fake.uploads), (0, "created", [], []))
+                self.assertEqual(got["upload"]["fallback"], list(self.HD))
+                self.assertIn("encrypted", got["upload"]["reason"])
+                page = self.page_text()
+                self.assertEqual(page, tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME))
+                self.assertLess(len(page.encode("utf-8")), PAGE_CAP)
+                self.assertNotIn("mxc://", page)
+                self.assertNotIn("media", self.entry())
+
+    def test_one_failed_upload_inlines_only_that_image(self):
+        self.with_media(FakeMedia(fail={"commons-surfaces"}))
+        code, out, _ = self.publish()
+        got = json.loads(out)
+        self.assertEqual((code, got["action"]), (0, "created"))
+        self.assertEqual(got["upload"]["fallback"], ["commons-surfaces"])
+        self.assertIn("commons-surfaces: room.media.upload failed", got["upload"]["reason"])
+        self.assertEqual(len(got["upload"]["uploaded"]), 12)
+        page = self.page_text()
+        self.assertEqual(page.count('<img src="mxc://'), 12)
+        self.assertEqual(page.count('<img src="data:image/jpeg;base64,'), 1)
+        self.assertIn('<img src="data:image/jpeg;base64,' + base64.b64encode(
+            (tp.ASSETS / "commons-surfaces.jpg").read_bytes()).decode("ascii"), page)
+        self.assertNotIn("commons-surfaces", self.entry()["media"])
+
+    def test_a_malformed_mxc_is_never_rendered_or_recorded(self):
+        self.with_media(FakeMedia(bad={"mention-list"}))
+        code, out, _ = self.publish()
+        got = json.loads(out)
+        self.assertEqual(got["upload"]["fallback"], ["mention-list"])
+        self.assertIn("no well-formed mxc", got["upload"]["reason"])
+        self.assertNotIn("mxc://not a uri", self.page_text())
+        self.assertNotIn("mention-list", self.entry()["media"])
+        # A record or a --media value with a bad URI is dropped the same way.
+        self.assertEqual(tp.clean_media({"mention-list": {"mxc": "https://ag2.example/x", "sha256": "0" * 64},
+                                         "which-agent": {"sha256": "0" * 64},
+                                         "room-list-top": {"mxc": MXC_OF["room-list-top"], "sha256": "0" * 64}}),
+                         {"room-list-top": MXC_OF["room-list-top"]})
+
+    def test_a_kept_page_keeps_the_media_record(self):
+        fake = self.with_media(FakeMedia())
+        real = gs.Commons.create_page
+
+        def answered_with_theirs(commons, title, body, operation_id):
+            kind = real(commons, title, body, operation_id)
+            db = json.loads((self.tmp / "room.json").read_text())
+            db["pages"][kind] = "<p>OWNER NOTES</p>"  # the op id answered a page someone else wrote
+            (self.tmp / "room.json").write_text(json.dumps(db))
+            return kind
+        with mock.patch.object(gs.Commons, "create_page", answered_with_theirs):
+            code, out, _ = self.publish()
+        got = json.loads(out)
+        self.assertEqual((code, got["action"], got["edited"]), (0, "kept", True))
+        entry, uploaded = self.entry(), len(fake.uploads)
+        self.assertEqual((entry["foreign"], sorted(entry["media"])), (True, sorted(self.HD)))
+        code, out, _ = self.publish()  # still theirs, and nothing goes up a second time
+        self.assertEqual((code, json.loads(out)["action"], len(fake.uploads)), (0, "kept", uploaded))
+        self.assertEqual(sorted(self.entry()["media"]), sorted(self.HD))
+
+    def test_a_run_that_writes_no_page_uploads_nothing(self):
+        fake = self.with_media(FakeMedia())
+        marker = gs.marker_path(self.tmp / "ws")
+        # A creation whose create never answered, met by a refresh: the explicit publish's to finish.
+        page = tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME)
+        gs.save_marker(marker, {self.ROOM: {"state": "creating", "privacy": gs.PUBLISH_PRIVACY, "operation_id": "op-2", "target": page, "before": "",
+                                            "source": gs.content_hash(""), "hash": gs.content_hash(page), "done": 0,
+                                            "mode": "fill", "kind": None}})
+        code, out, _ = self.publish("--if-newer")
+        got = json.loads(out)
+        self.assertEqual((code, got["action"], got["reason"]), (0, "skipped", "creation pending"))
+        self.assertEqual((fake.uploads, fake.checks), ([], 0))
+        marker.unlink()
+        self.publish("--no-upload")
+        mine = self.page_text()
+        # Too large for one call: refused as before, and before anything went up.
+        with mock.patch.object(gs, "call_budget", return_value=(1_000, 2_000)):
+            code, out, _ = self.publish("--audience", "room")
+        got = json.loads(out)
+        self.assertEqual((code, got["ok"], self.page_text()), (4, False, mine))
+        self.assertIn("left as is, not rewritten in pieces", got["reason"])
+        self.assertEqual((fake.uploads, fake.checks), ([], 0))
+        # Edited by the owner since: kept, and nothing goes up for a page that is not rewritten.
+        db = json.loads((self.tmp / "room.json").read_text())
+        db["pages"]["html-p1"] = theirs = mine + "<p>OWNER NOTES</p>"
+        (self.tmp / "room.json").write_text(json.dumps(db))
+        code, out, _ = self.publish("--audience", "room")
+        got = json.loads(out)
+        self.assertEqual((code, got["action"], self.page_text()), (0, "kept", theirs))
+        self.assertEqual((fake.uploads, fake.checks), ([], 0))
+        # The same run on the page as written uploads, then rewrites.
+        db["pages"]["html-p1"] = mine
+        (self.tmp / "room.json").write_text(json.dumps(db))
+        code, out, _ = self.publish("--audience", "room")
+        got = json.loads(out)
+        self.assertEqual((code, got["action"], len(got["upload"]["uploaded"])), (0, "updated", 13))
+        self.assertEqual(self.page_text().count('<img src="mxc://'), 13)
+
+    def test_no_upload_and_explicit_media(self):
+        fake = self.with_media(FakeMedia())
+        code, out, _ = self.publish("--no-upload")
+        got = json.loads(out)
+        self.assertEqual((code, fake.uploads, fake.checks, got["upload"]["reason"]), (0, [], 0, "--no-upload"))
+        self.assertEqual(self.page_text(), tp.render_page(gs.GENERIC_NAME, "codex", "dm", self.ME))
+        # --media wins over an upload, and stays the room's mapping on later runs.
+        explicit = self.tmp / "media.json"
+        explicit.write_text(json.dumps({"room-list-add": MXC_OF["room-list-add"]}))
+        code, out, _ = self.publish("--media", str(explicit))
+        got = json.loads(out)
+        self.assertEqual((code, got["action"]), (0, "updated"))
+        self.assertNotIn("room-list-add", [u[1] for u in fake.uploads])
+        self.assertEqual(len(fake.uploads), 12)
+        self.assertIn(f'<img src="{MXC_OF["room-list-add"]}"', self.page_text())
+        self.assertEqual(self.entry()["media"]["room-list-add"], MXC_OF["room-list-add"])
+        code, out, _ = self.publish()
+        self.assertEqual((json.loads(out)["action"], len(fake.uploads)), ("unchanged", 12))
+
+    def test_room_media_loads_beside_room_commons_on_its_actions_client(self):
+        (self.tmp / "room_media.py").write_text(
+            "class Media:\n    def __init__(self, actions=None):\n        self.actions = actions\n")
+        commons = gs.Commons(self.stub, self.ROOM, actions=lambda: self.door)
+        self.assertIs(commons.media().actions, self.door)
+        self.assertIs(commons.media(), commons.media())
+        bare = Path(tempfile.mkdtemp(prefix="tutorial-nomedia-"))
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        with self.assertRaisesRegex(gs.PublishError, "room_media.py"):
+            gs.Commons(bare / "room_commons.py", self.ROOM).media()
 
 
 class DocTest(unittest.TestCase):

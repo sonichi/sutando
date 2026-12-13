@@ -46,6 +46,7 @@ Tools that need an instant response (sub-second round-trip) live in `src/inline-
 | `tools` | optional | Relative path to a TS file exporting `tools: ToolDefinition[]`. Only present if the skill contributes runtime tools. |
 | `server` | optional | Relative path to a long-running server script. Not auto-started — referenced for ops |
 | `startup` | optional | Relative path to a script that boots the server (manual or via an orchestrator) |
+| `playbook` | optional | `true` lets an AgentTrigger task's `playbook` header name this skill (`src/agent_triggers.py`); without it the header is refused and the event's default playbook runs |
 | `config` | optional | Each entry is exported into `process.env` at agent startup, but only if the env var is not already set (so a user override wins over a manifest default) |
 
 ## Loader behavior
@@ -114,8 +115,10 @@ Precedent: `skills/wire-monitor/manifest.json` (`WIRE_REPORT_CHANNEL`) and `skil
 How a **pipeline script** (a Python/bash stage that runs *outside* the voice-agent process, so it doesn't inherit the loader's `process.env`) reads a declared value, most specific first:
 
 ```
-CLI arg  >  env override  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
+CLI arg  >  env override  >  the host's .env  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
 ```
+
+`src/skill_config.py` (`dotenv_value`, and `skill_config.py dotenv KEY` for shell) owns the `.env` tier, so a host can override a manifest default without editing the checkout, which an update replaces.
 
 Read the manifest directly when needed — e.g. `publish-wire-episode.py:manifest_config()` reads `skills/wire-newsroom/manifest.json` `config[key]`; `wire-monitor` uses `${ENV:-$(cat state/wire-report-channel)}`. Never wire a bare invented `os.environ[...]` as the *primary* source.
 
@@ -199,8 +202,8 @@ refuses their fields on a developer-only skill. Which directories depends on the
   when set, each `$SUTANDO_EXTERNAL_PLUGIN_DIRS` entry's `skills/`, and sibling checkouts' `skills/`;
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
-- `pending_questions_store` and `on_launch` (`src/skill_roots.py`): `<repo>/skills` and
-  `<workspace>/skills`;
+- `pending_questions_store`, `on_launch`, `on_stop_requested`, `on_session_config`, `on_session_route` and
+  `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
   `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
 
@@ -227,6 +230,42 @@ the desktop app on each start, update, watchdog restart and reload); on Windows
 
 Several skills may declare one; each runs on every launch, a restart included, so a hook must be
 cheap when it has nothing to do.
+
+## Session-config hook (`on_session_config`)
+
+`"on_session_config": "scripts/<hook>.py"` (or `.sh`) declares a script that edits a Claude
+session's own config dir before the session starts. `apply_skill_session_config` in
+`src/agent/claude/cli/session-launch.sh` runs `src/session_config_hooks.py` right after
+`CLAUDE_CONFIG_DIR` is resolved, on both the core launcher (`src/agent/claude/cli/start-cli.sh`)
+and the pool worker launcher (`skills/worker-pool/scripts/launch-worker-session.sh`), naming no
+skill. The contract:
+
+- run as `<python> <script> --config-dir <dir>` for a `.py`, `bash <script> --config-dir <dir>`
+  for a `.sh`; any other suffix is never run;
+- stdin from the null device, output to the launcher's stderr, waited on for at most 10 seconds
+  (then killed), 20 seconds for all of them; the exit status is reported and never fails the launch;
+- it runs on every launch, so it must be idempotent and leave alone what it did not write.
+
+`"on_session_route": "scripts/<hook>.py"` (or `.sh`) declares a script run the same way, with no
+arguments, by `apply_skill_session_route` (`session_config_hooks.py --route`) just before the
+launcher decides the session's API routing (`resolve_claude_credential_proxy`), in both launchers.
+The launchers' env-printing probes (`--print-core-env`, `--print-env`) skip it. A route hook gets
+a longer budget than a config hook (`ROUTE_HOOK_SECONDS`, 40 s; the phase `ROUTE_TOTAL_SECONDS`, 45 s), since it may wait out
+work a config hook holds; it is still killed past that, and the launch continues.
+
+## Stop handler (`on_stop_requested`)
+
+`"on_stop_requested": "scripts/<handler>.py"` (or `.sh`) declares a script the task watcher offers
+each Stop it reads (a `CANCEL_INSTRUCTION` naming a task). `src/task-emit.sh` runs
+`src/stop_hooks.py`, which resolves the declarers with `skill_roots.declared_scripts` and names no
+skill. The contract:
+
+- run as `<python> <script> <task id> --tasks-dir <inbox> --control-file <control task>` (`bash`
+  for a `.sh`), in the background of the watcher's emit;
+- exit 0 takes the stop: the task gets a stop request, and the handler owns ruling it (CANCELLED,
+  or left to delivery). Any other exit, or none within 10 seconds, offers it to the next handler;
+  with none taking it, the task is CANCELLED at once;
+- a handler that takes it must return promptly and do the rest detached.
 
 ## Orphan reaper (`orphan_reaper`)
 
@@ -255,6 +294,33 @@ the cause is leftover test processes, the reaper has not run this episode, and
 `SUTANDO_HEALTH_LOAD_REAP` is exactly `1`. `action=none` means `--fix` will not reap for any reason
 (another cause, already ran or failed this episode, or reaping off, which is the default); with
 `cause=leftover-test-processes` the core can still run the reaper by hand.
+
+## Platform card taps (`platform_card_taps`)
+
+Some cards are posted by the platform as this agent and drawn by the client from the platform's own
+data (the guided-setup Agents card is one). The agent never sent them, so no record of its own
+(`src/issued_cards.py`) holds them, and their buttons send a short action in the click with fixed
+words as the message, not the words themselves. A skill that expects such a tap declares the card
+family:
+
+```json
+"platform_card_taps": [
+  {"card_id_prefix": "onboarding-agents:", "taps": {"continue": "Continue", "later": "I'll do the rest later"}}
+]
+```
+
+`python3 src/agent_card.py click` (the edge) scans the field across `<repo>/skills` and
+`<workspace>/skills` (`src/skill_roots.py` `declared_values`) and passes the families to
+`click_verdict`, which names no skill. A click whose card id is the prefix plus a plain id
+(`[A-Za-z0-9._-]{1,64}`) is then the owner's own words (`owner_words`), never a command, only when
+all of these hold: the action is in `taps` and maps to exactly the message's words; the message
+replies to an event the broker says this agent sent (`reply_to_me: true`, which the platform's
+post as this agent is); and it is the owner of the connection the task came in on, at owner tier,
+in their DM. Anything else on that family is `forged_or_stale_click`. A prefix two skills map
+differently is dropped (nobody picks), and so is a malformed family; `scripts/lint-skill.py` uses
+the same check. A skill whose `audience` is not `user` is skipped by the scan itself, not only by the
+linter: the scan reads `<repo>/skills` past the installers' audience check. The run or revision a card id names is not checked here: the words are what the
+owner could have typed, and the skill reading them checks its own state, as for typed words.
 
 ## Claude plugin (`claude_plugin`)
 

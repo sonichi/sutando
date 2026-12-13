@@ -12,7 +12,7 @@
  * or a bad key name all read as '' — never a throw, never a log line that
  * carries the value.
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 
 export const VAULT_KEYCHAIN_ACCOUNT = 'sutando';
 
@@ -31,6 +31,33 @@ export function vaultSecret(key: string, exec: SecretExec = execFileSync): strin
 	} catch {
 		return '';
 	}
+}
+
+export type VaultLookupResult = { state: 'found' | 'absent' | 'error'; value: string };
+export type AsyncSecretExec = (
+	file: string, args: string[], opts: { timeout: number; encoding: 'utf8' },
+	cb: (err: (Error & { code?: unknown }) | null, stdout: string) => void,
+) => unknown;
+
+// errSecItemNotFound: the item is absent, not unreadable.
+const ITEM_NOT_FOUND = 44;
+
+/** The secret under `key` without blocking the event loop: absent and unreadable are told apart. */
+export function vaultLookup(key: string, exec: AsyncSecretExec = execFile as unknown as AsyncSecretExec): Promise<VaultLookupResult> {
+	if (!ENV_KEY.test(key)) return Promise.resolve({ state: 'absent', value: '' });
+	return new Promise((resolve) => {
+		try {
+			exec('security', ['find-generic-password', '-a', VAULT_KEYCHAIN_ACCOUNT, '-s', key, '-w'],
+				{ timeout: 5_000, encoding: 'utf8' }, (err, stdout) => {
+					if (!err) {
+						const value = String(stdout).trim();
+						resolve(value ? { state: 'found', value } : { state: 'absent', value: '' });
+					} else resolve({ state: err.code === ITEM_NOT_FOUND ? 'absent' : 'error', value: '' });
+				});
+		} catch {
+			resolve({ state: 'error', value: '' });
+		}
+	});
 }
 
 export function envOrVault(key: string, env: NodeJS.ProcessEnv = process.env, exec?: SecretExec): string {

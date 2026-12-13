@@ -28,6 +28,8 @@ case "${1:-}" in
 esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# A run from inside the core inherits its setup-token client secret; it must reach no file or launch.
+. "$REPO/src/claude_setup_token.sh" && claude_drop_setup_token_client
 REBUILD_APP=0
 [ "${1:-}" = "--rebuild-app" ] && REBUILD_APP=1
 

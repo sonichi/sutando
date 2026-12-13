@@ -11,7 +11,7 @@ make_fixture() {
   local fix="$1"
   mkdir -p "$fix/src/agent/claude/cli" "$fix/src/agent/codex/cli" "$fix/scripts" "$fix/bin"
   cp "$REPO/src/agent/start-cli.sh" "$REPO/src/agent/restart-guard.sh" \
-    "$REPO/src/agent/tmux-socket-guard.sh" "$REPO/src/agent/core-runtime-record.sh" "$fix/src/agent/"
+    "$REPO/src/agent/tmux-socket-guard.sh" "$REPO/src/agent/core-runtime-record.sh" "$REPO/src/agent/launch-path.sh" "$fix/src/agent/"
   for rt in claude codex; do  # each stub confirms its core at once
     printf '#!/bin/bash\necho "LAUNCHER %s $* tmux=$(command -v tmux) sock=${SUTANDO_TMUX_SOCKET:-unset}" >> "$TMUX_LOG"\nREPO=%q; . "$REPO/src/agent/core-runtime-record.sh"; persist_confirmed_desktop_selection %s\n' \
       "$rt" "$fix" "$rt" > "$fix/src/agent/$rt/cli/start-cli.sh"
@@ -66,9 +66,10 @@ run() {
     /bin/bash "$fix/src/agent/start-cli.sh" --runtime claude > "$TD/out" 2> "$TD/err" < /dev/null
   rc=$?
 }
-refused() {  # <label> <stderr phrase>
-  if [ "$rc" = 3 ] && ! grep -q LAUNCHER "$TD/log" && ! grep -q kill-session "$TD/log" \
-     && grep -q "$2" "$TD/err"; then
+refused() {  # <label> <stderr phrase>; the refusal's code and reason line are the desktop's contract
+  if [ "$rc" = 11 ] && ! grep -q LAUNCHER "$TD/log" && ! grep -q kill-session "$TD/log" \
+     && [ "$(grep -c '^start-cli: refusing to launch: ' "$TD/err")" = 1 ] \
+     && grep '^start-cli: refusing to launch: ' "$TD/err" | grep -q "$2"; then
     say PASS "$1: refused before any launcher or kill"
   else
     say FAIL "$1: rc=$rc err=$(tr '\n' '|' < "$TD/err") log=$(tr '\n' '|' < "$TD/log")"

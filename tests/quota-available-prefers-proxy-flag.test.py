@@ -126,6 +126,7 @@ def _run_real_script(tmp, *args, mutate=None):
     (tmp / "src" / "quota_availability.py").write_text(
         (REPO / "src" / "quota_availability.py").read_text()
     )
+    (tmp / "src" / "claude_account.py").write_text((REPO / "src" / "claude_account.py").read_text())
     (tmp / "src" / "workspace_default.py").write_text(
         "from pathlib import Path\n"
         "def status_read_path(name):\n"
@@ -186,6 +187,7 @@ def test_control_reverted_call_site_fails_the_two_tests_above():
                '        data,\n'
                '        base_url=os.environ.get("ANTHROPIC_BASE_URL"),\n'
                '        stale=stale,\n'
+               '        account=account,\n'
                '    )')
         assert old in src, "call site moved; update this control, do not delete it"
         broken = ('decision = {"routed": True, "available": status == "allowed", '

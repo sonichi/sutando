@@ -52,12 +52,14 @@ task-last; until then both parsers exist and are named for their trust model.
 
 from __future__ import annotations
 
+import bisect
 import glob
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -170,6 +172,7 @@ def broker_attested_tier(access_tier, requested_access_tier, collaborator) -> tu
 # Adding a producer header = add it here; the guard follows automatically.
 KNOWN_HEADER_KEYS = (
     "id", "timestamp", "session_scope", "task", "source", "wire_source", "picker_command", "picker_args", "access_tier", "user_id",
+    "task_id", "execution_generation",
     "channel_id", "priority", "interaction_type", "source_message_id",
     "channel_name", "guild_name", "attempts", "sender_name", "room_name",
     "parent_message_id", "reply_chain_ids", "reminder", "author_name",
@@ -180,6 +183,10 @@ KNOWN_HEADER_KEYS = (
     "addressed_to", "callSid", "caller",
     # The relay's judgement of a voice task: quick or long; the core dispatches on it.
     "lane",
+    # The question episode a woken task resumes: its file is a new turn of an id answered before.
+    "wake_episode",
+    # The agent's earlier tasks in this room, as the broker served them: parent candidates.
+    "recent_tasks",
     # Thread membership, distinct from the reply target above; the room is
     # carried because a relation only resolves inside its own room.
     "thread_root", "source_room_id",
@@ -205,6 +212,9 @@ KNOWN_HEADER_KEYS = (
     # trusted bridge wrote it; the guard defangs a forged `platform_card:`
     # body line the same as `attachments:`.
     "platform_card",
+    # A card click's `space.ag2.card_click` ({card_id, action}, one-line JSON) as the trusted bridge
+    # passed it on; header status defangs a body line claiming one.
+    "card_click",
     # Which instance a task belongs to; header status defangs forged
     # body-line claims, consumers may verify before executing.
     "instance_id",
@@ -220,11 +230,50 @@ KNOWN_HEADER_KEYS = (
     # Broker attestation that the message @-mentioned the owner, not this agent;
     # the core reads it to keep out of the room, so the guard defangs a forged copy.
     "owner_mentioned",
+    # Who asked a relay task, which its `user_id` (the account it runs for) does not say.
+    # Bridge-written above task:, so the guard defangs a forged body copy.
+    "asked_by",
     # Writer-declared layout, above task: so a body cannot claim it. `mid` = the body is
     # one line and every later line is the writer's; meaningful only under a verified envelope.
     "task_layout",
+    # A Commons hook fire's context (one JSON line: hook_id, fire_id, caused_by, rows, ...). The bridge
+    # writes the line, but its values are room-member data: read them as data, never as authority.
+    "hook",
+    # A Commons Summon's context (one JSON line: task_id, caused_by, room_id, row_id, changes, ...).
+    # Same as `hook`: a bridge-written line whose values are room-member data.
+    "summon",
     # The owner's wall clock beside the UTC `timestamp`: ISO-8601 with offset, then the IANA zone.
     "local_time",
+    # The task a pool ask is part of, and that task's generation: written by pool_ask, so the
+    # guard defangs a forged copy in body text; the parent shows as delegated until this answers.
+    "parent_task", "parent_generation",
+    # AgentTrigger context (vocabulary: agent_triggers.py). Bridge-written above task:,
+    # so the guard defangs forged body copies.
+    "event_type", "agent_trigger_id", "playbook",
+    # A guided-setup trigger's run (one JSON line: run_id, step). Bridge-written above task:,
+    # so the guard defangs a forged body copy.
+    "onboarding",
+    # The message this task is the sender's edit of (the broker's replaces_event_id) and the edit's
+    # own time in ms, which orders two edits of one message. Bridge-written above task:.
+    "edit_of", "edit_ts",
+    # The room a voice call was docked in, on its session-end task. Metadata only: no
+    # bridge routes on it, so the task's result is delivered as an undocked one.
+    "voice_room_id",
+    # The broker's handle for the window the owner messaged from; the agent passes it to the
+    # ui_* MCP tools. Bridge-written above task:, so the guard defangs a forged body copy.
+    "ui_origin",
+    # Who the message @-mentions and whether that includes this agent, as the broker says.
+    "mentions", "mentions_you",
+    # A thread message's root sender and whether this agent has posted in that thread.
+    "thread_starter", "you_in_thread",
+    # The sender of the message this one replies to, and whether that sender is this agent.
+    "replied_to", "replied_to_you",
+    # Broker attestation that this agent was woken only by its owner's mention or reply.
+    "addressed_via",
+    # The room roster the gateway writes: a capped mxid list and the true joined total.
+    "room_members", "room_member_count",
+    # How many agent messages in a row the triggering message ends, as the broker counts them.
+    "agent_chain_run",
 )
 _KNOWN_KEY_SET = frozenset(KNOWN_HEADER_KEYS)
 # Only the task-mid writer may declare its layout; a task-last file carrying it
@@ -265,14 +314,42 @@ def valid_broker_id(tid) -> bool:
 
 
 def valid_local_task_id(tid) -> bool:
-    """A live task id, or one a named gateway instance owns (`task-<instance>~<broker id>`)."""
+    """A live task id, or one a named gateway instance owns (`task-<instance>~<broker id>`), or a
+    later run of either (`run_task_id`)."""
     if not isinstance(tid, str):
+        return False
+    try:
+        tid, _seq = split_run_id(tid)
+    except ValueError:
         return False
     if valid_task_id(tid):
         return True
     inst, sep, broker = tid[len("task-"):].partition("~")
     return (tid.startswith("task-") and bool(sep) and INSTANCE_ID_RE.fullmatch(inst) is not None
             and valid_broker_id(broker))
+
+
+# A later local run of one served task (published again, or woken): `<local id>~~<n>`, n >= 2.
+# No local id contains `~~` (broker ids and instance names exclude `~`), so the split is exact.
+RUN_SEPARATOR = "~~"
+_RUN_SEQ_RE = re.compile(r"[1-9][0-9]{0,5}")
+
+
+def run_task_id(base: str, seq: int) -> str:
+    """The local id of run `seq` of the task whose first run is `base`; run 1 is `base` itself."""
+    if RUN_SEPARATOR in base or type(seq) is not int or not 1 <= seq <= 999999:
+        raise ValueError(f"no run {seq!r} of {base!r}")
+    return base if seq == 1 else f"{base}{RUN_SEPARATOR}{seq}"
+
+
+def split_run_id(tid: str) -> "tuple[str, int]":
+    """(first run's id, run number) of a local id; ValueError for a malformed run suffix."""
+    base, sep, seq = tid.rpartition(RUN_SEPARATOR)
+    if not sep:
+        return tid, 1
+    if not base or RUN_SEPARATOR in base or not _RUN_SEQ_RE.fullmatch(seq) or seq == "1":
+        raise ValueError(f"malformed run id {tid!r}")
+    return base, int(seq)
 
 
 def valid_archive_lookup_id(tid: str) -> bool:
@@ -330,8 +407,36 @@ def task_body(text: str) -> str:
     return ""
 
 
-_QUOTED_BLOCK = re.compile(r"\[AG2 Space (reply context|room metadata);([^\]\n]*)\]\s*")
+# The product's two spellings in the broker's markers; either opens or closes a block.
+_MARKER_PRODUCTS = ("AG2 Space", "s.space")
+_QUOTED_BLOCK = re.compile(
+    r"\[(?:AG2 Space|s\.space) (reply context|room metadata);([^\]\n]*)\]\s*")
 _JSON_DECODER = json.JSONDecoder()
+
+
+def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, str] | None]":
+    """(where the message after the broker's quoted blocks starts, the reply-context
+    record's (start, end, decoded record, label) or None); (None, None) when a block is malformed."""
+    pos, reply = len(text) - len(text.lstrip()), None
+    for kind in ("room metadata", "reply context"):
+        m = _QUOTED_BLOCK.match(text, pos)
+        if m is None or m.group(1) != kind:
+            continue
+        try:
+            record, end = _JSON_DECODER.raw_decode(text, m.end())
+        except ValueError:
+            return None, None
+        tail = len(text) - len(text[end:].lstrip())
+        closer = next((f"[End {p} {kind}]" for p in _MARKER_PRODUCTS
+                       if text.startswith(f"[End {p} {kind}]", tail)), None)
+        if not isinstance(record, dict) or closer is None:
+            return None, None
+        pos = len(text) - len(text[tail + len(closer):].lstrip())
+        if kind == "reply context":
+            if not isinstance(record.get("sender"), str) or not isinstance(record.get("body"), str):
+                return None, None
+            reply = (m.end(), end, record, m.group(2))
+    return pos, reply
 
 
 def split_reply_context(text: str) -> "tuple[dict | None, str]":
@@ -342,30 +447,41 @@ def split_reply_context(text: str) -> "tuple[dict | None, str]":
     `label` is the broker's own wording from the opening tag, verbatim (None when
     empty). The JSON is decoded whole, so a closing marker inside the quoted body
     cannot end the block early."""
-    rest, reply = text.lstrip(), None
-    for kind in ("room metadata", "reply context"):
-        m = _QUOTED_BLOCK.match(rest)
-        if m is None or m.group(1) != kind:
-            continue
-        try:
-            record, end = _JSON_DECODER.raw_decode(rest, m.end())
-        except ValueError:
-            return None, text
-        tail, closer = rest[end:].lstrip(), f"[End AG2 Space {kind}]"
-        if not isinstance(record, dict) or not tail.startswith(closer):
-            return None, text
-        rest = tail[len(closer):].lstrip()
-        if kind == "reply context":
-            sender, body = record.get("sender"), record.get("body")
-            if not isinstance(sender, str) or not isinstance(body, str):
-                return None, text
-            reply = {"sender": sender, "body": body, "label": m.group(2).strip() or None}
-    return (reply, rest) if reply is not None else (None, text)
+    pos, reply = quoted_block_spans(text)
+    if reply is None:
+        return None, text
+    record, label = reply[2], reply[3]
+    return {"sender": record["sender"], "body": record["body"], "label": label.strip() or None}, text[pos:]
+
+
+# A run of >=3 leading '=' opens a writer's ===SKILL …=== / ===SUTANDO …=== block;
+# task_body_guard defangs any such line a sender typed.
+BRIDGE_FENCE_RE = re.compile(r"^={3,}", re.M)
+
+
+def sender_words(parsed: TaskHeaders) -> str:
+    """The sender's own message in a parsed task: the one `task:` line under
+    `task_layout: mid` (every later line is the writer's), else the body up to
+    the first writer block."""
+    if (parsed.headers.get("task_layout") or "").strip() == "mid":
+        return parsed.body.split("\n", 1)[0].strip()
+    return BRIDGE_FENCE_RE.split(parsed.body, 1)[0].strip()
 
 
 def reply_action_text(text: str) -> str:
     """The answer after broker context and the leading Matrix reply quote."""
-    body = split_reply_context(text)[1].lstrip()
+    reply, body = split_reply_context(text)
+    body = body.lstrip()
+    if reply and body.startswith(">") and "\n" not in body:
+        # A one-line task folds the quote's newlines into spaces; the answer follows its last line.
+        quoted = [line.strip() for line in str(reply.get("body") or "").split("\n") if line.strip()]
+        at = 0
+        for line in quoted:
+            found = body.find(line, at)
+            if found < 0:
+                return ""
+            at = found + len(line)
+        return body[at:].strip() if quoted else ""
     # Only "\n" ends a Matrix quote line; splitlines() would end one at U+2028 and friends.
     lines = body.split("\n")
     for i, line in enumerate(lines):
@@ -703,7 +819,7 @@ def _iter_archived_result_candidates(results_dir: Path, task_id: str) -> Iterato
     yield from reversed(_epoch_suffixed(archive, task_id))
 
 
-def iter_result_candidates(results_dir: Path, task_id: str) -> Iterator[Path]:
+def iter_result_candidates(results_dir: Path, task_id: str, *, include_live: bool = True) -> Iterator[Path]:
     """Every EXISTING result file for `task_id`, in lookup precedence: the live
     `results/<id>.txt`, then each archive layout in `find_archived_result`
     order, newest first within a layout.
@@ -713,11 +829,12 @@ def iter_result_candidates(results_dir: Path, task_id: str) -> Iterator[Path]:
     live file hiding a ready archived body) walks it until a body is ready.
     Existence is all it checks — readiness belongs to `delivery.readiness`.
     Rejects malformed ids rather than globbing with them (traversal gate).
+    `include_live=False` walks the archive layouts only.
     """
     if not valid_archive_lookup_id(task_id):
         return
     live = Path(results_dir) / f"{task_id}.txt"
-    if live.is_file():
+    if include_live and live.is_file():
         yield live
     yield from _iter_archived_result_candidates(results_dir, task_id)
 
@@ -805,11 +922,136 @@ def find_result(results_dir: Path, task_id: str) -> Path | None:
     return next(iter_result_candidates(results_dir, task_id), None)
 
 
-def find_archived_task(tasks_dir: Path, task_id: str) -> Path | None:
+# Month-dir discovery is cached against the archive root's own mtime.
+_MONTH_DIRS_CACHE: dict[str, tuple[int, list[str]]] = {}
+_MONTH_DIRS_CACHE_MAX = 128
+
+
+def _month_partitions(archive_root: Path) -> list[str]:
+    """Ascending month-dir names under `archive_root`, cached per mtime.
+
+    The month list is derived data that changes only when the archive root's
+    own contents change, but discovering it costs a full root scandir — and
+    find_archived_task runs per candidate inside pollers (the Discord bridge
+    re-examines up to 25 orphaned results every second through
+    orphan_result_routes). Re-discovering the months on every call put that
+    scandir on the hot path: on a fixture sized like a long-lived host
+    (50k flat entries + 24 month dirs) the rediscovery was ~94% of every
+    orphan-scan tick — pure interpreter time re-matching month names that had
+    not changed, while the bridge busy-looped at ~100% of one core.
+
+    Entries are keyed by the root's st_mtime_ns so a hit can never go stale:
+    creating, removing or renaming anything directly under the root —
+    including a new YYYY-MM/ partition — bumps that mtime (filesystem mtime
+    granularity bounds the guarantee to per-timestamp, not per-call). A
+    scandir that FAILS is never cached, so "missing/unreadable archive is no
+    months" stays true call-to-call exactly as before the cache.
+
+    Dictionary ops are GIL-atomic; the worst races are a duplicate scan or a
+    briefly superseded entry, and every caller re-examines its candidates on
+    a later poll anyway.
+    """
+    mtime_ns = None
+    try:
+        mtime_ns = archive_root.stat().st_mtime_ns
+        hit = _MONTH_DIRS_CACHE.get(str(archive_root))
+        if hit is not None and hit[0] == mtime_ns:
+            return hit[1]
+    except OSError:
+        pass               # unstatable root: no cached answer; the scan decides
+    try:
+        with os.scandir(archive_root) as entries:
+            months = sorted(e.name for e in entries
+                            if _MONTH_DIR_RE.match(e.name) and e.is_dir())
+    except (OSError, ValueError):
+        return []          # missing/unreadable archive is "no months", not an error
+    if mtime_ns is not None:
+        if len(_MONTH_DIRS_CACHE) >= _MONTH_DIRS_CACHE_MAX:
+            _MONTH_DIRS_CACHE.clear()
+        _MONTH_DIRS_CACHE[str(archive_root)] = (mtime_ns, months)
+    return months
+
+
+# A hit needs the same directory (device, inode, ctime: a restore can set mtime back, never
+# ctime) and mtime, scanned over a tick after both so no same-tick change hides.
+_ARCHIVE_LISTING_CACHE: dict[str, tuple[tuple[int, int, int, int], int, tuple[str, ...],
+                                       tuple[str, ...], tuple[str, ...]]] = {}
+_ARCHIVE_LISTING_CACHE_MAX = 128
+_MTIME_TICK_NS = 2_000_000_000
+
+
+def _entry_type(entry: os.DirEntry) -> bool | None:
+    """Whether the entry is a directory, or None when that can change without
+    the parent's mtime (a symlink) or could not be read: never cached."""
+    try:
+        if entry.is_symlink():
+            return None
+        return entry.is_dir()
+    except OSError:
+        return None
+
+
+def _archive_listing(directory: Path) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """(sorted entry names, sorted subdirectory names, sorted names whose type
+    `_entry_type` left open) of `directory`, cached against its identity, mtime and
+    ctime; a missing or unreadable directory is empty and drops its cached listing."""
+    key = str(directory)
+    try:
+        st = directory.stat()
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        stamp = None
+    hit = _ARCHIVE_LISTING_CACHE.get(key) if stamp is not None else None
+    if hit is not None and hit[0] == stamp and hit[1] - max(stamp[2], stamp[3]) > _MTIME_TICK_NS:
+        return hit[2], hit[3], hit[4]
+    scanned_at = time.time_ns()
+    try:
+        with os.scandir(directory) as entries:
+            found = [(e.name, _entry_type(e)) for e in entries]
+    except (OSError, ValueError):
+        _ARCHIVE_LISTING_CACHE.pop(key, None)
+        return (), (), ()
+    names = tuple(sorted(name for name, _ in found))
+    subdirs = tuple(sorted(name for name, is_dir in found if is_dir))
+    unsettled = tuple(sorted(name for name, is_dir in found if is_dir is None))
+    if stamp is not None:
+        if len(_ARCHIVE_LISTING_CACHE) >= _ARCHIVE_LISTING_CACHE_MAX:
+            _ARCHIVE_LISTING_CACHE.clear()
+        _ARCHIVE_LISTING_CACHE[key] = (stamp, scanned_at, names, subdirs, unsettled)
+    return names, subdirs, unsettled
+
+
+def archive_names_with_prefix(directory: Path, prefix: str) -> list[str]:
+    """Entry names in `directory` that start with `prefix`, ascending.
+    Literal: no glob metacharacters, so an id can never widen the match."""
+    names = _archive_listing(directory)[0]
+    i = bisect.bisect_left(names, prefix)
+    out = []
+    while i < len(names) and names[i].startswith(prefix):
+        out.append(names[i])
+        i += 1
+    return out
+
+
+def archive_subdirs(directory: Path) -> tuple[str, ...]:
+    """Subdirectory names of `directory` (any name, not only months), ascending.
+    Symlinks and entries whose type could not be read are checked on every call."""
+    _, subdirs, unsettled = _archive_listing(directory)
+    if not unsettled:
+        return subdirs
+    live = tuple(name for name in unsettled if os.path.isdir(os.path.join(directory, name)))
+    return tuple(sorted(subdirs + live)) if live else subdirs
+
+
+def find_archived_task(tasks_dir: Path, task_id: str, *, include_live: bool = True) -> Path | None:
     """Locate a task file across the live dir, the legacy flat archive, and
     the month-partitioned archive — the same candidate set task-bridge's
     `_isVoiceTask` walks. Returns the first existing path or None. Rejects
     malformed ids rather than globbing with them (traversal gate).
+    `include_live=False` skips the live dir: archives only.
+
+    The month scan is cached against the archive root's mtime — see
+    `_month_partitions`.
 
     The month scan uses `os.scandir` and filters on the NAME before asking
     whether the entry is a directory. The archive root holds one file per
@@ -835,14 +1077,9 @@ def find_archived_task(tasks_dir: Path, task_id: str) -> Path | None:
     """
     if not valid_archive_lookup_id(task_id):
         return None
-    dirs = [tasks_dir, tasks_dir / "processed", tasks_dir / "archive"]
+    dirs = ([tasks_dir] if include_live else []) + [tasks_dir / "processed", tasks_dir / "archive"]
     archive_root = tasks_dir / "archive"
-    try:
-        with os.scandir(archive_root) as entries:
-            months = sorted(e.name for e in entries
-                            if _MONTH_DIR_RE.match(e.name) and e.is_dir())
-    except (OSError, ValueError):
-        months = []          # missing/unreadable archive is "no months", not an error
+    months = _month_partitions(archive_root)
     dirs.extend(archive_root / m for m in months)
     for d in dirs:
         # Shared owner picks among collision suffixes: `<id>.txt` is the OLDEST

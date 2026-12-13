@@ -113,6 +113,11 @@ describe('find_room_actions / describe_room_action', () => {
 		assert.deepEqual(await findActions({ query: 'x' }, { ...noRoom.deps, client: () => null }), { ok: false, error: 'not_connected' });
 		assert.deepEqual(await findActions({ query: 'x' }, fake(() => err('ROOM_ACCESS_DENIED')).deps), { ok: false, error: 'ROOM_ACCESS_DENIED' });
 		assert.deepEqual(await findActions({ query: 'x' }, fake(() => new Error('boom')).deps), { ok: false, error: 'unavailable' });
+		assert.deepEqual(await findActions({ query: 'x' }, fake(() => new Error('room.actions.search: no registry bearer in lane env')).deps), { ok: false, error: 'no_credential' });
+		assert.deepEqual(await findActions({ query: 'x' }, fake(() => new Error('mint: bearer rejected (AGENT_CREDENTIAL_REVOKED, not recoverable)')).deps), { ok: false, error: 'credential_refused' });
+		for (const create of [createFindActionsTool, createDescribeActionTool, createRunActionTool]) {
+			assert.match(create(fake(() => null).deps).description, /"no_credential" or "credential_refused".*reconnect/);
+		}
 	});
 
 	it('describe hands back the argument schema and the policy', async () => {
@@ -251,6 +256,11 @@ describe('a change runs on the first call, then the model says what it did', () 
 		assert.equal((f.calls.find(c => c.name === 'room.action.execute')!.args as { arguments: { invitee: string } }).arguments.invitee, '@chi:ag2.space');
 		assert.deepEqual(await runAction({ action: 'room.commons.summon', arguments_json: '{"kind":"board"}', room: '!r:ag2.space' }, f.deps), { ok: false, error: 'no_invitee' });
 		assert.match(ROOM_ACTIONS_PROMPT_RULE, /room\.commons\.summon/);
+		// Phone 2026-10-30 22:12Z: "summon me to Commons bug 复现步骤" was sent with kind markdown, so the phone opened the Doc list, not the page.
+		assert.match(ROOM_ACTIONS_PROMPT_RULE, /for a named document, kind is that page's own kind from search_commons \(markdown-a1b2c3d4\), never the bare surface \(markdown\)/);
+		// Phone/desktop 2026-10-30 22:0xZ: the call service drew the page list on the agent's own call tile and the agent said it was "on your screen".
+		assert.match(ROOM_ACTIONS_PROMPT_RULE, /never draw a page, a list or its contents on your own call screen or any display of yours/);
+		assert.match(ROOM_ACTIONS_PROMPT_RULE, /never call show_in_live: it puts text on your call video, not on the user's screen/);
 	});
 
 	it('an approval the room requires is said', async () => {

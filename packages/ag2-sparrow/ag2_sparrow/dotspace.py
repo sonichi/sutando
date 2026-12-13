@@ -12,13 +12,13 @@ probe).
 who operates it. Whether a server IS a DotSpace is therefore decided by the registry alone:
 
   1. the config section `core.dotspace.instances` (sutando.config.json), a list of
-     {server, gateway_host, cloud_origin?, mcp_url?, link_via?, prefer_ipv4?}. `DEFAULT_INSTANCES`
+     {server, gateway_host, app_origin?, cloud_origin?, mcp_url?, link_via?, prefer_ipv4?}. `DEFAULT_INSTANCES`
      applies when the section is absent, so today's installs behave as before. A registered
      server is trusted without any round trip; an explicit `dotspace_for(server)` with the
      real fetch still reads its well-known, only to fill the fields config left unset.
      `cloud_origin` is set only where that instance has its own Sutando Cloud (today
-     ag2.space and dev.ag2.space); whether Cloud is per DotSpace or shared is undecided, so
-     the other defaults carry none and callers fall back to the shared production Cloud,
+     ag2.space, dev.ag2.space and dev.s.space); whether Cloud is per DotSpace or shared is
+     undecided, so s.space carries none and callers fall back to the shared production Cloud,
      `PRODUCTION_CLOUD_ORIGIN`, which no instances list can empty.
   2. the homeserver's own declaration, `https://<host>/.well-known/matrix/client`, in an AG2
      block under the key `space.ag2.dotspace`, is CAPABILITY DISCOVERY, never classification::
@@ -157,12 +157,13 @@ def _never_fetched(host: str) -> bool:
     return "." not in host or last.isdigit() or (last.startswith("0x") and len(last) > 2)
 
 DEFAULT_INSTANCES: Tuple[Dict[str, str], ...] = (
-    {"server": "ag2.space", "gateway_host": "chat.ag2.space",
+    {"server": "ag2.space", "gateway_host": "chat.ag2.space", "app_origin": "https://chat.ag2.space",
      "cloud_origin": PRODUCTION_CLOUD_ORIGIN, "mcp_url": "https://mcp.ag2.space/mcp"},
-    {"server": "dev.ag2.space", "gateway_host": "dev-chat.ag2.space",
+    {"server": "dev.ag2.space", "gateway_host": "dev-chat.ag2.space", "app_origin": "https://dev-chat.ag2.space",
      "cloud_origin": "https://dev-sutando.ag2.space", "mcp_url": "https://dev-mcp.ag2.space/mcp"},
-    {"server": "s.space", "gateway_host": "chat.s.space", "mcp_url": "https://mcp.s.space/mcp"},
-    {"server": "dev.s.space", "gateway_host": "dev-chat.s.space", "mcp_url": "https://dev-mcp.s.space/mcp"},
+    {"server": "s.space", "gateway_host": "chat.s.space", "app_origin": "https://chat.s.space", "mcp_url": "https://mcp.s.space/mcp"},
+    {"server": "dev.s.space", "gateway_host": "dev-chat.s.space", "app_origin": "https://dev-chat.s.space",
+     "cloud_origin": "https://dev-sutando.s.space", "mcp_url": "https://dev-mcp.s.space/mcp"},
 )
 
 MXID_ENV_KEYS = ("AGENT_MXID", "AG2SPACE_USER_ID")
@@ -175,6 +176,7 @@ class DotSpace:
     server: str
     operator: str = ""
     gateway_host: str = ""
+    app_origin: str = ""
     link_via: str = ""
     cloud_origin: str = ""
     mcp_url: str = ""
@@ -424,6 +426,7 @@ def _entry_dotspace(entry: Mapping[str, Any], source: str) -> DotSpace:
         operator=OPERATOR_AG2,
         gateway_host=_host_only(str(entry.get("gateway_host") or "")),
         link_via=_via(entry.get("link_via")) or server,
+        app_origin=_origin(_strict_url(entry.get("app_origin")) or ""),
         cloud_origin=_origin(entry.get("cloud_origin")),
         mcp_url=str(entry.get("mcp_url") or "").strip(),
         prefer_ipv4=_bool(entry.get("prefer_ipv4"), True),

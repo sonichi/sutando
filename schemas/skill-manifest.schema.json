@@ -39,6 +39,30 @@
       "enum": ["stable", "experimental", "deprecated"],
       "description": "Trust/maturity signal. stable = guaranteed contract; experimental = unstable API/behavior; deprecated = use another skill."
     },
+    "playbook": {
+      "type": "boolean",
+      "description": "Opts the skill into AgentTrigger playbook dispatch: a task's `playbook` header may name it (src/agent_triggers.py). Absent or false = a playbook header naming it is refused."
+    },
+    "platform_card_taps": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Cards the platform posts as this agent and draws itself, whose buttons send a short action in the click and fixed words as the message. `src/agent_card.py click` reads the owner's tap on one, in their DM and answering a message the broker says this agent sent, as those words (never a command); skills/MANIFEST.md.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["card_id_prefix", "taps"],
+        "properties": {
+          "card_id_prefix": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}:$"},
+          "taps": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 6,
+            "propertyNames": {"pattern": "^[a-z0-9_-]{1,40}$"},
+            "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 1000}
+          }
+        }
+      }
+    },
     "audience": {
       "type": "string",
       "enum": ["user", "developer"],
@@ -155,6 +179,21 @@
       "type": "string",
       "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.(py|sh)$",
       "description": "A script to start once per core launch, relative to the skill directory and resolving inside it: a .py runs under the engine's python, anything else under bash. src/launch_hooks.py starts every enabled declarer detached and never waits on it (skills/MANIFEST.md)."
+    },
+    "on_stop_requested": {
+      "type": "string",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.(py|sh)$",
+      "description": "A script the task watcher offers each Stop (a CANCEL_INSTRUCTION naming a task), relative to the skill directory and resolving inside it. Exit 0 takes the stop and its ruling; anything else leaves it to the watcher, which cancels the task at once. Run by src/stop_hooks.py (skills/MANIFEST.md)."
+    },
+    "on_session_config": {
+      "type": "string",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.(py|sh)$",
+      "description": "A script run once per Claude session launch (the core and each pool worker) with `--config-dir <dir>`, after the session's CLAUDE_CONFIG_DIR is resolved and before it starts, relative to the skill directory and resolving inside it. Waited on for at most 10 seconds; its exit status never fails the launch. Run by src/session_config_hooks.py (skills/MANIFEST.md)."
+    },
+    "on_session_route": {
+      "type": "string",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.(py|sh)$",
+      "description": "A script run once per Claude session launch (the core and each pool worker) with no arguments, before the launcher decides the session's API routing, relative to the skill directory and resolving inside it. Waited on for at most 10 seconds; its exit status never fails the launch. Run by src/session_config_hooks.py --route (skills/MANIFEST.md)."
     }
   },
   "allOf": [
