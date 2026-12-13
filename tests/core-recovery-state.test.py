@@ -118,9 +118,14 @@ class States(unittest.TestCase):
         self.assertEqual(derive({"state": "running"}, status=status)["state"], "running")
 
     def test_what_cannot_be_read_is_unknown(self):
-        for sup in (None, {}, {"state": "hung"}, {"state": "unobserved"}, {"state": "gateway-down"},
+        for sup in (None, {}, {"state": "hung"}, {"state": "unobserved"},
                     {"state": "a-state-from-the-future"}, ["not", "a", "dict"]):
             self.assertEqual(derive(sup)["state"], "unknown", sup)
+
+    def test_a_down_gateway_is_disconnected_not_unknown(self):
+        # Restarting the core cannot fix the network path, so no action is offered (#6978).
+        rec = derive({"state": "gateway-down"})
+        self.assertEqual((rec["state"], rec["actions"]), ("disconnected", []))
 
     def test_every_state_is_reachable(self):
         seen = {derive({"state": "running"})["state"], derive({"state": "idle-ready"})["state"],
@@ -128,7 +133,7 @@ class States(unittest.TestCase):
                 derive({"state": "blocked-human", "kind": "usage-limit", "prompt": "out of credits"})["state"],
                 derive({"state": "logged-out"})["state"], derive({"state": "blocked-human", "kind": "x"})["state"],
                 derive({"state": "crashed"}, restarts_10m=9)["state"], derive({"state": "crashed"})["state"],
-                derive(None)["state"]}
+                derive({"state": "gateway-down"})["state"], derive(None)["state"]}
         self.assertEqual(seen, set(crs.STATES))
 
 

@@ -42,6 +42,7 @@ NAMED = {
     "room.question.answer": "execute",
     "room.question.inspect": "read",
     "room.message.redact": "execute",
+    "room.media.upload": "execute",
 }
 TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute"}
 # The server's own rule for `asked_by`.
@@ -203,7 +204,8 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         if verb == "execute":
             payload["operation_id"] = out["operation_id"] = operation_id or f"ro-{uuid.uuid4().hex}"
             out["asked_by"] = asked_by
-            # The server takes asked_by on Commons writes only and refuses it on any other Action.
+            # The server takes asked_by on Commons writes and on room.pdf.*/room.media.* mutations;
+            # this command sends it on Commons writes only, and other Actions refuse it.
             if asked_by and ACTION_RE.fullmatch(action):
                 payload["asked_by"] = asked_by
         send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX)
