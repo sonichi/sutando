@@ -31,7 +31,8 @@ The default branch is resolved to one commit, and both the file read and the bla
 --dry-run reads GitHub and the roster but opens, assigns and comments on nothing; its ask is a
 preview without --send and no `flaky:` line is printed.
 
-Exit: 0 done; 1 GitHub could not answer, or bad input; 3 no author can be named; 4 the author
+Exit: 0 done; 1 GitHub could not answer, or bad input; 3 no author can be named (the scenario
+is missing, more than one scenario in the file has that title, or no line has a login); 4 the author
 has no agent in the roster (the issue is still filed); 5 the duplicate-check gate did not pass;
 6 --issue N is not this scenario's open tracker.
 """
@@ -76,6 +77,14 @@ query($owner: String!, $name: String!, $ref: String!, $path: String!) {
 
 class GhError(RuntimeError):
     """A gh call failed; the message says which."""
+
+
+class AmbiguousScenario(ValueError):
+    """More than one scenario in the file has this title; `lines` are their 1-based lines."""
+
+    def __init__(self, lines: list):
+        super().__init__(lines)
+        self.lines = lines
 
 
 def run_gh(args: list) -> str:
@@ -191,10 +200,13 @@ def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
     """1-based inclusive (first, last) line of the scenario, or None when it is not in the file.
     The scenario is found by src/flaky_key.scenarios(), the same rule the owner gate uses."""
     lines = text.splitlines()
-    for title, i, kind in scenarios(text):
-        if title == scenario:
-            return _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
-    return None
+    hits = [(i, kind) for title, i, kind in scenarios(text) if title == scenario]
+    if len(hits) > 1:
+        raise AmbiguousScenario([i + 1 for i, _ in hits])
+    if not hits:
+        return None
+    i, kind = hits[0]
+    return _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
 
 
 def blame_lines(gh: Callable, repo: str, ref: str, path: str) -> list:
@@ -337,7 +349,13 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
     try:
         branch = default_branch(gh, a.repo)
         ref = head_sha(gh, a.repo, branch)
-        span = locate(file_text(gh, a.repo, path, ref), a.scenario)
+        try:
+            span = locate(file_text(gh, a.repo, path, ref), a.scenario)
+        except AmbiguousScenario as amb:
+            print(f"flaky-to-author: {len(amb.lines)} scenarios in {path} on {branch} are titled "
+                  f"{a.scenario!r} (lines {', '.join(map(str, amb.lines))}); no author can be named. "
+                  "Rename one, or ask the team, not the owner.", file=sys.stderr)
+            return EXIT_NO_AUTHOR
         if span is None:
             print(f"flaky-to-author: no scenario {a.scenario!r} in {path} on {branch}; no author can "
                   "be named", file=sys.stderr)

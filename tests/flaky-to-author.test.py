@@ -312,6 +312,18 @@ class EndToEnd(unittest.TestCase):
         rc, _, _ = run(BASE[:-3] + ["missing_one", "--run", RUN], FakeGh())
         self.assertEqual(rc, 3)
 
+    def test_a_title_two_scenarios_share_names_no_author(self):
+        dup = 'test("same", () => {\n  a();\n});\ntest.skip("same", () => {});\n'
+        with self.assertRaises(fta.AmbiguousScenario) as caught:
+            fta.locate(dup, "same")
+        self.assertEqual(caught.exception.lines, [1, 4])
+        gh = FakeGh(text=dup, ranges=[(1, 4, "alice-gh")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "tests/q.test.ts", "--scenario", "same",
+                            "--run", RUN], gh)
+        self.assertEqual((rc, out, gh.writes), (3, "", []))
+        self.assertIn("2 scenarios in tests/q.test.ts on main are titled 'same' (lines 1, 4)", err)
+        self.assertFalse(any(c[:2] == ["api", "graphql"] for c in gh.calls), "no blame on a guess")
+
     def test_an_author_with_no_agent_exits_4_after_filing(self):
         for login in ("nobody", "carol-gh"):
             gh = FakeGh(ranges=[(1, 20, login)])
