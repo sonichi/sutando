@@ -1,0 +1,155 @@
+"""Read-only trigger evaluation for a single opted-in Commitments room.
+
+Only the designated core workspace sends room-row reminders. The local cache
+deduplicates its overlapping passes, not arbitrary independent installations.
+The room adapter only guards its replica, so the scanner never writes Status:
+a stale reminder write cannot undo someone else's Done or Dropped.
+"""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
+
+import commitments_store as store
+import commitments_triggers as triggers
+
+
+@dataclass(frozen=True)
+class Pilot:
+    room: str
+    scanner: str
+    holders: frozenset
+    repos: frozenset
+
+
+def configured() -> Optional[Pilot]:
+    room = os.environ.get("COMMITMENTS_SHARED_ROOM", "").strip()
+    if not room:
+        return None
+    return Pilot(
+        room, os.environ.get("COMMITMENTS_SHARED_SCANNER_HOST", "").strip(),
+        frozenset(os.environ.get("COMMITMENTS_SHARED_HOLDERS", "").split()),
+        frozenset(os.environ.get("COMMITMENTS_SHARED_PUBLIC_REPOS", "").lower().split()),
+    )
+
+
+_ROW = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.~-]{0,159}$")
+_MXID = re.compile(r"^@[A-Za-z0-9_=./+-]+:[A-Za-z0-9.-]+(?::[0-9]+)?$")
+_TERMINAL = ("done", "dropped")
+_FIELDS = ("status", "holder", "trigger_kind", "trigger_spec", "deadline", "host", "commitment_id")
+
+
+def reconcile_local(ws, rows) -> None:
+    """Match only a locally mirrored row's id; do not import arbitrary local tasks."""
+    known = {store.row_id(r["id"]): r["id"] for r in store.read(ws) if r.get("summary")}
+    for row in rows:
+        rid, cells = row.get("id"), row.get("cells") or {}
+        if rid in known and cells.get("commitment_id") == known[rid] and cells.get("status") in _TERMINAL:
+            store.close_from_room(ws, known[rid], cells["status"])
+
+
+def local_open(client, ws, cid) -> bool:
+    row = client.row(store.SCHEMA, store.row_id(cid))
+    cells = (row or {}).get("cells") or {}
+    if cells.get("commitment_id") == cid and cells.get("status") in _TERMINAL:
+        store.close_from_room(ws, cid, cells["status"])
+        return False
+    return True
+
+
+def _parse(pilot: Pilot, row: dict):
+    cells = row.get("cells") or {}
+    holder, text = cells.get("holder"), cells.get("trigger_spec")
+    if not isinstance(holder, str) or not _MXID.fullmatch(holder) or holder not in pilot.holders:
+        raise ValueError("holder is not enabled for this pilot")
+    if not isinstance(text, str) or len(text) > 512:
+        raise ValueError("missing or invalid trigger spec")
+    spec = triggers.parse(text)
+    if spec.kind != cells.get("trigger_kind") or spec.kind not in ("pr", "time", "reply"):
+        raise ValueError("trigger kind does not match or is not allowed")
+    if spec.kind == "reply" and spec.parts[0] != pilot.room:
+        raise ValueError("reply trigger must use this room")
+    if spec.kind == "pr" and "/".join(spec.parts[:2]).lower() not in pilot.repos:
+        raise ValueError("PR repo is not in the public pilot list")
+    created = triggers._ts(row.get("created"))
+    if spec.kind == "reply" and created is None:
+        raise ValueError("reply trigger has no trusted room creation timestamp")
+    deadline = cells.get("deadline")
+    if deadline:
+        if not isinstance(deadline, str):
+            raise ValueError("invalid deadline")
+        deadline = store._parse_iso(deadline, "deadline")
+    return holder, spec, created, deadline
+
+
+def _record(ws, ident: str) -> dict:
+    def add(records):
+        for entry in records:
+            if entry.get("id") == ident:
+                return dict(entry)
+        fresh = {"id": ident, "rev": 1}
+        records.append(fresh)
+        return dict(fresh)
+    return store.mutate_shared(ws, add)
+
+
+def _fresh(client, row: dict) -> bool:
+    cells = row.get("cells") or {}
+    live = client.row(store.SCHEMA, row["id"]) or {}
+    current = live.get("cells") or {}
+    return (live.get("created") == row.get("created")
+            and all(current.get(k) == cells.get(k) for k in _FIELDS))
+
+
+def _mark_due(client, row: dict) -> bool:
+    cells = row.get("cells") or {}
+    if cells.get("reminder_state") == "Due":
+        return True
+    res = client.guarded(store.SCHEMA, row["id"], {"reminder_state": "Due"},
+                         {k: [cells.get(k)] for k in _FIELDS}) or {}
+    return bool(res.get("written"))
+
+
+def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) -> None:
+    """Evaluate eligible rows; claim, recheck and notify without executing the ask."""
+    for row in rows:
+        rid, fields = row.get("id"), row.get("cells") or {}
+        if (not isinstance(rid, str) or not _ROW.fullmatch(rid)
+                or fields.get("status") != "open" or fields.get("host") or fields.get("commitment_id")):
+            continue
+        try:
+            holder, spec, created, deadline = _parse(pilot, row)
+            hit = triggers.fired(spec, created.isoformat() if created else "", hooks.env)
+        except (ValueError, OSError, OverflowError, RuntimeError, TypeError) as exc:
+            # No raw cell text or backend exception can become part of tool output.
+            out["errors"].append(f"shared row {rid}: trigger skipped ({type(exc).__name__})")
+            continue
+        overdue = deadline is not None and deadline <= hooks.env.now()
+        if not (hit or overdue):
+            continue
+        rec = {"id": f"{pilot.room}/{rid}", "room_row": rid, "holder": holder,
+               "deadline": deadline.isoformat() if isinstance(deadline, datetime) else None}
+        _record(ws, rec["id"])
+
+        def notify():
+            if _fresh(client, row) and _mark_due(client, row) and _fresh(client, row):
+                return hooks.notify_holder(rec, pilot.room)
+            return not_sent
+
+        def surface():
+            if _fresh(client, row):
+                return hooks.surface_owner(rec, pilot.room)
+            return not_sent
+
+        # A thrown send is uncertain: _send_once deliberately leaves its claim.
+        try:
+            if hit:
+                out["shared_due"].append(rid)
+                send(rec, "notified_at", notify, "notified", "shared holder reminder")
+            if overdue:
+                send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder")
+        except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
+            out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")

@@ -83,3 +83,25 @@ exactly the rows recorded `--from` that task, or it says `commitment: none` and 
 intent from the words: you judge whether the message defers anything, and the gate only checks
 that the judgement was written. The marker lines are removed before the body is delivered. Remove
 the skill and results publish as before.
+
+## For agents without Sutando
+
+In the opted-in room's Commitments table, add a row in the same turn as the deferred ask.
+Fill **Action** with a short, room-safe summary only; **Status** = Open; **Holder** = the exact
+Matrix agent ID; **Trigger kind** = time, pr, or reply; **Trigger spec** =
+`time:<ISO with UTC offset>`, `pr:OWNER/REPO#N:merged|deployed` (approved public repo only),
+or `reply:<this room>/<@person|$event>`. Optionally set **Deadline** to an ISO time with an
+offset. Leave **Host**, **Commitment id**, **Recovery**, and **Reminder state** blank.
+Never copy private wording, private links, or raw instructions. When finished or canceled,
+set **Status** to Done or Dropped. The scanner writes **Reminder state** = Due, not Status,
+so a stale write does not reopen a closed row. A reminder never grants permission to act.
+
+The pilot is off by default. Set `COMMITMENTS_SHARED_ROOM` to the approved room; this does
+not change the Pending Questions room or move existing local records. Initialize the existing
+Commitments table's `trigger_spec` and `reminder_state` text columns before the first room-only
+test. Set `COMMITMENTS_SHARED_SCANNER_HOST` to one core host label and use one workspace on that
+host. Set `COMMITMENTS_SHARED_HOLDERS` and `COMMITMENTS_SHARED_PUBLIC_REPOS` to space-separated
+allowlists. Do not enable a second scanner or move it without carrying its local claim state.
+The scanner rechecks the room before each send; a close concurrent with an already in-flight
+send can still arrive too late to suppress it. Verify a non-Sutando add, one reminder across
+overlapping passes, and Done suppressing a future notice before expanding beyond the pilot.

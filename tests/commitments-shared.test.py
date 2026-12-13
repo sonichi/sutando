@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Shared-room pilot regressions using the real local claim lock and fake room actions."""
+import copy
+import importlib
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "commitments" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+cli, shared, store, triggers = (
+    importlib.import_module(n)
+    for n in ("commitments", "commitments_shared", "commitments_store", "commitments_triggers"))
+
+ROOM = "!example:example.invalid"
+HOLDER = "@holder:example.invalid"
+NOW = datetime(2026, 12, 13, tzinfo=timezone.utc)
+WHEN = "time:2026-12-12T00:00:00Z"
+
+
+class Table:
+    def __init__(self):
+        self.data = {}
+        self.before_guard = None
+
+    def add(self, key, **cells):
+        value = {"name": "public summary", "holder": HOLDER, "trigger_kind": "time",
+                 "trigger_spec": WHEN, "status": "open", **cells}
+        self.data[key] = {"id": key, "created": "2026-12-10T00:00:00Z", "cells": value}
+
+    def rows(self, schema):
+        return copy.deepcopy(list(self.data.values()))
+
+    def row(self, schema, rid):
+        return copy.deepcopy(self.data.get(rid))
+
+    def guarded(self, schema, rid, cells, expect):
+        if self.before_guard:
+            self.before_guard()
+        row = self.data.get(rid)
+        if not row or any(row["cells"].get(k) not in v for k, v in expect.items()):
+            return {"written": False}
+        row["cells"].update(cells)
+        return {"written": True}
+
+    def add_row(self, schema, rid, cells, body):
+        if rid in self.data:
+            return {"created": False}
+        self.add(rid, **cells)
+        return {"created": True}
+
+
+class Shared(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name)
+        p = mock.patch.object(store, "store_path", lambda ws: ws / "state" / "commitments.json")
+        p.start()
+        self.addCleanup(p.stop)
+        self.table = Table()
+        self.notices = []
+        self.overdue = []
+        self.pilot = shared.Pilot(ROOM, "core", frozenset({HOLDER}), frozenset({"org/public"}))
+        self.h = cli.Hooks(
+            env=triggers.Env(now=lambda: NOW, read_room=mock.Mock(), run=mock.Mock()),
+            room=lambda ws: (self.table, ROOM), host=lambda: "core", shared=lambda: self.pilot,
+            notify_holder=lambda rec, room: self.notices.append((rec["room_row"], room)) or cli.SENT,
+            surface_owner=lambda rec, room: self.overdue.append(rec["room_row"]) or cli.SENT,
+            wall=lambda: 1000.0, pilot_room=lambda ws, target: (None, "not routed"),
+        )
+
+    def due(self):
+        return cli.due(self.ws, self.h)
+
+    def test_room_only_row_is_marked_and_sent_once(self):
+        self.table.add("row-a")
+        self.assertEqual(self.due()["shared_due"], ["row-a"])
+        self.due()
+        self.assertEqual(self.notices, [("row-a", ROOM)])
+        self.assertEqual(self.table.data["row-a"]["cells"]["reminder_state"], "Due")
+        self.assertEqual(self.table.data["row-a"]["cells"]["status"], "open")
+        self.assertEqual(store.read(self.ws), [])
+
+    def test_malformed_and_out_of_scope_triggers_never_run(self):
+        self.table.add("bad", trigger_spec="secret invalid free text")
+        self.table.add("shell", trigger_kind="check", trigger_spec="check:file_exists private")
+        self.table.add("reply", trigger_kind="reply",
+                       trigger_spec="reply:!other:example.invalid/@owner:example.invalid")
+        self.table.add("private-pr", trigger_kind="pr", trigger_spec="pr:org/private#99:merged")
+        self.table.add("not-allowed", holder="@stranger:example.invalid")
+        errors = self.due()["errors"]
+        self.assertEqual(len(errors), 5, errors)
+        self.assertNotIn("secret invalid free text", str(errors))
+        self.assertEqual(self.notices, [])
+        self.h.env.read_room.assert_not_called()
+        self.h.env.run.assert_not_called()
+
+    def test_closed_room_rows_do_not_send_or_reopen(self):
+        self.table.add("done", status="done")
+        self.table.add("dropped", status="dropped")
+        self.table.add("race")
+        self.table.before_guard = lambda: self.table.data["race"]["cells"].update(status="done")
+        self.due()
+        self.assertEqual(self.notices, [])
+        self.assertEqual(self.table.data["race"]["cells"]["status"], "done")
+
+    def test_room_closure_closes_mirrored_local_record(self):
+        rec = store.add(self.ws, asked_by="@owner:example.invalid", quote="private words", holder=HOLDER,
+                        trigger=WHEN, action="private action", from_task="t", summary="public summary")
+        rid = store.row_id(rec["id"])
+        self.table.add(rid, status="dropped", commitment_id=rec["id"], host="core")
+        self.due()
+        self.assertEqual(store.read(self.ws)[0]["status"], "dropped")
+        self.assertEqual(self.notices, [])
+        self.assertEqual(self.overdue, [])
+
+    def test_other_hosts_and_other_rooms_do_not_scan(self):
+        self.table.add("row-a")
+        self.h.host = lambda: "not-core"
+        self.due()
+        self.h.host = lambda: "core"
+        self.h.room = lambda ws: (self.table, "!wrong:example.invalid")
+        self.assertIn("not routed", str(self.due()["errors"]))
+        self.assertEqual(self.notices, [])
+
+    def test_shared_scan_does_not_move_the_existing_local_mirror(self):
+        self.table.add("row-a")
+        local = Table()
+        self.h.room = lambda ws: (local, "!private:example.invalid")
+        self.h.pilot_room = lambda ws, target: (self.table, ROOM)
+        self.due()
+        self.assertEqual(self.notices, [("row-a", ROOM)])
+        self.assertEqual(local.data, {})
+
+    def test_overdue_is_surfaced_once_even_before_trigger(self):
+        self.table.add("overdue", deadline="2026-12-11T00:00:00Z",
+                       trigger_spec="time:2026-12-15T00:00:00Z")
+        self.due()
+        self.due()
+        self.assertEqual(self.overdue, ["overdue"])
+        self.assertEqual(self.notices, [])
+
+    def test_overlapping_passes_send_once(self):
+        self.table.add("overlap")
+        entered, release = threading.Event(), threading.Event()
+        real = self.h.notify_holder
+
+        def blocked(rec, room):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release the first reminder")
+            return real(rec, room)
+
+        self.h.notify_holder = blocked
+        t = threading.Thread(target=self.due)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.due()
+        finally:
+            release.set()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.notices, [("overlap", ROOM)])
+
+    def test_unknown_send_not_retried_after_claim_expires(self):
+        self.table.add("unknown")
+        send = mock.Mock(return_value=cli.UNCERTAIN)
+        self.h.notify_holder = send
+        self.due()
+        self.h.wall = lambda: 1000 + cli.LEASE_SEC + 1
+        errors = self.due()["errors"]
+        self.assertIn("not repeated", str(errors))
+        self.due()
+        self.assertEqual(send.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
