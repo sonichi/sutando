@@ -3,8 +3,9 @@
 owner message records whether it made one.
 
 Covers the store round trip (add/list/done/drop) and concurrent writers through the production
-writer, each trigger kind with an injected gh/clock/command/room reader, `due` messaging a holder
-once and surfacing an overdue row to the owner once, rows held while the room is unreachable, and
+writer, each trigger kind with an injected gh/clock/room reader/workspace/HTTP probe, `due` messaging a
+holder once (overlapping passes, a pass that died mid-send) and surfacing an overdue row once,
+private-source rows keeping their quote and link out of the room, rows held while the room is unreachable, and
 the result gate refusing and allowing through src/result_publish.py.
 
 Run: python3 tests/commitments.test.py
@@ -63,12 +64,18 @@ class FakeRoom:
         self.rows[row].update(cells)
 
 
-def hooks(env=None, room=None, notified=None, surfaced=None, reach=True):
+def hooks(env=None, room=None, notified=None, surfaced=None, outcome="sent", ws=None, wall=None):
+    def send(log):
+        return lambda rec, room: (log.append(rec["id"]) if log is not None else None) or outcome
     return commitments.Hooks(
-        env=env or triggers.Env(run=lambda argv, timeout=60: (1, ""), now=lambda: T0, read_room=lambda r: []),
-        room=room or FakeRoom(), host=lambda: "host-a",
-        notify_holder=lambda rec, room: (notified.append(rec["id"]) if notified is not None else None) or reach,
-        surface_owner=lambda rec: (surfaced.append(rec["id"]) if surfaced is not None else None) or reach)
+        env=env or triggers.Env(run=lambda argv, timeout=60: (1, ""), now=lambda: T0, read_room=lambda r: [],
+                                workspace=lambda: ws),
+        room=room or FakeRoom(), host=lambda: "host-a", notify_holder=send(notified),
+        surface_owner=send(surfaced), wall=wall or (lambda: 1000.0))
+
+
+FIRE = "check:file_exists flags/fire"
+HOLD = "check:file_exists flags/hold"
 
 
 class _Ws(unittest.TestCase):
@@ -87,8 +94,9 @@ class _Ws(unittest.TestCase):
             rc = commitments.main(list(argv), workspace=self.ws, hooks=h or hooks())
         return rc, out.getvalue()
 
-    def add(self, trigger="pr:acme/widget#42:deployed", *extra, h=None):
-        rc, out = self.cli("add", *ADD, "--trigger", trigger, *extra, h=h)
+    def add(self, trigger="pr:acme/widget#42:deployed", *extra, h=None, shared=True):
+        where = ["--source-room", "!agents:hs"] if shared else []
+        rc, out = self.cli("add", *ADD, "--trigger", trigger, *where, *extra, h=h)
         self.assertEqual(rc, 0)
         return out.strip()
 
@@ -120,7 +128,8 @@ class RoundTrip(_Ws):
 
     def test_bad_input_writes_nothing(self):
         for trig in ("when it ships", "pr:acme/widget#42:live", "time:tomorrow", "time:2026-12-24T09:00",
-                     "reply:general/someone", "check:"):
+                     "reply:general/someone", "check:", "check:true", "check:file_exists /etc/hosts",
+                     "check:file_exists ../x", "check:url_status http://x 200", "check:rm -rf /"):
             self.assertEqual(self.cli("add", *ADD, "--trigger", trig)[0], 2, trig)
         self.assertEqual(self.cli("done", "cm-00000000")[0], 2)
         self.assertEqual(store.read(self.ws), [])
@@ -156,7 +165,7 @@ class Concurrency(_Ws):
     def test_processes_through_the_cli(self):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws))
         ps = [subprocess.Popen([sys.executable, str(CLI), "add", *ADD[:-4], "--do", f"p{i}", "--from", "t",
-                                "--trigger", "check:true"], env=env, stdout=subprocess.DEVNULL,
+                                "--trigger", "time:2027-01-01T00:00:00Z"], env=env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL) for i in range(10)]
         self.assertEqual([p.wait(timeout=120) for p in ps], [0] * 10)
         self.assertEqual(sorted(r["action"] for r in store.read(self.ws)), sorted(f"p{i}" for i in range(10)))
@@ -206,49 +215,146 @@ class Triggers(unittest.TestCase):
         self.assertTrue(self.fired("reply:!room:hs/$q1", read_room=rd))
         self.assertFalse(self.fired("reply:!room:hs/$q2", read_room=rd))
 
-    def test_check(self):
+    def test_check_predicates(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            self.assertFalse(self.fired("check:file_exists out/report.md", workspace=lambda: ws))
+            (ws / "out").mkdir()
+            (ws / "out" / "report.md").write_text("x")
+            self.assertTrue(self.fired("check:file_exists out/report.md", workspace=lambda: ws))
         seen = []
-        self.assertTrue(self.fired("check:test -f /x", run=lambda argv, timeout=60: seen.append(argv) or (0, "")))
-        self.assertEqual(seen, [["bash", "-c", "test -f /x"]])
-        self.assertFalse(self.fired("check:false", run=lambda argv, timeout=60: (1, "")))
+        probe = lambda url: seen.append(url) or 200  # noqa: E731
+        self.assertTrue(self.fired("check:url_status https://example.test/health 200", http_status=probe))
+        self.assertFalse(self.fired("check:url_status https://example.test/health 404", http_status=probe))
+        self.assertEqual(seen, ["https://example.test/health"] * 2)
 
 
 class Due(_Ws):
+    def env(self):
+        return triggers.Env(now=lambda: T0, workspace=lambda: self.ws)
+
+    def fire_flag(self):
+        (self.ws / "flags").mkdir(exist_ok=True)
+        (self.ws / "flags" / "fire").write_text("x")
+
     def test_fired_row_turns_due_and_its_holder_is_told_once(self):
-        a = self.add("check:true")
-        b = self.add("check:false")
+        a, b = self.add(FIRE), self.add(HOLD)
+        self.fire_flag()
         notified = []
-        env = triggers.Env(run=lambda argv, timeout=60: (0 if argv[-1] == "true" else 1, ""), now=lambda: T0)
         for _ in range(3):
-            out = commitments.due(self.ws, hooks(env=env, notified=notified))
+            out = commitments.due(self.ws, hooks(env=self.env(), notified=notified))
         self.assertEqual(notified, [a])
         self.assertEqual([r["id"] for r in out["due"]], [a])
         self.assertEqual((self.rec(a)["status"], self.rec(b)["status"]), ("due", "open"))
         self.assertTrue(self.rec(a)["fired_at"])
 
-    def test_an_unreached_holder_is_retried(self):
-        a = self.add("check:true")
-        env = triggers.Env(run=lambda argv, timeout=60: (0, ""), now=lambda: T0)
-        commitments.due(self.ws, hooks(env=env, reach=False))
+    def test_a_not_sent_message_is_retried(self):
+        a = self.add(FIRE)
+        self.fire_flag()
+        commitments.due(self.ws, hooks(env=self.env(), outcome="not_sent"))
         notified = []
-        commitments.due(self.ws, hooks(env=env, notified=notified))
+        commitments.due(self.ws, hooks(env=self.env(), notified=notified))
         self.assertEqual(notified, [a])
 
+    def test_two_overlapping_passes_send_once(self):
+        a = self.add(FIRE)
+        self.fire_flag()
+        sends = []
+
+        def first(rec, room):
+            sends.append(("first", rec["id"]))
+            commitments.due(self.ws, hooks(env=self.env(), notified=inner))
+            return "sent"
+        inner = []
+        h = hooks(env=self.env())
+        h.notify_holder = first
+        commitments.due(self.ws, h)
+        self.assertEqual((sends, inner), ([("first", a)], []))
+        self.assertTrue(self.rec(a)["notified_at"])
+
+    def test_a_pass_that_died_after_sending_is_not_repeated(self):
+        a = self.add(FIRE)
+        self.fire_flag()
+        sends = []
+
+        def crash(rec, room):
+            sends.append(rec["id"])
+            raise KeyboardInterrupt("killed after the send")
+        h = hooks(env=self.env())
+        h.notify_holder = crash
+        with self.assertRaises(KeyboardInterrupt):
+            commitments.due(self.ws, h)
+        for wall in (1000.0 + 60, 1000.0 + commitments.LEASE_SEC + 1, 1000.0 + 10 * commitments.LEASE_SEC):
+            out = commitments.due(self.ws, hooks(env=self.env(), notified=sends, wall=lambda w=wall: w))
+        self.assertEqual(sends, [a])
+        self.assertTrue(self.rec(a)["notified_at_uncertain"])
+        self.assertEqual([r["id"] for r in out["due"]], [a])
+
+    def test_a_restart_after_a_recorded_send_does_not_repeat(self):
+        a = self.add(FIRE)
+        self.fire_flag()
+        sends = []
+        commitments.due(self.ws, hooks(env=self.env(), notified=sends))
+        commitments.due(self.ws, hooks(env=self.env(), notified=sends, wall=lambda: 1e9))
+        self.assertEqual(sends, [a])
+
     def test_overdue_is_surfaced_to_the_owner_once(self):
-        late = self.add("check:false", "--deadline", (T0 - timedelta(hours=1)).isoformat())
-        self.add("check:false", "--deadline", (T0 + timedelta(hours=1)).isoformat())
-        done = self.add("check:false", "--deadline", (T0 - timedelta(hours=1)).isoformat())
+        late = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
+        self.add(HOLD, "--deadline", (T0 + timedelta(hours=1)).isoformat())
+        done = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         self.cli("done", done)
         surfaced = []
         for _ in range(3):
-            commitments.due(self.ws, hooks(surfaced=surfaced))
+            commitments.due(self.ws, hooks(env=self.env(), surfaced=surfaced))
         self.assertEqual(surfaced, [late])
 
     def test_cli_prints_holder_and_action(self):
-        a = self.add("check:true")
-        env = triggers.Env(run=lambda argv, timeout=60: (0, ""), now=lambda: T0)
-        rc, out = self.cli("due", h=hooks(env=env))
+        a = self.add(FIRE)
+        self.fire_flag()
+        rc, out = self.cli("due", h=hooks(env=self.env()))
         self.assertEqual((rc, out), (0, f"{a}\t@agent:hs\tshare it with the three testers\n"))
+
+
+class Privacy(_Ws):
+    def sent(self, room):
+        return json.dumps(room.rows)
+
+    def test_a_private_source_files_only_shareable_fields(self):
+        room = FakeRoom()
+        (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !dm:hs\ntask: hi\n")
+        a = self.add(FIRE, "--summary", "share a feature with testers once it ships", "--link",
+                     "https://chat.example/m/1", h=hooks(room=room), shared=False)
+        self.assertEqual(self.rec(a)["source_audience"], "room:!dm:hs")
+        sent = self.sent(room)
+        for secret in ("once it's live, share it with the three testers", "https://chat.example/m/1",
+                       "the three testers\""):
+            self.assertNotIn(secret, sent)
+        row = room.rows[store.row_id(a)]
+        self.assertEqual(row["name"], "share a feature with testers once it ships")
+        self.assertNotIn("quote", row)
+        self.assertNotIn("link", row)
+        self.assertNotIn("trigger", row)
+        self.assertEqual(row["trigger_kind"], "check")
+
+    def test_a_private_source_without_a_summary_stays_local(self):
+        room = FakeRoom()
+        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room), shared=False)
+        self.assertEqual(self.rec(a)["source_audience"], "private")
+        self.assertEqual(room.rows, {})
+        self.cli("done", a, h=hooks(room=room))
+        self.assertEqual(room.rows, {})
+
+    def test_the_holder_message_for_a_private_row_names_no_action(self):
+        a = self.add(FIRE, "--summary", "a shareable line", shared=False)
+        rec = self.rec(a)
+        self.assertEqual(commitments.describe(rec, "!agents:hs"), "a shareable line")
+        self.assertNotIn("testers", commitments.describe(rec, "!agents:hs"))
+
+    def test_a_row_from_the_commitments_room_is_filed_whole(self):
+        room = FakeRoom()
+        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room))
+        row = room.rows[store.row_id(a)]
+        self.assertEqual((row["quote"], row["link"]), (ADD[3], "https://chat.example/m/1"))
 
 
 class Gate(_Ws):
@@ -271,8 +377,12 @@ class Gate(_Ws):
         p = self.task("task-chat-1")
         a = self.add()
         self.assertEqual(self.check(p, f"Will share it once live.\ncommitment: {a}\n"), ("", "Will share it once live.\n"))
-        self.assertIn("not a commitment recorded", self.check(self.task("task-2"), f"x\ncommitment: {a}\n")[0])
-        self.assertIn("not a commitment recorded", self.check(p, "x\ncommitment: cm-00000000\n")[0])
+        self.assertIn("is not true", self.check(p, "x\ncommitment: none\n")[0])
+        b = self.add()
+        self.assertIn(f"not named: {b}", self.check(p, f"x\ncommitment: {a}\n")[0])
+        self.assertEqual(self.check(p, f"x\ncommitment: {a}\ncommitment: {b}\n"), ("", "x\n"))
+        self.assertIn("not recorded from this task", self.check(self.task("task-2"), f"x\ncommitment: {a}\n")[0])
+        self.assertIn("not recorded from this task", self.check(p, f"x\ncommitment: {a}\ncommitment: {b}\ncommitment: cm-00000000\n")[0])
         self.assertIn("beside", self.check(p, f"x\ncommitment: none\ncommitment: {a}\n")[0])
 
     def test_structured_exemptions(self):

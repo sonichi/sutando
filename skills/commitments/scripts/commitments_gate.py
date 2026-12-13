@@ -5,8 +5,8 @@ Declared as this skill's `result_gate` (skills/MANIFEST.md); `src/result_publish
 `check(path, text)` before publishing. It decides on structured signals only, never on the
 message's words: the result is a `task-*` result, its task file is the owner's (`access_tier`
 owner or absent) and an ordinary message (no cron source, card click or event playbook header).
-Such a body must carry a line `commitment: none` or `commitment: <id>` for each row this task
-recorded (the row's `from` is the task). The agent judges intent; the gate only requires that
+Such a body must carry a line `commitment: <id>` for each row this task recorded (the row's
+`from` is the task), and only those, or `commitment: none` when it recorded none. The agent judges intent; the gate only requires that
 the judgement was written down. The marker lines are removed from the published body.
 """
 from __future__ import annotations
@@ -67,13 +67,17 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     ids = [v for v in values if v != "none"]
     if ids and len(ids) != len(values):
         return f"{task_id}: `commitment: none` beside a commitment id; keep one or the other", text
-    if ids:
-        import commitments_store as store  # noqa: PLC0415
-        if workspace is None:
-            from workspace_default import resolve_workspace  # noqa: PLC0415
-            workspace = resolve_workspace(migrate=False)
-        mine = {r.get("id") for r in store.read(Path(workspace)) if r.get("from_task") == task_id}
-        missing = [i for i in ids if i not in mine]
-        if missing:
-            return (f"{task_id}: {', '.join(missing)} is not a commitment recorded from this task; {how}"), text
+    import commitments_store as store  # noqa: PLC0415
+    if workspace is None:
+        from workspace_default import resolve_workspace  # noqa: PLC0415
+        workspace = resolve_workspace(migrate=False)
+    mine = {r.get("id") for r in store.read(Path(workspace)) if r.get("from_task") == task_id}
+    if not ids and mine:
+        return (f"{task_id} recorded {', '.join(sorted(mine))}, so `commitment: none` is not true; "
+                "add `commitment: <id>` for each"), text
+    if set(ids) != mine:
+        missing, extra = sorted(mine - set(ids)), sorted(set(ids) - mine)
+        why = "; ".join(x for x in (f"not named: {', '.join(missing)}" if missing else "",
+                                    f"not recorded from this task: {', '.join(extra)}" if extra else "") if x)
+        return f"{task_id}: the commitment lines must name every row recorded from this task ({why}); {how}", text
     return "", MARKER.sub("", text)

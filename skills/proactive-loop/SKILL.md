@@ -62,9 +62,9 @@ caps this file and refuses date stamps in it).
 1.5. **Connect waits.** `python3 skills/connect-apps/scripts/connectors.py rearm` restarts the waiter of
    any pending connector wait that lost it; idempotent, and a failure never blocks the pass.
 2. **Questions.** A question reaches the owner once, when asked (`scripts/ask-owner.py`). Flagless,
-   `src/check-pending-questions.py` files the outbox and sends a stored card's one-time pointer, no
-   reminders; `--notify` reminds only when he asks. `src/pending_questions_reader.py list` only when
-   he asks or you are blocked on an answer.
+   `src/check-pending-questions.py` files the outbox, sends a stored card's one-time pointer, no
+   reminders; `--notify` reminds only on his ask; `src/pending_questions_reader.py list` only on his
+   ask or when blocked on an answer. Then `skills/commitments/scripts/commitments.py due`.
 3. **Health.** `python3 src/health-check.py`; fix with `--fix` what it can. A warn is a pointer into the
    record: before investigating, `grep -in "<entity from the warn TEXT>" "$H/current-track.md"` and `pending_questions_reader.py list --json | grep -i "<entity>"`
    with `H="$WORKSPACE/hosts/$(bash scripts/sutando-config.sh host-label)"`; a zero means try another
@@ -115,7 +115,7 @@ caps this file and refuses date stamps in it).
    confirm the id with `pending_questions_reader.py list --json`. Then pivot; never block.
 9. **Watcher.** Ask for this inbox, never host-wide (on a pool host a worker's watcher satisfies any
    "is a watcher running" probe): `python3 src/watcher_identity.py role-present session --inbox "$WORKSPACE/tasks" --ready "$WORKSPACE/state"`
-   (substitute `$SUTANDO_TASKS_DIR` for the inbox on an instance whose tasks dir isn't `<workspace>/tasks/`).
+   (substitute `$SUTANDO_TASKS_DIR` for the inbox when it is set).
    `no` → if step 2's check prints `yes`, the Mod restarted it: change nothing. Else run the
    launcher: `Monitor` `bash src/watch-tasks-stream.sh --role session --inbox "$WORKSPACE/tasks"`
    (same substitution), `description: 'Streaming task watcher'`. The watcher checks its own inbox at startup:

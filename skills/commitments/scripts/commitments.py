@@ -2,7 +2,8 @@
 """Record the owner's deferred asks and keep them until each is done or dropped.
 
     commitments.py add --asked-by <id> --quote "<his exact words>" --holder <agent id> \
-        --trigger <spec> --do "<action>" --from <task id> [--link <permalink>] [--deadline <ISO>]
+        --trigger <spec> --do "<action>" --from <task id> [--link <permalink>] [--deadline <ISO>] \
+        [--summary "<shareable one-liner>"] [--source-room <room id>]
     commitments.py list [--holder <agent id>] [--all]
     commitments.py due
     commitments.py done <id>
@@ -13,11 +14,19 @@ trigger (commitments_triggers), marks the fired rows due, messages each due row'
 in the commitments room, surfaces each overdue row (past its deadline, not done) to the owner
 once through scripts/ask-owner.py, files held rows into the room database, and prints every due
 row as `id<TAB>holder<TAB>action`. Exit 2 on bad input or an unreadable cache.
+
+Each send is claimed first, under the cache lock: one pass wins the claim, and a claim left by a
+pass that died mid-send is never sent again (the send may have happened); after LEASE_SEC it is
+closed as uncertain and reported, while the row keeps printing as due every pass.
+A row that did not come from the commitments room is named there only by its id and `--summary`.
 """
 from __future__ import annotations
 
 import argparse
+import json
+import secrets
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -37,31 +46,49 @@ def _host() -> str:
     return host_label()
 
 
-def _notify_holder(rec: dict, room: Optional[str]) -> bool:
+LEASE_SEC = 900
+SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
+
+
+def describe(rec: dict, room: Optional[str]) -> str:
+    """What may be said about the row in `room`: the action only where the ask was made."""
+    if store.shared_in(rec, room):
+        return f"{rec['action']} ({rec['trigger']})"
+    return rec.get("summary") or "details are on the recording host (`commitments.py list --all`)"
+
+
+def _notify_holder(rec: dict, room: Optional[str]) -> str:
     if not room:
-        return False
-    text = (f"Commitment {rec['id']} is due ({rec['trigger']}): {rec['action']}. "
+        return NOT_SENT
+    text = (f"Commitment {rec['id']} is due: {describe(rec, room)}. "
             f"When done: python3 skills/commitments/scripts/commitments.py done {rec['id']}")
-    rc, _ = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
-                           "mention", rec["holder"], text, room])
-    return rc == 0
+    rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
+                             "mention", rec["holder"], text, room])
+    try:
+        res = json.loads(out)
+    except ValueError:
+        return UNCERTAIN
+    return SENT if res.get("ok") or res.get("state") == "held" else (NOT_SENT if rc == 0 else UNCERTAIN)
 
 
-def _surface_owner(rec: dict) -> bool:
-    question = f"Overdue commitment {rec['id']}: {rec['action']} (deadline {rec['deadline']}). Do it now, or drop it?"
-    context = f'You asked: "{rec["quote"]}" {rec.get("link") or ""}; holder {rec["holder"]}, trigger {rec["trigger"]}'
-    rc, _ = triggers._run([sys.executable, str(REPO / "scripts" / "ask-owner.py"), question,
-                           "--context", context, "--unless-open"], timeout=120)
-    return rc == 0
+def _surface_owner(rec: dict, room: Optional[str]) -> str:
+    question = (f"Overdue commitment {rec['id']}: {describe(rec, room)}, deadline {rec['deadline']}. "
+                "Do it now, or drop it?")
+    rc, out = triggers._run([sys.executable, str(REPO / "scripts" / "ask-owner.py"), question,
+                             "--unless-open"], timeout=120)
+    if rc == 127:
+        return UNCERTAIN
+    return SENT if rc == 0 else NOT_SENT
 
 
 @dataclass
 class Hooks:
     env: triggers.Env = field(default_factory=triggers.Env)
     room: Callable[[Path], tuple] = store.room_client
-    notify_holder: Callable[[dict, Optional[str]], bool] = _notify_holder
-    surface_owner: Callable[[dict], bool] = _surface_owner
+    notify_holder: Callable[[dict, Optional[str]], str] = _notify_holder
+    surface_owner: Callable[[dict, Optional[str]], str] = _surface_owner
     host: Callable[[], str] = _host
+    wall: Callable[[], float] = time.time
 
 
 def _set(ws: Path, cid: str, when: Callable[[dict], bool], **changes) -> bool:
@@ -72,6 +99,56 @@ def _set(ws: Path, cid: str, when: Callable[[dict], bool], **changes) -> bool:
                 return True
         return False
     return store.mutate(ws, _apply)
+
+
+def _claim(ws: Path, cid: str, done: str, now: float) -> Optional[str]:
+    """A claim token when this pass may send `done`'s message; "stale" when an old claim was closed."""
+    key, token = done + "_claim", secrets.token_hex(8)
+
+    def _apply(records):
+        for r in records:
+            if r.get("id") != cid or r.get(done):
+                continue
+            held = r.get(key)
+            if held and now - float(held.get("at") or 0) < LEASE_SEC:
+                return None
+            if held:
+                store.touch(r, **{done: store.now_iso(), key: None, done + "_uncertain": True})
+                return "stale"
+            store.touch(r, **{key: {"id": token, "at": now}})
+            return token
+        return None
+    return store.mutate(ws, _apply)
+
+
+def _settle(ws: Path, cid: str, done: str, token: str, outcome: str) -> None:
+    key = done + "_claim"
+
+    def _apply(records):
+        for r in records:
+            if r.get("id") == cid and (r.get(key) or {}).get("id") == token:
+                if outcome == SENT:
+                    store.touch(r, **{done: store.now_iso(), key: None})
+                elif outcome == NOT_SENT:
+                    store.touch(r, **{key: None})
+    store.mutate(ws, _apply)
+
+
+def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: Hooks, out: dict, ok: str,
+               what: str) -> None:
+    token = _claim(ws, rec["id"], done, hooks.wall())
+    if token is None:
+        return
+    if token == "stale":
+        out["errors"].append(f"{rec['id']}: an earlier {what} may or may not have gone out; not repeated")
+        return
+    outcome = send()
+    _settle(ws, rec["id"], done, token, outcome)
+    if outcome == SENT:
+        out[ok].append(rec["id"])
+    else:
+        out["errors"].append(f"{rec['id']}: {what} {outcome}"
+                             + ("; retried next pass" if outcome == NOT_SENT else "; held, not repeated"))
 
 
 def due(ws: Path, hooks: Hooks) -> dict:
@@ -96,19 +173,13 @@ def due(ws: Path, hooks: Hooks) -> dict:
             out["errors"].append(f"room: not reached ({room}); rows held locally")
             room = None
     for rec in pending:
-        if hooks.notify_holder(rec, room) and _set(ws, rec["id"], lambda r: not r.get("notified_at"),
-                                                    notified_at=store.now_iso()):
-            out["notified"].append(rec["id"])
-        elif rec["id"] not in out["notified"]:
-            out["errors"].append(f"{rec['id']}: holder {rec['holder']} not reached; retried next pass")
+        _send_once(ws, rec, "notified_at", lambda rec=rec: hooks.notify_holder(rec, room), hooks, out,
+                   "notified", f"message to holder {rec['holder']}")
     for rec in overdue:
-        if hooks.surface_owner(rec) and _set(ws, rec["id"], lambda r: not r.get("surfaced_at"),
-                                             surfaced_at=store.now_iso()):
-            out["surfaced"].append(rec["id"])
-        elif rec["id"] not in out["surfaced"]:
-            out["errors"].append(f"{rec['id']}: overdue, owner not reached; retried next pass")
+        _send_once(ws, rec, "surfaced_at", lambda rec=rec: hooks.surface_owner(rec, room), hooks, out,
+                   "surfaced", "overdue notice to the owner")
     if client is not None:
-        out["filed"], errs = store.sync(ws, client, hooks.host())
+        out["filed"], errs = store.sync(ws, client, hooks.host(), room)
         out["errors"] += errs
     out["due"] = [r for r in store.read(ws) if r.get("status") == "due"]
     return out
@@ -119,7 +190,7 @@ def _try_sync(ws: Path, hooks: Hooks) -> None:
     if client is None:
         print(f"commitments: held locally, room not reached ({why}); `due` files it", file=sys.stderr)
         return
-    _, errors = store.sync(ws, client, hooks.host())
+    _, errors = store.sync(ws, client, hooks.host(), why)
     for e in errors:
         print(f"commitments: held locally, {e}; `due` files it", file=sys.stderr)
 
@@ -137,6 +208,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
         p.add_argument(flag, required=True)
     p.add_argument("--link")
     p.add_argument("--deadline")
+    p.add_argument("--summary", help="what the commitments room may read when the ask was made elsewhere")
+    p.add_argument("--source-room", help="the room the ask was made in; default: the --from task's room")
     p = sub.add_parser("list")
     p.add_argument("--holder")
     p.add_argument("--all", action="store_true")
@@ -155,7 +228,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
     try:
         if a.cmd == "add":
             rec = store.add(ws, asked_by=a.asked_by, quote=a.quote, holder=a.holder, trigger=a.trigger,
-                            action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline)
+                            action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
+                            summary=a.summary, source_room=a.source_room)
             print(rec["id"])
             _try_sync(ws, hooks)
         elif a.cmd == "list":
