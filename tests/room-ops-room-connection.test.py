@@ -129,19 +129,49 @@ class TestRoomOpsCli(Base):
             rc = room_ops._main(argv)
         return rc, json.loads(out.getvalue())
 
-    def test_send_uploads_through_the_rooms_connection(self):
-        r = self.route(Routed((DEV_GW, DEV_GW + "|dev-secret")))
+    def _media_file(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         os.environ["ROOM_MEDIA_ALLOW"] = tmp
         f = os.path.join(tmp, "a.png")
         pathlib.Path(f).write_bytes(b"IMG")
+        return f
+
+    def test_send_uploads_through_the_rooms_connection(self):
+        r = self.route(Routed((DEV_GW, DEV_GW + "|dev-secret")))
+        f = self._media_file()
+        _, pp = md._action._owners()
+        calls = []
+
+        def fake(method, url, *, bearer="", payload=None, headers=None, **_):
+            calls.append((url, bearer, payload))
+            if url.endswith(pp.DISCOVERY_PATH):
+                return 200, {}, {"mint_url": DEV_GW + "/mint", "mcp_url": DEV_GW + "/mcp"}
+            if url.endswith("/mint"):
+                return 200, {}, {"access_token": "minted"}
+            return 200, {}, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {
+                "status": "completed", "result": {"mxc": "mxc://m", "event_id": "$u", "thread_root": None}}}}
+        with mock.patch.object(pp, "http_json", side_effect=fake), \
+                mock.patch.object(connections, "room_agent_mxid", return_value="@a:dev.s.space"), \
+                mock.patch.object(md, "http_request", side_effect=AssertionError("media route")):
+            rc, res = self.run_cli(["send", DEV_ROOM, f])
+        self.assertEqual(rc, 0, res)
+        self.assertEqual((res["ok"], res["via"]), (True, "action"), res)
+        self.assertEqual(r.rooms, [DEV_ROOM])
+        self.assertEqual(calls[0][:2], (DEV_GW + pp.DISCOVERY_PATH, "dev-secret"))
+        args = calls[-1][2]["params"]["arguments"]
+        self.assertEqual((args["room_id"], args["action"]), (DEV_ROOM, "room.media.upload"))
+        self.assertNotIn("asked_by", args)   # the server refuses asked_by on a non-mutation
+
+    def test_send_over_the_action_cap_uploads_through_the_rooms_connection(self):
+        r = self.route(Routed((DEV_GW, DEV_GW + "|dev-secret")))
+        f = self._media_file()
         sent = {}
 
         def fake(method, url, headers=None, data=None):
             sent.update(url=url, auth=headers.get("Authorization"))
             return 200, b"{}", {}
-        with mock.patch.object(md, "http_request", side_effect=fake):
+        with mock.patch.object(md, "ACTION_BODY_MAX", 0), mock.patch.object(md, "http_request", side_effect=fake):
             rc, res = self.run_cli(["send", DEV_ROOM, f])
         self.assertEqual(rc, 0, res)
         self.assertEqual(r.rooms, [DEV_ROOM])

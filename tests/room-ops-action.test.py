@@ -525,7 +525,8 @@ class NamedActions(Base):
         with contextlib.redirect_stdout(out):
             room_ops._main(["capabilities"])
         self.assertEqual(json.loads(out.getvalue())["action"]["named_actions"],
-                         {"room.message.redact": "execute", "room.question.answer": "execute",
+                         {"room.media.upload": "execute",
+                          "room.message.redact": "execute", "room.question.answer": "execute",
                           "room.question.ask": "execute", "room.question.inspect": "read"})
 
 
