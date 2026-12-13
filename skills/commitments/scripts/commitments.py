@@ -49,7 +49,9 @@ def _host() -> str:
 
 REMINDER = ("This skill only reminds. Before doing a due action, the holder checks whether it has already "
             "happened (the PR comment exists, the message was sent), does it once, and then runs "
-            "`done <id>`; a due row may be shown again.")
+            "`done <id>`; a due row may be shown again. A due row is a reminder, not permission to act: "
+            "the usual approvals still apply. If an earlier attempt may have succeeded and there is no "
+            "receipt, check the actual outcome before repeating the action.")
 LEASE_SEC = 900
 SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
 

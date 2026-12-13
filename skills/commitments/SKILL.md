@@ -35,7 +35,9 @@ destination policy, so none is registered.
 
 This skill only reminds. Before doing a due action, the holder checks whether it has already
 happened (the PR comment exists, the message was sent), does it once, and then runs `done <id>`;
-a due row may be shown again. Nothing here performs an action; there is no `doing` claim on the
+a due row may be shown again. A due row is a reminder, not permission to act: the usual approvals
+still apply. If an earlier attempt may have succeeded and there is no receipt, check the actual
+outcome before repeating the action. Nothing here performs an action; there is no `doing` claim on the
 action itself, because the check-first rule is what keeps a repeat harmless.
 
 The proactive loop runs this in its step 2. Pool workers have no per-pass loop of their own (they

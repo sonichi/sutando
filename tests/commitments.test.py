@@ -334,6 +334,7 @@ class Due(_Ws):
         rc, out = self.cli("due", h=hooks(env=self.env()))
         self.assertEqual((rc, out), (0, f"{a}\t@agent:hs\tshare it with the three testers\n{commitments.REMINDER}\n"))
         self.assertIn("checks whether it has already happened", out)
+        self.assertIn("not permission to act: the usual approvals still apply", out)
 
 
 class Privacy(_Ws):
