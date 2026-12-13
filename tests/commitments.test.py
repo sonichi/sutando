@@ -332,7 +332,8 @@ class Due(_Ws):
         a = self.add(FIRE)
         self.fire_flag()
         rc, out = self.cli("due", h=hooks(env=self.env()))
-        self.assertEqual((rc, out), (0, f"{a}\t@agent:hs\tshare it with the three testers\n"))
+        self.assertEqual((rc, out), (0, f"{a}\t@agent:hs\tshare it with the three testers\n{commitments.REMINDER}\n"))
+        self.assertIn("checks whether it has already happened", out)
 
 
 class Privacy(_Ws):

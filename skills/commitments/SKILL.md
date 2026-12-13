@@ -33,6 +33,11 @@ destination policy, so none is registered.
 
 ## Every loop pass
 
+This skill only reminds. Before doing a due action, the holder checks whether it has already
+happened (the PR comment exists, the message was sent), does it once, and then runs `done <id>`;
+a due row may be shown again. Nothing here performs an action; there is no `doing` claim on the
+action itself, because the check-first rule is what keeps a repeat harmless.
+
 The proactive loop runs this in its step 2. Pool workers have no per-pass loop of their own (they
 are task-driven); the core's pass covers every row this host recorded, whoever holds it.
 
@@ -45,7 +50,8 @@ commitments room, tells the owner once (`scripts/ask-owner.py`) about a row past
 each send claimed first under the cache lock so overlapping passes send once, and a pass that died
 mid-send is never repeated (closed as uncertain after 15 minutes and reported),
 files rows held while the room was unreachable, and prints each due row as
-`id<TAB>holder<TAB>action`. A due row you hold: do the action, then
+`id<TAB>holder<TAB>action`, followed by that reminder line. A due row you hold: check it has not
+already happened, do the action once, then
 
 ```bash
 python3 skills/commitments/scripts/commitments.py done <id>

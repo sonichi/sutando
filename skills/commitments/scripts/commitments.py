@@ -13,7 +13,8 @@
 trigger (commitments_triggers), marks the fired rows due, messages each due row's holder once
 in the commitments room, surfaces each overdue row (past its deadline, not done) to the owner
 once through scripts/ask-owner.py, files held rows into the room database, and prints every due
-row as `id<TAB>holder<TAB>action`. Exit 2 on bad input or an unreadable cache.
+row as `id<TAB>holder<TAB>action`, then the REMINDER line. It never performs an action: its only
+sends are the holder mention and the owner notice. Exit 2 on bad input or an unreadable cache.
 
 Each send is claimed first, under the cache lock: one pass wins the claim, and a claim left by a
 pass that died mid-send is never sent again (the send may have happened); after LEASE_SEC it is
@@ -46,6 +47,9 @@ def _host() -> str:
     return host_label()
 
 
+REMINDER = ("This skill only reminds. Before doing a due action, the holder checks whether it has already "
+            "happened (the PR comment exists, the message was sent), does it once, and then runs "
+            "`done <id>`; a due row may be shown again.")
 LEASE_SEC = 900
 SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
 
@@ -59,7 +63,7 @@ def _notify_holder(rec: dict, room: Optional[str]) -> str:
     if not room:
         return NOT_SENT
     text = (f"Commitment {rec['id']} is due: {describe(rec)}. "
-            f"When done: python3 skills/commitments/scripts/commitments.py done {rec['id']}")
+            f"{REMINDER} Here: python3 skills/commitments/scripts/commitments.py done {rec['id']}")
     rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
                              "mention", rec["holder"], text, room])
     try:
@@ -238,6 +242,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
             out = due(ws, hooks)
             for r in out["due"]:
                 print(f"{r['id']}\t{r['holder']}\t{r['action']}")
+            if out["due"]:
+                print(REMINDER)
             for e in out["errors"]:
                 print(f"commitments: {e}", file=sys.stderr)
         else:
