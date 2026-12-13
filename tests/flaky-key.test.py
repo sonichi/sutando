@@ -7,9 +7,9 @@
 - canonical_run accepts only https://github.com/<repo>/actions/runs/<id>[/job/<id>] in the given
   repo and rebuilds it from the ids, so query, fragment and trailing slash never survive.
 - runs_in / all_runs find those links in prose, canonical and de-duplicated.
-- scenario_titles lists a test file's scenarios: Python test functions and classes, and the quoted
-  titles of test()/it()/describe() calls with .only/.skip suffixes; a call-shaped string counts
-  too, which errs toward refusing.
+- scenarios / scenario_titles list a test file's scenarios in file order: Python test functions and
+  classes, quoted test()/it()/describe() titles (.only/.skip and .each table forms), and pytest
+  parametrize ids; a call-shaped string counts too, which errs toward refusing.
 - cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
   flake; the scenario runs to the end of the line, and only whole lines count.
 """
@@ -88,14 +88,20 @@ class Cite(unittest.TestCase):
 
 
 class Titles(unittest.TestCase):
-    def test_python_and_js_scenarios(self):
+    def test_python_js_and_parameterized_scenarios(self):
         src = ('test("drains the queue", () => {});\nit.only(\'retries once\', async () => {});\n'
-               'describe.each([1])(`suite`, () => {});\ntest.skip("drains the queue", () => {});\n'
-               'const s = "test(\'not a call\')";\ndef test_a(): pass\nclass TestB:\n'
-               '    async def test_c(self): pass\n    def helper(self): pass\n')
+               'describe.each([1])(`suite %s`, () => {});\ntest.each`\n a\n ${1}\n`("table %s", () => {});\n'
+               'test.skip("drains the queue", () => {});\nconst s = "test(\'not a call\')";\n'
+               '@pytest.mark.parametrize("x", [1, 2], ids=["one", "two"])\ndef test_a(x): pass\n'
+               'class TestB:\n    async def test_c(self): pass\n    def helper(self): pass\n'
+               'CASES = [pytest.param(3, id="three")]\n')
         self.assertEqual(fk.scenario_titles(src),
-                         ["test_a", "TestB", "test_c", "drains the queue", "retries once", "not a call"])
+                         ["drains the queue", "retries once", "suite %s", "table %s", "not a call",
+                          "one", "two", "test_a", "TestB", "test_c", "three"])
+        self.assertEqual([(t, line, kind) for t, line, kind in fk.scenarios(src) if t in ("table %s", "test_a")],
+                         [("table %s", 3, "call"), ("test_a", 10, "def")])
         self.assertEqual(fk.scenario_titles(""), [])
+
 
 if __name__ == "__main__":
     unittest.main()

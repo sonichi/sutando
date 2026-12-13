@@ -6,9 +6,10 @@ Usage:
       --run URL [--issue N] [--not-a-duplicate REASON] [--task ID] [--dry-run]
 
 Steps, all against the repo's default branch on GitHub:
-  1. Find the scenario in the test file: a Python `def NAME` / `class NAME` (its body runs to the
-     next line indented no deeper), or else the first line quoting NAME, as in `test("NAME", ...)`
-     or `it('NAME', ...)` (its extent runs until that line's brackets close).
+  1. Find the scenario in the test file with src/flaky_key.scenarios(): a Python test `def` or
+     `class` (its body runs to the next line indented no deeper), or a quoted title of a
+     test()/it()/describe() call, `.each` table forms included, or a pytest parametrize id (its
+     extent runs until that line's brackets close).
   2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
      scenario's first line (its definition). Lines from commits with no linked GitHub account, or
@@ -49,7 +50,7 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(REPO / "src"))
-from flaky_key import canonical_run, cite_line, key_matches, make_key, read_key, runs_in  # noqa: E402
+from flaky_key import canonical_run, cite_line, key_matches, make_key, read_key, runs_in, scenarios  # noqa: E402
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
@@ -187,17 +188,12 @@ def _bracket_extent(lines: list, i: int) -> "tuple[int, int]":
 
 
 def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
-    """1-based inclusive (first, last) line of the scenario, or None when it is not in the file."""
+    """1-based inclusive (first, last) line of the scenario, or None when it is not in the file.
+    The scenario is found by src/flaky_key.scenarios(), the same rule the owner gate uses."""
     lines = text.splitlines()
-    name = re.escape(scenario)
-    define = re.compile(rf"^\s*(?:async\s+)?(?:def|class)\s+{name}\b")
-    for i, line in enumerate(lines):
-        if define.match(line):
-            return _python_extent(lines, i)
-    quoted = re.compile(rf"(['\"`]){name}\1")
-    for i, line in enumerate(lines):
-        if quoted.search(line):
-            return _bracket_extent(lines, i)
+    for title, i, kind in scenarios(text):
+        if title == scenario:
+            return _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
     return None
 
 

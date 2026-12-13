@@ -35,7 +35,7 @@ PY_FILE = """import unittest
 
 class T(unittest.TestCase):
     @staticmethod
-    def helper():
+    def test_helper():
         pass
 
     def test_slow_poll(
@@ -125,7 +125,7 @@ class Locate(unittest.TestCase):
         self.assertEqual(fta.locate(PY_FILE, "test_slow_poll"), (9, 14))
 
     def test_decorators_belong_to_the_def(self):
-        self.assertEqual(fta.locate(PY_FILE, "helper"), (5, 7))
+        self.assertEqual(fta.locate(PY_FILE, "test_helper"), (5, 7))
 
     def test_quoted_name_runs_until_its_brackets_close(self):
         self.assertEqual(fta.locate(TS_FILE, "drains the queue"), (3, 7))
@@ -146,6 +146,16 @@ class Locate(unittest.TestCase):
         src = 'test("a", () => {\n  s = "})";\n  t = \'\\\'(\';\n  f(); // }\n});\ntest("b", () => {});\n'
         self.assertEqual(fta.locate(src, "a"), (1, 5))
         self.assertEqual(fta.locate("test('x', () => {\n  f(\n", "x"), (1, 2))
+
+    def test_parameterized_titles_are_found_by_the_shared_rule(self):
+        src = ('test.each([\n  [1, 2],\n])("adds %i", (a, b) => {\n  expect(a).toBe(b);\n});\n'
+               '@pytest.mark.parametrize("x", [1, 2], ids=["one", "two"])\ndef test_p(x):\n    pass\n'
+               'CASES = [pytest.param(3, id="three")]\n')
+        self.assertEqual(fta.locate(src, "adds %i"), (1, 5))
+        self.assertEqual(fta.locate(src, "two"), (6, 6))
+        self.assertEqual(fta.locate(src, "three"), (9, 9))
+        self.assertEqual(fta.locate(src, "test_p"), (6, 8))
+        self.assertIsNone(fta.locate("x = 'some string'\n", "some string"))
 
     def test_a_prefix_is_not_the_scenario(self):
         self.assertIsNone(fta.locate(PY_FILE, "test_slow"))

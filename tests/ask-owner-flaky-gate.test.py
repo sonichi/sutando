@@ -214,6 +214,18 @@ class Gate(unittest.TestCase):
                          files=files)
         self.assertEqual(rc, "proceeded", err)
 
+    def test_a_parameterized_sibling_needs_its_own_tracker(self):
+        files = {"repos/o/r/contents/tests/q.test.ts": JS_FILE + 'test.each([[1]])("parses %i", () => {});\n',
+                 "repos/o/r/contents/tests/p_test.py": ('@pytest.mark.parametrize("x", [1], ids=["cold cache"])\n'
+                                                        "def test_p(x):\n    pass\ndef test_q():\n    pass\n")}
+        cases = (("tests/q.test.ts", "drains the queue", "The parses %i case is flaky too. Skip both?"),
+                 ("tests/p_test.py", "test_q", "The flaky cold cache case too?"))
+        for file, scenario, prose in cases:
+            cite = f"flaky: o/r#12 {file}::{scenario}"
+            rc, err, _ = run([f"{prose}\n{cite}"], issues={I12: tracker(key=("o/r", file, scenario))}, files=files)
+            self.assertEqual(rc, 3, prose)
+            self.assertIn(f"in {file}, which no flaky line covers", err)
+
     def test_an_unreadable_cited_file_is_refused(self):
         rc, err, _ = run([NAMED], issues={I12: tracker()}, files={"other": ""})
         self.assertEqual(rc, 3)

@@ -17,8 +17,13 @@ _KEY = re.compile(r"<!--\s*flaky-key\s+(\{.*?\})\s*-->")
 _CITE = re.compile(r"^[ \t]*flaky:[ \t]+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)#([0-9]+)[ \t]+(\S+?)::(.+?)[ \t]*$",
                    re.M)
 _PY_TEST = re.compile(r"^[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+(test\w*|Test\w*)", re.M)
-_TITLE_CALL = re.compile(r"\b(?:test|it|describe|suite|context|specify)(?:\.\w+)*\s*\(\s*"
-                         r"(['\"`])((?:\\.|(?!\1)[^\\\n])+)\1")
+_Q = r"(['\"`])((?:\\.|(?!\1)[^\\\n])+)\1"
+# test("t"), it.only("t"), and the table forms test.each([...])("t %s") / test.each`table`("t").
+_TITLE_CALL = re.compile(r"\b(?:test|it|describe|suite|context|specify)(?:\.\w+)*\s*"
+                         r"(?:\((?:[^()]|\([^()]*\))*\)\s*|`[^`]*`\s*)?\(\s*" + _Q)
+_PARAM_ID = re.compile(r"\bid\s*=\s*" + _Q)
+_PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
+_STRING = re.compile(_Q)
 _RUN_PATH = re.compile(r"^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?/?$")
 _RUN_IN_TEXT = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+"
                           r"(?:/job/[0-9]+)?[^\s)>\]\"']*")
@@ -68,12 +73,23 @@ def parse_cites(text: str) -> list:
     return out
 
 
+def scenarios(text: str) -> list:
+    """(title, 0-based line, kind) per scenario a test file defines, in file order: kind "def" for a
+    Python test function or class, "call" for the quoted title of a test()/it()/describe() call
+    (with .only/.skip/.each and its table) or a pytest parametrize id. The one discovery rule both
+    the router (scripts/flaky-to-author.py) and the owner gate (scripts/ask-owner.py) use."""
+    text = text or ""
+    found = [(m.group(1), m.start(1), "def") for m in _PY_TEST.finditer(text)]
+    found += [(m.group(2), m.start(), "call") for m in _TITLE_CALL.finditer(text)]
+    found += [(m.group(2), m.start(), "call") for m in _PARAM_ID.finditer(text)]
+    for m in _PARAM_IDS.finditer(text):
+        found += [(q.group(2), m.start(1) + q.start(), "call") for q in _STRING.finditer(m.group(1))]
+    return [(t, text.count("\n", 0, pos), kind) for t, pos, kind in sorted(found, key=lambda f: f[1])]
+
+
 def scenario_titles(text: str) -> list:
-    """Every scenario a test file defines: Python test functions and classes, and the quoted titles
-    of test()/it()/describe() calls (with any .only/.skip suffix), first seen first."""
-    found = [m.group(1) for m in _PY_TEST.finditer(text or "")]
-    found += [m.group(2) for m in _TITLE_CALL.finditer(text or "")]
-    return list(dict.fromkeys(found))
+    """Every scenario title `scenarios()` finds, once each, first seen first."""
+    return list(dict.fromkeys(t for t, _, _ in scenarios(text)))
 
 
 def canonical_run(url: str, repo: str) -> Optional[str]:
