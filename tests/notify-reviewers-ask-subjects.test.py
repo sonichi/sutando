@@ -92,7 +92,7 @@ class _Harness(unittest.TestCase):
     def run_main(self, body, prs=(), send=True, codeowner=False, real_stale=False):
         def fake_cap(repo, login):
             self.cap_probed.append(repo)
-            return self.caps.get(repo, (True, "write"))
+            return self.caps.get((repo, login), self.caps.get(repo, (True, "write")))
 
         m = self.mod
         stale = m._stale_repeat_ask if real_stale else (lambda *a, **k: (False, ""))
@@ -213,6 +213,34 @@ class SubjectGates(_Harness):
         rc, out, err = self.run_main(OTHER_REPO_FIRST, prs=[A, X])
         self.assertEqual(rc, 7, err)
         self.assertIn(f"CANNOT GATE 'alpha': read-only on {OTHER_R}", err)
+        self.assertEqual(self.sent, [])
+
+    def test_reviewers_eligible_in_different_repos_are_told_to_split(self):
+        """Each repo has a valid reviewer, but no reviewer can approve in both: say how to route."""
+        self.caps[(OTHER_R, "alpha")] = (False, "read")
+        self.caps[(R, "beta")] = (False, "read")
+        rc, out, err = self.run_main(OTHER_REPO_FIRST, prs=[A, X])
+        self.assertEqual(rc, 7, err)
+        self.assertEqual(self.sent, [], "a refused ask must not reach the room")
+        self.assertIn("Split it", err)
+        self.assertIn(f"{R}: alpha", err)
+        self.assertIn(f"{OTHER_R}: beta", err)
+
+    def test_one_reviewer_short_of_a_repo_is_told_to_split(self):
+        self.caps[(OTHER_R, "beta")] = (False, "read")
+        rc, out, err = self.run_main(OTHER_REPO_FIRST, prs=[A, X])
+        self.assertEqual(rc, 7, err)
+        self.assertEqual(self.sent, [])
+        self.assertIn("Split it", err)
+        self.assertIn(f"{OTHER_R}: alpha", err)
+
+    def test_control_a_reviewer_eligible_nowhere_is_dropped_not_split(self):
+        """One repo: a reviewer who cannot approve there is dropped as before."""
+        self.caps[(R, "beta")] = (False, "read")
+        rc, out, err = self.run_main(ONE_LINK, prs=[A])
+        self.assertEqual(rc, 7, err)
+        self.assertIn(f"CANNOT GATE 'beta': read-only on {R}", err)
+        self.assertNotIn("Split it", err)
         self.assertEqual(self.sent, [])
 
     def test_old_asks_on_a_context_pr_do_not_block_the_subject(self):

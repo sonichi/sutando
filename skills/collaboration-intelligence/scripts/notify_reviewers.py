@@ -873,13 +873,14 @@ def main() -> int:
                   file=sys.stderr)
         if repos:
             roster_now = load_roster()
-            kept = []
+            kept, can_gate = [], {}
             for t in targets:
                 login, why_login = _github_login(t["name"], roster_now)
                 if login != t["name"]:
                     print(f"{t['name']}: probing GitHub as {login} ({why_login})",
                           file=sys.stderr)
                 gated = True
+                can_gate[t["name"]] = []
                 for repo in repos:
                     can, why_cap = gate_capability(repo, login)
                     if can is False:
@@ -890,7 +891,7 @@ def main() -> int:
                               f"required approvals", file=sys.stderr)
                         refusal_rc = max(refusal_rc, 7)
                         gated = False
-                        break
+                        continue
                     if can is None and not refs:
                         # A typed repo whose probe cannot answer may itself be wrong; a URL's
                         # repo was read from a real PR, so only the flag refuses here.
@@ -904,8 +905,20 @@ def main() -> int:
                         print(f"{t['name']}: gate capability {why_cap} on {repo} — "
                               f"sending, but this is not a confirmation it can approve",
                               file=sys.stderr)
+                    can_gate[t["name"]].append(repo)
                 if gated:
                     kept.append(t)
+            # A reviewer who can approve in some subject repos but not all would be
+            # dropped from every repo; say who can approve where, so the asker splits.
+            if any(0 < len(v) < len(repos) for v in can_gate.values()):
+                where = "; ".join(
+                    f"{r}: " + (", ".join(n for n, v in can_gate.items() if r in v) or "nobody asked")
+                    for r in repos)
+                print(f"REFUSED: this ask covers {len(repos)} repos, and its reviewers can "
+                      f"approve in different ones ({where}). Split it: send one ask per repo, "
+                      "with --pr for that repo's PRs and --reviewers who can approve there.",
+                      file=sys.stderr)
+                return 7
             targets = kept
     if a.send and a.kind == "ask":
         loose = unrecordable_pr_refs(a.message)
