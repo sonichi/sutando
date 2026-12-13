@@ -399,9 +399,8 @@ RESEND_STALE_S = 15 * 60
 WITHDRAWN, RETIRED_AFTER_APPROVAL = "withdrawn", "retired_after_approval"
 # A link card was posted and no device flow has started: its button starts one (`resend`).
 INVITED = "invited"
-# An invite's `delivery`: PENDING from the moment it is recorded until its card is posted and registered
-# ("card") or its text note is queued ("note"). A PENDING invite whose attempt is no longer running is
-# delivered again by the next `invite` (the same card operation id, so a post that landed is not doubled).
+# An invite's `delivery`: PENDING until its card is posted and registered ("card") or its note queued ("note");
+# the next `invite` delivers a PENDING one whose attempt stopped, with the same card operation id.
 PENDING, CARD, NOTE = "pending", "card", "note"
 
 
