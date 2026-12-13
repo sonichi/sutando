@@ -7,6 +7,9 @@
 - canonical_run accepts only https://github.com/<repo>/actions/runs/<id>[/job/<id>] in the given
   repo and rebuilds it from the ids, so query, fragment and trailing slash never survive.
 - runs_in / all_runs find those links in prose, canonical and de-duplicated.
+- scenario_titles lists a test file's scenarios: Python test functions and classes, and the quoted
+  titles of test()/it()/describe() calls with .only/.skip suffixes; a call-shaped string counts
+  too, which errs toward refusing.
 - cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
   flake; the scenario runs to the end of the line, and only whole lines count.
 """
@@ -82,6 +85,17 @@ class Cite(unittest.TestCase):
                      "flaky: o/r#12 tests/t.py test_a", "flaky: test_a in tests/t.py"):
             self.assertEqual(fk.parse_cites(text), [], text)
 
+
+
+class Titles(unittest.TestCase):
+    def test_python_and_js_scenarios(self):
+        src = ('test("drains the queue", () => {});\nit.only(\'retries once\', async () => {});\n'
+               'describe.each([1])(`suite`, () => {});\ntest.skip("drains the queue", () => {});\n'
+               'const s = "test(\'not a call\')";\ndef test_a(): pass\nclass TestB:\n'
+               '    async def test_c(self): pass\n    def helper(self): pass\n')
+        self.assertEqual(fk.scenario_titles(src),
+                         ["test_a", "TestB", "test_c", "drains the queue", "retries once", "not a call"])
+        self.assertEqual(fk.scenario_titles(""), [])
 
 if __name__ == "__main__":
     unittest.main()

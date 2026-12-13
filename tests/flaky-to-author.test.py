@@ -28,6 +28,7 @@ _spec = importlib.util.spec_from_file_location("flaky_to_author", REPO / "script
 fta = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fta)
 KEY = fta.make_key("o/r", "tests/t.test.py", "test_slow_poll")
+SHA = "0123456789abcdef0123456789abcdef01234567"
 
 PY_FILE = """import unittest
 
@@ -80,6 +81,8 @@ class FakeGh:
         joined = " ".join(args)
         if args[:2] == ["api", "repos/o/r"]:
             return "main\n"
+        if args[:2] == ["api", "repos/o/r/commits/main"]:
+            return SHA + "\n"
         if "contents/" in joined:
             return self.text
         if args[:2] == ["api", "graphql"]:
@@ -185,18 +188,44 @@ class EndToEnd(unittest.TestCase):
                                         "test_slow_poll"))
         self.assertIsNone(fta._PRIVATE.search(fields["body"] + fields["title"]))
 
+    def test_the_file_read_and_the_blame_use_the_same_commit(self):
+        gh = FakeGh(ranges=[(1, 20, "alice-gh")])
+        rc, out, _ = run(BASE + ["--dry-run"], gh)
+        self.assertEqual(rc, 0)
+        contents = next(c for c in gh.calls if "contents/" in " ".join(c))
+        blame = next(c for c in gh.calls if c[:2] == ["api", "graphql"])
+        self.assertTrue(contents[-1].endswith(f"?ref={SHA}"), contents)
+        self.assertIn(f"ref={SHA}", blame)
+        self.assertIn(f"on main at {SHA[:12]}", out)
+        bad = FakeGh(ranges=[(1, 20, "alice-gh")])
+        bad_call = bad.__call__
+
+        def not_a_sha(args):
+            return "main\n" if "commits/" in args[1] else bad_call(args)
+        rc, _, err = run(BASE, not_a_sha)
+        self.assertEqual(rc, 1)
+        self.assertIn("did not resolve to a commit sha", err)
+
     def test_dry_run_writes_nothing(self):
         gh = FakeGh(ranges=[(1, 20, "alice-gh")])
         rc, out, _ = run(BASE + ["--dry-run"], gh)
         self.assertEqual(rc, 0)
         self.assertEqual(gh.writes, [])
         self.assertIn("dry run: would open", out)
+        self._preview_only(out)
         gh = FakeGh(ranges=[(1, 20, "alice-gh")], search=[
             {"number": 9, "state": "open", "title": "flaky: test_slow_poll", "html_url": "u9",
              "assignees": [], "body": KEY}])
         rc, out, _ = run(BASE + ["--dry-run"], gh)
         self.assertEqual((rc, gh.writes), (0, []))
         self.assertIn("issue: u9", out)
+        self._preview_only(out)
+
+    def _preview_only(self, out):
+        self.assertIn("ask (dry run — not sent, not assigned): ", out)
+        self.assertNotIn("--send", out)
+        self.assertNotIn("assigned to you", out)
+        self.assertNotIn("cite: ", out)
 
     def test_an_open_issue_is_reused_assigned_and_told_of_the_run(self):
         other_file = fta.make_key("o/r", "tests/other.test.py", "test_slow_poll")

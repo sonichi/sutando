@@ -2,8 +2,9 @@
 
 scripts/flaky-to-author.py writes `make_key(repo, file, scenario)` into the issue body, publishes
 only `canonical_run()` links and prints the `cite_line()` that names the flake. scripts/ask-owner.py
-reads each cited flake with `parse_cites()` and its tracker's key with `read_key()`, so a question
-reaches the owner only about flakes it names exactly. Standard library only.
+reads each cited flake with `parse_cites()`, its tracker's key with `read_key()` and the cited
+file's other scenarios with `scenario_titles()`, so a question reaches the owner only about flakes
+it names exactly. Standard library only.
 """
 from __future__ import annotations
 
@@ -15,6 +16,9 @@ from urllib.parse import urlsplit
 _KEY = re.compile(r"<!--\s*flaky-key\s+(\{.*?\})\s*-->")
 _CITE = re.compile(r"^[ \t]*flaky:[ \t]+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)#([0-9]+)[ \t]+(\S+?)::(.+?)[ \t]*$",
                    re.M)
+_PY_TEST = re.compile(r"^[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+(test\w*|Test\w*)", re.M)
+_TITLE_CALL = re.compile(r"\b(?:test|it|describe|suite|context|specify)(?:\.\w+)*\s*\(\s*"
+                         r"(['\"`])((?:\\.|(?!\1)[^\\\n])+)\1")
 _RUN_PATH = re.compile(r"^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?/?$")
 _RUN_IN_TEXT = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+"
                           r"(?:/job/[0-9]+)?[^\s)>\]\"']*")
@@ -62,6 +66,14 @@ def parse_cites(text: str) -> list:
         if cite not in out:
             out.append(cite)
     return out
+
+
+def scenario_titles(text: str) -> list:
+    """Every scenario a test file defines: Python test functions and classes, and the quoted titles
+    of test()/it()/describe() calls (with any .only/.skip suffix), first seen first."""
+    found = [m.group(1) for m in _PY_TEST.finditer(text or "")]
+    found += [m.group(2) for m in _TITLE_CALL.finditer(text or "")]
+    return list(dict.fromkeys(found))
 
 
 def canonical_run(url: str, repo: str) -> Optional[str]:

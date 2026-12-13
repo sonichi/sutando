@@ -9,7 +9,9 @@
   open, assigned issue whose flaky key names exactly that repo, file and scenario; a test file or
   test_* name outside the cite lines, or an Actions run no tracker records, refuses. So a valid
   tracker in background context cannot clear a question about another flake, and a question about
-  several flakes needs a tracker for each.
+  several flakes needs a tracker for each. The cited file's own scenario list (read from GitHub)
+  decides which other scenarios the prose may not name: a second JS/TS title in the same file
+  needs its own cite line, quoted or not; a title under 4 characters counts only when quoted.
 - Refused means exit 3, stderr naming flaky-to-author.py, nothing sent or recorded and the
   workspace never resolved. A question with no flaky mention goes on as before.
 GitHub is a fake; no network.
@@ -50,7 +52,15 @@ class Proceeded(Exception):
     """Raised where ask-owner would resolve the workspace: the gate let the question through."""
 
 
-def run(argv, issues=None, comments=None, gh_error=None):
+FILES = {"repos/o/r/contents/tests/t.test.py": "def test_slow_poll():\n    pass\n",
+         "repos/o/r/contents/tests/u.test.py": "def test_other():\n    pass\n"}
+JS_FILE = ('import { test } from "node:test";\n'
+           'test("drains the queue", async () => {});\n'
+           'test("retries once", () => {});\n'
+           'it("ok", () => {});\n')
+
+
+def run(argv, issues=None, comments=None, gh_error=None, files=None):
     seen = []
 
     def fake(path):
@@ -62,7 +72,14 @@ def run(argv, issues=None, comments=None, gh_error=None):
         return (issues or {})[path]
 
     out, err = io.StringIO(), io.StringIO()
+    def fake_text(path):
+        seen.append(path)
+        if path not in (files or FILES):
+            raise RuntimeError("404")
+        return (files or FILES)[path]
+
     with mock.patch.object(ask_owner, "gh_json", fake), \
+            mock.patch.object(ask_owner, "gh_text", fake_text), \
             mock.patch("workspace_default.resolve_workspace", side_effect=Proceeded), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
@@ -174,9 +191,43 @@ class Gate(unittest.TestCase):
                 raise RuntimeError("down")
             return tracker()
 
-        with mock.patch.object(ask_owner, "gh_json", comments_down):
+        with mock.patch.object(ask_owner, "gh_json", comments_down), \
+                mock.patch.object(ask_owner, "gh_text", lambda path: FILES[path]):
             why = ask_owner.flaky_refusal(NAMED, "https://github.com/o/r/actions/runs/99")
         self.assertIn("o/r#12 could not be checked", why)
+
+    def test_a_second_js_scenario_in_the_same_file_needs_its_own_tracker(self):
+        files = {"repos/o/r/contents/tests/q.test.ts": JS_FILE}
+        key = ("o/r", "tests/q.test.ts", "drains the queue")
+        cite = "flaky: o/r#12 tests/q.test.ts::drains the queue"
+        for prose in ("Both flaky; the retries once test fails too. Skip both?",
+                      'Skip the flaky "Retries Once" as well?', "Is the flaky `ok` one related?"):
+            rc, err, _ = run([f"{prose}\n{cite}"], issues={I12: tracker(key=key)}, files=files)
+            self.assertEqual(rc, 3, prose)
+            self.assertIn("in tests/q.test.ts, which no flaky line covers", err)
+        rc, err, _ = run([f"Skip the flaky test below? It is ok to wait.\n{cite}"],
+                         issues={I12: tracker(key=key)}, files=files)
+        self.assertEqual(rc, "proceeded", err)
+        cite2 = "flaky: o/r#13 tests/q.test.ts::retries once"
+        rc, err, _ = run([f"Two flaky; retries once fails too. Skip both?\n{cite}\n{cite2}"],
+                         issues={I12: tracker(key=key), I13: tracker(key=(*key[:2], "retries once"))},
+                         files=files)
+        self.assertEqual(rc, "proceeded", err)
+
+    def test_an_unreadable_cited_file_is_refused(self):
+        rc, err, _ = run([NAMED], issues={I12: tracker()}, files={"other": ""})
+        self.assertEqual(rc, 3)
+        self.assertIn("tests/t.test.py could not be read", err)
+
+    def test_gh_text_reads_raw(self):
+        done = mock.Mock(returncode=0, stdout="text", stderr="")
+        with mock.patch.object(ask_owner.subprocess, "run", return_value=done) as run_:
+            self.assertEqual(ask_owner.gh_text("repos/o/r/contents/f"), "text")
+        self.assertEqual(run_.call_args[0][0][:4], ["gh", "api", "-H", "Accept: application/vnd.github.raw"])
+        with mock.patch.object(ask_owner.subprocess, "run",
+                               return_value=mock.Mock(returncode=1, stdout="", stderr="x")), \
+                self.assertRaises(RuntimeError):
+            ask_owner.gh_text("repos/o/r/contents/f")
 
     def test_a_question_without_flaky_is_unchanged(self):
         rc, _, seen = run(["Merge #123 despite the absent CLA check?"])

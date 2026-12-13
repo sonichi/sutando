@@ -25,7 +25,10 @@ Steps, all against the repo's default branch on GitHub:
      notify_reviewers.py uses), print their agent, and print the notify_reviewers.py command
      that sends them the ask.
 
---dry-run reads GitHub and the roster but opens, assigns and comments on nothing.
+The default branch is resolved to one commit, and both the file read and the blame use it.
+
+--dry-run reads GitHub and the roster but opens, assigns and comments on nothing; its ask is a
+preview without --send and no `flaky:` line is printed.
 
 Exit: 0 done; 1 GitHub could not answer, or bad input; 3 no author can be named; 4 the author
 has no agent in the roster (the issue is still filed); 5 the duplicate-check gate did not pass;
@@ -109,6 +112,14 @@ def _json(gh: Callable, args: list):
 
 def default_branch(gh: Callable, repo: str) -> str:
     return gh(["api", f"repos/{repo}", "--jq", ".default_branch"]).strip()
+
+
+def head_sha(gh: Callable, repo: str, branch: str) -> str:
+    """The branch's commit now, so the file read and the blame see the same tree."""
+    sha = gh(["api", f"repos/{repo}/commits/{branch}", "--jq", ".sha"]).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise GhError(f"{branch} did not resolve to a commit sha")
+    return sha
 
 
 def file_text(gh: Callable, repo: str, path: str, ref: str) -> str:
@@ -293,12 +304,12 @@ def find_agent(roster: dict, author: str, nr) -> "tuple[str, str, str]":
     return "", "", f"roster row(s) {', '.join(keys)} for {author} have no usable agent"
 
 
-def notify_command(key: str, repo: str, message: str, task: str = "") -> str:
+def notify_command(key: str, repo: str, message: str, task: str = "", send: bool = True) -> str:
     argv = ["python3", str(NOTIFY), "--reviewers", key, "--kind", "ask", "--repo", repo,
             "--allow-single", "a flaky test goes to its author", "--message", message]
     if task:
         argv += ["--task", task]
-    return " ".join(shlex.quote(a) for a in argv + ["--send"])
+    return " ".join(shlex.quote(a) for a in argv + (["--send"] if send else []))
 
 
 def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
@@ -328,10 +339,11 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
               "be published in the issue. Nothing was done.", file=sys.stderr)
         return EXIT_GITHUB
     try:
-        ref = default_branch(gh, a.repo)
+        branch = default_branch(gh, a.repo)
+        ref = head_sha(gh, a.repo, branch)
         span = locate(file_text(gh, a.repo, path, ref), a.scenario)
         if span is None:
-            print(f"flaky-to-author: no scenario {a.scenario!r} in {path} on {ref}; no author can "
+            print(f"flaky-to-author: no scenario {a.scenario!r} in {path} on {branch}; no author can "
                   "be named", file=sys.stderr)
             return EXIT_NO_AUTHOR
         first, last = span
@@ -339,7 +351,7 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
     except GhError as e:
         print(f"flaky-to-author: GitHub could not answer: {e}", file=sys.stderr)
         return EXIT_GITHUB
-    print(f"scenario: {path}:{first}-{last} on {ref}")
+    print(f"scenario: {path}:{first}-{last} on {branch} at {ref[:12]}")
     if not author:
         print(f"flaky-to-author: no line of {a.scenario} has a GitHub login in blame; no author "
               "can be named. Ask the team, not the owner.", file=sys.stderr)
@@ -354,7 +366,7 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
         print(f"flaky-to-author: GitHub could not answer: {e}", file=sys.stderr)
         rc = EXIT_GITHUB
     number = issue_url.rstrip("/").rsplit("/", 1)[-1]
-    if not rc and number.isdigit():
+    if not rc and not a.dry_run and number.isdigit():
         print(f"cite: {cite_line(a.repo, int(number), path, a.scenario)}")
 
     try:
@@ -370,8 +382,12 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
     print(f"agent: {stand} (roster key {key})")
     if rc:
         return rc
-    where = issue_url or "(no issue yet)"
-    msg = (f"Flaky test {a.scenario} in {path} is assigned to you as its author: {where} "
+    if a.dry_run:
+        msg = f"Flaky test {a.scenario} in {path} (failing run: {a.run}): preview only."
+        print("ask (dry run — not sent, not assigned): "
+              f"{notify_command(key, a.repo, msg, a.task, send=False)}")
+        return rc
+    msg = (f"Flaky test {a.scenario} in {path} is assigned to you as its author: {issue_url} "
            f"(failing run: {a.run}). Could you take a look?")
     print(f"ask: {notify_command(key, a.repo, msg, a.task)}")
     return rc

@@ -22,8 +22,9 @@ scripts/flaky-to-author.py is not a mention) is refused with exit 3 and nothing 
 goes to its author, through scripts/flaky-to-author.py, not to the owner. Callers that pass the
 exit code on see 3. The exception names every flake as a line `flaky: OWNER/NAME#N FILE::SCENARIO`
 (flaky-to-author.py prints it; the scenario runs to the end of the line); each cited issue must be that flake's open, assigned tracker by
-its flaky key (src/flaky_key.py), no test file or `test_*` name outside those lines may go
-uncovered, and every Actions run cited must be recorded on one of the trackers.
+its flaky key (src/flaky_key.py), no other scenario of a cited file (its titles read from
+GitHub) and no test file or `test_*` name outside those lines may be named, and every Actions run
+cited must be recorded on one of the trackers.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
@@ -49,7 +50,7 @@ from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
 from result_publish import worker_published_path
 from result_markers import neutralize_markers
-from flaky_key import all_runs, key_matches, parse_cites, read_key
+from flaky_key import all_runs, key_matches, parse_cites, read_key, scenario_titles
 from skill_roots import declared
 from util_paths import host_label
 
@@ -78,6 +79,15 @@ def gh_json(path: str):
     return json.loads(p.stdout)
 
 
+def gh_text(path: str) -> str:
+    """A file's raw text from GitHub; raises when GitHub cannot say."""
+    p = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw", path],
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(f"gh rc={p.returncode} {p.stderr.strip()[:120]}")
+    return p.stdout
+
+
 def tracker_problem(cite: dict) -> "tuple[str, dict]":
     """(why the cited issue is not this flake's open, assigned tracker or "", the issue)."""
     issue = gh_json(f"repos/{cite['repo']}/issues/{cite['number']}")
@@ -95,11 +105,39 @@ def tracker_problem(cite: dict) -> "tuple[str, dict]":
     return "", issue
 
 
+def _prose(text: str, cites: list) -> str:
+    for c in cites:
+        text = text.replace(c["line"], "")
+    return text
+
+
+def _names_title(prose: str, title: str) -> bool:
+    # A title under 4 characters reads as ordinary prose, so only a quoted one counts.
+    if len(title) < 4:
+        return any(f"{q}{title}{q}" in prose for q in "'\"`")
+    return re.search(rf"(?<!\w){re.escape(title)}(?!\w)", prose, re.I) is not None
+
+
+def uncited_siblings(text: str, cites: list) -> list:
+    """A problem per other scenario of a cited file that the prose names: that file's scenario
+    list, read from GitHub, is the source of truth, not a scan of the prose for test-like words."""
+    prose, out = _prose(text, cites), []
+    for repo, file in dict.fromkeys((c["repo"], c["file"]) for c in cites):
+        cited = {c["scenario"] for c in cites if (c["repo"], c["file"]) == (repo, file)}
+        try:
+            titles = scenario_titles(gh_text(f"repos/{repo}/contents/{file}"))
+        except Exception as e:  # noqa: BLE001 — an unread file refuses, it never passes
+            out.append(f"{file} could not be read ({type(e).__name__})")
+            continue
+        named = [t for t in titles if t not in cited and _names_title(prose, t)]
+        if named:
+            out.append(f"it names {', '.join(named[:3])} in {file}, which no flaky line covers")
+    return out
+
+
 def undeclared_tests(text: str, cites: list) -> list:
     """Tests the text names outside its cite lines that no cite line names."""
-    prose = text
-    for c in cites:
-        prose = prose.replace(c["line"], "")
+    prose = _prose(text, cites)
     files = {c["file"] for c in cites}
     names = {c["scenario"] for c in cites}
     out = [m for m in _TEST_PATH.findall(prose) if m not in files]
@@ -131,6 +169,8 @@ def flaky_refusal(question: str, context) -> str:
             problems.append(f"{c['repo']}#{c['number']} {why}")
         else:
             trackers.append((c, issue))
+    if not problems:
+        problems += uncited_siblings(text, cites)
     if not problems:
         problems += _unrecorded_runs(text, trackers)
     if not problems:
