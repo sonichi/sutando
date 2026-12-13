@@ -6,6 +6,8 @@ import hashlib
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from limit_wording import HIT_LIMIT
+
 from . import recovery
 from .schema import Action, HumanRequirement
 
@@ -20,7 +22,7 @@ SEMANTIC_GATES = frozenset({"permission", "selection", "press-enter", "login"})
 # The classifier names the gate nearest the bottom, so a trust or credit dialog rendered
 # as a numbered list arrives labelled `selection`; the TEXT still says what it is.
 _NEVER_ONE_CLICK = re.compile(r"trust the files|Do you trust|Bypass Permissions|Yes, I accept|"
-                              r"Fable limit|usage credits|hit your (?:session|usage|weekly) limit", re.I)
+                              rf"Fable limit|usage credits|{HIT_LIMIT}", re.I)
 _OPTION = re.compile(r"^\s*(❯)?\s*(\d+)\.\s+(.*\S)\s*$")
 _FRAME = re.compile(r"^[\s─━│┃┌┐└┘╭╮╰╯├┤┬┴┼═║╔╗╚╝╌╍┄┅┈┉]*$")
 _EDGE = frozenset("─━═╭┌╔")  # a rule or a box top: where a dialog starts
