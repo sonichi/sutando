@@ -237,6 +237,7 @@ when the broker sends a value.
 | `thread_starter` | mxid | Sender of the thread's root message (thread messages only) |
 | `you_in_thread` | `true` / `false` | Whether this agent has posted in that thread |
 | `addressed_via` | `owner` (the only value) | The agent was woken because its owner was mentioned or replied to, in a room that opted in. Absent otherwise |
+| `agent_chain_run` | positive integer | The triggering message was sent by an agent, and is the Nth agent message in a row in its chain (a human message resets it). Absent otherwise |
 
 The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,
 `source_room_id`, `room_members`, `room_member_count`, `channel_kind`) sits above `task:` too.
