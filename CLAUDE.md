@@ -77,6 +77,8 @@ Before creating a PR, check `gh pr list --state open` for an existing PR on the 
 
 Never commit directly to main. Always work on a feature branch.
 
+An owner's deferred ask ("once X, do Y") is a `skills/commitments` row that turn; owner results carry `commitment: <id>` or `commitment: none`.
+
 **Creating or reviewing a PR or issue: you MUST follow `CONTRIBUTING.md` (and `REVIEW.md` when reviewing).** Checklists: [`docs/claude-md-moved-detail.md`](docs/claude-md-moved-detail.md#pr-checklists).
 
 **Review criteria live in `REVIEW.md` (single source of truth).** Don't duplicate the lessons here — read them from `REVIEW.md`. **Before reviewing, run `python3 skills/review-preflight/scripts/review-preflight.py <PR>`** — it reads `REVIEW.md` and prints the criteria inline; `scripts/review-checks.sh` runs the machine-readable `checks:` block (hardcoded-path scan) in CI; and Claude Code's managed GitHub-App reviewer reads `REVIEW.md` directly. Adding or editing a lesson is a PR to `REVIEW.md` only.
@@ -312,9 +314,7 @@ Secrets passed via Slack/Discord (`vault set KEY VALUE`) are intercepted by the 
 
 **When writing any integration that needs an API key, token, or password — always use vault:**
 
-Python + CLI recipes: [`docs/claude-md-moved-detail.md`](docs/claude-md-moved-detail.md#vault-recipes).
-
-If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk.
+Python + CLI recipes, and asking for a key not yet stored: [`docs/claude-md-moved-detail.md`](docs/claude-md-moved-detail.md#vault-recipes).
 
 ## Built-in tools
 

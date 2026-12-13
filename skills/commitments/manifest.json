@@ -1,0 +1,12 @@
+{
+  "name": "commitments",
+  "version": "1.0.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "The owner's deferred asks (when X happens, do Y), kept as rows of a shared Commitments database until each is done or dropped: structured triggers checked every loop pass, the holder messaged once when a row turns due, the owner told once when one is overdue, and a result gate that makes every answer to an owner message record whether it made a commitment.",
+  "result_gate": "scripts/commitments_gate.py",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}
