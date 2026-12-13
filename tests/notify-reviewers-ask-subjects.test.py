@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""A review ask records ledger rows only for the PRs it is FOR, not every PR its body links.
+
+record_asks() wrote one review-asks.jsonl row per github PR URL in the body. An ask for one
+PR that linked another PR only as context therefore recorded both, and every silence check
+that reads the ledger then saw the context PR as asked-and-ignored. `--pr <url>` now names
+the subject PRs; a body linking exactly one PR is for that PR; a body linking several PRs
+without `--pr` is refused before anything is sent.
+
+Run: python3 tests/notify-reviewers-ask-subjects.test.py   (stdlib only)
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = (Path(__file__).resolve().parent.parent / "skills"
+          / "collaboration-intelligence" / "scripts" / "notify_reviewers.py")
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("_nr_ask_subjects", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+R = "owner/repo"
+A = f"https://github.com/{R}/pull/101"
+B = f"https://github.com/{R}/pull/102"
+C = f"https://github.com/{R}/pull/103"
+WITH_CONTEXT = (f"Please review {A} at its head. A related PR, {B}, is red for an "
+                "unrelated reason; this ask is not about it.")
+TWO_SUBJECTS = f"Please review {A} and {C}, both at their heads."
+ONE_LINK = f"Please review {A} at its head."
+ROSTER = {
+    "alpha": {"stand": "@alpha-stand:x", "room": "!r:x", "allowlisted": True},
+    "beta": {"stand": "@beta-stand:x", "room": "!r:x", "allowlisted": True},
+}
+
+
+class _FakeLog:
+    """correlation_log's surface main() uses; records instead of writing."""
+    LOG_NAME = "interactions.jsonl"
+
+    def __init__(self):
+        self.records, self.n = [], 0
+
+    def is_task_id(self, s):
+        return True
+
+    def mint_interaction_id(self):
+        self.n += 1
+        return f"ix_{self.n:012x}"
+
+    def record(self, kind, rec, path=None):
+        self.records.append(rec)
+        return True
+
+
+class _Harness(unittest.TestCase):
+    """main() with every network, GitHub and room touch stubbed; the ledger is a temp file."""
+
+    def setUp(self):
+        self.mod = _load()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ledger = Path(self.tmp.name) / "review-asks.jsonl"
+        self.sent, self.log, self.probed = [], _FakeLog(), []
+
+    def run_main(self, body, prs=(), send=True, codeowner=False):
+        def fake_run(argv, *a, **k):
+            if len(argv) > 4 and argv[2] == "mention":
+                self.sent.append(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(
+                {"ok": True, "event_id": f"$ev{len(self.sent)}"}), "")
+
+        def fake_facts(repo, num):
+            self.probed.append((repo, str(num)))
+            return {"base": "main", "author": "someone", "files": ["a.py"]}
+
+        argv = ["notify_reviewers.py", "--reviewers", "alpha,beta", "--message", body]
+        if not codeowner:
+            argv += ["--no-codeowner", "test"]
+        for u in prs:
+            argv += ["--pr", u]
+        if send:
+            argv.append("--send")
+        m = self.mod
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(m, "ledger_path", return_value=self.ledger), \
+             patch.object(m, "load_roster", return_value=dict(ROSTER)), \
+             patch.object(m, "_github_login", side_effect=lambda name, roster: (name, "test")), \
+             patch.object(m, "gate_capability", return_value=(True, "write")), \
+             patch.object(m, "acting_worker", return_value=("", "")), \
+             patch.object(m, "stand_present_in_room", return_value=(True, "test")), \
+             patch.object(m, "_stale_repeat_ask", return_value=(False, "")), \
+             patch.object(m, "_correlation", return_value=self.log), \
+             patch.object(m, "pr_facts", side_effect=fake_facts), \
+             patch.object(m, "fetch_codeowners", return_value=None), \
+             patch.object(m.subprocess, "run", side_effect=fake_run), \
+             patch("sys.argv", argv), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = m.main()
+        return rc, out.getvalue(), err.getvalue()
+
+    def ledger_prs(self):
+        if not self.ledger.exists():
+            return []
+        return sorted({json.loads(x)["pr"] for x in self.ledger.read_text().splitlines()
+                       if x.strip()})
+
+
+class Subjects(_Harness):
+    def test_context_link_gets_no_row(self):
+        """An ask for 101 whose body links 102 for context records 101 only."""
+        rc, out, err = self.run_main(WITH_CONTEXT, prs=[A])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.sent), 2, err)
+        self.assertEqual(self.ledger_prs(), [101], err)
+
+    def test_control_two_subjects_record_both(self):
+        rc, out, err = self.run_main(TWO_SUBJECTS, prs=[A, C])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.ledger_prs(), [101, 103], err)
+
+    def test_one_link_needs_no_flag(self):
+        """Unchanged for the common case: a body linking one PR is for that PR."""
+        rc, out, err = self.run_main(ONE_LINK)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.ledger_prs(), [101], err)
+
+    def test_several_links_without_flag_refuse_before_sending(self):
+        """Guessing either way is wrong: refuse, say how to fix it, and send nothing."""
+        rc, out, err = self.run_main(WITH_CONTEXT)
+        self.assertEqual(self.ledger_prs(), [],
+                         "a PR linked only for context was recorded as asked")
+        self.assertEqual(rc, 7, err)
+        self.assertIn("--pr", err)
+        self.assertEqual(self.sent, [], "a refused ask must not reach the room")
+
+    def test_several_links_refuse_in_plan_mode_too(self):
+        rc, out, err = self.run_main(WITH_CONTEXT, send=False)
+        self.assertEqual(rc, 7, err)
+        self.assertNotIn("PLAN:", out)
+
+    def test_flag_must_name_a_linked_pr(self):
+        rc, out, err = self.run_main(ONE_LINK, prs=[C])
+        self.assertEqual(rc, 7, err)
+        self.assertIn("does not link", err)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.ledger_prs(), [])
+
+    def test_flag_must_be_a_full_pr_url(self):
+        rc, out, err = self.run_main(ONE_LINK, prs=[f"{R}#101"])
+        self.assertEqual(rc, 7, err)
+        self.assertIn("not a full", err)
+        self.assertEqual(self.sent, [])
+
+    def test_interaction_records_name_only_the_subject(self):
+        rc, out, err = self.run_main(WITH_CONTEXT, prs=[A])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({r["object"] for r in self.log.records}, {f"{R}#101"}, err)
+
+    def test_codeowner_gate_checks_only_the_subject(self):
+        rc, out, err = self.run_main(WITH_CONTEXT, prs=[A], codeowner=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.probed, [(R, "101")], err)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

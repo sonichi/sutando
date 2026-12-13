@@ -409,10 +409,12 @@ def codeowner_violations(files, author: str, logins, rules) -> "list[tuple[str, 
 CHECK_FAILED = "code-owner check FAILED"
 
 
-def codeowner_gate(message: str, targets, roster) -> "tuple[bool, list[str]]":
-    """(ok, lines) — every PR named in `message` must have, among `targets`, a
-    non-author code owner of each owned changed file. No CODEOWNERS = no rule."""
-    refs = sorted(set(_PR_URL.findall(message or "")))
+def codeowner_gate(message: str, targets, roster, subjects=None) -> "tuple[bool, list[str]]":
+    """(ok, lines) — every PR the ask is for (`subjects`, else every PR in `message`) must
+    have, among `targets`, a non-author code owner of each owned changed file.
+    No CODEOWNERS = no rule."""
+    refs = (sorted((r, str(n)) for r, n in subjects) if subjects is not None
+            else sorted(set(_PR_URL.findall(message or ""))))
     logins = [_github_login(t["name"], roster)[0] for t in targets]
     lines, ok = [], True
     for repo, num in refs:
@@ -574,16 +576,50 @@ def unrecordable_pr_refs(message: str) -> list:
         out.append((m.group(0), f"https://github.com/{repo or '<owner>/<repo>'}/pull/{num}"))
     return out
 
+
+def _full_pr_ref(u: str):
+    """(repo, int pr) for a full github.com/<owner>/<repo>/pull/<n> URL, else None."""
+    m = _PR_URL.search(u or "")
+    if m is None or m.group(0) != u.strip().removeprefix("https://").split("#")[0].rstrip("/"):
+        return None
+    return m.group(1), int(m.group(2))
+
+
+def ask_subjects(message: str, prs) -> "tuple[set, str]":
+    """(the PRs an ask is FOR, refusal). Only these get ledger rows: a PR linked for
+    context was not asked. `--pr` names them; else a body linking one PR is for it."""
+    linked = {(r, int(n)) for r, n in _PR_URL.findall(message or "")}
+    if prs:
+        named = {_full_pr_ref(u) for u in prs}
+        bad = [u for u in prs if _full_pr_ref(u) is None]
+        if bad:
+            return set(), f"not a full github.com/<owner>/<repo>/pull/<n> URL: {', '.join(bad)}"
+        unlinked = sorted(named - linked)
+        if unlinked:
+            return set(), ("--pr names a PR the body does not link: "
+                           + ", ".join(f"{r}#{n}" for r, n in unlinked))
+        return named, ""
+    if len(linked) <= 1:
+        return linked, ""
+    return set(), (f"the body links {len(linked)} PRs ("
+                   + ", ".join(f"{r}#{n}" for r, n in sorted(linked))
+                   + "). Pass --pr <url> once for each PR this ask is FOR: a PR linked only "
+                   "for context must not be recorded as asked.")
+
+
 def ledger_path() -> Path:
     from workspace_default import resolve_workspace
     return Path(resolve_workspace()) / "state" / "review-asks.jsonl"
 
 
-def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction_id: str = "") -> int:
+def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction_id: str = "",
+                refs=None) -> int:
     """Log a room ask so pr-unattended can see it. GitHub's timeline records only
     review_requested events, and the owner's rule is to ask in the room and never
-    via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED."""
-    refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
+    via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED.
+    `refs` are the PRs the ask is for (see ask_subjects); else every PR in `message`."""
+    if refs is None:
+        refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
     if not refs:
         return 0
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -617,12 +653,15 @@ def with_interaction_id(message: str, interaction_id: str) -> str:
     return f"{message}\n\nInteraction-Id: {interaction_id}"
 
 
-def record_interactions(message: str, target: dict, interaction_id: str, task_id: str, event_id: str) -> int:
+def record_interactions(message: str, target: dict, interaction_id: str, task_id: str, event_id: str,
+                        refs=None) -> int:
     """One correlation record per PR the ask names; the count written."""
     n, log = 0, _correlation()
     if log is None:
         return 0
-    for repo, num in sorted({(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}):
+    if refs is None:
+        refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
+    for repo, num in sorted(refs):
         if log.record("interaction", {
                 "interaction_id": interaction_id, "object": f"{repo}#{num}", "counterpart": target["stand"],
                 "counterpart_kind": "agent", "counterpart_scope": "unknown", "room_id": target.get("room"),
@@ -777,6 +816,11 @@ def main() -> int:
     ap.add_argument("--kind", choices=("ask", "notice"), default="ask",
                     help="ask (default) requests review; notice tells reviewers "
                          "something about a PR without asking for anything")
+    ap.add_argument("--pr", dest="prs", action="append", default=[],
+                    help="a full github.com/<owner>/<repo>/pull/<n> URL this ask is FOR "
+                         "(repeatable). Only these are recorded; the body must link each. "
+                         "Required when the body links more than one PR, so a PR linked for "
+                         "context is never recorded as asked")
     ap.add_argument("--room", default=None,
                     help="room the conversation is actually in. When given, a reviewer whose "
                          "Stand is not a member THERE is REFUSED rather than silently notified "
@@ -798,6 +842,12 @@ def main() -> int:
             print(f"REFUSED: --task {a.task!r} is not a task id (the task file's `id:` header).", file=sys.stderr)
             return 7
     a.message = resolve_body(a.message, a.body_file)
+    subjects = set()
+    if a.kind == "ask":
+        subjects, why_subj = ask_subjects(a.message, a.prs)
+        if why_subj:
+            print(f"REFUSED: {why_subj}", file=sys.stderr)
+            return 7
     names = [n.strip() for n in a.reviewers.split(",") if n.strip()]
     targets, refusal_rc = resolve(names, load_roster())
     # Gates run on RESOLVED targets before any send, so no partial batch notifies
@@ -949,7 +999,7 @@ def main() -> int:
         if a.no_codeowner:
             print(f"code-owner rule overridden: {a.no_codeowner}", file=sys.stderr)
         else:
-            owned, lines = codeowner_gate(a.message, targets, load_roster())
+            owned, lines = codeowner_gate(a.message, targets, load_roster(), subjects)
             if not owned and lines and lines[0].startswith(CHECK_FAILED):
                 # Failing closed is right; reading it as a roster problem is not.
                 print("NOT SENT: couldn't check code owners (the lookup failed), so nothing was "
@@ -1011,9 +1061,10 @@ def main() -> int:
             # The ask already happened; a lost ledger write makes pr-unattended
             # report NOBODY_EVER_ASKED for someone who was asked. Loud, not fatal.
             try:
-                n_logged = record_asks(a.message, t["name"], a.no_codeowner, ix) if a.kind == "ask" else 0
+                n_logged = (record_asks(a.message, t["name"], a.no_codeowner, ix, refs=subjects)
+                            if a.kind == "ask" else 0)
                 if ix:
-                    record_interactions(a.message, t, ix, a.task, event)
+                    record_interactions(a.message, t, ix, a.task, event, refs=subjects)
             except OSError as e:
                 unlogged += 1
                 print(f"  WARNING: the ask to {t['name']} SUCCEEDED but was NOT recorded "
