@@ -157,11 +157,15 @@ python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --capti
 #   `send` uploads through the room.media.upload Action; a file whose base64 does not fit the
 #   hosted MCP's 16 MiB request body (about 12 MB of file) goes through the gateway's media
 #   route (`"via":"media_route"`). `placement` is `thread` or `top_level` only when the server's
-#   answer says so, else `unknown`. `--task-file` names who asked, as `action execute` does.
+#   answer says so, else `unknown`. The upload carries no `asked_by` (the server takes it on
+#   mutations only). An unanswered upload prints its `operation_id`: re-send it with
+#   `--operation-id <that id>` so it is not posted twice.
 python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --thread-root '$evt' --agent '@a:hs'
 #   -> the file posted in that message's thread; same id check as `say --thread-root`, and an
-#   empty value is refused. On the media route a thread the gateway does not confirm comes back
-#   {"ok":false,"state":"uncertain","placement":"unknown"}: it may have posted, so do NOT resend.
+#   empty value is refused. If the server places it outside the thread the result is
+#   {"ok":false,"state":"placement_mismatch"}, and if it does not say,
+#   {"ok":false,"state":"uncertain","placement":"unknown"}; either way it was posted, so do NOT
+#   resend. No broker advertises thread support for its media route, so this is checked after.
 python3 skills/agent-room-ops/room_ops.py react  '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py unreact '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py say    '!room:hs' 'deploy finished, 3 green' --agent '@a:hs'

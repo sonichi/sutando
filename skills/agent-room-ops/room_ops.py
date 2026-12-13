@@ -187,6 +187,9 @@ def _run(argv):
     p.add_argument("--thread-root", dest="thread_root", default=None, metavar="EVENT",
                    help="event id ($abc) of the thread to post the upload IN; it leaves the main "
                         "timeline. The output's thread_root is where the server placed it.")
+    p.add_argument("--operation-id", dest="operation_id", default=None, metavar="ID",
+                   help="the room.media.upload operation id; re-send an unanswered upload with the "
+                        "id it printed so it is not posted twice.")
 
     p = sub.add_parser("join", help="accept this agent's own pending room invite")
     p.add_argument("room_id")
@@ -347,7 +350,7 @@ def _run(argv):
         res = _media.fetch_media(a.ref, a.agent_mxid, a.room_id)
     elif a.cmd == "send":
         res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption,
-                                thread_root=a.thread_root, task_file=a.task_file)
+                                thread_root=a.thread_root, operation_id=a.operation_id)
     elif a.cmd == "join":
         res = _join.join_room(a.room_id, a.agent_mxid)
     elif a.cmd == "rooms":

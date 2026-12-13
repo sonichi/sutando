@@ -365,13 +365,15 @@ class MediaTests(EnvCase):
         open(big, "wb").write(b"x" * (md.MAX_BYTES + 1))
         self.assertIn("exceeds", md.send_media(ROOM, big, HS, gate=None)["reason"])
 
-    def _action_upload(self, placed=None):
+    def _action_upload(self, placed=None, answered=True):
         calls = []
 
         def fake(verb, room_id, action, arguments, **kw):
             calls.append((verb, room_id, action, arguments, kw))
-            return {"ok": True, "state": "done", "operation_id": "ro-1",
-                    "result": {"mxc": "mxc://hs/m", "event_id": "$up", "thread_root": placed}}
+            result = {"mxc": "mxc://hs/m", "event_id": "$up"}
+            if answered:
+                result["thread_root"] = placed
+            return {"ok": True, "state": "done", "operation_id": "ro-1", "result": result}
         return calls, mock.patch.object(md._action, "run", side_effect=fake)
 
     def test_send_success(self):
@@ -385,7 +387,7 @@ class MediaTests(EnvCase):
         self.assertEqual((sent["mime"], sent["filename"], sent["post"], sent["caption"]),
                          ("image/png", "ok.png", True, "c"))
         self.assertNotIn("thread_root", sent)   # no flag -> main timeline, as before
-        self.assertEqual((kw["task_file"], kw["no_task"]), (None, True))
+        self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, None))
         self.assertEqual((res["via"], res["thread_root"], res["placement"], res["event_id"]),
                          ("action", None, "top_level", "$up"))
 
@@ -399,6 +401,43 @@ class MediaTests(EnvCase):
         printed = json.loads(out.getvalue())
         self.assertEqual((printed["ok"], printed["via"], printed["thread_root"], printed["placement"]),
                          (True, "action", EV, "thread"))
+
+    def test_send_task_file_and_operation_id_reach_the_action_without_asked_by(self):
+        task = os.path.join(self.tmp, "task-1.txt")
+        open(task, "w").write("source: voice\ntask: post the chart\n")   # names no room sender
+        calls, patched = self._action_upload()
+        with patched, contextlib.redirect_stdout(io.StringIO()):
+            rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--task-file", task,
+                                 "--operation-id", "op-7"])
+        self.assertEqual(rc, 0)
+        kw = calls[0][4]
+        self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, "op-7"))
+
+    def test_send_into_a_thread_the_action_does_not_confirm_is_not_ok(self):
+        for placed, answered, state, placement in ((None, True, "placement_mismatch", "top_level"),
+                                                   (None, False, "uncertain", "unknown")):
+            calls, patched = self._action_upload(placed=placed, answered=answered)
+            out = io.StringIO()
+            with self.subTest(state=state), patched, contextlib.redirect_stdout(out):
+                rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
+            printed = json.loads(out.getvalue())
+            self.assertEqual(len(calls), 1)   # posted once, never retried
+            self.assertEqual((rc, printed["ok"], printed["state"], printed["placement"]),
+                             (1, False, state, placement))
+            self.assertIn("do NOT send it again", printed["reason"])
+
+    def test_send_over_the_action_cap_into_a_thread_placed_top_level_is_a_mismatch(self):
+        os.environ["RELAY_URL"] = "https://r"
+        body = json.dumps({"ok": True, "event_id": "$m", "thread_root": None}).encode()
+        out = io.StringIO()
+        with mock.patch.object(md, "ACTION_BODY_MAX", 10), contextlib.redirect_stdout(out), \
+                mock.patch.object(md, "http_request", return_value=(200, body, {})) as req:
+            rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
+        printed = json.loads(out.getvalue())
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual((rc, printed["ok"], printed["state"], printed["via"], printed["placement"]),
+                         (1, False, "placement_mismatch", "media_route", "top_level"))
+        self.assertIn("do NOT send it again", printed["reason"])
 
     def test_send_reports_a_held_or_refused_upload_as_not_ok(self):
         with mock.patch.object(md._action, "run", return_value={

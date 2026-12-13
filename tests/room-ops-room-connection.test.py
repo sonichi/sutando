@@ -161,6 +161,7 @@ class TestRoomOpsCli(Base):
         self.assertEqual(calls[0][:2], (DEV_GW + pp.DISCOVERY_PATH, "dev-secret"))
         args = calls[-1][2]["params"]["arguments"]
         self.assertEqual((args["room_id"], args["action"]), (DEV_ROOM, "room.media.upload"))
+        self.assertNotIn("asked_by", args)   # the server refuses asked_by on a non-mutation
 
     def test_send_over_the_action_cap_uploads_through_the_rooms_connection(self):
         r = self.route(Routed((DEV_GW, DEV_GW + "|dev-secret")))

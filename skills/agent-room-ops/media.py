@@ -157,13 +157,29 @@ def _placed(res, answer, via):
             "event_id": answer.get("event_id"), "mxc": answer.get("mxc")}
 
 
+def _threaded(res, rel):
+    """A post asked into a thread is ok only when the server places it in one; it was posted
+    either way, so the refusal says not to resend."""
+    if not (rel and res["ok"]) or res["placement"] == "thread":
+        return res
+    if res["placement"] == "top_level":
+        res.update(ok=False, state="placement_mismatch",
+                   reason="posted, but the server placed it outside the thread; do NOT send it again")
+    else:
+        res.update(ok=False, state="uncertain",
+                   reason="posted, but the server did not confirm the thread, so the file may be in "
+                          "the main timeline; do NOT send it again")
+    return res
+
+
 def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, thread_root=None,
-               task_file=None):
+               operation_id=None):
     """Upload a local file and post it as the agent: through the room.media.upload Action when its
     arguments fit ACTION_BODY_MAX, else through the gateway's media route.
 
     `thread_root` posts it in that message's thread instead of the main timeline; the output's
-    `thread_root` is the placement the server reports.
+    `thread_root` is the placement the server reports. `operation_id` makes a re-sent Action the same
+    operation. room.media.upload is not a mutation, so the server takes no asked_by for it.
     """
     agent_mxid = agent_mxid or os.environ.get("AGENT_MXID")
     if not room_id:
@@ -201,12 +217,12 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
     arguments = {"data_b64": b64, "mime": mime, "filename": name, "post": True,
                  "caption": caption, **rel}
     if len(json.dumps(arguments)) <= ACTION_BODY_MAX:
-        out = _action.run("execute", room_id, UPLOAD_ACTION, arguments, task_file=task_file,
-                          no_task=task_file is None, agent_mxid=agent_mxid, gate=gate)
+        out = _action.run("execute", room_id, UPLOAD_ACTION, arguments, no_task=True,
+                          agent_mxid=agent_mxid, operation_id=operation_id, gate=gate)
         res = _result(out.get("ok"), room_id=room_id, path=path, bytes_=size if out.get("ok") else None,
                       reason=None if out.get("ok") else out.get("reason"))
         res.update({k: out[k] for k in ("state", "code", "operation_id") if k in out})
-        return _placed(res, out.get("result"), "action")
+        return _threaded(_placed(res, out.get("result"), "action"), rel)
     base, headers = gateway(room_id)
     if not base:
         return _result(False, room_id=room_id, reason="no gateway configured")
@@ -223,10 +239,5 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         answer = json.loads(body or b"{}")
     except ValueError:
         answer = {}
-    res = _placed(_result(True, room_id=room_id, path=path, bytes_=size), answer, "media_route")
-    if rel and res["placement"] == "unknown":
-        # A gateway that ignores thread_root posts at the top level and says nothing.
-        res.update(ok=False, state="uncertain",
-                   reason="posted, but the gateway did not confirm the thread, so the file may be in "
-                          "the main timeline; do NOT send it again")
-    return res
+    return _threaded(_placed(_result(True, room_id=room_id, path=path, bytes_=size), answer,
+                             "media_route"), rel)
