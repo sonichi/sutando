@@ -222,6 +222,9 @@ ALLOWLIST = {
     # The flagged tokens are the state/prompt field names of the core-supervisor.json
     # schema (the hash key + docstring), not a workspace-path composition.
     "src/core-supervisor-relay.py",
+    # core_monitor_reload.py reads the signal file named by --out and never resolves
+    # the workspace itself; the flagged token is that file's `state` field name.
+    "src/core_monitor_reload.py",
     # agent_endpoint.py never resolves the workspace itself — the workspace
     # arrives in the AgentRuntime descriptor (emitted by the canonical loader
     # via `sutando-config.sh runtime`) and is injected by tests. The flagged

@@ -309,7 +309,7 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
             return "refused", why, why, {}
     if verb == recovery.SWITCH_MODEL:
         if target.seat:
-            why = f"{recovery.SEAT_MODEL_LOCKED} Nothing was changed."
+            why = f"This card does not switch a worker's model; nothing was changed. {recovery.SEAT_MODEL_SWITCH}"
             return "refused", why, why, {}
         entry = runtime_models.entry(ws, req.runtime if req is not None else None, arg)
         if entry is None or not entry.get("arg") or arg not in switch_offer(ws, req.runtime if req else None):

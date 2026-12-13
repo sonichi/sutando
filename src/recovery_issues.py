@@ -20,7 +20,7 @@ memory-sync onboarding-status hitl-archive host-subtrees per-host-config-backup 
 skills-driver-code-drift live-checkout-branch engine-revision-drift migrate-reader-contract
 tcc-documents-access quota-telemetry claude-sign-in core-request-rejections core-quota quota-account-identity
 battery memory cron-schedule core-proactive-loop core-supervisor gateway-bridge sspace-migration runtime-identity owner-dm-routing-stale
-daily-cron-punctuality live-tree-drift disk-space skill-symlinks task-queue pool-advertisement pool-suspended held-no-consumer
+daily-cron-punctuality live-tree-drift disk-space skill-symlinks task-queue pool-advertisement pool-suspended pool-worker-identity held-no-consumer
 orphaned-results stranded-destined-proactive proactive-quarantine stale-proactive-backlog
 task-watcher a-fallback-hits outbox-parked withheld-reviews-readable task-claims codex-task-notifier claude-task-notifier
 codex-presence sandbox-delegation notes-split-brain

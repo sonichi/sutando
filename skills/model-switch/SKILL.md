@@ -114,6 +114,17 @@ the model card's state or the core's `settings.json`. `--offline` is the core's 
 and a down worker is never started from here. A picker a worker's switch leaves on screen is not
 dismissed by the core supervisor, which watches the core's pane only.
 
+**`--shared-folder`: a worker in the core's folder, switched in place.** With this flag a worker whose
+running session is in the core's Claude folder (`worker_target.py shared`, the same pane, process and
+environment checks) is switched too, without a restart, under the core's switch lock as well as its own.
+The CLI saves the pick as that folder's default; nothing of ours writes that file. Every session starts
+on an explicit model instead: the core on its own pick (`src/core_model_pick.py`, `<workspace>/state/core-model`,
+written by every core switch, `[1m]` and `default` kept exactly; passed as `--model` by
+`src/agent/claude/cli/start-cli.sh`), a worker on its launch pick, and a worker with none on the core's
+(recorded as its pick at that launch). Before the first such worker switch the folder's default as it was is
+kept as the core's pick when the core has none. What remains: a plain `claude` started by hand in that
+folder starts on the last pick of any session.
+
 `--dry-run` prints the session kind (`core`, `worker (<id>)` or `unidentified`), the record path and
 whether the switch would be refused (with the exit code), and exits 0 without sending.
 
@@ -214,3 +225,25 @@ One card, updated in place: the "switching" answer is an edit of the tapped menu
 card), and the outcome edits that same event again. A tap adds no message. Only where the edit cannot
 be made (a tap with no card event, or the edit refused) are the "switching" answer and the outcome
 posted as cards of their own, as above.
+
+### A pool worker's own card
+
+In the owner's checked DM with a pool worker, `/model` gets that worker's card: the worker's watcher
+answers it in code (`src/switch_card_intercept.py --worker`, which also runs a tap on it, so a worker
+that is busy or at its limit still answers), posted as the worker's own agent, card id
+`worker-model-switch`, buttons `card:model:worker:<slug>`. Its model in use is the worker's: its last
+accepted switch when newer than its run's launch, else its launch model. A tap runs
+`switch-model.sh <model> --confirm --session <the worker's session> --target worker --shared-folder`
+detached, then `settle --worker <id>`. Its records are under `<workspace>/state/workers/<id>/`.
+
+## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
+
+When on (`on`/`off`; an env or host `.env` value overrides the manifest), a core or worker that stands at a usage
+limit is switched once to the next model its runtime offers that is neither in use nor limited
+(`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
+limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
+switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
+fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
+gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+model's own, while another model is offered, never moves the shared sign-in to another account
+(`model_only`), whether this setting is on or off.

@@ -132,9 +132,9 @@ menu: if the screen changed since the tap, nothing is typed. The record publishe
 `switch_models` (keys), `model_labels` and `menu` (the runtime's words, at most 8, never a
 purchase).
 
-A worker seat is never offered or run a switch: it shares the core's config dir, where the CLI's
-`/model` saves the default for every session. The card, the notice and the reply say so in one
-sentence (`hitl.recovery.SEAT_MODEL_LOCKED`). Codex rows are shown but not switchable yet.
+A worker seat's limit card is never offered or run a model switch: its model is switched from its
+own model card (Change on its Model row in its profile). The card, the notice and the
+reply point there in one sentence (`hitl.recovery.SEAT_MODEL_SWITCH`). Codex rows are shown but not switchable yet.
 
 A tap goes through the HITL reply handler (owner only, the card's own room, revision and guard)
 to `state/recovery/actions/<hitl_id>.json`. The monitor watching that card's session runs it

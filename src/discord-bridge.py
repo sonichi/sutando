@@ -228,7 +228,8 @@ from task_envelope import stamp_text  # noqa: E402
 import progress_stream  # noqa: E402  — pure helpers for the progress-streamer (poll_progress)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
 from chat_redaction import redact_chat_body  # noqa: E402
-from core_restart_intent import parse_restart_command, write_intent  # noqa: E402
+from core_restart_intent import chat_request as restart_chat_request  # noqa: E402
+from core_restart_intent import reply_recorded as restart_reply_recorded  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 REPO = resolve_workspace()
 
@@ -3154,21 +3155,17 @@ async def _handle_restart_command(message, text, access_tier, username, workspac
     that merely mentions restarting can't trigger it."""
     if not text or access_tier != "owner":
         return False
-    action = parse_restart_command(text)
-    if not action:
+    message_id = getattr(message, "id", None)
+    done = restart_chat_request(workspace, text, "discord", message_id=message_id)
+    if not done:
         return False
-    try:
-        write_intent(workspace, action, "discord")
-        ack = ("Restart requested — the app will relaunch the core in a few "
-               "seconds (authenticated, GUI session). I'll be back once it's up."
-               if action == "restart" else
-               "Stop requested — the app will stop the core in a few seconds. "
-               "It stays stopped until you say `restart core`.")
-    except Exception as exc:
-        ack = f"Couldn't write the {action} request ({type(exc).__name__}) — not queued."
+    action, ack = done
     print(f"  [core-restart] owner {action} command from @{username}", flush=True)
+    if ack is None:
+        return True
     try:
         await message.channel.send(ack)
+        restart_reply_recorded(workspace, "discord", message_id)
     except Exception as send_exc:
         print(f"  [core-restart] ack send failed: {send_exc}", flush=True)
     return True

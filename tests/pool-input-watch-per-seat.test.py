@@ -80,12 +80,10 @@ def scratch():
 
 
 def core_liveness_patterns():
-    """The launchers' own `pgrep -f` regexes, read from the scripts, with the socket filled in."""
-    out = []
-    for f in ("src/agent/claude/cli/start-cli.sh", "src/agent/codex/cli/start-cli.sh"):
-        for m in re.finditer(r'pgrep -f "(core-input-watch[^"]*)"', (REPO / f).read_text()):
-            out.append(m.group(1).replace("${TMUX_SOCKET}", re.escape(SOCK)).replace("\\\\", "\\"))
-    return out
+    """The launchers' shared liveness pattern for the core's monitor, with the socket filled in."""
+    sys.path.insert(0, str(REPO / "src"))
+    import core_monitor_reload
+    return [core_monitor_reload.liveness_pattern(re.escape(SOCK))]
 
 
 class EnsurePerSeat(unittest.TestCase):
@@ -124,7 +122,7 @@ class EnsurePerSeat(unittest.TestCase):
 
     def test_the_core_launchers_never_read_it_as_the_core_watcher(self):
         pats = core_liveness_patterns()
-        self.assertEqual(len(pats), 2, pats)
+        self.assertEqual(len(pats), 1, pats)
         cmd = rem.input_watch_command(self.ws, REPO, WID, SOCK, "worker comm")
         argv = " ".join(cmd)
         for p in pats:
@@ -144,6 +142,16 @@ class RetryInjected(unittest.TestCase):
         self.assertTrue(retry[1].endswith("skills/worker-pool/scripts/pool_manage.py"), retry)
         self.assertEqual(retry[-2:], ["retry", WID])
         self.assertEqual(retry[retry.index("--workspace") + 1], str(ws))
+
+    def test_the_seats_watcher_asks_the_pool_what_this_worker_owes(self):
+        ws = Path(tempfile.mkdtemp(prefix="pool-owes-"))
+        cmd = rem.input_watch_command(ws, REPO, WID, SOCK, "worker comm")
+        watch = shlex.split(cmd[-1].split(" & ", 1)[0])
+        [flag] = [a for a in watch if a.startswith("--owes-work-cmd=")]
+        owes = shlex.split(flag.split("=", 1)[1])
+        self.assertTrue(owes[1].endswith("skills/worker-pool/scripts/pool_manage.py"), owes)
+        self.assertEqual(owes[-2:], ["owes", WID])
+        self.assertEqual(owes[owes.index("--workspace") + 1], str(ws))
 
 
 class RetryVerb(unittest.TestCase):

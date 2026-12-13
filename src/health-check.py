@@ -75,6 +75,7 @@ from sutando_platform import (  # noqa: E402
     probe_pids,
     process_executable as _platform_process_executable,
     process_snapshot as _platform_process_snapshot,
+    screen_capture_permission,
 )
 from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
@@ -4177,20 +4178,17 @@ def fix_screen_capture() -> str:
     """Restart the screen-capture server (:7845), guarded like startup.sh.
 
     Order matters: reap any existing listener first (a dead-perm or wedged
-    server holds the port and would block the new bind), then re-verify
-    Screen Recording with a real capture — an all-black denial PNG
-    compresses to ~43KB at 5K resolution, so <5000 bytes means the
-    permission is missing or stale. Starting a server without the perm
-    would recreate the stale-:7845 state startup.sh's PERM_OK gate exists
-    to prevent: every /capture answered with a black-PNG denial.
+    server holds the port and would block the new bind), then check Screen
+    Recording with the non-prompting preflight. A real capture here would make
+    macOS show its "would like to record this computer's screen" prompt, so a
+    denied permission means no capture and no server: one started without the
+    perm answers every /capture with a black-PNG denial. An unknowable verdict
+    starts the server, which fails open the same way.
     """
     subprocess.run("/usr/sbin/lsof -ti:7845 | xargs kill 2>/dev/null", shell=True, capture_output=True)
-    probe = Path("/tmp/sutando-healthfix-permcheck.png")
-    subprocess.run(["/usr/sbin/screencapture", "-x", str(probe)], capture_output=True)
-    size = probe.stat().st_size if probe.exists() else 0
-    probe.unlink(missing_ok=True)
-    if size < 5000:
-        return ("not restarted — Screen Recording permission missing/stale; grant it in "
+    permission = screen_capture_permission()
+    if permission == "denied":
+        return ("not restarted — Screen Recording permission not granted; grant it in "
                 "System Settings → Privacy & Security, fully quit the terminal app, re-run startup.sh")
     log_path = WORKSPACE_DIR / "logs" / "screen-capture.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4199,7 +4197,8 @@ def fix_screen_capture() -> str:
                      start_new_session=True)
     time.sleep(1.5)
     after = check_port(7845, "screen-capture")
-    return "restarted on :7845" if after["status"] == "ok" else (
+    unknown = " (Screen Recording permission could not be checked)" if permission == "unknown" else ""
+    return f"restarted on :7845{unknown}" if after["status"] == "ok" else (
         f"restart attempted but port check says {after['status']} — see {log_path}")
 
 
@@ -5360,6 +5359,31 @@ def _extract_close_reason(line: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Every voice-transport line names its source, so a voice failure is never read as another API's.
+VOICE_TRANSPORT_SOURCE = "Gemini Live voice"
+VOICE_PROVIDER_BOUNDARY = (
+    "The voice-* lines are about Gemini Live voice only: a voice failure is never a reason to "
+    "change the core's or the desktop's provider, account, runtime or model settings.")
+# voice-agent.ts logs its classifier's verdict once per category until voice recovers.
+_VOICE_FAILURE_CLASSIFIED = re.compile(r'\[VoiceFailure\] ([a-z_]+): .*\(raw="(.*)"\)\s*$')
+
+
+def _voice_close_categories(lines: list) -> dict:
+    """Close reason -> the voice agent's own classifier category, read from its log lines.
+
+    The whole log, not only from the startup banner on: the startup dial runs before the
+    banner, so a refused agent's one classification line usually precedes it.
+    """
+    categories = {}
+    for line in lines:
+        if "[VoiceFailure] " not in line:
+            continue
+        m = _VOICE_FAILURE_CLASSIFIED.search(line)
+        if m:
+            categories[m.group(2).strip()] = m.group(1)
+    return categories
+
+
 def check_voice_transport(voice_check: dict) -> dict:
     """Scan voice-agent.log from the most recent startup banner forward
     for abnormal Gemini transport closes. Flags things like:
@@ -5451,6 +5475,7 @@ def check_voice_transport(voice_check: dict) -> dict:
         if most_recent_abnormal is not None:
             reason = _extract_close_reason(most_recent_abnormal) or "unknown"
             code = _extract_close_code(most_recent_abnormal) or "?"
+            category = _voice_close_categories(lines).get(reason.strip())
             # Count [Health] state=CONNECTING lines after the abnormal close.
             # The health ticker fires every ~30s; >20 consecutive CONNECTING
             # lines = stuck for >10 min and bodhi won't self-recover.
@@ -5468,8 +5493,8 @@ def check_voice_transport(voice_check: dict) -> dict:
                 # veto_detail carries; the established veto stays the fallback.
                 _armed = process_pins.veto_detail(
                     _pin_verdicts(voice_check.get("name") or "voice-agent", _lstarts)) or _veto
-                base = (f"stuck CONNECTING ~{elapsed_min}min after "
-                        f"code={code} transport close")
+                base = (f"{VOICE_TRANSPORT_SOURCE} stuck CONNECTING ~{elapsed_min}min after "
+                        f"code={code} ({category or 'unclassified'}) transport close")
                 if _armed:
                     check["detail"] = f"{base}, but {_armed}"
                     check["restart_veto"] = _armed
@@ -5483,13 +5508,22 @@ def check_voice_transport(voice_check: dict) -> dict:
                 try:
                     socket.getaddrinfo("generativelanguage.googleapis.com", 443)
                     check["status"] = "warn"
-                    check["detail"] = "transient network drop (code=1006, DNS ok now — will recover on next connect)"
+                    check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: transient network drop "
+                                       "(code=1006, DNS ok now — will recover on next connect)")
                 except OSError:
                     check["status"] = "fail"
-                    check["detail"] = "network drop code=1006 and DNS still failing"
+                    check["detail"] = f"{VOICE_TRANSPORT_SOURCE}: network drop code=1006 and DNS still failing"
+            elif category == "location_unsupported":
+                check["status"] = "fail"
+                check["detail"] = (
+                    f"{VOICE_TRANSPORT_SOURCE}: Google refused this network's region "
+                    f"(code={code}, location_unsupported). Not a core or desktop API error; "
+                    "nothing to fix locally, and a restart does not help. Once the route reaches "
+                    "a supported region, voice can recover on the next connection attempt.")
             else:
                 check["status"] = "fail"
-                check["detail"] = f"unrecovered transport close: code={code} reason={reason[:80]}"
+                check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: unrecovered transport close "
+                                   f"code={code} ({category or 'unclassified'}) reason={reason[:80]}")
         elif abnormal_recovered:
             check["detail"] = "transport recovered after earlier error"
     except OSError as e:
@@ -8888,6 +8922,45 @@ def check_pool_advertisement() -> dict:
             "detail": f"advertisement matches roster v{rv} ({rooms} binding(s))"}
 
 
+_NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a running seat takes only when "
+                "reseated, so a seat started before a change still has its old value")
+
+
+def check_pool_worker_identity() -> dict:
+    """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
+    its room tools, progress notes, owner questions and proactive notes are refused, and only its task
+    results say so. Lists each with its reason and the fix."""
+    name = "pool-worker-identity"
+    roster_p = WORKSPACE_DIR / "state" / "roster.json"
+    if not roster_p.exists():
+        return {"name": name, "status": "ok", "detail": "no pool roster"}
+    import connections  # noqa: PLC0415
+    try:
+        rows = json.loads(roster_p.read_text(encoding="utf-8")).get("workers") or {}
+        opted_in = connections.pool_act_as_core_configured()
+        gaps = {w: connections.worker_identity_gap(w, WORKSPACE_DIR, opted_in) for w, row in rows.items()
+                if isinstance(row, dict) and row.get("state") != "retired"}
+    except connections.AmbiguousSetting as e:
+        return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
+    except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
+        return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
+    total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
+    if not gaps:
+        return {"name": name, "status": "ok",
+                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
+                          f"next launch; {_NEXT_LAUNCH}"}
+    listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
+    fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
+    if "no_identity" in gaps.values() and not opted_in:
+        fix += ("; or, for no_identity only, set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and reseat "
+                "(pool_manage.py reseat <worker>)")
+    elif opted_in:
+        fix += "; WORKER_POOL_ACT_AS_CORE is on but never covers a disabled or parked identity or an unreadable record"
+    return {"name": name, "status": "warn",
+            "detail": f"{len(gaps)} pool worker(s) will act as no one in rooms and proactive notes from their next "
+                      f"launch: {listed}; {_NEXT_LAUNCH}; repair: {fix}"}
+
+
 def check_task_queue(threshold_count: int = 3, threshold_age_sec: int = 300,
                      stuck_age_sec: int = 900) -> dict:
     """Detect a task-queue pileup, independent of which watcher or loop is dying.
@@ -11037,8 +11110,8 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason "
-        "— a model pin in ~/.codex/config.toml the installed CLI rejects is one."
+        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason, "
+        "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:
         detail += f" ({unreadable} result file(s) unreadable.)"
@@ -14160,6 +14233,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_task_queue(threshold_count=queue_count, threshold_age_sec=queue_age_sec))
     checks.append(check_pool_advertisement())
     checks.append(check_pool_suspended())
+    checks.append(check_pool_worker_identity())
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
@@ -14367,6 +14441,8 @@ def emit_task_for_failures(checks: list[dict], state_file: Optional[Path] = None
     # body cannot shadow source/access_tier/priority.
     ts_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     bullet_str = "\n".join(f"- {c['name']}: {c['status']} ({c['detail']})" for c in failures)
+    if any(c["name"].startswith("voice-") for c in failures):
+        bullet_str += "\n" + VOICE_PROVIDER_BOUNDARY
     from local_task_protocol import write_task_file
     task_path = write_task_file(
         tasks_dir, f"task-health-{now_ms}",
