@@ -466,6 +466,34 @@ uploads = drain_attachment("task-filter-off-opt-in", opt_in=True)
 check(len(uploads) == 1 and uploads[0][0] == "/v1/rooms/%21filteroff%3Aexample.org/media",
       "the room's attachment opt-in uploads the file to that room")
 
+
+def room_opt_in_with(make_access):
+    """The bridge's opt-in read after `make_access(path)` sets up the channel's access.json."""
+    channel = pathlib.Path(tempfile.mkdtemp())
+    make_access(channel / "access.json")
+    saved_env = os.environ.get("AG2_DEVICE_ENV")
+    os.environ["AG2_DEVICE_ENV"] = str(channel / ".env")
+    try:
+        return m._room_allows_collaborator_attachments("!filteroff:example.org")
+    finally:
+        if saved_env is None:
+            os.environ.pop("AG2_DEVICE_ENV", None)
+        else:
+            os.environ["AG2_DEVICE_ENV"] = saved_env
+
+
+opted_in = json.dumps({"groups": {"!filteroff:example.org": {"collaboratorAttachments": True}}})
+check(room_opt_in_with(lambda p: p.write_text(opted_in)) is True,
+      "a readable opt-in reads as on (control for the cases below)")
+check(room_opt_in_with(lambda p: None) is False,
+      "a missing access.json reads as no attachment opt-in")
+check(room_opt_in_with(lambda p: p.mkdir()) is False,
+      "an unreadable access.json (a directory) reads as no attachment opt-in")
+check(room_opt_in_with(lambda p: p.write_text("{not json")) is False,
+      "a malformed access.json reads as no attachment opt-in")
+check(room_opt_in_with(lambda p: p.write_bytes(b"\xff\xfe{")) is False,
+      "an access.json that is not UTF-8 reads as no attachment opt-in")
+
 # The PROVENANCED path is this process's own record, which a collaborator cannot
 # forge, so it still closes silently. Same bytes, opposite verdict.
 posted2, inflight2 = drain_once(["task-real"], provenance=["task-real"])
