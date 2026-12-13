@@ -2080,6 +2080,11 @@ _ALERT_DONE = ("● room-destination change that's already shipped.\n"
                + _STALE_BANNER + _SEAT_FOOTER)
 _REFUSED_LIMIT_TURN = ("❯ check the inbox\n  ⎿  You've hit your session limit · resets 2am\n"
                        "✻ Worked for 0s\n" + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER)
+# A worker seat stopped at its limit with a delivered task refused under the CLI's live banner.
+_REFUSED_UNDER_BANNER = ("❯ TASK_FILE: task-1.txt\n  ⎿  You've hit your 5-hour limit\n"
+                         "✻ Worked for 0s\n" + _RULE + "❯ \n" + _RULE
+                         + "  ⚠ Usage limit reached · limit resets 8:50pm\n"
+                           "  Continuing automatically at 8:50pm · Esc to cancel\n" + _SEAT_FOOTER)
 _LIMIT_MENU = ("  ⎿  You've hit your weekly limit · resets Sep 27 at 2am\n"
                "  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n"
                "    2. Switch to extra usage\n  Enter to confirm · Esc to cancel\n")
@@ -2088,8 +2093,8 @@ _PERMISSION = ("● I need to run a command.\n  Bash command\n    rm -rf build\n
 
 
 class TestStaleBannerOnASeatDoesNotPage(unittest.TestCase):
-    """A seat watcher pages a gate only on a prompt on screen; a limit banner holding a
-    worker's queued work is the pool supervisor's to page, since only it reads that queue."""
+    """A seat watcher that owes no work pages a gate only on a prompt on screen; whether a
+    worker owes work is its pool's answer, read through the pool's `--owes-work-cmd`."""
 
     def _seat(self, panes, owes=False):
         baseline, out = None, []
@@ -2140,7 +2145,7 @@ class TestStaleBannerOnASeatDoesNotPage(unittest.TestCase):
             with self.subTest(spinner=name):
                 self.assertNotIn("blocked-human", self._seat([pane] * 3, owes=True))
 
-    def test_owes_work_is_the_cores_queue_and_never_a_worker_seats(self):
+    def test_owes_work_is_the_cores_queue_and_a_seat_without_its_pools_check_owes_none(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             ws = _Path(td)
@@ -2150,6 +2155,113 @@ class TestStaleBannerOnASeatDoesNotPage(unittest.TestCase):
             (ws / "tasks" / "task-1.txt").write_text("task: x\n")
             self.assertIs(_mod.owes_work("", ws), True)
             self.assertIs(_mod.owes_work("worker-seat", ws), False)
+            # The core's own queue never answers for a seat, even with the pool's check given.
+            self.assertIs(_mod.owes_work("worker-seat", ws, _owes_cmd("false")), False)
+
+
+def _owes_cmd(out, code=0):
+    """A stand-in for the pool's injected check: prints `out`, exits `code`."""
+    return [sys.executable, "-c", f"import sys; print({out!r}); sys.exit({code})"]
+
+
+class TestMonitorLoopRecapturesAfterTheOwesQuery(unittest.TestCase):
+    """The seat monitor's own loop: a pool query that ran this tick (a cache miss) may have taken
+    seconds, so the frame captured before it is never classified or acted on; the next capture is."""
+
+    def _run(self, frames, answer=True, on_query=None):
+        import tempfile
+        from unittest.mock import patch
+        frames = list(frames)
+        captured, seen, replied = [], [], []
+        out = os.path.join(tempfile.mkdtemp(), "core-supervisor.worker-1.json")
+
+        class _RH:
+            TMUX_SOCKET = SESSION = None
+
+            def derive(self):
+                return {"health": "idle", "signals": {"process": True}}
+
+        def capture(sock, sess):
+            pane = frames.pop(0) if len(frames) > 1 else frames[0]
+            captured.append(pane)
+            return pane
+
+        def query(cmd):
+            if on_query:
+                on_query(frames)
+            return answer
+
+        def switch(memo, ws, sock, sess, runtime, seat, state, kind, prompt, now, enabled=True):
+            seen.append((state, kind))
+            return None, memo
+        argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", "sutando-worker-1",
+                "--out", out, "--once", "--stable", "1", "--no-chat-escalation", "--seat", "worker 1",
+                "--quota-card-script", "", "--owes-work-cmd", "pool-owes worker-1"]
+        with patch.object(_mod, "capture_styled", capture), \
+                patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
+                patch.object(_mod, "gateway_alive", lambda *a: True), \
+                patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
+                patch.object(_mod, "session_runtime", lambda *a: "claude"), \
+                patch.object(_mod, "run_owes_cmd", query), \
+                patch.object(_mod, "auto_switch_step", switch), \
+                patch.object(_mod, "limit_reply_step", lambda ws, cur, *a, **k: replied.append(cur[:2])), \
+                patch.object(_mod, "send_keys", lambda *a: self.fail("no key may be sent")), \
+                patch.object(sys, "argv", argv):
+            main()
+        with open(out) as f:
+            return captured, seen, replied, json.load(f)
+
+    def test_a_banner_that_resolves_while_the_query_runs_is_never_acted_on(self):
+        idle = _REFUSED_UNDER_BANNER.split(_RULE, 1)[0] + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER
+
+        def resolves(frames):
+            frames[:] = [idle]
+        captured, seen, replied, payload = self._run([_REFUSED_UNDER_BANNER], on_query=resolves)
+        self.assertEqual(captured, [_REFUSED_UNDER_BANNER, idle])
+        self.assertEqual(seen, [("idle-ready", None)])
+        self.assertEqual(replied, [("idle-ready", None)])
+        self.assertEqual(payload["state"], "idle-ready")
+
+    def test_control_a_banner_still_standing_is_acted_on_from_the_fresh_frame(self):
+        captured, seen, replied, payload = self._run([_REFUSED_UNDER_BANNER])
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(seen, [("blocked-human", "usage-limit")])
+        self.assertEqual((payload["state"], payload["kind"]), ("blocked-human", "usage-limit"))
+
+
+class TestWorkerSeatOwesWorkThroughItsPool(unittest.TestCase):
+    """A worker seat refused a task under a limit owes it: the banner holds as a usage limit,
+    so auto-switch and the limit hold run. Nothing owed still reads idle; unknown holds."""
+
+    def _state(self, cmd, pane=_REFUSED_UNDER_BANNER):
+        owes = _mod.owes_work("worker-seat", _Path("/nonexistent-ws"), cmd)
+        stale, _ = _mod.limit_step(pane, None, "/nonexistent-ws", owes_work=owes)
+        st = compose_state(pane, "idle", True, limit_stale=stale, styled_pane=pane)
+        return owes, stale, (st[0], st[3])
+
+    def test_a_seat_refused_a_task_is_held_at_the_usage_limit(self):
+        self.assertEqual(self._state(_owes_cmd("true")), (True, False, ("blocked-human", "usage-limit")))
+
+    def test_a_seat_that_owes_nothing_still_outruns_the_banner(self):
+        self.assertEqual(self._state(_owes_cmd("false")), (False, True, ("idle-ready", None)))
+
+    def test_an_unreadable_answer_holds_like_owed(self):
+        for name, cmd in (("unknown", _owes_cmd("unknown")), ("failed run", _owes_cmd("true", 1)),
+                          ("garbage", _owes_cmd("maybe")), ("missing", ["/nonexistent/owes-cmd"])):
+            with self.subTest(answer=name):
+                self.assertEqual(self._state(cmd), (None, False, ("blocked-human", "usage-limit")))
+
+    def test_the_answer_is_reused_within_its_ttl_and_asked_again_after(self):
+        from unittest.mock import patch
+        calls = []
+        with patch.object(_mod, "run_owes_cmd", lambda c: calls.append(c) or True):
+            memo = {}
+            self.assertIs(_mod.owes_work("s", None, ["x"], memo, now=100.0), True)
+            self.assertEqual(memo["asked"], 1)
+            self.assertIs(_mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S - 1), True)
+            self.assertEqual(len(calls), 1)
+            _mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S)
+            self.assertEqual(len(calls), 2)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 directory")
     def test_an_unreadable_queue_keeps_the_limit_block_and_an_empty_one_strips_it(self):
