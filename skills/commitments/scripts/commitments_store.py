@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The owner's deferred commitments: one local cache, the only writer of it, and its room mirror.
 
-A row keeps its source's audience. Its full content (quote, link, action, trigger) is filed only
-when it came from the commitments room itself; a row from anywhere else (the owner's DM, another
+A row keeps its source's audience, read only from the `--from` task file's own headers (never a
+caller's word). Its full content (quote, link, action, trigger) is filed only when that task came
+from the commitments room itself; a row from anywhere else (the owner's DM, another
 room) is filed as its id, holder, trigger kind, status, deadline and the `--summary` the agent
 wrote to be shared, and stays local-only without one.
 
@@ -169,7 +170,7 @@ def task_room(workspace: Path, task_id: str) -> Optional[str]:
 
 
 def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
-        link=None, deadline=None, summary=None, source_room=None) -> dict:
+        link=None, deadline=None, summary=None) -> dict:
     from commitments_triggers import parse  # noqa: PLC0415
     spec = parse(trigger)
     if deadline:
@@ -180,7 +181,7 @@ def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
            "status": "open", "deadline": deadline or None, "created_at": now_iso(), "fired_at": None,
            "done_at": None, "from_task": _clean(from_task, "from"), "rev": 1, "synced_rev": 0,
            "summary": _clean(summary, "summary", False)}
-    room = (source_room or "").strip() or task_room(workspace, rec["from_task"])
+    room = task_room(workspace, rec["from_task"])
     rec["source_audience"] = f"room:{room}" if room else "private"
 
     def _add(records):

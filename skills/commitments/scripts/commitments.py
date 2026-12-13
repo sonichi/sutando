@@ -3,7 +3,7 @@
 
     commitments.py add --asked-by <id> --quote "<his exact words>" --holder <agent id> \
         --trigger <spec> --do "<action>" --from <task id> [--link <permalink>] [--deadline <ISO>] \
-        [--summary "<shareable one-liner>"] [--source-room <room id>]
+        [--summary "<shareable one-liner>"]
     commitments.py list [--holder <agent id>] [--all]
     commitments.py due
     commitments.py done <id>
@@ -101,13 +101,14 @@ def _set(ws: Path, cid: str, when: Callable[[dict], bool], **changes) -> bool:
     return store.mutate(ws, _apply)
 
 
-def _claim(ws: Path, cid: str, done: str, now: float) -> Optional[str]:
-    """A claim token when this pass may send `done`'s message; "stale" when an old claim was closed."""
+def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bool]) -> Optional[str]:
+    """A claim token when this pass may send `done`'s message and the row, as it stands under the
+    lock, still `still` holds for; "stale" when an old claim was closed."""
     key, token = done + "_claim", secrets.token_hex(8)
 
     def _apply(records):
         for r in records:
-            if r.get("id") != cid or r.get(done):
+            if r.get("id") != cid or r.get(done) or not still(r):
                 continue
             held = r.get(key)
             if held and now - float(held.get("at") or 0) < LEASE_SEC:
@@ -135,8 +136,8 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str) -> None:
 
 
 def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: Hooks, out: dict, ok: str,
-               what: str) -> None:
-    token = _claim(ws, rec["id"], done, hooks.wall())
+               what: str, still: Callable[[dict], bool]) -> None:
+    token = _claim(ws, rec["id"], done, hooks.wall(), still)
     if token is None:
         return
     if token == "stale":
@@ -174,10 +175,10 @@ def due(ws: Path, hooks: Hooks) -> dict:
             room = None
     for rec in pending:
         _send_once(ws, rec, "notified_at", lambda rec=rec: hooks.notify_holder(rec, room), hooks, out,
-                   "notified", f"message to holder {rec['holder']}")
+                   "notified", f"message to holder {rec['holder']}", lambda r: r.get("status") == "due")
     for rec in overdue:
         _send_once(ws, rec, "surfaced_at", lambda rec=rec: hooks.surface_owner(rec, room), hooks, out,
-                   "surfaced", "overdue notice to the owner")
+                   "surfaced", "overdue notice to the owner", lambda r: store.overdue(r, now))
     if client is not None:
         out["filed"], errs = store.sync(ws, client, hooks.host(), room)
         out["errors"] += errs
@@ -209,7 +210,6 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
     p.add_argument("--link")
     p.add_argument("--deadline")
     p.add_argument("--summary", help="what the commitments room may read when the ask was made elsewhere")
-    p.add_argument("--source-room", help="the room the ask was made in; default: the --from task's room")
     p = sub.add_parser("list")
     p.add_argument("--holder")
     p.add_argument("--all", action="store_true")
@@ -229,7 +229,7 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
         if a.cmd == "add":
             rec = store.add(ws, asked_by=a.asked_by, quote=a.quote, holder=a.holder, trigger=a.trigger,
                             action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
-                            summary=a.summary, source_room=a.source_room)
+                            summary=a.summary)
             print(rec["id"])
             _try_sync(ws, hooks)
         elif a.cmd == "list":

@@ -13,7 +13,7 @@ is a commitment. Record it in the same turn, from the task that carried it:
 python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
   --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
   --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
-  [--summary "<one line the agents room may read>"] [--source-room <room id>]
+  [--summary "<one line the agents room may read>"]
 ```
 
 It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to interpret:
@@ -26,10 +26,10 @@ It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to 
 | `reply:<room>/<@person>` | that person posted in the room after the row was made |
 | `reply:<room>/<$event>` | a message replying in or threaded on that event came after it |
 | `check:file_exists <workspace-relative path>` | that file exists under the workspace |
-| `check:url_status <https url> <code>` | a HEAD request answers that status |
 
-`check:` takes only these registered read-only predicates, with validated arguments; anything else
-is refused at `add`. No trigger runs a shell command.
+`check:` takes only this registered read-only predicate, with a validated argument; anything else is
+refused at `add`. No trigger runs a shell command. Network checks (a URL's status) wait for a
+destination policy, so none is registered.
 
 ## Every loop pass
 
@@ -62,7 +62,8 @@ pending-questions store uses, through its room client. While that room is unreac
 held in the cache and `due` files it later. Rows are evaluated by the host that recorded them.
 
 A row keeps its source's audience. The room gets the quote, link, action and trigger only when the
-ask was made in that room (`--source-room`, else the `--from` task's room). From anywhere else, such
+ask was made in that room, read only from the `--from` task file's own headers (`source_room_id`,
+else `channel_id`); no flag can set it, and an unresolvable origin is private. From anywhere else, such
 as the owner's DM, the room row carries only the id, holder, trigger kind, status, deadline and the
 `--summary` you wrote to be shared; without `--summary` it stays local. Holder and owner messages
 for such a row use the summary too.

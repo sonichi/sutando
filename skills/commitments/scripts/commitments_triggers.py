@@ -9,7 +9,7 @@
     reply:<room>/<$event>             a message replying in, or threaded on, that event came after it
     check:<predicate> <args>          a registered read-only predicate holds (no shell, ever):
         check:file_exists <workspace-relative path>
-        check:url_status <https url> <code>     a HEAD request answers that status
+                                      (network checks wait for a destination policy)
 
 `Env` carries the gh runner, the clock, the room reader, the workspace and the HTTP probe, so
 each is injected in tests.
@@ -20,8 +20,6 @@ import json
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,7 +29,6 @@ REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-r
 _PR = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+):(merged|deployed)(?::(.+))?$")
 _REPLY = re.compile(r"^([!#][^/\s]+)/([@$]\S+)$")
 CHECK_TIMEOUT = 60
-_STATUS = re.compile(r"^[1-5]\d\d$")
 
 
 @dataclass(frozen=True)
@@ -64,12 +61,9 @@ def parse(text: str) -> Spec:
         args = rest.split()
         if args[:1] == ["file_exists"] and len(args) == 2 and _relative(args[1]):
             return Spec("check", text, tuple(args))
-        if (args[:1] == ["url_status"] and len(args) == 3 and args[1].startswith("https://")
-                and _STATUS.match(args[2])):
-            return Spec("check", text, tuple(args))
     raise ValueError(f"not a trigger: {text!r}; use pr:OWNER/REPO#N:merged|deployed[:WORKFLOW], "
                      "time:<ISO with offset>, reply:<room>/<@person|$event>, "
-                     "check:file_exists <workspace-relative path> or check:url_status <https url> <code>")
+                     "or check:file_exists <workspace-relative path>")
 
 
 def _relative(path: str) -> bool:
@@ -94,15 +88,6 @@ def _read_room(room: str) -> List[dict]:
     return data.get("messages") or []
 
 
-def _http_status(url: str) -> int:
-    req = urllib.request.Request(url, method="HEAD")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 — https only, by parse()
-            return resp.status
-    except urllib.error.HTTPError as exc:
-        return exc.code
-
-
 def _workspace() -> Path:
     from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
     return resolve_workspace(migrate=False)
@@ -114,7 +99,6 @@ class Env:
     now: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
     read_room: Callable[[str], List[dict]] = _read_room
     workspace: Callable[[], Path] = _workspace
-    http_status: Callable[[str], int] = _http_status
 
 
 def _ts(value) -> Optional[datetime]:
@@ -141,11 +125,9 @@ def fired(spec: Spec, created_at: str, env: Env) -> bool:
     if spec.kind == "time":
         return env.now() >= spec.parts[0]
     if spec.kind == "check":
-        if spec.parts[0] == "file_exists":
-            root = Path(env.workspace()).resolve()
-            target = (root / spec.parts[1]).resolve()
-            return target.is_relative_to(root) and target.exists()
-        return env.http_status(spec.parts[1]) == int(spec.parts[2])
+        root = Path(env.workspace()).resolve()
+        target = (root / spec.parts[1]).resolve()
+        return target.is_relative_to(root) and target.exists()
     if spec.kind == "reply":
         room, who = spec.parts
         since = _ts(created_at)

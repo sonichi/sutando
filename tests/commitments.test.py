@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -95,8 +95,9 @@ class _Ws(unittest.TestCase):
         return rc, out.getvalue()
 
     def add(self, trigger="pr:acme/widget#42:deployed", *extra, h=None, shared=True):
-        where = ["--source-room", "!agents:hs"] if shared else []
-        rc, out = self.cli("add", *ADD, "--trigger", trigger, *where, *extra, h=h)
+        if shared:
+            (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !agents:hs\ntask: hi\n")
+        rc, out = self.cli("add", *ADD, "--trigger", trigger, *extra, h=h)
         self.assertEqual(rc, 0)
         return out.strip()
 
@@ -129,7 +130,8 @@ class RoundTrip(_Ws):
     def test_bad_input_writes_nothing(self):
         for trig in ("when it ships", "pr:acme/widget#42:live", "time:tomorrow", "time:2026-12-24T09:00",
                      "reply:general/someone", "check:", "check:true", "check:file_exists /etc/hosts",
-                     "check:file_exists ../x", "check:url_status http://x 200", "check:rm -rf /"):
+                     "check:file_exists ../x", "check:url_status https://example.test 200",
+                     "check:rm -rf /"):
             self.assertEqual(self.cli("add", *ADD, "--trigger", trig)[0], 2, trig)
         self.assertEqual(self.cli("done", "cm-00000000")[0], 2)
         self.assertEqual(store.read(self.ws), [])
@@ -222,11 +224,6 @@ class Triggers(unittest.TestCase):
             (ws / "out").mkdir()
             (ws / "out" / "report.md").write_text("x")
             self.assertTrue(self.fired("check:file_exists out/report.md", workspace=lambda: ws))
-        seen = []
-        probe = lambda url: seen.append(url) or 200  # noqa: E731
-        self.assertTrue(self.fired("check:url_status https://example.test/health 200", http_status=probe))
-        self.assertFalse(self.fired("check:url_status https://example.test/health 404", http_status=probe))
-        self.assertEqual(seen, ["https://example.test/health"] * 2)
 
 
 class Due(_Ws):
@@ -298,6 +295,29 @@ class Due(_Ws):
         commitments.due(self.ws, hooks(env=self.env(), notified=sends, wall=lambda: 1e9))
         self.assertEqual(sends, [a])
 
+    def test_a_row_closed_between_the_scan_and_the_claim_is_not_sent(self):
+        a, b = self.add(FIRE), self.add(FIRE)
+        late1 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
+        late2 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
+        self.fire_flag()
+        notified, surfaced = [], []
+
+        def notify(rec, room):
+            notified.append(rec["id"])
+            store.close(self.ws, b, "done")
+            return "sent"
+
+        def surface(rec, room):
+            surfaced.append(rec["id"])
+            store.close(self.ws, late2, "dropped", "called off")
+            return "sent"
+        h = hooks(env=self.env())
+        h.notify_holder, h.surface_owner = notify, surface
+        commitments.due(self.ws, h)
+        self.assertEqual((notified, surfaced), ([a], [late1]))
+        self.assertFalse(self.rec(b).get("notified_at"))
+        self.assertFalse(self.rec(late2).get("surfaced_at"))
+
     def test_overdue_is_surfaced_to_the_owner_once(self):
         late = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         self.add(HOLD, "--deadline", (T0 + timedelta(hours=1)).isoformat())
@@ -355,6 +375,18 @@ class Privacy(_Ws):
         a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room))
         row = room.rows[store.row_id(a)]
         self.assertEqual((row["quote"], row["link"]), (ADD[3], "https://chat.example/m/1"))
+
+    def test_a_supplied_origin_cannot_widen_the_audience(self):
+        room = FakeRoom()
+        (self.ws / "tasks" / "task-chat-1.txt").write_text("id: task-chat-1\nchannel_id: !dm:hs\ntask: hi\n")
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.cli("add", *ADD, "--trigger", FIRE, "--source-room", "!agents:hs", h=hooks(room=room))
+        with self.assertRaises(TypeError):
+            store.add(self.ws, asked_by="o", quote="q", holder="h", trigger=FIRE, action="x",
+                      from_task="task-chat-1", source_room="!agents:hs")
+        a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room), shared=False)
+        self.assertEqual(self.rec(a)["source_audience"], "room:!dm:hs")
+        self.assertEqual(room.rows, {})
 
 
 class Gate(_Ws):
