@@ -871,6 +871,55 @@ class TestMovingTurnIsNotHung(unittest.TestCase):
         return states
 
 
+# The CLI's refusal when its 5-hour window runs out, as a refused turn printed it.
+_HOUR_LIMIT_LINE = "You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)"
+
+
+class TestHourWindowLimitWording(unittest.TestCase):
+    """The CLI names its 5-hour window by its length; any "N-hour limit" is a limit like
+    "session limit", so a turn it refuses is turn-rejected and its menu is session-limit."""
+
+    def _turn(self, line=_HOUR_LIMIT_LINE, done="✻ Worked for 0s\n", below=""):
+        return f"❯ TASK_FILE: task-1.txt\n  ⎿  {line}\n{done}" + _IDLE_FOOTER.replace(
+            "  ⏵⏵", below + "  ⏵⏵", 1)
+
+    def test_a_refused_turn_without_a_banner_is_turn_rejected(self):
+        for line in (_HOUR_LIMIT_LINE, "You've hit your 24-hour limit · resets Dec 14 at 9am",
+                     "You've hit your 5-hour limit"):
+            for done in ("✻ Worked for 0s\n", "✻ Cooked for 1s · done 7:12 PM\n"):
+                with self.subTest(line=line, done=done):
+                    st, _d, prompt, kind = compose_state(self._turn(line, done), "idle", True)
+                    self.assertEqual((st, kind, prompt), ("blocked-human", "turn-rejected", line))
+                    self.assertTrue(_mod.is_usage_limit(kind, prompt))
+
+    def test_a_one_row_banner_under_the_refused_turn_keeps_the_turn_rejected_reading(self):
+        # The refusal is the evidence: a lone "Usage limit reached" row carries no wait to read.
+        pane = self._turn(below="  ⚠ Usage limit reached · limit resets 8:50pm\n")
+        self.assertEqual(compose_state(pane, "idle", True)[3], "turn-rejected")
+
+    def test_the_two_row_banner_is_the_usage_limit_wait(self):
+        pane = self._turn(below="  ⚠ Usage limit reached · limit resets 8:50pm\n"
+                                "  Continuing automatically at 8:50pm · Esc to cancel\n")
+        st, *_rest, kind = compose_state(pane, "idle", True, styled_pane=pane)
+        self.assertEqual((st, kind), ("blocked-human", "usage-limit"))
+
+    def test_the_limit_menu_naming_the_hour_window_reads_as_the_session_window_does(self):
+        def menu(line):
+            return (f"  ⎿  {line}\n  What do you want to do?\n"
+                    "  ❯ 1. Stop and wait for limit to reset\n    2. Switch to extra usage\n"
+                    "  Enter to confirm · Esc to cancel\n")
+        hour = compose_state(menu(_HOUR_LIMIT_LINE), "idle", True)
+        session = compose_state(menu(_HOUR_LIMIT_LINE.replace("5-hour", "session")), "idle", True)
+        self.assertEqual((hour[0], hour[3]), (session[0], session[3]))
+        self.assertTrue(_mod.is_usage_limit(hour[3], hour[2]))
+
+    def test_hours_in_other_text_are_not_a_limit(self):
+        for line in ("Booked a 5-hour slot; the limit is fine.", "Ran the 5-hour test suite."):
+            with self.subTest(line=line):
+                st, *_rest, kind = compose_state(self._turn(line), "idle", True)
+                self.assertEqual((st, kind), ("idle-ready", None))
+
+
 class TestRefusedTurn(unittest.TestCase):
     """#4015: a turn the CLI refuses is a FINISHED turn at the idle footer — no gate, no
     affordance — so classify() cannot see it and every base health reads idle-ready.
