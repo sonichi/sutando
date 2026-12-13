@@ -143,6 +143,16 @@ class RetryInjected(unittest.TestCase):
         self.assertEqual(retry[-2:], ["retry", WID])
         self.assertEqual(retry[retry.index("--workspace") + 1], str(ws))
 
+    def test_the_seats_watcher_asks_the_pool_what_this_worker_owes(self):
+        ws = Path(tempfile.mkdtemp(prefix="pool-owes-"))
+        cmd = rem.input_watch_command(ws, REPO, WID, SOCK, "worker comm")
+        watch = shlex.split(cmd[-1].split(" & ", 1)[0])
+        [flag] = [a for a in watch if a.startswith("--owes-work-cmd=")]
+        owes = shlex.split(flag.split("=", 1)[1])
+        self.assertTrue(owes[1].endswith("skills/worker-pool/scripts/pool_manage.py"), owes)
+        self.assertEqual(owes[-2:], ["owes", WID])
+        self.assertEqual(owes[owes.index("--workspace") + 1], str(ws))
+
 
 class RetryVerb(unittest.TestCase):
     """pool_manage retry: the owner's "retry now" restarts a live limited seat; a stopped one is left."""
