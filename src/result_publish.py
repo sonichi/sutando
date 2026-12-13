@@ -24,11 +24,13 @@ with a destination header, or a proactive result routed to the owner's channel);
 published straight into the month's `results/archive/`: the same missing bridge is
 the one that would otherwise retire it, so a live copy stays in `results/` forever.
 
-An installed skill may declare a `result_gate` (skills/MANIFEST.md): the CLI runs each gate's
-`check(path, text)` on the body before publishing, and publishes the text it returns. A gate's
-refusal publishes nothing (exit 4). A gate that is declared but cannot run (its script missing or
-outside its skill, a load failure, or it raises) holds the body too (exit 5); with none declared, or
-in a copy without the engine's skill scan, nothing changes. `--result-gate <path>` overrides the scan.
+An installed skill may declare a `result_gate` (skills/MANIFEST.md): for a task's result
+(`task-*.txt`) the CLI runs each gate's `check(path, text)` on the body before publishing, and
+publishes the text it returns. A gate's refusal publishes nothing (exit 4). A gate that is declared
+but cannot run (its script missing or outside its skill, a load failure, or it raises) holds the
+body too (exit 5). Any other result (a proactive alert included) never loads a gate; with none
+declared, or in a copy without the engine's skill scan, nothing changes. `--result-gate <path>`
+adds a gate to the declared ones; it never replaces them.
 
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
@@ -45,7 +47,7 @@ from pathlib import Path
 
 __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED", "RESULT_GATE",
            "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "ResultGateUnavailable",
-           "result_gates", "apply_result_gates", "stage_text",
+           "result_gates", "apply_result_gates", "is_task_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
            "result_labels_for", "main"]
 
@@ -292,13 +294,22 @@ class ResultGateUnavailable(RuntimeError):
     """A declared result gate cannot run; the body waits until it can."""
 
 
-def result_gates(override=None) -> list:
-    """The declared result-gate scripts; [] when none is declared or this copy has no skill scan.
-    A declaration whose script is missing or outside its skill raises ResultGateUnavailable."""
-    if override:
-        if not Path(override).is_file():
-            raise ResultGateUnavailable(f"--result-gate {override} is not a file")
-        return [Path(override)]
+def is_task_result(path) -> bool:
+    """True for a task's result file, the only kind a result gate sees."""
+    name = Path(path).name
+    return name.startswith("task-") and name.endswith(".txt")
+
+
+def result_gates(extra=None) -> list:
+    """The declared result-gate scripts, then `extra` when given; [] when none is declared and this
+    copy has no skill scan. A declaration whose script is missing or outside its skill, or an `extra`
+    that is not a file, raises ResultGateUnavailable."""
+    if extra and not Path(extra).is_file():
+        raise ResultGateUnavailable(f"--result-gate {extra} is not a file")
+    return _declared_gates() + ([Path(extra)] if extra else [])
+
+
+def _declared_gates() -> list:
     try:
         try:
             from . import skill_roots
@@ -425,7 +436,8 @@ def _main(argv: list[str]) -> int:
     path = str(stamped)
     text = sys.stdin.read()
     try:
-        refusal, text = apply_result_gates(path, text, result_gates(gate))
+        gates = result_gates(gate) if is_task_result(path) else []
+        refusal, text = apply_result_gates(path, text, gates)
     except ResultGateUnavailable as exc:
         print(f"result_publish: held, a result gate cannot run: {exc}; nothing was published; "
               "retry once the gate is fixed", file=sys.stderr)

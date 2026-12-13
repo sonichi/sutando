@@ -285,8 +285,8 @@ its author, not to the owner.
 `"result_gate": "scripts/<gate>.py"` declares a script whose `check(path, text)` returns
 `(refusal, text)`: why the result body must not be published yet (or `""`), and the body to publish.
 `src/result_publish.py`'s CLI resolves every declaration across both installed roots
-(`src/skill_roots.py`; `--result-gate <path>` overrides the scan) and runs them in turn before
-publishing. A refusal publishes nothing and exits 4. A declared gate that cannot run (its script
+(`src/skill_roots.py`; `--result-gate <path>` adds one, never replaces them) and runs them in turn
+before publishing a task's result (`task-*.txt`); no other result loads a gate. A refusal publishes nothing and exits 4. A declared gate that cannot run (its script
 missing or outside the skill, a load failure, or it raises) holds the body: nothing is published,
 exit 5. With none declared the CLI publishes as it always has. `skills/commitments` declares one: an
 answer to an owner's message records whether it made a commitment.

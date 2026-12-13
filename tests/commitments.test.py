@@ -12,8 +12,11 @@ Run: python3 tests/commitments.test.py
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -22,6 +25,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
 
@@ -443,13 +447,218 @@ class PublishThroughTheGate(_Ws):
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         self.assertEqual((self.ws / "results" / "proactive-9.txt").read_text(), "FYI: CI is green.\n")
 
-    def test_a_gate_that_cannot_run_holds_the_body(self):
+    def test_a_gate_that_cannot_run_holds_a_task_result(self):
         broken = self.ws / "broken_gate.py"
         broken.write_text("def check(path, text):\n    raise RuntimeError('boom')\n")
-        path = self.ws / "results" / "proactive-8.txt"
-        proc = self.publish(path, "x\n", "--result-gate", str(broken))
+        path = self.task("task-11")
+        proc = self.publish(path, "x\ncommitment: none\n", "--result-gate", str(broken))
         self.assertEqual(proc.returncode, result_publish.EXIT_RESULT_GATE_UNAVAILABLE, proc.stderr)
         self.assertFalse(path.exists())
+
+    def test_a_proactive_result_publishes_with_the_gate_script_removed(self):
+        half = self.ws / "skills" / "half"
+        half.mkdir(parents=True)
+        (half / "manifest.json").write_text(json.dumps({"name": "half", "result_gate": "scripts/gone.py"}))
+        path = self.ws / "results" / "proactive-7.txt"
+        proc = self.publish(path, "Alert: the watcher is down.\n")
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertEqual(path.read_text(), "Alert: the watcher is down.\n")
+        task = self.task("task-12")
+        self.assertEqual(self.publish(task, "x\ncommitment: none\n").returncode,
+                         result_publish.EXIT_RESULT_GATE_UNAVAILABLE)
+
+    def test_a_supplied_gate_adds_to_the_declared_ones(self):
+        allow = self.ws / "allow_gate.py"
+        allow.write_text("def check(path, text):\n    return '', text\n")
+        path = self.task("task-13")
+        proc = self.publish(path, "Done.\n", "--result-gate", str(allow))
+        self.assertEqual(proc.returncode, result_publish.EXIT_RESULT_GATE_REFUSED, proc.stderr)
+        self.assertFalse(path.exists())
+
+
+def _vendored():
+    spec = importlib.util.spec_from_file_location(
+        "vendored_result_publish_c", REPO / "packages" / "ag2-sparrow" / "ag2_sparrow" / "result_publish.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class PublisherInProcess(_Ws):
+    """The gate paths of src/result_publish.py and its vendored copy, run in this process."""
+    MODULES = (result_publish, _vendored())
+
+    def setUp(self):
+        super().setUp()
+        self.env = mock.patch.dict(os.environ, {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def main(self, mod, path, body, *flags):
+        err = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(body)), redirect_stderr(err):
+            rc = mod.main(["result_publish.py", *flags, str(path)])
+        return rc, err.getvalue()
+
+    def gate(self, name, src):
+        g = self.ws / name
+        g.write_text(src)
+        return g
+
+    def test_refused_unavailable_and_published(self):
+        refuse = self.gate("refuse.py", "def check(path, text):\n    return 'not yet', text\n")
+        boom = self.gate("boom.py", "def check(path, text):\n    raise ValueError('x')\n")
+        for mod in self.MODULES:
+            path = self.ws / "results" / "task-20.txt"
+            with mock.patch.object(mod, "_declared_gates", lambda: []):
+                rc, err = self.main(mod, path, "x\n", "--result-gate", str(refuse))
+                self.assertEqual(rc, mod.EXIT_RESULT_GATE_REFUSED, err)
+                self.assertIn("not yet", err)
+                rc, err = self.main(mod, path, "x\n", "--result-gate", str(boom))
+                self.assertEqual(rc, mod.EXIT_RESULT_GATE_UNAVAILABLE, err)
+                rc, err = self.main(mod, path, "x\n", "--result-gate", str(self.ws / "missing.py"))
+                self.assertEqual(rc, mod.EXIT_RESULT_GATE_UNAVAILABLE, err)
+                self.assertFalse(path.exists())
+                proactive = self.ws / "results" / "proactive-20.txt"
+                self.assertEqual(self.main(mod, proactive, "y\n", "--result-gate", str(boom))[0], 0)
+                proactive.unlink()
+
+    def test_declared_gates(self):
+        half = self.ws / "skills" / "half"
+        for mod in self.MODULES:
+            self.assertIn(SCRIPTS / "commitments_gate.py", [Path(p).resolve() for p in mod.result_gates()])
+            with mock.patch.dict(sys.modules, {"skill_roots": None}):
+                self.assertEqual(mod._declared_gates(), [])
+            half.mkdir(parents=True, exist_ok=True)
+            (half / "manifest.json").write_text(json.dumps({"name": "half", "result_gate": "scripts/gone.py"}))
+            with self.assertRaises(mod.ResultGateUnavailable):
+                mod.result_gates()
+            (half / "manifest.json").unlink()
+            self.assertTrue(mod.is_task_result("results/task-1.txt"))
+            self.assertFalse(mod.is_task_result("results/proactive-task-1.txt"))
+
+
+class Paths(_Ws):
+    """Error and fallback branches of the skill's scripts."""
+
+    def test_store_reads_and_validation(self):
+        path = store.store_path(self.ws)
+        path.write_text("")
+        self.assertEqual(store.read(self.ws), [])
+        path.write_text("{oops")
+        with self.assertRaises(store.StoreError):
+            store.read(self.ws)
+        path.write_text('{"commitments": 3}')
+        with self.assertRaises(store.StoreError):
+            store.read(self.ws)
+        path.unlink()
+        base = dict(asked_by="o", quote="q", holder="h", trigger=FIRE, action="x", from_task="t")
+        for bad in ({"quote": " "}, {"action": "y" * (store.TEXT_MAX + 1)}, {"deadline": "soon"},
+                    {"deadline": "2027-01-01T00:00:00"}):
+            with self.assertRaises(ValueError):
+                store.add(self.ws, **{**base, **bad})
+        self.assertFalse(store.overdue({"status": "open", "deadline": "garbled"}, T0))
+
+    def test_store_id_collision_draws_again(self):
+        first = store.add(self.ws, asked_by="o", quote="q", holder="h", trigger=FIRE, action="x", from_task="t")
+        taken = first["id"][3:]
+        with mock.patch.object(store.secrets, "token_hex", side_effect=[taken, "0000abcd", "1111222233334444"]):
+            second = store.add(self.ws, asked_by="o", quote="q", holder="h", trigger=FIRE, action="y", from_task="t")
+        self.assertEqual(second["id"], "cm-0000abcd")
+
+    def test_room_client_through_the_pending_questions_adapter(self):
+        adapter = self.ws / "adapter.py"
+        adapter.write_text("class S:\n    client = 'C'\n"
+                           "def room_store(ws):\n    return (S(), '!agents:hs') if (ws / 'up').exists() else (None, 'down')\n")
+        self.assertEqual(store.room_client(self.ws, adapter), (None, "down"))
+        (self.ws / "up").write_text("")
+        self.assertEqual(store.room_client(self.ws, adapter), ("C", "!agents:hs"))
+        adapter.write_text("def room_store(ws):\n    raise OSError('no route')\n")
+        self.assertIn("no route", store.room_client(self.ws, adapter)[1])
+        with mock.patch("skill_roots.declared", return_value=mock.Mock(script=None, reason=None)):
+            self.assertEqual(store.room_client(self.ws), (None, "no pending-questions store installed"))
+
+    def test_sync_errors_hold_the_row(self):
+        class Down(FakeRoom):
+            def add_row(self, *a):
+                raise OSError("room down")
+        a = self.add(FIRE, h=hooks(room=Down()))
+        self.assertLess(self.rec(a)["synced_rev"], self.rec(a)["rev"])
+        err = io.StringIO()
+        with redirect_stderr(err):
+            commitments._try_sync(self.ws, hooks(room=Down()))
+        self.assertIn("room down", err.getvalue())
+
+    def test_cli_branches(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.cli("done", "not-an-id")[0], 2)
+            self.add("pr:acme/widget#42:merged")
+            self.assertEqual(self.cli("due")[0], 0)
+        self.assertIn("not a commitment id", err.getvalue())
+        self.assertIn("trigger pr:acme/widget#42:merged", err.getvalue())
+        out = io.StringIO()
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws), redirect_stdout(out):
+            self.assertEqual(commitments.main(["list"], hooks=hooks()), 0)
+        self.assertIn("pr:acme/widget#42:merged", out.getvalue())
+        self.assertFalse(commitments._set(self.ws, "cm-00000000", lambda r: True, status="due"))
+        self.assertIsInstance(commitments._host(), str)
+
+    def test_due_with_the_room_down_still_reminds(self):
+        a = self.add(FIRE)
+        (self.ws / "flags").mkdir()
+        (self.ws / "flags" / "fire").write_text("x")
+        out = commitments.due(self.ws, hooks(env=triggers.Env(now=lambda: T0, workspace=lambda: self.ws),
+                                             room=FakeRoom(up=False)))
+        self.assertEqual([r["id"] for r in out["due"]], [a])
+        self.assertTrue(any("rows held locally" in e for e in out["errors"]))
+
+    def test_default_senders(self):
+        rec = {"id": "cm-0000abcd", "summary": "s", "holder": "@a:hs", "deadline": "2027-01-01T00:00:00+00:00"}
+        self.assertEqual(commitments._notify_holder(rec, None), commitments.NOT_SENT)
+        for reply, want in (((0, '{"ok": true}'), commitments.SENT), ((0, '{"ok": false, "state": "held"}'), commitments.SENT),
+                            ((0, '{"ok": false}'), commitments.NOT_SENT), ((1, '{"ok": false}'), commitments.UNCERTAIN),
+                            ((0, "not json"), commitments.UNCERTAIN)):
+            with mock.patch.object(triggers, "_run", return_value=reply) as run:
+                self.assertEqual(commitments._notify_holder(rec, "!agents:hs"), want)
+            self.assertIn("checks whether it has already happened", run.call_args[0][0][-2])
+        for rc, want in ((0, commitments.SENT), (2, commitments.NOT_SENT), (127, commitments.UNCERTAIN)):
+            with mock.patch.object(triggers, "_run", return_value=(rc, "")) as run:
+                self.assertEqual(commitments._surface_owner(rec, None), want)
+            self.assertIn("cm-0000abcd: s", run.call_args[0][0][2])
+
+    def test_gate_fallbacks(self):
+        path = Gate.task(self, "task-30", "id: {tid}\nmentions_you: false\ntask: hi\n")
+        self.assertEqual(gate.check(path, "x\n"), ("", "x\n"))
+        path = Gate.task(self, "task-31", Gate.OWNER)
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws):
+            self.assertEqual(gate.check(path, "x\ncommitment: none\n"), ("", "x\n"))
+
+    def test_trigger_helpers(self):
+        self.assertEqual(triggers._run([sys.executable, "-c", "print('hi')"]), (0, "hi\n"))
+        self.assertEqual(triggers._run([str(self.ws / "no-such-binary")])[0], 127)
+        with mock.patch.object(triggers, "_run", return_value=(0, '{"ok": true, "messages": [{"sender": "@a:hs"}]}')):
+            self.assertEqual(triggers._read_room("!r:hs"), [{"sender": "@a:hs"}])
+        with mock.patch.object(triggers, "_run", return_value=(0, '{"ok": false, "reason": "not a member"}')):
+            with self.assertRaises(RuntimeError):
+                triggers._read_room("!r:hs")
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws):
+            self.assertEqual(triggers._workspace(), self.ws)
+        self.assertIsNone(triggers._ts("yesterday"))
+        self.assertIsNone(triggers._ts(None))
+        no_sha = lambda argv, timeout=60: (0, json.dumps({"mergedAt": "2026-12-02T00:00:00Z", "mergeCommit": None}))  # noqa: E731
+        self.assertFalse(triggers.fired(triggers.parse("pr:a/b#1:deployed"), "2026-12-01T00:00:00+00:00",
+                                        triggers.Env(run=no_sha)))
+
+    def test_scripts_find_their_imports_on_a_bare_path(self):
+        for script in (SCRIPTS / "commitments.py", SCRIPTS / "commitments_store.py"):
+            saved = list(sys.path)
+            sys.path[:] = [p for p in sys.path if p not in (str(SCRIPTS), str(REPO / "src"))]
+            try:
+                runpy.run_path(str(script), run_name="commitments_import_check")
+                self.assertIn(str(SCRIPTS), sys.path)
+            finally:
+                sys.path[:] = saved
 
 
 if __name__ == "__main__":
