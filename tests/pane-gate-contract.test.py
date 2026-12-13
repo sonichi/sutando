@@ -1852,5 +1852,27 @@ class WeeklyLimit(unittest.TestCase):
         self.assertTrue(pg.is_usage_limit("turn-rejected", "  ⎿  You've used your weekly limit\n❯ "))
 
 
+
+class HourWindowLimitWording(unittest.TestCase):
+    """The limit grammar reads "N-hour limit" as it reads "session limit", and nothing more."""
+
+    def test_the_hour_window_reads_as_a_limit_everywhere_a_window_does(self):
+        for line in ("You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)",
+                     "  ⎿  You've hit your 5-hour limit", "You've used your 24-hour limit · resets 9am"):
+            with self.subTest(line=line):
+                self.assertTrue(pg.refusal_line(line))
+                self.assertTrue(pg.limit_line(line))
+        self.assertTrue(pg.LIMIT_WAIT.search("  ⚠ 5-hour limit reached · resets 8:50pm"))
+        self.assertTrue(pg.LIMIT_WAIT.search("5-hour limit · resets 8:50pm"))
+        self.assertTrue(pg.is_usage_limit("turn-rejected", "You've hit your 5-hour limit · resets 8:50pm"))
+
+    def test_hours_that_name_no_limit_are_not_one(self):
+        for line in ("Booked a 5-hour slot; the limit is fine.", "hit your 5-hour target",
+                     "You've hit your hour limit"):
+            with self.subTest(line=line):
+                self.assertFalse(pg.refusal_line(line))
+                self.assertFalse(pg.limit_line(line))
+
+
 if __name__ == "__main__":
     unittest.main()

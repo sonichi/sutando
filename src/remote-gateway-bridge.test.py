@@ -1014,6 +1014,9 @@ def main() -> int:
     def _w1pct(beat):
         return (beat.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct")
 
+    def _w1prof(beat):
+        return beat.get("runtime_profile") if "runtime_profile.v1" in beat.get("capabilities", []) else None
+
     _w1run("i1")
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
         "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
@@ -1047,6 +1050,33 @@ def main() -> int:
         _hbw = _w1beat()
         check(_w1pct(_hbw) == 90.0 and "quota_status.v1" in _hbw.get("capabilities", []),
               "a worker on the core's Claude folder sends the core's quota, its own account unread")
+        check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
+              "a run whose launch record names no model sends no runtime_profile and no capability")
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir(),
+                                    run="i2", model="claude-sonnet-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-sonnet-5" and _w1p.get("shared_with_core") is True
+              and _w1p.get("switch_options") == [] and _w1p.get("workers") == [],
+              "a shared-folder worker's lane sends its launched model as runtime_profile, marked shared with the core")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: True
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2", model="claude-haiku-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and _w1p.get("shared_with_core") is False,
+              "an own-folder worker's profile is its own launched model, marked not shared")
+    _lane_worker = _conn.lane_worker
+    try:
+        _conn.lane_worker = lambda inst, ws=None: None
+        check(_w1rtc._sutando_runtime_profile_reader() is None, "a lane of an unknown pool worker reads no profile")
+        def _lane_boom(inst, ws=None):
+            raise OSError("connections unreadable")
+        _conn.lane_worker = _lane_boom
+        check(_w1rtc._sutando_runtime_profile_reader() is None,
+              "an unreadable connection record turns the worker's profile off, never the lane")
+    finally:
+        _conn.lane_worker = _lane_worker
     _w1rtc._sutando_worker_has_own_folder = _own_folder
     _cfg = Path(tmp, "claude-core")
     with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):
@@ -1073,6 +1103,32 @@ def main() -> int:
           and "quota_status.v1" in hbq.get("capabilities", [])
           and "account" not in hbq["health"]["quota"],
           "the adapter's reader puts the core's quota on the heartbeat as health.quota, no account")
+    # The model-scoped weekly lanes ride by default; QUOTA_SCOPED_WEEKLY_PUBLISH=false keeps them off the beat.
+    import datetime as _qdt
+    _qiso = lambda dt: _qdt.datetime.fromtimestamp(time.time() + dt, _qdt.timezone.utc).isoformat()
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "utilization_5h": 0.55, "resets_at_5h": _qiso(3600), "limit_state": "allowed",
+        "last_checked": _qiso(0), **({"account": _qlabel} if _qlabel else {}),
+        "usage_report": {"weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": _qiso(86400)}],
+                         "read_at": _qiso(0), "stale_after_s": 1800}}))
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check([r.get("model") for r in (hbq.get("health") or {}).get("quota", {}).get("weekly_scoped", [])] == ["Opus"],
+          "by default the heartbeat's health.quota carries the model-scoped weekly lanes")
+    os.environ["QUOTA_SCOPED_WEEKLY_PUBLISH"] = "false"
+    try:
+        _sspec = importlib.util.spec_from_file_location("rtc_quota_unscoped", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _srtc = importlib.util.module_from_spec(_sspec)
+        _sspec.loader.exec_module(_srtc)
+    finally:
+        del os.environ["QUOTA_SCOPED_WEEKLY_PUBLISH"]
+    STATE["heartbeats"].clear(); _srtc._last_heartbeat_at = 0.0
+    _srtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbq.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct") == 55.0
+          and "weekly_scoped" not in hbq["health"]["quota"],
+          "QUOTA_SCOPED_WEEKLY_PUBLISH=false: the heartbeat's health.quota has the windows and no lanes")
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
         "utilization_5h": 0.42, "limit_state": "allowed", "account": "acct_0f0f0f"}))
     STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
@@ -1588,7 +1644,7 @@ def main() -> int:
     check(rtc.PROACTIVE_ROOM_KEEP is rtc._legacy_keeps_proactive_room, "the unsuffixed bridge asks whether it keeps the room")
     _main_src = (SRC_DIR.parent / "packages" / "ag2-sparrow" / "ag2_sparrow" / "remote_gateway_bridge.py").read_text()
     _main_src = _main_src[re.search(r"^def main\(", _main_src, re.M).start():]
-    check(_main_src.index("_acquire_singleton()") < _main_src.index("_start_lock_heartbeat()")
+    check(_main_src.index("_take_locks()") < _main_src.index("_start_lock_heartbeat()")
           < _main_src.index("_settle_proactive_room()"), "the room is settled right after the lease heartbeats")
     _saved_room = (rtc.PROACTIVE_ROOM, rtc.PROACTIVE_ROOM_KEEP)
     for _keep, _want, _label in ((lambda: True, "!r:example.org", "kept while no named row is primary"),

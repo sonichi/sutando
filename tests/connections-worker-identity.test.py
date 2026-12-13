@@ -627,9 +627,9 @@ class TwoServers(Base):
         (self.ws / "state" / C.MCP_DESCRIPTOR_NAME).write_text(
             json.dumps({"lane": "primary", "relay": "https://chat.alpha-fixture.net"}))
         with unittest.mock.patch.object(C, "mcp_descriptor_path", lambda ws, *a: ws / "state" / C.MCP_DESCRIPTOR_NAME):
-            cred = C.worker_mcp_credential(W, workspace=self.ws, vault=self.vault, environ={})
-        self.assertEqual(cred, {"worker": W, "acts_as": "core", "reason": "no_identity"},
-                         "the beta token is never handed to a proxy minting on alpha")
+            with self.assertRaises(C.NoWorkerCredential, msg="the beta token is never handed to a proxy minting on alpha") as e:
+                C.worker_mcp_credential(W, workspace=self.ws, vault=self.vault, environ={})
+        self.assertEqual(e.exception.reason, "no_identity")
 
     def test_proactive_notes_go_from_the_primarys_server_only(self):
         self.assertEqual(C.worker_home_identity(W, self.ws)["instance"], self.alpha["instance"])
@@ -870,8 +870,9 @@ class TwoServers(Base):
                 with self.assertRaises(C.NoWorkerCredential, msg=(primary, desc)) as e:
                     self._seat(desc)
                 self.assertEqual(e.exception.reason, "no_token", desc)
-            cred = self._seat({"agent_id": "@sutando:gamma-fixture.net"})
-            self.assertEqual(cred, {"worker": W, "acts_as": "core", "reason": "no_identity"})
+            with self.assertRaises(C.NoWorkerCredential) as e:
+                self._seat({"agent_id": "@sutando:gamma-fixture.net"})
+            self.assertEqual(e.exception.reason, "no_identity")
 
     def test_a_task_result_publishes_whatever_the_proactive_home(self):
         import result_publish

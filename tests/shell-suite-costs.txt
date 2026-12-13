@@ -153,9 +153,11 @@
 2 tests/sync-workspace-anchor-migration.test.sh
 1 tests/sync-workspace-conflict-preserves-theirs.test.sh
 1 tests/sync-workspace-dry-run-media-size.test.sh
+105 tests/sync-workspace-failed-steps.test.sh
 10 tests/sync-workspace-foreign-host-guard.test.sh
 0 tests/sync-workspace-gitignore-untrack.test.sh
 45 tests/sync-workspace-guard-config.test.sh
+102 tests/sync-workspace-held-back.test.sh
 0 tests/sync-workspace-init-isolation.test.sh
 1 tests/sync-workspace-lock-liveness.test.sh
 4 tests/sync-workspace-prepull-commit-survives-refusal.test.sh
@@ -164,7 +166,7 @@
 50 tests/sync-workspace-recover.test.sh
 0 tests/sync-workspace-redact-git-output.test.sh
 0 tests/sync-workspace-redact-url-userinfo.test.sh
-34 tests/sync-workspace-rollback.test.sh
+93 tests/sync-workspace-rollback.test.sh
 0 tests/sync-workspace-uninit-guard.test.sh
 1 tests/sync-workspace-vault-url-origin-fallback.test.sh
 45 tests/sync-workspace.test.sh

@@ -1,0 +1,21 @@
+{
+  "name": "task-sequencing",
+  "version": "1.0.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "Plan runnable tasks from a validated dependency graph and supplied outcomes without executing or mutating tasks.",
+  "permissions": {
+    "network": false,
+    "filesystem": "read-only",
+    "secrets": "none"
+  },
+  "contract": {
+    "inputs": ["version-1 JSON task plan", "optional JSON task-outcome snapshot"],
+    "outputs": ["JSON ready, blocked and terminal task sets with deterministic dependency order"],
+    "guarantees": ["No task submission, execution or state mutation", "Invalid graphs or states exit 2 without a partial plan"]
+  },
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

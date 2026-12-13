@@ -24,7 +24,9 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import signal
@@ -141,8 +143,9 @@ class AddBase(suite.SelfRunBase):
             value = card_seal.seal(card["input"]["seal"]["key"], code,
                                    binding or card_seal.binding(acc.ADD_CARD_ID, acc.SUBMIT_WORDS)) if sealed else code
             click["input_ref"] = card_input.put(self.ws / "state", {"code": value}, click)
-        return self.tap(acc.SUBMIT_WORDS, event=event or eid, card_id=acc.ADD_CARD_ID, card_click=json.dumps(click),
-                        source_message_id="$submit")
+        # The line both s.space clients send for a tap that hands over a sealed value.
+        return self.tap(acc.SUBMIT_WORDS + ": hidden", event=event or eid, card_id=acc.ADD_CARD_ID,
+                        card_click=json.dumps(click), source_message_id="$submit")
 
     def logins(self):
         lines = self.claude_log.read_text().splitlines() if self.claude_log.exists() else []
@@ -233,7 +236,28 @@ class Add(AddBase):
         self.left_nothing()
         self.assertEqual(self.fake.cards()[-1]["state"], "error")
 
+    def test_a_real_length_sealed_code_is_opened_and_a_dummy_is_refused_cleanly(self):
+        dummy = "d" * 56 + "#" + "s" * 64            # a sign-in code's length: sealed, about 291 characters
+        self.add()
+        card, _ = self.code_card()
+        sealed = card_seal.seal(card["input"]["seal"]["key"], dummy,
+                                card_seal.binding(acc.ADD_CARD_ID, acc.SUBMIT_WORDS))
+        self.assertEqual(len(sealed), 291)
+        claude = self.pids()["claude"]
+        rc, out = self.submit(dummy)
+        self.assertEqual((rc, out["status"]), (1, "refused"))
+        self.assertIn(claude_add.REASONS[handoff.REFUSED_CODE], out["say"], "opened and handed to the sign-in")
+        self.assertTrue(self.gone(claude))
+        self.assertIsNone(self.item(signins.SAVED_SERVICE, signins.account_digest(ACCT_C)))
+        self.left_nothing()
+        seen = "".join(self.outputs) + json.dumps([c[1] for c in self.fake.calls])
+        seen += "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file() and p.name != "code")
+        self.assertNotIn(dummy, seen, "the code reached no output, card or file")
+
     def test_a_missing_or_unsealed_value_is_dropped_unread_and_ends_the_sign_in(self):
+        self.assertIn("can't send the sign-in code securely yet", claude_add.NO_VALUE)
+        self.assertIn("Finish on the computer that runs the core", claude_add.NO_VALUE)
+        self.assertNotIn("web app", claude_add.NO_VALUE)
         for name, kw, words in (("no value", {"kept": False}, claude_add.NO_VALUE),
                                 ("plain text", {"sealed": False}, claude_add.UNSEALED),
                                 ("another card's binding", {"binding": card_seal.binding("x", "y")}, claude_add.UNSEALED)):
@@ -326,15 +350,87 @@ class Add(AddBase):
         self.post()
         self.left_nothing()
 
-    def test_a_second_add_or_one_during_a_switch_is_refused(self):
+    def nonce(self):
+        return self.code_card()[0]["buttons"][1]["command"].rsplit(".", 1)[1]
+
+    def test_a_second_add_replaces_the_one_still_waiting(self):
         self.add()
-        first = self.pids()
+        first, old_nonce, old_event = self.pids(), self.nonce(), self.code_card()[1]
         rc, out = self.add(source_message_id="$again")
-        self.assertEqual((rc, out["say"]), (1, claude_add.WAITING))
-        self.assertEqual(self.pids(), first, "the waiting sign-in is untouched")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        self.assertTrue(self.gone(first["claude"]) and self.gone(first["supervisor"]), "the old sign-in is ended")
+        self.assertNotEqual(self.nonce(), old_nonce)
         self.assertTrue(handoff.waiting(self.signin_dir))
-        handoff.cancel(self.signin_dir)
-        self.post()
+        # The old card, updated in place: no box and no buttons, saying it was replaced.
+        shown = [(c, call[1]["reply_to"]) for c, call in zip(self.fake.cards(), self.fake.calls)
+                 if c["id"] == acc.ADD_CARD_ID and call[1]["reply_to"] == old_event]
+        self.assertEqual(len(shown), 1, shown)
+        old_card = shown[0][0]
+        self.assertEqual((old_card["state"], old_card["header"]["status"]["label"], old_card["text"]),
+                         ("expired", "Replaced", claude_add.REPLACED))
+        self.assertFalse(old_card.get("buttons") or old_card.get("input"), "nothing on it to tap or type in")
+        self.assertIsNone(ac.problem(old_card))
+        logins = len(self.logins())
+        rc, out = self.submit(event=old_event)
+        self.assertNotIn(out.get("status"), ("done", "started"), "the old card takes nothing")
+        self.assertEqual(len(self.logins()), logins)
+        self.assertTrue(handoff.waiting(self.signin_dir), "and leaves the new sign-in waiting")
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.left_nothing()
+
+    def test_a_replaced_card_that_cannot_be_updated_is_logged_and_the_new_add_goes_on(self):
+        self.add()
+        old_event, real = self.code_card()[1], acc._post
+
+        def post(*a, **k):
+            return {"status": "failed", "why": "no lane"} if k.get("reply_to") == old_event else real(*a, **k)
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.add(source_message_id="$again")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        self.assertIn("the replaced card was not updated (no lane)",
+                      (self.ws / "logs" / "account-card.log").read_text())
+
+    def test_a_replacement_whose_card_cannot_be_shown_points_at_no_card(self):
+        self.add()
+        old_event, real = self.code_card()[1], acc._post
+
+        def post(ws, room, body, card, *a, **k):
+            return {"status": "failed", "why": "no lane"} if card.get("input") else real(ws, room, body, card, *a, **k)
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.add(source_message_id="$again")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "failed", acc.NOT_SHOWN_AGAIN), out)
+        self.assertIn("Tap Add account… to start again", out["say"])
+        notice = [c for c, call in zip(self.fake.cards(), self.fake.calls)
+                  if call[1].get("reply_to") == old_event]
+        self.assertEqual([c["text"] for c in notice], [claude_add.REPLACED])
+        self.assertNotIn("newer one", notice[0]["text"], "no newer card exists to point at")
+        self.left_nothing()
+
+    def test_a_card_is_noted_only_for_the_sign_in_still_waiting(self):
+        self.add()
+        self.assertFalse(claude_add.remember_card(self.ws, "0" * 16, "$other"), "not the one waiting")
+        self.assertFalse(claude_add.remember_card(self.ws, "", "$other"))
+        with mock.patch.object(handoff.detached_login, "write_private", side_effect=OSError):
+            self.assertFalse(claude_add.remember_card(self.ws, self.nonce(), "$x"))
+        self.assertTrue(claude_add.remember_card(self.ws, self.nonce(), self.code_card()[1]))
+
+    def test_an_add_after_a_cancel_or_an_expiry_starts_again(self):
+        self.add()
+        self.tap(acc.CANCEL_WORDS, event=self.code_card()[1], card_id=acc.ADD_CARD_ID, source_message_id="$cancel")
+        self.left_nothing()
+        rc, out = self.add(source_message_id="$after-cancel")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        clock = iter(range(0, 10 ** 6, 400)).__next__
+        self.assertEqual(self.watch(self.nonce(), clock)["status"], "expired")
+        self.left_nothing()
+        rc, out = self.add(source_message_id="$after-expiry")
+        self.assertEqual((rc, out["status"]), (0, "started"), out)
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.left_nothing()
+
+    def test_an_add_during_a_switch_is_refused(self):
         from file_lock import locked_file
         with locked_file(self.ws.joinpath(*signins.LOCK), create_mode=0o600):
             rc, out = self.add(source_message_id="$during")
@@ -348,6 +444,88 @@ class Add(AddBase):
         self.assertEqual((rc, out["say"]), (1, claude_add.NOT_SUBSCRIPTION))
         self.assertIsNone(self.item(signins.SAVED_SERVICE, signins.account_digest(ACCT_C)))
         self.left_nothing()
+
+
+class BoxKind(AddBase):
+    """The box's buttons carry their own command kind, and a box posted with the earlier kind still works."""
+
+    def commands(self):
+        return {b["label"]: ac.parse_reply(b["command"]) for b in self.code_card()[0]["buttons"] if b.get("command")}
+
+    def routed(self, said=acc.SUBMIT_WORDS + ": hidden", **kw):
+        """What `agent_card.py click` answers for the Submit tap as the task watcher reads it."""
+        eid = self.code_card()[1]
+        click = {"card_id": acc.ADD_CARD_ID, "action": acc.SUBMIT_WORDS}
+        path = self.ws / "routed.txt"
+        fields = dict(reply_to_event=eid, card_click=json.dumps(click), source_message_id="$routed")
+        path.write_text(suite.task(said, **{**fields, **kw}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(ac, "lane_owner", lambda ws, default="": lambda lane: suite.OWNER):
+            ac.main(["click", "--task-file", str(path), "--workspace", str(self.ws)])
+        return json.loads(out.getvalue())
+
+    def saved(self):
+        return self.item(signins.SAVED_SERVICE, signins.account_digest(ACCT_C))
+
+    def test_the_boxs_buttons_are_not_account_commands_and_the_tap_reaches_this_script_with_the_code(self):
+        self.add()
+        got = self.commands()
+        self.assertEqual({c.kind for c in got.values()}, {acc.INPUT_KIND})
+        self.assertNotEqual(acc.INPUT_KIND, acc.KIND)
+        self.assertRegex(got[acc.SUBMIT_WORDS].verb, r"code\.[0-9a-f]{16}")
+        self.assertRegex(got[acc.CANCEL_WORDS].verb, r"cancel\.[0-9a-f]{16}")
+        self.assertEqual(self.routed(), {"status": "command", "card": acc.INPUT_KIND, "run": acc.HANDLER})
+        rc, out = self.submit()
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.assertEqual(json.loads(self.saved()), OAUTH_C)
+
+    def test_both_api_key_boxes_carry_the_same_kind(self):
+        seal = {"alg": ac.SEAL_ALG, "key": "B" + "k" * 86}
+        for provider in (None, acc.codex_keys.KIND):
+            card = acc.key_card("0123456789abcdef", seal, 2e9, provider)[1]
+            self.assertEqual({ac.parse_reply(b["command"]).kind for b in card["buttons"]}, {"account-input"})
+
+    def test_a_box_posted_with_the_earlier_kind_still_takes_its_code_and_its_cancel(self):
+        for name, finish in (("code", lambda: self.submit()),
+                             ("cancel", lambda: self.tap(acc.CANCEL_WORDS, event=self.code_card()[1],
+                                                         card_id=acc.ADD_CARD_ID, source_message_id="$cancel"))):
+            with self.subTest(name), mock.patch.object(acc, "INPUT_KIND", acc.KIND):
+                self.add(source_message_id=f"$add-{name}")
+                self.assertEqual({c.kind for c in self.commands().values()}, {acc.KIND})
+            with self.subTest(name):
+                self.assertEqual(self.routed(), {"status": "command", "card": acc.KIND, "run": acc.HANDLER})
+                rc, out = finish()
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out["say"], claude_add.CANCELLED if name == "cancel" else
+                                 "Added carol@example.org · Carol Co. It's saved and not in use yet.")
+
+    def test_a_tap_that_is_not_the_owners_click_on_this_box_is_refused_and_saves_nothing(self):
+        self.add()
+        card, eid = self.code_card()
+        other = json.dumps({"card_id": acc.CARD_ID, "action": acc.SUBMIT_WORDS})
+        for name, kw in (("another sender", {"user": "@mallory:example.org"}),
+                         ("another card's id", {"card_click": other}),
+                         ("the button's text typed, no click", {"card_click": "", "said": acc.SUBMIT_WORDS}),
+                         ("the command typed, no click", {"card_click": "", "said": card["buttons"][1]["command"]}),
+                         ("another event", {"reply_to_event": "$nothing"})):
+            with self.subTest(name):
+                self.assertEqual(self.routed(**kw)["status"], ac.FORGED)
+        rc, out = self.tap(acc.SUBMIT_WORDS + ": hidden", event=eid, card_id=acc.ADD_CARD_ID, user="@mallory:example.org",
+                           source_message_id="$forged")
+        self.assertEqual(out["status"], ac.FORGED)
+        self.assertTrue(handoff.waiting(self.signin_dir), "the sign-in still waits for its owner")
+        self.assertIsNone(self.saved())
+
+    def test_a_tap_on_a_box_a_newer_one_replaced_is_refused_as_stale(self):
+        self.add()
+        first = self.code_card()[1]
+        self.post()
+        self.add(source_message_id="$add2")
+        self.assertNotEqual(self.code_card()[1], first)
+        rc, out = self.submit(event=first)
+        self.assertIn("out of date, so I didn't act on that tap", out["say"])
+        self.assertEqual(self.fake.cards()[-1]["id"], acc.CARD_ID, "the current account card, not a second box")
+        self.assertIsNone(self.saved())
 
 
 class AddEdges(AddBase):

@@ -1,0 +1,15 @@
+  Run the checks and write the result file when they finish.
+
+
+
+\x1b[38;5;231m⏺\x1b[39m Waiting on the build; I'll report back when it finishes.
+Sutando: compacting                                                                                           \x1b[38;5;246m[-]\x1b[39m
+
+\x1b[38;5;244m──────────────────────────────────────────────────────────────── sutando-worker-00000000000000000000000000000000 ─
+\x1b[39m❯ 
+\x1b[38;5;244m──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;246mOpus 5.5 · 7d 14% · owner@example.com · owner@example.com's Organization\x1b[39m
+  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m1 shell\x1b[39m
+
+\x1b[38;5;246m  ◯ review-check\x1b[39m  \x1b[38;5;246m▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱\x1b[39m  \x1b[38;5;246m0/1 · 52m38s · ↓ 360.3k tokens\x1b[39m
+\x1b[38;5;246m  ◯ build-plan\x1b[39m  ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰\x1b[38;5;246m▱▱▱▱\x1b[39m  \x1b[38;5;246m4/5 · 39m29s · ↓ 1.3m tokens\x1b[39m

@@ -37,6 +37,14 @@ def resolve_hook_command(skill_dir: Path, command: str) -> Path | None:
 _RESOLVE_HOOK = None
 
 
+def platform_taps_kept(family: object) -> bool:
+    """Whether src/agent_card would keep this `platform_card_taps` family: its check, not a copy."""
+    sys.path.insert(0, str(_repo_root() / "src"))
+    from agent_card import tap_families
+    prefix = family.get("card_id_prefix") if isinstance(family, dict) else None
+    return isinstance(prefix, str) and prefix in tap_families([("lint", [family])])
+
+
 def _repo_root() -> Path:
     """Repo root — NOT the workspace. Resolves via git (the sanctioned method,
     matching scripts/lint-workspace-resolution.sh) rather than a __file__
@@ -71,14 +79,14 @@ KNOWN_TOP = {
     "provenance", "enabled", "access_tier", "tools", "server", "startup", "config",
     "hooks", "documented_for_core", "core_description", "supervised_worker",
     "pending_questions_store", "claude_plugin", "orphan_reaper", "audience", "on_launch",
-    "on_stop_requested", "on_session_config", "on_session_route", "playbook",
+    "on_stop_requested", "on_session_config", "on_session_route", "playbook", "platform_card_taps",
 }
 AUDIENCES = {"user", "developer"}
 # Fields a runtime scan activates straight from <repo>/skills, past the installers'
 # audience check, so a developer-only skill may not declare them.
 RUNTIME_ACTIVATED = ("tools", "hooks", "claude_plugin", "supervised_worker",
                      "pending_questions_store", "documented_for_core", "on_launch", "on_stop_requested",
-                     "on_session_config", "on_session_route")
+                     "on_session_config", "on_session_route", "platform_card_taps")
 # Signals a skill actually touches the network (used for the permission cross-check).
 # No trailing \b: signals ending in a space/paren (`curl `, `fetch(`) are followed
 # by a non-word char, and a trailing \b there kills the match — so `curl -s …` and
@@ -116,6 +124,13 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
     # playbook: opts the skill into AgentTrigger dispatch (src/agent_triggers.py).
     if "playbook" in m and not isinstance(m["playbook"], bool):
         err("playbook must be a boolean")
+
+    # platform_card_taps: a family the click check would drop leaves its taps refused.
+    if "platform_card_taps" in m:
+        fams = m["platform_card_taps"]
+        if not isinstance(fams, list) or not fams or not all(platform_taps_kept(f) for f in fams):
+            err("platform_card_taps must be a list of {card_id_prefix: '<id-prefix>:', taps: {action: words}} "
+                "families, each kept by src/agent_card.py tap_families")
 
     # supervised_worker: sparrowd reads this to decide what to keep running, and
     # it names no skill, so a malformed block is a silently unsupervised daemon.

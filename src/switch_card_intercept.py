@@ -23,7 +23,11 @@ Anyone but the owner asking the same (which account / model, or to switch) gets 
 room or a DM, and never a card (`not_owner`): team the model's name as the model card reads it
 (`model_card.py status`), a guest to ask the owner; the account is told to no one but the owner.
 
-CLI: switch_card_intercept.py <task_file> --workspace W --results-dir R [--repo REPO]
+A pool worker's watcher asks with `--worker`: only the owner's bare model request in their DM with that
+worker gets its card (the worker's own, model_card.py), and a tap on that card runs its handler here,
+so a worker at its limit or busy with a long turn still answers. Everything else stays with the worker.
+
+CLI: switch_card_intercept.py <task_file> --workspace W --results-dir R [--repo REPO] [--worker]
 exit 0 = the card was posted and the task answered; 1 = not ours, or not done (the core takes it);
 2 = recognised but its line not written (the watcher holds it and asks again, never the core).
 """
@@ -333,11 +337,14 @@ def core_waits(workspace: Path, now=time.time) -> bool:
 # The card handlers a tap runs here while the core cannot: the account card's (which hands a "Runs on" pick
 # to the runtime card's). Any other card's tap waits for the core.
 TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
+# A worker's own model card: its tap runs here whatever the worker is doing.
+WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",
+                       "skills/account-switch/scripts/account_card.py reply")
 TAP_TIMEOUT_S = 120
 
 
 def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Path = _REPO,
-        run=subprocess.run, log=None) -> str:
+        run=subprocess.run, log=None, worker: bool = False) -> str:
     """The owner's tap on a card, acted on in code while the core cannot answer: a forged or stale click is
     refused in the card's fixed words, and an account card's command runs its handler once, under a claim
     (card_tap_outcome). ANSWERED; HELD when its answer or its outcome record was not written (never the
@@ -377,13 +384,18 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
             return HELD
         log(f"{name}: a tap already run here; answered from its record")
         return reply(outcome.answer(rec))
-    if not core_waits(workspace):
+    if not worker and not core_waits(workspace):
         return ""
-    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace))
+    verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
+                                       platform_taps=agent_card.declared_platform_taps(workspace))
+    handlers = WORKER_TAP_HANDLERS if worker else TAP_HANDLERS
+    if worker and (verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers
+                   or not _worker_lane(workspace, verdict.lane)):
+        return ""       # anything else, a forged click or a card posted on another lane included, is the worker's
     if verdict.verdict == agent_card.FORGED:
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
         return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD
-    if verdict.verdict != agent_card.COMMAND or verdict.handler not in TAP_HANDLERS:
+    if verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers:
         return ""
     nonce = outcome.claim(workspace, task, limit_s=TAP_TIMEOUT_S)
     if nonce is None:
@@ -457,8 +469,10 @@ def _answer_of(stdout) -> str:
         return ""
     if not isinstance(out, dict):
         return ""
-    line = str(out.get("say") or out.get("why") or "").strip()
-    return line or ("[no-send]" if out.get("event_id") or out.get("status") in ("posted", "asked") else "")
+    # A handler that posted its own answer already showed its line there: saying it too is a second copy.
+    if out.get("event_id") or out.get("status") in ("posted", "asked"):
+        return "[no-send]"
+    return str(out.get("say") or out.get("why") or "").strip()
 
 
 def _claimed(workspace: Path, task: str) -> bool:
@@ -469,10 +483,48 @@ def _claimed(workspace: Path, task: str) -> bool:
         return False
 
 
+# While a recognised task is being answered here, the core's Stop hook must not hand it to the core too
+# (task_delegation is its one "held" predicate). The result's publish clears the mark.
+HOLD_TTL_S = 300
+
+
+def _hold(task_file: Path, workspace: Path, held: list) -> Optional[str]:
+    """'' once this run holds the task; HELD while another holder's live marker stands (the watcher
+    retries); None when no hold could be taken, so nothing is posted and the core takes the task."""
+    try:
+        import task_delegation
+        token = task_delegation.acquire(workspace, Path(task_file).stem, HOLD_TTL_S, task_file=task_file)
+    except (OSError, ValueError, ImportError):
+        return None
+    if token is None:
+        return HELD
+    held.append(token)
+    return ""
+
+
+def _release(task_file: Path, workspace: Path, token: str) -> None:
+    try:
+        import task_delegation
+        task_delegation.release(workspace, Path(task_file).stem, token)
+    except (OSError, ValueError, ImportError):
+        pass
+
+
 def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = _REPO,
-              run=subprocess.run, log=None) -> str:
-    """ANSWERED, HELD (recognised, its line not written: never the core's, the watcher holds and retries it),
-    or '' (not ours, or not done: the core takes it)."""
+              run=subprocess.run, log=None, worker: bool = False) -> str:
+    """ANSWERED, HELD (recognised, its line not written or another holder has it: never the core's, the
+    watcher holds and retries it), or '' (not ours, or not done: the core takes it)."""
+    held = []
+    if worker:
+        verdict = _worker_intercept(task_file, workspace, results_dir, repo, run, log, held)
+    else:
+        verdict = _intercept(task_file, workspace, results_dir, repo, run, log, held)
+    if held and verdict != ANSWERED:
+        _release(task_file, workspace, held[0])     # not answered: a held retry must find no hold of ours
+    return verdict
+
+
+def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
@@ -494,12 +546,20 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
             return ""
         if asked is None:
             return ""
+        hold = _hold(task_file, workspace, held)
+        if hold is None or hold:
+            log(f"{Path(task_file).name}: {'another holder has it' if hold else 'no hold taken'}; not answered here")
+            return hold or ""
         line = not_owner_line(asked, workspace, repo, run)
         if not any(say_in_room(results_dir, Path(task_file).name, line) for _ in range(SAY_TRIES)):
             log(f"{Path(task_file).name}: the line to a {asked['tier']} sender was not written; held from the core")
             return HELD
         log(f"{Path(task_file).name}: a {asked['tier']} sender asked about the account or model; answered in one line")
         return ANSWERED
+    hold = _hold(task_file, workspace, held)
+    if hold is None or hold:
+        log(f"{Path(task_file).name}: {'another holder has it' if hold else 'no hold taken'}; no card posted here")
+        return hold or ""
     line = in_room(text, workspace)
     if line:
         line = limit_in_room(workspace) or line     # out of usage: the limit is the answer in a room too
@@ -522,14 +582,60 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
     return ANSWERED
 
 
+def _worker_lane(workspace: Path, lane: str) -> bool:
+    """Whether `lane` is the connection of one of the pool's workers: the lane its own cards are posted on."""
+    import connections
+    return bool(lane) and any(r.get("worker") and r.get("instance") == lane for r in connections.read_rows(workspace))
+
+
+def worker_dm(workspace: Path, room: str) -> bool:
+    """Whether `room` is the owner's checked DM with one of the pool's workers."""
+    import connections
+    return any(r.get("worker") and connections.owner_dm(r, workspace) == room
+               for r in connections.read_rows(workspace)) if room else False
+
+
+def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
+    """A worker's: a tap on its own model card, or the owner's bare model request in their DM with it."""
+    log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
+    name = Path(task_file).name
+    try:
+        text = Path(task_file).read_text(encoding="utf-8", errors="replace")
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, worker=True)
+        if tapped:
+            return tapped
+        req = request(text, workspace)
+        if req is None or req.get("kinds") not in (["model"], ["account"]) or in_room(text, workspace) \
+                or not worker_dm(workspace, req["room"]):
+            return ""
+    except Exception as exc:  # noqa: BLE001 - never stand between a task and the worker
+        if _claimed(workspace, Path(task_file).stem):
+            log(f"{name}: a claimed tap failed here ({type(exc).__name__}); held, never the worker's")
+            return HELD
+        log(f"{name}: not read ({type(exc).__name__}); the worker takes it")
+        return ""
+    hold = _hold(task_file, workspace, held)
+    if hold is None or hold:
+        return hold or ""
+    if not post(req, workspace, repo, run):
+        log(f"{name}: the worker's card was not posted; the worker takes it")
+        return ""
+    kind = req["kinds"][0]
+    if not answer(results_dir, name, kind):
+        log(f"{name}: the worker's {kind} card was posted but the result was not written")
+    log(f"{name}: posted the worker's {kind} card; answered without the worker")
+    return ANSWERED
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("task_file")
     ap.add_argument("--workspace", required=True)
     ap.add_argument("--results-dir", required=True)
     ap.add_argument("--repo", default=str(_REPO))
+    ap.add_argument("--worker", action="store_true", help="a pool worker's watcher: its own model card only")
     a = ap.parse_args(argv)
-    verdict = intercept(Path(a.task_file), Path(a.workspace), Path(a.results_dir), Path(a.repo))
+    verdict = intercept(Path(a.task_file), Path(a.workspace), Path(a.results_dir), Path(a.repo), worker=a.worker)
     if not verdict:
         return 1
     print(verdict, flush=True)  # the watcher needs this word, so a stub interpreter never swallows a task

@@ -13,11 +13,14 @@ Runs on the stock macOS interpreter (3.9) as well as 3.12: no `X | Y` runtime
 annotations, no walrus-in-comprehension, no tomllib.
 """
 
+import http.server
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
 from unittest import mock
 from pathlib import Path
 
@@ -147,6 +150,181 @@ class CloudOriginPrecedence(unittest.TestCase):
             "report-usage.py still reads AG2_CLOUD_ORIGIN ad-hoc from os.environ",
         )
         self.assertIn("def resolve_cloud_origin(", src)
+
+
+class BearerStaysWithItsCloud(unittest.TestCase):
+    """The bare AG2_CLOUD_TOKEN is production's (cloud_auth's pairing): an install whose Cloud is
+    another one, such as dev.s.space's, must not send it there."""
+
+    PROD = "https://sutando.s.space"
+    DEV = "https://dev-sutando.s.space"
+
+    def reporter(self, vault, mxid, network=False, **env_extra):
+        sys.path.insert(0, str(SKILL.parents[1] / "src"))
+        import cloud_auth  # noqa: E402
+
+        store = {k if k == "AG2_CLOUD_TOKEN" else cloud_auth.origin_vault_key(k): v for k, v in vault.items()}
+
+        def get_vault_key(key):
+            if key not in store:
+                raise KeyError(key)
+            return store[key]
+
+        fake = type(sys)("vault_intercept")
+        fake.get_vault_key = get_vault_key
+        drop = ("AG2_CLOUD_ORIGIN", "AG2SPACE_USER_ID", "SUTANDO_APP_SUPPORT", "SUTANDO_PACKAGED")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env.update(env_extra, AGENT_MXID=mxid)
+        for p in (mock.patch.dict(sys.modules, {"vault_intercept": fake}), mock.patch.dict(os.environ, env, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        spec = importlib.util.spec_from_file_location("report_usage_bearer", SKILL / "scripts" / "report-usage.py")
+        ru = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ru)
+        sent = []
+
+        class Resp:
+            def read(self):
+                return b'{"accepted": 1}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def record(req, timeout=None):
+            sent.append((req.full_url, req.get_header("Authorization")))
+            return Resp()
+
+        if not network:
+            ru._open = record
+            # A send still on the default opener is recorded here, never put on the network.
+            p = mock.patch.object(urllib.request, "urlopen", record)
+            p.start()
+            self.addCleanup(p.stop)
+        return ru, sent
+
+    def report(self, ru):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        log = Path(td.name) / "skill-usage-log.jsonl"
+        log.write_text(json.dumps({"slug": "some-skill", "ts": 1785400000}) + "\n", encoding="utf-8")
+        self.assertEqual(ru._report(Path(td.name), log, log.with_suffix(".jsonl.reporting")), 0)
+        return log
+
+    def test_a_dev_install_never_sends_the_production_token(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:dev.s.space")
+        self.assertEqual(ru.CLOUD, self.DEV)
+        log = self.report(ru)
+        self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_a_dev_cloud_chosen_by_env_never_gets_the_production_token(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space", AG2_CLOUD_ORIGIN=self.DEV)
+        self.report(ru)
+        self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
+
+    def test_without_core_a_dev_cloud_never_gets_the_production_token(self):
+        for name, mxid, env in (("by env", "@agent:s.space", {"AG2_CLOUD_ORIGIN": self.DEV}),
+                                ("by identity", "@agent:dev.s.space", {})):
+            with self.subTest(name):
+                ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, mxid, **env)
+                with mock.patch.dict(sys.modules, {"cloud_auth": None}):
+                    log = self.report(ru)
+                self.assertEqual(sent, [], "the production bearer was sent to another Cloud")
+                self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_without_core_or_its_dotspace_nothing_is_sent(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        with mock.patch.dict(sys.modules, {"cloud_auth": None, "dotspace": None}):
+            log = self.report(ru)
+        self.assertEqual(sent, [], "a token was sent with no way to tell production apart")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_a_redirect_never_carries_the_bearer_off_its_cloud(self):
+        """Real sockets, no replaced opener: the Cloud answers 302 to a second host."""
+        reached = []
+
+        class Elsewhere(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                reached.append(self.headers.get("Authorization"))
+                body = b'{"accepted": 1}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+
+        elsewhere = self.serve(Elsewhere)
+        asked = []
+
+        class Cloud(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                asked.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{elsewhere.server_port}/api/skills/usage")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        cloud = f"http://127.0.0.1:{self.serve(Cloud).server_port}"
+        drop_proxies = {k: "" for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")}
+        ru, _ = self.reporter({cloud: "sutk_local"}, "@agent:s.space", network=True,
+                              AG2_CLOUD_ORIGIN=cloud, no_proxy="*", **drop_proxies)
+        log = self.report(ru)
+        self.assertEqual(asked, ["Bearer sutk_local"], "the report never reached its Cloud")
+        self.assertEqual(reached, [], "the bearer followed the redirect to another host")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def serve(self, handler):
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_a_dev_install_sends_its_own_token_to_its_own_cloud(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod", self.DEV: "sutk_dev"}, "@agent:dev.s.space")
+        self.report(ru)
+        self.assertEqual(sent, [(self.DEV + "/api/skills/usage", "Bearer sutk_dev")])
+
+    def test_a_production_install_still_sends_the_bare_token(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        self.assertEqual(ru.CLOUD, self.PROD)
+        self.report(ru)
+        self.assertEqual(sent, [(self.PROD + "/api/skills/usage", "Bearer sutk_prod")])
+
+    def test_a_desktop_sign_out_is_not_undone_by_an_older_session(self):
+        import cloud_auth  # noqa: E402
+
+        vault = {self.PROD: cloud_auth.SIGNED_OUT_SENTINEL, cloud_auth.RETIRED_CLOUD_ORIGINS[0]: "sutk_retired"}
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        ru, sent = self.reporter(vault, "@agent:s.space", SUTANDO_APP_SUPPORT=td.name)
+        log = self.report(ru)
+        self.assertEqual(sent, [], "the signed-out desktop's older session was used")
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_without_a_vault_nothing_is_sent(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        with mock.patch.dict(sys.modules, {"vault_intercept": None}):
+            log = self.report(ru)
+        self.assertEqual(sent, [])
+        self.assertTrue(log.read_text(encoding="utf-8").strip(), "the usage log was not kept")
+
+    def test_without_core_the_bare_key_is_sent_as_before(self):
+        ru, sent = self.reporter({"AG2_CLOUD_TOKEN": "sutk_prod"}, "@agent:s.space")
+        with mock.patch.dict(sys.modules, {"cloud_auth": None}):
+            self.report(ru)
+        self.assertEqual(sent, [(self.PROD + "/api/skills/usage", "Bearer sutk_prod")])
 
 
 if __name__ == "__main__":

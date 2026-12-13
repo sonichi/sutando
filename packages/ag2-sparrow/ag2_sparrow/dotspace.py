@@ -17,8 +17,8 @@ who operates it. Whether a server IS a DotSpace is therefore decided by the regi
      server is trusted without any round trip; an explicit `dotspace_for(server)` with the
      real fetch still reads its well-known, only to fill the fields config left unset.
      `cloud_origin` is set only where that instance has its own Sutando Cloud (today
-     ag2.space and dev.ag2.space); whether Cloud is per DotSpace or shared is undecided, so
-     the other defaults carry none and callers fall back to the shared production Cloud,
+     ag2.space, dev.ag2.space and dev.s.space); whether Cloud is per DotSpace or shared is
+     undecided, so s.space carries none and callers fall back to the shared production Cloud,
      `PRODUCTION_CLOUD_ORIGIN`, which no instances list can empty.
   2. the homeserver's own declaration, `https://<host>/.well-known/matrix/client`, in an AG2
      block under the key `space.ag2.dotspace`, is CAPABILITY DISCOVERY, never classification::
@@ -162,7 +162,8 @@ DEFAULT_INSTANCES: Tuple[Dict[str, str], ...] = (
     {"server": "dev.ag2.space", "gateway_host": "dev-chat.ag2.space", "app_origin": "https://dev-chat.ag2.space",
      "cloud_origin": "https://dev-sutando.ag2.space", "mcp_url": "https://dev-mcp.ag2.space/mcp"},
     {"server": "s.space", "gateway_host": "chat.s.space", "app_origin": "https://chat.s.space", "mcp_url": "https://mcp.s.space/mcp"},
-    {"server": "dev.s.space", "gateway_host": "dev-chat.s.space", "app_origin": "https://dev-chat.s.space", "mcp_url": "https://dev-mcp.s.space/mcp"},
+    {"server": "dev.s.space", "gateway_host": "dev-chat.s.space", "app_origin": "https://dev-chat.s.space",
+     "cloud_origin": "https://dev-sutando.s.space", "mcp_url": "https://dev-mcp.s.space/mcp"},
 )
 
 MXID_ENV_KEYS = ("AGENT_MXID", "AG2SPACE_USER_ID")

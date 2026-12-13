@@ -75,3 +75,25 @@ _t61_scenario() {
 }
 # One sync each, in the order given ("A B" or "B A").
 _sync_order() { local h; for h in $1; do SYNC_MODE=(--default); if [ "$h" = A ]; then _sync_a SUTANDO_SYNC_MAX_FILE_MB=1; else _sync_b; fi; done; }
+
+# Both hosts and the vault have notes/credentials.json (it got in before the guard); A then
+# edits it, and the guard keeps that edit local. $1 = test id.
+_held_cred_scenario() {
+  _two_hosts "$1" "$PUB_REPO"
+  SYNC_MODE=(--pull-only); _sync_a; SYNC_MODE=(--push-only); _sync_a
+  echo v1 > "$T_A/notes/credentials.json"; git -C "$T_A" add -f notes/credentials.json; git -C "$T_A" commit -qm "pre-guard credentials"
+  _sync_a
+  SYNC_MODE=(--default); _sync_b
+  echo v2-local > "$T_A/notes/credentials.json"; _sync_a
+  t_v2=$(echo v2-local | git hash-object --stdin)
+}
+_held_copy() { cat "$T_A"/.git/sutando-held-back/*/notes/credentials.json 2>/dev/null || echo none; }
+_vault_has_v2() { git --git-dir="$T_VAULT" cat-file -e "$t_v2" 2>/dev/null && echo present || echo absent; }
+
+# Peer edits the held file and deletes two notes, so A's pull trips the deletion tripwire.
+_held_cred_tripwire() {
+  _held_cred_scenario "$1"
+  echo v3-peer > "$T_B/notes/credentials.json"; git -C "$T_B" rm -q notes/a.md notes/b.md
+  git -C "$T_B" commit -qam "older peer edits credentials, deletes notes"; SYNC_MODE=(--push-only); _sync_b
+  mkdir -p "$T_ROOT/bin"
+}
