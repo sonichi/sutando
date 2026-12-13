@@ -239,27 +239,45 @@ def room_client(workspace: Path, adapter: Optional[Path] = None) -> Tuple[object
     return store.client, room
 
 
-def sync(workspace: Path, client, host: str) -> Tuple[List[str], List[str]]:
-    """(filed ids, errors): each held record pushed to the room, then marked at the rev it pushed;
-    a record the room may not hold (`cells` None) is marked without being sent."""
-    filed, errors = [], []
-    for rec in [r for r in read(workspace) if int(r.get("rev") or 0) > int(r.get("synced_rev") or 0)]:
-        rid, rev = row_id(rec["id"]), int(rec.get("rev") or 0)
-        row = cells(rec, host)
-        try:
-            if row is not None:
-                res = client.add_row(SCHEMA, rid, row, body(rec)) or {}
-                if not res.get("created"):
-                    client.set_cells(SCHEMA, rid, row)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{rec['id']}: {type(exc).__name__}: {exc}")
-            continue
+def _dirty(r: dict) -> bool:
+    return int(r.get("rev") or 0) > int(r.get("synced_rev") or 0)
 
-        def _mark(records, cid=rec["id"], rev=rev):
-            for r in records:
-                if r.get("id") == cid:
-                    r["synced_rev"] = max(int(r.get("synced_rev") or 0), rev)
-        mutate(workspace, _mark)
-        if row is not None:
-            filed.append(rec["id"])
+
+@contextmanager
+def _sync_lock(workspace: Path):
+    from file_lock import locked_file  # noqa: PLC0415
+    path = store_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with locked_file(path.with_name(path.name + ".sync.lock")):
+        yield
+
+
+def sync(workspace: Path, client, host: str) -> Tuple[List[str], List[str]]:
+    """(filed ids, errors): one sync at a time per workspace (its own lock, so store writers wait
+    only on the store lock). Each held record is re-read just before its room write, and marked
+    synced only if its rev is still the one pushed; a record changed meanwhile stays held for the
+    next pass. A record the room may not hold (`cells` None) is marked without being sent."""
+    filed, errors = [], []
+    with _sync_lock(workspace):
+        for cid in [r["id"] for r in read(workspace) if _dirty(r)]:
+            rec = next(r for r in read(workspace) if r.get("id") == cid)
+            rid, rev = row_id(cid), int(rec.get("rev") or 0)
+            row = cells(rec, host)
+            try:
+                if row is not None:
+                    res = client.add_row(SCHEMA, rid, row, body(rec)) or {}
+                    if not res.get("created"):
+                        client.set_cells(SCHEMA, rid, row)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{cid}: {type(exc).__name__}: {exc}")
+                continue
+
+            def _mark(records, cid=cid, rev=rev):
+                for r in records:
+                    if r.get("id") == cid and int(r.get("rev") or 0) == rev:
+                        r["synced_rev"] = rev
+                        return True
+                return False
+            if mutate(workspace, _mark) and row is not None:
+                filed.append(cid)
     return filed, errors

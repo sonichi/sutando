@@ -538,6 +538,57 @@ class PublisherInProcess(_Ws):
             self.assertFalse(mod.is_task_result("results/proactive-task-1.txt"))
 
 
+class SyncOrder(_Ws):
+    """An older room write that finishes last never leaves the room row behind the record."""
+
+    def test_a_change_during_the_room_write_stays_held_and_the_next_sync_repairs_it(self):
+        room = FakeRoom()
+        a = self.add(FIRE, h=hooks(room=room))
+        store.mutate(self.ws, lambda recs: [store.touch(r) for r in recs])
+        real = room.set_cells
+
+        def closing_write(schema, row, cells):
+            real(schema, row, cells)
+            room.set_cells = real
+            store.close(self.ws, a, "done")
+        room.set_cells = closing_write
+        self.assertEqual(store.sync(self.ws, room, "host-a"), ([], []))
+        self.assertEqual(room.rows[store.row_id(a)]["status"], "open")
+        self.assertLess(self.rec(a)["synced_rev"], self.rec(a)["rev"])
+        self.assertEqual(store.sync(self.ws, room, "host-a"), ([a], []))
+        self.assertEqual(room.rows[store.row_id(a)]["status"], "done")
+        self.assertEqual(self.rec(a)["synced_rev"], self.rec(a)["rev"])
+
+    def test_two_interleaved_syncs_end_at_the_newest_state(self):
+        room = FakeRoom()
+        a = self.add(FIRE, h=hooks(room=room))
+        store.mutate(self.ws, lambda recs: [store.touch(r) for r in recs])
+        real = room.set_cells
+        in_write, second_done = threading.Event(), threading.Event()
+
+        def slow_write(schema, row, cells):
+            if cells["status"] == "open":
+                in_write.set()
+                second_done.wait(1.5)  # with syncs serialized the second cannot finish first
+            real(schema, row, cells)
+        room.set_cells = slow_write
+        first = threading.Thread(target=store.sync, args=(self.ws, room, "host-a"))
+        first.start()
+        self.assertTrue(in_write.wait(10))
+        store.close(self.ws, a, "done")
+
+        def second():
+            store.sync(self.ws, room, "host-a")
+            second_done.set()
+        t2 = threading.Thread(target=second)
+        t2.start()
+        first.join(20)
+        t2.join(20)
+        store.sync(self.ws, room, "host-a")
+        self.assertEqual(room.rows[store.row_id(a)]["status"], "done")
+        self.assertEqual(self.rec(a)["synced_rev"], self.rec(a)["rev"])
+
+
 class Paths(_Ws):
     """Error and fallback branches of the skill's scripts."""
 
