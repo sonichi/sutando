@@ -7,7 +7,6 @@ isolate_os_environ()
 
 import ast
 import importlib.util
-import os
 import signal
 import subprocess
 import sys
@@ -201,13 +200,13 @@ class TestPortPressure(unittest.TestCase):
         self.assertEqual(self.budgets, [10.0])
 
     def test_real_timeout_kills_the_probes_own_child(self):
-        pids = []
+        procs = []
         real_popen = subprocess.Popen
 
         class Recording(real_popen):
             def __init__(self, argv, *a, **kw):
                 super().__init__(["sleep", "977"], *a, **kw)
-                pids.append(self.pid)
+                procs.append(self)
 
         try:
             with mock.patch.object(self.hc.subprocess, "Popen", Recording):
@@ -215,15 +214,13 @@ class TestPortPressure(unittest.TestCase):
                                                           sleep=lambda s: None)
             self.assertEqual(r["status"], "warn", r)
             self.assertIn("measurement unavailable: netstat did not finish within 0.5 s", r["detail"])
-            self.assertEqual(len(pids), 1)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pids[0], 0)
+            self.assertEqual(len(procs), 1)
+            self.assertEqual(procs[0].poll(), -signal.SIGKILL)
         finally:
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
     def test_no_parsable_data_lines_is_none(self):
         self.assertIsNone(self.hc.ephemeral_socket_counts(HEADER, FIRST, LAST))
