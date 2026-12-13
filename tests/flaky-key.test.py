@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""skills/flaky-to-author/scripts/flaky_key.py: the identity of a flaky-test tracker issue and the run links it may publish.
+
+- make_key / read_key round-trip any repo, file and scenario, even one holding "-->" or "}";
+  a body with no key, a malformed one or one missing a field reads as None.
+- key_matches is exact on file and scenario; only the repo ignores case.
+- canonical_run accepts only https://github.com/<repo>/actions/runs/<id>[/job/<id>] in the given
+  repo and rebuilds it from the ids, so query, fragment and trailing slash never survive.
+- runs_in / all_runs find those links in prose, canonical and de-duplicated.
+- scenarios / scenario_titles list a test file's scenarios in file order: Python test functions and
+  classes, quoted test()/it()/describe() titles (.only/.skip and .each table forms), and pytest
+  parametrize ids; a call-shaped string counts too, which errs toward refusing.
+- cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
+  flake; the scenario runs to the end of the line, and only whole lines count.
+"""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "flaky-to-author" / "scripts"))
+import flaky_key as fk  # noqa: E402
+
+
+class Key(unittest.TestCase):
+    def test_round_trip(self):
+        for scenario in ("test_x", "drains the queue", "odd --> }{ name"):
+            body = f"text\n\n{fk.make_key('o/r', 'tests/a b.test.ts', scenario)}\n"
+            self.assertEqual(fk.read_key(body), {"repo": "o/r", "file": "tests/a b.test.ts",
+                                                 "scenario": scenario})
+
+    def test_absent_or_malformed_is_none(self):
+        for body in ("", "no key", "<!-- flaky-key {not json} -->",
+                     '<!-- flaky-key {"repo": "o/r", "file": "f"} -->', None):
+            self.assertIsNone(fk.read_key(body))
+
+    def test_match_is_exact(self):
+        key = fk.read_key(fk.make_key("O/R", "tests/t.py", "test_a"))
+        self.assertTrue(fk.key_matches(key, "o/r", "tests/t.py", "test_a"))
+        self.assertFalse(fk.key_matches(key, "o/r", "tests/t.py", "test_ab"))
+        self.assertFalse(fk.key_matches(key, "o/r", "tests/T.py", "test_a"))
+        self.assertFalse(fk.key_matches(None, "o/r", "tests/t.py", "test_a"))
+
+
+class Run(unittest.TestCase):
+    def test_canonical(self):
+        cases = {
+            "https://github.com/o/r/actions/runs/1": "https://github.com/o/r/actions/runs/1",
+            "https://GitHub.com/O/R/actions/runs/1/job/2/?x=1#frag": "https://github.com/o/r/actions/runs/1/job/2",
+            " https://github.com/o/r/actions/runs/1/ ": "https://github.com/o/r/actions/runs/1",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(fk.canonical_run(raw, "o/r"), want, raw)
+
+    def test_refused(self):
+        for raw in ("http://github.com/o/r/actions/runs/1", "https://github.com/o/x/actions/runs/1",
+                    "https://github.com.evil.example/o/r/actions/runs/1", "https://u@github.com/o/r/actions/runs/1",
+                    "https://github.com/o/r/actions/runs/1/attempts/2", "https://github.com/o/r/actions/runs/abc",
+                    "https://github.com/o/r/pull/1", "", None):
+            self.assertIsNone(fk.canonical_run(raw, "o/r"), raw)
+        self.assertIsNone(fk.canonical_run("https://[github.com/o/r/actions/runs/1", "o/r"))
+
+    def test_runs_in_prose(self):
+        text = ("failed in https://github.com/o/r/actions/runs/5?pr=1, again "
+                "(https://github.com/o/r/actions/runs/5/job/6) and https://github.com/x/y/actions/runs/7.")
+        self.assertEqual(fk.runs_in(text, "o/r"), ["https://github.com/o/r/actions/runs/5",
+                                                    "https://github.com/o/r/actions/runs/5/job/6"])
+
+    def test_all_runs_keeps_each_repo(self):
+        text = ("https://github.com/O/R/actions/runs/5?x=1 and https://github.com/x/y/actions/runs/7/job/8, "
+                "https://github.com/o/r/pull/1")
+        self.assertEqual(fk.all_runs(text), ["https://github.com/O/R/actions/runs/5",
+                                             "https://github.com/x/y/actions/runs/7/job/8"])
+
+
+class Cite(unittest.TestCase):
+    def test_round_trip_and_rest_of_line_scenario(self):
+        line = fk.cite_line("o/r", 12, "tests/t.test.ts", "drains the queue")
+        self.assertEqual(line, "flaky: o/r#12 tests/t.test.ts::drains the queue")
+        text = f"Skip these?\n{line}\n  flaky: a/b#3 tests/x.py::test_x  \n{line}\n"
+        self.assertEqual([(c["repo"], c["number"], c["file"], c["scenario"]) for c in fk.parse_cites(text)],
+                         [("o/r", 12, "tests/t.test.ts", "drains the queue"), ("a/b", 3, "tests/x.py", "test_x")])
+
+    def test_only_whole_lines_count(self):
+        for text in ("see flaky: o/r#12 tests/t.py::test_a", "flaky: o/r 12 tests/t.py::test_a",
+                     "flaky: o/r#12 tests/t.py test_a", "flaky: test_a in tests/t.py"):
+            self.assertEqual(fk.parse_cites(text), [], text)
+
+
+
+class Titles(unittest.TestCase):
+    def test_python_js_and_parameterized_scenarios(self):
+        src = ('test("drains the queue", () => {});\nit.only(\'retries once\', async () => {});\n'
+               'describe.each([1])(`suite %s`, () => {});\ntest.each`\n a\n ${1}\n`("table %s", () => {});\n'
+               'test.skip("drains the queue", () => {});\nconst s = "test(\'not a call\')";\n'
+               '@pytest.mark.parametrize("x", [1, 2], ids=["one", "two"])\ndef test_a(x): pass\n'
+               'class TestB:\n    async def test_c(self): pass\n    def helper(self): pass\n'
+               'CASES = [pytest.param(3, id="three")]\n')
+        self.assertEqual(fk.scenario_titles(src),
+                         ["drains the queue", "retries once", "suite %s", "table %s", "not a call",
+                          "one", "two", "test_a", "TestB", "test_c", "three"])
+        self.assertEqual([(t, line, kind) for t, line, kind in fk.scenarios(src) if t in ("table %s", "test_a")],
+                         [("table %s", 3, "call"), ("test_a", 10, "def")])
+        self.assertEqual(fk.scenario_titles(""), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
