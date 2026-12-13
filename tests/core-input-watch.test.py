@@ -2164,6 +2164,71 @@ def _owes_cmd(out, code=0):
     return [sys.executable, "-c", f"import sys; print({out!r}); sys.exit({code})"]
 
 
+class TestMonitorLoopRecapturesAfterTheOwesQuery(unittest.TestCase):
+    """The seat monitor's own loop: a pool query that ran this tick (a cache miss) may have taken
+    seconds, so the frame captured before it is never classified or acted on; the next capture is."""
+
+    def _run(self, frames, answer=True, on_query=None):
+        import tempfile
+        from unittest.mock import patch
+        frames = list(frames)
+        captured, seen, replied = [], [], []
+        out = os.path.join(tempfile.mkdtemp(), "core-supervisor.worker-1.json")
+
+        class _RH:
+            TMUX_SOCKET = SESSION = None
+
+            def derive(self):
+                return {"health": "idle", "signals": {"process": True}}
+
+        def capture(sock, sess):
+            pane = frames.pop(0) if len(frames) > 1 else frames[0]
+            captured.append(pane)
+            return pane
+
+        def query(cmd):
+            if on_query:
+                on_query(frames)
+            return answer
+
+        def switch(memo, ws, sock, sess, runtime, seat, state, kind, prompt, now, enabled=True):
+            seen.append((state, kind))
+            return None, memo
+        argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", "sutando-worker-1",
+                "--out", out, "--once", "--stable", "1", "--no-chat-escalation", "--seat", "worker 1",
+                "--quota-card-script", "", "--owes-work-cmd", "pool-owes worker-1"]
+        with patch.object(_mod, "capture_styled", capture), \
+                patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
+                patch.object(_mod, "gateway_alive", lambda *a: True), \
+                patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
+                patch.object(_mod, "session_runtime", lambda *a: "claude"), \
+                patch.object(_mod, "run_owes_cmd", query), \
+                patch.object(_mod, "auto_switch_step", switch), \
+                patch.object(_mod, "limit_reply_step", lambda ws, cur, *a, **k: replied.append(cur[:2])), \
+                patch.object(_mod, "send_keys", lambda *a: self.fail("no key may be sent")), \
+                patch.object(sys, "argv", argv):
+            main()
+        with open(out) as f:
+            return captured, seen, replied, json.load(f)
+
+    def test_a_banner_that_resolves_while_the_query_runs_is_never_acted_on(self):
+        idle = _REFUSED_UNDER_BANNER.split(_RULE, 1)[0] + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER
+
+        def resolves(frames):
+            frames[:] = [idle]
+        captured, seen, replied, payload = self._run([_REFUSED_UNDER_BANNER], on_query=resolves)
+        self.assertEqual(captured, [_REFUSED_UNDER_BANNER, idle])
+        self.assertEqual(seen, [("idle-ready", None)])
+        self.assertEqual(replied, [("idle-ready", None)])
+        self.assertEqual(payload["state"], "idle-ready")
+
+    def test_control_a_banner_still_standing_is_acted_on_from_the_fresh_frame(self):
+        captured, seen, replied, payload = self._run([_REFUSED_UNDER_BANNER])
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(seen, [("blocked-human", "usage-limit")])
+        self.assertEqual((payload["state"], payload["kind"]), ("blocked-human", "usage-limit"))
+
+
 class TestWorkerSeatOwesWorkThroughItsPool(unittest.TestCase):
     """A worker seat refused a task under a limit owes it: the banner holds as a usage limit,
     so auto-switch and the limit hold run. Nothing owed still reads idle; unknown holds."""
@@ -2192,6 +2257,7 @@ class TestWorkerSeatOwesWorkThroughItsPool(unittest.TestCase):
         with patch.object(_mod, "run_owes_cmd", lambda c: calls.append(c) or True):
             memo = {}
             self.assertIs(_mod.owes_work("s", None, ["x"], memo, now=100.0), True)
+            self.assertEqual(memo["asked"], 1)
             self.assertIs(_mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S - 1), True)
             self.assertEqual(len(calls), 1)
             _mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S)

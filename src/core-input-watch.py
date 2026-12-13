@@ -537,16 +537,18 @@ def run_owes_cmd(cmd):
 def owes_work(seat, workspace, owes_cmd=None, memo=None, now=None):
     """Whether the seat holds work: True, False, or None when that cannot be read. The core
     reads its own queue. A worker seat's queue is its pool's: it asks the pool's injected
-    `owes_cmd` (answers reused for OWES_CMD_TTL_S through `memo`), and is False without one."""
+    `owes_cmd` (answers reused for OWES_CMD_TTL_S from when the run ended, through `memo`,
+    whose `asked` counts the runs), and is False without one."""
     if seat:
         if not owes_cmd:
             return False
+        fixed_now = now is not None
         now = time.monotonic() if now is None else now
         if memo is not None and memo.get("at") is not None and now - memo["at"] < OWES_CMD_TTL_S:
             return memo["owes"]
         owes = run_owes_cmd(owes_cmd)
         if memo is not None:
-            memo.update(at=now, owes=owes)
+            memo.update(at=now if fixed_now else time.monotonic(), owes=owes, asked=memo.get("asked", 0) + 1)
         return owes
     queued = core_gate_notice.queued_count(workspace)
     return None if queued is None else queued > 0
@@ -1613,7 +1615,10 @@ def main():
         runtime = session_runtime(a.socket, a.session) or last_runtime
         last_runtime = runtime
         # Asked only under a banner: limit_step reads nothing else of it.
+        asked = owes_memo.get("asked")
         owes = owes_work(a.seat, workspace, owes_cmd, owes_memo) if limit_banner(pane or "") else None
+        if owes_memo.get("asked") != asked:
+            continue  # the query took time: act only on a frame captured after it, with its answer cached
         limit_stale, banner_baseline = limit_step(pane, banner_baseline, workspace, a.socket, a.session,
                                                    owes_work=owes)
         still, still_s = still_step(pane, still, time.monotonic())
