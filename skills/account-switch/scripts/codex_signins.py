@@ -294,8 +294,6 @@ def use_saved(ws: Path, key: str, home: Path, homes=None) -> tuple:
             if auth_of(ws, identity(before)[0]) != before:
                 return False, "The current sign-in could not be saved to switch back to. Nothing changed."
         write_text_whole(path, want)
-        if path.read_text(encoding="utf-8") != want:
-            raise OSError("it did not read back")
     except (NotSaved, kc.KeychainError, OSError) as e:
         try:
             if before is None:
@@ -465,11 +463,9 @@ def main(argv: Optional[list] = None) -> int:
         if args.cmd == "use":
             ok, words = use_saved(ws, args.key, Path(args.codex_home))
             return _out({"ok": ok, "say": words}, 0 if ok else 1)
-        if args.cmd == "import-desktop":
-            return _out({"ok": True, **import_desktop(ws, [Path(d) for d in args.dirs], retire=args.retire)})
+        return _out({"ok": True, **import_desktop(ws, [Path(d) for d in args.dirs], retire=args.retire)})
     except (NotSaved, kc.KeychainError, OSError) as e:
         return _out({"ok": False, "why": str(e) if not isinstance(e, OSError) else type(e).__name__}, 1)
-    return _out({"ok": False, "why": "unknown verb"}, 2)
 
 
 def _out(obj: dict, rc: int = 0) -> int:

@@ -200,6 +200,104 @@ class CodexStore(Keychain):
         self.assertEqual(xs.auth_of(self.ws, xs.identity(suite.C)[0]), suite.C)
 
 
+class CodexEdges(Keychain):
+    """What goes wrong in the Codex store: each answer keeps the copy it had and names no secret."""
+
+    def test_reads_that_cannot_be_trusted_are_none(self):
+        self.assertIsNone(xs.identity(json.dumps({"tokens": {"access_token": "tok-SECRET-x"}})), "no account named")
+        (self.ws / "state").mkdir()
+        (self.ws / "state" / "codex-signins.json").write_text(json.dumps({"accounts": []}))
+        self.assertEqual(xs._index(self.ws), {})
+        xs.save_current(self.ws, suite.A)
+        key = xs.identity(suite.A)[0]
+        entry = xs._index(self.ws)[key]
+        self.put_item(xs.SAVED_SERVICE, "%%%not-base64", account=f"{key}.{entry['gen']}.0")
+        self.assertIsNone(xs.auth_of(self.ws, key), "a damaged part is no sign-in")
+        with mock.patch.object(xs.kc, "_read", side_effect=xs.kc.KeychainError("security exited 51")):
+            self.assertIsNone(xs.auth_of(self.ws, key))
+        self.assertIsNone(xs._auth_file(str(self.ws)), "a folder is not a sign-in file")
+
+    def test_a_write_that_fails_keeps_what_was_there(self):
+        xs.save_current(self.ws, suite.A)
+        key = xs.identity(suite.A)[0]
+        with mock.patch.object(xs, "PARTS_MAX", 0), self.assertRaises(xs.NotSaved):
+            xs.save_current(self.ws, suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-new"))
+        with mock.patch.object(xs, "_write_index", side_effect=OSError("ro")):
+            with self.assertRaises(xs.NotSaved):
+                xs.save_current(self.ws, suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-new"))
+            with self.assertRaises(xs.NotSaved):
+                xs.save_current(self.ws, suite.B)
+            self.assertEqual(xs.forget(self.ws, key)[0], False)
+        self.assertEqual(xs.auth_of(self.ws, key), suite.A)
+        self.assertEqual(set(xs._index(self.ws)), {key}, "an account that could not be listed is not half-saved")
+        with mock.patch.object(xs.kc, "_delete", side_effect=xs.kc.KeychainError("busy")):
+            self.assertTrue(xs.forget(self.ws, key)[0], "a part left behind names no account")
+        self.assertEqual(xs.forget(self.ws, key)[0], False, "already gone")
+
+    def test_use_refuses_what_it_cannot_read_or_save_and_puts_the_old_one_back(self):
+        home = self.ws / "home"
+        home.mkdir()
+        xs.save_current(self.ws, suite.B)
+        b = xs.identity(suite.B)[0]
+        self.assertFalse(xs.use_saved(self.ws, "0" * 16, home, homes=[])[0])
+        self.assertEqual(xs.use_saved(self.ws, b, home, homes=[]), (True, "Switched to bob@work.io."), "no sign-in there yet")
+        self.assertEqual(xs.use_saved(self.ws, b, home, homes=[])[1], "Already using bob@work.io.")
+        (home / "auth.json").unlink()
+        (home / "auth.json").mkdir()
+        self.assertIn("could not be read", xs.use_saved(self.ws, b, home, homes=[])[1])
+        (home / "auth.json").rmdir()
+        (home / "auth.json").write_text(suite.A)
+        with mock.patch.object(xs, "auth_of", side_effect=lambda ws, key: suite.B if key == b else None):
+            self.assertIn("could not be saved", xs.use_saved(self.ws, b, home, homes=[])[1])
+        import local_record
+        with mock.patch.object(local_record, "write_text_whole", side_effect=OSError("ro")):
+            self.assertIn("could not be put back", xs.use_saved(self.ws, b, home, homes=[])[1])
+        real = local_record.write_text_whole
+        calls = []
+
+        def first_fails(path, text):
+            calls.append(text)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            return real(path, text)
+        with mock.patch.object(local_record, "write_text_whole", side_effect=first_fails):
+            ok, words = xs.use_saved(self.ws, b, home, homes=[])
+        self.assertEqual((ok, (home / "auth.json").read_text()), (False, suite.A), words)
+        self.assertIn("Nothing changed.", words)
+        (home / "auth.json").unlink()
+        calls.clear()
+        with mock.patch.object(local_record, "write_text_whole", side_effect=OSError("ro")):
+            self.assertFalse(xs.use_saved(self.ws, b, home, homes=[])[0])
+        self.assertFalse((home / "auth.json").exists(), "a home with no sign-in is left with none")
+
+    def test_import_names_each_file_it_cannot_take_and_retires_only_what_reads_back(self):
+        own = self.app / "accounts" / "codex"
+        own.mkdir(parents=True)
+        (own / ("f" * 16 + ".json")).write_text(json.dumps({"label": "x", "auth": suite.A}))  # not A's key
+        xs.save_current(self.ws, suite.B)
+        legacy = xs.legacy_key(suite.B)
+        (own / f"{legacy}.json").write_text(json.dumps({"label": "bob@work.io", "auth": suite.B}))
+        (own / f"{xs.identity(suite.C)[0]}.json").write_text(json.dumps({"label": "x", "auth": suite.C}))
+        real_replace = os.replace
+
+        def busy_move(src, dst, *a, **kw):
+            if xs.MIGRATED_DIR in str(dst):
+                raise OSError("busy")
+            return real_replace(src, dst, *a, **kw)
+        with mock.patch.object(xs, "_put", side_effect=xs.NotSaved("the Keychain refused it")), \
+                mock.patch.object(xs.os, "replace", side_effect=busy_move):
+            got = xs.import_desktop(self.ws, [own, self.app / "missing"], retire=True)
+        self.assertEqual(sorted(x["why"] for x in got["left"]), ["its name is not that account's", "the Keychain refused it"])
+        self.assertEqual((got["duplicates"], got["retired"]), (1, 1))
+        self.assertTrue(xs.known_alias(self.ws, legacy), "an earlier key is kept as an alias")
+        self.assertTrue((own / f"{legacy}.json").exists(), "a move that fails leaves the file")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(xs, "import_desktop", side_effect=xs.NotSaved("no")):
+            self.assertEqual(xs.main(["--workspace", str(self.ws), "import-desktop", str(own)]), 1)
+        with contextlib.redirect_stdout(out), mock.patch.object(xs, "import_desktop", side_effect=OSError("ro")):
+            self.assertEqual(xs.main(["--workspace", str(self.ws), "import-desktop", str(own)]), 1)
+
+
 ACCT_A, ACCT_B = suite.ACCT_A, suite.ACCT_B
 # alice in a second organisation: same email, another organisation id.
 ACCT_A2 = dict(ACCT_A, organizationUuid="55555555-eeee-4eee-8eee-555555555555", organizationName="Personal")
@@ -324,6 +422,71 @@ class ClaudeImport(Keychain):
                 self.assertEqual(cs.main(argv), rc, argv)
             self.assertNotIn("tok-SECRET", out.getvalue())
             json.loads(out.getvalue())
+
+
+class ClaudeEdges(ClaudeImport):
+    def test_a_partial_or_refused_profile_proves_nothing(self):
+        self.assertIsNone(cs._profile_account(oauth("x")), "no answer")
+        with mock.patch.object(cs, "_profile_get", return_value=(401, b"")):
+            self.assertIsNone(cs._profile_account(oauth("x")))
+        partial = {"account": {"uuid": "u", "email": ""}, "organization": {"uuid": "o"}}
+        with mock.patch.object(cs, "_profile_get", return_value=(200, json.dumps(partial).encode())):
+            self.assertIsNone(cs._profile_account(oauth("x")))
+        named = {"account": {"uuid": "u", "email": "e@example.com"}, "organization": {"uuid": "o"}}
+        with mock.patch.object(cs, "_profile_get", return_value=(200, json.dumps(named))):
+            self.assertNotIn("organizationName", cs._profile_account(oauth("x")))
+
+    def test_what_cannot_be_read_or_kept_is_left_and_nothing_is_retired(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
+        (self.ws / "state").mkdir(exist_ok=True)
+        (self.ws / "state" / "claude-signins-desktop-seen.json").write_text("[]")
+        with mock.patch.object(cs, "_read", side_effect=cs.KeychainError("security exited 51")):
+            got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual((got["left"][0]["key"], got["retired"]), ("a" * 16, 0))
+        with mock.patch.object(cs, "_keep", side_effect=OSError("ro")):
+            got = cs.import_desktop(self.ws, self.store)
+        self.assertIn("could not be saved here", got["left"][0]["why"])
+        import local_record
+        real = local_record.write_whole
+        with mock.patch.object(local_record, "write_whole",
+                               side_effect=lambda path, rec: (_ for _ in ()).throw(OSError("ro"))
+                               if path.name == cs.DESKTOP_SEEN[1] else real(path, rec)):
+            self.assertEqual(cs.import_desktop(self.ws, self.store)["imported"], ["alice@example.com · Acme"])
+
+    def test_the_cli_says_what_it_cannot_do(self):
+        out = io.StringIO()
+        ws = ["--workspace", str(self.ws)]
+        with contextlib.redirect_stdout(out):
+            with mock.patch.object(cs, "import_desktop", side_effect=OSError("ro")):
+                self.assertEqual(cs.main(ws + ["import-desktop", str(self.store)]), 1)
+            with mock.patch("claude_account.core_config_dir", return_value=None):
+                self.assertEqual(cs.main(ws + ["switch", "a" * 16]), 2)
+            with mock.patch.object(cs, "adopt", return_value={"key": "k", "label": "l", "replaced": False, "fp": "f"}):
+                self.assertEqual(cs.main(ws + ["--config-dir", str(self.ws), "adopt", str(self.ws / "x")]), 0)
+        self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["ok"])
+
+
+class CardImports(Keychain):
+    """The account card's once-per-folder import of the desktop's earlier copies."""
+
+    def test_no_desktop_or_a_moving_one_takes_nothing_and_a_failed_import_is_tried_again(self):
+        from ag2_sparrow.desktop_accounts import DataDirUnsettled
+        acc = suite.acc
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}):
+            with mock.patch.object(acc, "settled_app_data_dir", side_effect=DataDirUnsettled("moving")):
+                self.assertIsNone(acc._desktop_data())
+            with mock.patch.object(acc, "settled_app_data_dir", return_value=None):
+                self.assertIsNone(acc._desktop_data())
+        own = self.app / "accounts" / "codex"
+        own.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)}):
+            with mock.patch.object(acc.codex_signins, "import_desktop", side_effect=OSError("ro")):
+                acc.import_desktop_codex(self.ws)
+            self.assertFalse((self.ws / "state" / "codex-signins-imported.json").exists(), "tried again next card")
+            acc.import_desktop_codex(self.ws)
+            self.assertTrue((self.ws / "state" / "codex-signins-imported.json").exists())
+        with mock.patch.object(acc.codex_signins, "save_current", side_effect=xs.NotSaved("no")):
+            self.assertFalse(acc.save_current(self.ws, suite.A))
 
 
 if __name__ == "__main__":

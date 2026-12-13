@@ -302,34 +302,38 @@ def saved(ws: Optional[Path], current_key: str = "") -> list:
     return codex_signins.saved(ws, current_key) if ws is not None else []
 
 
-def import_desktop_codex(ws: Path) -> None:
-    """The desktop app's earlier Codex copies, added to this store (copies only: the desktop retires its own
-    files once it reads this store); once per data folder, quietly."""
-    app = hosted_app()
+def _desktop_data() -> Optional[Path]:
+    """The desktop app's data folder on this computer; None without one, or while it is moving it."""
     try:
-        app = app or settled_app_data_dir()
+        app = hosted_app() or settled_app_data_dir()
     except DataDirUnsettled:
-        return
-    if app is None:
-        return
-    stores = [Path(app).joinpath(*STORE_SUB)]
-    try:
-        ext = external_store_dir(data=Path(app))
-    except DataDirUnsettled:
-        ext = None
-    stores += [ext] if ext is not None else []
-    stores = [d for d in stores if d.is_dir()]
-    mark = ws / "state" / "codex-signins-imported.json"
+        return None
+    return Path(app) if app else None
+
+
+def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
+    """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly."""
+    mark = ws / "state" / mark_name
     seen = _read_json(mark).get("stores") or []
-    todo = [d for d in stores if str(d) not in seen]
+    todo = [d for d in stores if d.is_dir() and str(d) not in seen]
     if not todo:
         return
     try:
-        got = codex_signins.import_desktop(ws, todo)
+        got = importer(todo)
         from local_record import write_whole
-        write_whole(mark, {"stores": sorted({*seen, *(str(d) for d in todo)}), "left": len(got["left"])})
+        write_whole(mark, {"stores": sorted({*seen, *map(str, todo)}), "left": len(got["left"])})
     except (codex_signins.NotSaved, signins.KeychainError, OSError):
         pass  # tried again on the next card
+
+
+def import_desktop_codex(ws: Path) -> None:
+    """The desktop app's earlier Codex copies, added to this store once per data folder (the desktop retires
+    its own files once it reads this store)."""
+    app = _desktop_data()
+    if app is not None:
+        ext = external_store_dir(data=app)
+        _import_once(ws, "codex-signins-imported.json", [app.joinpath(*STORE_SUB), *([ext] if ext else [])],
+                     lambda todo: codex_signins.import_desktop(ws, todo))
 
 
 def shown_names(entries: list) -> dict:
@@ -350,25 +354,12 @@ def held_elsewhere(core_home: Path, key: str, homes=None) -> bool:
 
 
 def import_desktop_claude(ws: Path) -> None:
-    """The desktop app's earlier copies of the core's Claude sign-ins, added to claude_signins (copies only:
-    the desktop retires its own index once it reads this store); once per data folder, quietly."""
-    app = hosted_app()
-    try:
-        app = app or settled_app_data_dir()
-    except DataDirUnsettled:
-        return
-    store = Path(app).joinpath(*CLAUDE_DESKTOP_SUB) if app else None
-    if store is None or not (store / signins.DESKTOP_INDEX).is_file():
-        return
-    mark = ws / "state" / "claude-signins-imported.json"
-    if str(store) in (_read_json(mark).get("stores") or []):
-        return
-    try:
-        got = signins.import_desktop(ws, store)
-        from local_record import write_whole
-        write_whole(mark, {"stores": [*(_read_json(mark).get("stores") or []), str(store)], "left": len(got["left"])})
-    except (signins.KeychainError, OSError):
-        pass  # tried again on the next card
+    """The desktop app's earlier copies of the core's Claude sign-ins, added to claude_signins once per data
+    folder."""
+    app = _desktop_data()
+    if app is not None and (app.joinpath(*CLAUDE_DESKTOP_SUB) / signins.DESKTOP_INDEX).is_file():
+        _import_once(ws, "claude-signins-imported.json", [app.joinpath(*CLAUDE_DESKTOP_SUB)],
+                     lambda todo: signins.import_desktop(ws, todo[0]))
 
 
 def _saved_auth(ws: Path, key: str) -> Optional[str]:

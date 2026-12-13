@@ -1022,11 +1022,7 @@ def _retire_desktop(store: Path, listed: dict, moved: list) -> int:
     from local_record import write_text_whole
     gone = {}
     for dkey, key, fp in moved:
-        try:
-            holds = key is None or _holds_saved(key, fp)
-        except KeychainError:
-            holds = False
-        if holds:
+        if key is None or _holds_saved(key, fp):
             gone[dkey] = listed[dkey]
     if not gone:
         return 0
@@ -1091,13 +1087,11 @@ def main(argv: Optional[list] = None) -> int:
         ok, words = switch(ws, cdir, args.key, args.expect)
         return _out({"ok": ok is not False, "already": ok is None, "say": words,
                      "unchanged": ok is not True and left_unchanged(ok, words)}, 0 if ok is not False else 1)
-    if args.cmd == "adopt":
-        try:
-            got = adopt(ws, Path(args.staging), cdir)
-        except NotAdded as e:
-            return _out({"ok": False, "say": str(e)}, 1)
-        return _out({"ok": True, "key": got["key"], "label": got["label"], "replaced": got["replaced"]})
-    return _out({"ok": False, "why": "unknown verb"}, 2)
+    try:
+        got = adopt(ws, Path(args.staging), cdir)
+    except NotAdded as e:
+        return _out({"ok": False, "say": str(e)}, 1)
+    return _out({"ok": True, "key": got["key"], "label": got["label"], "replaced": got["replaced"]})
 
 
 def _out(obj: dict, rc: int = 0) -> int:
