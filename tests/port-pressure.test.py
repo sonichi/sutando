@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_ephemeral_port_pressure: count LOCAL ephemeral-port sockets, warn only when sustained."""
+"""port_pressure (src/port_pressure.py): count LOCAL ephemeral-port sockets, warn only when sustained."""
 
 from _helpers.hermetic_env import isolate_os_environ
 
@@ -7,6 +7,7 @@ isolate_os_environ()
 
 import ast
 import importlib.util
+import json
 import signal
 import subprocess
 import sys
@@ -31,7 +32,7 @@ HEADER = ("Active Internet connections (including servers)\n"
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("hc", REPO / "src" / "health-check.py")
+    spec = importlib.util.spec_from_file_location("pp", REPO / "src" / "port_pressure.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -281,6 +282,89 @@ class TestPortPressure(unittest.TestCase):
         sys.path.insert(0, str(REPO / "src"))
         import recovery_issues
         self.assertIn("ephemeral-port-pressure", recovery_issues.HEALTH_CAUSES)
+
+
+class TestStandaloneModule(unittest.TestCase):
+    def setUp(self):
+        self.pp = _load()
+
+    def _result(self, outputs, pcb=HIGH):
+        outs = list(outputs)
+        return self.pp.check_ephemeral_port_pressure(
+            platform="darwin", sysctl=sc(pcb), netstat=lambda t=None: outs.pop(0), sleep=lambda s: None,
+            boottime=lambda: None)
+
+    def test_stops_precheck_only_for_the_full_sustained_warning(self):
+        sustained = self._result([ephemeral(9000)] * 2)
+        self.assertTrue(sustained["sustained"])
+        self.assertTrue(self.pp.stops_precheck(sustained))
+        clock = iter([0.0, 1.0, 4.0])
+        unconfirmed = self.pp.check_ephemeral_port_pressure(
+            platform="darwin", sysctl=sc(33000), monotonic=lambda: next(clock), sleep=lambda s: None,
+            boottime=lambda: None, netstat=_raising_second(ephemeral(9000)))
+        unavailable = self.pp.check_ephemeral_port_pressure(
+            platform="darwin", sysctl=sc(33000), netstat=_raising_second())
+        did_not_run = self.pp.check_ephemeral_port_pressure(platform="darwin", sysctl=lambda k: None)
+        drained = self._result([ephemeral(9000), ephemeral(100)])
+        healthy = self._result([], pcb=10)
+        for name, r in (("unconfirmed", unconfirmed), ("unavailable", unavailable),
+                        ("did not run", did_not_run), ("drained", drained), ("healthy", healthy)):
+            self.assertFalse(self.pp.stops_precheck(r), name)
+        self.assertIn("high but not confirmed sustained", unconfirmed["detail"])
+        self.assertIn("measurement unavailable", unavailable["detail"])
+
+    def test_stops_precheck_needs_the_field_not_the_wording(self):
+        self.assertFalse(self.pp.stops_precheck({"status": "warn", "detail": "estimated sustained local"}))
+        self.assertFalse(self.pp.stops_precheck({"status": "ok", "sustained": True}))
+
+    def test_running_the_file_prints_one_json_line_and_exits_zero(self):
+        r = subprocess.run([sys.executable, str(REPO / "src" / "port_pressure.py")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = json.loads(r.stdout)
+        self.assertEqual(r.stdout.count("\n"), 1)
+        self.assertEqual(set(row), {"name", "status", "detail", "sustained"})
+        self.assertEqual(row["name"], "ephemeral-port-pressure")
+        self.assertIsInstance(row["sustained"], bool)
+
+    def test_stdin_invocation_without_a_checkout_works(self):
+        src = (REPO / "src" / "port_pressure.py").read_text()
+        r = subprocess.run([sys.executable, "-"], input=src, capture_output=True, text=True, timeout=60, cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["name"], "ephemeral-port-pressure")
+
+    def test_module_imports_only_the_standard_library(self):
+        tree = ast.parse((REPO / "src" / "port_pressure.py").read_text())
+        mods = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                mods |= {a.name.split(".")[0] for a in n.names}
+            elif isinstance(n, ast.ImportFrom):
+                mods.add((n.module or "").split(".")[0])
+        self.assertLessEqual(mods, {"json", "re", "subprocess", "sys", "time", "typing", "os"})
+
+
+class TestHealthCheckUsesTheModule(unittest.TestCase):
+    def test_health_check_imports_the_same_function_and_keeps_the_row(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import port_pressure
+        spec = importlib.util.spec_from_file_location("hc", REPO / "src" / "health-check.py")
+        hc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hc)
+        self.assertIs(hc.check_ephemeral_port_pressure, port_pressure.check_ephemeral_port_pressure)
+        for gone in ("_sysctl_int", "_netstat_tcp", "ephemeral_socket_counts", "PORT_RECHECK_S"):
+            self.assertFalse(hasattr(hc, gone), gone)
+
+
+def _raising_second(first=None):
+    calls = iter([first, "T"] if first else ["T"])
+
+    def get(budget):
+        v = next(calls)
+        if v == "T":
+            raise subprocess.TimeoutExpired("netstat", budget)
+        return v
+    return get
 
 
 if __name__ == "__main__":

@@ -213,6 +213,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`platform.ts`** — Cross-platform OS abstraction layer.
 - **`pool_holder.py`** — Which worker-pool worker holds a queued task, with the pool skill optional.
 - **`pool_suspension.py`** — Shared reader for the worker pool's suspension marker, `state/pool-suspended`.
+- **`port_pressure.py`** — Ephemeral-port pressure probe (macOS).
 - **`presenter-mode.ts`** — Provider-neutral presenter-mode sentinel policy — TS twin of src/presenter_mode.py (#2501).
 - **`presenter_mode.py`** — Provider-neutral presenter-mode sentinel policy.
 - **`proactive_claim_fence.py`** — Proactive claim lifecycle on the outbox ClaimBackend seam.
