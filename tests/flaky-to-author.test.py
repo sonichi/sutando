@@ -24,7 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
-_spec = importlib.util.spec_from_file_location("flaky_to_author", REPO / "scripts" / "flaky-to-author.py")
+_spec = importlib.util.spec_from_file_location("flaky_to_author", REPO / "skills" / "flaky-to-author" / "scripts" / "flaky-to-author.py")
 fta = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fta)
 KEY = fta.make_key("o/r", "tests/t.test.py", "test_slow_poll")

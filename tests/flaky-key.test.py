@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""src/flaky_key.py: the identity of a flaky-test tracker issue and the run links it may publish.
+"""skills/flaky-to-author/scripts/flaky_key.py: the identity of a flaky-test tracker issue and the run links it may publish.
 
 - make_key / read_key round-trip any repo, file and scenario, even one holding "-->" or "}";
   a body with no key, a malformed one or one missing a field reads as None.
@@ -17,7 +17,7 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "flaky-to-author" / "scripts"))
 import flaky_key as fk  # noqa: E402
 
 

@@ -202,8 +202,8 @@ refuses their fields on a developer-only skill. Which directories depends on the
   when set, each `$SUTANDO_EXTERNAL_PLUGIN_DIRS` entry's `skills/`, and sibling checkouts' `skills/`;
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
-- `pending_questions_store`, `on_launch`, `on_stop_requested`, `on_session_config`, `on_session_route` and
-  `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
+- `pending_questions_store`, `owner_question_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
+  `on_session_route` and `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
   `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
 
@@ -266,6 +266,17 @@ skill. The contract:
   or left to delivery). Any other exit, or none within 10 seconds, offers it to the next handler;
   with none taking it, the task is CANCELLED at once;
 - a handler that takes it must return promptly and do the rest detached.
+
+## Owner-question gate (`owner_question_gate`)
+
+`"owner_question_gate": "scripts/<gate>.py"` declares a script whose `refusal(question, context)`
+returns why an owner question must not be sent, or `""`. `scripts/ask-owner.py`, an edge, resolves it
+with `skill_roots.declared("owner_question_gate", workspace)` (both installed roots; containment and
+the one-declarer rule are as for `pending_questions_store`; `--question-gate <path>` overrides the
+scan), runs it after its own input checks, and on a refusal prints the reason, sends and records
+nothing, and exits 3. With none declared, a conflict, or a gate that raises, ask-owner says so on
+stderr and asks as it would without one. `skills/flaky-to-author` declares one: a flaky test goes to
+its author, not to the owner.
 
 ## Orphan reaper (`orphan_reaper`)
 

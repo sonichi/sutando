@@ -2,11 +2,11 @@
 """Send a flaky test to the test's author, not to the owner.
 
 Usage:
-  python3 scripts/flaky-to-author.py --repo OWNER/NAME --test-file PATH --scenario NAME \\
+  python3 skills/flaky-to-author/scripts/flaky-to-author.py --repo OWNER/NAME --test-file PATH --scenario NAME \\
       --run URL [--issue N] [--not-a-duplicate REASON] [--task ID] [--dry-run]
 
 Steps, all against the repo's default branch on GitHub:
-  1. Find the scenario in the test file with src/flaky_key.scenarios(): a Python test `def` or
+  1. Find the scenario in the test file with flaky_key.scenarios(): a Python test `def` or
      `class` (its body runs to the next line indented no deeper), or a quoted title of a
      test()/it()/describe() call, `.each` table forms included, or a pytest parametrize id (its
      extent runs until that line's brackets close).
@@ -14,14 +14,14 @@ Steps, all against the repo's default branch on GitHub:
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
      scenario's first line (its definition). Lines from commits with no linked GitHub account, or
      from a `[bot]` account, count for nobody.
-  3. Find the open tracker issue: its body carries the hidden key (src/flaky_key.py) naming exactly
+  3. Find the open tracker issue: its body carries the hidden key (flaky_key.py) naming exactly
      this repo, PATH and NAME. --issue N must be such a tracker too, or nothing is written. With
      none, after the duplicate-check gate (skills/proactive-loop/scripts/gh-duplicate-check.py)
      passes, open "flaky: NAME in PATH" carrying that key. Either way it is assigned to the author
      and records the run. --run must be an Actions run (or job) permalink in --repo; only the link
      rebuilt from its ids is published.
      It then prints the line `flaky: OWNER/NAME#N PATH::NAME` that a question to the owner about
-     this flake must carry (scripts/ask-owner.py refuses one without it).
+     this flake must carry (this skill's owner-question gate, flaky_gate.py, refuses one without it).
   4. Look the author up in the collaboration-intelligence reviewer roster (the loader
      notify_reviewers.py uses), print their agent, and print the notify_reviewers.py command
      that sends them the ask.
@@ -48,9 +48,9 @@ import sys
 from pathlib import Path
 from typing import Callable, Optional
 
-REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
+REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
-sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flaky_key import canonical_run, cite_line, key_matches, make_key, read_key, runs_in, scenarios  # noqa: E402
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
@@ -198,7 +198,7 @@ def _bracket_extent(lines: list, i: int) -> "tuple[int, int]":
 
 def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
     """1-based inclusive (first, last) line of the scenario, or None when it is not in the file.
-    The scenario is found by src/flaky_key.scenarios(), the same rule the owner gate uses."""
+    The scenario is found by flaky_key.scenarios(), the same rule the owner gate uses."""
     lines = text.splitlines()
     hits = [(i, kind) for title, i, kind in scenarios(text) if title == scenario]
     if len(hits) > 1:
@@ -251,7 +251,7 @@ def issue_body(repo: str, scenario: str, test_file: str, first: int, last: int, 
     return (f"The test scenario `{scenario}` in `{test_file}` (lines {first}-{last} on the default "
             f"branch) failed intermittently.\n\nFailing run: {run}\n\n"
             "It is assigned to the scenario's main author by `git blame`, who is best placed to "
-            "fix it. Filed by `scripts/flaky-to-author.py`.\n\n"
+            "fix it. Filed by `skills/flaky-to-author/scripts/flaky-to-author.py`.\n\n"
             f"{make_key(repo, test_file, scenario)}\n")
 
 

@@ -142,7 +142,6 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`external_core_helpers.py`** — Private startup receipts for externally managed core helpers; never manages processes.
 - **`file_lock.py`** — Cross-platform advisory file-lock primitives for shared runtime state.
 - **`fix-setup.sh`** — One-shot fix for Mac Mini after migration bundle setup
-- **`flaky_key.py`** — The identity of a flaky-test tracker issue, shared by the code that files one and the code that checks one.
 - **`friction-detector.py`** — Proactive friction detector for Sutando.
 - **`gateway_credential_sources.py`** — Which AG2 Space gateway credential wins when sources disagree: the one owner of that precedence.
 - **`gateway_serving.py`** — Shared owner for the `gateway-status.json` sidecar verdict.

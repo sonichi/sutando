@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""ask-owner refuses a flaky-test question unless every flake it is about cites its own tracker.
+"""The flaky-to-author skill's owner-question gate (flaky_gate.refusal) refuses a flaky-test
+question unless every flake it is about cites its own tracker. ask-owner's wiring of the gate is
+pinned in tests/ask-owner-question-gate.test.py.
 
 - The matcher: flaky / flakey / flake(s) / flaked / flakiness in prose, in the question or
-  --context; a path or file name holding the word (scripts/flaky-to-author.py) is not a mention,
+  --context; a path or file name holding the word (flaky-to-author.py) is not a mention,
   nor is "flak" inside another word.
 - A flake is cited only as a line `flaky: OWNER/NAME#N FILE::SCENARIO` (the scenario runs to the
   end of the line). Each cited issue must be an
@@ -12,8 +14,7 @@
   several flakes needs a tracker for each. The cited file's own scenario list (read from GitHub)
   decides which other scenarios the prose may not name: a second JS/TS title in the same file
   needs its own cite line, quoted or not; a title under 4 characters counts only when quoted.
-- Refused means exit 3, stderr naming flaky-to-author.py, nothing sent or recorded and the
-  workspace never resolved. A question with no flaky mention goes on as before.
+- A refusal names the flaky-to-author.py command; a question with no flaky mention passes.
 GitHub is a fake; no network.
 """
 import contextlib
@@ -24,13 +25,11 @@ from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
-_spec = importlib.util.spec_from_file_location("ask_owner_flaky", REPO / "scripts" / "ask-owner.py")
-ask_owner = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ask_owner)
-
-import sys
-sys.path.insert(0, str(REPO / "src"))
-from flaky_key import make_key  # noqa: E402
+SKILL = REPO / "skills" / "flaky-to-author" / "scripts"
+_spec = importlib.util.spec_from_file_location("flaky_gate", SKILL / "flaky_gate.py")
+gate = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gate)
+make_key = gate.sys.modules["flaky_key"].make_key
 
 RUN = "https://github.com/o/r/actions/runs/55"
 A = ("o/r", "tests/t.test.py", "test_slow_poll")
@@ -46,10 +45,6 @@ def tracker(state="open", assignees=("amy",), key=A, body_extra="", pull=False):
     if pull:
         issue["pull_request"] = {}
     return issue
-
-
-class Proceeded(Exception):
-    """Raised where ask-owner would resolve the workspace: the gate let the question through."""
 
 
 FILES = {"repos/o/r/contents/tests/t.test.py": "def test_slow_poll():\n    pass\n",
@@ -78,42 +73,41 @@ def run(argv, issues=None, comments=None, gh_error=None, files=None):
             raise RuntimeError("404")
         return (files or FILES)[path]
 
-    with mock.patch.object(ask_owner, "gh_json", fake), \
-            mock.patch.object(ask_owner, "gh_text", fake_text), \
-            mock.patch("workspace_default.resolve_workspace", side_effect=Proceeded), \
+    question = argv[0]
+    context = argv[argv.index("--context") + 1] if "--context" in argv else None
+    with mock.patch.object(gate, "gh_json", fake), mock.patch.object(gate, "gh_text", fake_text), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            rc = ask_owner.main(argv)
-        except Proceeded:
-            rc = "proceeded"
-    return rc, err.getvalue(), seen
+        why = gate.refusal(question, context)
+    # 3 / "proceeded" mirror what ask-owner does with the answer (exit 3, or asks).
+    return (3 if why else "proceeded"), why, seen
 
 
 class Matcher(unittest.TestCase):
     def test_flaky_words(self):
         for text in ("a flaky test", "Flakey suite", "one flake", "it flaked twice", "flakes in CI",
                      "test flakiness", "is it flaky?", "the test is flaky.", "(flaky)"):
-            self.assertTrue(ask_owner.mentions_flaky(text), text)
+            self.assertTrue(gate.mentions_flaky(text), text)
         for text in ("snowflake ids", "unflakeable", "merge #12?", "", "flake8 config"):
-            self.assertFalse(ask_owner.mentions_flaky(text), text)
-        self.assertTrue(ask_owner.mentions_flaky("merge?", "CI is flaky"))
+            self.assertFalse(gate.mentions_flaky(text), text)
+        self.assertTrue(gate.mentions_flaky("merge?", "CI is flaky"))
 
     def test_a_path_is_not_a_mention(self):
-        for text in ("scripts/flaky-to-author.py", "tests/flaky-to-author.test.py", "src/flaky_key.py",
+        for text in ("skills/flaky-to-author/scripts/flaky-to-author.py", "tests/flaky-to-author.test.py",
+                     "skills/flaky-to-author/scripts/flaky_key.py",
                      "conflict in ./flaky.py and docs/flaky/notes.md", "skills/x/flakes-list.txt"):
-            self.assertFalse(ask_owner.mentions_flaky(text), text)
+            self.assertFalse(gate.mentions_flaky(text), text)
 
 
 class GhJson(unittest.TestCase):
     def test_reads_json_and_raises_on_failure(self):
         done = mock.Mock(returncode=0, stdout='{"state": "open"}', stderr="")
-        with mock.patch.object(ask_owner.subprocess, "run", return_value=done) as run_:
-            self.assertEqual(ask_owner.gh_json("repos/o/r/issues/12"), {"state": "open"})
+        with mock.patch.object(gate.subprocess, "run", return_value=done) as run_:
+            self.assertEqual(gate.gh_json("repos/o/r/issues/12"), {"state": "open"})
         self.assertEqual(run_.call_args[0][0], ["gh", "api", "repos/o/r/issues/12"])
         failed = mock.Mock(returncode=1, stdout="", stderr="boom")
-        with mock.patch.object(ask_owner.subprocess, "run", return_value=failed), \
+        with mock.patch.object(gate.subprocess, "run", return_value=failed), \
                 self.assertRaises(RuntimeError):
-            ask_owner.gh_json("repos/o/r/issues/12")
+            gate.gh_json("repos/o/r/issues/12")
 
 
 I12, I13 = "repos/o/r/issues/12", "repos/o/r/issues/13"
@@ -125,7 +119,7 @@ class Gate(unittest.TestCase):
                   "Merge despite the flaky test_slow_poll in tests/t.test.py? https://github.com/o/r/issues/12"):
             rc, err, seen = run([q], issues={I12: tracker()})
             self.assertEqual((rc, seen), (3, []), q)
-            self.assertIn("scripts/flaky-to-author.py --repo", err)
+            self.assertIn("skills/flaky-to-author/scripts/flaky-to-author.py --repo", err)
             self.assertIn("`flaky: OWNER/NAME#N FILE::SCENARIO`", err)
             self.assertIn("Nothing was sent", err)
 
@@ -191,9 +185,9 @@ class Gate(unittest.TestCase):
                 raise RuntimeError("down")
             return tracker()
 
-        with mock.patch.object(ask_owner, "gh_json", comments_down), \
-                mock.patch.object(ask_owner, "gh_text", lambda path: FILES[path]):
-            why = ask_owner.flaky_refusal(NAMED, "https://github.com/o/r/actions/runs/99")
+        with mock.patch.object(gate, "gh_json", comments_down), \
+                mock.patch.object(gate, "gh_text", lambda path: FILES[path]):
+            why = gate.refusal(NAMED, "https://github.com/o/r/actions/runs/99")
         self.assertIn("o/r#12 could not be checked", why)
 
     def test_a_second_js_scenario_in_the_same_file_needs_its_own_tracker(self):
@@ -233,21 +227,21 @@ class Gate(unittest.TestCase):
 
     def test_gh_text_reads_raw(self):
         done = mock.Mock(returncode=0, stdout="text", stderr="")
-        with mock.patch.object(ask_owner.subprocess, "run", return_value=done) as run_:
-            self.assertEqual(ask_owner.gh_text("repos/o/r/contents/f"), "text")
+        with mock.patch.object(gate.subprocess, "run", return_value=done) as run_:
+            self.assertEqual(gate.gh_text("repos/o/r/contents/f"), "text")
         self.assertEqual(run_.call_args[0][0][:4], ["gh", "api", "-H", "Accept: application/vnd.github.raw"])
-        with mock.patch.object(ask_owner.subprocess, "run",
+        with mock.patch.object(gate.subprocess, "run",
                                return_value=mock.Mock(returncode=1, stdout="", stderr="x")), \
                 self.assertRaises(RuntimeError):
-            ask_owner.gh_text("repos/o/r/contents/f")
+            gate.gh_text("repos/o/r/contents/f")
 
     def test_a_question_without_flaky_is_unchanged(self):
         rc, _, seen = run(["Merge #123 despite the absent CLA check?"])
         self.assertEqual((rc, seen), ("proceeded", []))
 
     def test_a_path_only_mention_goes_on(self):
-        proposal = ("Engine update conflict.\nscripts/flaky-to-author.py: hand-merged\n"
-                    "tests/flaky-to-author.test.py: kept both\nsrc/flaky_key.py: theirs")
+        proposal = ("Engine update conflict.\nskills/flaky-to-author/scripts/flaky-to-author.py: hand-merged\n"
+                    "tests/flaky-to-author.test.py: kept both\nskills/flaky-to-author/scripts/flaky_key.py: theirs")
         rc, _, seen = run(["Engine update conflict — proposal ready", "--context", proposal])
         self.assertEqual((rc, seen), ("proceeded", []))
 

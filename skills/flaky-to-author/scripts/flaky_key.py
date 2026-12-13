@@ -1,10 +1,10 @@
 """The identity of a flaky-test tracker issue, shared by the code that files one and the code that checks one.
 
-scripts/flaky-to-author.py writes `make_key(repo, file, scenario)` into the issue body, publishes
-only `canonical_run()` links and prints the `cite_line()` that names the flake. scripts/ask-owner.py
-reads each cited flake with `parse_cites()`, its tracker's key with `read_key()` and the cited
-file's other scenarios with `scenario_titles()`, so a question reaches the owner only about flakes
-it names exactly. Standard library only.
+flaky-to-author.py writes `make_key(repo, file, scenario)` into the issue body, publishes only
+`canonical_run()` links and prints the `cite_line()` that names the flake. flaky_gate.py (the
+owner-question gate) reads each cited flake with `parse_cites()`, its tracker's key with
+`read_key()` and the cited file's other scenarios with `scenario_titles()`, so a question reaches
+the owner only about flakes it names exactly. Standard library only.
 """
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def scenarios(text: str) -> list:
     """(title, 0-based line, kind) per scenario a test file defines, in file order: kind "def" for a
     Python test function or class, "call" for the quoted title of a test()/it()/describe() call
     (with .only/.skip/.each and its table) or a pytest parametrize id. The one discovery rule both
-    the router (scripts/flaky-to-author.py) and the owner gate (scripts/ask-owner.py) use."""
+    the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
     text = text or ""
     found = [(m.group(1), m.start(1), "def") for m in _PY_TEST.finditer(text)]
     found += [(m.group(2), m.start(), "call") for m in _TITLE_CALL.finditer(text)]
