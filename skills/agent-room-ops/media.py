@@ -11,6 +11,7 @@ download + membership enforcement. Outbound is constrained by a path allowlist
 from __future__ import annotations
 
 import base64
+import mimetypes
 import os
 import tempfile
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -18,8 +19,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason,
                     quote, HTTPError, URLError)
 from relations import RelationError, relation_fields
+import action as _action
 
 MAX_BYTES = 25 * 1024 * 1024
+# The hosted MCP's request-body limit in production, less room for the JSON-RPC envelope;
+# an upload whose Action arguments fit goes through room.media.upload, a larger one the media route.
+ACTION_BODY_MAX = 16 * 1024 * 1024 - 64 * 1024
+UPLOAD_ACTION = "room.media.upload"
 
 
 def _result(ok, *, path=None, ref=None, room_id=None, reason=None, bytes_=None):
@@ -141,11 +147,20 @@ def fetch_media(ref, agent_mxid=None, room_id=None, *, gate=None, dest_dir=None)
     return _result(True, path=out, ref=ref, room_id=room_id, bytes_=len(body))
 
 
-def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, thread_root=None):
-    """Upload a local file via the gateway, which posts it as the agent.
+def _placed(res, answer, via):
+    """The send result plus where the server says the post landed (thread_root None = not in a thread)."""
+    answer = answer if isinstance(answer, dict) else {}
+    return {**res, "via": via, "thread_root": answer.get("thread_root"),
+            "event_id": answer.get("event_id"), "mxc": answer.get("mxc")}
 
-    `thread_root` posts it in that message's thread (rel_type m.thread, built by
-    the gateway) instead of the main timeline; see relations.relation_fields.
+
+def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, thread_root=None,
+               task_file=None):
+    """Upload a local file and post it as the agent: through the room.media.upload Action when its
+    arguments fit ACTION_BODY_MAX, else through the gateway's media route.
+
+    `thread_root` posts it in that message's thread instead of the main timeline; the output's
+    `thread_root` is the placement the server reports.
     """
     agent_mxid = agent_mxid or os.environ.get("AGENT_MXID")
     if not room_id:
@@ -169,24 +184,38 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         return _result(False, room_id=room_id, reason=f"stat failed: {e}")
     if size > MAX_BYTES:
         return _result(False, room_id=room_id, path=path, reason=f"file exceeds {MAX_BYTES} bytes")
-    base, headers = gateway(room_id)
-    if not base:
-        return _result(False, room_id=room_id, reason="no gateway configured")
     try:
         with open(path, "rb") as f:
             content = f.read()
     except OSError as e:
         return _result(False, room_id=room_id, reason=f"read failed: {e}")
     import json
+    name = _safe_name(os.path.basename(path))
+    b64 = base64.b64encode(content).decode("ascii")
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    arguments = {"data_b64": b64, "mime": mime, "filename": name, "post": True,
+                 "caption": caption, **rel}
+    if len(json.dumps(arguments)) <= ACTION_BODY_MAX:
+        out = _action.run("execute", room_id, UPLOAD_ACTION, arguments, task_file=task_file,
+                          no_task=task_file is None, agent_mxid=agent_mxid, gate=gate)
+        res = _result(out.get("ok"), room_id=room_id, path=path, bytes_=size if out.get("ok") else None,
+                      reason=None if out.get("ok") else out.get("reason"))
+        res.update({k: out[k] for k in ("state", "code", "operation_id") if k in out})
+        return _placed(res, out.get("result"), "action")
+    base, headers = gateway(room_id)
+    if not base:
+        return _result(False, room_id=room_id, reason="no gateway configured")
     headers = {**headers, "Content-Type": "application/json"}
-    payload = json.dumps({"filename": _safe_name(os.path.basename(path)),
-                          "content_b64": base64.b64encode(content).decode("ascii"),
-                          "caption": caption, **rel}).encode()
+    payload = json.dumps({"filename": name, "content_b64": b64, "caption": caption, **rel}).encode()
     url = f"{base}/v1/rooms/{quote(room_id)}/media"
     try:
-        http_request("POST", url, headers, data=payload)
+        _, body, _ = http_request("POST", url, headers, data=payload)
     except HTTPError as e:
         return _result(False, room_id=room_id, path=path, reason=degrade_reason(e.code))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, path=path, reason=f"network error: {e}")
-    return _result(True, room_id=room_id, path=path, bytes_=size)
+    try:
+        answer = json.loads(body or b"{}")
+    except ValueError:
+        answer = {}
+    return _placed(_result(True, room_id=room_id, path=path, bytes_=size), answer, "media_route")

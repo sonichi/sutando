@@ -42,6 +42,7 @@ NAMED = {
     "room.question.answer": "execute",
     "room.question.inspect": "read",
     "room.message.redact": "execute",
+    "room.media.upload": "execute",
 }
 TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute"}
 # The server's own rule for `asked_by`.
