@@ -351,6 +351,16 @@ class RepoCase(_Harness):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(self.sent), 2, err)
 
+    def test_one_repo_in_two_spellings_is_probed_once_per_reviewer(self):
+        """PR 101 as Owner/Repo and PR 103 as owner/repo are one repo: one capability probe each."""
+        C_LOWER = f"https://github.com/{R}/pull/103"
+        rc, out, err = self.run_main(f"Please review {A_MIXED} and {C_LOWER}.", prs=[A_MIXED, C_LOWER])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("Split it", err)
+        self.assertEqual(len(self.cap_probed), len(ROSTER), (self.cap_probed, err))
+        self.assertEqual({r.lower() for r in self.cap_probed}, {R}, err)
+        self.assertEqual(self.ledger_prs(), [101, 103], err)
+
     def test_shorthand_spelled_differently_from_its_url_is_recordable(self):
         self.assertEqual(self.mod.unrecordable_pr_refs(f"{A} (that is {MIXED}#101)"), [])
 

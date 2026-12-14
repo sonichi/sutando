@@ -918,7 +918,11 @@ def main() -> int:
     # ask each repo the ask is FOR rather than trusting a cached tier.
     if a.kind == "ask" and targets:
         refs = sorted(subjects)
-        repos = sorted({r for r, _ in refs}) or ([a.repo] if a.repo else [])
+        # One probe per repo however it is spelled; the first spelling is kept for display.
+        by_key = {}
+        for r, _ in refs:
+            by_key.setdefault(_repo_key(r), r)
+        repos = sorted(by_key.values(), key=_repo_key) or ([a.repo] if a.repo else [])
         if not repos and not (a.send and not a.no_repo):
             print("gate capability NOT CHECKED: the message names no "
                   "github.com/<owner>/<repo>/pull/<n> URL, so there is no repo to "
