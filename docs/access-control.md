@@ -29,6 +29,10 @@ Non-owner tasks MUST be processed by their tier handler, never directly by the l
 The team and guest instructions the bridge injects run two scripts the bridge owns. They are
 sandbox infrastructure, not a skill, and must keep working with every skill removed.
 
+`skills/claude-codex/scripts/codex-bounded.sh` and `review-pr.sh` are transition shims that exec
+these runners, kept so tasks queued before the move still run. That directory has no `SKILL.md`
+or `manifest.json`, so it is not a skill.
+
 **`src/sandbox/codex-bounded.sh`** is a stall watchdog and wall-clock cap for a sandboxed
 delegation. `--stall N` kills the process tree after N seconds of output silence (a healthy codex
 streams as it works); `--max M` is the absolute backstop (`--max 0` disables it). Exit `125` means
