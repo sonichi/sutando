@@ -244,6 +244,11 @@ The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root
 The Sutando prose block that follows `access_tier` on owner tasks is off with
 `SPARROW_TASK_PRELUDE=none`.
 
+That block's room-read step names a command only when the host loader gives the bridge its own
+script paths, as a Sutando checkout's loader does (absolute paths, so they resolve from any working
+directory). A standalone install has no such script: there the step asks the agent to read the room
+with whatever room-read tool it has, and to say so when it is answering without room history.
+
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
 Sparrow carries messages. To do more in AG2 Space as the agent, such as Room Commons

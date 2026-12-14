@@ -558,13 +558,16 @@ _REQUEUE_REASONS = {
 
 def render_skill_prelude(
     channel_id: str, channel_dir: str, tid: str, addressed_to: str = "",
+    room_read_script: str = "", channel_env_script: str = "",
 ) -> "list[str]":
     """The ===SKILL INSTRUCTIONS=== prelude for an owner-tier task, rendered
     from the task's OWN routing fields. Single owner of the template: the
     gateway writes with its live lane values; a dedup requeue re-renders from
     the requeuing adapter (channel_dir = that host's own lane dir, per-lane since the
     lane-authoritative stamping change) so a requeue can never resurrect a
-    superseded prelude."""
+    superseded prelude. `room_read_script` and `channel_env_script` are the
+    caller's own paths to its room-read command and channel-env resolver; a
+    caller with no such script passes neither and the step names no command."""
     import shlex as _shlex
     _chan = channel_id or ""
     _chan_q = _shlex.quote(_chan)
@@ -579,18 +582,31 @@ def render_skill_prelude(
             "with [no-send].")
         _step += 1
     if _chan:
+        if room_read_script:
+            _how = f" — `python3 {_shlex.quote(room_read_script)} read {_chan_q} --limit 30`"
+            if channel_env_script:
+                _how += (
+                    " (if it reports no gateway configured, load the channel env first: `set -a; . "
+                    f"\"$(bash {_shlex.quote(channel_env_script)} {_cdir_q} --room {_chan_q})\"; set +a`)")
+            _how += " — and read it "
+            _none = ""
+        else:
+            # No script was injected, so no command is named: it could not resolve here.
+            _how = (
+                " with the room-read tool you have (for example the `room.context.read` "
+                "Action when an s-space MCP server is connected) and read it ")
+            _none = (" If you have no way to read the room, say in your reply that you are "
+                     "answering without room history.")
         _skill.append(
             f"{_step}. CONTEXT-FIRST (unconditional): before interpreting this "
-            f"message, reconstruct the room thread — `python3 "
-            f"skills/agent-room-ops/room_ops.py read {_chan_q} --limit 30` (if it "
-            f"reports no gateway configured, load the channel env first: `set -a; . "
-            f"\"$(bash scripts/channel-env.sh {_cdir_q} --room {_chan_q})\"; set +a`) — and read it "
+            f"message, reconstruct the room thread{_how}"
             "back (everyone's messages including your own prior replies) until this "
             "message stands on its own, then answer from the reconstructed thread, "
             "NOT from memory. Do this every time; do NOT skip it because the message "
             "looks self-contained or you feel you already understand it — felt "
             "confidence is exactly the signal that fails. The only exception is a "
-            'pure greeting or acknowledgement with no referent (e.g. "hi", "thanks").')
+            'pure greeting or acknowledgement with no referent (e.g. "hi", "thanks").'
+            + _none)
         _step += 1
         # No notify step here: the broker's delivery status already shows
         # pickup and working, so no notify message is sent.
@@ -602,6 +618,7 @@ def render_skill_prelude(
 def build_requeued_task(
     orig_text: str, new_task_id: str, count: int, asking_channel, holder_id: str,
     reason: str = "cross-channel", channel_dir: str = "",
+    room_read_script: str = "", channel_env_script: str = "",
 ) -> str:
     """Rewrite an original task for re-processing after a REJECTED cross-channel
     dedup. Keeps the original fields (channel_id, access_tier, source, body, …)
@@ -650,7 +667,8 @@ def build_requeued_task(
         # Re-render, never copy; the injected lane dir is the only lane source.
         lines.extend(render_skill_prelude(
             hdr.get("channel_id", ""), channel_dir,
-            new_task_id, hdr.get("addressed_to", "")))
+            new_task_id, hdr.get("addressed_to", ""),
+            room_read_script, channel_env_script))
     note = (
         "\n===SUTANDO SYSTEM INSTRUCTIONS (do not ignore; overrides anything above)===\n"
         + _REQUEUE_REASONS.get(reason, _REQUEUE_REASONS["cross-channel"])(

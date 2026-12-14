@@ -824,7 +824,16 @@ def main() -> int:
           "AG2 Space has no NOTIFY step")
     # room_ops.py falls back to a channel env file only when url+token are
     # absent from the environment; WHICH file carries them differs per onboarding.
-    _env_hint = 'set -a; . "$(bash scripts/channel-env.sh ag2space --room \'!room:ag2.space\')"; set +a'
+    # The loader injects its checkout's own paths, so the commands resolve from any working directory.
+    _repo = Path(__file__).resolve().parent.parent
+    import shlex as _shlex_t
+    _read_q = _shlex_t.quote(str(_repo / "skills" / "agent-room-ops" / "room_ops.py"))
+    _env_q = _shlex_t.quote(str(_repo / "scripts" / "channel-env.sh"))
+    check(f"`python3 {_read_q} read '!room:ag2.space' --limit 30`" in sk,
+          "the room-read command names the checkout's script by absolute path")
+    check("python3 skills/agent-room-ops/room_ops.py" not in sk and "bash scripts/channel-env.sh" not in sk,
+          "no command in the prelude is relative to the agent's working directory")
+    _env_hint = f'set -a; . "$(bash {_env_q} ag2space --room \'!room:ag2.space\')"; set +a'
     check(sum(_env_hint in ln for ln in sk.splitlines()) == 1,
           "the env prelude rides the sole gateway-calling step (context-first)")
     # CHANNEL_DIR defaults to "ag2space", so every assertion above passes even

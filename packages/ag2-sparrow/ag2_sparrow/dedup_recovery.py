@@ -120,6 +120,8 @@ def plan_dedup_recovery(
     commit_identity=None,
     channel_dir: str = "",
     holder_delivery_state=None,
+    room_read_script: str = "",
+    channel_env_script: str = "",
 ) -> tuple[str, str | None]:
     """Decide and perform the filesystem half of dedup recovery.
 
@@ -197,6 +199,8 @@ def plan_dedup_recovery(
             destination, holder,
             reason=reason,
             channel_dir=channel_dir,
+            room_read_script=room_read_script,
+            channel_env_script=channel_env_script,
         )
         mine = _published_as(Path(tasks_dir), Path(results_dir), new_task_id, body)
         if mine is False:

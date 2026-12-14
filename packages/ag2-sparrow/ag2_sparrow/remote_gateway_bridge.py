@@ -3243,6 +3243,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
 # engine without Sutando's skills. Anything else keeps the default, so a typo never drops it.
 _TASK_PRELUDE_RAW = str(os.environ.get("SPARROW_TASK_PRELUDE") or "").strip().lower()
 TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
+# The host loader's own (room-read script, channel-env script) paths; a standalone install has none.
+ROOM_READ_SCRIPT, CHANNEL_ENV_SCRIPT = globals().get("_SUTANDO_ROOM_READ_SCRIPTS") or ("", "")
 
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
@@ -7571,7 +7573,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         # a dedup requeue re-renders it there from the stored header (#3613).
         lines.extend(render_skill_prelude(
             _one_line(task.get("channel_id") or ""), CHANNEL_DIR, tid,
-            _one_line(task.get("addressed_to") or "")))
+            _one_line(task.get("addressed_to") or ""),
+            ROOM_READ_SCRIPT, CHANNEL_ENV_SCRIPT))
     if sender_tier == "owner" and any(line.startswith("ui_origin: ") for line in lines):
         lines.append(UI_ORIGIN_NOTE)
     # Last, after every tier block: it keeps their limits and replaces their reply step.
@@ -10136,7 +10139,8 @@ def _dedup_plan(tid: str, holder_id: str | None, inflight: "set[str] | None" = N
             action, payload = plan_dedup_recovery(
                 RESULTS_DIR, TASKS_DIR, tid, holder_id, room,
                 _reask_id(tid), commit_identity=_commit,
-                channel_dir=CHANNEL_DIR, holder_delivery_state=_holder_delivery_state)
+                channel_dir=CHANNEL_DIR, holder_delivery_state=_holder_delivery_state,
+                room_read_script=ROOM_READ_SCRIPT, channel_env_script=CHANNEL_ENV_SCRIPT)
     except OSError as e:
         _log(f"dedup decision for {tid} deferred: {diagnostics.describe(e)}")
         return "defer", None, room
