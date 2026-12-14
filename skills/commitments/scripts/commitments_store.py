@@ -53,6 +53,8 @@ SCHEMA = {
                      _opt("done", "Done", "green", "done"), _opt("dropped", "Dropped", "gray", "done")]},
         {"id": "holder", "name": "Holder", "type": "text"},
         {"id": "trigger_kind", "name": "Trigger kind", "type": "text"},
+        {"id": "trigger_spec", "name": "Trigger spec", "type": "text"},
+        {"id": "reminder_state", "name": "Reminder state", "type": "text"},
         {"id": "deadline", "name": "Deadline", "type": "text"},
         {"id": "commitment_id", "name": "Commitment id", "type": "text"},
         {"id": "host", "name": "Host", "type": "text"},
@@ -81,8 +83,8 @@ def store_path(workspace: Path) -> Path:
     return status_path(STORE_NAME, Path(workspace))
 
 
-def read(workspace: Path) -> List[dict]:
-    path = store_path(workspace)
+def read(workspace: Path, path: Optional[Path] = None) -> List[dict]:
+    path = path or store_path(workspace)
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -113,21 +115,27 @@ def _write(path: Path, records: List[dict]) -> None:
 
 
 @contextmanager
-def _locked(workspace: Path):
+def _locked(workspace: Path, shared: bool = False):
     from file_lock import locked_file  # noqa: PLC0415
     path = store_path(workspace)
+    if shared:
+        path = path.with_name("commitments-room-claims.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_file(path.with_name(path.name + ".lock")):
         yield path
 
 
-def mutate(workspace: Path, fn: Callable[[List[dict]], object]):
+def mutate(workspace: Path, fn: Callable[[List[dict]], object], *, shared: bool = False):
     """Run `fn` on the records under the lock; whatever it leaves is published whole."""
-    with _locked(workspace) as path:
-        records = read(workspace)
+    with _locked(workspace, shared) as path:
+        records = read(workspace, path)
         out = fn(records)
         _write(path, records)
     return out
+
+
+def mutate_shared(workspace: Path, fn):
+    return mutate(workspace, fn, shared=True)
 
 
 def touch(rec: dict, **changes) -> dict:
@@ -180,6 +188,18 @@ def close(workspace: Path, cid: str, status: str, reason: Optional[str] = None) 
     return mutate(workspace, _close)
 
 
+def close_from_room(workspace: Path, cid: str, status: str) -> None:
+    """Honor the terminal table row without filing it back to the room again."""
+    def apply(records):
+        for r in records:
+            if r.get("id") == cid:
+                if r.get("status") in OPEN:
+                    touch(r, status=status, done_at=now_iso())
+                r["synced_rev"] = r["rev"]
+                return
+    mutate(workspace, apply)
+
+
 def _parse_iso(value: str, what: str) -> datetime:
     try:
         t = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
@@ -221,7 +241,8 @@ def body(rec: dict) -> str:
     return f"# Commitment\n\n{rec.get('summary')}\n\nThe ask's own words stay with the agent that recorded it.\n"
 
 
-def room_client(workspace: Path, adapter: Optional[Path] = None) -> Tuple[object, str]:
+def room_client(workspace: Path, adapter: Optional[Path] = None, *,
+                room_override: Optional[str] = None) -> Tuple[object, str]:
     """(DbClient, room) through the installed pending-questions store, or (None, why not)."""
     from skill_roots import declared  # noqa: PLC0415
     found = declared("pending_questions_store", workspace, override=adapter)
@@ -231,7 +252,12 @@ def room_client(workspace: Path, adapter: Optional[Path] = None) -> Tuple[object
         spec = importlib.util.spec_from_file_location("commitments_pq_adapter", found.script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        store, room = mod.room_store(Path(workspace))
+        if room_override:
+            # Scope only this adapter call. Never reroute Pending Questions.
+            store, room = mod.room_store(Path(workspace),
+                                          environ={**os.environ, "PENDING_QUESTIONS_ROOM": room_override})
+        else:
+            store, room = mod.room_store(Path(workspace))
     except Exception as exc:  # noqa: BLE001 — the rows stay held
         return None, f"{type(exc).__name__}: {exc}"
     if store is None:
@@ -252,7 +278,7 @@ def _sync_lock(workspace: Path):
         yield
 
 
-def sync(workspace: Path, client, host: str) -> Tuple[List[str], List[str]]:
+def sync(workspace: Path, client, host: str, *, shared: bool = False) -> Tuple[List[str], List[str]]:
     """(filed ids, errors): one sync at a time per workspace (its own lock, so store writers wait
     only on the store lock). Each held record is re-read just before its room write, and marked
     synced only if its rev is still the one pushed; a record changed meanwhile stays held for the
@@ -267,7 +293,21 @@ def sync(workspace: Path, client, host: str) -> Tuple[List[str], List[str]]:
                 if row is not None:
                     res = client.add_row(SCHEMA, rid, row, body(rec)) or {}
                     if not res.get("created"):
-                        client.set_cells(SCHEMA, rid, row)
+                        if shared:
+                            other = (client.row(SCHEMA, rid) or {}).get("cells") or {}
+                            if other.get("status") in ("done", "dropped"):
+                                close_from_room(workspace, rec["id"], other["status"])
+                                continue
+                            # Shared room: a nonterminal local update must not touch the
+                            # editors' Status (the adapter's guarded write checks only its replica).
+                            proposed = dict(row)
+                            if proposed["status"] in OPEN:
+                                proposed["reminder_state"] = "Due" if proposed.pop("status") == "due" else ""
+                            result = client.guarded(SCHEMA, rid, proposed, {"status": [other.get("status")]})
+                            if not (result or {}).get("written"):
+                                continue
+                        else:
+                            client.set_cells(SCHEMA, rid, row)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{cid}: {type(exc).__name__}: {exc}")
                 continue

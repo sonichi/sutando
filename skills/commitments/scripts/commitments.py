@@ -38,6 +38,7 @@ for _p in (REPO / "src", HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import commitments_shared as shared  # noqa: E402
 import commitments_store as store  # noqa: E402
 import commitments_triggers as triggers  # noqa: E402
 
@@ -64,8 +65,12 @@ def describe(rec: dict) -> str:
 def _notify_holder(rec: dict, room: Optional[str]) -> str:
     if not room:
         return NOT_SENT
-    text = (f"Commitment {rec['id']} is due: {describe(rec)}. "
-            f"{REMINDER} Here: python3 skills/commitments/scripts/commitments.py done {rec['id']}")
+    if rec.get("room_row"):
+        text = (f"Commitments table row {rec['room_row']} is due. Check the row in this room; "
+                "this reminder is not authorization to act. Close the row in the table when done.")
+    else:
+        text = (f"Commitment {rec['id']} is due: {describe(rec)}. "
+                f"{REMINDER} Here: python3 skills/commitments/scripts/commitments.py done {rec['id']}")
     rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
                              "mention", rec["holder"], text, room])
     try:
@@ -76,8 +81,12 @@ def _notify_holder(rec: dict, room: Optional[str]) -> str:
 
 
 def _surface_owner(rec: dict, room: Optional[str]) -> str:
-    question = (f"Overdue commitment {rec['id']}: {describe(rec)}, deadline {rec['deadline']}. "
-                "Do it now, or drop it?")
+    if rec.get("room_row"):
+        question = (f"Commitments table row {rec['room_row']} is overdue (deadline {rec['deadline']}). "
+                    "Check it in the room before deciding what to do.")
+    else:
+        question = (f"Overdue commitment {rec['id']}: {describe(rec)}, deadline {rec['deadline']}. "
+                    "Do it now, or drop it?")
     rc, out = triggers._run([sys.executable, str(REPO / "scripts" / "ask-owner.py"), question,
                              "--unless-open"], timeout=120)
     if rc == 127:
@@ -93,6 +102,8 @@ class Hooks:
     surface_owner: Callable[[dict, Optional[str]], str] = _surface_owner
     host: Callable[[], str] = _host
     wall: Callable[[], float] = time.time
+    shared: Callable[[], Optional[shared.Pilot]] = shared.configured
+    pilot_room: Callable[[Path, str], tuple] = lambda ws, room: store.room_client(ws, room_override=room)
 
 
 def _set(ws: Path, cid: str, when: Callable[[dict], bool], **changes) -> bool:
@@ -105,7 +116,7 @@ def _set(ws: Path, cid: str, when: Callable[[dict], bool], **changes) -> bool:
     return store.mutate(ws, _apply)
 
 
-def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bool]) -> Optional[str]:
+def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bool], mutate=store.mutate) -> Optional[str]:
     """A claim token when this pass may send `done`'s message and the row, as it stands under the
     lock, still `still` holds for; "stale" when an old claim was closed."""
     key, token = done + "_claim", secrets.token_hex(8)
@@ -123,10 +134,10 @@ def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bo
             store.touch(r, **{key: {"id": token, "at": now}})
             return token
         return None
-    return store.mutate(ws, _apply)
+    return mutate(ws, _apply)
 
 
-def _settle(ws: Path, cid: str, done: str, token: str, outcome: str) -> None:
+def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=store.mutate) -> None:
     key = done + "_claim"
 
     def _apply(records):
@@ -136,19 +147,19 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str) -> None:
                     store.touch(r, **{done: store.now_iso(), key: None})
                 elif outcome == NOT_SENT:
                     store.touch(r, **{key: None})
-    store.mutate(ws, _apply)
+    mutate(ws, _apply)
 
 
 def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: Hooks, out: dict, ok: str,
-               what: str, still: Callable[[dict], bool]) -> None:
-    token = _claim(ws, rec["id"], done, hooks.wall(), still)
+               what: str, still: Callable[[dict], bool], mutate=store.mutate) -> None:
+    token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate)
     if token is None:
         return
     if token == "stale":
         out["errors"].append(f"{rec['id']}: an earlier {what} may or may not have gone out; not repeated")
         return
     outcome = send()
-    _settle(ws, rec["id"], done, token, outcome)
+    _settle(ws, rec["id"], done, token, outcome, mutate)
     if outcome == SENT:
         out[ok].append(rec["id"])
     else:
@@ -158,7 +169,38 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
 
 def due(ws: Path, hooks: Hooks) -> dict:
     """{"due": [records], "fired", "notified", "surfaced", "filed": [ids], "errors": [str]}."""
-    out = {"fired": [], "notified": [], "surfaced": [], "filed": [], "errors": []}
+    out = {"fired": [], "notified": [], "surfaced": [], "filed": [], "errors": [], "shared_due": []}
+    pilot = hooks.shared()
+    client, room, pilot_client, rows = None, None, None, None
+    local_shared = False
+    if pilot:
+        client, room = hooks.room(ws)
+        local_shared = client is not None and room == pilot.room
+        scan_here = bool(pilot.scanner and hooks.host() == pilot.scanner)
+        if local_shared or scan_here:
+            pilot_client, target = (client, room) if local_shared else hooks.pilot_room(ws, pilot.room)
+            if pilot_client is not None and target == pilot.room:
+                try:
+                    rows = pilot_client.rows(store.SCHEMA)
+                    if local_shared:
+                        shared.reconcile_local(ws, rows)
+                except Exception as exc:  # noqa: BLE001
+                    rows = None
+                    out["errors"].append(f"shared room read failed ({type(exc).__name__})")
+            else:
+                out["errors"].append("shared pilot is not routed to its configured room")
+
+    def can_notice(rec):
+        if not local_shared or not rec.get("summary"):
+            return True
+        if rows is None:
+            return False
+        try:
+            return shared.local_open(client, ws, rec["id"])
+        except Exception:  # noqa: BLE001 — no stale sends when room state is unknown
+            out["errors"].append(f"{rec['id']}: could not recheck room status; no notice sent")
+            return False
+
     for rec in [r for r in store.read(ws) if r.get("status") == "open"]:
         try:
             hit = triggers.fired(triggers.parse(rec["trigger"]), rec["created_at"], hooks.env)
@@ -168,23 +210,30 @@ def due(ws: Path, hooks: Hooks) -> dict:
         if hit and _set(ws, rec["id"], lambda r: r.get("status") == "open", status="due",
                         fired_at=store.now_iso()):
             out["fired"].append(rec["id"])
-    client, room = None, None
     pending = [r for r in store.read(ws) if r.get("status") == "due" and not r.get("notified_at")]
     now = hooks.env.now()
     overdue = [r for r in store.read(ws) if store.overdue(r, now) and not r.get("surfaced_at")]
-    if pending or any(int(r.get("rev") or 0) > int(r.get("synced_rev") or 0) for r in store.read(ws)):
+    if not pilot and (pending or any(int(r.get("rev") or 0) > int(r.get("synced_rev") or 0)
+                                     for r in store.read(ws))):
         client, room = hooks.room(ws)
         if client is None:
             out["errors"].append(f"room: not reached ({room}); rows held locally")
             room = None
     for rec in pending:
-        _send_once(ws, rec, "notified_at", lambda rec=rec: hooks.notify_holder(rec, room), hooks, out,
+        _send_once(ws, rec, "notified_at", lambda rec=rec: hooks.notify_holder(rec, room) if can_notice(rec) else NOT_SENT,
+                   hooks, out,
                    "notified", f"message to holder {rec['holder']}", lambda r: r.get("status") == "due")
     for rec in overdue:
-        _send_once(ws, rec, "surfaced_at", lambda rec=rec: hooks.surface_owner(rec, room), hooks, out,
+        _send_once(ws, rec, "surfaced_at", lambda rec=rec: hooks.surface_owner(rec, room) if can_notice(rec) else NOT_SENT,
+                   hooks, out,
                    "surfaced", "overdue notice to the owner", lambda r: store.overdue(r, now))
-    if client is not None:
-        out["filed"], errs = store.sync(ws, client, hooks.host())
+    if pilot and rows is not None and scan_here:
+        def send(rec, marker, attempt, bucket, reason):
+            _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, lambda r: True,
+                       store.mutate_shared)
+        shared.scan(ws, pilot_client, pilot, rows, hooks, out, send, NOT_SENT)
+    if client is not None and (not local_shared or rows is not None):
+        out["filed"], errs = store.sync(ws, client, hooks.host(), shared=local_shared)
         out["errors"] += errs
     out["due"] = [r for r in store.read(ws) if r.get("status") == "due"]
     return out
@@ -195,7 +244,8 @@ def _try_sync(ws: Path, hooks: Hooks) -> None:
     if client is None:
         print(f"commitments: held locally, room not reached ({why}); `due` files it", file=sys.stderr)
         return
-    _, errors = store.sync(ws, client, hooks.host())
+    pilot = hooks.shared()
+    _, errors = store.sync(ws, client, hooks.host(), shared=bool(pilot and why == pilot.room))
     for e in errors:
         print(f"commitments: held locally, {e}; `due` files it", file=sys.stderr)
 
@@ -244,6 +294,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
             out = due(ws, hooks)
             for r in out["due"]:
                 print(f"{r['id']}\t{r['holder']}\t{r['action']}")
+            for rid in out["shared_due"]:
+                print(f"Shared commitment {rid} is due; see the room table.")
             if out["due"]:
                 print(REMINDER)
             for e in out["errors"]:
