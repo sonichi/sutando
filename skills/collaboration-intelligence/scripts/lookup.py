@@ -75,7 +75,8 @@ def load_roster(d):
     local = d / "reviewer-stands.json"
     paths = [("local", local)] if local.is_file() else []
     paths += [(h, p) for h, p in host_rosters(d.parent.parent) if p != local]
-    merged = roster_union(paths)
+    from collab_map import roster_sources
+    merged = roster_union(roster_sources(d.parent.parent, paths))
     if not merged:
         return []
     rows = []
@@ -89,7 +90,11 @@ def load_roster(d):
             "github": gh,
             "human": r.get("human") or "",
             "allowlisted": r.get("allowlisted"),
-            "one_line": f"github={gh} human={r.get('human','')} stand={r.get('stand','')}",
+            "kind": r.get("kind") or "",
+            "one_line": f"github={gh} human={r.get('human','')} stand={r.get('stand','')}"
+                        + (f" role={r['role']}" if r.get("role") else "")
+                        + (f" reviews={r['reviews']}" if r.get("reviews") else ""),
+            "caveat": r.get("identity_caveat") or "",
         })
     return rows
 
@@ -145,7 +150,9 @@ def main():
     a = ap.parse_args()
 
     d = store()
-    if not d.exists():
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from collab_map import configured
+    if not d.exists() and configured() is None:
         print(f"MAP MISSING at {d}\n  -> persistence unavailable. Send anyway; say the identity is unverified.")
         return 0
     q, ents = load(d)
@@ -181,6 +188,8 @@ def main():
         stand = r.get("agent_mxid")
         print(f"\n  {eid}  [{r.get('kind','?')}]")
         print(f"    role: {_role_of(r)[:150]}")
+        if r.get("caveat"):
+            print(f"    ⚠ CAVEAT: {r['caveat']}")
         if stand:
             print(f"    ADDRESS THIS -> {stand}")
         else:

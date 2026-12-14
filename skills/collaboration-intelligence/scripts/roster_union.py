@@ -4,6 +4,8 @@
 Two readers consult reviewer-stands.json — lookup.py and notify_reviewers.py.
 A store whose readers disagree about what a collision MEANS is worse than one
 with no union at all, so the policy lives here and neither reader restates it.
+Which sources it merges is collab_map.roster_sources' call: the shared Commons map
+when configured, these host files only as its fallback.
 """
 from __future__ import annotations
 

@@ -21,7 +21,9 @@ entry never starves the batch: resolvable reviewers are still notified and
 the worst refusal becomes the exit — 0 all resolved; 2 unknown reviewer;
 3 entry unusable (no stand/room); 4 allowlist known-false (route via owner).
 
-Roster: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-stands.json
+Roster: the shared Collaboration map (a Room Commons database, collab_map.py) when the
+  skill's manifest config names it; these files are then only its fallback.
+Fallback: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-stands.json
   (unioned across every host by roster_union.host_rosters(). The flat
    <workspace>/data/... path is the LEGACY location and is still read. Note
    the order: host_rosters() lists it LAST, but roster_paths() below puts
@@ -124,6 +126,11 @@ def load_roster() -> dict:
     send on cannot displace one it can and then be refused by resolve().
     """
     paths = roster_paths()
+    if not os.environ.get("SUTANDO_SCI_ROSTER"):
+        # The shared Commons map answers first; host rosters are only its fallback.
+        from collab_map import roster_sources
+        from workspace_default import resolve_workspace
+        paths = roster_sources(Path(resolve_workspace()), paths)
     if not paths:
         where = os.environ.get("SUTANDO_SCI_ROSTER") or "any host"
         raise SystemExit(f"no roster at {where} — seed it from the map before "
