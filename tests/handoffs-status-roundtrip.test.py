@@ -210,6 +210,55 @@ class PersistedStatus(unittest.TestCase):
         self.assert_delegated(other, "Delegated: an agent", T0 + 50, [self.ids["other_message"]], 0)
         self.assertEqual(other["closed"], [])
 
+    def test_out_of_order_pool_results_keep_the_older_hold_until_timeout(self):
+        workspace = self.workspaces[0]
+        parent = "task-ledger-parent-two-holds"
+        older = "task-ledger-older-child"
+        newer = "task-ledger-newer-child"
+        older_started = T0 + 15
+        older_deadline = older_started + 86400
+        ids = self.child("""
+            Clock.current = data["older_started"]
+            older = handoffs.open_handoff(data["workspace"], data["parent"], "pool",
+                                          data["older"], "older-worker", holds=True)
+            Clock.current += 20
+            newer = handoffs.open_handoff(data["workspace"], data["parent"], "pool",
+                                          data["newer"], "newer-worker", holds=True)
+            print(json.dumps([older, newer]))
+        """, workspace=str(workspace), parent=parent, older=older, newer=newer, older_started=older_started)
+        self.assertEqual(len(set(ids) - {None}), 2)
+        before = self.read(workspace, parent)
+        self.assertEqual([h["handoff_id"] for h in before["open"]], ids)
+        self.assertEqual(before["delegated"]["holding"], 2)
+        self.assertEqual(before["delegated"]["deadline"], older_deadline)
+        self.assertEqual(before["closed"], [])
+
+        def publish(task, now):
+            body = self.child("""
+                import result_publish
+                result = Path(data["workspace"]) / "results" / (data["task"] + ".txt")
+                result_publish.publish_text(result, "Worker completed the fixture.\\n")
+                print(json.dumps(result.read_text()))
+            """, workspace=str(workspace), task=task, now=now)
+            self.assertEqual(body, "Worker completed the fixture.\n")
+
+        publish(newer, NOW)
+        remaining = self.read(workspace, parent, now=older_deadline - 1)
+        self.assertEqual([h["handoff_id"] for h in remaining["open"]], ids[:1])
+        self.assertEqual(remaining["local"]["waiting"], {"reason": "delegated"})
+        self.assertEqual(remaining["delegated"]["holding"], 1)
+        self.assertEqual(remaining["delegated"]["deadline"], older_deadline)
+        self.assertEqual([(r["handoff_id"], r["outcome"]) for r in remaining["closed"]], [(ids[1], "done")])
+
+        expired = self.read(workspace, parent, now=older_deadline + 1)
+        self.assert_no_handoff(expired)
+        self.assertEqual([(r["handoff_id"], r["outcome"]) for r in expired["closed"]],
+                         [(ids[1], "done"), (ids[0], "timeout")])
+        publish(older, older_deadline + 2)
+        late = self.read(workspace, parent, now=older_deadline + 3)
+        self.assert_no_handoff(late)
+        self.assertEqual(late["closed"], expired["closed"])
+
     def test_no_handoff_controls_do_not_borrow_another_parents_status(self):
         for ws in self.workspaces:
             with self.subTest(workspace=ws.name):
