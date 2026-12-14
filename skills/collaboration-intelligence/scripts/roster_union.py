@@ -274,7 +274,7 @@ def _rows_equal(a, b) -> bool:
 
 
 def roster_union(paths, kinds=None) -> dict:
-    """(host, path) pairs, NEAREST FIRST -> merged rows.
+    """(host, path or already-read roster dict) pairs, NEAREST FIRST -> merged rows.
 
     LOCAL WINS a key collision; the differing peer row is KEPT under
     `<key>@<host>` rather than dropped, because a lost row and a row nobody
@@ -289,7 +289,7 @@ def roster_union(paths, kinds=None) -> dict:
     """
     merged: dict = {}
     for host, p in paths:
-        data = json.loads(Path(p).read_text())
+        data = p if isinstance(p, dict) else json.loads(Path(p).read_text())
         if not isinstance(data, dict):
             raise SystemExit(f"roster at {p} is not an object")
         for key, row in data.items():

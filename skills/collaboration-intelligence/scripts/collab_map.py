@@ -31,7 +31,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -271,13 +270,14 @@ def valid_cache(workspace, room: str, db: str, actor: str, max_hours: float) -> 
 
 
 def roster_sources(workspace, legacy: "list[tuple[str, Path]]", purpose: str = "send", environ=None,
-                   runner: Callable = subprocess.run) -> "list[tuple[str, Path]]":
+                   runner: Callable = subprocess.run, allow_cached: bool = False) -> list:
     """The (label, path) list a reader hands roster_union, NEAREST FIRST. Never a merge of the map
     with anything: a fallback must not answer a key the map refused or dropped.
 
-    Map off: `legacy` unchanged. Map read: its rows only. Refused by the room: MapRefused. Outage: a
-    fresh cache of this map and agent only; without one, MapRefused for "send", and for "lookup"
-    `legacy` with an UNVERIFIED note on stderr.
+    Map off: `legacy` unchanged. Map read: its rows only. Refused by the room: MapRefused. Outage:
+    "lookup" gets a fresh cache of this map and agent, else `legacy` marked UNVERIFIED; "send" gets
+    MapRefused unless `allow_cached` (the caller's explicit opt-in), and then only that cache.
+    A source is (label, path) or, when the cache could not be saved, (label, roster dict).
     """
     cfg = configured(environ)
     if cfg is None:
@@ -291,6 +291,10 @@ def roster_sources(workspace, legacy: "list[tuple[str, Path]]", purpose: str = "
                          "is used in its place") from None
     except (MapUnavailable, OSError) as e:
         cached, why = valid_cache(workspace, room, db, actor, max_age_hours(environ))
+        if purpose != "lookup" and not allow_cached:
+            raise MapRefused(f"the collaboration map cannot be read live ({e}); a send needs the live "
+                             "map" + (f" (this host has a {why}: pass the explicit opt-in to send from it)"
+                                      if cached is not None else f", and {why}")) from None
         if cached is not None:
             print(f"collaboration map unreachable ({e}); answering from this host's {why}", file=sys.stderr)
             return [("commons-cache", cached)]
@@ -304,12 +308,20 @@ def roster_sources(workspace, legacy: "list[tuple[str, Path]]", purpose: str = "
     try:
         return [("commons", write_cache(workspace, roster, room, db, actor))]
     except OSError as e:
-        # The fresh read still answers; an older cache never stands in for it.
+        # The fresh read still answers, in memory; an older cache never stands in for it.
         print(f"collaboration map read, but its cache could not be saved ({e})", file=sys.stderr)
-        fd, tmp = tempfile.mkstemp(prefix="collab-map-", suffix=".json")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(roster, fh, ensure_ascii=False)
-        return [("commons", Path(tmp))]
+        return [("commons", roster)]
+
+
+def cached_at(sources) -> str:
+    """When the cache answering `sources` was read; "" when the answer is live or not the map."""
+    for label, src in sources:
+        if label == "commons-cache":
+            try:
+                return str(json.loads(Path(src).read_text(encoding="utf-8"))["_map"]["fetched_at"])
+            except (OSError, ValueError, KeyError, TypeError):
+                return "an unknown time"
+    return ""
 
 
 def record(workspace, key: str, values: dict, *, task_file=None, no_task: bool = False,

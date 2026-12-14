@@ -122,11 +122,36 @@ class Sources(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def sources(self, fake, purpose="send", env=ON):
+    def sources(self, fake, purpose="send", env=ON, allow_cached=True):
+        """Opted in by default, so the cache rules below are tested where a cache can answer at all."""
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            src = cm.roster_sources(self.ws, self.legacy, purpose=purpose, environ=env, runner=fake)
+            src = cm.roster_sources(self.ws, self.legacy, purpose=purpose, environ=env, runner=fake,
+                                    allow_cached=allow_cached)
         return src, err.getvalue()
+
+    def test_send_refuses_a_cached_only_map_by_default(self):
+        self.sources(Fake())
+        with self.assertRaises(cm.MapRefused) as ctx:
+            self.sources(Fake(fail=True), allow_cached=False)
+        self.assertIn("pass the explicit opt-in", str(ctx.exception))
+
+    def test_send_opt_in_answers_from_the_cache_and_says_when(self):
+        self.sources(Fake())
+        src, _ = self.sources(Fake(fail=True))
+        self.assertEqual([label for label, _ in src], ["commons-cache"])
+        self.assertRegex(cm.cached_at(src), r"^\d{4}-\d\d-\d\dT")
+        self.assertEqual(cm.cached_at(self.sources(Fake())[0]), "")
+
+    def test_lookup_answers_from_the_cache_without_opt_in(self):
+        self.sources(Fake())
+        src, _ = self.sources(Fake(fail=True), purpose="lookup", allow_cached=False)
+        self.assertEqual([label for label, _ in src], ["commons-cache"])
+
+    def test_cached_at_of_an_unreadable_cache(self):
+        bad = self.ws / "bad.json"
+        bad.write_text("x")
+        self.assertEqual(cm.cached_at([("commons-cache", bad)]), "an unknown time")
 
     def resolve(self, src, names):
         spec = importlib.util.spec_from_file_location("_nr_src", SCRIPTS / "notify_reviewers.py")
@@ -171,10 +196,12 @@ class Sources(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(cm, "write_cache", side_effect=OSError("disk full")):
             src, err = self.sources(Fake(rows=fresh))
+        # In memory: no scratch file is left for anyone to clean up.
         self.assertEqual([label for label, _ in src], ["commons"])
-        self.assertEqual(json.loads(src[0][1].read_text())["rui"]["refusal_basis"], "withdrawn")
+        self.assertIsInstance(src[0][1], dict)
+        self.assertEqual(src[0][1]["rui"]["refusal_basis"], "withdrawn")
+        self.assertEqual(self.resolve(src, ["rui"])[1], 3)
         self.assertIn("could not be saved", err)
-        src[0][1].unlink()
 
     def test_outage_without_cache_refuses_a_send(self):
         with self.assertRaises(cm.MapRefused):
@@ -591,7 +618,25 @@ class Readers(unittest.TestCase):
             os.environ.pop("SUTANDO_SCI_ROSTER", None)
             with self.assertRaises(SystemExit) as ctx:
                 nr.load_roster()
-        self.assertIn("Nothing was sent", str(ctx.exception))
+        self.assertIn("Nothing was sent (opt-in: --allow-cached-map)", str(ctx.exception))
+
+    def test_notify_reviewers_records_a_cached_route(self):
+        import os
+        from unittest import mock
+        nr = self.load("notify_reviewers")
+        cache = self.ws / "c.json"
+        cache.write_text(json.dumps({"_map": {"fetched_at": "2026-12-14T00:00:00+00:00"}, "rui": {}}))
+        with mock.patch.object(nr, "roster_paths", return_value=[]), \
+                mock.patch.object(cm, "roster_sources", return_value=[("commons-cache", cache)]) as rs:
+            os.environ.pop("SUTANDO_SCI_ROSTER", None)
+            nr.ALLOW_CACHED_MAP = True
+            nr.load_roster()
+        self.assertIs(rs.call_args.kwargs["allow_cached"], True)
+        self.assertEqual(nr.MAP_CACHED_AT, "2026-12-14T00:00:00+00:00")
+        with mock.patch.object(nr, "ledger_path", return_value=self.ws / "asks.jsonl"):
+            nr.record_asks("https://github.com/o/r/pull/1", "rui", map_cached_at=nr.MAP_CACHED_AT)
+        row = json.loads((self.ws / "asks.jsonl").read_text())
+        self.assertEqual(row["map_cached_at"], "2026-12-14T00:00:00+00:00")
 
     def test_lookup_reports_a_refusal_and_prints_the_caveat(self):
         from unittest import mock
@@ -612,6 +657,13 @@ class Readers(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             lk.main()
         self.assertIn("CAVEAT: shared login", out.getvalue())
+        cache = self.ws / "c.json"
+        cache.write_text(json.dumps({"_map": {"fetched_at": "2026-12-14T00:00:00+00:00"}, "rui": {}}))
+        out = io.StringIO()
+        with mock.patch.object(cm, "roster_sources", return_value=[("commons-cache", cache)]), \
+                contextlib.redirect_stdout(out):
+            lk.load_roster(d)
+        self.assertIn("CACHED MAP READ from 2026-12-14T00:00:00+00:00", out.getvalue())
 
 
 if __name__ == "__main__":
