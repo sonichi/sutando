@@ -63,24 +63,38 @@ def enforceable(table: dict) -> dict:
             if len(owners["".join(f)]) == 1}
 
 
-def prose(text: str) -> str:
-    """The body without quoted lines, fenced code, inline code, URLs and mxids."""
-    kept, fence = [], None
-    for line in text.splitlines():
+def _regions(text: str) -> "list[tuple[int, str, bool]]":
+    """(offset, line without its terminator, held back) for every `splitlines()` line: fenced code
+    with its fences and quoted lines are held back. `prose` and `strip_optouts` both read this, so
+    they agree on every line boundary."""
+    out, fence, offset = [], None, 0
+    for raw in text.splitlines(keepends=True):
+        line = raw.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
         m = _FENCE.match(line)
         if fence:
+            held = True
             if m and m.group(1) == fence:
                 fence = None
-            continue
-        if m:
-            fence = m.group(1)
-            continue
-        if not line.lstrip().startswith(">"):
-            kept.append(line)
-    out = _INLINE.sub(" ", "\n".join(kept))
-    return _MXID.sub(" ", _URL.sub(" ", out))
+        elif m:
+            fence, held = m.group(1), True
+        else:
+            held = line.lstrip().startswith(">")
+        out.append((offset, line, held))
+        offset += len(raw)
+    return out
 
 
+def _scrub(line: str, repl) -> str:
+    """`line` with inline code, URLs and mxids replaced by `repl(match)`: one line at a time, so no
+    span reaches over a line separator, whichever one the body uses."""
+    for pattern in (_INLINE, _URL, _MXID):
+        line = pattern.sub(repl, line)
+    return line
+
+
+def prose(text: str) -> str:
+    """The body without quoted lines, fenced code, inline code, URLs and mxids."""
+    return "\n".join(_scrub(line, lambda m: " ") for _, line, held in _regions(text) if not held)
 
 
 def _pattern(tokens: tuple) -> "re.Pattern":
@@ -122,3 +136,27 @@ def unmentioned(text: str, table: dict) -> "list[tuple[str, str]]":
                 found.setdefault(names[tokens], m.group("name"))
     live = mention_text(text)
     return [(name, mxid) for mxid, name in found.items() if not _has_mxid(live, mxid)]
+
+
+def _mask(text: str) -> str:
+    """`text` with the held-back lines, inline code, URLs and mxids blanked, same length and offsets."""
+    chars = list(text)
+    for offset, line, held in _regions(text):
+        chars[offset:offset + len(line)] = " " * len(line) if held else _scrub(line, lambda m: " " * len(m.group(0)))
+    return "".join(chars)
+
+
+def strip_optouts(text: str, table: dict) -> str:
+    """`text` without the `~` in front of an agent's name: the marker only tells the gate not to
+    count that mention, so it is removed before delivery. Only the exact form `unmentioned` reads as
+    an opt-out is touched: not `~~Name~~`, and not a `~` in code, a quote, a URL or before any other word."""
+    names, scan, cut = enforceable(table), _mask(text), []
+    for tokens in sorted(names, key=lambda t: -len("".join(t))):
+        for m in _pattern(tokens).finditer(scan):
+            before = scan[:m.start()]
+            if before.endswith("~") and not before.endswith("~~"):
+                cut.append(m.start() - 1)
+            scan = scan[:m.start()] + " " * (m.end() - m.start()) + scan[m.end():]
+    for i in sorted(set(cut), reverse=True):
+        text = text[:i] + text[i + 1:]
+    return text
