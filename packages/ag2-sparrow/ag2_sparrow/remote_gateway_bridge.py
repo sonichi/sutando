@@ -1021,6 +1021,7 @@ def _queue_drop_notice(review_id: str, task: str, why: str, owner: str = "") -> 
                "task": task, "why": why, "queued": False, "at": time.time()}
     ledger = _drop_notice_ledger(review_id)
     ledger.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(ledger.parent, 0o700)  # entries name a task, its owner and their DM
     written = _write_if_absent(ledger, json.dumps(binding))
     if written is None:
         return

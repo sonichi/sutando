@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A withheld review that every private review room refused is visible to the owner, and only the
-room that refused is forgotten (follow-up to #7030).
+room that refused is forgotten.
 
   a) both review rooms refuse AND the owner DM refuses the notice: the health-check probe still
      names the dropped review by task id; no notice or warning carries the withheld content
@@ -186,8 +186,12 @@ with tempfile.TemporaryDirectory() as td:
             sent.clear()
             for p in m.RESULTS_DIR.glob("proactive-*"):
                 p.unlink()
+            entries = m._STATE / "withheld-dropped-notices"
+            os.chmod(entries, 0o755)
             got = drop("task-drop-b", "!fresh-b:ag2.space")
             check("dropped" in (got[-1][1] or ""), "b) the review is dropped")
+            mode = entries.stat().st_mode & 0o777
+            check(mode == 0o700, f"b) the notice entries are readable by this account only ({oct(mode)})")
             drain()
             notes = [b for b in dm_sends() if "task-drop-b" in b]
             check(len(notes) == 1, f"b) exactly one notice reaches the owner DM ({len(notes)})")
