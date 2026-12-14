@@ -1066,6 +1066,11 @@ def _retry_held_drop_notices() -> None:
     """This lane's held drop notices: bound to its owner DM once verified, never to another owner."""
     _enter_unqueued_drops()
     directory = _STATE / "withheld-dropped-notices"
+    if directory.is_dir():
+        try:
+            os.chmod(directory, 0o700)  # one an older bridge created stays open until tightened here
+        except OSError:
+            pass
     for ledger in sorted(directory.glob("*.json")) if directory.is_dir() else []:
         try:
             binding = json.loads(ledger.read_text(encoding="utf-8"))

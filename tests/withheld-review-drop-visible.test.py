@@ -196,6 +196,10 @@ with tempfile.TemporaryDirectory() as td:
             notes = [b for b in dm_sends() if "task-drop-b" in b]
             check(len(notes) == 1, f"b) exactly one notice reaches the owner DM ({len(notes)})")
             check(all(no_secret(b) for b in dm_sends()), "b) the notice carries no withheld content")
+            os.chmod(entries, 0o755)  # a directory an older bridge left open
+            m._retry_held_drop_notices()
+            mode = entries.stat().st_mode & 0o777
+            check(mode == 0o700, f"b) a retry tightens an existing entries directory ({oct(mode)})")
             check(all(no_secret(line) for line in logged), "a/b) no log line carries withheld content")
 
             # --- (c) two reviews fail on the same room; the second fails after a replacement is cached
