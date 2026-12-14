@@ -50,9 +50,11 @@ CACHE_DIR = Path("data") / "collaboration-intelligence" / "collab-map-cache"
 DEFAULT_MAX_AGE_HOURS = 24.0
 WORKER_ENV = "SUTANDO_WORKER_ID"
 TIMEOUT_SEC = 60.0
-# Only these outcomes may be an outage; anything else the server or room-ops said is a refusal.
+# Only a known transient failure is an outage; every other failure is a refusal, so the cache stays shut.
 TRANSIENT_STATES = ("failed", "unavailable", "unknown")
-_DENIAL = re.compile(r"forbid|denied|not a member|unauthori|permission|\b40[13]\b", re.I)
+TRANSIENT_CODES = ("UPSTREAM_UNAVAILABLE", "SERVICE_UNAVAILABLE", "TIMEOUT", "RATE_LIMITED")
+_TRANSIENT = re.compile(r"timeout|timed out|unreachable|temporarily|connection|http 5\d\d|"
+                        r"\b(?:OSError|URLError|ConnectionError|TimeoutExpired)\b", re.I)
 PAGE, MAX_PAGES = 200, 20
 
 # The columns this skill reads and writes; SKILL.md documents what each holds.
@@ -107,7 +109,8 @@ def _action(workspace, verb: str, room: str, action: str, arguments: dict, runne
         return out["result"]
     code = str(out.get("code") or "")
     why = f"{action}: {code or out.get('reason') or 'not completed'}"
-    if out.get("state") in TRANSIENT_STATES and not _DENIAL.search(f"{code} {out.get('reason') or ''}"):
+    transient = code in TRANSIENT_CODES or (not code and _TRANSIENT.search(str(out.get("reason") or "")))
+    if out.get("state") in TRANSIENT_STATES and transient:
         raise MapUnavailable(why, code)
     raise MapDenied(why, code)
 
@@ -142,7 +145,7 @@ def fetch(workspace, room: str, db: str, runner: Callable = subprocess.run) -> "
 
 def keys_of(row: dict) -> "list[str]":
     """The roster keys a row answers to: its Key list (first is primary), else its Name."""
-    keys = [k.strip() for k in str(row.get("Key") or "").split(",") if k.strip()]
+    keys = list(dict.fromkeys(k.strip().lower() for k in str(row.get("Key") or "").split(",") if k.strip()))
     if keys:
         return keys
     name = re.sub(r"[^a-z0-9]+", "-", str(row.get("Name") or "").lower()).strip("-")
@@ -154,23 +157,21 @@ def _refused(row: dict, why: str) -> dict:
             "map_row": row.get("_row") or "", "refusal_basis": why}
 
 
-def _entry(row: dict, people: set) -> dict:
+def _entry(row: dict, agents: set) -> dict:
     kind = str(row.get("Kind") or "").lower()
     mxid, notify = row.get("Matrix ID") or "", row.get("Notify via") or ""
     entry = {"who": row.get("Name") or "", "kind": kind, "map_row": row.get("_row") or ""}
     if notify.lower().startswith(REFUSE_PREFIX):
         entry["refusal_basis"] = notify[len(REFUSE_PREFIX):].strip() or notify
-    elif kind == "agent":
-        stand = notify if _MXID.match(notify) else mxid if _MXID.match(mxid) else ""
-        if stand:
-            entry["stand"] = stand
-    elif _MXID.match(notify):
-        # A person is reached through an agent: their own id, or any recorded person's, is not one.
-        if notify == mxid or notify in people:
-            entry["refusal_basis"] = (f"Notify via {notify} is a person, not an agent; "
-                                      "a person mention triggers no agent")
-        else:
-            entry["stand"] = notify
+    else:
+        # Route only to an id the map itself records as an agent: a person, an unknown id or a
+        # row with no Kind is not one, whatever this row says.
+        target = notify or (mxid if kind == "agent" else "")
+        if target in agents:
+            entry["stand"] = target
+        elif target:
+            entry["refusal_basis"] = (f"Notify via {target} is not a map row with Kind agent; "
+                                      "a mention of anyone else triggers no agent")
     room = row.get("Reachable in") or ""
     if room.isdigit():
         entry["home_channel"] = room
@@ -196,8 +197,8 @@ def to_roster(rows) -> dict:
 
     A key claimed by two rows refuses: picking either would route on a guess."""
     rows = [r for r in rows if keys_of(r)]
-    people = {r.get("Matrix ID") for r in rows
-              if str(r.get("Kind") or "").lower() == "person" and r.get("Matrix ID")}
+    agents = {r.get("Matrix ID") for r in rows
+              if str(r.get("Kind") or "").lower() == "agent" and _MXID.match(str(r.get("Matrix ID") or ""))}
     claims: dict = {}
     for i, row in enumerate(rows):
         for key in dict.fromkeys(keys_of(row)):
@@ -205,7 +206,7 @@ def to_roster(rows) -> dict:
     out: dict = {}
     for i, row in enumerate(rows):
         keys = keys_of(row)
-        entry = _entry(row, people)
+        entry = _entry(row, agents)
         for n, key in enumerate(keys):
             if n and key in out:
                 continue
@@ -303,7 +304,7 @@ def roster_sources(workspace, legacy: "list[tuple[str, Path]]", purpose: str = "
 
 def record(workspace, key: str, values: dict, *, task_file=None, no_task: bool = False,
            add_name: Optional[str] = None, environ=None, runner: Callable = subprocess.run,
-           _kind_from_observe: bool = False) -> dict:
+           _kind_from_observe: bool = False, _expect: Optional[dict] = None) -> dict:
     """Set the named cells of KEY's row (or add the row with `add_name`); the one map writer."""
     cfg = configured(environ)
     if cfg is None:
@@ -327,10 +328,12 @@ def record(workspace, key: str, values: dict, *, task_file=None, no_task: bool =
         rows, version = fetch(workspace, room, db, runner)
         if not isinstance(version, int) or isinstance(version, bool):
             raise MapUnavailable(f"{QUERY} returned no database version; refusing an unguarded write")
-        matches = [r for r in rows if key.strip().lower() in (x.lower() for x in keys_of(r))]
+        matches = [r for r in rows if key.strip().lower() in keys_of(r)]
         if len(matches) > 1:
             raise LookupError(f"{key!r} is claimed by {len(matches)} map rows; fix the map first")
         row = matches[0] if matches else None
+        if _expect and (row is None or any(row.get(k) != v for k, v in _expect.items())):
+            raise LookupError(f"{key!r} no longer names the row that was classified; nothing written")
         if row is None and not add_name:
             raise LookupError(f"no row for {key!r} in the map; pass add_name to add it")
         if row is None:
@@ -388,8 +391,8 @@ def observe(workspace, task_file, environ=None, runner: Callable = subprocess.ru
         mxid = row.get("Matrix ID") or ""
         want = "agent" if mxid in agents else "person" if mxid in people else ""
         if want and row.get("Kind") != want and keys_of(row):
-            record(workspace, keys_of(row)[0], {"Kind": want}, task_file=task_file,
-                   environ=environ, runner=runner, _kind_from_observe=True)
+            record(workspace, keys_of(row)[0], {"Kind": want}, task_file=task_file, environ=environ,
+                   runner=runner, _kind_from_observe=True, _expect={"_row": row.get("_row"), "Matrix ID": mxid})
             done.append(f"{keys_of(row)[0]}: Kind {row.get('Kind') or '(empty)'} -> {want}")
     return done
 

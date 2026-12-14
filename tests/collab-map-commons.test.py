@@ -43,6 +43,8 @@ ROWS = [
                            "p3": cell("do not route: owner asked")}},
     {"id": "r4", "cells": {"name": cell("No Route Yet"), "p1": cell("noroute"), "p2": cell("o1", "person"),
                            "p8": cell("@noroute:example.org")}},
+    {"id": "r5", "cells": {"name": cell("Rui's agent"), "p1": cell("rui-agent"), "p2": cell("o2", "agent"),
+                           "p8": cell("@agent-rui:example.org"), "p4": cell("!triage:example.org")}},
 ]
 
 
@@ -82,7 +84,7 @@ class Read(unittest.TestCase):
     def test_pages_and_maps_columns_by_name(self):
         rows, version = cm.fetch(Path("/nonexistent"), "!map:example.org", "dmap", Fake())
         self.assertEqual(version, 7)
-        self.assertEqual([r["_row"] for r in rows], ["r1", "r2", "r3", "r4"])
+        self.assertEqual([r["_row"] for r in rows], ["r1", "r2", "r3", "r4", "r5"])
         self.assertEqual(rows[0]["Kind"], "person")
         self.assertIs(rows[0]["Code-owner approval"], True)
 
@@ -178,6 +180,15 @@ class Sources(unittest.TestCase):
             self.sources(Fake(deny=True), purpose="lookup")
         self.assertIn("refused this agent", str(ctx.exception))
 
+    def test_unknown_failure_is_a_refusal_not_an_outage(self):
+        """Re-review minor: a failure that is not a known outage (a deleted database) keeps the cache shut."""
+        self.sources(Fake())
+        def deleted(argv, **_):
+            return types.SimpleNamespace(stdout=json.dumps(
+                {"ok": False, "state": "failed", "code": "DATABASE_NOT_FOUND", "reason": "no such database"}))
+        with self.assertRaises(cm.MapRefused):
+            self.sources(deleted, purpose="lookup")
+
     def test_switched_map_never_answers_from_the_old_cache(self):
         """Probe 2: the old map's cache is not this map's."""
         self.sources(Fake())
@@ -217,12 +228,41 @@ class RowShape(unittest.TestCase):
         """Probe 3: a person's own id in Notify via must not become a route."""
         r = cm.to_roster([self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@p:e.org"})])
         self.assertNotIn("stand", r["k"])
-        self.assertIn("is a person", r["k"]["refusal_basis"])
+        self.assertIn("not a map row with Kind agent", r["k"]["refusal_basis"])
 
     def test_person_notify_via_another_person_is_refused(self):
         rows = [self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@q:e.org"}),
                 {"_row": "y", "Name": "Q", "Key": "q", "Kind": "person", "Matrix ID": "@q:e.org"}]
         self.assertNotIn("stand", cm.to_roster(rows)["k"])
+
+    def test_person_notify_via_unknown_id_is_refused(self):
+        """Re-review probe a: a human with no row in the map is not a route."""
+        r = cm.to_roster([self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@stranger:e.org"})])
+        self.assertNotIn("stand", r["k"])
+
+    def test_notify_via_a_row_with_no_kind_is_refused(self):
+        """Re-review probe b: a target row whose Kind is unset is not an agent."""
+        rows = [self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@x:e.org"}),
+                {"_row": "y", "Name": "X", "Key": "x", "Matrix ID": "@x:e.org"}]
+        self.assertNotIn("stand", cm.to_roster(rows)["k"])
+
+    def test_agent_row_notify_via_a_person_is_refused(self):
+        """Re-review probe c: an agent row cannot route to a person either."""
+        rows = [self.row(Kind="agent", **{"Matrix ID": "@a.agent:e.org", "Notify via": "@p:e.org"}),
+                {"_row": "y", "Name": "P", "Key": "p", "Kind": "person", "Matrix ID": "@p:e.org"}]
+        self.assertNotIn("stand", cm.to_roster(rows)["k"])
+
+    def test_person_routes_through_an_agent_row(self):
+        rows = [self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@a.agent:e.org"}),
+                {"_row": "y", "Name": "A", "Key": "a", "Kind": "agent", "Matrix ID": "@a.agent:e.org"}]
+        self.assertEqual(cm.to_roster(rows)["k"]["stand"], "@a.agent:e.org")
+
+    def test_keys_that_differ_only_in_case_are_one_key(self):
+        rows = [self.row(Key="Rui", Kind="agent", **{"Matrix ID": "@a1.agent:e.org"}),
+                {"_row": "y", "Name": "O", "Key": "rui", "Kind": "agent", "Matrix ID": "@a2.agent:e.org"}]
+        r = cm.to_roster(rows)
+        self.assertEqual(list(r), ["rui"])
+        self.assertIn("claimed by 2 map rows", r["rui"]["refusal_basis"])
 
     def test_duplicate_key_refuses_instead_of_last_wins(self):
         """Probe 5: two rows claiming one key refuse."""
@@ -343,6 +383,23 @@ class Observe(unittest.TestCase):
         done = cm.observe(self.ws, self.task, environ=ON, runner=fake)
         self.assertEqual(done, ["rui: Kind person -> agent"])
         self.assertEqual(self.mutations_values(fake), [{"Kind": "agent"}])
+
+    def test_kind_is_not_written_to_a_reassigned_row(self):
+        """A row whose Matrix ID changed between the classification read and the write is left alone."""
+        self.envelope("verified", {"room_agent_members": "@rui:example.org", "room_members": "@rui:example.org"})
+        fake = Fake()
+        reads = []
+        real = fake.__call__
+
+        def shifting(argv, **kw):
+            if cm.QUERY in argv:
+                reads.append(1)
+                if len(reads) > 1:
+                    fake.rows = [dict(ROWS[0], cells={**ROWS[0]["cells"], "p8": cell("@someone-else:example.org")})] + ROWS[1:]
+            return real(argv, **kw)
+        with self.assertRaises(LookupError):
+            cm.observe(self.ws, self.task, environ=ON, runner=shifting)
+        self.assertEqual(self.mutations_values(fake), [])
 
     def test_unverified_envelope_changes_nothing(self):
         self.envelope("unsigned", {"room_agent_members": "@rui:example.org"})
