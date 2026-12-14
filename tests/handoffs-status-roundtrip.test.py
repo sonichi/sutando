@@ -6,7 +6,9 @@ Run: python3 tests/handoffs-status-roundtrip.test.py -v (stdlib only)
 import atexit
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -97,14 +99,16 @@ class PersistedStatus(unittest.TestCase):
         """)
         self.assertEqual(len(set(self.ids.values())), 5)
 
-    def child(self, code, **extra):
+    def child_command(self, code, **extra):
         data = {"now": NOW, "base": T0, "parent_a": PARENT_A, "parent_b": PARENT_B,
                 "child": CHILD, "workspaces": [str(ws) for ws in self.workspaces]}
         data.update(extra)
         program = PREAMBLE + textwrap.indent(textwrap.dedent(code), "    ")
-        result = subprocess.run(
-            [sys.executable, "-c", covered_code(program), str(REPO), json.dumps(data)],
-            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=CHILD_TIMEOUT_S)
+        return [sys.executable, "-c", covered_code(program), str(REPO), json.dumps(data)]
+
+    def child(self, code, **extra):
+        result = subprocess.run(self.child_command(code, **extra), cwd=self.root, env=self.env,
+                                capture_output=True, text=True, timeout=CHILD_TIMEOUT_S)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         return json.loads(result.stdout)
@@ -140,6 +144,84 @@ class PersistedStatus(unittest.TestCase):
         self.assertEqual(actual["published"], [None, None])
         self.assertEqual(actual["open"], [])
         self.assertIsNone(actual["delegated"])
+
+    def interrupt_publisher(self, body, *, after_replace):
+        target = self.workspaces[0] / "results" / (CHILD + ".txt")
+        target.parent.mkdir()
+        target.write_bytes(b"")
+        command = self.child_command("""
+            import os
+            import result_publish
+
+            target = Path(data["target"])
+            replace = os.replace
+
+            def pause(source, destination):
+                assert Path(destination) == target
+                if data["after_replace"]:
+                    replace(source, destination)
+                print(Path(source).name, flush=True)
+                sys.stdin.read(1)
+                raise RuntimeError("publisher resumed past the interruption boundary")
+
+            with patch.object(result_publish.os, "replace", pause):
+                result_publish.publish_text(target, data["body"])
+        """, target=str(target), body=body, after_replace=after_replace)
+        with subprocess.Popen(command, cwd=self.root, env=self.env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as publisher:
+            try:
+                readable, _, _ = select.select([publisher.stdout], [], [], CHILD_TIMEOUT_S)
+                stage_name = publisher.stdout.readline().strip() if readable else ""
+            finally:
+                if publisher.poll() is None:
+                    publisher.kill()
+                stdout, stderr = publisher.communicate(timeout=CHILD_TIMEOUT_S)
+        self.assertEqual(publisher.returncode, -signal.SIGKILL, stdout + stderr)
+        self.assertTrue(stage_name.startswith(f".{target.name}.") and stage_name.endswith(".tmp"),
+                        stage_name or "publisher never reported its staged result")
+        return target, target.with_name(stage_name)
+
+    def assert_pool_child_closed_once(self):
+        for reader in range(2):
+            actual = self.read(self.workspaces[0], PARENT_A, now=NOW + reader)
+            self.assert_delegated(actual, "Delegated: an agent", T0, [self.ids["message"]], 0)
+            self.assertEqual([(r["handoff_id"], r["outcome"]) for r in actual["closed"]],
+                             [(self.ids["pool"], "done")])
+        other = self.read(self.workspaces[1], PARENT_A)
+        self.assert_delegated(other, "Delegated: worker-b, checking fixture data", T0 + 40,
+                              [self.ids["other_pool"]], 1)
+        self.assertEqual(other["closed"], [])
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX subprocess and SIGKILL")
+    def test_publisher_killed_before_replace_leaves_the_parent_delegated_until_retry(self):
+        body = "First result line.\nLast result line.\n"
+        target, staged = self.interrupt_publisher(body, after_replace=False)
+        self.assertEqual(target.read_bytes(), b"")
+        self.assertEqual(staged.read_bytes(), body.encode("utf-8"))
+        held = self.read(self.workspaces[0], PARENT_A)
+        self.assert_delegated(held, "Delegated: 2 helpers, reviewing fixtures", T0,
+                              [self.ids["message"], self.ids["pool"]], 1)
+        self.assertEqual(held["closed"], [])
+
+        retry = self.child("""
+            from result_publish import publish_text
+            result = publish_text(data["target"], data["body"])
+            print(json.dumps(result.read_text(encoding="utf-8")))
+        """, target=str(target), body=body)
+        self.assertEqual(retry, body)
+        self.assert_pool_child_closed_once()
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX subprocess and SIGKILL")
+    def test_publisher_killed_after_replace_leaves_a_complete_result_for_the_reader(self):
+        body = "First result line.\nLast result line.\n"
+        target, staged = self.interrupt_publisher(body, after_replace=True)
+        self.assertEqual(target.read_bytes(), body.encode("utf-8"))
+        self.assertFalse(staged.exists())
+        closed = self.child("""
+            print(json.dumps(cl.read("handoff_closed", workspace=Path(data["workspace"]))))
+        """, workspace=str(self.workspaces[0]))
+        self.assertEqual(closed, [])
+        self.assert_pool_child_closed_once()
 
     def test_real_consumer_selects_parent_and_workspace_and_preserves_since(self):
         cases = [
