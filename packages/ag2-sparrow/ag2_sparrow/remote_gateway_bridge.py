@@ -8931,16 +8931,20 @@ def _round_ack(ack: tuple, round_end: float, dropped: list, refused: list) -> tu
 
 def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
                      refused: list) -> None:
-    """Post each committed ack within the round's budget. The first goes alone, so a refused
-    bearer is known before any sibling is posted under it; the rest go ACK_ROUND_WORKERS at a
-    time and have all ended before this returns, so a burst's acks share the budget instead of
-    queueing behind each other. An ack that raises never stops the round: it stays on the
-    pending-ack ledger for its retry, and a refused bearer is kept in `refused` for the caller
-    to raise once every sibling is written. Fates and logs are written on the calling thread."""
-    if not acks:
-        return
-    outcomes = [_round_ack(acks[0], round_end, dropped, refused)]
-    rest = acks[1:]
+    """Post each committed ack within the round's budget. They go one at a time until the
+    broker accepts one, so a refused bearer is known before any sibling is posted under it (an
+    ack another worker holds, or one that fails, sends no accepted request and proves nothing);
+    the rest go ACK_ROUND_WORKERS at a time and have all ended before this returns, so a burst's
+    acks share the budget instead of queueing behind each other. An ack that raises never stops
+    the round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
+    `refused` for the caller to raise once every sibling is written. Fates and logs are written
+    on the calling thread."""
+    outcomes: list = []
+    for ack in acks:
+        outcomes.append(_round_ack(ack, round_end, dropped, refused))
+        if outcomes[-1][0] is True:
+            break
+    rest = acks[len(outcomes):]
     if rest:
         with concurrent.futures.ThreadPoolExecutor(min(ACK_ROUND_WORKERS, len(rest))) as pool:
             outcomes += pool.map(lambda ack: _round_ack(ack, round_end, dropped, refused), rest)

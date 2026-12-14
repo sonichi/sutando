@@ -674,6 +674,41 @@ def test_an_ack_being_posted_is_never_posted_again_by_another_thread():
         print("PASS test_an_ack_being_posted_is_never_posted_again_by_another_thread")
 
 
+def test_a_first_ack_held_by_the_retry_worker_never_fans_out_under_a_refused_bearer():
+    """The round's first ack is being posted by the ledger retry, so the round sends nothing for
+    it. The next ack is then the first request the broker answers: it goes alone, and its 403
+    stops every sibling from being posted under the refused bearer."""
+    import time
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        posts = []
+
+        def refuse(method, path, body=None, **k):
+            posts.append(body["id"])
+            time.sleep(0.2)
+            raise urllib.error.HTTPError("https://gw/relay", 403, "forbidden", {}, None)
+
+        m._req = refuse
+        batch = [_served(f"task-h{n}") for n in (1, 2, 3, 4)]
+        fates = {m._served_key(t): None for t in batch}
+        with m._ACKS_POSTING_LOCK:
+            m._ACKS_POSTING.add("task-h1")      # what the retry worker holds while it posts
+        raised = None
+        try:
+            m._take_served_round(batch, set(), [], fates, [])
+        except Exception as e:  # noqa: BLE001
+            raised = e
+        finally:
+            with m._ACKS_POSTING_LOCK:
+                m._ACKS_POSTING.discard("task-h1")
+        assert posts == ["task-h2"], posts
+        assert isinstance(raised, urllib.error.HTTPError) and raised.code == 403, raised
+        assert fates == {"task-h1": m.ACK_IN_PROGRESS, "task-h2": "deferred",
+                         "task-h3": "deferred", "task-h4": "deferred"}, fates
+        assert set(m._load_pending_acks()) == {"task-h1", "task-h2", "task-h3", "task-h4"}
+        print("PASS test_a_first_ack_held_by_the_retry_worker_never_fans_out_under_a_refused_bearer")
+
+
 if __name__ == "__main__":
     test_ack_success_no_backoff()
     test_ack_invalid_tid_never_hits_network()
@@ -698,6 +733,7 @@ if __name__ == "__main__":
     test_acks_past_the_round_budget_are_logged_as_deferred_not_sent()
     test_a_burst_of_ten_slow_acks_all_fit_the_round_budget()
     test_an_ack_being_posted_is_never_posted_again_by_another_thread()
+    test_a_first_ack_held_by_the_retry_worker_never_fans_out_under_a_refused_bearer()
     test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation()
     test_a_task_in_another_conversation_still_queues_before_the_photo()
     test_a_refused_ack_never_stops_an_intake_gated_task_being_written()
