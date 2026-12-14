@@ -64,14 +64,12 @@ class Matcher(unittest.TestCase):
     def addressed(self, text):
         return [(n, a) for n, _, a in am.unmentioned(text, self.TABLE)]
 
-    def test_only_an_explicit_addressee_blocks(self):
-        for text in ("Dot, please review.", "Looks fine.\nDot: can you look?", "@Dot take this", "ask Dot to look",
-                     "handed to Muse", "needs Dot", "please Dot", "for Dot to review",
-                     "Done. Over to Dot"):
-            self.assertTrue(all(a for _, a in self.addressed(text)) and self.addressed(text), text)
-        for text in ("Dot already reviewed it; no action needed.", "I told Dot's team", "Thanks to Dot for this",
-                     "see what Dot did", "Dot did, and", "We're waiting on Dot's review", "cc Dot"):
-            self.assertTrue(not any(a for _, a in self.addressed(text)) and self.addressed(text), text)
+    def test_only_a_direct_address_blocks(self):
+        for text in ("Dot, please review.", "Looks fine.\nDot: can you look?", "@Dot take this", "Done. Dot, over to you."):
+            self.assertTrue(self.addressed(text) and all(a for _, a in self.addressed(text)), text)
+        for text in ("ask Dot to look", "Dot already reviewed it; no action needed.", "We won\u2019t ask Dot",
+                     "The plan was for Dot to review; it is already done.", "cc Dot", "waiting on Dot", "please Dot"):
+            self.assertTrue(self.addressed(text) and not any(a for _, a in self.addressed(text)), text)
 
     def test_the_mxid_must_be_a_token(self):
         ask = "Ask Dot to look "
@@ -151,11 +149,11 @@ class Gate(_Ws):
         return out[0], err.getvalue()
 
     def test_a_named_agent_without_a_mention_is_refused_with_the_mxid(self):
-        why, _ = self.refusal(self.task("task-1"), "Ask Dot to look at this.\n")
+        why, _ = self.refusal(self.task("task-1"), "Dot, look at this.\n")
         self.assertIn(f'"Dot" is named without a mention: add {DOT}', why)
 
     def test_each_unmentioned_agent_is_listed(self):
-        why, _ = self.refusal(self.task("task-1"), f"Ask Dot. Then ask Muse. Pro-dev ({PRODEV}) agrees.\n")
+        why, _ = self.refusal(self.task("task-1"), f"Dot, look. Muse, you too. Pro-dev ({PRODEV}) agrees.\n")
         self.assertIn(DOT, why)
         self.assertIn(MUSE, why)
         self.assertNotIn(PRODEV, why)
@@ -165,64 +163,56 @@ class Gate(_Ws):
         self.assertEqual(why, "")
         self.assertIn(f'agent-mentions: "Dot" is named in prose without a mention; consider {DOT}', err)
 
-    def test_each_addressee_form_is_refused_with_the_mxid(self):
-        for body in ("Dot, please review", "@Dot take it", "ask Dot to look", "please Pro-dev"):
+    def test_each_direct_address_is_refused_with_the_mxid(self):
+        for body in ("Dot, please review", "Dot: can you look?", "@Dot take it", "Done. Dot, over to you."):
             why, _ = self.refusal(self.task("task-1"), body + "\n")
-            self.assertIn("add @owner-", why, body)
+            self.assertIn(f"add {DOT}", why, body)
+
+    def test_ask_dot_to_look_and_other_prose_is_advisory_only(self):
+        for body in ("ask Dot to look", "We won\u2019t ask Dot", "The plan was for Dot to review; it is already done.",
+                     "We're waiting on Dot's review.", "cc Dot", "please Dot"):
+            why, err = self.refusal(self.task("task-1"), body + "\n")
+            self.assertEqual(why, "", body)
+            self.assertIn(f"consider {DOT}", err, body)
 
     def test_a_quoted_or_fenced_mxid_is_not_a_mention(self):
-        for body in (f"> {DOT}\nAsk Dot.", f"```\n{DOT}\n```\nAsk Dot.", f"Ask Dot {DOT}.evil.example"):
+        for body in (f"> {DOT}\nDot, look.", f"```\n{DOT}\n```\nDot, look.", f"Dot, {DOT}.evil.example"):
             self.assertIn(DOT, self.refusal(self.task("task-1"), body + "\n")[0], body)
-        self.assertEqual(self.refusal(self.task("task-2"), f"Ask Dot ({DOT}).\n")[0], "")
+        self.assertEqual(self.refusal(self.task("task-2"), f"Dot, ({DOT}).\n")[0], "")
 
     def test_with_the_mxid_it_passes(self):
         self.assertEqual(self.refusal(self.task("task-1"), f"{DOT} should look at this.\n"), ("", ""))
 
     def test_the_replying_agent_may_name_itself(self):
-        self.assertEqual(self.refusal(self.task("task-1", me=DOT), "Ask Dot to check.\n"), ("", ""))
-        why, _ = self.refusal(self.task("task-2", me=MUSE), "Ask Dot to check.\n")
+        self.assertEqual(self.refusal(self.task("task-1", me=DOT), "Dot, check.\n"), ("", ""))
+        why, _ = self.refusal(self.task("task-2", me=MUSE), "Dot, check.\n")
         self.assertIn(f'"Dot" is named without a mention: add {DOT}', why)
 
-    def test_waiting_on_and_cc_are_advisory_only(self):
-        for body in ("We're waiting on Dot's review.", "cc Dot"):
-            why, err = self.refusal(self.task("task-1"), body + "\n")
-            self.assertEqual(why, "", body)
-            self.assertIn(f"consider {DOT}", err)
-
     def test_only_the_exact_mxid_exempts_the_replying_agent(self):
-        why, _ = self.refusal(self.task("task-1", me="owner-dot.agent"), "Ask Dot.\n")
+        why, _ = self.refusal(self.task("task-1", me="owner-dot.agent"), "Dot, look.\n")
         self.assertIn(DOT, why)
-        self.assertEqual(self.refusal(self.task("task-2", me=DOT), "Ask Dot.\n"), ("", ""))
+        self.assertEqual(self.refusal(self.task("task-2", me=DOT), "Dot, look.\n"), ("", ""))
 
     def test_an_unsigned_receiving_instance_gives_no_exemption(self):
         head = f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n"
         (self.ws / "tasks" / "task-1.txt").write_text(head)
-        self.assertIn(DOT, self.refusal(self.ws / "results" / "task-1.txt", "Ask Dot.\n")[0])
+        self.assertIn(DOT, self.refusal(self.ws / "results" / "task-1.txt", "Dot, look.\n")[0])
         (self.ws / "tasks" / "task-1.txt").write_text(task_envelope.stamp_text(head, self.ws))
-        self.assertEqual(self.refusal(self.ws / "results" / "task-1.txt", "Ask Dot.\n"), ("", ""))
-
-    def test_a_negated_phrase_is_advisory(self):
-        for body in ("We won't ask Dot", "we did not ask Dot.", "we never ping Dot", "no need to tell Dot",
-                     "without asking... no, without please Dot"):
-            why, err = self.refusal(self.task("task-1"), body + "\n")
-            self.assertEqual(why, "", body)
-            self.assertIn(f"consider {DOT}", err)
-        self.assertIn(DOT, self.refusal(self.task("task-2"), "ask Dot\n")[0])
-        self.assertIn(DOT, self.refusal(self.task("task-3"), "Not now. Ask Dot\n")[0])
+        self.assertEqual(self.refusal(self.ws / "results" / "task-1.txt", "Dot, look.\n"), ("", ""))
 
     def test_another_agent_is_still_refused_beside_the_own_name(self):
-        why, _ = self.refusal(self.task("task-1", me=DOT), "Ask Dot and ask Muse.\n")
+        why, _ = self.refusal(self.task("task-1", me=DOT), "Dot, hi. Muse, hi.\n")
         self.assertIn(MUSE, why)
         self.assertNotIn(DOT, why)
 
     def test_a_receiving_instance_in_the_body_gives_no_exemption(self):
         (self.ws / "tasks" / "task-1.txt").write_text(
             f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\ntask: hi\nreceiving_instance: {DOT}\n")
-        why, _ = self.refusal(self.ws / "results" / "task-1.txt", "Ask Dot.\n")
+        why, _ = self.refusal(self.ws / "results" / "task-1.txt", "Dot, look.\n")
         self.assertIn(DOT, why)
         (self.ws / "tasks" / "task-2.txt").write_text(task_envelope.stamp_text(
             f"id: task-2\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n", self.ws))
-        self.assertEqual(self.refusal(self.ws / "results" / "task-2.txt", "Ask Dot.\n"), ("", ""))
+        self.assertEqual(self.refusal(self.ws / "results" / "task-2.txt", "Dot, look.\n"), ("", ""))
 
     def test_a_dm_and_an_unknown_kind_are_exempt(self):
         self.assertEqual(self.refusal(self.task("task-1", kind="dm"), "Dot knows.\n"), ("", ""))
@@ -243,7 +233,7 @@ class Gate(_Ws):
     def test_no_roster_and_no_members_fails_open_with_a_note(self):
         path = self.task("task-1", members="")
         self.roster.unlink()
-        why, err = self.refusal(path, "Ask Dot to look.\n")
+        why, err = self.refusal(path, "Dot, look.\n")
         self.assertEqual(why, "")
         self.assertIn("no roster", err)
 
@@ -251,9 +241,9 @@ class Gate(_Ws):
         rost = f"@owner-grok.agent:{SRV}"
         self.set_roster({"grok": {"stand": rost, "room": "!r:example.invalid"}})
         cut = self.task("task-1", members=f"@alice:{SRV}, {DOT} (+9 more)")
-        self.assertIn(rost, self.refusal(cut, "Ask Grok.\n")[0])
+        self.assertIn(rost, self.refusal(cut, "Grok, look.\n")[0])
         full = self.task("task-2", members=f"@alice:{SRV}, {DOT}")
-        self.assertEqual(self.refusal(full, "Ask Grok.\n")[0], "")
+        self.assertEqual(self.refusal(full, "Grok, look.\n")[0], "")
 
     def test_the_roster_stand_label_is_an_alias(self):
         self.set_roster({"rv": {"stand": f"@reviewer-bot:{SRV}", "room": "!r:example.invalid",
@@ -265,7 +255,7 @@ class Gate(_Ws):
         path = self.task("task-1")
         self.assertEqual(task_envelope.attested_task_headers(
             (self.ws / "tasks" / "task-1.txt").read_text(), self.ws).headers["channel_kind"], "room")
-        self.assertNotEqual(self.refusal(path, "Ask Dot.\n")[0], "")
+        self.assertNotEqual(self.refusal(path, "Dot, look.\n")[0], "")
 
 
 class PublishThroughTheGate(_Ws):
@@ -280,7 +270,7 @@ class PublishThroughTheGate(_Ws):
 
     def test_refused_then_published_with_the_mention(self):
         path = self.task("task-10")
-        proc = self.publish(path, "Ask Dot to look.\ncommitment: none\n")
+        proc = self.publish(path, "Dot, look.\ncommitment: none\n")
         self.assertEqual(proc.returncode, result_publish.EXIT_RESULT_GATE_REFUSED, proc.stderr)
         self.assertIn(f'"Dot" is named without a mention: add {DOT}', proc.stderr)
         self.assertIn("nothing was published", proc.stderr)
@@ -297,7 +287,7 @@ class PublishThroughTheGate(_Ws):
 
     def test_a_dm_result_publishes(self):
         path = self.task("task-11", kind="dm")
-        proc = self.publish(path, "Ask Dot to look.\ncommitment: none\n")
+        proc = self.publish(path, "Dot, look.\ncommitment: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 

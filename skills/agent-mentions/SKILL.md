@@ -19,13 +19,11 @@ A result is refused (exit 4, nothing published) when all of these hold:
 - outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent as a whole word
   in an addressee position, and the body lacks that agent's full mxid as a token.
 
-Addressee positions are syntactic, never inferred: `@Name` (no mxid); `Name,` or `Name:` opening a
-line or sentence; or the name right after one of `ADDRESS_PHRASES` (ask, ping, tell, over to,
-hand to, handing to, handed to, needs, please) or in `for Name to`. A name elsewhere ("Dot
-already reviewed it", "waiting on Dot", "cc Dot") is not refused: stderr gets `agent-mentions: "Dot" is named in prose without a
-mention; consider @<mxid>` and the result publishes unchanged.
-
-A phrase directly preceded by a negation (`NEGATIONS`: not, n't, never, no need to, without) is not an address either: "we won't ask Dot" is advisory.
+Only a direct address blocks, by syntax: a bare `@Name` (no mxid), or `Name,` / `Name:` opening a line
+or sentence. Any other mention ("ask Dot to look", "Dot already reviewed it", "we won't ask Dot")
+is not refused: stderr gets `agent-mentions: "Dot" is named in prose without a mention; consider
+@<mxid>` and the result publishes unchanged. Verb-phrase and negation detection was left out as too
+fragile.
 
 The mxid counts as a token: not inside a quoted line or code, and not as a prefix of a longer
 localpart or server name (`...:s.space.evil.example`, `...:s.space-other`); trailing `.` or `,` and
