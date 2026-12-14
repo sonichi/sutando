@@ -79,6 +79,8 @@ URL_KEY = "PENDING_QUESTIONS_COLLAB_URL"
 REFUSED_PREFIX = "room database: not changed"
 # The journal's only proof that an Action was not applied.
 JOURNAL_FAILED = frozenset({"failed"})
+# What an ask's own record must carry before any question is bound to it.
+ASK_FACTS = ("room", "owner", "prompt", "operation_id")
 # The platform's longest question expiry, plus a day: past it no record of an ask is needed.
 ROOM_ASK_KEEP_SEC = 8 * 86400
 
@@ -490,7 +492,9 @@ def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
     by the stored operation id and by each ask the journal ties to the task; a question counts
     only when its room, target, prompt and choices are the ask's and its creator is the agent the
     operation is bound to. `only` narrows it to one question id."""
-    room, tid = rec["room"], str(rec.get("task_id") or "")
+    room, tid = rec.get("room"), str(rec.get("task_id") or "")
+    if not all(isinstance(rec.get(k), str) and rec[k] for k in ASK_FACTS) or not isinstance(rec.get("options"), list):
+        return room_q.UNKNOWN, None             # an ask record that cannot bind a question binds none
     journal = room_q.asks_in_journal(ws, tid) if tid else {}
     absent = journal is not None
     for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):
@@ -505,7 +509,7 @@ def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
             if seen != room_q.FOUND:
                 absent = False                  # posted, and its record cannot be read
             elif not room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt"),
-                                       options=rec.get("options"), creator=found.get("actor")):
+                                       options=rec["options"], creator=found["actor"]):
                 return room_q.FOUND, {"question_id": found["question_id"], "operation": op,
                                       "created_by": rcpt.get("created_by")}
             continue                            # else another question of the same task
@@ -658,10 +662,15 @@ def room_question_answered(workspace: Path, task: dict) -> list:
             out.append({**base, "receipt": rcpt, "message": f"left open: the question is {rcpt['status']}; "
                                                             "the reminder re-raises it"})
             continue
-        bad = room_q.refusals(rcpt, owner=rec.get("owner"), room=rec["room"], prompt=rec.get("prompt"),
-                              options=rec.get("options"), creator=rec.get("created_by") or "")
-        if not rec.get("linked_operation"):
-            bad.append("its link names no operation of this ask that posted it")
+        lacks = [k for k in (*ASK_FACTS, "created_by", "linked_operation")
+                 if not isinstance(rec.get(k), str) or not rec[k]]
+        if lacks or not isinstance(rec.get("options"), list):
+            out.append({**base, "receipt": rcpt, "message": "left open: the ask's own record is incomplete (no "
+                                                            f"{', '.join(lacks) or 'options'}), so nothing binds "
+                                                            "this question to it"})
+            continue
+        bad = room_q.refusals(rcpt, owner=rec["owner"], room=rec["room"], prompt=rec["prompt"],
+                              options=rec["options"], creator=rec["created_by"])
         if bad:
             out.append({**base, "receipt": rcpt, "message": "left open: " + "; ".join(bad)})
             continue

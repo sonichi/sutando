@@ -41,6 +41,8 @@ FOUND, ABSENT, UNKNOWN = "found", "absent", "unknown"
 # Operation states that say the call was never applied.
 NOT_APPLIED = frozenset({"failed", "not_started", "rejected", "denied", "cancelled"})
 READ_TIMEOUT_SEC = 60.0
+# What a question's record must carry to be judged at all.
+REQUIRED = ("prompt", "status", "created_by")
 
 
 def room_ops_cli(workspace) -> Optional[Path]:
@@ -82,6 +84,10 @@ def receipt(result) -> Optional[dict]:
     answer = q.get("accepted_answer") if isinstance(q.get("accepted_answer"), dict) else {}
     options = [o for o in q.get("options") or [] if isinstance(o, dict)]
     option_id = answer.get("option_id") if answer.get("kind") == "choice" else None
+    missing = [k for k in REQUIRED if not isinstance(q.get(k), str) or not q[k]]
+    missing += [k for k in ("options", "target_members") if k not in q or not isinstance(q[k], (list, type(None)))]
+    if not isinstance(result.get("room_id"), str) or not result["room_id"]:
+        missing.append("room_id")
     label = next((o.get("label") for o in options if o.get("id") == option_id), None) if option_id else None
     targets = q.get("target_members")
     return {
@@ -93,7 +99,7 @@ def receipt(result) -> Optional[dict]:
                                                              for o in options],
         "respondent": answer.get("respondent"), "answer_kind": answer.get("kind"),
         "option_id": option_id, "option_label": label, "text": answer.get("text"),
-        "accepted_at": answer.get("accepted_at"),
+        "accepted_at": answer.get("accepted_at"), "missing": missing,
     }
 
 
@@ -146,6 +152,8 @@ def inspect_question(workspace, room: str, question_id: str, read=None) -> tuple
     out = (read or platform_read)(workspace, "read", room, INSPECT, {"question_id": question_id})
     if out.get("ok"):
         rcpt = receipt(out.get("result"))
+        if rcpt is not None and rcpt["question_id"] == question_id and rcpt["missing"]:
+            return UNKNOWN, None, f"the server's record is incomplete (no {', '.join(rcpt['missing'])})"
         if rcpt is not None and rcpt["question_id"] == question_id:
             return FOUND, rcpt, ""
         return UNKNOWN, None, "the server's answer is not that question's record"
@@ -155,8 +163,9 @@ def inspect_question(workspace, room: str, question_id: str, read=None) -> tuple
 
 def lookup_operation(workspace, room: str, operation_id: str, read=None) -> tuple:
     """What became of a `room.question.ask` sent under this operation id: (FOUND, {"question_id",
-    "actor"}, "") when it posted one (the actor is the agent the server bound it to, or None), (ABSENT, None, why) when the server holds no such operation or it was
-    never applied, else (UNKNOWN, None, why)."""
+    "actor"}, "") when it posted one (the actor is the agent the server bound it to), (ABSENT,
+    None, why) when the server holds no such operation or it was never applied, else (UNKNOWN,
+    None, why). A record that posted one but lacks its action, room or bound actor is UNKNOWN."""
     out = (read or platform_read)(workspace, "operation", room, operation_id)
     if not out.get("ok"):
         why = str(out.get("reason") or out.get("state") or "not read")
@@ -170,7 +179,12 @@ def lookup_operation(workspace, room: str, operation_id: str, read=None) -> tupl
     qid = result.get("question_id")
     if isinstance(qid, str) and qid:
         binding = op.get("binding") if isinstance(op.get("binding"), dict) else {}
-        return FOUND, {"question_id": qid, "actor": binding.get("actor")}, ""
+        actor = binding.get("actor")
+        lacks = [name for name, v in (("action", op.get("action")), ("room_id", op.get("room_id")),
+                                      ("binding.actor", actor)) if not isinstance(v, str) or not v]
+        if lacks:
+            return UNKNOWN, None, f"the server's operation record is incomplete (no {', '.join(lacks)})"
+        return FOUND, {"question_id": qid, "actor": actor}, ""
     if op.get("status") in NOT_APPLIED:
         return ABSENT, None, f"the operation {op.get('status')}"
     return UNKNOWN, None, f"the operation is {op.get('status') or 'in no known state'}"

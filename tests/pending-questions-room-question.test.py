@@ -800,9 +800,101 @@ class ManualCommands(Cli):
         q["created_by"] = AGENT
         pqa.RoomAsks(self.ws).link(self.ask_id, "rq_1")
         [got] = room_db.room_question_answered(self.ws, WAKE)
-        self.assertIn("its link names no operation of this ask that posted it", got["message"])
+        self.assertIn("the ask's own record is incomplete (no created_by, linked_operation)", got["message"])
         self.assertEqual(self.store.status_of(self.ask_id), "Open")
         self.assertEqual(room_db.RoomAnswers(self.ws).entries(), [])
+
+
+class IncompleteRecords(Cli):
+    """A server record that lacks a field the check needs is unknown: no link, no close, no text."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.ask(self.task())
+        self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
+        self.platform.post(self.call, "rq_1")
+        self.op = self.platform.operations[self.call["operation_id"]]
+        self.saved = room_db._epoch(pqa.RoomAsks(self.ws).get(self.ask_id)["saved_at"])
+
+    def assert_held(self):
+        self.assertEqual(self.proactive(), [], "never text on an incomplete record")
+        self.assertIn("requested", self.row()["body"])
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
+
+    def test_asked_is_refused_and_held_when_the_operation_names_no_actor(self):
+        for label, strip in (("no binding", lambda: self.op.pop("binding")),
+                             ("an empty actor", lambda: self.op.update(binding={"actor": ""})),
+                             ("no action", lambda: self.op.pop("action")),
+                             ("no room", lambda: self.op.pop("room_id"))):
+            with self.subTest(label):
+                self.op.update(action="room.question.ask", room_id=DM, binding={"actor": AGENT})
+                strip()
+                rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+                self.assertEqual(rc, 1)
+                self.assertIn("its records could not all be read", err)
+                self.assert_held()
+                rc, _, err = self.run_cli("--not-asked", self.ask_id, "--why", "unsure")
+                self.assertEqual(rc, 1)
+                self.assertIn("whether it was posted cannot be told yet", err)
+                self.assert_held()
+        self.assertIn("incomplete (no binding.actor)", room_q.lookup_operation(
+            self.ws, DM, "op", read=lambda *a, **k: {"ok": True, "result": {"operation": {
+                "action": "room.question.ask", "room_id": DM, "result": {"question_id": "q"}}}})[2])
+
+    def test_the_automatic_pass_holds_and_never_falls_back(self):
+        self.op.pop("binding")
+        later = self.saved + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 1
+        [(_, verdict, _)] = room_db.reconcile_room_asks(self.ws, now=later)
+        self.assertEqual(verdict, "waiting")
+        self.assert_held()
+        self.op["binding"] = {"actor": AGENT}
+        q = self.platform.questions["rq_1"]["question"]
+        for n, field in enumerate(("created_by", "prompt", "options", "target_members", "status"), 1):
+            with self.subTest(field):
+                kept = q.pop(field)
+                [(_, verdict, _)] = room_db.reconcile_room_asks(
+                    self.ws, now=later + n * (pqa.ROOM_QUESTION_LINK_GRACE_SEC + 1))
+                q[field] = kept
+                self.assertEqual(verdict, "waiting")
+                self.assert_held()
+        self.assertEqual(room_db.room_question_answered(self.ws, WAKE)[0]["closed"], False)
+
+    def test_an_ask_record_that_cannot_bind_a_question_binds_none(self):
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(self.ask_id)
+        for field, value in (("options", None), ("owner", None), ("prompt", "")):
+            with self.subTest(field):
+                asks._recs.write(self.ask_id, {**rec, field: value})
+                self.assertEqual(room_db._posted_question(self.ws, asks.get(self.ask_id)), (room_q.UNKNOWN, None))
+                self.assertEqual(self.run_cli("--not-asked", self.ask_id, "--why", "x")[0], 1)
+                self.assert_held()
+
+    def test_a_close_is_refused_on_an_incomplete_question_or_ask_record(self):
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        self.platform.answer("rq_1")
+        q = self.platform.questions["rq_1"]["question"]
+        creator = q.pop("created_by")
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertIn("could not be read (the server's record is incomplete (no created_by))", got["message"])
+        q["created_by"] = creator
+        self.platform.questions["rq_1"]["room_id"] = None
+        self.assertIn("incomplete (no room_id)", room_q.inspect_question(
+            self.ws, None, "rq_1", read=lambda *a, **k: {"ok": True, "result": self.platform.questions["rq_1"]})[2])
+        self.platform.questions["rq_1"]["room_id"] = DM
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(self.ask_id)
+        for field, lack in (("created_by", "created_by"), ("options", "options")):
+            asks._recs.write(self.ask_id, {**rec, field: None})
+            [got] = room_db.room_question_answered(self.ws, WAKE)
+            self.assertIn(f"the ask's own record is incomplete (no {lack})", got["message"])
+        self.assertEqual(self.store.status_of(self.ask_id), "Open")
+        self.assertEqual(room_db.RoomAnswers(self.ws).entries(), [])
+        rc, out = 0, io.StringIO()
+        q.pop("status")
+        with mock.patch.object(reader, "_adapter", return_value=(room_db, "fixture")), contextlib.redirect_stdout(out):
+            rc = reader.main(["verify", "--question-id", "rq_1", "--room", DM, "--workspace", str(self.ws)])
+        self.assertEqual(rc, 1)
+        self.assertIn("incomplete (no status)", out.getvalue())
 
 
 class Edges(_Ws):
