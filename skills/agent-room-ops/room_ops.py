@@ -25,6 +25,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
                                (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
                                # plus the named room Actions in action.NAMED
+    python3 room_ops.py action operation <room> <operation-id>      # what became of an execute (read-only)
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -301,7 +302,8 @@ def _run(argv):
                                       "session's own agent")
     p.add_argument("verb", choices=sorted(_action.TOOLS))
     p.add_argument("room_id")
-    p.add_argument("action", help="the Action's name; only room.commons.* and the named Actions are sent: "
+    p.add_argument("action", help="the Action's name (for `operation`, the operation id of an execute); only "
+                                  "room.commons.* and the named Actions are sent: "
                                   + ", ".join(sorted(_action.NAMED)))
     g = p.add_mutually_exclusive_group()
     g.add_argument("--args", dest="args_json", default=None, metavar="JSON",
