@@ -597,3 +597,8 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`sutando-runtime.py`** — sutando-runtime — CLI face of the local runtime API (v0).
 - **`terminal_open.py`** — Terminal adapter for `sutando open` — spawn `sutando attach <id>` in a new terminal tab/window so the Sutando control TUI can stay in the current tab (owner v1).
 - **`tui.py`** — sutando tui — a deliberately DUMB reference client + architecture probe.
+
+## `src/sandbox/`
+
+- **`codex-bounded.sh`** — Bounded runner for sandboxed codex (or any) delegation.
+- **`review-pr.sh`** — review-pr <pr-number> [--max secs] [--stall secs] — read-only Codex review of a PR.
