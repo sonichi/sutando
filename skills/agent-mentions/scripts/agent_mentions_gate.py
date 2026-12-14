@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""The mention gate: a room task's result that names an agent without its mxid is refused.
+
+Declared as this skill's `result_gate` (skills/MANIFEST.md); `src/result_publish.py` runs
+`check(path, text)` before publishing. Only structured signals decide whether it applies (the task's
+attested `channel_kind` is not `dm`, no skip marker); the roster is the task's `room_members` header
+and the collaboration-intelligence stands. Any missing data publishes the body unchanged.
+"""
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+from typing import Optional, Tuple
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]  # lint-workspace-resolution: allow-repo-root
+ROSTER_SCRIPT = REPO / "skills" / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
+for _p in (REPO / "src", HERE):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import agent_mentions as am  # noqa: E402
+
+
+def _note(msg: str) -> None:
+    print(f"agent-mentions: {msg}; not checked", file=sys.stderr)
+
+
+def _headers(path: Path) -> Optional[dict]:
+    import local_task_protocol as protocol  # noqa: PLC0415
+    import task_archive as archive  # noqa: PLC0415
+    task_id = archive.task_id_from_filename(path.name)
+    if task_id is None or not path.name.startswith("task-"):
+        return None
+    import task_envelope  # noqa: PLC0415
+    ws = path.parent.parent
+    found = archive.find_task_file(ws / "tasks", task_id) or protocol.find_archived_task(ws / "tasks", task_id)
+    if found is None:
+        return None
+    return task_envelope.attested_task_headers(found.read_text(encoding="utf-8"), ws).headers
+
+
+def _skipped(text: str) -> bool:
+    import result_markers  # noqa: PLC0415
+    return any(a.kind == "skip" for a in result_markers.parse_markers(text).actions)
+
+
+def _roster() -> dict:
+    """{stand mxid: label} from the collaboration-intelligence loader; {} when it cannot be read."""
+    try:
+        spec = importlib.util.spec_from_file_location("_notify_reviewers_roster", ROSTER_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rows = mod.load_roster()
+    except (SystemExit, Exception) as exc:  # noqa: BLE001 — a missing roster is not a reason to hold a result
+        _note(f"no roster ({exc})")
+        return {}
+    out = {}
+    for entry in rows.values():
+        stand = str(entry.get("stand") or "").strip()
+        if stand and ":" in stand:
+            out[stand if stand.startswith("@") else "@" + stand] = str(entry.get("stand_label") or "")
+    return out
+
+
+def _members(field: object) -> "tuple[set, bool]":
+    """(mxids a `room_members` header lists, whether the list was cut by `(+N more)`)."""
+    raw = str(field or "")
+    cut = bool(re.search(r"\(\+\d+ more\)\s*$", raw))
+    items = re.sub(r"\s*\(\+\d+ more\)\s*$", "", raw).split(",")
+    return {m.strip() for m in items if m.strip().startswith("@") and ":" in m}, cut
+
+
+def check(path, text: str) -> Tuple[str, str]:
+    """(refusal or "", the body to publish); the body is never changed."""
+    try:
+        headers = _headers(Path(path))
+        kind = (headers or {}).get("channel_kind", "").strip().lower()
+        if not kind or kind == "dm" or _skipped(text):
+            return "", text
+        members, cut = _members(headers.get("room_members"))
+        roster = _roster()
+        known = {m for m in members if am.is_agent_mxid(m)}
+        if members and not cut:
+            known |= {m for m in roster if m in members}
+        else:
+            known |= set(roster)
+        table = am.aliases(sorted(known), roster)
+        missing = am.unmentioned(text, table)
+    except Exception as exc:  # noqa: BLE001
+        _note(f"cannot read the task or roster ({type(exc).__name__}: {exc})")
+        return "", text
+    if not missing:
+        return "", text
+    lines = "; ".join(f'"{name}" is named without a mention: add {mxid}' for name, mxid in missing)
+    return f"{lines}. A name in plain text notifies no one", text
