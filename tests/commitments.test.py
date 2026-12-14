@@ -425,6 +425,15 @@ class Gate(_Ws):
         self.assertEqual(self.check(p, "On it.\ncommitment: cm-0123abcd\n"), ("", "On it.\n"))
         self.assertEqual(self.check(self.ws / "results" / "task-nofile.txt", body), ("", "Here is the summary.\n"))
 
+    def test_a_marker_is_stripped_on_every_passing_path(self):
+        owner = self.task("task-x4")
+        self.assertEqual(self.check(owner, "[deduped: task-x5]\ncommitment: none\n"), ("", "[deduped: task-x5]\n"))
+        cron = self.task("task-x6", "id: {tid}\nsource: cron\ntask: hi\n")
+        self.assertEqual(self.check(cron, "Report.\ncommitment: none\n"), ("", "Report.\n"))
+        click = self.task("task-x7", "id: {tid}\nhitl_click: true\ntask: hi\n")
+        self.assertEqual(self.check(click, "[no-send]\ncommitment: none\n"), ("", "[no-send]\n"))
+        self.assertEqual(self.check(owner, "Done.\ncommitment: none\n"), ("", "Done.\n"))
+
     def test_only_a_whole_marker_line_is_stripped(self):
         p = self.task("task-x3", "id: {tid}\naccess_tier: team\ntask: hi\n")
         kept = ("Our commitment: none of this ships today.\ncommitment: none of it\n"
