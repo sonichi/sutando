@@ -87,6 +87,8 @@ def check(path, text: str) -> Tuple[str, str]:
             known |= {m for m in roster if m in members}
         else:
             known |= set(roster)
+        me = (headers.get("receiving_instance") or "").strip().lower()
+        known = {m for m in known if me not in (m.lower(), am.localpart(m).lower())} if me else known
         table = am.aliases(sorted(known), roster)
         missing = am.unmentioned(text, table)
     except Exception as exc:  # noqa: BLE001

@@ -105,7 +105,7 @@ class _Ws(unittest.TestCase):
     def set_roster(self, rows):
         self.roster.write_text(json.dumps(rows))
 
-    def task(self, tid, kind="room", members=MEMBERS, sign=True):
+    def task(self, tid, kind="room", members=MEMBERS, sign=True, me=None):
         """A task as s.space writes it: the headers sit after the `task:` line, and it is signed."""
         lines = [f"id: {tid}", "task_layout: mid", "task: please check", "source: ag2space",
                  "channel_id: !room:example.invalid", "access_tier: owner"]
@@ -113,6 +113,8 @@ class _Ws(unittest.TestCase):
             lines.append(f"channel_kind: {kind}")
         if members:
             lines.append(f"room_members: {members}")
+        if me:
+            lines.append(f"receiving_instance: {me}")
         text = "\n".join(lines) + "\n"
         (self.ws / "tasks" / f"{tid}.txt").write_text(task_envelope.stamp_text(text, self.ws) if sign else text)
         return self.ws / "results" / f"{tid}.txt"
@@ -138,6 +140,25 @@ class Gate(_Ws):
 
     def test_with_the_mxid_it_passes(self):
         self.assertEqual(self.refusal(self.task("task-1"), f"{DOT} should look at this.\n"), ("", ""))
+
+    def test_the_replying_agent_may_name_itself(self):
+        self.assertEqual(self.refusal(self.task("task-1", me=DOT), "I'm Dot, checking.\n"), ("", ""))
+        why, _ = self.refusal(self.task("task-2", me=MUSE), "I'm Dot, checking.\n")
+        self.assertIn(f'"Dot" is named without a mention: add {DOT}', why)
+
+    def test_another_agent_is_still_refused_beside_the_own_name(self):
+        why, _ = self.refusal(self.task("task-1", me=DOT), "Dot and Muse agree.\n")
+        self.assertIn(MUSE, why)
+        self.assertNotIn(DOT, why)
+
+    def test_a_receiving_instance_in_the_body_gives_no_exemption(self):
+        (self.ws / "tasks" / "task-1.txt").write_text(
+            f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\ntask: hi\nreceiving_instance: {DOT}\n")
+        why, _ = self.refusal(self.ws / "results" / "task-1.txt", "I'm Dot.\n")
+        self.assertIn(DOT, why)
+        (self.ws / "tasks" / "task-2.txt").write_text(
+            f"id: task-2\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n")
+        self.assertEqual(self.refusal(self.ws / "results" / "task-2.txt", "I'm Dot.\n"), ("", ""))
 
     def test_a_dm_and_an_unknown_kind_are_exempt(self):
         self.assertEqual(self.refusal(self.task("task-1", kind="dm"), "Dot knows.\n"), ("", ""))

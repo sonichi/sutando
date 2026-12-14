@@ -33,6 +33,8 @@ more candidates removed; `chi-pro-dev.agent` gives `Pro-dev`, `Pro Dev`, `ProDev
 roster's `stand_label`. Never enforced: an alias shared by two mxids, an alias under 3 letters or in
 the stopword list, and a lone fragment of a multi-word name (`Pro`, `Blue`).
 
+The replying agent (the task's attested `receiving_instance`) is dropped from the candidates, so it may name itself; an unsigned or absent header gives no exemption.
+
 ## Fails open
 
 An unreadable roster, headers or task file prints a note on stderr and the body publishes unchanged.
