@@ -271,7 +271,9 @@ KNOWN_HEADER_KEYS = (
     # Broker attestation that this agent was woken only by its owner's mention or reply.
     "addressed_via",
     # The room roster the gateway writes: a capped mxid list and the true joined total.
-    "room_members", "room_member_count",
+    "room_members", "room_member_count", "room_agent_members",
+    # How many agent messages in a row the triggering message ends, as the broker counts them.
+    "agent_chain_run",
 )
 _KNOWN_KEY_SET = frozenset(KNOWN_HEADER_KEYS)
 # Only the task-mid writer may declare its layout; a task-last file carrying it

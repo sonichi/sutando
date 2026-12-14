@@ -77,6 +77,8 @@ Before creating a PR, check `gh pr list --state open` for an existing PR on the 
 
 Never commit directly to main. Always work on a feature branch.
 
+An owner's deferred ask ("once X, do Y") is a `skills/commitments` row that turn; owner results carry `commitment: <id>` or `commitment: none`.
+
 **Creating or reviewing a PR or issue: you MUST follow `CONTRIBUTING.md` (and `REVIEW.md` when reviewing).** Checklists: [`docs/claude-md-moved-detail.md`](docs/claude-md-moved-detail.md#pr-checklists).
 
 **Review criteria live in `REVIEW.md` (single source of truth).** Don't duplicate the lessons here — read them from `REVIEW.md`. **Before reviewing, run `python3 skills/review-preflight/scripts/review-preflight.py <PR>`** — it reads `REVIEW.md` and prints the criteria inline; `scripts/review-checks.sh` runs the machine-readable `checks:` block (hardcoded-path scan) in CI; and Codex's managed GitHub-App reviewer reads `REVIEW.md` directly. Adding or editing a lesson is a PR to `REVIEW.md` only.
@@ -179,7 +181,7 @@ When you need the owner's word or are blocked:
 
 `python3 src/pending_questions_reader.py list` is read-only, only when the owner asks or you are blocked; `… resolve <id>` when he answers. `python3 src/check-pending-questions.py` reconciles and lists, and sends the one text pointer owed for a decision card the gateway never posted; `--notify` reminds, on demand only; no reminder is scheduled or surfaced per pass.
 
-With `--default` or `--option`, a question bound for s.space is asked as a decision card, not text. A task headed `hitl_click: true` is the owner's click on such a card: run `python3 src/pending_questions_reader.py clicks`, act only on a `chose` line (ack within 10 minutes or it is re-offered once), then `… ack <ask-id> --token <token>` with the token it printed, and answer `[no-send]`. A `chose` can arrive twice: before acting, re-check the current state (already merged, already resolved, already done) and skip what is.
+With `--default`/`--option` on an owner-tier task from the owner's s.space DM, any agent asks a room question: make the `room.question.ask` call it prints with your MCP tool, then `--asked`/`--not-asked`; the answer is the next turn: run `… answered --task-file <task>`. Otherwise it is a decision card: on a `hitl_click: true` task run `… clicks`, act only on a `chose` line (ack in 10 min or it is re-offered once), then `… ack <ask-id> --token <token>`, answer `[no-send]`. A `chose` can arrive twice: re-check state first.
 
 ## Task progress notifications
 
@@ -312,9 +314,7 @@ Secrets passed via Slack/Discord (`vault set KEY VALUE`) are intercepted by the 
 
 **When writing any integration that needs an API key, token, or password — always use vault:**
 
-Python + CLI recipes: [`docs/claude-md-moved-detail.md`](docs/claude-md-moved-detail.md#vault-recipes).
-
-If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk.
+Python + CLI recipes, and asking for a key not yet stored: [`docs/claude-md-moved-detail.md`](docs/claude-md-moved-detail.md#vault-recipes).
 
 ## Built-in tools
 

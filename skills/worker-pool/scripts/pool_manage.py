@@ -787,6 +787,8 @@ def main(argv=None, *, runner=subprocess.run) -> int:
     bd.add_argument("worker")
     ub = sub.add_parser("unbind")
     ub.add_argument("room")
+    ow = sub.add_parser("owes", help="print true, false or unknown: does this worker owe a reply")
+    ow.add_argument("worker")
     pl = sub.add_parser("plugins")
     pl.add_argument("worker")
     pl.add_argument("op", choices=("add", "remove", "list"))
@@ -802,6 +804,10 @@ def main(argv=None, *, runner=subprocess.run) -> int:
                 for r in rows:
                     print(f"{r['name']} ({r['worker_id']})  state={r['state']} paused={r['paused']} "
                           f"session={r['session_alive']} owes={r['owes']} rooms={len(r['rooms'])}")
+            return 0
+        if a.cmd == "owes":
+            owed = sup.work_outstanding(ws, a.worker)
+            print({True: "true", False: "false"}.get(owed, "unknown"))
             return 0
         if a.cmd == "stop":
             out = stop(ws, a.worker, force=a.force, runner=runner)

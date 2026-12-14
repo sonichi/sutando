@@ -459,7 +459,8 @@ pool worker's own lane sends its worker's block for the worker's own agent (`rea
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
 signed in to the account the worker's quota is read for; on the core's folder those are the core's
-and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+and the block carries `shared_with_core: true`; on its own account it carries `shared_with_core: false`,
+so a worker's block always says which (the core's own block never carries the key). Only such a worker versions a bare alias from the
 core's model list and session; one on its own account sends the alias by its family alone
 (`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
 model (started before models were recorded) sends the core's plan and identity, marked shared,
