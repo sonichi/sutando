@@ -417,6 +417,20 @@ class Gate(_Ws):
         self.assertIn("not recorded from this task", self.check(p, f"x\ncommitment: {a}\ncommitment: {b}\ncommitment: cm-00000000\n")[0])
         self.assertIn("beside", self.check(p, f"x\ncommitment: none\ncommitment: {a}\n")[0])
 
+    def test_a_marker_is_stripped_from_an_exempt_task_too(self):
+        body = "Here is the summary.\ncommitment: none\n"
+        p = self.task("task-x1", "id: {tid}\naccess_tier: owner\nmentions_you: false\ntask: hi\n")
+        self.assertEqual(self.check(p, body), ("", "Here is the summary.\n"))
+        p = self.task("task-x2", "id: {tid}\naccess_tier: team\ntask: hi\n")
+        self.assertEqual(self.check(p, "On it.\ncommitment: cm-0123abcd\n"), ("", "On it.\n"))
+        self.assertEqual(self.check(self.ws / "results" / "task-nofile.txt", body), ("", "Here is the summary.\n"))
+
+    def test_only_a_whole_marker_line_is_stripped(self):
+        p = self.task("task-x3", "id: {tid}\naccess_tier: team\ntask: hi\n")
+        kept = ("Our commitment: none of this ships today.\ncommitment: none of it\n"
+                "commitment: cm-123\nThe commitment: none\n")
+        self.assertEqual(self.check(p, kept), ("", kept))
+
     def test_structured_exemptions(self):
         body = "hello\n"
         self.assertEqual(self.check(self.task("task-3", "id: {tid}\naccess_tier: team\ntask: hi\n"), body), ("", body))

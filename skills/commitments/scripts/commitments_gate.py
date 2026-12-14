@@ -11,7 +11,8 @@ envelope HMAC verifies. An unsigned, invalid or tampered file is read strictly, 
 is unseen and the message counts as the owner's: such a reply still needs its marker.
 Such a body must carry a line `commitment: <id>` for each row this task recorded (the row's
 `from` is the task), and only those, or `commitment: none` when it recorded none. The agent judges intent; the gate only requires that
-the judgement was written down. The marker lines are removed from the published body.
+the judgement was written down. A marker line is exactly `commitment: none` or `commitment: <id>`
+on a line of its own; such lines are removed from every task's published body, gated or not.
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ for _p in (REPO / "src", HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-MARKER = re.compile(r"^[ \t]*commitment:[ \t]*(\S+)[ \t]*(?:\n|$)", re.M)
+MARKER = re.compile(r"^[ \t]*commitment:[ \t]*(none|cm-[0-9a-f]{8})[ \t]*(?:\n|$)", re.M)
 EXEMPT_HEADERS = ("hitl_click", "card_click", "event_type", "playbook")
 EXEMPT_SOURCES = ("cron",)
 
@@ -66,11 +67,11 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     """(refusal or "", the body to publish)."""
     path = Path(path)
     if text.lstrip().startswith("[deduped:"):
-        return "", text
+        return "", MARKER.sub("", text)
     workspace = _workspace(workspace)
     task_id, headers = _task_headers(path, workspace)
     if headers is None or not _owner_message(headers):
-        return "", text
+        return "", MARKER.sub("", text)
     values = MARKER.findall(text)
     how = ("add a line `commitment: none` when the owner's message defers nothing, or record each "
            "deferred ask first (python3 skills/commitments/scripts/commitments.py add ... --from "
