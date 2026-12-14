@@ -109,7 +109,11 @@ is a room question, for the core and every pool worker alike:
   same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
   such question; a question that did post is linked instead; an outcome that cannot be told leaves
   the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the
-  reconcile pass share one check (`_posted_question`). A server record that lacks a field the
+  reconcile pass share one check (`_posted_question`). An operation record is read in a fixed
+  order, and its question id only after the rest: its own reference (operation id or client
+  operation id) is the one asked for, its status is `succeeded`, and it names this action, room and
+  bound agent. A pending, running or failed operation is held; only the server holding no such
+  operation, or its record saying it was never dispatched, counts as not posted. A server record that lacks a field the
   check needs (the operation's action, room or bound actor; the question's room, prompt, choices,
   targets, status or creator) is an outcome that cannot be told: no link, no close, no text. The ask's own record (the room, the owner
   it was asked of, the task, the exact prompt and choices, the operation id, and once linked the

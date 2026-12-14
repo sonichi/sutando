@@ -97,7 +97,8 @@ class Platform:
                 return {"ok": True, "state": "done", "result": found}
             return {"ok": False, "state": "refused", "code": "NOT_FOUND", "reason": "no such question"}
         if name in self.operations:
-            return {"ok": True, "state": "done", "result": {"operation": self.operations[name]}}
+            return {"ok": True, "state": "done", "result": {"operation": {"operation_id": name,
+                                                                          **self.operations[name]}}}
         return {"ok": False, "state": "refused", "code": "NOT_FOUND", "reason": "operation is not available"}
 
 
@@ -481,8 +482,12 @@ class Interrupted(_Ws):
                  "operation_id": "op_unseen"}),
             "its operation is still running": lambda: self.platform.operations.update(
                 {self.call["operation_id"]: {"action": "room.question.ask", "status": "running"}}),
+            "its operation failed, which does not say nothing was posted": lambda: self.platform.operations.update(
+                {self.call["operation_id"]: {"action": "room.question.ask", "status": "failed"}}),
             "the question it posted cannot be read": lambda: self.platform.operations.update(
-                {self.call["operation_id"]: {"status": "succeeded", "result": {"question_id": "rq_unreadable"}}}),
+                {self.call["operation_id"]: {"status": "succeeded", "action": "room.question.ask", "room_id": DM,
+                                             "binding": {"actor": AGENT},
+                                             "result": {"question_id": "rq_unreadable"}}}),
         }
         for n, (label, arrange) in enumerate(cases.items()):
             with self.subTest(label):
@@ -655,14 +660,34 @@ class PlatformReads(_Ws):
         ok = lambda op: say({"ok": True, "result": {"operation": op}})  # noqa: E731
         self.assertEqual(room_q.inspect_question(self.ws, DM, "rq_1", read=say(
             {"ok": True, "result": {"question": {"question_id": "rq_other"}}}))[0], room_q.UNKNOWN)
-        for read, want in ((say({"ok": True, "result": {}}), room_q.UNKNOWN),
-                           (ok({"action": "room.message.send", "result": {"question_id": "q"}}), room_q.UNKNOWN),
-                           (ok({"room_id": WORKER_DM, "result": {"question_id": "q"}}), room_q.UNKNOWN),
-                           (ok({"status": "failed"}), room_q.ABSENT),
-                           (ok({}), room_q.UNKNOWN),
-                           (say({"ok": False, "state": "held"}), room_q.UNKNOWN),
-                           (say({"ok": False, "code": "NOT_FOUND"}), room_q.ABSENT)):
-            self.assertEqual(room_q.lookup_operation(self.ws, DM, "op", read=read)[0], want)
+        good = {"operation_id": "op", "status": "succeeded", "action": "room.question.ask", "room_id": DM,
+                "binding": {"actor": AGENT}, "result": {"question_id": "q"}}
+        self.assertEqual(room_q.lookup_operation(self.ws, DM, "op", read=ok(good))[:2],
+                         (room_q.FOUND, {"question_id": "q", "actor": AGENT}))
+        self.assertEqual(room_q.lookup_operation(self.ws, DM, "op", read=ok(
+            {**good, "operation_id": "srv-1", "client_operation_id": "op"}))[0], room_q.FOUND)
+        for read, want, said in (
+                (say({"ok": True, "result": {}}), room_q.UNKNOWN, "holds no operation record"),
+                (ok({**good, "operation_id": "op-other"}), room_q.UNKNOWN, "another operation"),
+                (ok({k: v for k, v in good.items() if k != "operation_id"}), room_q.UNKNOWN, "another operation"),
+                (ok({**good, "status": "pending"}), room_q.UNKNOWN, "is pending, not succeeded"),
+                (ok({**good, "status": "running"}), room_q.UNKNOWN, "is running, not succeeded"),
+                (ok({**good, "status": "failed"}), room_q.UNKNOWN, "is failed, not succeeded"),
+                (ok({**good, "status": None}), room_q.UNKNOWN, "in no known state"),
+                (ok({**good, "status": "not_started"}), room_q.UNKNOWN, "is not_started, not succeeded"),
+                (ok({**good, "status": "not_started", "dispatch_state": "not_dispatched"}), room_q.ABSENT,
+                 "never dispatched"),
+                (ok({**good, "operation_id": "op-other", "status": "not_started",
+                     "dispatch_state": "not_dispatched"}), room_q.UNKNOWN, "another operation"),
+                (ok({**good, "action": "room.message.send"}), room_q.UNKNOWN, "not a question asked in that room"),
+                (ok({**good, "room_id": WORKER_DM}), room_q.UNKNOWN, "not a question asked in that room"),
+                (ok({**good, "result": {}}), room_q.UNKNOWN, "names no question"),
+                (say({"ok": False, "state": "held"}), room_q.UNKNOWN, "held"),
+                (say({"ok": False, "code": "NOT_FOUND"}), room_q.ABSENT, "refused")):
+            state, value, why = room_q.lookup_operation(self.ws, DM, "op", read=read)
+            self.assertEqual((state, value), (want, None), why)
+            if said != "refused":
+                self.assertIn(said, why)
 
     def test_the_journal_of_asks(self):
         self.assertEqual(room_q.asks_in_journal(self.ws, TID), {}, "no journal: none kept")
@@ -839,7 +864,8 @@ class IncompleteRecords(Cli):
                 self.assert_held()
         self.assertIn("incomplete (no binding.actor)", room_q.lookup_operation(
             self.ws, DM, "op", read=lambda *a, **k: {"ok": True, "result": {"operation": {
-                "action": "room.question.ask", "room_id": DM, "result": {"question_id": "q"}}}})[2])
+                "operation_id": "op", "status": "succeeded", "action": "room.question.ask", "room_id": DM,
+                "result": {"question_id": "q"}}}})[2])
 
     def test_the_automatic_pass_holds_and_never_falls_back(self):
         self.op.pop("binding")
@@ -895,6 +921,55 @@ class IncompleteRecords(Cli):
             rc = reader.main(["verify", "--question-id", "rq_1", "--room", DM, "--workspace", str(self.ws)])
         self.assertEqual(rc, 1)
         self.assertIn("incomplete (no status)", out.getvalue())
+
+
+class OperationProof(Cli):
+    """Before a question id is taken from an operation: its reference, then its terminal success."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.ask(self.task())
+        self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
+        self.platform.post(self.call, "rq_1")
+        self.op = self.platform.operations[self.call["operation_id"]]
+        self.later = (room_db._epoch(pqa.RoomAsks(self.ws).get(self.ask_id)["saved_at"])
+                      + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 1)
+
+    def held(self, n):
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 1, err)
+        rc, _, err = self.run_cli("--not-asked", self.ask_id, "--why", "unsure")
+        self.assertEqual(rc, 1, err)
+        [(_, verdict, _)] = room_db.reconcile_room_asks(
+            self.ws, now=self.later + n * (pqa.ROOM_QUESTION_LINK_GRACE_SEC + 1))
+        self.assertEqual(verdict, "waiting")
+        self.assertEqual(self.proactive(), [], "no text while the outcome cannot be told")
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "not linked")
+
+    def test_a_record_of_another_operation_is_refused_and_held(self):
+        self.op["operation_id"] = "pq-some-other-ask"
+        self.held(0)
+
+    def test_a_pending_running_or_failed_operation_is_held_never_linked_never_text(self):
+        for n, status in enumerate(("pending", "running", "failed", "unknown")):
+            with self.subTest(status):
+                self.op["status"] = status
+                self.held(n)
+
+    def test_only_a_never_dispatched_record_of_this_reference_is_non_delivery(self):
+        self.op.update(status="not_started", dispatch_state="not_dispatched")
+        self.op.pop("result")
+        rc, out, err = self.run_cli("--not-asked", self.ask_id, "--why", "the tool was refused")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.proactive()), 1, "asked as text, once")
+
+    def test_success_with_the_matching_reference_links(self):
+        for reference in ({}, {"operation_id": "srv-77", "client_operation_id": self.call["operation_id"]}):
+            self.op.update(reference)
+        rc, out, _ = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, out)
+        rec = pqa.RoomAsks(self.ws).get(self.ask_id)
+        self.assertEqual((rec["question_id"], rec["linked_operation"]), ("rq_1", self.call["operation_id"]))
 
 
 class Edges(_Ws):

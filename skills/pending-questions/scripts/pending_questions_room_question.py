@@ -38,8 +38,8 @@ CLI_MODULE = "room_ops.py"
 INSPECT = "room.question.inspect"
 ASK = "room.question.ask"
 FOUND, ABSENT, UNKNOWN = "found", "absent", "unknown"
-# Operation states that say the call was never applied.
-NOT_APPLIED = frozenset({"failed", "not_started", "rejected", "denied", "cancelled"})
+# The one terminal status that posts a question, and the one record that says nothing was sent.
+SUCCEEDED, NOT_STARTED, NOT_DISPATCHED = "succeeded", "not_started", "not_dispatched"
 READ_TIMEOUT_SEC = 60.0
 # What a question's record must carry to be judged at all.
 REQUIRED = ("prompt", "status", "created_by")
@@ -162,10 +162,13 @@ def inspect_question(workspace, room: str, question_id: str, read=None) -> tuple
 
 
 def lookup_operation(workspace, room: str, operation_id: str, read=None) -> tuple:
-    """What became of a `room.question.ask` sent under this operation id: (FOUND, {"question_id",
-    "actor"}, "") when it posted one (the actor is the agent the server bound it to), (ABSENT,
-    None, why) when the server holds no such operation or it was never applied, else (UNKNOWN,
-    None, why). A record that posted one but lacks its action, room or bound actor is UNKNOWN."""
+    """What became of a `room.question.ask` sent under this operation id. Checked in this order,
+    and the question id is read only after all of them: the record's own reference (its operation
+    id or client operation id) is the one asked for; its status is the terminal success; it names
+    this action, this room and the agent it is bound to. Then (FOUND, {"question_id", "actor"}, "").
+    (ABSENT, None, why) only when the server holds no such operation, or its record of that
+    reference says it was never dispatched; a failed, pending, running, inconsistent or incomplete
+    record is (UNKNOWN, None, why), since none of those says that nothing was posted."""
     out = (read or platform_read)(workspace, "operation", room, operation_id)
     if not out.get("ok"):
         why = str(out.get("reason") or out.get("state") or "not read")
@@ -173,21 +176,26 @@ def lookup_operation(workspace, room: str, operation_id: str, read=None) -> tupl
     op = (out.get("result") or {}).get("operation")
     if not isinstance(op, dict):
         return UNKNOWN, None, "the server's answer holds no operation record"
-    if op.get("action") not in (None, ASK) or op.get("room_id") not in (None, room):
+    if operation_id not in (op.get("operation_id"), op.get("client_operation_id")):
+        return UNKNOWN, None, "the server's record is of another operation than the one asked for"
+    status = op.get("status")
+    if status == NOT_STARTED and op.get("dispatch_state") == NOT_DISPATCHED:
+        return ABSENT, None, "the operation was never dispatched"
+    if status != SUCCEEDED:
+        return UNKNOWN, None, f"the operation is {status or 'in no known state'}, not {SUCCEEDED}"
+    binding = op.get("binding") if isinstance(op.get("binding"), dict) else {}
+    actor = binding.get("actor")
+    lacks = [name for name, v in (("action", op.get("action")), ("room_id", op.get("room_id")),
+                                  ("binding.actor", actor)) if not isinstance(v, str) or not v]
+    if lacks:
+        return UNKNOWN, None, f"the server's operation record is incomplete (no {', '.join(lacks)})"
+    if op["action"] != ASK or op["room_id"] != room:
         return UNKNOWN, None, "the operation is not a question asked in that room"
     result = op.get("result") if isinstance(op.get("result"), dict) else {}
     qid = result.get("question_id")
-    if isinstance(qid, str) and qid:
-        binding = op.get("binding") if isinstance(op.get("binding"), dict) else {}
-        actor = binding.get("actor")
-        lacks = [name for name, v in (("action", op.get("action")), ("room_id", op.get("room_id")),
-                                      ("binding.actor", actor)) if not isinstance(v, str) or not v]
-        if lacks:
-            return UNKNOWN, None, f"the server's operation record is incomplete (no {', '.join(lacks)})"
-        return FOUND, {"question_id": qid, "actor": actor}, ""
-    if op.get("status") in NOT_APPLIED:
-        return ABSENT, None, f"the operation {op.get('status')}"
-    return UNKNOWN, None, f"the operation is {op.get('status') or 'in no known state'}"
+    if not isinstance(qid, str) or not qid:
+        return UNKNOWN, None, "the operation succeeded and its record names no question"
+    return FOUND, {"question_id": qid, "actor": actor}, ""
 
 
 def asks_in_journal(workspace, task_id: str) -> Optional[dict]:
