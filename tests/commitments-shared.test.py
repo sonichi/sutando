@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Shared-room pilot regressions using the real local claim lock and fake room actions."""
-import copy
 import importlib
 import io
 import json
@@ -12,6 +11,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
+
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+import copy  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "commitments" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
