@@ -200,6 +200,18 @@ with tempfile.TemporaryDirectory() as td:
             m._retry_held_drop_notices()
             mode = entries.stat().st_mode & 0o777
             check(mode == 0o700, f"b) a retry tightens an existing entries directory ({oct(mode)})")
+            logged.clear()
+            real_chmod = os.chmod
+            def refuse(path, mode, *a, **kw):
+                if str(path) == str(entries):
+                    raise PermissionError(1, "Operation not permitted", str(path))
+                return real_chmod(path, mode, *a, **kw)
+            with mock.patch.object(os, "chmod", refuse):
+                m._retry_held_drop_notices()
+            warned = [ln for ln in logged if "could not be made private" in ln]
+            check(len(warned) == 1, f"b) a directory that cannot be tightened is reported ({len(warned)})")
+            check(all("task-drop" not in ln and "@" not in ln and str(entries) not in ln for ln in warned),
+                  f"b) that report names no task, owner or path ({warned[:1]})")
             check(all(no_secret(line) for line in logged), "a/b) no log line carries withheld content")
 
             # --- (c) two reviews fail on the same room; the second fails after a replacement is cached

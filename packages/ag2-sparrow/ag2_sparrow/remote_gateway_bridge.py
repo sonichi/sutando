@@ -1069,8 +1069,10 @@ def _retry_held_drop_notices() -> None:
     if directory.is_dir():
         try:
             os.chmod(directory, 0o700)  # one an older bridge created stays open until tightened here
-        except OSError:
-            pass
+        except OSError as exc:
+            _log_backoff(("drop-notice-dir-mode",), "withheld review notices: their entries directory could "
+                         f"not be made private ({type(exc).__name__}, errno {exc.errno}); it may be readable "
+                         "by other accounts on this machine")
     for ledger in sorted(directory.glob("*.json")) if directory.is_dir() else []:
         try:
             binding = json.loads(ledger.read_text(encoding="utf-8"))
