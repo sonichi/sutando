@@ -78,14 +78,25 @@ check("the run id is taken only from trusted context",
       "Take the run id only from trusted context: the task's `onboarding` header" in text)
 check("a step task needs the trusted run id and the step", "you need the trusted run id and the step" in rule)
 steps = re.search(r"and the step \(([^)]*)\)", rule)
-expected = set(re.findall(r"`(room_\w+)`", steps.group(1))) if steps else set()
-check("the expected steps are room_created and room_declined",
-      expected == {"room_created", "room_declined"}, str(expected))
+expected = set(re.findall(r"`(\w+)`", steps.group(1))) if steps else set()
+check("the expected steps are start, room_created and room_declined",
+      expected == {"start", "room_created", "room_declined"}, str(expected))
 check("missing or unexpected context means no update, no create, no post",
       "If either is missing, or the step isn't one you expect, do nothing: don't move the run, "
       "don't create anything and don't post." in rule)
 check("the run is read before any side effect",
       "Before any side effect, call `account.onboarding.guided.read` with the trusted run id." in rule)
+check("start acts only on the owner's newest, open, server-started run",
+      "`start`: `current` is `true`, `closed` is `false`, `state` is `pending` or "
+      "`in_progress`, and `started_by` is `server`." in rule)
+check("start checks the trusted run id is this agent's lead run",
+      "(`lead.agent` is you, `lead.run_id` equals the run id)" in rule)
+check("start greets first, then marks the run in_progress with the very next call",
+      "post your Step 1 greeting first, and your very next call (before any other call) is update "
+      "`{\"state\": \"in_progress\", \"step\": \"welcome\"}`" in rule)
+check("start stops on a closed run and never greets twice",
+      "If update says the run is closed (`run_closed`), stop: do nothing more on this run." in rule
+      and "greet nobody twice" in rule)
 check("room_created acts only on the owner's newest, open run whose created room is this room",
       "`room_created`: `current` is `true`, `closed` is `false`, `room_state` is `created`, "
       "and `room_id` equals the room the task arrived in." in rule)
