@@ -43,6 +43,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -53,6 +54,8 @@ for _p in (REPO / "src", HERE):
         sys.path.insert(0, str(_p))
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
+import pending_questions_room_question as room_q
+from pending_questions_outbox import RoomAnswers, RoomAsks
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
 from pending_questions_store import (DB_SCHEMA, INCOMPLETE, TERMINAL, GuardFailed, Outbox, Question,
@@ -74,6 +77,10 @@ ROOM_KEY = "PENDING_QUESTIONS_ROOM"
 URL_KEY = "PENDING_QUESTIONS_COLLAB_URL"
 # `resolve`'s answer when the room saw the row and refused the close (closed already, no such row).
 REFUSED_PREFIX = "room database: not changed"
+# The journal's only proof that an Action was not applied.
+JOURNAL_FAILED = frozenset({"failed"})
+# The platform's longest question expiry, plus a day: past it no record of an ask is needed.
+ROOM_ASK_KEEP_SEC = 8 * 86400
 
 
 def skill_scripts(workspace: Path) -> Optional[Path]:
@@ -166,16 +173,30 @@ def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
     ws = Path(workspace)
     store, where = room_store(ws, environ)
     if store is None:
-        return {"flushed": [], "closed": [], "moved": [], "retired": [], "errors": [f"room database: not used ({where})"]}
+        return _room_question_pass(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
+                                        "errors": [f"room database: not used ({where})"]})
     try:
         out = reconcile_pending(store, ws, host_label())
     except Exception as e:  # noqa: BLE001
-        return {"flushed": [], "closed": [], "moved": [], "retired": [], "errors": [f"{type(e).__name__}: {e}"]}
+        return _room_question_pass(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
+                                        "errors": [f"{type(e).__name__}: {e}"]})
     out["retired"] = []
     try:
         _retire_closed_cards(ws, store, manager, out["retired"])
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"decision cards: {type(e).__name__}: {e}")
+    return _room_question_pass(ws, out)
+
+
+def _room_question_pass(ws: Path, out: dict) -> dict:
+    """The pass's room-question part: requested questions never linked are looked up, and confirmed
+    answers still held are applied. `out["room_questions"]` lists what changed; a failure is an error."""
+    try:
+        out["room_questions"] = [f"{a}: {msg}" for a, verdict, msg in reconcile_room_asks(ws) if verdict != "waiting"]
+        out["room_questions"] += [f"{r['ask_id']}: {r['message']}" for r in apply_room_answers(ws)]
+    except Exception as e:  # noqa: BLE001
+        out.setdefault("room_questions", [])
+        out["errors"].append(f"room questions: {type(e).__name__}: {e}")
     return out
 
 
@@ -478,29 +499,144 @@ def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
     return out
 
 
-def room_question_answered(workspace: Path, answers: list) -> list:
-    """Close the row of each answered room question this workspace asked: [(question id, ask id or
-    None, message)]. An expired question stays open, and the reminder re-raises it."""
+def _epoch(stamp) -> float:
+    try:
+        return datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True) -> tuple:
+    """(linked | text | waiting, message) for one requested question never linked: look it up by
+    its stored operation id, and by each ask this host's journal ties to its task. Text only when
+    the platform holds no such operation and the journal shows no ask that may have posted, and
+    never with `text` off (a task just woken by an answer may be this very question's)."""
+    room, tid = rec["room"], str(rec.get("task_id") or "")
+    journal = room_q.asks_in_journal(ws, tid) if tid else {}
+    absent = journal is not None
+    for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):
+        if (journal or {}).get(op) in JOURNAL_FAILED:
+            continue
+        state, qid, _ = room_q.lookup_operation(ws, room, op)
+        if state == room_q.FOUND:
+            seen, rcpt, _ = room_q.inspect_question(ws, room, qid)
+            if seen != room_q.FOUND:
+                absent = False                  # posted, and its record cannot be read
+            elif not room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt")):
+                room_question_linked(ws, ask_id, qid)
+                return "linked", f"it was posted as room question {qid}; its row names it now"
+            continue                            # else another question of the same task
+        if state != room_q.ABSENT or op in (journal or {}):
+            absent = False                      # an ask the journal dispatched may have posted
+    if not absent or not text:
+        return "waiting", ("whether it was posted cannot be told yet; it stays the ask, with no text "
+                           "beside it, until a posted question would have expired")
+    room_question_failed(ws, ask_id, "the platform holds no such question")
+    return "text", "the platform holds no such question; asked as text in the same DM instead"
+
+
+def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: Optional[str] = None,
+                        min_age: float = core_ask.ROOM_QUESTION_LINK_GRACE_SEC, text: bool = True) -> list:
+    """[(ask id, linked | text | waiting, message)] for each requested room question not linked
+    `min_age` after it was recorded, or after its last look-up; `task_id` narrows it to one task's.
+    A record older than any question could stay open is dropped."""
     ws = Path(workspace)
-    g = gather(ws)
-    if g.get("unavailable"):
-        return [(a["question_id"], None, f"not closed: {g.get('reason')}") for a in answers]
-    by_qid = {}
-    for it in g["waiting"]:
-        r = core_ask.room_question_sent(it.get("body", ""))
-        if r is not None and r[0]:
-            by_qid.setdefault(r[0], it["ask_id"])
-    out = []
-    for a in answers:
-        qid, ask_id = a["question_id"], by_qid.get(a["question_id"])
-        if ask_id is None:
-            out.append((qid, None, "no open pending question names it"))
-        elif a.get("outcome") != "answered":
-            out.append((qid, ask_id, f"left open: the question {a.get('outcome') or 'was not answered'}; "
-                                     "the reminder re-raises it"))
-        else:
-            out.append((qid, ask_id, resolve(ws, ask_id, "Answered")[1]))
+    now = time.time() if now is None else now
+    asks, out = RoomAsks(ws), []
+    for ask_id, rec in asks.entries():
+        saved = _epoch(rec.get("saved_at"))
+        if now - saved > ROOM_ASK_KEEP_SEC:
+            asks.delete(ask_id)
+            continue
+        if rec.get("question_id") or (task_id is not None and rec.get("task_id") != task_id):
+            continue
+        if now - max(saved, _epoch(rec.get("checked_at") or "")) < min_age:
+            continue
+        verdict, msg = _reconcile_ask(ws, ask_id, rec, text)
+        if verdict == "waiting":
+            asks.checked(ask_id, now)
+        out.append((ask_id, verdict, msg))
     return out
+
+
+def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
+    """Close the row a confirmed answer names. The answer is dropped only once the row is closed,
+    a local close record stands in for it, or the room refuses the close; else it is kept."""
+    try:
+        ok, msg = resolve(ws, ask_id, "Answered")
+    except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
+        ok, msg = False, f"not closed ({type(e).__name__}: {e})"
+    if ok or msg.startswith(REFUSED_PREFIX):
+        RoomAnswers(ws).delete(ask_id)
+        RoomAsks(ws).delete(ask_id)
+    else:
+        msg += "; the confirmed answer is kept and applied on the next pass"
+    return {"ask_id": ask_id, "question_id": rcpt.get("question_id"), "receipt": rcpt, "closed": ok, "message": msg}
+
+
+def apply_room_answers(workspace: Path) -> list:
+    """Apply each confirmed answer still held; one result per answer, as `room_question_answered`."""
+    ws = Path(workspace)
+    return [_apply_answer(ws, ask_id, rec.get("receipt") or {}) for ask_id, rec in RoomAnswers(ws).entries()]
+
+
+def room_question_answered(workspace: Path, task: dict) -> list:
+    """Close the row of each room question this task asked that the platform's own record shows
+    answered by the person it was asked of: [{ask_id, question_id, receipt, closed, message}].
+    `task` is the woken task's attested facts ({task_id, room, owner}); nothing is read from its
+    text. A confirmed answer is held before the row is touched, so a store that is down loses none."""
+    ws = Path(workspace)
+    tid = str((task or {}).get("task_id") or "")
+    out = apply_room_answers(ws)
+    if not tid:
+        return out
+    reconcile_room_asks(ws, task_id=tid, min_age=0, text=False)
+    for ask_id, rec in RoomAsks(ws).entries():
+        if rec.get("task_id") != tid:
+            continue
+        qid, base = rec.get("question_id"), {"ask_id": ask_id, "question_id": rec.get("question_id"),
+                                             "receipt": None, "closed": False}
+        if any(task.get(k) and task[k] != rec.get(k) for k in ("room", "owner")):
+            out.append({**base, "message": "left open: this task is not from the room and person it was asked of"})
+            continue
+        if not qid:
+            out.append({**base, "message": "left open: whether it was posted cannot be told yet"})
+            continue
+        state, rcpt, why = room_q.inspect_question(ws, rec["room"], qid)
+        if state != room_q.FOUND:
+            out.append({**base, "message": f"left open: its record could not be read ({why}); run this again"})
+            continue
+        if rcpt["status"] != "answered":
+            out.append({**base, "receipt": rcpt, "message": f"left open: the question is {rcpt['status']}; "
+                                                            "the reminder re-raises it"})
+            continue
+        bad = room_q.refusals(rcpt, owner=rec.get("owner"), room=rec["room"], prompt=rec.get("prompt"))
+        if bad:
+            out.append({**base, "receipt": rcpt, "message": "left open: " + "; ".join(bad)})
+            continue
+        RoomAnswers(ws).save(ask_id, rcpt)
+        out.append(_apply_answer(ws, ask_id, rcpt))
+    return out
+
+
+def room_question_receipt(workspace: Path, question_id: str, room: Optional[str] = None,
+                          expect_option: Optional[str] = None) -> dict:
+    """Read-only: {"ok", "room", "receipt", "refusals"} for one room question, from the platform's
+    record alone. ok only when it is answered by one of its target members (and, when given, with
+    `expect_option`). The room is the one given, else the ask's own, else the owner's DM."""
+    ws = Path(workspace)
+    if not core_ask.QUESTION_ID_RE.match(question_id or ""):
+        return {"ok": False, "room": room, "receipt": None, "refusals": ["that is not a question id"]}
+    held = next((r for _, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), None)
+    room = room or (held or {}).get("room") or owner_dm(owner_routing(ws))
+    if not room:
+        return {"ok": False, "room": None, "receipt": None, "refusals": ["no room given and no owner DM is known"]}
+    state, rcpt, why = room_q.inspect_question(ws, room, question_id)
+    if state != room_q.FOUND:
+        return {"ok": False, "room": room, "receipt": None,
+                "refusals": [f"the platform's record could not be read ({why})"]}
+    bad = room_q.refusals(rcpt, room=room, option=expect_option)
+    return {"ok": not bad, "room": room, "receipt": rcpt, "refusals": bad}
 
 
 def report_lines(out: dict) -> list:

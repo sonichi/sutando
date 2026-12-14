@@ -27,8 +27,12 @@ served with turn context, is a room question instead: the question is held and i
 first, naming `room question requested`, and the asking agent (core or pool worker) posts it
 with `room.question.ask` on that task through its own MCP tool, so its turn journal sees the
 task wait and the answer wakes the same task. `room_question_linked` then names the question id
-on the row; `room_question_failed` asks it as text. A request never linked is due after
-ROOM_QUESTION_LINK_GRACE_SEC, so it is re-raised, never silent.
+on the row; `room_question_failed` asks it as text. The ask's record (`RoomAsks`: the room, the
+owner it was asked of, the task, the exact prompt, the operation id) is kept until the ask is
+closed, so an answer is checked against it and a request never linked is looked up by its
+operation id. Text is the fallback only once the platform says no question was posted; a request
+whose outcome cannot be told stays the ask until a posted question would have expired
+(ROOM_QUESTION_TTL_SEC), then it is due again, never silent.
 """
 from __future__ import annotations
 
@@ -83,7 +87,7 @@ ROOM_Q_SENT_RE = re.compile(
     r"^\*\*Sent:\*\*\s+room question\s+(?:requested\s+\((?P<op>[A-Za-z0-9._-]+)\)|(?P<qid>[A-Za-z0-9._:-]{1,128}))"
     r"\s+for\s+.*?\s+at\s+(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$", re.MULTILINE)
 QUESTION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-# A requested question not linked this long after it was recorded is due: the reminder re-raises it.
+# A requested question not linked this long after it was recorded is looked up by its operation id.
 ROOM_QUESTION_LINK_GRACE_SEC = 1800
 # The platform's default expiry for a room question; past it the question is due again.
 ROOM_QUESTION_TTL_SEC = 86400
@@ -373,9 +377,8 @@ def asked_recently(body: str, results_dir: Path, now: Optional[float] = None,
     if q is None:
         r = room_question_sent(body)
         if r is not None:
-            # An open room question is the ask until it expires; an unlinked request for a grace only.
-            age = (time.time() if now is None else now) - r[2]
-            return age < (ROOM_QUESTION_TTL_SEC if r[0] else ROOM_QUESTION_LINK_GRACE_SEC)
+            # Linked or not, it is the ask until a posted question would have expired: no text beside it.
+            return (time.time() if now is None else now) - r[2] < ROOM_QUESTION_TTL_SEC
         c = card_sent(body)
         # A live card (or one the store cannot rule out) is the ask: never text beside it.
         return c is not None and card_state(Path(results_dir).parent, c[0])[0] != "gone"
@@ -684,7 +687,9 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
         call = room_question_call(out["ask_id"], question, context, default_action, reason, options, dest)
         name = published_name(ws, proactive_filename(out["ask_id"], dest.bridge))
         out["question"]["asked_by"] = asked_by(ws, name)
-        RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now)
+        RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now,
+                          owner=dest.question["owner"], task_id=call["task_id"],
+                          prompt=call["arguments"]["prompt"])
     except Exception as e:  # noqa: BLE001 — asked as a card or text instead
         out["question_error"] = f"{type(e).__name__}: {e}"
         return False
@@ -711,25 +716,31 @@ def _held_room_ask(ws: Path, ask_id: str) -> dict:
 
 def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional[float] = None) -> dict:
     """The asker posted it: hold the question again naming its id, flagged `redeliver`, so its row
-    takes this record (the caller's reconcile, or the next one). Raises on an unknown ask or id."""
+    takes this record (the caller's reconcile, or the next one), and name the id on the ask's own
+    record, which is kept for the answer. Raises on an unknown ask or id, or one linked to another."""
     ws = Path(workspace)
     if not isinstance(question_id, str) or not QUESTION_ID_RE.match(question_id):
         raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
     rec = _held_room_ask(ws, ask_id)
+    if rec.get("question_id") not in (None, question_id):
+        raise ValueError(f"{ask_id} is already room question {rec['question_id']}")
     now = time.time() if now is None else now
     sent = f"**Sent:** room question {question_id} for {CARD_BRIDGE} {rec['room']} at {_iso(now)}"
     out = {"ask_id": ask_id, "question": rec["question"], "sent_line": sent, "question_id": question_id,
            "where": f"{CARD_BRIDGE} {rec['room']} (room question)", "outbox": None, "outbox_error": None}
-    out["outbox"] = str(Outbox(ws).save(rec["question"], sent, redeliver=True))
-    RoomAsks(ws).delete(ask_id)
+    if rec.get("question_id") is None:
+        out["outbox"] = str(Outbox(ws).save(rec["question"], sent, redeliver=True))
+        RoomAsks(ws).link(ask_id, question_id)
     return out
 
 
 def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] = None) -> dict:
     """The asker could not post it: ask it as text in the same DM, as the asker, and hold the
-    question again naming that file (`card_to_text`). Raises on an unknown ask."""
+    question again naming that file (`card_to_text`). Raises on an unknown ask, or a posted one."""
     ws = Path(workspace)
     rec = _held_room_ask(ws, ask_id)
+    if rec.get("question_id"):
+        raise ValueError(f"{ask_id} was posted as room question {rec['question_id']}; it is not asked again as text")
     q = rec["question"]
     out = {"ask_id": ask_id, "heading": entry_heading(q.get("question", ""), float(q.get("asked_at") or 0)),
            "workspace": str(ws), "host": host or host_label(), "bridge": None, "channel": None, "where": None,
@@ -874,8 +885,10 @@ def report_lines(out: dict) -> list:
                      f"if the call is refused or the tool is unavailable: python3 scripts/ask-owner.py "
                      f"--not-asked {out['ask_id']} --why '<the error>' (asks it as text in the same DM)")
         lines.append("after asking: this task waits for the answer; write its result file with a one-line note "
-                     "(it is not posted while the question is open). The answer comes back as a new turn of "
-                     "this task: run `python3 src/pending_questions_reader.py answered --task-file <that task>`")
+                     "and the marker lines every result for the owner carries (it is not posted while the "
+                     "question is open). The answer comes back as a new turn of this task: run `python3 "
+                     "src/pending_questions_reader.py answered --task-file <that task>`, which reads the "
+                     "answer from the platform's record, never from the task's text")
     elif out.get("card"):
         lines.append(f"stored, not yet shown: decision card {out['card']} for {out['where']} — the gateway "
                      "posts it; nothing here sees the DM. His click arrives as a `hitl_click` task: run "

@@ -103,11 +103,37 @@ is a room question, for the core and every pool worker alike:
   records the task waiting and the answer wakes that same task, whichever agent it is.
 - **Link.** `ask-owner.py --asked <ask id> --question-id <id>` re-holds the question naming the id
   (`**Sent:** room question <id> for …`) and reconciles, so the row carries it.
-  `--not-asked <ask id> --why <error>` asks it as text in the same DM instead (`card_to_text`).
-- **Answer.** On the woken task, `src/pending_questions_reader.py answered --task-file <task>` reads
-  the answers the relay appended and closes each linked row Answered; an expired question stays open.
-- **Reminder.** A linked question is not re-raised while it is open (the platform's 24-hour expiry);
-  a request never linked is due after 30 minutes, so it is re-raised as text, never silent.
+  `--not-asked <ask id> --why <error>` asks it as text in the same DM instead (`card_to_text`); a
+  question already linked is never asked again as text. The ask's own record (the room, the owner
+  it was asked of, the task, the exact prompt, the operation id, and the question id once linked)
+  is kept under `state/pending-questions-outbox/room-asks/` until the ask is closed.
+- **Answer.** On the woken task, `src/pending_questions_reader.py answered --task-file <task>` takes
+  the task id, room and owner from the task's attested headers, finds the asks that task made, and
+  reads each question with `room.question.inspect`. A row is closed Answered only when that record
+  says the question is answered, by the owner it was asked of, who is its only target member, in
+  the room and with the prompt that were asked. The line the relay appends to the task is room
+  text: it is printed, marked as such, and decides nothing. A pending, expired or cancelled
+  question, or a record that cannot be read, leaves the row open.
+- **Interrupted orderings.** An answer that arrives before `--asked` is linked first, from the
+  stored operation id (`operation.inspect`, and each `room.question.ask` this host's Action journal
+  ties to the task), then closed; the woken task's own pass never turns an ask into text. A
+  confirmed answer is written to
+  `state/pending-questions-outbox/room-answers/` before the row is touched and removed only once the
+  row is closed or a local close record stands in for it; every reconcile pass applies what is held.
+- **Reminder and fallback.** A request never linked is looked up 30 minutes after it was recorded,
+  then at most once every 30 minutes, on each reconcile pass: a posted question is linked; text is
+  the fallback only when the platform holds no such operation and the journal shows no ask of that
+  task that may have posted. When that cannot be told, the request stays the ask with no text
+  beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
+- **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
+  [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
+  `room.question.inspect`: question id, room, status, who created it, when it expires, its target
+  members, the respondent, the selected option id and label, and when it was accepted. It exits 0
+  only when the question is answered, the respondent is one of its target members and, with
+  `--expect-option`, that option was the one selected. It reads no table cell and changes nothing.
+  The record does not carry an immutable subject (the action, repository, change, commit or acting
+  agent the answer approves), a revoked or superseded state, or a receipt scoped to the owner and
+  the acting agent: an agent that needs those must not infer them from a receipt.
 
 Any other question with choices bound for s.space (no task, another conversation, no turn context,
 more than ten choices) is a decision card, as below.
