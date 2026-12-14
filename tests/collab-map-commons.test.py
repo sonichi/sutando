@@ -41,21 +41,25 @@ ROWS = [
                            "p7": cell("o9", "bounced")}},
     {"id": "r3", "cells": {"name": cell("Quiet Person"), "p1": cell("quiet"), "p2": cell("o1", "person"),
                            "p3": cell("do not route: owner asked")}},
+    {"id": "r4", "cells": {"name": cell("No Route Yet"), "p1": cell("noroute"), "p2": cell("o1", "person"),
+                           "p8": cell("@noroute:example.org")}},
 ]
 
 
 class Fake:
     """Answers room-ops `action read|execute` like the real command's JSON."""
 
-    def __init__(self, rows=ROWS, page=2, fail=False, conflicts=0):
+    def __init__(self, rows=ROWS, page=2, fail=False, conflicts=0, deny=False, version=7):
         self.rows, self.page, self.fail, self.conflicts, self.calls = rows, page, fail, conflicts, []
-        self.version = 7
+        self.deny, self.version = deny, version
 
     def __call__(self, argv, **_):
         verb, room, action = argv[3], argv[4], argv[5]
         args = json.loads(argv[argv.index("--args") + 1])
         self.calls.append((verb, room, action, args, argv[argv.index("--args") + 2:]))
-        if self.fail:
+        if self.deny:
+            out = {"ok": False, "state": "refused", "code": "FORBIDDEN", "reason": "not a member"}
+        elif self.fail:
             out = {"ok": False, "state": "failed", "reason": "unreachable"}
         elif action == cm.QUERY:
             start = int(args.get("cursor") or 0)
@@ -67,7 +71,7 @@ class Fake:
                 "next_cursor": str(start + self.page) if more else None}}
         elif self.conflicts:
             self.conflicts -= 1
-            self.version += 1
+            self.version = (self.version or 0) + 1
             out = {"ok": False, "state": "refused", "code": "VERSION_CONFLICT", "reason": "changed"}
         else:
             out = {"ok": True, "state": "done", "result": {"rows": [args.get("row", "new")], "link": None}}
@@ -78,7 +82,7 @@ class Read(unittest.TestCase):
     def test_pages_and_maps_columns_by_name(self):
         rows, version = cm.fetch(Path("/nonexistent"), "!map:example.org", "dmap", Fake())
         self.assertEqual(version, 7)
-        self.assertEqual([r["_row"] for r in rows], ["r1", "r2", "r3"])
+        self.assertEqual([r["_row"] for r in rows], ["r1", "r2", "r3", "r4"])
         self.assertEqual(rows[0]["Kind"], "person")
         self.assertIs(rows[0]["Code-owner approval"], True)
 
@@ -88,7 +92,6 @@ class Read(unittest.TestCase):
         self.assertEqual((rui["stand"], rui["room"], rui["human"], rui["gh"]),
                          ("@agent-rui:example.org", "!triage:example.org", "@rui:example.org", "john-the-dev"))
         self.assertEqual(rui["identity_caveat"], "shared login: check the sign-off line")
-        self.assertTrue(rui["code_owner_approval"])
         self.assertEqual(roster["john-the-dev"]["same_actor_as"], "rui")
         # An agent row with no Notify via is addressed at its own Matrix id.
         self.assertEqual(roster["bb"]["stand"], "@bb.agent:example.org")
@@ -105,33 +108,130 @@ class Sources(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self.tmp.name)
-        self.legacy = [("host-a", self.ws / "legacy.json")]
+        self.legacy_file = self.ws / "legacy.json"
+        # A host roster that would grant more than the map: a route for a refused person and a
+        # key the map no longer has.
+        self.legacy_file.write_text(json.dumps({
+            "quiet": {"stand": "@quiet-agent:example.org", "room": "!triage:example.org"},
+            "noroute": {"stand": "@noroute-agent:example.org", "room": "!triage:example.org"},
+            "gone": {"stand": "@gone-agent:example.org", "room": "!triage:example.org"}}))
+        self.legacy = [("host-a", self.legacy_file)]
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_off_returns_legacy_unchanged(self):
-        self.assertEqual(cm.roster_sources(self.ws, self.legacy, environ=OFF, runner=Fake()), self.legacy)
-
-    def test_reachable_map_is_the_only_source(self):
-        src = cm.roster_sources(self.ws, self.legacy, environ=ON, runner=Fake())
-        self.assertEqual([label for label, _ in src], ["commons"])
-        cached = json.loads(src[0][1].read_text())
-        self.assertEqual(cached["_map"]["database"], "dmap")
-        self.assertIn("rui", cached)
-
-    def test_unreachable_uses_cache_then_legacy(self):
-        cm.roster_sources(self.ws, self.legacy, environ=ON, runner=Fake())
+    def sources(self, fake, purpose="send", env=ON):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            src = cm.roster_sources(self.ws, self.legacy, environ=ON, runner=Fake(fail=True))
-        self.assertEqual([label for label, _ in src], ["commons-cache", "host-a"])
-        self.assertIn("collaboration map unreachable", err.getvalue())
+            src = cm.roster_sources(self.ws, self.legacy, purpose=purpose, environ=env, runner=fake)
+        return src, err.getvalue()
 
-    def test_unreachable_without_cache_is_legacy(self):
+    def resolve(self, src, names):
+        spec = importlib.util.spec_from_file_location("_nr_src", SCRIPTS / "notify_reviewers.py")
+        nr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nr)
+        from roster_union import roster_union
         with contextlib.redirect_stderr(io.StringIO()):
-            src = cm.roster_sources(self.ws, self.legacy, environ=ON, runner=Fake(fail=True))
+            return nr.resolve(names, roster_union(src, nr.SUPPORTED_ROUTES))
+
+    def test_off_returns_legacy_unchanged(self):
+        self.assertEqual(self.sources(Fake(), env=OFF)[0], self.legacy)
+
+    def test_reachable_map_is_the_only_source(self):
+        src, _ = self.sources(Fake())
+        self.assertEqual([label for label, _ in src], ["commons"])
+        cached = json.loads(src[0][1].read_text())
+        self.assertEqual((cached["_map"]["room"], cached["_map"]["database"], cached["_map"]["actor"]),
+                         ("!map:example.org", "dmap", "core"))
+        self.assertIn("rui", cached)
+
+    def test_outage_uses_only_the_cache_never_the_host_rosters(self):
+        self.sources(Fake())
+        src, err = self.sources(Fake(fail=True))
+        self.assertEqual([label for label, _ in src], ["commons-cache"])
+        self.assertIn("answering from this host's cached read", err)
+
+    def test_outage_keeps_a_map_refusal_a_refusal(self):
+        """Probe 1a: a person row with no route stays refused (3) during an outage."""
+        up, _ = self.sources(Fake())
+        self.assertEqual(self.resolve(up, ["noroute"])[1], 3)
+        self.assertEqual(self.resolve(self.sources(Fake(fail=True))[0], ["noroute"])[1], 3)
+        self.assertEqual(self.resolve(self.sources(Fake(fail=True))[0], ["quiet"])[1], 3)
+
+    def test_outage_keeps_a_dropped_key_unknown(self):
+        """Probe 1b: a key the map does not have stays unknown (2) during an outage."""
+        self.sources(Fake())
+        self.assertEqual(self.resolve(self.sources(Fake(fail=True))[0], ["gone"])[1], 2)
+
+    def test_outage_without_cache_refuses_a_send(self):
+        with self.assertRaises(cm.MapRefused):
+            self.sources(Fake(fail=True))
+
+    def test_outage_without_cache_lookup_shows_legacy_unverified(self):
+        src, err = self.sources(Fake(fail=True), purpose="lookup")
         self.assertEqual(src, self.legacy)
+        self.assertIn("UNVERIFIED", err)
+
+    def test_access_denial_never_uses_the_cache(self):
+        self.sources(Fake())
+        with self.assertRaises(cm.MapRefused) as ctx:
+            self.sources(Fake(deny=True), purpose="lookup")
+        self.assertIn("refused this agent", str(ctx.exception))
+
+    def test_switched_map_never_answers_from_the_old_cache(self):
+        """Probe 2: the old map's cache is not this map's."""
+        self.sources(Fake())
+        with self.assertRaises(cm.MapRefused):
+            self.sources(Fake(fail=True), env={**ON, cm.DB_KEY: "db:dother"})
+
+    def test_other_agent_never_answers_from_this_agents_cache(self):
+        self.sources(Fake())
+        with self.assertRaises(cm.MapRefused):
+            self.sources(Fake(fail=True), env={**ON, cm.WORKER_ENV: "worker-2"})
+
+    def test_cache_past_its_age_limit_is_absent(self):
+        self.sources(Fake())
+        p = cm.cache_path(self.ws, "!map:example.org", "dmap", "core")
+        data = json.loads(p.read_text())
+        data["_map"]["fetched_at"] = "2020-01-01T00:00:00+00:00"
+        p.write_text(json.dumps(data))
+        with self.assertRaises(cm.MapRefused) as ctx:
+            self.sources(Fake(fail=True))
+        self.assertIn("old (limit 24h)", str(ctx.exception))
+
+    def test_tampered_cache_naming_another_map_is_absent(self):
+        self.sources(Fake())
+        p = cm.cache_path(self.ws, "!map:example.org", "dmap", "core")
+        data = json.loads(p.read_text())
+        data["_map"]["database"] = "dother"
+        p.write_text(json.dumps(data))
+        with self.assertRaises(cm.MapRefused):
+            self.sources(Fake(fail=True))
+
+
+class RowShape(unittest.TestCase):
+    def row(self, **cells):
+        return {"_row": "x", "Name": "N", "Key": "k", **cells}
+
+    def test_person_notify_via_own_id_is_refused(self):
+        """Probe 3: a person's own id in Notify via must not become a route."""
+        r = cm.to_roster([self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@p:e.org"})])
+        self.assertNotIn("stand", r["k"])
+        self.assertIn("is a person", r["k"]["refusal_basis"])
+
+    def test_person_notify_via_another_person_is_refused(self):
+        rows = [self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@q:e.org"}),
+                {"_row": "y", "Name": "Q", "Key": "q", "Kind": "person", "Matrix ID": "@q:e.org"}]
+        self.assertNotIn("stand", cm.to_roster(rows)["k"])
+
+    def test_duplicate_key_refuses_instead_of_last_wins(self):
+        """Probe 5: two rows claiming one key refuse."""
+        rows = [self.row(Kind="agent", **{"Matrix ID": "@a1.agent:e.org"}),
+                {"_row": "y", "Name": "Other", "Key": "z, k", "Kind": "agent", "Matrix ID": "@a2.agent:e.org"}]
+        r = cm.to_roster(rows)
+        self.assertNotIn("stand", r["k"])
+        self.assertIn("claimed by 2 map rows", r["k"]["refusal_basis"])
+        self.assertEqual(r["z"]["stand"], "@a2.agent:e.org")
 
 
 class NotifyGates(unittest.TestCase):
@@ -196,9 +296,16 @@ class Write(unittest.TestCase):
         with self.assertRaises(ValueError):
             cm.record(self.ws, "rui", {"Name": "x"}, no_task=True, environ=ON, runner=Fake())
         with self.assertRaises(ValueError):
-            cm.record(self.ws, "rui", {"Kind": "robot"}, no_task=True, environ=ON, runner=Fake())
+            cm.record(self.ws, "rui", {"Kind": "agent"}, no_task=True, environ=ON, runner=Fake())
         with self.assertRaises(ValueError):
             cm.record(self.ws, "rui", {"Mentions": "works"}, environ=ON, runner=Fake())
+
+    def test_unversioned_read_sends_no_write(self):
+        """Probe 4: no database version means no execute call at all."""
+        fake = Fake(version=None)
+        with self.assertRaises(cm.MapUnavailable):
+            cm.record(self.ws, "rui", {"Mentions": "works"}, no_task=True, environ=ON, runner=fake)
+        self.assertEqual(self.mutations(fake), [])
 
     def test_unknown_key_adds_only_when_asked(self):
         with self.assertRaises(LookupError):

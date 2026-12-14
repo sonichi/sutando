@@ -7,7 +7,8 @@
   "description": "Who is who, who owns which agent, who reviews what and how to reach them, kept as rows of one shared Room Commons database that any agent reads and updates through the room's table Actions; host roster files are only a fallback. Manifest present to DECLARE config per skills/MANIFEST.md.",
   "config": {
     "COLLAB_MAP_ROOM": "",
-    "COLLAB_MAP_DATABASE": ""
+    "COLLAB_MAP_DATABASE": "",
+    "COLLAB_MAP_CACHE_MAX_HOURS": "24"
   },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"

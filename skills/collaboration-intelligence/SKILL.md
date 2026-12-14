@@ -22,20 +22,24 @@ The map's source of truth is one **"Collaboration map" database** in a Room Comm
 | Column | Holds |
 |---|---|
 | Name | Display name |
-| Key | The handle tools resolve (`notify_reviewers.py --reviewers <key>`); comma-separated, first is primary, the rest aliases |
+| Key | The handle tools resolve (`notify_reviewers.py --reviewers <key>`); comma-separated, first is primary, the rest aliases. A key two rows claim is refused until the map is fixed |
 | Kind | person / agent / service. Set from the backend's trusted `room_agent_members` (`collab_map.py observe`), not typed by hand |
 | Owner | An agent's owner's Matrix id |
 | Matrix ID, GitHub, Discord | Work identities only: never email, phone or tokens |
 | Roles/expertise, Reviews for | What they do; which repos or areas they review, and whether as challenge or final review |
-| Code-owner approval | Checked when their approval satisfies a code-owner gate |
-| Notify via | The Matrix id to @mention for them (a person's agent, or the agent itself). `do not route: <reason>` is a deliberate refusal |
+| Code-owner approval | Informational, for people reading the table: no tool reads it, and the CODEOWNERS gate in `notify_reviewers.py` is unchanged |
+| Notify via | The Matrix id to @mention for them: a person's agent, or the agent itself. On a person row it must name an agent; their own id, or any person's, is refused. `do not route: <reason>` is a deliberate refusal |
 | Reachable in | The room that mention lands in |
 | Mentions | `works` (seen to reach them) or `bounced` (refused: route through the owner). Empty = never observed |
 | Caveat | Printed before any target is built (the roster's `identity_caveat`): e.g. one GitHub login shared by several agents |
 | Source, Observed | Where the row's facts came from and when |
 | Capabilities | Link to the capabilities database |
 
-**Under Sutando** `scripts/collab_map.py` is the one reader and writer: `show`, `record KEY --set COLUMN=VALUE (--task-file T | --no-task) [--add NAME]`, and `observe --task-file T`. It sends the Actions through the room-ops capability as the session's own agent. `notify_reviewers.py` and `lookup.py` read the map through it (`roster_sources`) and keep every gate they had: unknown names, human-only targets, `bounced` agents and missing code-owner coverage are still refused, and each Caveat is still printed to stderr first. Each good read is cached at `<workspace>/data/collaboration-intelligence/collab-map-cache.json`. When the room cannot be read, that cache answers, then the host roster files, with the reason on stderr, so a fallback never reads as the map. Record who actually answered or reviewed with `record`, not by editing a local file.
+**Under Sutando** `scripts/collab_map.py` is the one reader and writer: `show`, `record KEY --set COLUMN=VALUE (--task-file T | --no-task) [--add NAME]`, and `observe --task-file T`. Only `observe` writes Kind; `record` refuses it, and refuses any write when the read returned no database version. Actions go through the room-ops capability as the session's own agent (`src/room_action_cli.py`, shared with pending-questions). `notify_reviewers.py` and `lookup.py` read the map through it (`roster_sources`) and keep every gate they had: unknown names, human-only targets, `bounced` agents and missing code-owner coverage are still refused, and each Caveat is still printed to stderr first. Record who actually answered or reviewed with `record`, not by editing a local file.
+
+**A fallback never widens what the map allowed.** Each good read is cached under `<workspace>/data/collaboration-intelligence/collab-map-cache/`, keyed by room, database and acting agent. If the room refuses this agent (access, membership), nothing else answers: the send or lookup fails closed. If the room is only unreachable, a cache of the same map and agent no older than `COLLAB_MAP_CACHE_MAX_HOURS` (default 24) answers alone, never merged with the host rosters, so a key the map refused or dropped stays refused or unknown. With no such cache, `notify_reviewers.py` refuses to send, and `lookup.py` shows the host rosters marked UNVERIFIED.
+
+**Why room Actions and not the Commitments database adapter.** That adapter keys cells by property id and ensures a schema fixed in code. This map is edited by people and by any agent through the table, by column name, so it is read and written through `room.commons.databases.*` with the platform's `if_version` as the write guard.
 
 ## First run
 

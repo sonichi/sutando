@@ -75,8 +75,13 @@ def load_roster(d):
     local = d / "reviewer-stands.json"
     paths = [("local", local)] if local.is_file() else []
     paths += [(h, p) for h, p in host_rosters(d.parent.parent) if p != local]
-    from collab_map import roster_sources
-    merged = roster_union(roster_sources(d.parent.parent, paths))
+    from collab_map import MapRefused, roster_sources
+    try:
+        paths = roster_sources(d.parent.parent, paths, purpose="lookup")
+    except MapRefused as e:
+        print(f"collaboration map: {e}", file=sys.stderr)
+        return []
+    merged = roster_union(paths)
     if not merged:
         return []
     rows = []

@@ -128,9 +128,12 @@ def load_roster() -> dict:
     paths = roster_paths()
     if not os.environ.get("SUTANDO_SCI_ROSTER"):
         # The shared Commons map answers first; host rosters are only its fallback.
-        from collab_map import roster_sources
+        from collab_map import MapRefused, roster_sources
         from workspace_default import resolve_workspace
-        paths = roster_sources(Path(resolve_workspace()), paths)
+        try:
+            paths = roster_sources(Path(resolve_workspace()), paths, purpose="send")
+        except MapRefused as e:
+            raise SystemExit(f"collaboration map: {e}. Nothing was sent.") from None
     if not paths:
         where = os.environ.get("SUTANDO_SCI_ROSTER") or "any host"
         raise SystemExit(f"no roster at {where} — seed it from the map before "
