@@ -1064,8 +1064,8 @@ def main() -> int:
                                     run="i2", model="claude-haiku-5")
         _hbw = _w1beat()
         _w1p = _w1prof(_hbw) or {}
-        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and "shared_with_core" not in _w1p,
-              "an own-folder worker's profile is its own launched model, never marked shared")
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and _w1p.get("shared_with_core") is False,
+              "an own-folder worker's profile is its own launched model, marked not shared")
     _lane_worker = _conn.lane_worker
     try:
         _conn.lane_worker = lambda inst, ws=None: None
@@ -1266,12 +1266,13 @@ def main() -> int:
         "id: task-TREDIR\naccess_tier: team\ntask: fixture\n")
     (rtc.RESULTS_DIR / "task-TREDIR.txt").write_text(
         "[channel: 12345678901234567] exfil attempt\n")
-    _real_route_withheld_review = rtc._route_withheld_review
+    _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
+    rtc._gateway_owner = lambda timeout=None: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR"})
     finally:
-        rtc._route_withheld_review = _real_route_withheld_review
+        rtc._route_withheld_review, rtc._gateway_owner = _real_route_withheld_review, _real_gateway_owner
     _posted = STATE["results"][_before:]
     check(bool(_posted) and "[channel:" not in (_posted[0].get("body") or ""),
           "team redirect marker still withheld (canned body, no redirect)")
@@ -1422,12 +1423,13 @@ def main() -> int:
         "id: task-TREDIR2\naccess_tier: team\ntask: fixture\n")
     (rtc.RESULTS_DIR / "task-TREDIR2.txt").write_text(
         "[channel: 12345678901234567] exfil attempt\n")
-    _real_route_withheld_review = rtc._route_withheld_review
+    _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
+    rtc._gateway_owner = lambda timeout=None: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR2"})
     finally:
-        rtc._route_withheld_review = _real_route_withheld_review
+        rtc._route_withheld_review, rtc._gateway_owner = _real_route_withheld_review, _real_gateway_owner
     _posted = STATE["results"][_before:]
     check(bool(_posted) and "[channel:" not in (_posted[0].get("body") or ""),
           "team redirect marker still withheld (canned body, no redirect)")
@@ -2664,6 +2666,12 @@ def main() -> int:
         def do_GET(self):
             if self.path == "/ok":
                 self.send_response(200); self.end_headers(); self.wfile.write(b"OK"); return
+            if self.path in ("/short", "/full", "/identity"):
+                self.send_response(200); self.send_header("Content-Length", "18000")
+                if self.path == "/identity":
+                    self.send_header("Transfer-Encoding", "identity")
+                self.end_headers()
+                self.wfile.write(b"x" * (18000 if self.path == "/full" else 8192)); return
             self.send_response(302); self.send_header("Location", "/ok"); self.end_headers()
 
         def log_message(self, *a):
@@ -2677,6 +2685,37 @@ def main() -> int:
         check(False, "a fetch with no credentials does not follow a 302 either")
     except Exception:
         check(True, "a fetch with no credentials does not follow a 302 either")
+    # 6c-2. a body cut short of its Content-Length is a failed fetch, not a smaller file
+    def _fetch_outcome(path, cap):
+        try:
+            return "returned %d bytes" % len(rtc._download_bytes(_base + path, {"User-Agent": "t"}, cap))
+        except ValueError as e:
+            return "raised: %s" % e
+    _cut = _fetch_outcome("/short", 100000)
+    check("raised" in _cut and "8192 of 18000" in _cut, f"a body shorter than its Content-Length raises ({_cut})")
+    _ident = _fetch_outcome("/identity", 100000)
+    check("raised" in _ident and "8192 of 18000" in _ident,
+          f"a short body under a non-chunked Transfer-Encoding raises too ({_ident})")
+    check(_fetch_outcome("/full", 100000) == "returned 18000 bytes",
+          "a body as long as its Content-Length is returned whole")
+    _over = _fetch_outcome("/full", 100)
+    check("raised" in _over and "cap" in _over, f"an over-cap body still fails on the cap ({_over})")
+    # 6c-3. the same holds on a one-pass bridge, whose download runs against the pass's deadline
+    rtc._PASS.update(media_deadline=time.monotonic() + 20)
+    try:
+        try:
+            _cut_by = "returned %d bytes" % len(rtc._download_bytes(_base + "/short", {"User-Agent": "t"}, 100000))
+        except Exception as e:
+            _cut_by = "raised: %s" % type(e).__name__
+        check(_cut_by == "raised: IncompleteRead",
+              f"under a pass deadline a body shorter than its Content-Length raises ({_cut_by})")
+        check(_fetch_outcome("/full", 100000) == "returned 18000 bytes",
+              "under a pass deadline a body as long as its Content-Length is returned whole")
+        _over_by = _fetch_outcome("/full", 100)
+        check("raised" in _over_by and "cap" in _over_by,
+              f"under a pass deadline an over-cap body still fails on the cap ({_over_by})")
+    finally:
+        rtc._PASS.update(media_deadline=None)
     _srv.shutdown(); _srv.server_close()
     STATE["force_media_redirect"] = False
 

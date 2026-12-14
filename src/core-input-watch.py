@@ -132,7 +132,7 @@ from delivery.pane_gate import (  # noqa: E402
     COMPOSER_PLACEHOLDER, FABLE_TEXT, SGR_STRIP as _ANSI_SGR, TURN_DONE, TURN_SHORT,
     classify_pane as _pg_classify_pane, composer_text as _pg_composer_text, gate_evidence,
     slash_menu_gate_rows,
-    is_usage_limit, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
+    is_usage_limit, limit_banner, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
     deliver as _pg_deliver, send_verdict,
     prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners, turn_running,
 )
@@ -518,12 +518,38 @@ _BASE_TO_STATE = {
 }
 
 
-def owes_work(seat, workspace):
-    """Whether the core's own queue holds work: True, False, or None when the queue cannot be
-    read. A worker seat is False here: its queue is the pool's to read, so the pool's
-    supervisor is what pages a banner holding it."""
+#: How long a worker seat's `--owes-work-cmd` answer is reused before the command runs again.
+OWES_CMD_TTL_S = 30.0
+_OWES_ANSWERS = {"true": True, "false": False}
+
+
+def run_owes_cmd(cmd):
+    """The pool's answer for a worker seat: True, False, or None for "unknown", a failed
+    run or any other output."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = (r.stdout or "").strip().splitlines()
+    return _OWES_ANSWERS.get(lines[-1].strip().lower()) if r.returncode == 0 and lines else None
+
+
+def owes_work(seat, workspace, owes_cmd=None, memo=None, now=None):
+    """Whether the seat holds work: True, False, or None when that cannot be read. The core
+    reads its own queue. A worker seat's queue is its pool's: it asks the pool's injected
+    `owes_cmd` (answers reused for OWES_CMD_TTL_S from when the run ended, through `memo`,
+    whose `asked` counts the runs), and is False without one."""
     if seat:
-        return False
+        if not owes_cmd:
+            return False
+        fixed_now = now is not None
+        now = time.monotonic() if now is None else now
+        if memo is not None and memo.get("at") is not None and now - memo["at"] < OWES_CMD_TTL_S:
+            return memo["owes"]
+        owes = run_owes_cmd(owes_cmd)
+        if memo is not None:
+            memo.update(at=now if fixed_now else time.monotonic(), owes=owes, asked=memo.get("asked", 0) + 1)
+        return owes
     queued = core_gate_notice.queued_count(workspace)
     return None if queued is None else queued > 0
 
@@ -1496,6 +1522,9 @@ def main():
     ap.add_argument("--account-change-cmd", default="",
                     help="a worker seat's restart for a sign-in to another account, as one shell-quoted "
                          "argv its pool injects; without it a seat is never restarted for that")
+    ap.add_argument("--owes-work-cmd", default="",
+                    help="a worker seat's \"does it owe work\" check, as one shell-quoted argv its pool "
+                         "injects, printing true, false or unknown; without it a seat owes none")
     ap.add_argument("--quota-card-script", default=str(_REPO / "skills" / "account-switch" / "scripts" / "account_card.py"),
                     help="the core's account card script (default: this checkout's), so a usage-limit "
                          "screen sends the owner that card whichever launcher started this monitor (one "
@@ -1550,6 +1579,8 @@ def main():
     prev_pane = None
     still = None
     banner_baseline = None
+    owes_cmd = shlex.split(a.owes_work_cmd) if a.owes_work_cmd else None
+    owes_memo = {}
     clock = (None, None, None)
     last_runtime = None  # a failed tmux read keeps the last runtime, not "claude"
     last_live_pane = None
@@ -1583,8 +1614,13 @@ def main():
         base = rh.derive()  # shared: offline|needs_login|working|idle|unknown
         runtime = session_runtime(a.socket, a.session) or last_runtime
         last_runtime = runtime
+        # Asked only under a banner: limit_step reads nothing else of it.
+        asked = owes_memo.get("asked")
+        owes = owes_work(a.seat, workspace, owes_cmd, owes_memo) if limit_banner(pane or "") else None
+        if owes_memo.get("asked") != asked:
+            continue  # the query took time: act only on a frame captured after it, with its answer cached
         limit_stale, banner_baseline = limit_step(pane, banner_baseline, workspace, a.socket, a.session,
-                                                   owes_work=owes_work(a.seat, workspace))
+                                                   owes_work=owes)
         still, still_s = still_step(pane, still, time.monotonic())
         state, detail, prompt, kind = compose_state(
             pane or "", base.get("health", "unknown"),

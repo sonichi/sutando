@@ -178,6 +178,8 @@ FAILED={failed}
 STAGING={staging}
 STATE="$VENV.switching"
 NEW=
+# Kill a command that ignores the stop signal, where this timeout can.
+if timeout -k 1 5 true >/dev/null 2>&1; then KILL="-k 10"; else KILL=; fi
 
 say() {{
   line="$(date -u +%Y-%m-%dT%H:%M:%SZ) repair $*"
@@ -186,18 +188,18 @@ say() {{
 }}
 # A failed repair is not tried again for {backoff} minutes; its reason is kept for the line.
 fail() {{
-  printf '%s\\n' "$1" >"$FAILED" 2>/dev/null
+  record "$FAILED" "$1" keep
   say "outcome=blocked reason=$1 see=$OUT"
   exit 1
 }}
 runs() {{
-  timeout {probe_timeout} "$1" --help >/dev/null 2>&1 9>&- 8>&-
+  timeout $KILL {probe_timeout} "$1" --help >/dev/null 2>&1 9>&- 8>&-
 }}
 # Only the recorded wheels, each by its sha256: no index, no source build, no pip configuration.
 pip_install() {{
   python=$1
   shift
-  PIP_CONFIG_FILE=/dev/null PYTHONPATH= timeout {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
+  PIP_CONFIG_FILE=/dev/null PYTHONPATH= timeout $KILL {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
     --find-links "$HOUSE" --only-binary :all: --require-hashes "$@" -r "$REQS" >>"$OUT" 2>&1 9>&- 8>&-
 }}
 not_enabled() {{
@@ -214,39 +216,87 @@ switch_begin() {{
 switch_end() {{
   exec 8>&-
 }}
-# Writes the journal by replacement and reads it back; nothing moves unless this returns 0.
-journal() {{
-  tmp="$STATE.tmp.$$"
-  if printf '%s\\n' "$1" >"$tmp" && {{ timeout {probe_timeout} sync "$tmp" 2>/dev/null || :; }} \\
-      && mv "$tmp" "$STATE" && [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$1" ]; then
-    return 0
-  fi
-  rm -f "$tmp"
-  [ -f "$STATE" ] && [ "$(cat "$STATE")" != "$1" ] && rm -f "$STATE"
+# Writes one line to a file by replacement and reads it back. A failed rename keeps the old file;
+# a wrong read-back is removed, unless $3 is keep: then it stays and the call still fails.
+record() {{
+  tmp="$1.tmp.$$"
+  if ! {{ printf '%s\\n' "$2" >"$tmp"; }} 2>/dev/null; then rm -f "$tmp"; return 1; fi
+  timeout $KILL {probe_timeout} sync "$tmp" 2>/dev/null || :
+  if ! mv "$tmp" "$1"; then rm -f "$tmp"; return 1; fi
+  [ -f "$1" ] && [ "$(cat "$1")" = "$2" ] && return 0
+  [ "$3" = keep ] || rm -f "$1"
   return 1
 }}
-# Finishes or undoes a switch from any point. 0: the command runs and the backup and journal
-# are gone; 1: a step failed; 2: nothing runs, and what is left is kept.
+# The journal; nothing moves unless this returns 0. Inside a switch, keep: a failed write leaves the
+# journal it replaces, or one cut to nothing that resolve reads through the staging record.
+journal() {{
+  record "$STATE" "$1" "$2"
+}}
+# A recorded path is this script's only as <venv>.new.<digits>: prints the digits, or nothing.
+suffix_of() {{
+  case "$1" in "$VENV".new.*) ;; *) return ;; esac
+  digits=${{1#"$VENV".new.}}
+  case "$digits" in ''|*[!0-9]*) return ;; esac
+  printf '%s\\n' "$digits"
+}}
+# 0 when only recover may act: a recovery record, or a journal and a staging record no run can read.
+stuck() {{
+  case $(cat "$STATE" 2>/dev/null) in "recovering "*) return 0 ;; discard|restored) return 1 ;; esac
+  [ -z "$(suffix_of "$(cat "$STATE" 2>/dev/null)")" ] && [ -z "$(suffix_of "$(cat "$STAGING" 2>/dev/null)")" ]
+}}
+# Finishes or undoes a switch from any point. 0: runs, backup and journal gone; 1: a step failed;
+# 2: nothing runs, the rest kept; 3: see $why; 4: no marker; 5: backoff; 6: unreadable journal, kept.
 resolve() {{
   new=$(cat "$STATE" 2>/dev/null)
-  case "$new" in "$VENV".new.*) old="$VENV.old.${{new##*.new.}}" ;; *) new= old= ;; esac
+  if [ "$new" = discard ]; then
+    discard
+    return $?
+  fi
+  stuck && return 6
+  # A journal cut or torn to anything else is read from the staging record.
+  if [ "$new" != restored ] && [ -z "$(suffix_of "$new")" ]; then new=$(cat "$STAGING" 2>/dev/null); fi
+  suffix=$(suffix_of "$new")
+  if [ -n "$suffix" ]; then old="$VENV.old.$suffix"; else new= old=; fi
   if ! runs "$CMD"; then
+    # The environment, a new one and a backup of this switch's name all at once is no state of
+    # this script's: the backup is someone's own, so the switch is dropped and it is left alone.
+    if [ -n "$new" ] && [ -d "$new" ] && [ -e "$VENV" ] && [ -e "$old" ]; then
+      rm -rf "$new"
+      rm -f "$STATE"
+      return 2
+    fi
     if [ -n "$new" ] && [ -d "$new" ]; then
-      # Both the environment and this switch's backup beside the new one: not a state it made.
-      if [ -e "$VENV" ] && [ -e "$old" ]; then return 1; fi
       if [ -e "$VENV" ]; then mv "$VENV" "$old" || return 1; fi
       mv "$new" "$VENV" || return 1
     fi
-    # A venv's commands name the path they were installed at, so pip writes them again in place.
-    if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
-      pip_install "$VENV/bin/python" --force-reinstall --no-deps
-    fi
-    if [ -n "$new" ] && [ -e "$old" ] && ! runs "$CMD"; then
-      if [ -e "$VENV" ]; then mv "$VENV" "$new" || return 1; fi
-      mv "$old" "$VENV" || return 1
-      journal restored || return 1
-      rm -rf "$new"
-      new=
+  fi
+  # The new environment is in place. A venv's commands name the path they were installed at, so
+  # pip writes them again here; the switch stands only if that install succeeds and the command runs.
+  if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
+    # An in-place step that failed is not tried again before the backoff ends; nothing starts.
+    case $(cat "$FAILED" 2>/dev/null) in
+      in-place-*) [ -z "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ] || return 5 ;;
+    esac
+    why=
+    pip_install "$VENV/bin/python" --force-reinstall --no-deps || why=in-place-install-failed
+    [ -n "$why" ] || runs "$CMD" || why=in-place-command-does-not-run
+    if [ -n "$why" ]; then
+      if [ -e "$old" ]; then
+        mv "$VENV" "$new" || return 1
+        mv "$old" "$VENV" || return 1
+        journal restored keep || return 1
+        rm -rf "$new"
+        record "$FAILED" "$why" keep || return 4
+        return 3
+      fi
+      # No backup to go back to, and a command that may still answer: it is taken out, so
+      # nothing starts it. The staging record and the journal say so before it moves.
+      if ! record "$STAGING" "$new" || ! journal discard keep; then
+        record "$FAILED" "$why" keep || return 4
+        return 3
+      fi
+      discard
+      return $?
     fi
   fi
   runs "$CMD" || return 2
@@ -254,33 +304,33 @@ resolve() {{
   [ -n "$new" ] && rm -rf "$old" "$new"
   rm -f "$STATE"
 }}
+# Takes the environment the staging record names out of the final path and removes it.
+discard() {{
+  out=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
+  [ -n "$out" ] || return 1
+  if [ -e "$VENV" ] && ! [ -e "$VENV.new.$out" ]; then mv "$VENV" "$VENV.new.$out" || return 1; fi
+  why=${{why:-in-place-install-failed}}
+  record "$FAILED" "$why" keep || return 4
+  rm -rf "$VENV.new.$out"
+  rm -f "$STATE"
+  return 3
+}}
+# What a run does with resolve's answer; a switch that did not stand ends the run with one line.
+resolved() {{
+  case $1 in
+    0) return 0 ;;
+    2) return 2 ;;
+    3) NEW=; say "outcome=blocked reason=$why see=$OUT"; exit 1 ;;
+    4) NEW=; say "outcome=blocked reason=backoff-marker-not-written see=$OUT"; exit 1 ;;
+    6) NEW=; record "$FAILED" journal-unrecognized keep
+       say "outcome=blocked reason=journal-unrecognized see=$OUT next=$0 recover"; exit 1 ;;
+    5) NEW=; say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"; exit 1 ;;
+    *) fail switch-not-finished ;;
+  esac
+}}
 
-# A schedule that outlives the install, its config or its token does nothing.
-if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
-  not_enabled
-fi
-# Uninstall's guard on a start is the switch lock, so without flock nothing is started.
-for tool in flock timeout; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    say "outcome=blocked reason=$tool-missing needs=$tool"
-    exit 1
-  fi
-done
-# One run at a time; the kernel drops the lock when this process ends, however it ends.
-exec 9>"$LOCK"
-if ! flock -n 9; then
-  say "outcome=busy reason=another-run-holds-the-lock"
-  exit 0
-fi
-mkdir -p "${{OUT%/*}}"
-
-if [ -n "$VENV" ] && [ -f "$STATE" ]; then
-  switch_begin
-  resolve || [ $? = 2 ] || fail switch-not-finished
-  switch_end
-fi
-
-if ! runs "$CMD"; then
+# Refuses unless the pinned wheel and its wheelhouse are there as recorded.
+wheel_ok() {{
   if ! [ -f "$WHEEL" ]; then
     say "outcome=refused reason=wheel-missing wheel=$WHEEL"
     exit 1
@@ -299,6 +349,80 @@ if ! runs "$CMD"; then
     say "outcome=refused reason=wheelhouse-missing wheels=$HOUSE"
     exit 1
   fi
+}}
+# By hand, under the run lock: the environment in the final path is never trusted, only set
+# aside; a fresh offline build replaces it, and only then do the journal and staging record go.
+recover() {{
+  NEW= Q=
+  stop() {{ [ -n "$NEW" ] && rm -rf "$NEW"; say "recover outcome=blocked reason=$1 see=$OUT"; exit 1; }}
+  [ -n "$VENV" ] || {{ say "recover outcome=refused reason=not-a-venv-install"; exit 1; }}
+  if ! [ -f "$STATE" ] || ! stuck; then say "recover outcome=refused reason=nothing-to-recover"; exit 1; fi
+  wheel_ok
+  [ -x "$BASE" ] || BASE=$(command -v python3) || stop no-python
+  was=$(cat "$STATE") n=
+  case "$was" in "recovering "*) n=${{was#recovering }}; case "$n" in ''|*[!0-9]*) n= ;; esac ;; esac
+  # A recovery cut short: its own build goes and the environment it set aside comes back first.
+  if [ -n "$n" ]; then
+    switch_begin
+    rm -rf "$VENV.new.$n"
+    if [ -e "$VENV.quarantine.$n" ]; then
+      if [ -e "$VENV" ]; then mv "$VENV" "$VENV.new.$n" || stop unfinished-recovery; rm -rf "$VENV.new.$n"; fi
+      mv "$VENV.quarantine.$n" "$VENV" || stop unfinished-recovery
+    fi
+    switch_end
+  fi
+  NEW="$VENV.new.$$" Q="$VENV.quarantine.$$"
+  if [ -e "$NEW" ] || [ -e "$Q" ]; then NEW=; stop name-in-use; fi
+  timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || stop venv
+  pip_install "$NEW/bin/python" || stop pip-install
+  runs "$NEW/bin/${{CMD##*/}}" || stop new-command-does-not-run
+  switch_begin
+  # The record names both moves before either is made, and stays until the command has run in place.
+  journal "recovering $$" keep || stop record-not-written
+  if [ -e "$VENV" ]; then mv "$VENV" "$Q" || stop quarantine-not-moved; fi
+  if ! mv "$NEW" "$VENV"; then
+    [ -e "$Q" ] && mv "$Q" "$VENV"
+    stop switch-not-finished
+  fi
+  # Commands name the path they were installed at, so pip writes them again in the final path.
+  if ! pip_install "$VENV/bin/python" --force-reinstall --no-deps || ! runs "$CMD"; then
+    mv "$VENV" "$NEW" && {{ ! [ -e "$Q" ] || mv "$Q" "$VENV"; }} && journal "$was" keep
+    stop in-place-install-failed
+  fi
+  rm -f "$STATE" "$STAGING" "$FAILED"
+  switch_end
+  say "recover outcome=recovered quarantined=$Q"
+  exit 0
+}}
+# A schedule that outlives the install, its config or its token does nothing.
+if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
+  not_enabled
+fi
+# Uninstall's guard on a start is the switch lock, so without flock nothing is started.
+for tool in flock timeout; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    say "outcome=blocked reason=$tool-missing needs=$tool"
+    exit 1
+  fi
+done
+# One run at a time; the kernel drops the lock when this process ends, however it ends.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  say "outcome=busy reason=another-run-holds-the-lock"
+  exit 0
+fi
+mkdir -p "${{OUT%/*}}"
+[ "${{1-}}" = recover ] && recover
+
+if [ -n "$VENV" ] && [ -f "$STATE" ]; then
+  switch_begin
+  resolve
+  resolved $? || :
+  switch_end
+fi
+
+if ! runs "$CMD"; then
+  wheel_ok
   if [ -n "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ]; then
     say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"
     exit 1
@@ -306,23 +430,22 @@ if ! runs "$CMD"; then
   if [ -n "$VENV" ]; then
     [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
     # A run killed while building left what it recorded here; nothing else of that name is touched.
-    left=$(cat "$STAGING" 2>/dev/null)
-    case "$left" in "$VENV".new.*) rm -rf "$left"; rm -f "$STATE.tmp.${{left##*.new.}}" ;; esac
+    left=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
+    if [ -n "$left" ]; then
+      rm -rf "$VENV.new.$left"
+      rm -f "$STATE.tmp.$left" "$STAGING.tmp.$left" "$FAILED.tmp.$left"
+    fi
     NEW="$VENV.new.$$"
     if [ -e "$NEW" ] || [ -e "$VENV.old.$$" ]; then NEW=; fail name-in-use; fi
-    printf '%s\n' "$NEW" >"$STAGING" || {{ NEW=; fail staging-not-recorded; }}
-    timeout {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
+    record "$STAGING" "$NEW" || {{ NEW=; fail staging-not-recorded; }}
+    timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
     pip_install "$NEW/bin/python" || {{ rm -rf "$NEW"; fail pip-install; }}
     # The old environment stays until the new one's command has run where it was built.
     runs "$NEW/bin/${{CMD##*/}}" || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
     switch_begin
     journal "$NEW" || {{ rm -rf "$NEW"; fail journal-not-written; }}
     resolve
-    case $? in
-      0) ;;
-      2) NEW=; fail command-still-missing ;;
-      *) fail switch-not-finished ;;
-    esac
+    resolved $? || {{ NEW=; fail command-still-missing; }}
     switch_end
     NEW=
     rm -f "$STAGING"

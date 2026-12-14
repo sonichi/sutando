@@ -6,21 +6,33 @@
   "type": "object",
   "required": ["v", "reported_at", "model", "switch_options", "plan", "workers"],
   "additionalProperties": false,
-  "if": {"properties": {"model": {"type": "null"}}},
-  "then": {"required": ["shared_with_core"]},
+  "oneOf": [
+    {
+      "description": "The core's own block: never carries shared_with_core, and always names its model.",
+      "not": {"required": ["shared_with_core"]},
+      "properties": {"model": {"$ref": "#/$defs/model"}}
+    },
+    {
+      "description": "A pool worker's own block: carries shared_with_core as a boolean, no switch options and no workers. A null model only when shared_with_core is true.",
+      "required": ["shared_with_core"],
+      "properties": {"switch_options": {"maxItems": 0}, "workers": {"maxItems": 0}},
+      "if": {"properties": {"model": {"type": "null"}}, "required": ["model"]},
+      "then": {"properties": {"shared_with_core": {"const": true}}}
+    }
+  ],
   "properties": {
     "v": {"const": 1},
     "reported_at": {"$ref": "#/$defs/epoch"},
     "model": {
-      "description": "Null only in a pool worker's own block that carries shared_with_core and has no launch-time record of its model.",
+      "description": "Null only in a pool worker's own block that carries shared_with_core: true and has no launch-time record of its model.",
       "oneOf": [{"$ref": "#/$defs/model"}, {"type": "null"}]
     },
     "switch_options": {"$ref": "#/$defs/switch_options"},
     "plan": {"oneOf": [{"$ref": "#/$defs/plan"}, {"type": "null"}]},
     "identity": {"$ref": "#/$defs/identity"},
     "shared_with_core": {
-      "description": "Present (true) only in a pool worker's own block when it signs in from the core's Claude folder: its plan, identity and usage are the core's. Absent otherwise.",
-      "const": true
+      "description": "Present in every pool worker's own block and never in the core's: true when it signs in from the core's Claude folder (its plan, identity and usage are the core's), false on its own account. The block names no lane, so a receiver checks presence against the sending agent's role.",
+      "type": "boolean"
     },
     "workers": {
       "type": "array",

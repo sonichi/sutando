@@ -107,6 +107,7 @@ Any other Action name is refused before anything is sent.
 | `room.question.answer` | `execute` |
 | `room.question.inspect` | `read` |
 | `room.message.redact` (the agent's own events) | `execute` |
+| `room.media.upload` (what `send` uses) | `execute` |
 
 Each named Action runs as the session's own agent in the room named, as a post there would, and
 takes only its own verb (`describe` works for all of them); a read sent as `execute`, or a write
@@ -152,6 +153,20 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
 python3 skills/agent-room-ops/room_ops.py read   '!room:hs' --limit 20 --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py fetch  'mxc://hs/abc' --room '!room:hs' --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --caption 'fig 1' --agent '@a:hs'
+#   -> {"ok":true,"via":"action","placement":"top_level","thread_root":null,"event_id":...}.
+#   `send` uploads through the room.media.upload Action; a file whose base64 does not fit the
+#   hosted MCP's 16 MiB request body (about 12 MB of file) goes through the gateway's media
+#   route (`"via":"media_route"`), which takes no thread and no operation id: such a file sent
+#   with `--thread-root` or `--operation-id` is refused before anything is uploaded.
+#   `placement` is `thread` or `top_level` only when the server's answer says so, else
+#   `unknown`. The upload carries no `asked_by` (the server takes it on mutations only). An unanswered upload prints its `operation_id`: re-send it with
+#   `--operation-id <that id>` so it is not posted twice.
+python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --thread-root '$evt' --agent '@a:hs'
+#   -> the file posted in that message's thread; same id check as `say --thread-root`, and an
+#   empty value is refused. If the server places it outside the thread the result is
+#   {"ok":false,"state":"placement_mismatch"}, and if it does not say,
+#   {"ok":false,"state":"uncertain","placement":"unknown"}; either way it was posted, so do NOT
+#   resend.
 python3 skills/agent-room-ops/room_ops.py react  '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py unreact '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py say    '!room:hs' 'deploy finished, 3 green' --agent '@a:hs'
@@ -182,7 +197,7 @@ python3 skills/agent-room-ops/room_ops.py say '!room:hs' 'on it' --reply-to '$ev
 #   in the MAIN TIMELINE — it is not thread membership. A malformed event id is REFUSED
 #   before the network rather than posted uncited.
 python3 skills/agent-room-ops/room_ops.py say '!room:hs' 'yes, final' --thread-root '$evt' --agent '@a:hs'
-#   --thread-root (on `say` and `mention`) posts IN that message's thread: the gateway builds the
+#   --thread-root (on `say`, `mention` and `send`) posts IN that message's thread: the gateway builds the
 #   rel_type m.thread relation from the id, so the post leaves the main timeline and
 #   shows under the root — how a reply under a document comment is made. Same id check.
 python3 skills/agent-room-ops/room_ops.py join   '!room:hs' --agent '@a:hs'

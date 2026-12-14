@@ -52,7 +52,7 @@ CAPABILITY = "core_recovery.v1"
 VERSION = 1
 
 STATES = ("running", "idle", "paused_limit", "out_of_credits", "signed_out",
-          "blocked_prompt", "crash_loop", "starting", "unknown")
+          "blocked_prompt", "crash_loop", "starting", "disconnected", "unknown")
 #: The core runtimes the launcher runs (src/agent/start-cli.sh), each with the CLI it is named for.
 RUNTIMES = ("claude", "codex")
 ACTIONS = ("retry_now", "switch_model", "switch_runtime", "restart_core", "escape_prompt", "refresh_options")
@@ -258,6 +258,8 @@ def _state(supervisor: dict, hold_active: bool, supervisor_status: Any, quota: A
         return "blocked_prompt"
     if sup == "blocked-known":
         return "idle"  # a gate the monitor answers by itself
+    if sup == "gateway-down":
+        return "disconnected"  # a network path problem: restarting the core cannot fix it
     if sup == "crashed":
         if (restarts or 0) >= CRASH_LOOP_RESTARTS or _terminal_failure(supervisor_status):
             return "crash_loop"
