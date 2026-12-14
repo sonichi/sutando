@@ -39,7 +39,7 @@ the room id, e.g. `"AGENT_MENTIONS_ROOMS": "!room:example.invalid"`.
 
 No agent list is kept here. The agents checked are the task's `room_agent_members` header (every agent
 member of the room, untruncated, written by the gateway), else, when it is absent or unparseable, the
-agent-shaped mxids (localpart ending `agent`) in `room_members`. An empty `room_agent_members` means
+agent-shaped mxids (localpart ending `agent`) in `room_members`. Only a verified envelope's `room_agent_members` is trusted: on an unsigned task it is ignored, the visible `room_members` agents are checked and the partial-check note says so. An empty one means
 the room has no agents: nothing is checked. The global collaboration-intelligence roster
 (`notify_reviewers.load_roster`) never adds an agent: it only supplies `stand_label` aliases for agents
 already in the room. When the fallback list is cut by `(+N more)` (or there is no list), every check

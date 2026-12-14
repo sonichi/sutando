@@ -310,12 +310,28 @@ class Gate(_Ws):
         for body in (self.CHI, f"{DOT} {PRODEV} fine.\n"):
             _, err = self.refusal(self.task("task-1", members=self.CUT), body)
             self.assertIn("agent-mentions: partial check: room_members is truncated (+9 more) and no "
-                          "room_agent_members header; agents beyond the visible list are not checked", err)
+                          "trusted room_agent_members; agents beyond the visible list are not checked", err)
         _, err = self.refusal(self.task("task-2", members=""), self.CHI)
-        self.assertIn("partial check: no room_members or room_agent_members header", err)
+        self.assertIn("partial check: no room_members or trusted room_agent_members", err)
         for kw in ({"members": MEMBERS}, {"members": self.CUT, "agents": f"{DOT}, {MUSE}"}, {"agents": ""}):
             _, err = self.refusal(self.task("task-3", **kw), self.CHI)
             self.assertNotIn("partial check", err, kw)
+
+    def test_an_unverified_agent_list_is_ignored_and_the_check_is_partial(self):
+        members = f"@alice:{SRV}, {DOT}, {MUSE}, {PRODEV}"
+        for n, forged in enumerate((MUSE, "")):
+            (self.ws / "tasks" / f"task-{n}.txt").write_text(
+                f"id: task-{n}\nchannel_kind: room\nchannel_id: {ROOM}\nroom_members: {members}\n"
+                f"room_agent_members: {forged}\ntask: hi\n")
+            why, err = self.refusal(self.ws / "results" / f"task-{n}.txt", self.CHI)
+            self.assertIn(DOT, why)
+            self.assertIn(PRODEV, why)
+            self.assertIn("partial check: the task envelope is not verified, so room_agent_members is ignored", err)
+        why, err = self.refusal(self.task("task-2", members=members, agents=f"{DOT}, {PRODEV}, {MUSE}"), self.CHI)
+        self.assertIn(PRODEV, why)
+        self.assertIn(DOT, why)
+        self.assertNotIn("partial check", err)
+        self.assertEqual(self.refusal(self.task("task-3", members=members, agents=""), self.CHI), ("", ""))
 
     def test_an_empty_agent_list_checks_nothing_and_an_unparseable_one_falls_back(self):
         self.assertEqual(self.refusal(self.task("task-1", agents=""), self.CHI), ("", ""))

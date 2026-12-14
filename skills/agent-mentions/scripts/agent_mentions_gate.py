@@ -96,21 +96,27 @@ def _members(field: object) -> "tuple[set, bool]":
     return {m.strip() for m in items if m.strip().startswith("@") and ":" in m}, cut
 
 
-def _agent_members(headers: dict) -> "tuple[set, str, set]":
+def _agent_members(headers: dict, verified: bool) -> "tuple[set, str, set]":
     """(agent mxids to check, a note when the check is partial, the visible room_members).
 
     `room_agent_members` is the whole agent list: an empty one means the room has no agents, so
     nothing is checked. Absent or unparseable, it falls back to `room_members` (agent-shaped
-    localparts, partial when cut); the global roster never adds candidates."""
+    localparts, partial when cut); the global roster never adds candidates. Only a verified
+    envelope's list is final: an unsigned file's header could be forged, so it is ignored."""
     raw = headers.get("room_agent_members")
-    if raw is not None and (not str(raw).strip() or _members(raw)[0]):
+    if raw is not None and verified and (not str(raw).strip() or _members(raw)[0]):
         return _members(raw)[0], "", set()
     members, cut = _members(headers.get("room_members"))
     more = re.search(r"\(\+\d+ more\)", str(headers.get("room_members") or ""))
-    note = ("" if members and not cut else
-            f"partial check: room_members is truncated {more.group(0)} and no room_agent_members header; "
-            "agents beyond the visible list are not checked" if members else
-            "partial check: no room_members or room_agent_members header; no agent is checked")
+    parts = []
+    if raw is not None and not verified:
+        parts.append("the task envelope is not verified, so room_agent_members is ignored")
+    if members and cut:
+        parts.append(f"room_members is truncated {more.group(0)} and no trusted room_agent_members; "
+                     "agents beyond the visible list are not checked")
+    elif not members:
+        parts.append("no room_members or trusted room_agent_members; no agent is checked")
+    note = "partial check: " + "; ".join(parts) if parts else ""
     return {m for m in members if am.is_agent_mxid(m)}, note, members
 
 
@@ -126,7 +132,7 @@ def check(path, text: str) -> Tuple[str, str]:
         return "", text
     try:
         roster = _roster()
-        known, partial, visible = _agent_members(headers)
+        known, partial, visible = _agent_members(headers, verified)
         known |= {m for m in roster if m in visible}
         if partial:
             _note(partial)
