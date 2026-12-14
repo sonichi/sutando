@@ -166,15 +166,11 @@
 0 tests/ci-triage-subjects.test.py
 1 tests/ci-triage-superseded-runs.test.py
 0 tests/classifier-gate-cooldown.test.py
-0 tests/claude-codex-goal-flag.test.py
-100 tests/claude-gemini-agy-browser.test.py
-0 tests/claude-gemini-wrapper.test.py
 1 tests/claude-hook-paths-repair.test.py
 0 tests/claude-hooks-autofix.test.py
 0 tests/claude-hooks-settings.test.py
 0 tests/claude-md-conduct-rules.test.py
 0 tests/claude-md-tier-summary.test.py
-0 tests/claude-pi-wrapper.test.py
 18 tests/claude-task-notifier-archived-head.test.py
 65 tests/claude-task-notifier-gate.test.py
 97 tests/claude-task-notifier-inflight.test.py

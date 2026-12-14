@@ -8,9 +8,9 @@
 # network for the diff and can't write anything), all wrapped in codex-bounded.sh
 # (stall-watchdog + absolute cap) so a slow/wedged review can't grind unbounded.
 #
-#   bash skills/claude-codex/scripts/review-pr.sh 1754
-#   bash skills/claude-codex/scripts/review-pr.sh 1754 --max 300
-#   bash skills/claude-codex/scripts/review-pr.sh sonichi/sutando-skills#657
+#   bash src/sandbox/review-pr.sh 1754
+#   bash src/sandbox/review-pr.sh 1754 --max 300
+#   bash src/sandbox/review-pr.sh sonichi/sutando-skills#657
 #
 # A BARE number resolves against the cwd repo's remote, so the same number in a
 # sibling repo is a different PR and the review reads as confident and clean about
@@ -19,7 +19,7 @@
 # printed after the marker, so the verdict names what it actually reviewed.
 #
 # stdout is NOT the verdict: take only what follows the LAST `VERDICT-MARKER:` line.
-# The stream, or its tail, picks up codex trace or truncates the checks. See SKILL.md.
+# The stream, or its tail, picks up codex trace or truncates the checks. See docs/access-control.md.
 #
 # NOTE on timing: `codex exec` is agentic — even with the diff inlined it may
 # explore related code, so a review can take 100s+ on a diff that touches wider
@@ -74,7 +74,7 @@ trap 'rm -f "$OUT"' EXIT   # clean up even on interrupt / non-zero exit, not jus
 
 # Captured now, emitted AFTER the marker: a consumer keeps only post-marker text,
 # so printing here would drop a FAIL. Patterns live in REVIEW.md, not here.
-CHECKS_SH="$(cd "$HERE/../../.." && pwd)/scripts/review-checks.sh"
+CHECKS_SH="$(cd "$HERE/../.." && pwd)/scripts/review-checks.sh"
 MECH=""
 if [[ -x "$CHECKS_SH" ]]; then
     MECH="$(printf '%s' "$DIFF" | bash "$CHECKS_SH" 2>&1 || true)"
