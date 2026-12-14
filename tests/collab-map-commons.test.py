@@ -439,5 +439,180 @@ class Observe(unittest.TestCase):
         return [c[3]["values"] for c in fake.calls if c[2] == cm.MUTATE]
 
 
+class Edges(unittest.TestCase):
+    """The remaining branches: malformed answers, CLI, and both readers' refusal paths."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def answer(self, result):
+        return lambda argv, **_: types.SimpleNamespace(stdout=json.dumps({"ok": True, "state": "done", "result": result}))
+
+    def test_fetch_refuses_paged_columns_and_endless_rows(self):
+        with self.assertRaises(cm.MapUnavailable):
+            cm.fetch(self.ws, "!m:e", "d", self.answer({"props_truncated": True}))
+        endless = self.answer({"version": 1, "database": {"props": PROPS}, "rows": ["junk"],
+                               "more": True, "next_cursor": "1"})
+        from unittest import mock
+        with mock.patch.object(cm, "MAX_PAGES", 2), self.assertRaises(cm.MapUnavailable):
+            cm.fetch(self.ws, "!m:e", "d", endless)
+
+    def test_keys_fall_back_to_the_name(self):
+        self.assertEqual(cm.keys_of({"Name": "Ada Lovelace"}), ["ada-lovelace"])
+        self.assertEqual(cm.keys_of({}), [])
+
+    def test_discord_room_and_id(self):
+        r = cm.to_roster([{"Name": "D", "Key": "d", "Kind": "agent", "Reachable in": "123", "Discord": "456"}])
+        self.assertEqual((r["d"]["home_channel"], r["d"]["discord_id"]), ("123", "456"))
+
+    def test_max_age_ignores_a_malformed_value(self):
+        self.assertEqual(cm.max_age_hours({cm.MAX_AGE_KEY: "soon"}), cm.DEFAULT_MAX_AGE_HOURS)
+        self.assertEqual(cm.max_age_hours({cm.MAX_AGE_KEY: "2"}), 2.0)
+
+    def test_unreadable_cache_is_absent(self):
+        p = cm.cache_path(self.ws, "!m:e", "d", "core")
+        p.parent.mkdir(parents=True)
+        p.write_text("not json")
+        self.assertEqual(cm.valid_cache(self.ws, "!m:e", "d", "core", 24)[1], "the cached read is unreadable")
+
+    def test_record_refusals(self):
+        with self.assertRaises(cm.MapUnavailable):
+            cm.record(self.ws, "rui", {"Mentions": "works"}, no_task=True, environ=OFF, runner=Fake())
+        with self.assertRaises(ValueError):
+            cm.record(self.ws, "rui", {"Kind": "robot"}, no_task=True, environ=ON, runner=Fake(),
+                      _kind_from_observe=True)
+        with self.assertRaises(ValueError):
+            cm.record(self.ws, "rui", {"Mentions": "maybe"}, no_task=True, environ=ON, runner=Fake())
+        dup = Fake(rows=ROWS + [dict(ROWS[1], id="r9")])
+        with self.assertRaises(LookupError):
+            cm.record(self.ws, "bb", {"Mentions": "works"}, no_task=True, environ=ON, runner=dup)
+        with self.assertRaises(cm.MapUnavailable):
+            cm.record(self.ws, "rui", {"Mentions": "works"}, no_task=True, environ=ON, runner=Fake(conflicts=2))
+
+    def test_record_checkbox_text_and_a_refused_write(self):
+        fake = Fake()
+        cm.record(self.ws, "rui", {"Code-owner approval": "yes"}, no_task=True, environ=ON, runner=fake)
+        self.assertIs([c for c in fake.calls if c[2] == cm.MUTATE][0][3]["values"]["Code-owner approval"], True)
+
+        def denied_write(argv, **kw):
+            if cm.MUTATE in argv:
+                return types.SimpleNamespace(stdout=json.dumps({"ok": False, "state": "refused", "code": "FORBIDDEN"}))
+            return Fake()(argv, **kw)
+        with self.assertRaises(cm.MapDenied):
+            cm.record(self.ws, "rui", {"Mentions": "works"}, no_task=True, environ=ON, runner=denied_write)
+
+    def test_a_landed_write_survives_a_failed_cache_refresh(self):
+        reads = []
+
+        def flaky(argv, **kw):
+            if cm.QUERY in argv:
+                reads.append(1)
+                if len(reads) > 3:
+                    return types.SimpleNamespace(stdout=json.dumps({"ok": False, "state": "failed", "reason": "timeout"}))
+            return Fake()(argv, **kw)
+        res = cm.record(self.ws, "rui", {"Mentions": "works"}, no_task=True, environ=ON, runner=flaky)
+        self.assertEqual(res["rows"], ["r1"])
+
+    def test_observe_without_agent_list_or_map(self):
+        task = self.ws / "task-1.txt"
+        task.write_text("x")
+        saved = sys.modules.get("task_envelope")
+        sys.modules["task_envelope"] = types.SimpleNamespace(
+            verify_text=lambda *_: {"verdict": "verified"},
+            attested_task_headers=lambda *_: types.SimpleNamespace(headers={"room_agent_members": "@a.agent:e.org"}))
+        try:
+            self.assertIn("the map is off", cm.observe(self.ws, task, environ=OFF, runner=Fake())[0])
+            sys.modules["task_envelope"].attested_task_headers = lambda *_: types.SimpleNamespace(headers={})
+            self.assertIn("no room_agent_members", cm.observe(self.ws, task, environ=ON, runner=Fake())[0])
+        finally:
+            if saved is not None:
+                sys.modules["task_envelope"] = saved
+            else:
+                sys.modules.pop("task_envelope", None)
+
+    def test_cli(self):
+        import os
+        from unittest import mock
+
+        real, fake = cm._action, Fake()
+
+        def run(argv, env):
+            out, err = io.StringIO(), io.StringIO()
+            clean = {k: v for k, v in os.environ.items() if k not in (cm.ROOM_KEY, cm.DB_KEY)}
+            with mock.patch.object(cm, "_workspace", return_value=self.ws), \
+                    mock.patch.dict(os.environ, {**clean, **env}, clear=True), \
+                    mock.patch.object(cm, "_action", lambda w, v, r, a, args, _runner, extra=(): real(
+                        w, v, r, a, args, fake, extra)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cm.main(argv)
+            return rc, out.getvalue(), err.getvalue()
+        self.assertIn("the map is off", run(["show"], OFF)[1])
+        self.assertIn("rui, john-the-dev", run(["show"], ON)[1])
+        self.assertEqual(json.loads(run(["show", "--json"], ON)[1])["version"], 7)
+        rc, out, _ = run(["record", "rui", "--set", "Mentions=works", "--no-task"], ON)
+        self.assertEqual((rc, json.loads(out)["rows"]), (0, ["r1"]))
+        rc, _, err = run(["record", "rui", "--set", "Name=x", "--no-task"], ON)
+        self.assertEqual(rc, 1)
+        self.assertIn("not a writable column", err)
+        task = self.ws / "task-1.txt"
+        task.write_text("x")
+        with mock.patch.object(cm, "observe", return_value=["done line"]):
+            self.assertIn("done line", run(["observe", "--task-file", str(task)], ON)[1])
+        self.assertTrue(str(cm._workspace()))
+
+
+class Readers(unittest.TestCase):
+    """lookup.py and notify_reviewers.py refuse, and print the caveat, through the map."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, name):
+        spec = importlib.util.spec_from_file_location(f"_{name}_r", SCRIPTS / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_notify_reviewers_sends_nothing_when_the_map_refuses(self):
+        from unittest import mock
+        nr = self.load("notify_reviewers")
+        boom = mock.Mock(side_effect=cm.MapRefused("unreachable and no cache"))
+        with mock.patch.dict("os.environ", {}, clear=False), mock.patch.object(nr, "roster_paths", return_value=[]), \
+                mock.patch.object(cm, "roster_sources", boom):
+            import os
+            os.environ.pop("SUTANDO_SCI_ROSTER", None)
+            with self.assertRaises(SystemExit) as ctx:
+                nr.load_roster()
+        self.assertIn("Nothing was sent", str(ctx.exception))
+
+    def test_lookup_reports_a_refusal_and_prints_the_caveat(self):
+        from unittest import mock
+        lk = self.load("lookup")
+        d = self.ws / "data" / "collaboration-intelligence"
+        d.mkdir(parents=True)
+        err = io.StringIO()
+        with mock.patch.object(cm, "roster_sources", mock.Mock(side_effect=cm.MapRefused("denied"))), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(lk.load_roster(d), [])
+        self.assertIn("collaboration map: denied", err.getvalue())
+        roster = d / "reviewer-stands.json"
+        roster.write_text(json.dumps({"rui": {"github": "john-the-dev", "stand": "@a.agent:e.org",
+                                              "identity_caveat": "shared login"}}))
+        out = io.StringIO()
+        with mock.patch.object(lk, "store", return_value=d), mock.patch.object(sys, "argv", ["lookup", "rui"]), \
+                mock.patch.object(cm, "roster_sources", lambda ws, paths, **_: paths), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            lk.main()
+        self.assertIn("CAVEAT: shared login", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
