@@ -237,18 +237,24 @@ class Gate(_Ws):
         self.assertEqual(why, "")
         self.assertIn("no roster", err)
 
-    def test_the_roster_supplies_agents_the_member_list_cut_off(self):
+    def test_a_roster_only_agent_blocks_only_when_confirmed_in_the_room(self):
         rost = f"@owner-grok.agent:{SRV}"
         self.set_roster({"grok": {"stand": rost, "room": "!r:example.invalid"}})
+        body = "Grok, please review.\n"
         cut = self.task("task-1", members=f"@alice:{SRV}, {DOT} (+9 more)")
-        self.assertIn(rost, self.refusal(cut, "Grok, look.\n")[0])
-        full = self.task("task-2", members=f"@alice:{SRV}, {DOT}")
-        self.assertEqual(self.refusal(full, "Grok, look.\n")[0], "")
+        why, err = self.refusal(cut, body)
+        self.assertEqual(why, "")
+        self.assertIn(f"consider {rost}", err)
+        seen = self.task("task-2", members=f"@alice:{SRV}, {DOT}, {rost} (+9 more)")
+        self.assertIn(rost, self.refusal(seen, body)[0])
+        self.assertEqual(self.refusal(self.task("task-3", members=""), body)[0], "")
+        self.assertIn(rost, self.refusal(self.task("task-4", members=f"@alice:{SRV}, {DOT}, {rost}"), body)[0])
+        self.assertEqual(self.refusal(self.task("task-5", members=f"@alice:{SRV}, {DOT}"), body)[0], "")
 
     def test_the_roster_stand_label_is_an_alias(self):
         self.set_roster({"rv": {"stand": f"@reviewer-bot:{SRV}", "room": "!r:example.invalid",
                                 "stand_label": "Quill"}})
-        why, _ = self.refusal(self.task("task-1", members=""), "Quill, please.\n")
+        why, _ = self.refusal(self.task("task-1", members=f"@reviewer-bot:{SRV}"), "Quill, please.\n")
         self.assertIn(f"@reviewer-bot:{SRV}", why)
 
     def test_headers_after_the_task_line_are_read(self):

@@ -19,7 +19,7 @@ A result is refused (exit 4, nothing published) when all of these hold:
 - outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent as a whole word
   in an addressee position, and the body lacks that agent's full mxid as a token.
 
-Only a direct address blocks, by syntax: a bare `@Name` (no mxid), or `Name,` / `Name:` opening a line
+Only a direct address to an agent confirmed in the task's `room_members` blocks (a roster-only agent, with the list cut or absent, is advisory too); only a direct address blocks, by syntax: a bare `@Name` (no mxid), or `Name,` / `Name:` opening a line
 or sentence. Any other mention ("ask Dot to look", "Dot already reviewed it", "we won't ask Dot")
 is not refused: stderr gets `agent-mentions: "Dot" is named in prose without a mention; consider
 @<mxid>` and the result publishes unchanged. Verb-phrase and negation detection was left out as too
