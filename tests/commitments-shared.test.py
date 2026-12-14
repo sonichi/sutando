@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -57,7 +57,7 @@ class Table:
         return {"created": True}
 
 
-class Shared(unittest.TestCase):
+class _Base(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -80,6 +80,7 @@ class Shared(unittest.TestCase):
     def due(self):
         return cli.due(self.ws, self.h)
 
+class Shared(_Base):
     def test_room_only_row_is_marked_and_sent_once(self):
         self.table.add("row-a")
         self.assertEqual(self.due()["shared_due"], ["row-a"])
@@ -155,8 +156,7 @@ class Shared(unittest.TestCase):
 
         def blocked(rec, room):
             entered.set()
-            if not release.wait(5):
-                raise RuntimeError("test did not release the first reminder")
+            self.assertTrue(release.wait(5), "test did not release the first reminder")
             return real(rec, room)
 
         self.h.notify_holder = blocked
@@ -227,6 +227,138 @@ class PilotConfig(unittest.TestCase):
         pilot, err = self.read(cfg)
         self.assertIsNone(pilot)
         self.assertIn("COMMITMENTS_SHARED_HOLDERS", err)
+
+class SharedBranches(_Base):
+    def record(self):
+        return store.add(self.ws, asked_by="@owner:example.invalid", quote="private words", holder=HOLDER,
+                         trigger=WHEN, action="private action", from_task="t", summary="public summary")
+
+    def test_local_open_closes_a_row_the_room_closed(self):
+        rec = self.record()
+        rid = store.row_id(rec["id"])
+        self.table.add(rid, status="open", commitment_id=rec["id"])
+        self.assertTrue(shared.local_open(self.table, self.ws, rec["id"]))
+        self.table.data[rid]["cells"]["status"] = "done"
+        self.assertFalse(shared.local_open(self.table, self.ws, rec["id"]))
+        self.assertEqual(store.read(self.ws)[0]["status"], "done")
+        self.assertTrue(shared.local_open(self.table, self.ws, "cm-missing"))
+
+    def test_invalid_cells_are_skipped_not_run(self):
+        self.table.add("long", trigger_spec="time:" + "x" * 600)
+        self.table.add("deadline", deadline=5)
+        self.table.add("no-created", trigger_kind="reply", trigger_spec=f"reply:{ROOM}/@o:example.invalid")
+        del self.table.data["no-created"]["created"]
+        self.assertEqual(len(self.due()["errors"]), 3)
+        self.assertEqual(self.notices, [])
+
+    def test_a_future_trigger_without_deadline_waits(self):
+        self.table.add("later", trigger_spec="time:2099-01-01T00:00:00Z")
+        out = self.due()
+        self.assertEqual((out["shared_due"], out["errors"], self.notices), ([], [], []))
+
+    def test_an_already_due_row_is_still_notified_once(self):
+        self.table.add("again", reminder_state="Due")
+        self.due()
+        self.due()
+        self.assertEqual(self.notices, [("again", ROOM)])
+
+    def test_an_overdue_row_changed_before_the_notice_is_not_surfaced(self):
+        self.table.add("moved", trigger_spec="time:2099-01-01T00:00:00Z", deadline="2026-12-01T00:00:00Z")
+        real = self.table.row
+        self.table.row = lambda schema, rid: {**real(schema, rid), "cells": {**real(schema, rid)["cells"], "holder": "@x:y.z"}}
+        self.due()
+        self.assertEqual(self.overdue, [])
+
+    def test_a_throwing_send_is_reported_and_not_repeated(self):
+        self.table.add("boom")
+        self.h.notify_holder = mock.Mock(side_effect=RuntimeError("down"))
+        self.assertIn("notice held (RuntimeError)", self.due()["errors"][0])
+
+    def test_an_unreadable_room_is_reported_and_holds_local_notices(self):
+        self.record()
+        self.table.rows = mock.Mock(side_effect=OSError("down"))
+        out = self.due()
+        self.assertIn("shared room read failed (OSError)", out["errors"])
+        self.assertEqual(self.notices, [])
+
+    def test_a_failed_recheck_sends_no_local_notice(self):
+        self.record()
+        with mock.patch.object(shared, "local_open", side_effect=OSError("down")):
+            out = self.due()
+        self.assertTrue(any("could not recheck room status" in e for e in out["errors"]))
+
+    def test_the_cli_prints_a_shared_due_row(self):
+        buf = io.StringIO()
+        with mock.patch.object(cli, "due", return_value={"due": [], "shared_due": ["row-b"], "errors": []}), \
+                redirect_stdout(buf):
+            cli.main(["due"], self.ws, self.h)
+        self.assertIn("Shared commitment row-b is due", buf.getvalue())
+
+    def test_room_row_notices_name_the_row_and_grant_nothing(self):
+        calls = []
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            self.assertEqual(cli._notify_holder({"room_row": "r1", "holder": HOLDER}, ROOM), cli.SENT)
+            self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d"}, ROOM), cli.SENT)
+        self.assertIn("row r1 is due", calls[0][-2])
+        self.assertIn("not authorization", calls[0][-2])
+        self.assertIn("row r1 is overdue", calls[1][2])
+
+
+class SharedSync(_Base):
+    def sync(self):
+        rec = store.add(self.ws, asked_by="@o:example.invalid", quote="q", holder=HOLDER, trigger=WHEN,
+                        action="a", from_task="t", summary="public summary")
+        return rec, lambda: store.sync(self.ws, self.table, "core", shared=True)
+
+    def test_a_new_record_is_filed(self):
+        rec, run = self.sync()
+        self.assertEqual(run()[0], [rec["id"]])
+        self.assertIn(store.row_id(rec["id"]), self.table.data)
+
+    def test_a_row_closed_in_the_room_closes_the_record_and_is_not_written(self):
+        rec, run = self.sync()
+        rid = store.row_id(rec["id"])
+        self.table.add(rid, status="dropped")
+        run()
+        self.assertEqual(store.read(self.ws)[0]["status"], "dropped")
+        self.assertEqual(self.table.data[rid]["cells"]["status"], "dropped")
+
+    def test_an_open_row_gets_a_guarded_write_that_leaves_status_alone(self):
+        rec, run = self.sync()
+        rid = store.row_id(rec["id"])
+        self.table.add(rid, status="in progress")
+        run()
+        cells = self.table.data[rid]["cells"]
+        self.assertEqual((cells["status"], cells["reminder_state"]), ("in progress", ""))
+
+    def test_a_due_record_writes_due_as_reminder_state(self):
+        rec, run = self.sync()
+        rid = store.row_id(rec["id"])
+        self.table.add(rid, status="open")
+        store.mutate(self.ws, lambda rs: [r.update(status="due", rev=r["rev"] + 1) for r in rs])
+        run()
+        self.assertEqual(self.table.data[rid]["cells"]["reminder_state"], "Due")
+
+    def test_a_lost_guard_leaves_the_record_held(self):
+        rec, run = self.sync()
+        rid = store.row_id(rec["id"])
+        self.table.add(rid, status="open")
+        self.table.before_guard = lambda: self.table.data[rid]["cells"].update(status="done")
+        self.assertEqual(run()[0], [])
+
+
+class RoomOverride(unittest.TestCase):
+    def test_the_override_scopes_only_that_adapter_call(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        ws = Path(td.name)
+        adapter = ws / "adapter.py"
+        adapter.write_text("class S:\n    client = 'C'\n"
+                           "def room_store(ws, environ=None):\n"
+                           "    return S(), (environ or {}).get('PENDING_QUESTIONS_ROOM', 'default')\n")
+        self.assertEqual(store.room_client(ws, adapter, room_override="!x:y.z"), ("C", "!x:y.z"))
+        self.assertEqual(store.room_client(ws, adapter), ("C", "default"))
+
 
 if __name__ == "__main__":
     unittest.main()
