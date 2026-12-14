@@ -21,13 +21,27 @@ _FLAKY = re.compile(r"(?<![\w./-])flak(?:y|ey|e|es|ed|iness)(?![\w-]|[./]\w)", r
 # What names a test outside a cite line: a test file path, or a Python test function.
 _TEST_PATH = re.compile(r"(?<![\w./-])[\w./-]*test[\w./-]*\.(?:py|ts|tsx|js|mjs|cjs|sh)(?![\w-])", re.I)
 _TEST_NAME = re.compile(r"(?<![\w./-])test_\w+")
+_CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.S)
+_URL = re.compile(r"https?://\S+")
+_NAME = r"[\w./-]*flak[\w./-]*"
+# `#N` plus the rest of its line when that is a title: it opens with a flaky name or is quoted.
+_REF_TITLE = re.compile(rf"#\d+[ \t]*[:\u2014-]?[ \t]*(?:{_NAME}|[\"'\u201c])[^\n]*", re.I)
+_TOKEN = re.compile(rf"(?<![\w./-]){_NAME}", re.I)
 FLAKY_FIX = ("python3 skills/flaky-to-author/scripts/flaky-to-author.py --repo <owner/name> --test-file <path> "
              "--scenario <name> --run <url>")
 
 
 def mentions_flaky(*texts) -> bool:
     """A flaky-test word in prose; one inside a path or file name (flaky-to-author.py) is not."""
-    return any(_FLAKY.search(t or "") for t in texts)
+    return any(_FLAKY.search(_without_names(t or "")) for t in texts)
+
+
+def _without_names(text: str) -> str:
+    """The text with code, URLs, `#N title` references and name tokens (flaky-to-author, flaky_gate.py,
+    fix/flaky-gate) removed; a bare word stays. Cite lines are parsed from the unstripped text."""
+    for rx in (_CODE, _URL, _REF_TITLE):
+        text = rx.sub(" ", text)
+    return _TOKEN.sub(lambda m: " " if re.search(r"[-_./]", m.group(0).rstrip("-_./")) else m.group(0), text)
 
 
 def gh_json(path: str):

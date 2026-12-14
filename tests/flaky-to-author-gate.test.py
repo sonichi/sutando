@@ -39,6 +39,9 @@ CITE_B = "flaky: o/r#13 tests/u.test.py::test_other"
 NAMED = f"Merge despite the flaky test below?\n{CITE_A}"
 
 
+I12, I13 = "repos/o/r/issues/12", "repos/o/r/issues/13"
+
+
 def tracker(state="open", assignees=("amy",), key=A, body_extra="", pull=False):
     issue = {"state": state, "assignees": [{"login": a} for a in assignees],
              "body": f"Failing run: {RUN}\n" + (make_key(*key) if key else "") + body_extra}
@@ -98,6 +101,36 @@ class Matcher(unittest.TestCase):
             self.assertFalse(gate.mentions_flaky(text), text)
 
 
+class NameTokens(unittest.TestCase):
+    CORE = ("Merge #7271 flaky-to-author: a shared GitHub login resolves its agent from the blame "
+            "commit?\nChanged skills/flaky-to-author/scripts/flaky_gate.py")
+
+    def test_the_core_merge_card_is_not_refused(self):
+        rc, err, seen = run([self.CORE])
+        self.assertEqual((rc, seen), ("proceeded", []), err)
+
+    def test_names_refs_code_and_urls_are_not_mentions(self):
+        for text in ("flaky_gate.py moved", "test-flaky-x and flaky-key", "branch fix/flaky-gate",
+                     "see `the flaky one` here", "```\nthe flaky test\n```", "https://github.com/o/r/pull/7271/flaky",
+                     "https://github.com/o/r/issues/9", 'PR #7271 "a flaky title" merge?',
+                     "#7271 flaky-to-author: x, y"):
+            self.assertFalse(gate.mentions_flaky(text), text)
+
+    def test_a_bare_word_still_triggers(self):
+        for text in ("Can we rerun the flaky test in CI?", "the flakes again", "flakiness is up",
+                     "flaky-to-author PR is in, and also the flaky test", "x. It is flaky.",
+                     "see #7271 and the flaky test", "`code` then flake"):
+            self.assertTrue(gate.mentions_flaky(text), text)
+
+    def test_gate_outcomes(self):
+        rc, err, _ = run(["Can we rerun the flaky test in CI?"])
+        self.assertEqual(rc, 3, err)
+        rc, err, _ = run([self.CORE + "\nand also the flaky test"])
+        self.assertEqual(rc, 3, err)
+        rc, err, _ = run([f"flaky-to-author PR merge?\n{CITE_A}"], issues={I12: tracker()})
+        self.assertEqual(rc, "proceeded", err)
+
+
 class GhJson(unittest.TestCase):
     def test_reads_json_and_raises_on_failure(self):
         done = mock.Mock(returncode=0, stdout='{"state": "open"}', stderr="")
@@ -109,8 +142,6 @@ class GhJson(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             gate.gh_json("repos/o/r/issues/12")
 
-
-I12, I13 = "repos/o/r/issues/12", "repos/o/r/issues/13"
 
 
 class Gate(unittest.TestCase):
