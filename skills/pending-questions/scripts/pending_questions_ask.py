@@ -707,7 +707,7 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
     return True
 
 
-def _held_room_ask(ws: Path, ask_id: str) -> dict:
+def held_room_ask(ws: Path, ask_id: str) -> dict:
     rec = RoomAsks(ws).get(ask_id)
     if rec is None:
         raise LookupError(f"no room question {ask_id} is waiting to be linked here")
@@ -723,7 +723,7 @@ def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional
     ws = Path(workspace)
     if not isinstance(question_id, str) or not QUESTION_ID_RE.match(question_id):
         raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
-    rec = _held_room_ask(ws, ask_id)
+    rec = held_room_ask(ws, ask_id)
     if rec.get("question_id") not in (None, question_id):
         raise ValueError(f"{ask_id} is already room question {rec['question_id']}")
     now = time.time() if now is None else now
@@ -740,7 +740,7 @@ def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] =
     """The asker could not post it: ask it as text in the same DM, as the asker, and hold the
     question again naming that file (`card_to_text`). Raises on an unknown ask, or a posted one."""
     ws = Path(workspace)
-    rec = _held_room_ask(ws, ask_id)
+    rec = held_room_ask(ws, ask_id)
     if rec.get("question_id"):
         raise ValueError(f"{ask_id} was posted as room question {rec['question_id']}; it is not asked again as text")
     q = rec["question"]

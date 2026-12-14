@@ -483,13 +483,6 @@ def _reconcile_now(ws: Path, out: dict) -> None:
         out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
 
 
-def _held_ask(ws: Path, ask_id: str) -> dict:
-    rec = RoomAsks(ws).get(ask_id)
-    if rec is None:
-        raise LookupError(f"no room question {ask_id} is waiting to be linked here")
-    return rec
-
-
 def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
     """The question this ask's own operation posted, by the platform's records: (FOUND, {question_id,
     operation, created_by}), (ABSENT, None) when the platform holds no such operation and this
@@ -545,7 +538,7 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
     ws = Path(workspace)
     if not core_ask.QUESTION_ID_RE.match(question_id or ""):
         raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
-    rec = _held_ask(ws, ask_id)
+    rec = core_ask.held_room_ask(ws, ask_id)
     if rec.get("question_id"):
         return core_ask.room_question_linked(ws, ask_id, question_id)
     state, found = _posted_question(ws, rec, only=question_id)
@@ -561,7 +554,7 @@ def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
     question; a posted one is linked, and an outcome that cannot be told is left held. The result
     carries `verdict` (text | linked | waiting) and `message`."""
     ws = Path(workspace)
-    rec = _held_ask(ws, ask_id)
+    rec = core_ask.held_room_ask(ws, ask_id)
     if rec.get("question_id"):
         raise ValueError(f"{ask_id} was posted as room question {rec['question_id']}; it is not asked again as text")
     verdict, msg, out = _reconcile_ask(ws, ask_id, rec, why=why)
