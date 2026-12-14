@@ -620,23 +620,52 @@ class Readers(unittest.TestCase):
                 nr.load_roster()
         self.assertIn("Nothing was sent (opt-in: --allow-cached-map)", str(ctx.exception))
 
+    def cached_and_live(self):
+        cache = self.ws / "c.json"
+        cache.write_text(json.dumps({"_map": {"fetched_at": "2026-12-14T00:00:00+00:00"},
+                                     "rui": {"stand": "@cached-agent:e.org", "room": "!r:e.org"}}))
+        live = {"rui": {"stand": "@live-agent:e.org", "room": "!r:e.org"}}
+        return [("commons-cache", cache)], [("commons", live)]
+
     def test_notify_reviewers_records_a_cached_route(self):
         import os
         from unittest import mock
         nr = self.load("notify_reviewers")
-        cache = self.ws / "c.json"
-        cache.write_text(json.dumps({"_map": {"fetched_at": "2026-12-14T00:00:00+00:00"}, "rui": {}}))
+        cached, _ = self.cached_and_live()
         with mock.patch.object(nr, "roster_paths", return_value=[]), \
-                mock.patch.object(cm, "roster_sources", return_value=[("commons-cache", cache)]) as rs:
+                mock.patch.object(cm, "roster_sources", return_value=cached) as rs:
             os.environ.pop("SUTANDO_SCI_ROSTER", None)
-            nr.ALLOW_CACHED_MAP = True
-            nr.load_roster()
+            bound = nr.bind_roster(True)
         self.assertIs(rs.call_args.kwargs["allow_cached"], True)
-        self.assertEqual(nr.MAP_CACHED_AT, "2026-12-14T00:00:00+00:00")
+        self.assertEqual(bound.cached_at, "2026-12-14T00:00:00+00:00")
         with mock.patch.object(nr, "ledger_path", return_value=self.ws / "asks.jsonl"):
-            nr.record_asks("https://github.com/o/r/pull/1", "rui", map_cached_at=nr.MAP_CACHED_AT)
+            nr.record_asks("https://github.com/o/r/pull/1", "rui", map_cached_at=bound.cached_at)
         row = json.loads((self.ws / "asks.jsonl").read_text())
         self.assertEqual(row["map_cached_at"], "2026-12-14T00:00:00+00:00")
+
+    def test_a_later_live_read_never_relabels_cache_picked_targets(self):
+        """Exact-head review probe: one send binds its roster once; a live read mid-flow
+        can neither drop the cached label nor swap the targets under the gates."""
+        import os
+        from unittest import mock
+        nr = self.load("notify_reviewers")
+        cached, live = self.cached_and_live()
+        out = io.StringIO()
+        argv = ["notify_reviewers.py", "--reviewers", "rui", "--message", "please review",
+                "--no-repo", "test", "--allow-cached-map"]
+        with mock.patch.object(nr, "roster_paths", return_value=[]), \
+                mock.patch.object(cm, "roster_sources", side_effect=[cached, live, live, live]) as rs, \
+                mock.patch.object(nr, "ledger_path", return_value=self.ws / "asks.jsonl"), \
+                mock.patch.object(nr, "_correlation", return_value=None), \
+                mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            os.environ.pop("SUTANDO_SCI_ROSTER", None)
+            nr.main()
+        plan = out.getvalue()
+        self.assertEqual(rs.call_count, 1)
+        self.assertIn("@cached-agent:e.org", plan)
+        self.assertNotIn("@live-agent:e.org", plan)
+        self.assertIn("cached collaboration-map read of 2026-12-14T00:00:00+00:00", plan)
 
     def test_lookup_reports_a_refusal_and_prints_the_caveat(self):
         from unittest import mock
