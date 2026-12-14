@@ -39,6 +39,7 @@ import task_envelope  # noqa: E402
 SRV = "example.invalid"
 DOT, PRODEV, MUSE = (f"@owner-{n}.agent:{SRV}" for n in ("dot", "pro-dev", "muse"))
 DUET, DUET2, BLUE = (f"@owner-{n}.agent:{SRV}" for n in ("duet", "duet-2", "blue-eng"))
+ROOM = "!room:example.invalid"
 MEMBERS = ", ".join([f"@alice:{SRV}", DOT, PRODEV, MUSE, DUET, DUET2, BLUE])
 
 
@@ -112,7 +113,8 @@ class _Ws(unittest.TestCase):
             (self.ws / d).mkdir()
         self.roster = self.ws / "roster.json"
         self.set_roster({})
-        patch = mock.patch.dict("os.environ", {"SUTANDO_SCI_ROSTER": str(self.roster)})
+        patch = mock.patch.dict("os.environ", {"SUTANDO_SCI_ROSTER": str(self.roster),
+                                               "AGENT_MENTIONS_ROOMS": ROOM})
         patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(self._td.cleanup)
@@ -160,6 +162,25 @@ class Gate(_Ws):
         self.assertIn(f'"Pro-dev" is named without a mention: add {PRODEV}, or write ~Pro-dev', why)
         self.assertIn(f'"Dot" is named without a mention: add {DOT}', why)
 
+    def test_off_by_default_and_only_for_a_listed_room(self):
+        for rooms, refused in (("", False), ("!other:example.invalid", False), (f"!x:example.invalid {ROOM}", True)):
+            with mock.patch.dict("os.environ", {"AGENT_MENTIONS_ROOMS": rooms}):
+                why, err = self.refusal(self.task("task-1"), self.CHI)
+            self.assertEqual(bool(why), refused, rooms)
+            self.assertEqual(err, "", rooms)
+
+    def test_the_manifest_default_is_empty(self):
+        cfg = json.loads((SCRIPTS.parent / "manifest.json").read_text())["config"]
+        self.assertEqual(cfg, {"AGENT_MENTIONS_ROOMS": ""})
+
+    def test_a_tilde_is_one_opt_out_per_mention(self):
+        self.assertEqual(self.refusal(self.task("task-1"), "~Dot already reviewed this.\n"), ("", ""))
+        self.assertIn(DOT, self.refusal(self.task("task-2"), "~Dot reviewed. Later Dot agreed.\n")[0])
+        self.assertIn(DOT, self.refusal(self.task("task-3"), "~~Dot~~ was replaced.\n")[0])
+
+    def test_a_new_assignment_without_a_mention_is_refused(self):
+        self.assertIn(PRODEV, self.refusal(self.task("task-1"), "Pro-dev takes over the next item.\n")[0])
+
     def test_tagged_or_opted_out_publishes_and_one_tagged_refuses_the_other(self):
         tagged = f"1. {PRODEV} takes over #7247: clears {DOT}'s two blockers.\n"
         opted = "1. ~Pro-dev takes over #7247: clears ~Dot's two blockers.\n"
@@ -195,7 +216,7 @@ class Gate(_Ws):
         self.assertEqual(self.refusal(self.task("task-2", me=DOT), "Dot, look.\n"), ("", ""))
 
     def test_an_unsigned_receiving_instance_gives_no_exemption(self):
-        head = f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n"
+        head = f"id: task-1\nchannel_kind: room\nchannel_id: {ROOM}\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n"
         (self.ws / "tasks" / "task-1.txt").write_text(head)
         self.assertIn(DOT, self.refusal(self.ws / "results" / "task-1.txt", "Dot, look.\n")[0])
         (self.ws / "tasks" / "task-1.txt").write_text(task_envelope.stamp_text(head, self.ws))
@@ -208,11 +229,11 @@ class Gate(_Ws):
 
     def test_a_receiving_instance_in_the_body_gives_no_exemption(self):
         (self.ws / "tasks" / "task-1.txt").write_text(
-            f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\ntask: hi\nreceiving_instance: {DOT}\n")
+            f"id: task-1\nchannel_kind: room\nchannel_id: {ROOM}\nroom_members: {MEMBERS}\ntask: hi\nreceiving_instance: {DOT}\n")
         why, _ = self.refusal(self.ws / "results" / "task-1.txt", "Dot, look.\n")
         self.assertIn(DOT, why)
         (self.ws / "tasks" / "task-2.txt").write_text(task_envelope.stamp_text(
-            f"id: task-2\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n", self.ws))
+            f"id: task-2\nchannel_kind: room\nchannel_id: {ROOM}\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n", self.ws))
         self.assertEqual(self.refusal(self.ws / "results" / "task-2.txt", "Dot, look.\n"), ("", ""))
 
     def test_a_dm_and_an_unknown_kind_are_exempt(self):
@@ -268,7 +289,7 @@ class Gate(_Ws):
 class PublishThroughTheGate(_Ws):
     def publish(self, path, body, *flags):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws),
-                                 SUTANDO_SCI_ROSTER=str(self.roster))
+                                 SUTANDO_SCI_ROSTER=str(self.roster), AGENT_MENTIONS_ROOMS=ROOM)
         return subprocess.run([sys.executable, str(PUBLISH), *flags, str(path)], input=body, text=True,
                               capture_output=True, env=env)
 

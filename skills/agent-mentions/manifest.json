@@ -6,6 +6,9 @@
   "stability": "experimental",
   "description": "A result for a room task that names one of the owner's agents in prose without its mxid mention is refused, and the refusal prints the mxid to add, so the agent is notified instead of only named.",
   "result_gate": "scripts/agent_mentions_gate.py",
+  "config": {
+    "AGENT_MENTIONS_ROOMS": ""
+  },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   }

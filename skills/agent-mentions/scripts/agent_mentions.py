@@ -115,7 +115,8 @@ def unmentioned(text: str, table: dict) -> "list[tuple[str, str]]":
     scan, found = prose(text), {}
     for tokens in sorted(names, key=lambda t: -len("".join(t))):
         for m in _pattern(tokens).finditer(scan):
-            tilde = scan[:m.start()].endswith("~")
+            before = scan[:m.start()]
+            tilde = before.endswith("~") and not before.endswith("~~")
             scan = scan[:m.start()] + " " * (m.end() - m.start()) + scan[m.end():]
             if not tilde:
                 found.setdefault(names[tokens], m.group("name"))

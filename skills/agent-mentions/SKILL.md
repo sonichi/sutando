@@ -29,6 +29,13 @@ advisory only: a stderr note, and the result publishes.
 The refusal lists each agent: `"Dot" is named without a mention: add @<mxid>, or write ~Dot if it
 should not notify`.
 
+## Rollout
+
+Off by default. The manifest `config` value `AGENT_MENTIONS_ROOMS` is a space-separated list of room ids
+(the task's `channel_id` or `source_room_id`); only a listed room is checked, and empty means no room
+(no refusal, no advisory). Turning it on for a room is the owner's call: set the manifest value to
+the room id, e.g. `"AGENT_MENTIONS_ROOMS": "!room:example.invalid"`.
+
 ## Roster
 
 No agent list is kept here. Candidates are the agent-shaped mxids (localpart ending `agent`) in the

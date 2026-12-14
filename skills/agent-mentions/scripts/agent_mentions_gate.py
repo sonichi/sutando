@@ -45,6 +45,13 @@ def _headers(path: Path) -> "tuple[Optional[dict], bool]":
     return task_envelope.attested_task_headers(text, ws).headers, verified
 
 
+def _enabled_for(headers: dict) -> bool:
+    """True when the task's room is listed in the manifest config AGENT_MENTIONS_ROOMS (empty: off)."""
+    import skill_config  # noqa: PLC0415
+    rooms = skill_config.config_value("AGENT_MENTIONS_ROOMS", manifest=HERE.parent / "manifest.json").split()
+    return any((headers.get(k) or "").strip() in rooms for k in ("channel_id", "source_room_id"))
+
+
 def _skipped(text: str) -> bool:
     import result_markers  # noqa: PLC0415
     return any(a.kind == "skip" for a in result_markers.parse_markers(text).actions)
@@ -81,7 +88,7 @@ def check(path, text: str) -> Tuple[str, str]:
     try:
         headers, verified = _headers(Path(path))
         kind = (headers or {}).get("channel_kind", "").strip().lower()
-        if not kind or kind == "dm" or _skipped(text):
+        if not kind or kind == "dm" or not _enabled_for(headers) or _skipped(text):
             return "", text
         members, cut = _members(headers.get("room_members"))
         roster = _roster()
