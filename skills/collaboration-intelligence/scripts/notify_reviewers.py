@@ -21,7 +21,9 @@ entry never starves the batch: resolvable reviewers are still notified and
 the worst refusal becomes the exit — 0 all resolved; 2 unknown reviewer;
 3 entry unusable (no stand/room); 4 allowlist known-false (route via owner).
 
-Roster: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-stands.json
+Roster: the shared Collaboration map (a Room Commons database, collab_map.py) when the
+  skill's manifest config names it; these files are then only its fallback.
+Fallback: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-stands.json
   (unioned across every host by roster_union.host_rosters(). The flat
    <workspace>/data/... path is the LEGACY location and is still read. Note
    the order: host_rosters() lists it LAST, but roster_paths() below puts
@@ -48,6 +50,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 _REPO = Path(__file__).resolve().parents[3]
 # Bare `python3` can resolve to the Xcode CLT stub on a clean macOS host, which
@@ -117,18 +120,47 @@ def roster_paths() -> "list[tuple[str, Path]]":
     return out
 
 
-def load_roster() -> dict:
+class BoundRoster(NamedTuple):
+    """One read of the roster and where it came from; one send never reads again.
+
+    `cached_at` is "" for a live map (or host files), else when the cache that answered was read."""
+    roster: dict
+    cached_at: str
+
+
+def _read_roster(allow_cached: bool) -> BoundRoster:
     """Union across hosts; the merge policy is roster_union's, not restated here.
 
     It is told which transports this tool can drive, so a row it could never
     send on cannot displace one it can and then be refused by resolve().
     """
-    paths = roster_paths()
+    paths, cached = roster_paths(), ""
+    if not os.environ.get("SUTANDO_SCI_ROSTER"):
+        # The shared Commons map answers first; host rosters are only its fallback.
+        from collab_map import MapRefused, cached_at, roster_sources
+        from workspace_default import resolve_workspace
+        try:
+            paths = roster_sources(Path(resolve_workspace()), paths, purpose="send",
+                                   allow_cached=allow_cached)
+        except MapRefused as e:
+            raise SystemExit(f"collaboration map: {e}. Nothing was sent"
+                             + ("" if allow_cached else " (opt-in: --allow-cached-map)") + ".") from None
+        cached = cached_at(paths)
     if not paths:
         where = os.environ.get("SUTANDO_SCI_ROSTER") or "any host"
         raise SystemExit(f"no roster at {where} — seed it from the map before "
                          "notifying (never guess Stand identities)")
-    return roster_union(paths, SUPPORTED_ROUTES)
+    return BoundRoster(roster_union(paths, SUPPORTED_ROUTES), cached)
+
+
+def load_roster() -> dict:
+    """The roster alone; a cached map never answers it (that needs bind_roster's opt-in)."""
+    return _read_roster(False).roster
+
+
+def bind_roster(allow_cached: bool = False) -> BoundRoster:
+    """The one read a send uses for its targets, every gate and the ask's label."""
+    return _read_roster(True) if allow_cached else BoundRoster(load_roster(), "")
 
 
 def stated_reason(entry: dict) -> str:
@@ -613,7 +645,7 @@ def ledger_path() -> Path:
 
 
 def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction_id: str = "",
-                refs=None) -> int:
+                refs=None, map_cached_at: str = "") -> int:
     """Log a room ask so pr-unattended can see it. GitHub's timeline records only
     review_requested events, and the owner's rule is to ask in the room and never
     via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED.
@@ -633,6 +665,8 @@ def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction
                 row["no_codeowner"] = no_codeowner
             if interaction_id:
                 row["interaction_id"] = interaction_id
+            if map_cached_at:
+                row["map_cached_at"] = map_cached_at
             fh.write(json.dumps(row) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -813,6 +847,9 @@ def main() -> int:
                          "prose containing backticks, $ or an apostrophe — the shell "
                          "mangles those before this script can see them.")
     ap.add_argument("--send", action="store_true")
+    ap.add_argument("--allow-cached-map", dest="allow_cached_map", action="store_true",
+                    help="when the collaboration map cannot be read live, route from this host's cached "
+                         "read of it; printed, written into the ask and recorded")
     ap.add_argument("--allow-single", metavar="REASON", default="",
                     help="deliberately notify ONE reviewer; requires a reason")
     ap.add_argument("--widen-override", metavar="REASON", default="",
@@ -858,7 +895,9 @@ def main() -> int:
             print(f"REFUSED: {why_subj}", file=sys.stderr)
             return 7
     names = [n.strip() for n in a.reviewers.split(",") if n.strip()]
-    targets, refusal_rc = resolve(names, load_roster())
+    # Targets, every gate and the ask's label all come from this one read.
+    bound = bind_roster(a.allow_cached_map)
+    targets, refusal_rc = resolve(names, bound.roster)
     # Gates run on RESOLVED targets before any send, so no partial batch notifies
     # one person; plan mode is exempt because only a real ASK can strand a PR.
     # A read-only approval looks identical in the UI and discharges nothing, so
@@ -872,7 +911,7 @@ def main() -> int:
                   "ask about — an unchecked send is not a checked one",
                   file=sys.stderr)
         if repos:
-            roster_now = load_roster()
+            roster_now = bound.roster
             kept, can_gate = [], {}
             for t in targets:
                 login, why_login = _github_login(t["name"], roster_now)
@@ -1015,7 +1054,7 @@ def main() -> int:
         return refusal_rc if refusal_rc > 0 else 5
     if a.allow_single and len(targets) < 2:
         print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
-    stale, why = (_stale_repeat_ask(a.message, targets, load_roster(), subjects=subjects)
+    stale, why = (_stale_repeat_ask(a.message, targets, bound.roster, subjects=subjects)
                   if a.kind == "ask" else (False, ""))
     if stale and not a.widen_override:
         print(f"REFUSED: {why} Re-asking the same people is not escalation — "
@@ -1026,7 +1065,7 @@ def main() -> int:
         if a.no_codeowner:
             print(f"code-owner rule overridden: {a.no_codeowner}", file=sys.stderr)
         else:
-            owned, lines = codeowner_gate(a.message, targets, load_roster(), subjects)
+            owned, lines = codeowner_gate(a.message, targets, bound.roster, subjects)
             if not owned and lines and lines[0].startswith(CHECK_FAILED):
                 # Failing closed is right; reading it as a roster problem is not.
                 print("NOT SENT: couldn't check code owners (the lookup failed), so nothing was "
@@ -1042,6 +1081,12 @@ def main() -> int:
                 print("Add a non-author code owner as a reviewer, or pass "
                       "--no-codeowner '<reason>'.", file=sys.stderr)
                 return 8
+    if bound.cached_at:
+        print(f"WARNING: ROUTING FROM A CACHED COLLABORATION MAP READ ({bound.cached_at}), NOT THE LIVE "
+              "MAP, because --allow-cached-map was passed. A route withdrawn since then is not seen.",
+              file=sys.stderr)
+        a.message += (f"\n\n(Routed from a cached collaboration-map read of {bound.cached_at}; "
+                      "the live map could not be read.)")
     for t in targets:
         log = _correlation()
         ix = log.mint_interaction_id() if a.kind == "ask" and log is not None else ""
@@ -1088,7 +1133,8 @@ def main() -> int:
             # The ask already happened; a lost ledger write makes pr-unattended
             # report NOBODY_EVER_ASKED for someone who was asked. Loud, not fatal.
             try:
-                n_logged = (record_asks(a.message, t["name"], a.no_codeowner, ix, refs=subjects)
+                n_logged = (record_asks(a.message, t["name"], a.no_codeowner, ix, refs=subjects,
+                                        map_cached_at=bound.cached_at)
                             if a.kind == "ask" else 0)
                 if ix:
                     record_interactions(a.message, t, ix, a.task, event, refs=subjects)

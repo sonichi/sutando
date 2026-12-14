@@ -202,8 +202,8 @@ refuses their fields on a developer-only skill. Which directories depends on the
   when set, each `$SUTANDO_EXTERNAL_PLUGIN_DIRS` entry's `skills/`, and sibling checkouts' `skills/`;
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
-- `pending_questions_store`, `on_launch`, `on_stop_requested`, `on_session_config`, `on_session_route` and
-  `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
+- `pending_questions_store`, `owner_question_gate`, `result_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
+  `on_session_route` and `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
   `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
 
@@ -266,6 +266,30 @@ skill. The contract:
   or left to delivery). Any other exit, or none within 10 seconds, offers it to the next handler;
   with none taking it, the task is CANCELLED at once;
 - a handler that takes it must return promptly and do the rest detached.
+
+## Owner-question gate (`owner_question_gate`)
+
+`"owner_question_gate": "scripts/<gate>.py"` declares a script whose `refusal(question, context)`
+returns why an owner question must not be sent, or `""`. `scripts/ask-owner.py`, an edge, resolves it
+with `skill_roots.declared("owner_question_gate", workspace)` (both installed roots; containment and
+the one-declarer rule are as for `pending_questions_store`; `--question-gate <path>` overrides the
+scan), runs it after its own input checks, and on a refusal prints the reason, sends and records
+nothing, and exits 3. With none declared it asks as it always has. Every declaration counts: if
+any declared gate cannot run (its script missing or outside the skill, a load failure, or it
+raises), or more than one is usable, ask-owner holds the question even when another declaration
+works: it names the problem, sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to
+its author, not to the owner.
+
+## Result gate (`result_gate`)
+
+`"result_gate": "scripts/<gate>.py"` declares a script whose `check(path, text)` returns
+`(refusal, text)`: why the result body must not be published yet (or `""`), and the body to publish.
+`src/result_publish.py`'s CLI resolves every declaration across both installed roots
+(`src/skill_roots.py`; `--result-gate <path>` adds one, never replaces them) and runs them in turn
+before publishing a task's result (`task-*.txt`); no other result loads a gate. A refusal publishes nothing and exits 4. A declared gate that cannot run (its script
+missing or outside the skill, a load failure, or it raises) holds the body: nothing is published,
+exit 5. With none declared the CLI publishes as it always has. `skills/commitments` declares one: an
+answer to an owner's message records whether it made a commitment.
 
 ## Orphan reaper (`orphan_reaper`)
 

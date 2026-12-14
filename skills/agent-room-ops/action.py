@@ -5,6 +5,10 @@
     room_ops.py action read     <room> <action> [--args JSON | --args-file PATH]
     room_ops.py action execute  <room> <action> [--args JSON | --args-file PATH]
                                 (--task-file TASK | --no-task) [--operation-id ID]
+    room_ops.py action operation <room> <operation-id>
+
+`operation` reads what became of an execute this agent sent in that room (`operation.inspect`);
+it sends no Action.
 
 Only `room.commons.*` and the exact names in `NAMED` are sent; each named Action takes one data
 verb. The session's relay credential is exchanged for a
@@ -42,8 +46,11 @@ NAMED = {
     "room.question.answer": "execute",
     "room.question.inspect": "read",
     "room.message.redact": "execute",
+    "room.media.upload": "execute",
 }
-TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute"}
+TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute",
+         "operation": "operation.inspect"}
+OPERATION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,160}")
 # The server's own rule for `asked_by`.
 ASKED_BY_RE = re.compile(r"@[^\s:]+:[^\s]+")
 ASKED_BY_MAX = 255
@@ -144,7 +151,7 @@ def credential(room_id: str, agent_mxid: Optional[str] = None, *, workspace=None
 
 def _outcome(verb: str, env: Mapping[str, object], pp) -> dict:
     """The server's answer as {ok, state, ...}: only a completed call is ok."""
-    if verb == "describe" and not env.get("is_error"):
+    if verb in ("describe", "operation") and not env.get("is_error"):
         return {"ok": True, "state": "done", "result": dict(env)}
     state = pp.approval_state(env)
     if state == "done" and (verb != "read" or isinstance(env.get("result"), dict)):
@@ -177,7 +184,11 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
     try:
         if verb not in TOOLS:
             raise Refused(f"unknown verb {verb!r}; one of {', '.join(sorted(TOOLS))}")
-        permitted(verb, action)
+        if verb == "operation":
+            if not isinstance(action, str) or not OPERATION_ID_RE.fullmatch(action):
+                raise Refused("`action operation` takes the operation id of an execute; nothing was sent")
+        else:
+            permitted(verb, action)
         if not room_id:
             raise Refused("room_id required")
         arguments = {} if arguments is None else arguments
@@ -197,13 +208,14 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         if not _gateway.gate_allows(acting or agent_mxid, room_id, gate):
             raise Refused(f"client gate denied for {acting or agent_mxid}")
         out["acting_as"] = acting
-        payload = {"room_id": room_id, "action": action}
-        if verb != "describe":
+        payload = {"operation_id": action} if verb == "operation" else {"room_id": room_id, "action": action}
+        if verb in ("read", "execute"):
             payload["arguments"] = arguments
         if verb == "execute":
             payload["operation_id"] = out["operation_id"] = operation_id or f"ro-{uuid.uuid4().hex}"
             out["asked_by"] = asked_by
-            # The server takes asked_by on Commons writes only and refuses it on any other Action.
+            # The server takes asked_by on Commons writes and on room.pdf.*/room.media.* mutations;
+            # this command sends it on Commons writes only, and other Actions refuse it.
             if asked_by and ACTION_RE.fullmatch(action):
                 payload["asked_by"] = asked_by
         send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX)

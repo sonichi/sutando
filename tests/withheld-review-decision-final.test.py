@@ -136,7 +136,7 @@ def new_review(task_id):
     guard.materialize_withheld_verdict(
         leak, "SECRET-BODY", bridge._STATE, task_id,
         {"source": "ag2space", "channel_id": SHARED, "user_id": "@team:example"},
-        "@agent:example", now=1000)
+        "@agent:example", now=1000, owner=OWNER)
     path = guard.withheld_review_path(bridge._STATE, task_id)
     bridge._route_withheld_review(path)
     return path, json.loads(path.read_text())["review_id"]
@@ -606,7 +606,7 @@ bridge._STATE = root / "cas-router"
 guard.materialize_withheld_verdict(
     leak, "SECRET-BODY", bridge._STATE, "task-cas",
     {"source": "ag2space", "channel_id": SHARED, "user_id": "@team:example"},
-    "@agent:example", now=1000)
+    "@agent:example", now=1000, owner=OWNER)
 path = guard.withheld_review_path(bridge._STATE, "task-cas")
 stage = {}
 
@@ -810,7 +810,7 @@ bridge._STATE = root / "invalid-origin"
 guard.materialize_withheld_verdict(
     leak, "SECRET-BODY", bridge._STATE, "task-invalid",
     {"source": "ag2space", "channel_id": "not-a-room", "user_id": "@team:example"},
-    "@agent:example", now=1000)
+    "@agent:example", now=1000, owner=OWNER)
 path = guard.withheld_review_path(bridge._STATE, "task-invalid")
 bridge._route_withheld_review(path)
 stale = dict(guard.claim_withheld_decision(path, dict(NO)))
@@ -1425,7 +1425,7 @@ try:
     guard.materialize_withheld_verdict(
         leak, "SECRET-BODY", bridge._STATE, "task-durable-artifact",
         {"source": "ag2space", "channel_id": SHARED, "user_id": "@team:example"},
-        "@agent:example", now=1000)
+        "@agent:example", now=1000, owner=OWNER)
 finally:
     os.link, guard._fsync_directory = real_link, real_sync
 artifact = guard.withheld_review_path(bridge._STATE, "task-durable-artifact")
@@ -1445,7 +1445,7 @@ guard._fsync_directory = failing_artifact_sync
 try:
     unsaved = guard.materialize_withheld_verdict(
         leak, "SECRET-BODY", bridge._STATE, "task-artifact-fails",
-        {"source": "ag2space", "channel_id": SHARED}, "@agent:example", now=1000)
+        {"source": "ag2space", "channel_id": SHARED}, "@agent:example", now=1000, owner=OWNER)
 finally:
     guard._fsync_directory = real_sync
 check(unsaved.body == guard.TEAM_LEAK_RESULT_UNSAVED,
@@ -2852,7 +2852,7 @@ def first_review_under_linked_namespace():
     (state / guard.WITHHELD_RESULT_DIR).symlink_to(outside)
     verdict = guard.materialize_withheld_verdict(
         leak, "SECRET-BODY", state, "task-first-review", {"source": "ag2space",
-        "channel_id": SHARED, "user_id": "@team:example"}, "@agent:example", now=1000)
+        "channel_id": SHARED, "user_id": "@team:example"}, "@agent:example", now=1000, owner=OWNER)
     return (verdict.body == guard.TEAM_LEAK_RESULT_UNSAVED and not any(outside.iterdir())
             and outside.stat().st_mode & 0o777 == 0o755)
 
