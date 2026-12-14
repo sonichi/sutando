@@ -28,18 +28,21 @@ def _note(msg: str) -> None:
     print(f"agent-mentions: {msg}; not checked", file=sys.stderr)
 
 
-def _headers(path: Path) -> Optional[dict]:
+def _headers(path: Path) -> "tuple[Optional[dict], bool]":
+    """(the task's headers, whether its envelope verifies); only verified ones may exempt."""
     import local_task_protocol as protocol  # noqa: PLC0415
     import task_archive as archive  # noqa: PLC0415
     task_id = archive.task_id_from_filename(path.name)
     if task_id is None or not path.name.startswith("task-"):
-        return None
+        return None, False
     import task_envelope  # noqa: PLC0415
     ws = path.parent.parent
     found = archive.find_task_file(ws / "tasks", task_id) or protocol.find_archived_task(ws / "tasks", task_id)
     if found is None:
-        return None
-    return task_envelope.attested_task_headers(found.read_text(encoding="utf-8"), ws).headers
+        return None, False
+    text = found.read_text(encoding="utf-8")
+    verified = task_envelope.verify_text(text, ws).get("verdict") == "verified"
+    return task_envelope.attested_task_headers(text, ws).headers, verified
 
 
 def _skipped(text: str) -> bool:
@@ -76,7 +79,7 @@ def _members(field: object) -> "tuple[set, bool]":
 def check(path, text: str) -> Tuple[str, str]:
     """(refusal or "", the body to publish); the body is never changed."""
     try:
-        headers = _headers(Path(path))
+        headers, verified = _headers(Path(path))
         kind = (headers or {}).get("channel_kind", "").strip().lower()
         if not kind or kind == "dm" or _skipped(text):
             return "", text
@@ -87,7 +90,7 @@ def check(path, text: str) -> Tuple[str, str]:
             known |= {m for m in roster if m in members}
         else:
             known |= set(roster)
-        me = (headers.get("receiving_instance") or "").strip().lower()
+        me = (headers.get("receiving_instance") or "").strip().lower() if verified else ""
         known = {m for m in known if m.lower() != me}
         table = am.aliases(sorted(known), roster)
         missing = am.unmentioned(text, table)

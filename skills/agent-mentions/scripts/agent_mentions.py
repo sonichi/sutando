@@ -84,6 +84,9 @@ def prose(text: str) -> str:
 ADDRESS_PHRASES = ("ask", "ping", "tell", "over to", "hand to", "handing to", "handed to", "needs", "please")
 _AFTER_PHRASE = re.compile(r"\b(?:" + "|".join(p.replace(" ", r"\s+") for p in ADDRESS_PHRASES)
                            + r")[ \t]*:?[ \t]+$", re.I)
+NEGATIONS = ("not", "n't", "never", "no need to", "without")
+_NEGATED = re.compile(r"(?:" + "|".join(re.escape(n) if n == "n't" else r"\b" + n.replace(" ", r"\s+") for n in NEGATIONS)
+                      + r")[ \t]+(?:(?:need|have|want|going)[ \t]+to[ \t]+|to[ \t]+)?$", re.I)
 _FOR_TO = (re.compile(r"\bfor[ \t]+$", re.I), re.compile(r"^[ \t]+to\b", re.I))
 _SENTENCE_START = re.compile(r"(?:^|\n|[.!?][ \t]+)[ \t>*_-]*$")
 _VOCATIVE = re.compile(r"^[ \t]?[,:](?!\w)")
@@ -102,7 +105,10 @@ def _addressed(scan: str, m: "re.Match") -> bool:
         return True
     if _SENTENCE_START.search(before) and _VOCATIVE.match(after):
         return True
-    return bool(_AFTER_PHRASE.search(before) or (_FOR_TO[0].search(before) and _FOR_TO[1].match(after)))
+    phrase = _AFTER_PHRASE.search(before)
+    if phrase:
+        return not _NEGATED.search(before[:phrase.start()].rstrip(" \t") + " ")
+    return bool(_FOR_TO[0].search(before) and _FOR_TO[1].match(after))
 
 
 def _has_mxid(text: str, mxid: str) -> bool:

@@ -25,6 +25,8 @@ hand to, handing to, handed to, needs, please) or in `for Name to`. A name elsew
 already reviewed it", "waiting on Dot", "cc Dot") is not refused: stderr gets `agent-mentions: "Dot" is named in prose without a
 mention; consider @<mxid>` and the result publishes unchanged.
 
+A phrase directly preceded by a negation (`NEGATIONS`: not, n't, never, no need to, without) is not an address either: "we won't ask Dot" is advisory.
+
 The mxid counts as a token: not inside a quoted line or code, and not as a prefix of a longer
 localpart or server name (`...:s.space.evil.example`, `...:s.space-other`); trailing `.` or `,` and
 markdown link text or target are fine.
@@ -43,7 +45,7 @@ more candidates removed; `chi-pro-dev.agent` gives `Pro-dev`, `Pro Dev`, `ProDev
 roster's `stand_label`. Never enforced: an alias shared by two mxids, an alias under 3 letters or in
 the stopword list, and a lone fragment of a multi-word name (`Pro`, `Blue`).
 
-The replying agent (the task's attested `receiving_instance`) is dropped from the candidates, so it may name itself; an unsigned or absent header gives no exemption, and only the exact mxid matches (never a localpart or display name).
+The replying agent (the task's attested `receiving_instance`) is dropped from the candidates, so it may name itself; an unsigned task (envelope not verified) or an absent header gives no exemption, and only the exact mxid matches (never a localpart or display name).
 
 ## Fails open
 

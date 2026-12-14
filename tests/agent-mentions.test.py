@@ -194,6 +194,22 @@ class Gate(_Ws):
         self.assertIn(DOT, why)
         self.assertEqual(self.refusal(self.task("task-2", me=DOT), "Ask Dot.\n"), ("", ""))
 
+    def test_an_unsigned_receiving_instance_gives_no_exemption(self):
+        head = f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n"
+        (self.ws / "tasks" / "task-1.txt").write_text(head)
+        self.assertIn(DOT, self.refusal(self.ws / "results" / "task-1.txt", "Ask Dot.\n")[0])
+        (self.ws / "tasks" / "task-1.txt").write_text(task_envelope.stamp_text(head, self.ws))
+        self.assertEqual(self.refusal(self.ws / "results" / "task-1.txt", "Ask Dot.\n"), ("", ""))
+
+    def test_a_negated_phrase_is_advisory(self):
+        for body in ("We won't ask Dot", "we did not ask Dot.", "we never ping Dot", "no need to tell Dot",
+                     "without asking... no, without please Dot"):
+            why, err = self.refusal(self.task("task-1"), body + "\n")
+            self.assertEqual(why, "", body)
+            self.assertIn(f"consider {DOT}", err)
+        self.assertIn(DOT, self.refusal(self.task("task-2"), "ask Dot\n")[0])
+        self.assertIn(DOT, self.refusal(self.task("task-3"), "Not now. Ask Dot\n")[0])
+
     def test_another_agent_is_still_refused_beside_the_own_name(self):
         why, _ = self.refusal(self.task("task-1", me=DOT), "Ask Dot and ask Muse.\n")
         self.assertIn(MUSE, why)
@@ -204,8 +220,8 @@ class Gate(_Ws):
             f"id: task-1\nchannel_kind: room\nroom_members: {MEMBERS}\ntask: hi\nreceiving_instance: {DOT}\n")
         why, _ = self.refusal(self.ws / "results" / "task-1.txt", "Ask Dot.\n")
         self.assertIn(DOT, why)
-        (self.ws / "tasks" / "task-2.txt").write_text(
-            f"id: task-2\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n")
+        (self.ws / "tasks" / "task-2.txt").write_text(task_envelope.stamp_text(
+            f"id: task-2\nchannel_kind: room\nroom_members: {MEMBERS}\nreceiving_instance: {DOT}\ntask: hi\n", self.ws))
         self.assertEqual(self.refusal(self.ws / "results" / "task-2.txt", "Ask Dot.\n"), ("", ""))
 
     def test_a_dm_and_an_unknown_kind_are_exempt(self):
