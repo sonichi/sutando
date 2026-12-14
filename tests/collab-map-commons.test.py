@@ -165,6 +165,17 @@ class Sources(unittest.TestCase):
         self.sources(Fake())
         self.assertEqual(self.resolve(self.sources(Fake(fail=True))[0], ["gone"])[1], 2)
 
+    def test_fresh_read_answers_when_its_cache_cannot_be_saved(self):
+        self.sources(Fake())
+        fresh = [dict(ROWS[0], cells={**ROWS[0]["cells"], "p3": cell("do not route: withdrawn")})] + ROWS[1:]
+        from unittest import mock
+        with mock.patch.object(cm, "write_cache", side_effect=OSError("disk full")):
+            src, err = self.sources(Fake(rows=fresh))
+        self.assertEqual([label for label, _ in src], ["commons"])
+        self.assertEqual(json.loads(src[0][1].read_text())["rui"]["refusal_basis"], "withdrawn")
+        self.assertIn("could not be saved", err)
+        src[0][1].unlink()
+
     def test_outage_without_cache_refuses_a_send(self):
         with self.assertRaises(cm.MapRefused):
             self.sources(Fake(fail=True))
@@ -251,6 +262,10 @@ class RowShape(unittest.TestCase):
         rows = [self.row(Kind="agent", **{"Matrix ID": "@a.agent:e.org", "Notify via": "@p:e.org"}),
                 {"_row": "y", "Name": "P", "Key": "p", "Kind": "person", "Matrix ID": "@p:e.org"}]
         self.assertNotIn("stand", cm.to_roster(rows)["k"])
+
+    def test_agent_row_notify_via_an_unknown_id_is_refused(self):
+        r = cm.to_roster([self.row(Kind="agent", **{"Matrix ID": "@a.agent:e.org", "Notify via": "@b.agent:e.org"})])
+        self.assertNotIn("stand", r["k"])
 
     def test_person_routes_through_an_agent_row(self):
         rows = [self.row(Kind="person", **{"Matrix ID": "@p:e.org", "Notify via": "@a.agent:e.org"}),
@@ -339,6 +354,11 @@ class Write(unittest.TestCase):
             cm.record(self.ws, "rui", {"Kind": "agent"}, no_task=True, environ=ON, runner=Fake())
         with self.assertRaises(ValueError):
             cm.record(self.ws, "rui", {"Mentions": "works"}, environ=ON, runner=Fake())
+
+    def test_record_matches_a_key_that_differs_only_in_case(self):
+        fake = Fake()
+        cm.record(self.ws, "JOHN-the-Dev", {"Mentions": "works"}, no_task=True, environ=ON, runner=fake)
+        self.assertEqual(self.mutations(fake)[0][3]["row"], "r1")
 
     def test_unversioned_read_sends_no_write(self):
         """Probe 4: no database version means no execute call at all."""

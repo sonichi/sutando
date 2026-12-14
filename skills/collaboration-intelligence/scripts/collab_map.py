@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -285,7 +286,6 @@ def roster_sources(workspace, legacy: "list[tuple[str, Path]]", purpose: str = "
     actor = _actor(environ)
     try:
         rows, _ = fetch(workspace, room, db, runner)
-        return [("commons", write_cache(workspace, to_roster(rows), room, db, actor))]
     except MapDenied as e:
         raise MapRefused(f"the collaboration map refused this agent ({e}); no cached or local roster "
                          "is used in its place") from None
@@ -300,6 +300,16 @@ def roster_sources(workspace, legacy: "list[tuple[str, Path]]", purpose: str = "
         print(f"collaboration map unreachable ({e}) and {why}; showing the host rosters, "
               "UNVERIFIED and for lookup only", file=sys.stderr)
         return legacy
+    roster = to_roster(rows)
+    try:
+        return [("commons", write_cache(workspace, roster, room, db, actor))]
+    except OSError as e:
+        # The fresh read still answers; an older cache never stands in for it.
+        print(f"collaboration map read, but its cache could not be saved ({e})", file=sys.stderr)
+        fd, tmp = tempfile.mkstemp(prefix="collab-map-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(roster, fh, ensure_ascii=False)
+        return [("commons", Path(tmp))]
 
 
 def record(workspace, key: str, values: dict, *, task_file=None, no_task: bool = False,
