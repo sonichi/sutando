@@ -123,6 +123,11 @@ class Gate(unittest.TestCase):
             self.assertIn("`flaky: OWNER/NAME#N FILE::SCENARIO`", err)
             self.assertIn("Nothing was sent", err)
 
+    def test_trailing_prose_is_refused_with_the_cite_hint(self):
+        rc, err, _ = run([f"{NAMED} Can we rerun?"], issues={I12: tracker()})
+        self.assertEqual(rc, 3)
+        self.assertIn("Put each flaky: line on its own line, with nothing after the scenario name", err)
+
     def test_the_cited_tracker_goes_on(self):
         rc, err, _ = run([NAMED], issues={I12: tracker()})
         self.assertEqual(rc, "proceeded", err)

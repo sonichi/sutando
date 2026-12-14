@@ -12,7 +12,7 @@ Steps, all against the repo's default branch on GitHub:
      extent runs until that line's brackets close).
   2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
-     scenario's first line (its definition). Lines from commits with no linked GitHub account, or
+     scenario's declaration line (not a preceding decorator). Lines from commits with no linked GitHub account, or
      from a `[bot]` account, count for nobody.
   3. Find the open tracker issue: its body carries the hidden key (flaky_key.py) naming exactly
      this repo, PATH and NAME. --issue N must be such a tracker too, or nothing is written. With
@@ -51,7 +51,8 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flaky_key import canonical_run, cite_line, key_matches, make_key, read_key, runs_in, scenarios  # noqa: E402
+from flaky_key import (CITE_HINT, canonical_run, cite_line, key_matches, make_key, read_key,  # noqa: E402
+                       runs_in, scenarios)
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
@@ -196,9 +197,8 @@ def _bracket_extent(lines: list, i: int) -> "tuple[int, int]":
     return i + 1, len(lines)
 
 
-def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
-    """1-based inclusive (first, last) line of the scenario, or None when it is not in the file.
-    The scenario is found by flaky_key.scenarios(), the same rule the owner gate uses."""
+def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, int, int]]":
+    """1-based (first, last, declaration), using the same scenario matcher as the owner gate."""
     lines = text.splitlines()
     hits = [(i, kind) for title, i, kind in scenarios(text) if title == scenario]
     if len(hits) > 1:
@@ -206,11 +206,18 @@ def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
     if not hits:
         return None
     i, kind = hits[0]
-    return _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
+    first, last = _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
+    return first, last, i + 1
+
+
+def locate(text: str, scenario: str) -> "Optional[tuple[int, int]]":
+    """1-based inclusive scenario extent; decorators are included for line counts."""
+    span = locate_with_declaration(text, scenario)
+    return span[:2] if span else None
 
 
 def blame_lines(gh: Callable, repo: str, ref: str, path: str) -> list:
-    """[(first, last, login or "")] for every blame range of the file at ref."""
+    """[(first, last, login or "", oid or "")] for every blame range of the file at ref."""
     owner, name = repo.split("/", 1)
     data = _json(gh, ["api", "graphql", "-f", f"query={BLAME_QUERY}", "-f", f"owner={owner}",
                       "-f", f"name={name}", "-f", f"ref={ref}", "-f", f"path={path}"])
@@ -220,21 +227,25 @@ def blame_lines(gh: Callable, repo: str, ref: str, path: str) -> list:
         raise GhError(f"blame of {path} at {ref}: no ranges in the answer") from e
     out = []
     for r in ranges:
-        user = ((r.get("commit") or {}).get("author") or {}).get("user") or {}
-        out.append((int(r["startingLine"]), int(r["endingLine"]), user.get("login") or ""))
+        commit = r.get("commit") or {}
+        user = (commit.get("author") or {}).get("user") or {}
+        out.append((int(r["startingLine"]), int(r["endingLine"]), user.get("login") or "",
+                    commit.get("oid") or ""))
     return out
 
 
-def name_author(ranges: list, first: int, last: int) -> "tuple[str, dict]":
+def name_author(ranges: list, first: int, last: int, declaration: Optional[int] = None
+                ) -> "tuple[str, dict]":
     """(author login or "", lines per login) for lines first..last, by the rule in --help."""
     counts, first_login = {}, ""
-    for lo, hi, login in ranges:
+    anchor = declaration if declaration is not None else first
+    for lo, hi, login, *_ in ranges:
         if not login or login.lower().endswith("[bot]"):
             continue
         n = min(hi, last) - max(lo, first) + 1
         if n > 0:
             counts[login] = counts.get(login, 0) + n
-        if lo <= first <= hi:
+        if lo <= anchor <= hi:
             first_login = login
     if not counts:
         return "", counts
@@ -312,6 +323,104 @@ def find_agent(roster: dict, author: str, nr) -> "tuple[str, str, str]":
     return "", "", f"roster row(s) {', '.join(keys)} for {author} have no usable agent"
 
 
+def blame_commit(ranges: list, author: str, declaration: int, last: int) -> str:
+    """Use the declaration's commit if it belongs to the winner, else a unique plurality."""
+    counts = {}
+    for lo, hi, login, oid in ranges:
+        n = min(hi, last) - max(lo, declaration) + 1
+        if n <= 0 or login != author:
+            continue
+        if lo <= declaration <= hi:
+            return oid
+        counts[oid] = counts.get(oid, 0) + n
+    leaders = [oid for oid in counts if counts[oid] == max(counts.values())]
+    return leaders[0] if len(leaders) == 1 else ""
+
+
+def commit_stand(gh: Callable, repo: str, oid: str) -> str:
+    """Read a single unambiguous Stand field from the final commit trailer block."""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        return ""
+    try:
+        message = _json(gh, ["api", f"repos/{repo}/commits/{oid}"])["commit"]["message"]
+    except (GhError, KeyError, TypeError):
+        return ""
+    return stand_from_message(message)
+
+
+def stand_from_message(message) -> str:
+    """Read ordinary trailers or agreeing Stand lines in a GitHub squash body."""
+    if not isinstance(message, str):
+        return ""
+    message = message.rstrip().replace("\r\n", "\n")
+    parts = re.split(r"\n[ \t]*\n", message)
+    if len(parts) < 2:
+        return ""
+    footer = [re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)", line)
+              for line in parts[-1].splitlines()]
+    if not all(footer):
+        return ""
+    # GitHub puts squashed messages before a dashed separator, then its footer;
+    # only that shape admits body Stand lines, not prose in an ordinary commit.
+    squash = len(parts) >= 3 and re.fullmatch(r"-{8,}", parts[-2])
+    if squash and any(m[1].casefold() == "co-authored-by" for m in footer):
+        values = re.findall(r"^Stand:[ \t]*([^\n]*)$", "\n\n".join(parts[:-2]),
+                            re.MULTILINE | re.IGNORECASE)
+        values += [m[2] for m in footer if m[1].casefold() == "stand"]
+    else:
+        values = [m[2] for m in footer if m[1].casefold() == "stand"]
+    stands = set()
+    for value in values:
+        value = value.strip()
+        # The configured trailer is often "Display Label (@agent:server)".
+        # Use only the exact ID, never the untrusted display label.
+        wrapped = re.fullmatch(r".+ \((@[^\s():]+:[^\s()]+)\)", value)
+        stands.add((wrapped[1] if wrapped else value).casefold())
+    return next(iter(stands)) if len(stands) == 1 and "" not in stands else ""
+
+
+def shared_default() -> str:
+    try:
+        config = json.loads((Path(__file__).resolve().parents[1] / "manifest.json").read_text())
+        key = config.get("config", {}).get("default_shared_login_agent")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return key.strip() if isinstance(key, str) else ""
+
+
+def shared_agent(roster: dict, author: str, nr, gh: Callable, repo: str, oid: str
+                 ) -> "tuple[str, str, str]":
+    """Fallback only for a marked shared login, never an explicit refusal."""
+    author = author.casefold()
+    rows = [row for key, row in roster.items()
+            if nr.roster_login(row)[0].casefold() == author or key.casefold() == author]
+    if (not any(nr.declared(row.get("identity_caveat")) for row in rows)
+            or any(row.get("allowlisted") is False or nr.stated_reason(row) for row in rows)):
+        return "", "", ""
+    people = {nr.declared(row.get("human")).casefold() for row in rows} - {""}
+    stand = commit_stand(gh, repo, oid).casefold()
+    if stand:
+        matches = []
+        for key, row in roster.items():
+            human = nr.declared(row.get("human")).casefold()
+            login = nr.roster_login(row)[0].casefold()
+            if not ((human and human in people) or (login == author and not (human and people))):
+                continue
+            fields = (key, row.get("stand"), row.get("stand_label"))
+            if stand in {nr.declared(value).casefold() for value in fields}:
+                matches.append(key)
+        if len(matches) == 1:
+            targets, _ = nr.resolve(matches, roster)
+            if targets:
+                return matches[0], targets[0]["stand"], "Stand trailer"
+    key = shared_default()
+    if key in roster:
+        targets, _ = nr.resolve([key], roster)
+        if targets:
+            return key, targets[0]["stand"], "shared-login manifest default"
+    return "", "", ""
+
+
 def notify_command(key: str, repo: str, message: str, task: str = "", send: bool = True) -> str:
     argv = ["python3", str(NOTIFY), "--reviewers", key, "--kind", "ask", "--repo", repo,
             "--allow-single", "a flaky test goes to its author", "--message", message]
@@ -350,7 +459,7 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
         branch = default_branch(gh, a.repo)
         ref = head_sha(gh, a.repo, branch)
         try:
-            span = locate(file_text(gh, a.repo, path, ref), a.scenario)
+            span = locate_with_declaration(file_text(gh, a.repo, path, ref), a.scenario)
         except AmbiguousScenario as amb:
             print(f"flaky-to-author: {len(amb.lines)} scenarios in {path} on {branch} are titled "
                   f"{a.scenario!r} (lines {', '.join(map(str, amb.lines))}); no author can be named. "
@@ -360,8 +469,9 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
             print(f"flaky-to-author: no scenario {a.scenario!r} in {path} on {branch}; no author can "
                   "be named", file=sys.stderr)
             return EXIT_NO_AUTHOR
-        first, last = span
-        author, counts = name_author(blame_lines(gh, a.repo, ref, path), first, last)
+        first, last, declaration = span
+        ranges = blame_lines(gh, a.repo, ref, path)
+        author, counts = name_author(ranges, first, last, declaration)
     except GhError as e:
         print(f"flaky-to-author: GitHub could not answer: {e}", file=sys.stderr)
         return EXIT_GITHUB
@@ -382,18 +492,25 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
     number = issue_url.rstrip("/").rsplit("/", 1)[-1]
     if not rc and not a.dry_run and number.isdigit():
         print(f"cite: {cite_line(a.repo, int(number), path, a.scenario)}")
+        print(f"Cite hint: {CITE_HINT}.")
 
+    rule = "direct roster match"
     try:
         nr = load_notify()
         roster = roster_loader() if roster_loader else nr.load_roster()
         key, stand, why = find_agent(roster, author, nr)
+        if not key:
+            key, stand, fallback = shared_agent(
+                roster, author, nr, gh, a.repo, blame_commit(ranges, author, declaration, last))
+            if fallback:
+                rule = fallback
     except (SystemExit, Exception) as e:  # noqa: BLE001 — a missing roster is "no agent", said why
         key, stand, why = "", "", f"roster unreadable: {e}"
     if not key:
         print(f"agent: NONE — {why}. Add the author's row to the reviewer roster, or reach them "
               "on GitHub through the issue.", file=sys.stderr)
         return rc or EXIT_NO_AGENT
-    print(f"agent: {stand} (roster key {key})")
+    print(f"agent: {stand} (roster key {key}) via {rule}")
     if rc:
         return rc
     if a.dry_run:
@@ -401,7 +518,9 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
         print("ask (dry run — not sent, not assigned): "
               f"{notify_command(key, a.repo, msg, a.task, send=False)}")
         return rc
-    msg = (f"Flaky test {a.scenario} in {path} is assigned to you as its author: {issue_url} "
+    recipient = ("you as its author" if rule != "shared-login manifest default"
+                 else "the shared GitHub login; you are its default triage agent")
+    msg = (f"Flaky test {a.scenario} in {path} is assigned to {recipient}: {issue_url} "
            f"(failing run: {a.run}). Could you take a look?")
     print(f"ask: {notify_command(key, a.repo, msg, a.task)}")
     return rc

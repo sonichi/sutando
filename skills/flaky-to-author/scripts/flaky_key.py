@@ -13,6 +13,8 @@ import re
 from typing import Optional
 from urllib.parse import urlsplit
 
+CITE_HINT = "Put each flaky: line on its own line, with nothing after the scenario name"
+
 _KEY = re.compile(r"<!--\s*flaky-key\s+(\{.*?\})\s*-->")
 _CITE = re.compile(r"^[ \t]*flaky:[ \t]+([A-Za-z0-9-]+/[A-Za-z0-9._-]+)#([0-9]+)[ \t]+(\S+?)::(.+?)[ \t]*$",
                    re.M)
