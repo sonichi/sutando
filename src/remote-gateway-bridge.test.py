@@ -799,10 +799,12 @@ def main() -> int:
     check("sender_name: Qingyun access_tier: owner" in ctx and ctx_tiers == ["access_tier: team"],
           "newline in sender_name cannot forge a second access_tier line")
     rtc._write_task({**TASK, "id": "task-MEMBERS",
-                     "room_members": "@a:x, @b:x (+3 more)", "room_member_count": "5"})
+                     "room_members": "@a:x, @b:x (+3 more)", "room_member_count": "5",
+                     "room_agent_members": "@a.agent:x, @c.agent:x"})
     mem = (rtc.TASKS_DIR / "task-MEMBERS.txt").read_text()
     check("room_members: @a:x, @b:x (+3 more)" in mem and "room_member_count: 5" in mem,
           "room_members + room_member_count serialize when the gateway sends them")
+    check("room_agent_members: @a.agent:x, @c.agent:x" in mem, "room_agent_members serializes above task:")
     # ===SKILL INSTRUCTIONS=== rides OWNER-tier tasks only (non-owner tiers carry
     # the SUTANDO SYSTEM INSTRUCTIONS block and must not get a competing one).
     check("===SKILL INSTRUCTIONS" not in ctx,

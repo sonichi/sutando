@@ -16,15 +16,14 @@ A result is refused (exit 4, nothing published) when all of these hold:
 - its task's attested header `channel_kind` is set and is not `dm` (read with
   `task_envelope.attested_task_headers`, so headers after the `task:` line count only when signed);
 - the body does not lead with a skip marker (`[no-send]`, `[REPLIED]`; grammar from `src/result_markers.py`);
-- outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent in the task's
+- outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent in the room
   `room_members` as a whole word (a possessive such as "Dot's" counts), and the body lacks that
   agent's full mxid as a token. No phrase or intent detection: every untagged name is refused.
 
 To name an agent without notifying it, write `~Name` (a tilde directly before the name, `~Dot's`
 included); that mention is not counted. The mxid counts as a token: not inside a quoted line or code,
 and not as a prefix of a longer localpart or server name; trailing `.` or `,` and markdown link text
-or target are fine. A roster-only agent (the `room_members` list cut by `(+N more)` or absent) is
-advisory only: a stderr note, and the result publishes.
+or target are fine.
 
 The refusal lists each agent: `"Dot" is named without a mention: add @<mxid>, or write ~Dot if it
 should not notify`.
@@ -38,10 +37,13 @@ the room id, e.g. `"AGENT_MENTIONS_ROOMS": "!room:example.invalid"`.
 
 ## Roster
 
-No agent list is kept here. Candidates are the agent-shaped mxids (localpart ending `agent`) in the
-task's `room_members` header, plus the stands in the collaboration-intelligence roster
-(`notify_reviewers.load_roster`). When `room_members` is complete (no `(+N more)`), roster stands
-that are not in it are dropped: mentioning an agent outside the room notifies nobody.
+No agent list is kept here. The agents checked are the task's `room_agent_members` header (every agent
+member of the room, untruncated, written by the gateway), else, when it is absent or unparseable, the
+agent-shaped mxids (localpart ending `agent`) in `room_members`. Only a verified envelope's `room_agent_members` is trusted: on an unsigned task it is ignored, the visible `room_members` agents are checked and the partial-check note says so. An empty one means
+the room has no agents: nothing is checked. The global collaboration-intelligence roster
+(`notify_reviewers.load_roster`) never adds an agent: it only supplies `stand_label` aliases for agents
+already in the room. When the fallback list is cut by `(+N more)` (or there is no list), every check
+prints `agent-mentions: partial check: ...` on stderr, so a partial pass does not look complete.
 
 Aliases are derived from each mxid localpart (trailing `agent` and a leading segment shared by two or
 more candidates removed; `chi-pro-dev.agent` gives `Pro-dev`, `Pro Dev`, `ProDev`) and from the
