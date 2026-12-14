@@ -122,3 +122,37 @@ def unmentioned(text: str, table: dict) -> "list[tuple[str, str]]":
                 found.setdefault(names[tokens], m.group("name"))
     live = mention_text(text)
     return [(name, mxid) for mxid, name in found.items() if not _has_mxid(live, mxid)]
+
+
+def _mask(text: str) -> str:
+    """`text` with quoted lines, fenced code, inline code, URLs and mxids blanked, same length."""
+    kept, fence = [], None
+    for line in text.split("\n"):
+        m = _FENCE.match(line)
+        if fence:
+            kept.append(" " * len(line))
+            if m and m.group(1) == fence:
+                fence = None
+        elif m:
+            fence = m.group(1)
+            kept.append(" " * len(line))
+        else:
+            kept.append(" " * len(line) if line.lstrip().startswith(">") else line)
+    blank = lambda m: " " * len(m.group(0))  # noqa: E731
+    return _MXID.sub(blank, _URL.sub(blank, _INLINE.sub(blank, "\n".join(kept))))
+
+
+def strip_optouts(text: str, table: dict) -> str:
+    """`text` without the `~` in front of an agent's name: the marker only tells the gate not to
+    count that mention, so it is removed before delivery. Only the exact form `unmentioned` reads as
+    an opt-out is touched: not `~~Name~~`, and not a `~` in code, a quote, a URL or before any other word."""
+    names, scan, cut = enforceable(table), _mask(text), []
+    for tokens in sorted(names, key=lambda t: -len("".join(t))):
+        for m in _pattern(tokens).finditer(scan):
+            before = scan[:m.start()]
+            if before.endswith("~") and not before.endswith("~~"):
+                cut.append(m.start() - 1)
+            scan = scan[:m.start()] + " " * (m.end() - m.start()) + scan[m.end():]
+    for i in sorted(set(cut), reverse=True):
+        text = text[:i] + text[i + 1:]
+    return text

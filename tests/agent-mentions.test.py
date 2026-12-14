@@ -67,6 +67,26 @@ class Matcher(unittest.TestCase):
         self.assertEqual(self.names("~Dot said so, but Dot agrees"), [("Dot", DOT)])
         self.assertEqual(self.names("Dot's two blockers"), [("Dot", DOT)])
 
+    def test_strip_optouts_drops_only_the_tilde_before_an_agent_name(self):
+        strip = lambda text: am.strip_optouts(text, self.TABLE)  # noqa: E731
+        self.assertEqual(strip("~Dot said so, and ~Pro-dev's two blockers"), "Dot said so, and Pro-dev's two blockers")
+        self.assertEqual(strip("~dot and ~DOT"), "dot and DOT")
+        self.assertEqual(strip("Nothing to strip, Dot agrees"), "Nothing to strip, Dot agrees")
+
+    def test_strip_optouts_leaves_every_other_tilde_alone(self):
+        strip = lambda text: am.strip_optouts(text, self.TABLE)  # noqa: E731
+        for text in ("~~Dot~~ was replaced", "~/notes and ~5% and ~Someone else", "see `~Dot` here",
+                     "> ~Dot quoted", "```\n~Dot in code\n```", "https://x.invalid/~Dot/page",
+                     f"{DOT} ~ Dot", "~ Dot with a space"):
+            with self.subTest(text=text):
+                self.assertEqual(strip(text), text)
+
+    def test_strip_optouts_matches_what_unmentioned_treats_as_an_opt_out(self):
+        text = "~Dot reviewed. Later Dot agreed. ~Muse is out."
+        stripped = am.strip_optouts(text, self.TABLE)
+        self.assertEqual(stripped, "Dot reviewed. Later Dot agreed. Muse is out.")
+        self.assertEqual(self.names(text), [("Dot", DOT)])
+
     def test_the_mxid_must_be_a_token(self):
         ask = "Ask Dot to look "
         for tail in (DOT, DOT + ".", DOT + ",", f"({DOT})", f"[x](https://matrix.to/#/{DOT})"):
@@ -144,7 +164,8 @@ class Gate(_Ws):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             out = gate.check(path, body)
-        self.assertEqual(out[1], body)
+        if "~" not in body:
+            self.assertEqual(out[1], body)
         return out[0], err.getvalue()
 
     def test_a_named_agent_without_a_mention_is_refused_with_the_mxid(self):
@@ -179,6 +200,30 @@ class Gate(_Ws):
         self.assertEqual(self.refusal(self.task("task-1"), "~Dot already reviewed this.\n"), ("", ""))
         self.assertIn(DOT, self.refusal(self.task("task-2"), "~Dot reviewed. Later Dot agreed.\n")[0])
         self.assertIn(DOT, self.refusal(self.task("task-3"), "~~Dot~~ was replaced.\n")[0])
+
+    def test_the_opt_out_marker_is_removed_from_the_published_body(self):
+        body = "~Dot already reviewed this, and ~Pro-dev's blockers are closed.\n"
+        self.assertEqual(gate.check(self.task("task-1"), body),
+                         ("", "Dot already reviewed this, and Pro-dev's blockers are closed.\n"))
+
+    def test_a_refused_body_and_an_unchecked_room_keep_their_tildes(self):
+        body = "~Dot reviewed. Later Dot agreed.\n"
+        refusal, text = gate.check(self.task("task-2"), body)
+        self.assertIn(DOT, refusal)
+        self.assertEqual(text, body)
+        dm = "~Dot is named in a DM.\n"
+        self.assertEqual(gate.check(self.task("task-3", kind="dm"), dm), ("", dm))
+        with mock.patch.dict("os.environ", {"AGENT_MENTIONS_ROOMS": ""}):
+            self.assertEqual(gate.check(self.task("task-4"), dm), ("", dm))
+
+    def test_a_failure_removing_the_marker_publishes_the_body_unchanged(self):
+        body = "~Dot already reviewed this.\n"
+        err = io.StringIO()
+        with mock.patch.object(am, "strip_optouts", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stderr(err):
+            out = gate.check(self.task("task-5"), body)
+        self.assertEqual(out, ("", body))
+        self.assertIn("opt-out marker not removed", err.getvalue())
 
     def test_a_new_assignment_without_a_mention_is_refused(self):
         self.assertIn(PRODEV, self.refusal(self.task("task-1"), "Pro-dev takes over the next item.\n")[0])
@@ -394,6 +439,7 @@ class PublishThroughTheGate(_Ws):
         self.assertIn("or write ~Dot if it should not notify", proc.stderr)
         proc = self.publish(path, "~Dot already reviewed it.\ncommitment: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(path.read_text(), "Dot already reviewed it.\n")
 
     def test_a_dm_result_publishes(self):
         path = self.task("task-11", kind="dm")

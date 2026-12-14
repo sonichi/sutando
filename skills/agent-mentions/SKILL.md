@@ -21,7 +21,8 @@ A result is refused (exit 4, nothing published) when all of these hold:
   agent's full mxid as a token. No phrase or intent detection: every untagged name is refused.
 
 To name an agent without notifying it, write `~Name` (a tilde directly before the name, `~Dot's`
-included); that mention is not counted. The mxid counts as a token: not inside a quoted line or code,
+included); that mention is not counted, and the `~` is removed from the published text (only the one
+the check reads as an opt-out: not `~~Name~~`, not one in code, a quote or a URL, not before another word). The mxid counts as a token: not inside a quoted line or code,
 and not as a prefix of a longer localpart or server name; trailing `.` or `,` and markdown link text
 or target are fine.
 

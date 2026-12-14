@@ -121,7 +121,7 @@ def _agent_members(headers: dict, verified: bool) -> "tuple[set, str, set]":
 
 
 def check(path, text: str) -> Tuple[str, str]:
-    """(refusal or "", the body to publish); the body is never changed."""
+    """(refusal or "", the body to publish); the only change is dropping the `~` of an opt-out."""
     try:
         headers, verified = _headers(Path(path))
         kind = (headers or {}).get("channel_kind", "").strip().lower()
@@ -144,4 +144,10 @@ def check(path, text: str) -> Tuple[str, str]:
         return "", text
     lines = "; ".join(f'"{name}" is named without a mention: add {mxid}, or write ~{name} if it should not notify'
                       for name, mxid in missing)
-    return (f"{lines}. A name in plain text notifies no one" if lines else ""), text
+    if lines:
+        return f"{lines}. A name in plain text notifies no one", text
+    try:
+        return "", am.strip_optouts(text, table)
+    except Exception as exc:  # noqa: BLE001
+        _note(f"opt-out marker not removed ({type(exc).__name__}: {exc})")
+        return "", text
