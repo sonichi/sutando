@@ -128,6 +128,24 @@ def core_account() -> Optional[str]:
     return account_fingerprint(core_config_dir())
 
 
+def api_key_helper(config_dir: Optional[str]) -> Optional[str]:
+    """The `apiKeyHelper` command `<config_dir>/settings.json` sets, else None. While one is set, Claude Code
+    signs requests with the key it prints and leaves the folder's claude.ai sign-in unused."""
+    if not config_dir:
+        return None
+    try:
+        data = json.loads((Path(config_dir) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    cmd = data.get("apiKeyHelper") if isinstance(data, dict) else None
+    return cmd if isinstance(cmd, str) and cmd.strip() else None
+
+
+def core_uses_api_key() -> bool:
+    """Whether the core's config dir runs on an API key (no 5-hour or 7-day limit applies to it)."""
+    return api_key_helper(core_config_dir()) is not None
+
+
 def same_login(config_dir: Optional[str], other: Optional[str]) -> bool:
     """Both config dirs signed in to the same identified account; a shared directory alone is not."""
     mine = account_fingerprint(config_dir) if config_dir else None

@@ -126,23 +126,14 @@ def _sutando_core_recovery():
 _SUTANDO_CORE_RECOVERY_READER = None if _OWN_DIRS else _sutando_core_recovery
 
 
-def _sutando_runtime_profile():
-    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
-    import runtime_profile
-    return runtime_profile.read(WS)
-
-
-# Like the recovery record: the core's lanes carry the core's profile, a pool worker's lane none.
-_SUTANDO_RUNTIME_PROFILE_READER = None if _OWN_DIRS else _sutando_runtime_profile
-
 _QUOTA_TRACKER_MANIFEST = _REPO / "skills" / "quota-tracker" / "manifest.json"
 
 
-def _sutando_quota_status():
+def _sutando_quota_status(scoped=False):
     """The core's quota block (src/quota_status.py); a Codex core has none."""
     import core_recovery_state
     import quota_status
-    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS))
+    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS), scoped=scoped)
 
 
 _WORKER_FOLDER_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_claude_folder.py"
@@ -165,10 +156,10 @@ def _sutando_worker_has_own_folder(worker):
     return mod.folder(core, worker).is_dir()
 
 
-def _sutando_worker_quota_status(worker):
+def _sutando_worker_quota_status(worker, scoped=False):
     """A reader of pool worker `worker`'s (identity, quota block), read together (quota_status.read_worker)."""
     import quota_status
-    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder)
+    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder, scoped=scoped)
 
 
 def _sutando_quota_status_reader():
@@ -178,13 +169,14 @@ def _sutando_quota_status_reader():
         if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
             return None
         import quota_status
+        scoped = skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", _QUOTA_TRACKER_MANIFEST)
         if not _OWN_DIRS:
-            return quota_status.Debounced(_sutando_quota_status)
+            return quota_status.Debounced(lambda: _sutando_quota_status(scoped))
         import connections
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
         if not worker:
             return None
-        return quota_status.Debounced(_sutando_worker_quota_status(worker), keyed=True)
+        return quota_status.Debounced(_sutando_worker_quota_status(worker, scoped), keyed=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
@@ -193,6 +185,32 @@ def _sutando_quota_status_reader():
 
 # A pool worker's lane carries its own seat's quota, the core's lanes the core's; off without quota-tracker.
 _SUTANDO_QUOTA_STATUS_READER = _sutando_quota_status_reader()
+
+
+def _sutando_runtime_profile():
+    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
+    import runtime_profile
+    return runtime_profile.read(WS)
+
+
+def _sutando_runtime_profile_reader():
+    """The core's reader on the core's lanes; a pool worker's lane reads its own worker's block."""
+    if not _OWN_DIRS:
+        return _sutando_runtime_profile
+    try:
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[remote-gateway-bridge] runtime profile off: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+    if not worker:
+        return None
+    import runtime_profile
+    return lambda: runtime_profile.read_worker(WS, worker, own_folder=_sutando_worker_has_own_folder)
+
+
+_SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
@@ -480,7 +498,7 @@ def _lane_dedupe_gate(task: dict):
     try:
         return lane_dedupe.duplicate_reason(WS / "state", task, GATEWAY_INSTANCE, log=_log,  # noqa: F821
                                             owner_lanes=owners, wait_s=wait_s, defer=mode["defer"],
-                                            group=group)
+                                            group=group, held=_task_held)  # noqa: F821
     except lane_dedupe.OwnerPending:
         return INTAKE_DEFER  # noqa: F821
 
@@ -567,6 +585,32 @@ def _ag2space_task_status(local_tid: str):
 
 TASK_STATUS = _ag2space_task_status
 TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.environ) else None  # noqa: F821
+
+
+def _sutando_owner_dm_command(words: str):
+    """The owner's "restart core" / "stop core": what claims the message, writes the app's intent and
+    gives the line to answer with (src/core_restart_intent.py), or None for any other words."""
+    import core_restart_intent as intent
+    if not intent.parse_restart_command(words):
+        return None
+
+    def act(message_id: str, eligible):
+        # A message already claimed is only finished: infinity can never pass the age limit.
+        age = float("inf") if intent.is_claimed(str(WS), "ag2space", message_id) else eligible()
+        done = None if age is None else intent.chat_request(str(WS), words, "ag2space", age, message_id)
+        return (done[1] or "") if done else None
+    return act
+
+
+def _sutando_owner_dm_command_answered(message_id: str) -> bool:
+    import core_restart_intent as intent
+    return intent.reply_recorded(str(WS), "ag2space", message_id)
+
+
+# The core's lanes and a pool worker's lane share the core's workspace; a seat is another agent's own.
+OWNER_DM_COMMAND = (_sutando_owner_dm_command
+                    if not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
+OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
 

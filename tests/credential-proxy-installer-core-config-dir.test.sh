@@ -52,7 +52,7 @@ check $? "install from a shell without CLAUDE_CONFIG_DIR renders a plist"
 check $? "that plist pins the CORE's config dir (got: $(plist_get))"
 [ "$(plist_get)" != "$DEFAULT_HOME" ]
 check $? "it does not pin Claude Code's user-level default (~/.claude)"
-echo "$out" | grep -q "config:    $CORE"
+grep -q <<<"$out" "config:    $CORE"
 check $? "the install output names the dir it pinned"
 
 # --- 2: install from a shell carrying an UNRELATED config dir -----------------

@@ -32,6 +32,8 @@ def load():
 
 
 m = load()
+import sutando_platform as P  # noqa: E402  (on sys.path via the server's own insert)
+PLATFORM_SRC = Path(P.__file__)
 
 
 class _Recorder:
@@ -94,12 +96,15 @@ _probe = getattr(m, "screen_capture_permitted", None)
 real = _probe() if _probe else "<no probe>"
 check("the real preflight returns True/False/None", real in (True, False, None), True)
 
+# 4b. One owner: the server's gate uses the shared preflight, not a copy of it.
+check("the server's preflight IS sutando_platform's",
+      getattr(m, "screen_capture_permitted", None) is P.screen_capture_permitted, True)
+
 # 5. The PROMPTING variant must never be INVOKED — it raises a user-visible dialog.
 #    Checked over identifiers, not raw text: the name also appears in a docstring.
 import ast
 
-src = MOD.read_text()
-tree = ast.parse(src)
+tree = ast.parse(PLATFORM_SRC.read_text())
 idents = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
 idents |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
 idents |= {c.value for c in ast.walk(tree)
@@ -108,6 +113,8 @@ check("CGRequestScreenCaptureAccess is never referenced as code",
       "CGRequestScreenCaptureAccess" in idents, False)
 check("CGPreflightScreenCaptureAccess IS referenced as code",
       "CGPreflightScreenCaptureAccess" in idents, True)
+
+src = MOD.read_text()
 
 # 6. Both capture routes are gated, before any side effect. A gate wired into
 #    only /capture leaves /capture-video reporting denial as success.
@@ -128,8 +135,8 @@ class _SkipSection(Exception):
 
 # 7. THE FAIL-SAFE BRANCHES. An untested `except` is indistinguishable from one
 #    that never runs; drive all three. Absent at the merge-base -> skip, not crash.
-_HAS_PROBE = hasattr(m, "_PREFLIGHT") and hasattr(m, "screen_capture_permitted")
-_saved = m._PREFLIGHT if _HAS_PROBE else None
+_HAS_PROBE = hasattr(P, "_SCREEN_PREFLIGHT") and hasattr(P, "screen_capture_permitted")
+_saved = P._SCREEN_PREFLIGHT if _HAS_PROBE else None
 try:
     if not _HAS_PROBE:
         for _n in ("an unresolvable symbol yields None",
@@ -138,30 +145,30 @@ try:
                    "...and is cached, so it is attempted only once"):
             check(_n, "<no probe>", None)
         raise _SkipSection
-    m._PREFLIGHT = None                       # resolved once, unavailable
-    check("an unresolvable symbol yields None", m.screen_capture_permitted(), None)
+    P._SCREEN_PREFLIGHT = None                       # resolved once, unavailable
+    check("an unresolvable symbol yields None", P.screen_capture_permitted(), None)
 
     def _boom():
         raise OSError("simulated CoreGraphics failure")
-    m._PREFLIGHT = _boom                      # resolves, then raises when called
+    P._SCREEN_PREFLIGHT = _boom                      # resolves, then raises when called
     check("a raising preflight yields None, not a crash",
-          m.screen_capture_permitted(), None)
+          P.screen_capture_permitted(), None)
 
     # The load path itself: force find_library to miss, so LoadLibrary raises.
     import ctypes.util
     _orig_find = ctypes.util.find_library
     ctypes.util.find_library = lambda _name: "no-such-framework-xyz"
     try:
-        m._PREFLIGHT = "unset"                # force a fresh resolution attempt
-        check("a failed library load yields None", m.screen_capture_permitted(), None)
-        check("...and is cached, so it is attempted only once", m._PREFLIGHT, None)
+        P._SCREEN_PREFLIGHT = "unset"                # force a fresh resolution attempt
+        check("a failed library load yields None", P.screen_capture_permitted(), None)
+        check("...and is cached, so it is attempted only once", P._SCREEN_PREFLIGHT, None)
     finally:
         ctypes.util.find_library = _orig_find
 except _SkipSection:
     pass
 finally:
     if _HAS_PROBE:
-        m._PREFLIGHT = _saved
+        P._SCREEN_PREFLIGHT = _saved
 
 # 8. THE LOAD SUCCESS PATH, deterministically. On Linux CI find_library returns
 #    None and the load raises, so inject a fake library to reach the branch.
@@ -180,18 +187,18 @@ if _HAS_PROBE:
             self.CGPreflightScreenCaptureAccess = _FakeFn()
 
     _of, _ol = ctypes.util.find_library, ctypes.cdll.LoadLibrary
-    _saved2 = m._PREFLIGHT
+    _saved2 = P._SCREEN_PREFLIGHT
     try:
         ctypes.util.find_library = lambda _n: "fake-coregraphics"
         ctypes.cdll.LoadLibrary = lambda _p: _FakeCG()
-        m._PREFLIGHT = "unset"
+        P._SCREEN_PREFLIGHT = "unset"
         check("the load SUCCESS path resolves and returns a bool",
-              m.screen_capture_permitted(), True)
+              P.screen_capture_permitted(), True)
         check("...and caches the resolved function rather than re-loading",
-              callable(m._PREFLIGHT), True)
+              callable(P._SCREEN_PREFLIGHT), True)
     finally:
         ctypes.util.find_library, ctypes.cdll.LoadLibrary = _of, _ol
-        m._PREFLIGHT = _saved2
+        P._SCREEN_PREFLIGHT = _saved2
 
 # 9. THE HANDLER CALL SITES. Binding the gate directly never runs the two guard
 #    lines, so a gate wired into neither handler would still pass everything above.

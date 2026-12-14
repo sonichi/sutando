@@ -636,8 +636,8 @@ class RoundAccountingTest(unittest.TestCase):
 
     def test_a_round_whose_ledger_did_not_commit_names_every_task(self):
         loop = self._run([self._task(1), self._task(2)], commit=False)
-        self.assertIn("acks withheld for 2 task(s): the in-flight set or ack ledger did not commit",
-                      loop.logs)
+        self.assertEqual(loop.logs.count(
+            "acks withheld for 1 task(s): the in-flight set or ack ledger did not commit"), 2)
         flagged = [m.split()[1] for m in loop.logs if "was not acked" in m]
         self.assertEqual(flagged, ["task-r1", "task-r2"])
 

@@ -72,7 +72,8 @@ class Desk:
             for card in self.cards:
                 if card.KIND == verdict.command.kind:
                     return self.drawn(card, result_file, lambda: card.tapped(verdict.command.verb, sent, result_file))
-        if verdict.verdict == agent_card.FORGED and agent_card.owner_may_act(sent) is None:
+        refused = (agent_card.FORGED, getattr(agent_card, "STALE", agent_card.FORGED))
+        if verdict.verdict in refused and agent_card.owner_may_act(sent) is None:
             # The owner tapped a card this agent no longer keeps (a newer one replaced it, it is past its
             # time, or an earlier install posted it): its kind says so and shows the current one.
             tapped = (agent_card.card_click(sent) or {}).get("card_id")
@@ -82,7 +83,7 @@ class Desk:
             for card in self.cards:
                 if tapped == card.CARD_ID:
                     return self.drawn(card, result_file, lambda: card.expired(sent, result_file))
-        if verdict.verdict in (agent_card.COMMAND, agent_card.FORGED):
+        if verdict.verdict == agent_card.COMMAND or verdict.verdict in refused:
             self.publish(result_file, self.quoted(verdict.say) + "\n")
             return "card-refused"
         ask, _, words = said.strip().partition(" ")

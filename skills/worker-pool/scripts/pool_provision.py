@@ -491,7 +491,9 @@ class Actions:
 
 def core_actions(workspace: Optional[Path] = None, lane: Optional[str] = None, *, vault=None,
                  request: Optional[Callable[..., Reply]] = None) -> Tuple["Actions", dict]:
-    """(Actions as the core's own agent, the core's connection row), for a caller that posts as the core."""
+    """(Actions as the core's own agent, the core's connection row), for a caller that posts as the core.
+    Refused in a pool worker's seat unless the pool's opt-in covers it (`connections.require_core_seat`)."""
+    connections.require_core_seat(workspace)
     row = core_lane(workspace, lane)
     gateway, token = connections.connection_credential(row, vault=vault)
     return Actions(gateway, bearer_of(token), request or http_json, []), row

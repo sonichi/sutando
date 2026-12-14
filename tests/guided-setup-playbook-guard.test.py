@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
@@ -22,6 +23,10 @@ isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
 SKILL = REPO / "skills" / "guided-setup" / "SKILL.md"
+sys.path.insert(0, str(REPO / "src"))
+tmp = Path(tempfile.mkdtemp(prefix="rgb-guided-setup-test-"))
+# Before the bridge import: its signing key and state go to this scratch workspace, not the checkout's.
+mock.patch("workspace_default.resolve_workspace", return_value=tmp).start()
 
 
 def _load(name, path):
@@ -36,7 +41,6 @@ ltp = _load("local_task_protocol", REPO / "src" / "local_task_protocol.py")
 rgb = _load("remote_gateway_bridge", REPO / "src" / "remote-gateway-bridge.py")
 at = _load("agent_triggers", REPO / "src" / "agent_triggers.py")
 
-tmp = Path(tempfile.mkdtemp(prefix="rgb-guided-setup-test-"))
 rgb.TASKS_DIR = tmp / "tasks"
 rgb.RESULTS_DIR = tmp / "results"
 rgb.ARCHIVE_RESULTS_DIR = tmp / "results" / "archive"
@@ -147,6 +151,10 @@ check("a well-formed step task carries run_id and step",
       json.loads(h.get("onboarding", "{}")) == {"run_id": "gs-3f9a1c0e2b7d", "step": "room_created"})
 
 print()
+import task_envelope  # noqa: E402
+check("the bridge signs with a key in the scratch workspace", task_envelope.key_path().is_relative_to(tmp),
+      str(task_envelope.key_path()))
+
 if failures:
     print(f"{len(failures)} FAILED: {failures}")
     sys.exit(1)

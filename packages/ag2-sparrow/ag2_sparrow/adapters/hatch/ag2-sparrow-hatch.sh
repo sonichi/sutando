@@ -37,6 +37,15 @@ HELD_NOTE='Items with held: true already wait for your owner'"'"'s go: never ans
 HEARTBEAT_NOTE='Heartbeat keepalive. Touch '"$ACTIVITY_FILE"'. Do nothing else: exit immediately, post nothing.'
 DRY_RUN="${HATCH_HOOK_DRY_RUN:-0}"
 
+missing=""
+for tool in flock timeout jq; do
+  command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+if [[ -n "$missing" ]]; then
+  log "ag2-sparrow-hatch missing tools" "{\"missing\":\"${missing# }\",\"hint\":\"install them on PATH (macOS ships none of flock, timeout); run: ag2-sparrow-hatch verify\"}"
+  silent "missing on PATH:$missing; no task is woken until they are installed" '{}'
+fi
+
 mkdir -p "$STATE_DIR"
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then

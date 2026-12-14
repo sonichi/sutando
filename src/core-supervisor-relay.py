@@ -113,9 +113,18 @@ def _is_login_class(signal: dict) -> bool:
                 and bool(_REFUSED_LOGIN.search(signal.get("prompt") or ""))))
 
 
+def _limit_wording():
+    """src/limit_wording.py, found from this file: loaded as a module, src/ need not be on sys.path."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import limit_wording
+    return limit_wording
+
+
 # A refused turn (monitor kind `turn-rejected`) carries the CLI's refusal line as its prompt;
 # the line, not the kind, says whether the remedy is the limit wait or a GUI /login.
-_REFUSED_LIMIT = re.compile(r"usage credits|/usage-credits|hit your (?:session|usage|weekly) limit", re.I)
+_REFUSED_LIMIT = re.compile(rf"usage credits|/usage-credits|{_limit_wording().HIT_LIMIT}", re.I)
 _REFUSED_LOGIN = re.compile(r"/login|not logged in|OAuth access token", re.I)
 
 

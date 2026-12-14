@@ -32,6 +32,12 @@ ledger = importlib.import_module("pending_questions_ledger")
 pq = importlib.import_module("pq")
 
 
+def _store_only(script):
+    """declared_script patched for the store field alone; other fields (the question gate) scan as shipped."""
+    real = skill_roots.declared_script
+    return lambda field, roots: script if field == "pending_questions_store" else real(field, roots)
+
+
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     m = importlib.util.module_from_spec(spec)
@@ -157,7 +163,7 @@ class TestShimAndAskOwnerEntries(rdb._Ws):
 
     def test_ask_owner_says_not_recorded_when_nothing_could_hold_the_question(self):
         cli = _load("ask_owner_cli_t", REPO / "scripts" / "ask-owner.py")
-        with mock.patch.object(skill_roots, "declared_script", return_value=Path(adapter.__file__)), \
+        with mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(Path(adapter.__file__))), \
                 mock.patch.object(pqo.Outbox, "save", side_effect=OSError("disk full")), _Capture() as c:
             self.assertEqual(cli.main(["q?", "--urgency", "durable", "--workspace", str(self.ws)]), 0)
         self.assertIn("ask-owner: NOT RECORDED (outbox: OSError: disk full", c.err)

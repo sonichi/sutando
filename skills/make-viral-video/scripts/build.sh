@@ -7,7 +7,7 @@
 #     --topic "DoW UAP file release" \
 #     --source "https://war.gov/UFO" \
 #     [--target-duration 45] \
-#     [--tts-provider GEMINI|OPENAI] \
+#     [--tts-provider LOCAL|GEMINI|OPENAI] \
 #     [--out-dir state/viral-{ts}]
 #
 # Output: state/viral-{ts}/video.mp4 (validated by ffprobe gate before declared)
@@ -19,7 +19,7 @@ SKILL_DIR="$REPO/skills/make-viral-video"
 TOPIC=""
 SOURCE_URL=""
 TARGET_DURATION=45
-TTS_PROVIDER="GEMINI"
+TTS_PROVIDER="LOCAL"
 OUT_DIR=""
 
 while [[ $# -gt 0 ]]; do
@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     -h|--help)
       cat <<EOF
-Usage: $0 --topic "X" --source "URL" [--target-duration 45] [--tts-provider GEMINI|OPENAI] [--out-dir state/viral-{ts}]
+Usage: $0 --topic "X" --source "URL" [--target-duration 45] [--tts-provider LOCAL|GEMINI|OPENAI] [--out-dir state/viral-{ts}]
 EOF
       exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;

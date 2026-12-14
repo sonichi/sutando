@@ -8,7 +8,11 @@ the credential proxy keeps in `state/quota-state.json`, and the CLI's own last
 API error, from the core's session transcript. From them it classifies a limit,
 records a hold in `state/core-limit-hold.json`, and mirrors the reason into
 `core-status.json`. The hold lasts until the reset time the provider or the CLI
-gave, else a bounded backoff.
+gave, else a bounded backoff; a usage limit with no reset to read is tried again every
+5 minutes, one incident and one DM for the whole pause. A usage limit is also identified
+in the record, for the app to show: `window` (`five_hour` or `seven_day`), `all_models`
+(whether every model is covered) and `reset_at`, beside the `account` digest; `reason`
+says the same in words.
 
 Evidence never re-arms a hold it already caused, so the try after a hold always
 happens: a cleared limit resumes on its own, and a limit that is still there
@@ -55,7 +59,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_wedge  # noqa: E402
@@ -73,8 +77,12 @@ RESET_GRACE_S = 60
 MAX_RESET_WAIT_S = 8 * 24 * 3600
 STRIKE_MEMORY_S = 2 * BACKOFF_CAP_S
 HELD_TASKS_MAX = 256
+# A pause with no reset to read keeps its card this long, renewed by the try it would lapse in.
+CARD_RENEW_S = 30 * 60
 CLOCK_SKEW_S = 30
-# A reset more than a day out is honored for 6 hours, then one launch re-reads the provider.
+# A banner states its reset to the hour ("resets 3pm", "resets in 3h"); two resets this close are one.
+SAME_RESET_S = 60 * 60
+# A rate limit's reset more than a day out is honored for 6 hours, then one launch re-reads the provider.
 LONG_RESET_S = 24 * 3600
 LONG_RESET_RECHECK_S = 6 * 3600
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
@@ -102,6 +110,12 @@ _USAGE_EXTRA = re.compile(r"\b\d+-hour limit (?:reached|exceeded|hit)\b|\bquota\
 _LIMIT_MENU = re.compile(r"\bwait for (?:the |your )?(?:session |usage |weekly )?limit to reset\b"
                          r"|\bswitch to usage credits\b", re.I)
 _NAMED_CAP = re.compile(r"\breached your ([A-Za-z][\w.-]{0,24}) limit\b", re.I)
+# The usage window a banner names; the CLI calls its 5-hour window the session.
+_WINDOW_WORD = re.compile(r"\b(5-hour|session|weekly) limit\b", re.I)
+_MODEL_WEEKLY = re.compile(r"\b(opus|sonnet|haiku|fable)\b[^.\n]{0,16}\bweekly limit\b", re.I)
+FIVE_HOUR, SEVEN_DAY = "five_hour", "seven_day"
+# The provider's account-wide windows; any other window is one model's own lane.
+_ACCOUNT_WINDOWS = {"5h": FIVE_HOUR, "7d": SEVEN_DAY}
 # The CLI's words for a 429 the account's quota did not cause: the server is throttling.
 _NOT_A_LIMIT = re.compile(r"\bnot your usage limit\b", re.I)
 # A 429 counts only as a status (API Error, HTTP, a status field), never as a number in a URL or id.
@@ -119,12 +133,16 @@ _RETRY_AFTER = re.compile(r"\bretry[- ]after\D{0,3}(\d+)\b", re.I)
 @dataclass(frozen=True)
 class Limit:
     """One observed refusal: `kind` usage-limit or rate-limit, `at` when it was seen,
-    `reset_at` when the provider or CLI said it lifts, `source` which record said so."""
+    `reset_at` when the provider or CLI said it lifts, `source` which record said so.
+    `window` is the usage window that ran out (`five_hour`, `seven_day`) and `all_models`
+    whether it covers every model; each None when the evidence does not say."""
     kind: str
     at: float
     reset_at: Optional[float]
     model: Optional[str]
     source: str
+    window: Optional[str] = None
+    all_models: Optional[bool] = None
 
 
 def _zone(name: Optional[str]):
@@ -175,44 +193,117 @@ def classify_text(text: str, at: float, model: Optional[str] = None,
     if not text or _NOT_A_LIMIT.search(text):
         return None
     named = _NAMED_CAP.search(text)
-    if named:
+    family = qa._model_family(named.group(1).lower()) if named else None
+    if family:
         # The banner names the capped model; an earlier turn may have run another one.
-        model = qa._model_family(named.group(1).lower()) or model
+        model = family
     if named or any(rx.search(text) for rx in _CLI_LIMIT) or _USAGE_EXTRA.search(text) or _LIMIT_MENU.search(text):
         kind = "usage-limit"
     elif _RATE.search(text):
         kind = "rate-limit"
     else:
         return None
-    return Limit(kind, at, parse_reset(text, at), model, source)
+    window, all_models = _text_scope(text, bool(family)) if kind == "usage-limit" else (None, None)
+    return Limit(kind, at, parse_reset(text, at), model, source, window, all_models)
 
 
-def _record_reset(headers: dict, now: float) -> Optional[float]:
-    """The latest reset among the windows the provider reports rejected, if any is ahead."""
-    resets = []
-    for window, (_u, status) in qa.limit_windows(headers).items():
-        if status == "rejected":
-            resets.append(headers.get(f"anthropic-ratelimit-unified-{window}-reset"))
-    if headers.get("anthropic-ratelimit-unified-status") == "rejected":
-        resets.append(headers.get("anthropic-ratelimit-unified-reset"))
-    ahead = []
-    for value in resets:
-        try:
-            when = float(value)
-        except (TypeError, ValueError):
+def _text_scope(text: str, named: bool) -> tuple:
+    """(window, all_models) as a usage-limit banner words them. A banner that names a model
+    ("Opus weekly limit reached", "reached your Fable limit") is that model's own cap."""
+    word = _WINDOW_WORD.search(text)
+    window = None if not word else SEVEN_DAY if word.group(1).lower() == "weekly" else FIVE_HOUR
+    if named or _MODEL_WEEKLY.search(text):
+        return window, False
+    return window, (True if window else None)
+
+
+def _ahead(value, now: float) -> Optional[float]:
+    try:
+        when = float(value)
+    except (TypeError, ValueError):
+        return None
+    return when if when > now else None
+
+
+def _record_limit(headers: dict, now: float) -> tuple:
+    """(reset, window, all_models) of a rejected record. While an account-wide window has run out,
+    no model helps: it names the limit, with its own reset. Else the window that lifts last does,
+    with the latest reset still ahead.
+    A window ran out when the provider says so (its own `-status`); in a record that carries no
+    window status (the status line's, src/quota_record.py), when it is fully used."""
+    prefix = "anthropic-ratelimit-unified-"
+    windows = qa.limit_windows(headers)
+    stated = any(status is not None for _used, status in windows.values())
+    spent = {}
+    for name, (used, status) in windows.items():
+        if not (status == "rejected" if stated else used is not None and used >= 1.0):
             continue
-        if when > now:
-            ahead.append(when)
-    return max(ahead) if ahead else None
+        when = _ahead(headers.get(f"{prefix}{name}-reset"), float("-inf"))
+        if when is not None and when <= now:
+            continue  # the window has renewed since that reading, so it says nothing now
+        spent[name] = when
+    ahead = [when for when in spent.values() if when is not None]
+    if headers.get(f"{prefix}status") == "rejected":
+        ahead.append(_ahead(headers.get(f"{prefix}reset"), now))
+    ahead = [when for when in ahead if when is not None]
+    reset = max(ahead) if ahead else None
+    if not spent:
+        return reset, None, None
+    wide = [name for name in spent if name in _ACCOUNT_WINDOWS]
+    if wide:
+        # A model's own window lifting later is the next hold's: the try at this reset finds it.
+        last = max(wide, key=lambda name: spent[name] or 0)
+        own = spent[last] if spent[last] is not None else (reset if len(wide) == len(spent) else None)
+        return own, _ACCOUNT_WINDOWS[last], True
+    last = max(spent, key=lambda name: spent[name] or 0)
+    return reset, (SEVEN_DAY if last.startswith("7d") else None), False
+
+
+def _account_record(payload, account: Optional[str]) -> Optional[dict]:
+    """The quota record when it speaks for `account` (a digest), else None; with no account known,
+    an unlabeled record."""
+    if account and isinstance(payload, dict) and payload.get("source") == qa.STATUSLINE_SOURCE:
+        return payload if qa.from_statusline(payload, account) else None
+    return qa.record_for_account(payload, account)
+
+
+def _numbers(record) -> dict:
+    """Each window's utilization and reset in a record: they move only when the provider answers."""
+    headers = record.get("headers") if isinstance(record, dict) else None
+    if not isinstance(headers, dict):
+        return {}
+    return {k: v for k, v in headers.items() if k.endswith(("-utilization", "-reset"))}
+
+
+def _served_after(payload, hold: dict, account: Optional[str]) -> bool:
+    """Whether the account's record shows the provider serving since the hold's release: numbers moved
+    from the ones it held then, read after the release and after every 429 since, not refused, with every
+    window under its limit. A newer reading time alone is no proof: the transcript or the clock sets it."""
+    record = _account_record(payload, account)
+    before, since = hold.get("released_numbers"), hold["released_at"]
+    if not record or not before or _numbers(record) == before:
+        return False
+    checked = qa._parse_when(record.get("last_checked"))
+    refusals = [qa._parse_when(r.get("ts")) for r in qa.record_rejections(record) if r.get("status") == 429]
+    last = max([since] + [at for at in refusals if at is not None and at >= since])
+    headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
+    windows = qa.limit_windows(headers).values()
+    return checked is not None and checked > last + SERVED_SLACK_S and qa.classify_limit_state(record) != "rejected" \
+        and bool(windows) and all(used is not None and used < 1 for used, _status in windows)
+
+
+def _awaiting_resume(hold: Optional[dict], now: float) -> bool:
+    """Whether a release let the core out so recently that its next refusal could be the same pause's
+    next try, unless the provider serves it first (then `resumed_at` is set)."""
+    released = (hold or {}).get("released_at")
+    return bool(hold and hold.get("status") == "released" and not hold.get("resumed_at")
+                and isinstance(released, (int, float)) and 0 <= now - released < BACKOFF_BASE_S)
 
 
 def record_evidence(payload, now: float, account: Optional[str] = None) -> Optional[Limit]:
     """A recent 429 in the proxy's record, unless the provider served since then.
     With the seat's `account` digest known, only a record labeled with it is evidence."""
-    if account and isinstance(payload, dict) and payload.get("source") == qa.STATUSLINE_SOURCE:
-        payload = payload if qa.from_statusline(payload, account) else None
-    else:
-        payload = qa.record_for_account(payload, account)
+    payload = _account_record(payload, account)
     if payload is None:
         return None
     newest = None
@@ -238,10 +329,12 @@ def record_evidence(payload, now: float, account: Optional[str] = None) -> Optio
             found and (found.kind == "usage-limit" or (found.reset_at or 0) > now)):
         return None  # a throttle on an account with quota; the CLI retries it itself
     kind = "usage-limit" if state == "rejected" else (found.kind if found else "rate-limit")
-    reset = _record_reset(headers, now) if state == "rejected" else None
+    reset, window, all_models = _record_limit(headers, now) if state == "rejected" else (None, None, None)
     if reset is None and found is not None and found.reset_at and found.reset_at > now:
         reset = found.reset_at
-    return Limit(kind, at, reset, model, "provider-record")
+    if window is None and all_models is None and found is not None and kind == "usage-limit":
+        window, all_models = found.window, found.all_models
+    return Limit(kind, at, reset, model, "provider-record", window, all_models)
 
 
 def _own_headers_allowed(rej: dict) -> bool:
@@ -335,7 +428,13 @@ def read_hold(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
         data = json.loads(status_read_path(_hold_file(seat), Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    # A hold an earlier version wrote can keep a reset the gate could not wait for when it was set.
+    if data.get("reset_at") is not None and isinstance(data.get("set_at"), (int, float)) \
+            and not _waitable(data["reset_at"], data["set_at"]):
+        data["reset_at"] = None
+    return data
 
 
 def active_hold(workspace: Path, now: Optional[float] = None, seat: Optional[str] = None) -> Optional[dict]:
@@ -347,6 +446,10 @@ def active_hold(workspace: Path, now: Optional[float] = None, seat: Optional[str
     return None
 
 
+# A window as the reason line words it; the app reads the line, so the words are fixed.
+_WINDOW_NAMES = {FIVE_HOUR: "5-hour", SEVEN_DAY: "weekly"}
+
+
 def _when(epoch: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(epoch))
 
@@ -354,7 +457,9 @@ def _when(epoch: float) -> str:
 def status_line(hold: dict) -> str:
     """The reason in the words a user reads instead of "Connecting"."""
     what = "usage limit" if hold.get("kind") == "usage-limit" else "rate limit"
-    model = hold.get("model") or "its model"
+    if hold.get("kind") == "usage-limit" and hold.get("window") in _WINDOW_NAMES:
+        what = f"{_WINDOW_NAMES[hold['window']]} {what}"
+    model = "all models" if hold.get("all_models") is True else hold.get("model") or "its model"
     if isinstance(hold.get("reset_at"), (int, float)):
         tail = f"resets {_when(hold['reset_at'])}"
     else:
@@ -364,6 +469,32 @@ def status_line(hold: dict) -> str:
 
 def _write_hold(workspace: Path, hold: dict, seat: Optional[str] = None) -> None:
     write_status(_hold_file(seat), hold, workspace=Path(workspace))
+
+
+def _hold_guard(workspace: Path, seat: Optional[str] = None):
+    """The write guard every read-then-write of a hold record takes."""
+    return _state_lock(workspace, _hold_file(seat))
+
+
+def _amend_hold(workspace: Path, seat: Optional[str], change: Callable[[dict], dict]) -> Optional[dict]:
+    """`change` applied to the record as it stands now, under the guard: never to an earlier read of it,
+    which would write back a status another writer has changed since."""
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if hold is None:
+            return None
+        hold = change(hold)
+        _write_hold(workspace, hold, seat)
+        return hold
+
+
+# What tells one pause from another: a decision written since (newer evidence, another account) differs.
+PAUSE_KEYS = ("started_at", "set_at", "evidence_at", "model", "account")
+
+
+def same_pause(a: Optional[dict], b: Optional[dict]) -> bool:
+    """Whether two reads of a hold record are the same pause."""
+    return bool(a and b) and all(a.get(k) == b.get(k) for k in PAUSE_KEYS)
 
 
 def _active_holds(workspace: Path, now: float) -> list:
@@ -460,7 +591,24 @@ def launch_identity(workspace: Path, config_dir: Optional[str] = None) -> tuple:
 
 
 def launch_model(workspace: Path, config_dir: Optional[str]) -> Optional[str]:
-    return qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+    """The model a launch in `config_dir` passes: in the core's folder the core's own pick (core_model_pick,
+    its --model), else what the folder resolves; a worker's own folder is its own."""
+    import core_model_pick
+    pick = core_model_pick.get(workspace) if _is_core_folder(config_dir) else ""
+    return pick or qa.seat_model(qa.SeatEnv(True, None, config_dir), Path(workspace))
+
+
+def _core_folder() -> Optional[str]:
+    try:
+        from sutando_config import resolve_claude_sutando_config_dir
+        return str(resolve_claude_sutando_config_dir())
+    except Exception:  # noqa: BLE001 - unresolved: only the launcher's own export says
+        return os.environ.get("CLAUDE_CONFIG_DIR") or None
+
+
+def _is_core_folder(config_dir: Optional[str]) -> bool:
+    core = _core_folder()
+    return config_dir is None or (core is not None and os.path.realpath(config_dir) == os.path.realpath(core))
 
 
 # The account the running core was launched with, recorded when the gate lets it launch: a limit its
@@ -470,16 +618,18 @@ LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
                           seat: Optional[str] = None, config_dir: Optional[str] = None,
-                          run: Optional[str] = None) -> None:
+                          run: Optional[str] = None, model: Optional[str] = None) -> None:
     """Keep the account the core (or worker `seat`) is being launched with. Never raises.
     Rewritten at every launch, so an account that cannot be read never leaves the last run's in
     place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
-    the worker run (incarnation id) it was written for (`run`)."""
+    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
         if run:
             record["run"] = str(run)
+        if isinstance(model, str) and model.strip():
+            record["model"] = model.strip()
     try:
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
@@ -513,6 +663,49 @@ def seat_launch(workspace: Path, seat: str, run: str) -> tuple:
     if not run or record.get("run") != run:
         return None, None
     return _record_account(record), _record_folder(record, seat)
+
+
+def seat_launch_run(workspace: Path, seat: str, run: str) -> tuple:
+    """(account, folder, model) worker `seat`'s launch record names, from one read, only when it was
+    written for worker run `run`; (None, None, None) otherwise. `model` is None when unrecorded."""
+    record = _launch_record(workspace, seat)
+    if not run or record.get("run") != run:
+        return None, None, None
+    model = record.get("model")
+    model = model if isinstance(model, str) and 0 < len(model) <= 64 else None
+    return _record_account(record), _record_folder(record, seat), model
+
+
+def seat_launch_at(workspace: Path, seat: str, run: str) -> Optional[float]:
+    """When worker `seat`'s run `run` was launched, as its launch record says; None for another run's or none."""
+    record = _launch_record(workspace, seat)
+    at = record.get("at")
+    if not run or record.get("run") != run or not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    return float(at)
+
+
+def worker_model_in_use(workspace: Path, worker: str) -> tuple:
+    """(model, source, ts) pool worker `worker` runs now: its last accepted switch (the model-switch
+    record under state/workers/<id>/) when newer than its current run's launch, else the model that run
+    was launched on; (None, None, None) when neither says."""
+    import calendar
+    import quota_status
+    run = quota_status.worker_run(Path(workspace), worker) or {}
+    seat, rid = str(run.get("seat") or ""), str(run.get("id") or "")
+    if not seat or not rid:
+        return None, None, None
+    launched = seat_launch_at(workspace, seat, rid)
+    try:
+        rec = json.loads((Path(workspace) / "state" / "workers" / worker / "model-switch.json").read_text(encoding="utf-8"))
+        at = float(calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ")))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        rec, at = {}, None
+    if rec.get("accepted") and isinstance(rec.get("model"), str) and at is not None \
+            and launched is not None and at >= launched:
+        return rec["model"], "model-switch.json", rec.get("ts")
+    model = seat_launch_run(workspace, seat, rid)[2]
+    return model, ("launch" if model else None), None
 
 
 def binding_hold(workspace: Path, now: Optional[float] = None,
@@ -554,13 +747,22 @@ def _task_predates(path: Path, started: object) -> bool:
 
 
 def _when_line(hold: dict) -> str:
-    return (f"It resets {_when(hold['reset_at'])}" if isinstance(hold.get("reset_at"), (int, float))
-            else f"It tries again {_when(hold['until'])}")
+    if isinstance(hold.get("reset_at"), (int, float)):
+        return f"It resets {_when(hold['reset_at'])}"
+    line = f"It tries again {_when(hold['until'])}"
+    if hold.get("kind") == "usage-limit":
+        line += f", then every {BACKOFF_BASE_S // 60} minutes until the limit lifts"
+    return line
 
 
-def _seat_model_locked() -> str:
-    from hitl.recovery import SEAT_MODEL_LOCKED
-    return SEAT_MODEL_LOCKED
+def _seat_model_switch() -> str:
+    from hitl.recovery import SEAT_MODEL_SWITCH
+    return SEAT_MODEL_SWITCH
+
+
+def _every_model(hold: dict) -> bool:
+    """Whether the held limit covers every model, so another model would be refused as well."""
+    return hold.get("kind") == "usage-limit" and hold.get("all_models") is True
 
 
 def _notice_body(hold: dict, card: bool = False) -> str:
@@ -570,14 +772,18 @@ def _notice_body(hold: dict, card: bool = False) -> str:
         return "[dm-only]\n" + neutralize_markers(
             f"Your worker {who} is paused: {hold['reason'].split(': ', 1)[-1]} (pause {_incident_ref(hold)}).\n\n"
             f"{_when_line(hold)}, and it continues by itself after that.\n\n"
-            f'To restart it now, reply to this message with "retry now". {_seat_model_locked()}\n')
+            f'To restart it now, reply to this message with "retry now". {_seat_model_switch()}\n')
+    lead = (f"Your Sutando core is paused: {hold['reason'].split(': ', 1)[-1]} (pause {_incident_ref(hold)}).\n\n"
+            f"{_when_line(hold)}, and the core starts again by itself after that. Messages you send meanwhile "
+            "wait and are answered then.\n\n")
+    if _every_model(hold):
+        return "[dm-only]\n" + neutralize_markers(
+            lead + 'To keep working now, switch to another Claude account: send "switch account" here, or sign '
+            'in with another account under Agent Settings, Runtime. Send "retry now" to try again at once.\n')
     where = ('pick a model on the "Your agent\'s model" card I left you, or under Agent Settings, Runtime, Model'
              if card else "pick a model in the core-model card under Agent Settings, Runtime, Model")
     return "[dm-only]\n" + neutralize_markers(
-        f"Your Sutando core is paused: {hold['reason'].split(': ', 1)[-1]} (pause {_incident_ref(hold)}).\n\n"
-        f"{_when_line(hold)}, and the core starts again by itself after that. Messages you send meanwhile "
-        "wait and are answered then.\n\n"
-        'To keep working now, reply to this or just send "switch to sonnet" (or another model: '
+        lead + 'To keep working now, reply to this or just send "switch to sonnet" (or another model: '
         f"haiku, opus, fable), or {where}. "
         'Send "retry now" to try the current model again at once.\n')
 
@@ -587,14 +793,65 @@ def _present_card(hold: dict, card_entry: str, now: float) -> bool:
     Detached: the card's DM mirror may take its own deadline, and the launch must not wait on it."""
     import subprocess
     body = f"Paused: {hold['reason'].split(': ', 1)[-1]}. Pick another model to keep working now."
-    # The card lasts as long as the hold: notice_queued stops a second present for this pause.
-    ttl = int(max(600, float(hold.get("until") or now) - now))
+    # The card lasts as long as the hold; a pause of 5-minute tries outlasts any one, so decide renews it.
+    ttl = CARD_RENEW_S if _renewed_card(hold) else int(max(600, float(hold.get("until") or now) - now))
     try:
         subprocess.Popen([sys.executable, card_entry, "present", "core-model", "--set", f"body={body}",
                           "--ttl", str(ttl)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
+    hold["card_until"] = now + ttl
+    return True
+
+
+def _renewed_card(hold: dict) -> bool:
+    """Whether the hold is a pause of 5-minute tries, whose card is renewed rather than timed to it."""
+    return hold.get("kind") == "usage-limit" and hold.get("reset_at") is None
+
+
+def _dismiss_card(card_entry: str) -> bool:
+    """Take down the core-model card `_present_card` shows (the one with no room), detached and
+    fail-open, through the presenter's own list and dismiss. True when it was started."""
+    import subprocess
+    script = ("import subprocess, sys\n"
+              "out = subprocess.run([sys.executable, sys.argv[1], 'list'], capture_output=True, text=True).stdout\n"
+              "for f in (line.split() for line in out.splitlines()):\n"
+              "    if f[1:3] == ['core-model', '-']:\n"
+              "        subprocess.run([sys.executable, sys.argv[1], 'dismiss', f[0]])\n")
+    try:
+        subprocess.Popen([sys.executable, "-c", script, card_entry], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+def _retire_card(hold: dict, card_entry: Optional[str]) -> bool:
+    """Take down a model card still up for a limit on every model, whose controls cannot get round it.
+    True when the hold changed."""
+    if not hold.get("card_presented") or not (card_entry and Path(card_entry).is_file()) \
+            or not _dismiss_card(card_entry):
+        return False
+    hold["card_presented"] = False
+    hold.pop("card_until", None)
+    return True
+
+
+def _renew_card(hold: dict, card_entry: Optional[str], now: float) -> bool:
+    """Present the pause's card again when it would lapse before this hold ends, or first when none
+    is up yet; on a limit on every model, take one still up down. True when the hold changed. Any caller
+    with a presenter does it: the one that recorded the refusal may have had none."""
+    if _every_model(hold):
+        return _retire_card(hold, card_entry)
+    if not _renewed_card(hold) or hold.get("notice_surface"):
+        return False
+    shown = hold.get("card_until")
+    if isinstance(shown, (int, float)) and shown >= hold["until"]:
+        return False
+    if not (card_entry and Path(card_entry).is_file()) or not _present_card(hold, card_entry, now):
+        return False
+    hold["card_presented"] = True
     return True
 
 
@@ -614,7 +871,8 @@ def _ensure_notice(workspace: Path, hold: dict, card_entry: Optional[str] = None
         hold["notice_queued"], hold["notice_surface"] = True, "card"
         return True
     from local_record import write_text_whole
-    card = bool(card_entry) and Path(card_entry).is_file()
+    # The model card's controls cannot get round a limit on every model; the DM offers the account.
+    card = bool(card_entry) and Path(card_entry).is_file() and not _every_model(hold)
     body = _notice_body(hold, card)
     try:
         write_text_whole(Path(workspace) / "results" / hold["notice"], body)
@@ -629,10 +887,91 @@ def _ensure_notice(workspace: Path, hold: dict, card_entry: Optional[str] = None
 
 def _hold_until(limit: Limit, strikes: int, now: float) -> float:
     if limit.reset_at and now < limit.reset_at <= now + MAX_RESET_WAIT_S:
-        if limit.reset_at - now > LONG_RESET_S:
+        # A usage limit lifts at its reset and no sooner: a launch before it is refused again.
+        if limit.kind != "usage-limit" and limit.reset_at - now > LONG_RESET_S:
             return now + LONG_RESET_RECHECK_S
         return limit.reset_at + RESET_GRACE_S
+    if limit.kind == "usage-limit":
+        # No reset to read: a flat retry brings the core back within 5 minutes of the lift.
+        return now + BACKOFF_BASE_S
     return now + min(BACKOFF_BASE_S * 2 ** (strikes - 1), BACKOFF_CAP_S)
+
+
+def _readable(when, now) -> bool:
+    """Whether `when` reads as a time: a number at most MAX_RESET_WAIT_S past `now`, or already past."""
+    return isinstance(when, (int, float)) and not isinstance(when, bool) and when <= now + MAX_RESET_WAIT_S
+
+
+def _waitable(when, now) -> bool:
+    """Whether the gate can wait for a reset at `when`: a time ahead of `now`, at most MAX_RESET_WAIT_S out."""
+    return _readable(when, now) and now < when
+
+
+def _without_reset(limit: Limit, keep) -> Limit:
+    """`limit`, with its reset dropped unless `keep` accepts it."""
+    from dataclasses import replace
+    return limit if limit.reset_at is None or keep(limit.reset_at) else replace(limit, reset_at=None)
+
+
+def _known_reset(limit: Limit, now: float) -> Limit:
+    """`limit` with its reset only when the gate can wait for it. Any other (past, negative, NaN,
+    infinite, epoch milliseconds, not a number) is an unknown reset, so the hold's timing, its
+    incident and its words all read it as none."""
+    return _without_reset(limit, lambda when: _waitable(when, now))
+
+
+def _same_help(hold: dict, limit: Limit) -> bool:
+    """Whether the hold's DM still says what helps with `limit`: another model, or another account.
+    A usage limit that names no scope says nothing new, so it is the pause's own."""
+    if limit.kind == "usage-limit" and limit.all_models is None:
+        return True
+    return _every_model(hold) == (limit.kind == "usage-limit" and limit.all_models is True)
+
+
+def _same_window(hold: dict, limit: Limit) -> bool:
+    """Whether `limit` is the hold's usage window, as far as both name one: another window is another limit."""
+    return not (hold.get("window") and limit.window and hold.get("window") != limit.window)
+
+
+def _next_try(hold: Optional[dict], limit: Limit, recent: bool, launch_account: Optional[str]) -> bool:
+    """Whether `limit` refused the run a timed release let out, with no reset on either: the next
+    try of the same pause, not a new one. A model or account switch, a limit of another window or
+    that needs other help (another account, not another model, or the reverse), or a run the
+    provider served since the release, starts a new pause and DM."""
+    return bool(hold and recent and hold.get("status") == "released" and hold.get("notice")
+                and hold.get("released_by") == "timer" and not hold.get("resumed_at")
+                and hold.get("kind") == limit.kind == "usage-limit"
+                and _same_help(hold, limit) and _same_window(hold, limit)
+                and hold.get("reset_at") is None and limit.reset_at is None
+                and _same_family(hold.get("model"), limit.model)
+                and _same_account(hold.get("account"), launch_account))
+
+
+def _filled(limit: Limit, found: list, now: Optional[float] = None) -> Limit:
+    """`limit` with the reset, window and scope it does not say taken from the other records of
+    the same kind of refusal, newest first: the CLI's banner and the provider's record are one limit.
+    A reset already past, another window's, or another model's own limit's is not this limit's, and
+    a record that lifts at another time is another limit, so its scope is not this one's either."""
+    from dataclasses import replace
+    floor = limit.at if now is None else max(now, limit.at)
+    for other in sorted(found, key=lambda lim: lim.at, reverse=True):
+        if other is limit or other.kind != limit.kind:
+            continue
+        if other.all_models is not True and not _same_family(other.model, limit.model):
+            continue
+        if other.reset_at is not None and other.reset_at <= floor:
+            continue  # that limit has lifted, so it lends neither reset nor scope
+        if (limit.reset_at is not None and other.reset_at is not None
+                and abs(limit.reset_at - other.reset_at) > SAME_RESET_S):
+            continue
+        same_window = not (limit.window and other.window and limit.window != other.window)
+        # A model's own reset says nothing of when a limit on every model lifts.
+        covers = limit.all_models is not True or other.all_models is True
+        if limit.reset_at is None and other.reset_at is not None and same_window and covers:
+            limit = replace(limit, reset_at=other.reset_at)
+        if limit.window is None and limit.all_models is None:
+            limit = replace(limit, window=other.window, all_models=other.all_models)
+    return limit
 
 
 @dataclass(frozen=True)
@@ -642,14 +981,19 @@ class Decision:
     line: str
 
 
-def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
-           projects_dir: Optional[Path] = None, launch_model: Optional[str] = None,
-           launch_account: Optional[str] = None, card_entry: Optional[str] = None,
-           evidence: tuple = (), seat: Optional[str] = None, seat_label: Optional[str] = None,
-           card_surface: bool = False, account_card: bool = False) -> Decision:
+def decide(workspace: Path, now: Optional[float] = None, *, seat: Optional[str] = None, **kw) -> Decision:
     """Launch, or hold and say why. The one writer of the hold record.
     `evidence` adds limits the caller observed itself, such as a live core's limit screen. A worker
     `seat` has its own record, and only that evidence: the provider record and status are the core's."""
+    with _hold_guard(workspace, seat):
+        return _decide(workspace, now, seat=seat, **kw)
+
+
+def _decide(workspace: Path, now: Optional[float] = None, *, quota=None,
+            projects_dir: Optional[Path] = None, launch_model: Optional[str] = None,
+            launch_account: Optional[str] = None, card_entry: Optional[str] = None,
+            evidence: tuple = (), seat: Optional[str] = None, seat_label: Optional[str] = None,
+            card_surface: bool = False, account_card: bool = False) -> Decision:
     now = time.time() if now is None else now
     workspace = Path(workspace)
     hold = read_hold(workspace, seat)
@@ -659,7 +1003,8 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             hold = admitted
             _write_hold(workspace, hold, seat)
     if active_hold(workspace, now, seat) and _binds(hold, launch_model, launch_account):
-        if _ensure_notice(workspace, hold, card_entry, now, card_surface, account_card):
+        queued = _ensure_notice(workspace, hold, card_entry, now, card_surface, account_card)
+        if _renew_card(hold, card_entry, now) or queued:
             _write_hold(workspace, hold, seat)
         return Decision(False, hold, status_line(hold))
     # Who ran last: the record's account, else the launcher a released legacy hold remembered.
@@ -673,8 +1018,11 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     mine = quota if launch_account else qa.trusted_record(quota)
     own = () if seat else (record_evidence(mine, now, launch_account),
                            transcript_evidence(projects_dir, now))
-    found = [lim for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
-    limit = max(found, key=lambda lim: lim.at) if found else None
+    # A reset that is no time at all (epoch ms, infinite, NaN) must not hide another record's real one.
+    found = [_without_reset(lim, lambda when: _readable(when, now))
+             for lim in (*own, *evidence) if _relevant(lim, launch_model, since)]
+    # A reset the gate cannot wait for is no reset, before the hold's timing, incident and words read it.
+    limit = _known_reset(_filled(max(found, key=lambda lim: lim.at), found, now), now) if found else None
     seen = hold.get("evidence_at") if hold else None
     if limit is not None and (not isinstance(seen, (int, float)) or limit.at > seen):
         last_end = hold.get("until") if hold else None
@@ -684,22 +1032,37 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             # After a release, only a limit that ends the very next run counts as the same trouble.
             recent = limit.at - released < BACKOFF_BASE_S
         strikes = int(hold.get("strikes") or 0) + 1 if hold and recent else 1
+        # An incident runs until the core is let out, needs other help or meets another window; a hold after a
+        # release is a new one, except the next try of a usage limit with no reset to read: one DM per pause.
+        next_try = _next_try(hold, limit, recent, launch_account)
+        goes_on = bool(hold and hold.get("status") == "held" and _same_help(hold, limit) and _same_window(hold, limit))
+        same_pause = bool(hold and hold.get("notice") and (goes_on or next_try))
         new = {
             "status": "held", "kind": limit.kind, "model": limit.model, "source": limit.source,
             "reset_at": limit.reset_at, "evidence_at": limit.at, "set_at": now,
             "until": _hold_until(limit, strikes, now), "strikes": strikes,
             "account": launch_account, "account_at": since,
         }
+        if limit.kind == "usage-limit":
+            # A refusal that names no window or scope is the pause's own, so what the pause named stays.
+            pinned = hold if same_pause else {}
+            new.update(window=limit.window or pinned.get("window"),
+                       all_models=pinned.get("all_models") if limit.all_models is None else limit.all_models)
         if not launch_account:
             new["account_unread"] = True
         if seat:
             new.update(seat=seat, seat_label=seat_label or seat)
         new["reason"] = status_line(new)
-        # An incident runs until the core is let out; a hold after a release is a new one.
-        if hold and hold.get("status") == "held" and hold.get("notice"):
+        if same_pause:
             for key in ("started_at", "notice", "notice_queued", "notice_line", "present_at_hold", "held_tasks"):
                 new[key] = hold.get(key)
+            # The pause's card and the surface its DM went on go on with it, so a renewal knows both.
+            new.update({key: hold[key] for key in ("card_presented", "card_until", "notice_surface") if key in hold})
             new["started_at"] = new["started_at"] or hold.get("set_at") or now
+            if next_try:
+                live = _live_tasks(workspace)
+                new["held_tasks"] = [t for t in new.get("held_tasks") or [] if t in live]
+            _renew_card(new, card_entry, now)
         else:
             from proactive_routing import proactive_filename
             live = _live_tasks(workspace)
@@ -710,6 +1073,10 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
             new["notice_queued"] = False
             new["held_tasks"] = carried
             new["present_at_hold"] = [t for t in live if t not in carried][-HELD_TASKS_MAX:]
+            if _every_model(new) and hold and hold.get("card_presented"):
+                # The last pause's model card is still up; the first caller with a presenter takes it down.
+                new.update(card_presented=True, card_until=hold.get("card_until"))
+                _renew_card(new, card_entry, now)
         _ensure_notice(workspace, new, card_entry, now, card_surface, account_card)
         _write_hold(workspace, new, seat)
         if not seat:
@@ -717,7 +1084,10 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
         return Decision(False, new, new["reason"])
     was_held = bool(hold and hold.get("status") == "held")
     if was_held:
-        hold = dict(hold, status="released", released_at=now)
+        # Past the gate above, a hold that still binds this launch is one whose time ran out.
+        by = "timer" if _binds(hold, launch_model, launch_account) else "switch"
+        hold = dict(hold, status="released", released_at=now, released_by=by,
+                    released_numbers=_numbers(_account_record(mine, launch_account)))
         if launch_account and not hold.get("account"):
             # Not the old limit's owner, only who launched: the next switch is seen against it.
             hold["launch_account"] = launch_account
@@ -728,7 +1098,11 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
     first_sight = bool(launch_account and not was_held and not (hold or {}).get("account"))
     if first_sight:
         hold = dict(hold or {"status": "none"}, account=launch_account)
-    if was_held or switched or first_sight:
+    resumed = (not was_held and _awaiting_resume(hold, now)
+               and _served_after(mine, hold, launch_account))
+    if resumed:
+        hold = dict(hold, resumed_at=now)
+    if was_held or switched or first_sight or resumed:
         _write_hold(workspace, hold, seat)
     if was_held and not seat:
         _mirror_core_status(workspace, "starting", "resuming after a provider limit", now)
@@ -736,19 +1110,34 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
 
 
 def clear(workspace: Path, now: Optional[float] = None, by: Optional[str] = None,
-          mirror: bool = True, seat: Optional[str] = None) -> Optional[dict]:
+          mirror: bool = True, seat: Optional[str] = None, expect: Optional[dict] = None,
+          identity: Optional[tuple] = None) -> Optional[dict]:
     """Lift the hold. Its evidence stays recorded, so only a new refusal re-arms it.
-    `mirror` False leaves core-status alone, for a core that is running and writes its own."""
-    hold = read_hold(workspace, seat)
-    if not hold or hold.get("status") != "held":
-        return hold
-    hold = dict(_admit_arrivals(workspace, hold), status="cleared", released_at=time.time() if now is None else now)
-    if by:
-        hold["cleared_by"] = by
-    _write_hold(workspace, hold, seat)
+    `mirror` False leaves core-status alone, for a core that is running and writes its own.
+    With `expect` (the hold as the caller read it) only that pause is lifted while still held, and with
+    `identity` (model, account) only while it is in force and binds that launch; else None, nothing written."""
+    at = time.time() if now is None else now
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if expect is not None and not _still_paused(hold, expect, at, identity):
+            return None
+        if not hold or hold.get("status") != "held":
+            return hold
+        hold = dict(_admit_arrivals(workspace, hold), status="cleared", released_at=at)
+        if by:
+            hold["cleared_by"] = by
+        _write_hold(workspace, hold, seat)
     if mirror and not seat:
         _mirror_core_status(workspace, "starting", "resuming after a provider limit", hold["released_at"])
     return hold
+
+
+def _still_paused(hold: Optional[dict], expect: dict, at: float, identity: Optional[tuple]) -> bool:
+    if not (hold and hold.get("status") == "held" and same_pause(hold, expect)):
+        return False
+    if identity is None:
+        return True
+    return isinstance(hold.get("until"), (int, float)) and at < hold["until"] and _binds(hold, *identity)
 
 
 def reinstate(workspace: Path, now: Optional[float] = None, by: Optional[str] = None,
@@ -756,13 +1145,14 @@ def reinstate(workspace: Path, now: Optional[float] = None, by: Optional[str] = 
     """Put back the hold `clear(by=by)` lifted for a restart that did not happen, in force long
     enough for the owner's next "retry now" to count. Any other record is left as it is."""
     at = time.time() if now is None else now
-    hold = read_hold(workspace, seat)
-    if not hold or hold.get("status") != "cleared" or hold.get("cleared_by") != by:
-        return hold
-    back = {k: v for k, v in hold.items() if k not in ("released_at", "cleared_by")}
-    until = hold.get("until") if isinstance(hold.get("until"), (int, float)) else 0.0
-    back.update(status="held", until=max(float(until), at + BACKOFF_BASE_S), reinstated_at=at)
-    _write_hold(workspace, back, seat)
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if not hold or hold.get("status") != "cleared" or hold.get("cleared_by") != by:
+            return hold
+        back = {k: v for k, v in hold.items() if k not in ("released_at", "cleared_by")}
+        until = hold.get("until") if isinstance(hold.get("until"), (int, float)) else 0.0
+        back.update(status="held", until=max(float(until), at + BACKOFF_BASE_S), reinstated_at=at)
+        _write_hold(workspace, back, seat)
     if mirror and not seat:
         _mirror_core_status(workspace, "paused", back.get("reason") or status_line(back), at)
     return back
@@ -821,7 +1211,7 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
     now_on = account
     if not held or not now_on or held == now_on:
         return None
-    return clear(workspace, now, by="account-change", seat=seat)
+    return clear(workspace, now, by="account-change", seat=seat, expect=hold)
 
 
 # A sign-in file Claude Code keeps in plain text: while it is there, a running session does not pick
@@ -984,20 +1374,70 @@ def _newer_switch(held, key: str) -> bool:
         return False
 
 
-def settle_account_continue(workspace: Path, key: str, verdict: str) -> None:
+def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
     "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
-    next pass may try. The owner is told of an unknown one once per switch. Never raises."""
+    next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
             done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             if isinstance(done, dict) and done.get("key") == key:
-                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else {**done, "state": verdict},
-                             workspace=Path(workspace))
-                if verdict == "unknown" and done.get("state") != "unknown":
-                    _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                if verdict == "unknown" and done.get("state") == "unknown":
+                    return
+                kept = {**done, "state": verdict}
+                if verdict == "unknown":
+                    kept["unknown_at"] = time.time() if now is None else now
+                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else kept, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
+
+
+# How long a core whose continue was not confirmed may take to show a turn before the owner is told.
+CONTINUE_CONFIRM_S = 120.0
+
+
+def confirm_account_continue(workspace: Path, resumed: bool, now: Optional[float] = None) -> Optional[str]:
+    """Close an unconfirmed continue by what the core's pane shows: "resumed" once a turn runs (nothing
+    is said), "told" when none has after CONTINUE_CONFIRM_S (the owner is told once per switch), and
+    "superseded" once its folder's sign-in switched again (nothing is said: only the latest switch reports)."""
+    now = time.time() if now is None else now
+    try:
+        with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
+            done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            if not isinstance(done, dict) or done.get("state") != "unknown" or done.get("told"):
+                return None
+            # Held to the end, as the claim does: no switch is recorded between this check and the notice.
+            with _state_lock(workspace, SWITCH_FILE):
+                if not _current_switch(workspace, str(done.get("key") or "")):
+                    # A switch recorded since is the one that counts: this one's continue says nothing.
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "superseded"}, workspace=Path(workspace))
+                    return "superseded"
+                if resumed:
+                    write_status(ACCOUNT_CONTINUE_FILE, {**done, "state": "sent"}, workspace=Path(workspace))
+                    return "resumed"
+                if now - float(done.get("unknown_at") or done.get("at") or now) < CONTINUE_CONFIRM_S:
+                    return None
+                write_status(ACCOUNT_CONTINUE_FILE, {**done, "told": True}, workspace=Path(workspace))
+                _tell_owner(workspace, CONTINUE_UNCONFIRMED, "core-account-continue")
+                return "told"
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def account_continue_open(workspace: Path, now: Optional[float] = None) -> bool:
+    """Whether the continue claimed for the latest switch of the core's folder is still open: claimed
+    within CONTINUE_CONFIRM_S and not settled, or sent with its arrival unknown and the owner not told."""
+    now = time.time() if now is None else now
+    try:
+        done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        if not isinstance(done, dict) or done.get("state") not in ("claimed", "unknown") or done.get("told"):
+            return False
+        with _state_lock(workspace, SWITCH_FILE):
+            if not _current_switch(workspace, str(done.get("key") or "")):
+                return False
+        return done["state"] == "unknown" or now - float(done.get("at") or 0) < CONTINUE_CONFIRM_S
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 # A seat held on one account while its folder is signed in to another is restarted, at most this
@@ -1071,13 +1511,175 @@ def session_seat(env=None) -> tuple:
     return False, None
 
 
+# After its folder signs in to another account a session is HELD on its launch account (a stored
+# sign-in file), else PENDING, then LIKELY on the folder's once two requests have finished since.
+HELD, PENDING, LIKELY = "held", "pending", "likely"
+SIGNIN_USE_FILE = "session-signin-use.json"
+# A reading of the account just left may still arrive this long after the move (a request sent before it).
+MOVE_SETTLE_S = 15 * 60.0
+# Two readings of one window may give its reset this far apart; another account's is hours away.
+RESET_SLACK_S = 60.0
+
+
+def requests_from_statusline(status) -> Optional[float]:
+    """Claude Code's running total of time spent in API requests (ms), which only a finished request
+    raises; None when the status line input carries none."""
+    cost = status.get("cost") if isinstance(status, dict) else None
+    spent = cost.get("total_api_duration_ms") if isinstance(cost, dict) else None
+    return float(spent) if isinstance(spent, (int, float)) and not isinstance(spent, bool) else None
+
+
+def resets_from_statusline(status) -> dict:
+    """{window: resets_at} for each usage window the status line input reports: numbers that belong
+    to one account, so a different one is another account's reading. {} when it carries none."""
+    limits = status.get("rate_limits") if isinstance(status, dict) else None
+    out = {}
+    for name, win in (limits.items() if isinstance(limits, dict) else ()):
+        reset = win.get("resets_at") if isinstance(win, dict) else None
+        if isinstance(reset, (int, float)) and not isinstance(reset, bool):
+            out[str(name)] = float(reset)
+    return out
+
+
+def _seen_use(workspace: Path, seat: Optional[str], record: dict) -> dict:
+    """What observe_session_use kept for this launch, {} when nothing."""
+    try:
+        seen = json.loads(status_read_path(_seat_file(SIGNIN_USE_FILE, seat),
+                                           Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    same = isinstance(seen, dict) and seen.get("launched_at") == record.get("at") and isinstance(seen.get("on"), str)
+    return seen if same and seen["on"] else {}
+
+
+def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
+    """(on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it makes
+    its requests on, the one its folder is signed in to, and how they differ (None: they do not, or
+    unread). `on` is the launch account until a reading proved a move (observe_session_use)."""
+    record = _launch_record(workspace, seat)
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    now_on = account_fingerprint(folder) if launched and folder else None
+    if not now_on:
+        return launched, None, None
+    if stored_signin(folder):
+        return launched, now_on, HELD if now_on != launched else None
+    seen = _seen_use(workspace, seat, record)
+    on = seen.get("on") or launched
+    if on == now_on:
+        return on, now_on, None
+    likely = seen.get("to") == now_on and int(seen.get("grown") or 0) >= 2
+    return on, now_on, LIKELY if likely else PENDING
+
+
+def _still_open(left, now: float) -> dict:
+    """The kept window resets that have not passed: only those tell two accounts' readings apart."""
+    return {k: v for k, v in left.items() if isinstance(v, (int, float)) and v > now} if isinstance(left, dict) else {}
+
+
+def _other_windows(left: dict, resets: dict) -> Optional[bool]:
+    """Whether a reading's `resets` are another account's than the kept windows' (`left`): True when a
+    window both report differs by more than RESET_SLACK_S, False when none does, None when they share
+    no window. A window either side lacks says nothing."""
+    apart = [abs(resets[k] - v) > RESET_SLACK_S for k, v in left.items() if k in resets]
+    return any(apart) if apart else None
+
+
+def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
+    """Called with each status line input of the session `env` describes, whose folder holds no stored
+    sign-in file. While it is on its folder's account the usage windows' resets it reports are kept as
+    that account's. Each switch of the folder's sign-in (observe_switch) starts over from them (from
+    the first reading after it when none is kept): only a reading whose still-open window resets
+    differ proves the session is on the folder's account. Finished requests alone (the request total
+    grew twice) only make it LIKELY. Never raises."""
+    try:
+        known, seat = session_seat(env)
+        record = _launch_record(workspace, seat) if known else {}
+        launched, folder = _record_account(record), _record_folder(record, seat)
+        if not launched or not folder or stored_signin(folder):
+            return
+        now = time.time() if now is None else now
+        switch = observe_session_switch(workspace, seat, now)
+        if not switch:
+            return
+        spent, resets = requests_from_statusline(status), resets_from_statusline(status)
+        seen = _seen_use(workspace, seat, record)
+        new, kept = dict(seen), seen.get("requests_ms")
+        if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
+            # The account being left: still the one an unproved switch was leaving, else its own readings.
+            was = seen.get("left") if seen and seen["on"] != seen.get("to") else seen.get("own")
+            new, kept = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
+                         "to": switch["account"], "requests_ms": spent, "grown": 0, "left": _still_open(was, now),
+                         "own": seen.get("own") or {}}, spent
+        left = _still_open(new.get("left"), now)
+        if new["on"] == new["to"]:
+            if resets and _other_windows(left, resets) is not False:
+                new["own"] = resets
+        else:
+            if spent is not None and spent != kept:
+                # A smaller total is a new conversation's: counted from there, never as a request.
+                new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
+            if not left:
+                new["left"] = resets
+            elif _other_windows(left, resets):
+                new.update(on=new["to"], moved_at=now, left=left, own=resets)
+        if new != seen:
+            write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _just_moved(workspace: Path, env, now: float) -> dict:
+    """What is kept for the session `env` describes when its move was proved within MOVE_SETTLE_S, else {}."""
+    known, seat = session_seat(env)
+    seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
+    at = seen.get("moved_at")
+    settled = seen.get("on") != seen.get("to") or not isinstance(at, (int, float)) or not 0 <= now - at <= MOVE_SETTLE_S
+    return {} if settled else seen
+
+
+def just_moved(workspace: Path, env=None, now: Optional[float] = None) -> bool:
+    """Whether the session `env` describes was proved on its folder's new account within MOVE_SETTLE_S:
+    a failure it reports now may answer a request sent on the account it left. Never raises."""
+    try:
+        return bool(_just_moved(workspace, env, time.time() if now is None else now))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
+    """Whether `status` still shows the usage windows of the account the session `env` describes
+    moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        left = _still_open(_just_moved(workspace, env, now).get("left"), now)
+        return _other_windows(left, resets_from_statusline(status)) is False
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account the running core (or worker `seat`) makes its requests on: the one it was launched
+    with (running_account) until a reading proved it moved to its folder's. Digests only."""
+    launched = running_account(workspace, seat)
+    return _signin_use(workspace, seat)[0] or launched
+
+
+def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
+    once the session is on it or LIKELY there, else the one it still makes its requests on. Digests only."""
+    on, now_on, how = _signin_use(workspace, seat)
+    return now_on if now_on and how in (None, LIKELY) else on
+
+
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
-    """(launched, now_on) when the session `env` describes (session_seat) was launched on one account
-    and its folder is signed in to another now; else None. Anything unread is None. Digests only."""
+    """(on, now_on, HELD|PENDING|LIKELY) when the session `env` describes (session_seat) makes its
+    requests on one account and its folder is signed in to another; None once a reading proved it
+    moved there, and for anything unread. Digests only."""
     known, seat = session_seat(env)
     if not known:
         return None
-    return _account_change(workspace, seat)
+    use = _signin_use(workspace, seat)
+    return use if use[2] else None
 
 
 def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional[list],
@@ -1126,11 +1728,19 @@ def refund_seat_restart(workspace: Path, seat: str) -> None:
 
 def release_pane_hold(workspace: Path, now: Optional[float] = None,
                       seat: Optional[str] = None) -> Optional[dict]:
-    """Lift a hold a live core's limit screen caused, once that core is idle or working again."""
+    """Lift a hold a live core's limit screen caused, once that core is idle or working again. For the
+    core a release just let out, note when the provider serves it: the gate does not run while it runs."""
+    now = time.time() if now is None else now
     hold = read_hold(workspace, seat)
+    if not seat and _awaiting_resume(hold, now):
+        rec = qa.read_quota_record(workspace, now)
+        quota, account = (rec.payload if rec else None), hold.get("account")
+        if _served_after(quota if account else qa.trusted_record(quota), hold, account):
+            _write_hold(workspace, dict(hold, resumed_at=now), seat)
+        return None
     if not hold or hold.get("status") != "held" or hold.get("source") != PANE_SOURCE:
         return None
-    return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat)
+    return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat, expect=hold)
 
 
 # ---- the owner's way out while the core is down -----------------------------
@@ -1158,6 +1768,22 @@ def _quotes_seat(reply: dict, hold: dict, agent: Optional[str]) -> bool:
     return seat in str(reply.get("body") or "")
 
 
+def _taps_own_card(text: str, workspace: Path, hold: dict) -> bool:
+    """Whether, under the core's own hold, the message is the owner's tap on a live card this agent posted,
+    in its room, on words that card offered (the quota card's Retry): that card has no notice line to quote."""
+    if hold.get("seat"):
+        return False
+    try:
+        import agent_card
+        headers, said = agent_card.reply_words(text)
+        if not agent_card.click_tagged(headers):
+            return False
+        verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace))
+    except Exception:  # noqa: BLE001 - an unreadable tap never acts
+        return False
+    return verdict.verdict == agent_card.WORDS
+
+
 def _owner_action(path: Path, workspace: Path, hold: Optional[dict] = None,
                   sole: bool = True) -> Optional[tuple]:
     """("switch", model) or ("retry", None) for an owner's bare reply, else None.
@@ -1183,7 +1809,8 @@ def _owner_action(path: Path, workspace: Path, hold: Optional[dict] = None,
         agent = parsed.headers.get("receiving_instance")
         if reply is None and not sole:
             return None
-        if reply is not None and not (_quotes_notice(reply, hold, agent) or _quotes_seat(reply, hold, agent)):
+        if reply is not None and not (_quotes_notice(reply, hold, agent) or _quotes_seat(reply, hold, agent)
+                                      or _taps_own_card(text, workspace, hold)):
             return None
     body = reply_action_text(words)
     m = _SWITCH.match(body)
@@ -1278,13 +1905,13 @@ def _done(entry: dict) -> bool:
 
 def _mark(workspace: Path, task: str, step: str, seat: Optional[str] = None, value=True) -> None:
     """Persist one finished step of a recorded action; the record, not a file, says it is done."""
-    hold = read_hold(workspace, seat)
-    acts = _recorded_actions(hold)
-    for act in acts:
-        if act["task"] == task:
-            act[step] = value
-    if hold is not None:
-        _write_hold(workspace, dict(hold, actions=acts), seat)
+    def marked(hold: dict) -> dict:
+        acts = _recorded_actions(hold)
+        for act in acts:
+            if act["task"] == task:
+                act[step] = value
+        return dict(hold, actions=acts)
+    _amend_hold(workspace, seat, marked)
 
 
 def _finish(workspace: Path, entry: dict, now: float, relaunch: Optional[dict] = None,
@@ -1447,7 +2074,8 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
             why = _refusal(path, workspace, hold, sole)
             if why and path.stem not in (hold.get("refused") or []):
                 _audit(workspace, path, seat, None, f"refused: {why}", now)
-                _write_hold(workspace, dict(hold, refused=((hold.get("refused") or []) + [path.stem])[-HELD_TASKS_MAX:]), seat)
+                _amend_hold(workspace, seat, lambda h, t=path.stem: dict(
+                    h, refused=((h.get("refused") or []) + [t])[-HELD_TASKS_MAX:]))
                 if why == "ambiguous" and _find_result_for(workspace, path.stem) is None:
                     _answer_and_archive(workspace, path, "Several of my seats are paused, so I did not act on that. "
                                         "Reply to the pause message of the one you mean.")
@@ -1471,7 +2099,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
         if relaunch and seat:
             ok = kind == "retry" and bool(relaunch.get("command"))
             reply = (f"Retrying now: I am restarting {who}. If the limit is still in force it pauses again and I will tell you."
-                     if ok else f'{_seat_model_locked()} Send "retry now" to restart {who}.')
+                     if ok else f'{_seat_model_switch()} Send "retry now" to restart {who}.')
         elif relaunch:
             ok = kind == "retry" or bool(relaunch.get("switch"))
             reply = ("Retrying now: I am restarting the core. If the limit is still in force it pauses again and I will tell you."
@@ -1492,7 +2120,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
         entry = {"task": path.stem, "kind": kind, "model": model, "ok": ok, "reply": reply, "at": now}
         if relaunch and ok:
             entry["relaunch"] = {"model": model}
-        _write_hold(workspace, dict(hold, actions=_recorded_actions(hold) + [entry]), seat)
+        _amend_hold(workspace, seat, lambda h, e=entry: dict(h, actions=_recorded_actions(h) + [e]))
         _record_acted(workspace, path.stem)
         _audit(workspace, path, seat, action, "done" if ok else "refused: unsupported", now)
         _finish(workspace, entry, now, relaunch, seat)

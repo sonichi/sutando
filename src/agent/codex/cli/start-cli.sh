@@ -15,6 +15,7 @@ cd "$REPO"
 . "$REPO/src/agent/restart-guard.sh"
 . "$REPO/src/agent/core-runtime-record.sh"
 . "$REPO/src/agent/core-window.sh"
+. "$REPO/src/agent/core-monitor.sh"
 
 # This entry point only launches the canonical core. A Codex pool worker uses
 # the pool's runtime launcher instead.
@@ -393,10 +394,7 @@ ensure_task_notifier() {
   # No resolution here: the watcher reads <workspace>/state/task-event-handler.json
   # itself and fswatches it for changes, so the launcher forwards only a genuine
   # operator pin (if one is already set) and nothing computed.
-  expected_version="$(
-    cksum "${version_files[@]}" \
-      | cksum | awk '{print $1 "-" $2}'
-  )-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-mtype"
+  expected_version="$(sutando_files_version "${version_files[@]}")-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-mtype"
   if session_exists "$WATCHER_SESSION"; then
     active_version="$(
       tmux -S "$TMUX_SOCKET" show-environment -t "=$WATCHER_SESSION" \
@@ -466,14 +464,8 @@ ensure_core_monitor() {
   ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
   [ -n "$ws" ] || return 0
   mon_out="$ws/state/core-supervisor.json"
-  # Socket only (see the claude launcher): the desktop launcher's tmux-window
-  # copy spells --out differently, and one watcher per socket is the invariant.
-  if pgrep -f "core-input-watch\.py .*--socket ${TMUX_SOCKET}( |$)" >/dev/null 2>&1; then
-    return 0
-  fi
-  python3 "$REPO/src/core-input-watch.py" \
-    --socket "$TMUX_SOCKET" --session "$SESSION" --out "$mon_out" \
-    >/tmp/core-input-watch.log 2>&1 &
+  # One monitor per socket; one started before a change to the code it loads is replaced.
+  sutando_ensure_core_monitor python3 "$REPO" "$TMUX_SOCKET" "$SESSION" "$mon_out" /tmp/core-input-watch.log
 }
 
 # Guarantee this host's core heartbeat writer. src/core_heartbeat.py is the SOLE

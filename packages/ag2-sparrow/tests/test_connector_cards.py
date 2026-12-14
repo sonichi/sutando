@@ -166,8 +166,9 @@ class ConnectorCards(unittest.TestCase):
         self.assertEqual(sent["extra_content"], {"space.ag2.card": settled[1]})
         self.assertEqual(cc.absorb(self.state, self.root), 1)
         # The menu's buttons no longer act: the event now shows the settled card.
+        # The owner's tap on it is stale (refused with the out-of-date line), never a forgery and never acted on.
         verdict = cc.click(headers("Switch to Opus"), "Switch to Opus", self.root)
-        self.assertEqual(verdict.verdict, cc._core()[0].FORGED)
+        self.assertEqual(verdict.verdict, cc._core()[0].STALE)
         with self.assertRaises(ValueError):
             cc.queue(self.state, ROOM, *settled, edit="not-an-event")
 
@@ -188,7 +189,7 @@ class ConnectorCards(unittest.TestCase):
         self.assertEqual(cc.moved_to(self.state, "$card1"), "$answer1")
         self.assertEqual(cc.absorb(self.state, self.root), 2)
         # The tapped menu's buttons stop acting, as after an edit in place; the answer's act.
-        self.assertEqual(cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict, ac.FORGED)
+        self.assertEqual(cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict, ac.STALE)
         undo = headers("Undo", event="$answer1", card_click=json.dumps({"card_id": "model-switch-status", "action": "Undo"}))
         self.assertEqual(cc.click(undo, "Undo", self.root).verdict, ac.COMMAND)
 
@@ -260,7 +261,7 @@ class ConnectorCards(unittest.TestCase):
             return {"ok": True, "event_id": "$answer1"}
         self.assertEqual(cc.Poster(self.state, post, log=self.logs.append, clock=lambda: 1000.0).sweep(), 1)
         self.assertEqual([p["op"] for p in self.sent[-2:]], ["message", "edit"])
-        self.assertEqual(during, {"tap": ac.COMMAND, "moved": "$answer1", "old": ac.FORGED})
+        self.assertEqual(during, {"tap": ac.COMMAND, "moved": "$answer1", "old": ac.STALE})
 
     def desk(self, pause, clock=None):
         from ag2_sparrow import card_desk
@@ -378,7 +379,7 @@ class ConnectorCards(unittest.TestCase):
             self.assertEqual(cc.moved_to(self.state, "$card1"), "$answer1", stop_at)
             self.assertEqual(cc.outcome(self.state, qid), "posted", stop_at)
             self.assertEqual(self.undo_tap(), ac.COMMAND, stop_at)
-            self.assertEqual(cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict, ac.FORGED, stop_at)
+            self.assertEqual(cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict, ac.STALE, stop_at)
             # One answer, under one key, and the tapped card pointed to it; never an edit of the answer by itself.
             self.assertEqual({(p["op"], p.get("event_id"), p["dedupe_key"]) for p in self.sent},
                              {("message", None, "agent-card:" + qid), ("edit", "$card1", "agent-card-moved:" + qid)}, stop_at)

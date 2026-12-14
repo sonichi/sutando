@@ -40,18 +40,18 @@ run_install() {  # $1 = extra env assignments applied inline
 # 1. bundled mode + dist present -> must NOT reject over the missing TS source
 echo "// test artifact" > "$STAGE/dist/credential-proxy.js"
 out="$(SUTANDO_NODE_OVERRIDE=/usr/bin/env run_install)"
-echo "$out" | grep -q "quota-tracker skill not found"; [ $? -ne 0 ]
+grep -q <<<"$out" "quota-tracker skill not found"; [ $? -ne 0 ]
 check $? "bundled mode does not gate on the dev-only TS source"
 
 # 2. bundled mode + dist MISSING -> must fail closed, naming the packaging error
 rm -f "$STAGE/dist/credential-proxy.js"
 out="$(SUTANDO_NODE_OVERRIDE=/usr/bin/env run_install)"
-echo "$out" | grep -q "desktop packaging error"
+grep -q <<<"$out" "desktop packaging error"
 check $? "bundled mode fails closed when dist/credential-proxy.js is absent"
 
 # 3. dev mode (no SUTANDO_NODE, repo outside an app bundle) still requires the TS source
 out="$(SUTANDO_NODE_OVERRIDE= run_install)"
-echo "$out" | grep -q "quota-tracker skill not found"
+grep -q <<<"$out" "quota-tracker skill not found"
 check $? "dev mode still requires credential-proxy.ts"
 
 echo

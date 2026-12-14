@@ -81,6 +81,7 @@ import self_opened_gate  # noqa: E402
 import tmux_probe  # noqa: E402
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -131,7 +132,7 @@ from delivery.pane_gate import (  # noqa: E402
     COMPOSER_PLACEHOLDER, FABLE_TEXT, SGR_STRIP as _ANSI_SGR, TURN_DONE, TURN_SHORT,
     classify_pane as _pg_classify_pane, composer_text as _pg_composer_text, gate_evidence,
     slash_menu_gate_rows,
-    is_usage_limit, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
+    is_usage_limit, limit_banner, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
     deliver as _pg_deliver, send_verdict,
     prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners, turn_running,
 )
@@ -225,6 +226,37 @@ def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
     return RESUME_AFTER_SIGN_IN
 
 
+# Set by --hold-file: while that file exists no key reaches the pane (core_input_hold.py).
+_HOLD_FILE = None
+
+
+def _held(what):
+    """An early no under --hold-file. The sender itself (tmux_pane_keys.hold_gate, which every
+    child script reaches too) is what locks and re-reads the hold as each key goes."""
+    import core_input_hold
+    if not core_input_hold.held(_HOLD_FILE):
+        return False
+    print(f"hold file present: not sending {what}", file=_sys.stderr, flush=True)
+    return True
+
+
+@contextlib.contextmanager
+def _hold_open(what):
+    """The gate on a recovery tap's claim: True when it may be claimed now. Under --hold-file
+    the launcher's lock is held for the block and the hold re-read in it; one claim, never a
+    handler or a wait on a child."""
+    if not _HOLD_FILE:
+        yield True
+        return
+    import core_input_hold
+    with core_input_hold.locked(_HOLD_FILE, wait=False) as mine:
+        ok = bool(mine) and not core_input_hold.held(_HOLD_FILE)
+        if not ok:
+            print(f"{'hold file present' if mine else 'hold lock not had'}: not sending {what}",
+                  file=_sys.stderr, flush=True)
+        yield ok
+
+
 # Typed once into the core's own pane after a sign-in change, while it is stopped at its usage limit.
 CONTINUE_AFTER_ACCOUNT_CHANGE = ("continue", "Enter")
 
@@ -247,6 +279,8 @@ def send_account_continue(socket, session) -> str:
     """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
     its send lock it re-reads the pane and types only into an empty composer that still waits on
     the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
+    if _held("the account continue"):
+        return "refused"
     try:
         out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket,
                           refuse_if_pending=True, require_stopped=True)
@@ -484,12 +518,38 @@ _BASE_TO_STATE = {
 }
 
 
-def owes_work(seat, workspace):
-    """Whether the core's own queue holds work: True, False, or None when the queue cannot be
-    read. A worker seat is False here: its queue is the pool's to read, so the pool's
-    supervisor is what pages a banner holding it."""
+#: How long a worker seat's `--owes-work-cmd` answer is reused before the command runs again.
+OWES_CMD_TTL_S = 30.0
+_OWES_ANSWERS = {"true": True, "false": False}
+
+
+def run_owes_cmd(cmd):
+    """The pool's answer for a worker seat: True, False, or None for "unknown", a failed
+    run or any other output."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = (r.stdout or "").strip().splitlines()
+    return _OWES_ANSWERS.get(lines[-1].strip().lower()) if r.returncode == 0 and lines else None
+
+
+def owes_work(seat, workspace, owes_cmd=None, memo=None, now=None):
+    """Whether the seat holds work: True, False, or None when that cannot be read. The core
+    reads its own queue. A worker seat's queue is its pool's: it asks the pool's injected
+    `owes_cmd` (answers reused for OWES_CMD_TTL_S from when the run ended, through `memo`,
+    whose `asked` counts the runs), and is False without one."""
     if seat:
-        return False
+        if not owes_cmd:
+            return False
+        fixed_now = now is not None
+        now = time.monotonic() if now is None else now
+        if memo is not None and memo.get("at") is not None and now - memo["at"] < OWES_CMD_TTL_S:
+            return memo["owes"]
+        owes = run_owes_cmd(owes_cmd)
+        if memo is not None:
+            memo.update(at=now if fixed_now else time.monotonic(), owes=owes, asked=memo.get("asked", 0) + 1)
+        return owes
     queued = core_gate_notice.queued_count(workspace)
     return None if queued is None else queued > 0
 
@@ -740,23 +800,48 @@ def capture_styled(socket, session):
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
 
+def _hold_pane(socket, target):
+    """(pane_id, pane_pid) of the target's active pane, or None. The id names one pane for
+    good; the pid is what `respawn-pane` changes while the id stays."""
+    try:
+        r = subprocess.run(["tmux", "-S", socket, "display-message", "-p", "-t", target,
+                            "#{pane_id} #{pane_pid}"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    m = re.fullmatch(r"(%\d+) (\d+)", (r.stdout or "").strip()) if r.returncode == 0 else None
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def _send_step(socket, target, keys, expected_pid=None):
+    import tmux_pane_keys
+    try:
+        r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys, expected_pid=expected_pid),
+                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except Exception:
+        return False
+    return r.returncode == 0
+
+
+def _send_step_held(socket, pane, keys):
+    """One key to the pane read at the start: the sender locks and re-reads the hold, and tmux
+    compares the pane's pid as it sends, so a held or replaced pane gets nothing."""
+    return not _held(repr(keys[-1])) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
+
+
 def send_keys(socket, session, key):
     """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
-    when tmux accepted every step."""
-    import tmux_pane_keys
+    when tmux accepted every step; under --hold-file, False whenever a hold was seen."""
     target = cli_wedge.core_target(socket, session)
     if not target:
+        return False
+    pane = _hold_pane(socket, target) if _HOLD_FILE else None
+    if _HOLD_FILE and pane is None:
         return False
     steps = key if isinstance(key, tuple) else (key,)
     for i, step in enumerate(steps):
         literal = isinstance(key, tuple) and step != "Enter"
         keys = (["-l"] if literal else []) + [step]
-        try:
-            r = subprocess.run(tmux_pane_keys.argv(socket, target, *keys),
-                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-        except Exception:
-            return False
-        if r.returncode != 0:
+        if not (_send_step_held(socket, pane, keys) if _HOLD_FILE else _send_step(socket, target, keys)):
             return False
         if step == "Enter" and i < len(steps) - 1:
             time.sleep(1.0)  # let the command settle before the next line is typed
@@ -883,12 +968,71 @@ def _name_seat(req, session, seat):
     req.device = {"id": session, "name": seat}
     req.subject = {**(req.subject or {}), "seat": seat}
     if (req.subject or {}).get("recovery"):
-        from hitl.recovery import SEAT_MODEL_LOCKED
+        from hitl.recovery import SEAT_MODEL_SWITCH
         from hitl.tui_gate import RETRY_LINE, RETRY_SEAT_LINE
-        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_LOCKED}"
+        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_SWITCH}"
     req.actions = [Action(id=a.id, kind=a.kind, label=f"Open terminal ({session})")
                    if a.kind == "open_terminal" else a for a in req.actions]
     return req
+
+
+#: A limit episode's automatic-switch memo outlives a pane that stopped showing the limit this long.
+AUTO_SWITCH_KEEP_S = 120.0
+#: A pool worker's tmux session is this prefix and its worker id.
+WORKER_SESSION = "sutando-worker-"
+
+
+def session_model(workspace, seat=None):
+    """The model the core (`seat` None) or the worker in tmux session `seat` runs, or None."""
+    if seat:
+        worker = seat[len(WORKER_SESSION):] if seat.startswith(WORKER_SESSION) else ""
+        return core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
+    import recovery_actions
+    return recovery_actions.current_model(workspace)
+
+
+def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
+                     enabled=True, step=None, send=None):
+    """(what limit_auto_switch did this tick or None, memo to keep). Runs while the settled pane stands at a
+    usage limit the CLI offers no fallback of its own for (none in _AUTO_ANSWER), and after an Escape it
+    sent there once this session is idle-ready; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
+    at_limit = state in ("blocked-human", "blocked-known") and is_usage_limit(kind, prompt) \
+        and auto_answer(kind) is None
+    resume = memo.get("escaped") and not memo.get("settled") and state == "idle-ready"
+    if at_limit:
+        memo = dict(memo, seen=now)
+    elif not resume:
+        return None, ({} if now - memo.get("seen", now) > AUTO_SWITCH_KEEP_S else memo)
+    if not enabled or memo.get("settled"):
+        return None, memo
+    import limit_auto_switch
+    from hitl import tui_gate
+    current = session_model(workspace, session if seat else None)
+    env = dict(os.environ, SUTANDO_TMUX_SOCKET=socket, SUTANDO_TMUX_SESSION=session)
+    env.pop("SUTANDO_CORE_SESSION", None)
+    env.pop("SUTANDO_CORE_RUNTIME", None)
+    try:
+        did = (step or limit_auto_switch.step)(
+            memo, workspace, socket, session, runtime, prompt if at_limit else None, seat=seat, current=current,
+            menu=at_limit and tui_gate.parse_options(prompt)[1] is not None,
+            send_key=send or (lambda k: send_keys(socket, session, k)), env=env, now=now)
+    except Exception as exc:  # noqa: BLE001 - the card follows as before
+        print(f"limit auto-switch failed: {exc}", file=_sys.stderr, flush=True)
+        memo["settled"] = True
+        return None, memo
+    return did, memo
+
+
+def auto_switch_outcome(did, now):
+    """(follow-up owed, acted): a switch owes `continue` once idle; a switch or its menu's Escape is this
+    tick's one action, so no other key and no card follows it."""
+    follow = {"key": _FOLLOW_UP["fable-limit-refused"], "at": now} if did == "switched" else None
+    return follow, did in ("switched", "escaped")
+
+
+def host_reports(state, kind, states=(), kinds=()):
+    """True when the host said (--no-card-state / --no-card-kind) it reports this block itself."""
+    return state in states or (kind is not None and kind in kinds)
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
@@ -1015,7 +1159,9 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd)
         owed = []
-        recovery_actions.run_pending(manager, target, follow_ups=owed)
+        # A tap can run a script that types (a model switch): the hold is read as it is claimed.
+        recovery_actions.run_pending(manager, target, follow_ups=owed,
+                                     admit=lambda: _hold_open("a recovery tap"))
         if not seat:
             recovery_actions.hold_card_step(manager, workspace, session, runtime,
                                             queued=core_gate_notice.queued_count(workspace) or 0)
@@ -1215,14 +1361,14 @@ def limit_reset(text, now=None):
 _MENU_RESUME = re.compile(r"\bcontinue automatically at\b", re.I)
 
 
-def quota_step(quota, limited, text, now=None):
+def quota_step(quota, limited, text, now=None, note=""):
     """The core's quota notice (core_quota_notice): the account card once per limit, cleared once the
     pane shows the core idle or working again. Never fatal to the monitor."""
     if quota is None:
         return ""
     try:
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
-                         credits=core_quota_notice.credits_offered(text, quota.workspace)) \
+                         credits=core_quota_notice.credits_offered(text, quota.workspace), note=note) \
             if limited else quota.cleared()
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
@@ -1264,7 +1410,7 @@ def card_replaces_notice(quota, kind, prompt, now=None):
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
                      seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
-                     account_cmd=None):
+                     account_cmd=None, auto=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
@@ -1273,7 +1419,10 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
     given, sends the account card for a usage limit in place of the paused notice; a card that cannot
     be posted leaves the notice to tell it. A held worker seat whose folder is signed in to another
     account than the one it runs on is restarted with the `account_cmd` argv its pool injected
-    (core_limit_hold.restart_seat_on_account_change). Returns the reply ids acted on."""
+    (core_limit_hold.restart_seat_on_account_change). With `auto` (core_quota_notice.AutoSwitch), a
+    usage limit is first offered to the account command's own switch: while that deals with it, nothing
+    is held or carded. A model's own limit (limit_auto_switch.model_only) is never offered to it.
+    Returns the reply ids acted on."""
     if runtime not in (None, "claude"):
         return []  # the hold, its replies and the model aliases are Claude Code's
     if seat and not retry_cmd:
@@ -1286,10 +1435,21 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
             print("limit hold lifted: the core is signed in to another account", file=_sys.stderr, flush=True)
         state, kind, prompt = settled
         if state == "blocked-human" and is_usage_limit(kind, prompt):
-            carded = False
+            carded, note = False, ""
             limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
-            if not seat and quota is not None and (limit is None or limit.kind == "usage-limit"):
-                quota_step(quota, True, prompt, now)
+            usage = limit is None or limit.kind == "usage-limit"
+            if auto is not None and usage:
+                import limit_auto_switch
+                model = limit_auto_switch.model_only(workspace, runtime, prompt, session_model(workspace, seat),
+                                                     pane)
+                if model:
+                    note = limit_auto_switch.model_only_note(model)
+                else:
+                    held, note = auto.step(*limit_reset(prompt, now), now=now)
+                    if held:
+                        return []
+            if not seat and quota is not None and usage:
+                quota_step(quota, True, prompt, now, note=note)
                 carded = card_replaces_notice(quota, kind, prompt, now)
                 if not carded:
                     quota.yield_to_notice()
@@ -1306,6 +1466,8 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 and not is_signed_out(seen_state, seen_kind) \
                 and ((_is_idle_ready(pane, runtime) and refused_turn(pane) is None) or cli_wedge.frame_working(pane)):
             core_limit_hold.release_pane_hold(workspace, now, seat=seat)
+            if auto is not None:
+                auto.clear()
             if not seat:
                 quota_step(quota, False, "", now)
     except Exception as exc:  # noqa: BLE001 — never let the hold take down the monitor
@@ -1360,11 +1522,29 @@ def main():
     ap.add_argument("--account-change-cmd", default="",
                     help="a worker seat's restart for a sign-in to another account, as one shell-quoted "
                          "argv its pool injects; without it a seat is never restarted for that")
+    ap.add_argument("--owes-work-cmd", default="",
+                    help="a worker seat's \"does it owe work\" check, as one shell-quoted argv its pool "
+                         "injects, printing true, false or unknown; without it a seat owes none")
     ap.add_argument("--quota-card-script", default=str(_REPO / "skills" / "account-switch" / "scripts" / "account_card.py"),
                     help="the core's account card script (default: this checkout's), so a usage-limit "
                          "screen sends the owner that card whichever launcher started this monitor (one "
                          "started while the core ran on Codex outlives a switch to Claude Code); '' for none")
+    ap.add_argument("--no-card-state", action="append", default=[], metavar="STATE",
+                    help="raise no card for this state: the host reports it itself (repeatable)")
+    ap.add_argument("--no-card-kind", action="append", default=[], metavar="KIND",
+                    help="raise no card for this gate kind: the host reports it itself (repeatable)")
+    ap.add_argument("--hold-file", default="",
+                    help="send no keys to the pane while this file exists; a host re-launching the core sets "
+                         "it with `core_input_hold.py set`, which waits out a key being sent")
+    ap.add_argument("--launch-stamp", default="",
+                    help="the launcher's version of the code this monitor loads; read from this "
+                         "process's arguments by a later launch (core_monitor_reload.py), unused here")
     a = ap.parse_args()
+    global _HOLD_FILE
+    _HOLD_FILE = a.hold_file or None
+    if _HOLD_FILE:
+        import tmux_pane_keys
+        os.environ[tmux_pane_keys.HOLD_ENV] = _HOLD_FILE  # every sender this monitor starts
     if a.helper_receipt_dir:
         from external_core_helpers import publish
         from workspace_default import resolve_workspace
@@ -1392,12 +1572,15 @@ def main():
     typed_at = {}
     typed_episodes = {}
     follow_up = None
+    auto_memo = {}
     resumed_at = None
     idle_ticks = 0
     login_since = None
     prev_pane = None
     still = None
     banner_baseline = None
+    owes_cmd = shlex.split(a.owes_work_cmd) if a.owes_work_cmd else None
+    owes_memo = {}
     clock = (None, None, None)
     last_runtime = None  # a failed tmux read keeps the last runtime, not "claude"
     last_live_pane = None
@@ -1411,6 +1594,12 @@ def main():
             workspace, "Claude Code",
             core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
             runtime="claude")
+    auto_account = None
+    if a.quota_card_script and os.path.isfile(a.quota_card_script):
+        auto_account = core_quota_notice.AutoSwitch(core_quota_notice.auto_asker(
+            [_sys.executable, a.quota_card_script], workspace, a.session if a.seat else "",
+            lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
+            lambda *parts: print(*parts, file=_sys.stderr, flush=True))
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1425,8 +1614,13 @@ def main():
         base = rh.derive()  # shared: offline|needs_login|working|idle|unknown
         runtime = session_runtime(a.socket, a.session) or last_runtime
         last_runtime = runtime
+        # Asked only under a banner: limit_step reads nothing else of it.
+        asked = owes_memo.get("asked")
+        owes = owes_work(a.seat, workspace, owes_cmd, owes_memo) if limit_banner(pane or "") else None
+        if owes_memo.get("asked") != asked:
+            continue  # the query took time: act only on a frame captured after it, with its answer cached
         limit_stale, banner_baseline = limit_step(pane, banner_baseline, workspace, a.socket, a.session,
-                                                   owes_work=owes_work(a.seat, workspace))
+                                                   owes_work=owes)
         still, still_s = still_step(pane, still, time.monotonic())
         state, detail, prompt, kind = compose_state(
             pane or "", base.get("health", "unknown"),
@@ -1470,13 +1664,19 @@ def main():
             state, detail, prompt, kind = "running", "processing (sign-in check settling)", None, None
         if state != "blocked-known":
             answered_prompt = None
+        # The owner's automatic switch on a usage limit, before any card or hold for it.
+        auto_did, auto_memo = auto_switch_step(auto_memo, workspace, a.socket, a.session, runtime, a.seat or None,
+                                               state, kind, prompt, time.time(), a.auto_answer)
+        auto_follow, auto_acted = auto_switch_outcome(auto_did, time.time())
+        follow_up = auto_follow or follow_up
         # A passive monitor acts on nothing; a worker seat acts only with its pool's restart.
-        if a.auto_answer:
+        if a.auto_answer and not auto_acted:
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
                              pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
                              card_surface=a.chat_escalation, quota=quota,
-                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None)
+                             account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None,
+                             auto=auto_account)
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
@@ -1516,6 +1716,8 @@ def main():
             core_limit_hold.settle_account_continue(workspace, cto, verdict)
             if verdict == "sent":
                 last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
+        if a.auto_answer and not a.seat and runtime in (None, "claude") and styled_pane:
+            core_limit_hold.confirm_account_continue(workspace, turn_running(styled_pane, CLAUDE))
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)
@@ -1549,18 +1751,22 @@ def main():
                             socket=a.socket, seat=a.seat or None,
                             retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None)
             verdict, idle_ticks = card_step(bool(pane and pane.strip()), state, idle_ticks, a.stable, settling)
-            if verdict == "escalate" and not a.seat and (
+            if verdict == "escalate" and auto_account is not None and auto_account.held() \
+                    and is_usage_limit(kind, prompt):
+                pass  # the account was switched for this limit: no card while the session moves
+            elif verdict == "escalate" and not a.seat and (
                     card_replaces_notice(quota, kind, prompt)
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
-            elif verdict == "escalate":
+            elif verdict == "escalate" and not auto_acted:  # a switch on the owner's setting raises no card
                 drive_escalations(hitl, a.session, prompt, state,
                                   lambda k: send_keys(a.socket, a.session, k))
                 # Only the core's own seat owns tasks/; a worker's queue lives elsewhere.
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
-                req = escalate(hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                               queued=queued, runtime=runtime, workspace=workspace)
+                req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
+                    hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
+                    queued=queued, runtime=runtime, workspace=workspace)
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":

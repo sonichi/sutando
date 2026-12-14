@@ -322,7 +322,7 @@ sys.path.insert(0, str(REPO / "skills" / "account-switch" / "scripts"))
 import account_card  # noqa: E402
 
 cur = {"runtime": "claude", "signed_in": True, "shown": "a•••@example.test"}
-check("setup token" in account_card.in_use_words(dict(cur, setup_token=True)), "9 the card says the account runs on its setup token")
+check("setup token" in account_card.in_use_words(dict(cur, credential="setup_token")), "9 the card says the account runs on its setup token")
 check("setup token" not in account_card.in_use_words(cur), "9 an account without one is named as before")
 seen_env = {}
 
@@ -339,7 +339,7 @@ finally:
     del os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
 check("CLAUDE_CODE_OAUTH_TOKEN" not in seen_env, "9 `claude auth status` runs without the client secret")
 account_card.core_setup_token = lambda: True
-check(account_card.current("claude", run=fake_run).get("setup_token") is True, "9 current() marks a setup-token account")
+check(account_card.current("claude", run=fake_run).get("credential") == "setup_token", "9 current() marks a setup-token account")
 account_card.core_setup_token = lambda: False
 check("setup_token" not in account_card.current("claude", run=fake_run), "9 current() is unchanged without one")
 del account_card.core_setup_token

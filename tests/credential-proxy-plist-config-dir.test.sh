@@ -109,7 +109,7 @@ rc=$?
 [ "$rc" -ne 0 ]
 check $? "an unresolvable config dir fails the install"
 
-echo "$out" | grep -q "could not resolve the core's Claude config directory"
+grep -q <<<"$out" "could not resolve the core's Claude config directory"
 check $? "the refusal names the reason"
 
 [ ! -f "$DEST" ]

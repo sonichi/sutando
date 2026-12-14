@@ -414,7 +414,15 @@ exactly the line on a pane still stopped (exit 9), and any later failure is 125.
 confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did not finish) keeps
 its claim, is never typed again, and the card says continue may not have gone
 through while the seat still shows its limit. Claude Code's usage-limit menu takes no typed
-line: nothing is typed and the card says to choose an option on its usage-limit card.
+line: within `SWITCH_FRESH_S` of a switch it gets at most one Escape per switch (no option chosen;
+the switch is the owner's answer to that limit). The pane is read just before the send, and the
+Escape goes through the fenced key sender: the tmux server sends it only while each row of that menu,
+its heading and its key hint are still drawn on their screen lines (`#{C/r:…}`; a heading or hint no longer drawn when the fence is built sends none, as does a menu read with neither), no turn-in-flight line is drawn, and the pane's process, cursor and history size are as
+read, checked in the same server command as the key, so a screen redrawn in place gets none. Only an exit that means no key was sent (the fence refused, the
+sender was busy or could not start) gives the claim back; a sent or uncertain Escape keeps it,
+whatever the screen shows next, and no second Escape follows. `continue` is sent, on that pass or a
+later one, only once the pane shows the limit at an empty prompt. Outside that window nothing is
+typed and the card says to choose an option on its usage-limit card.
 Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). A session is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. It is not restarted. Only when the seat's folder
 holds a stored sign-in file, which keeps sessions on the old sign-in, is it restarted
 into its own session with its owed work kept (below), and its card closes when the
@@ -468,7 +476,7 @@ about 30 seconds of the sign-in. A worker that is stopped at its usage limit is 
 `continue` once per switch, as in the exception above (the same record, so
 it is sent once whichever path gets there first). The card says per session "will use
 the new account from its next request", "sent continue (was stopped at its limit)", or,
-when the send was refused (a draft in its composer, the CLI's limit menu), "stopped at
+when the send was refused (a draft in its composer), "stopped at
 its limit; continue not sent yet", tried again on the next pass. It offers no Move now.
 "On the new account ✓" needs evidence: a launch on the new account since the switch. A
 session that adopted the sign-in in place keeps its old launch record, so the card never
@@ -530,9 +538,12 @@ watcher holds the inbox; a seat whose Mod was enabled but whose boot still fell 
 Monitor waits until "Move now". A worker started
 before launch accounts were recorded is never moved and the card says so. A core with
 no desktop account store can only move onto whatever account the folder is signed in
-to now; nothing here stores or copies a sign-in. Until it has moved, the worker's status
-line names the account it launched on and "restart to use <new>" (or "previous account ·
-restart to switch"), never the folder's new account. The adoption relies on Claude Code's
+to now; nothing here stores or copies a sign-in. With a stored sign-in file, until it
+has moved the worker's status line names the account it launched on and "restart to use
+<new>" (or "previous account · restart to switch"), never the folder's new account. With
+none, it reads "next request uses <new>" until two requests have finished since the change,
+then names the new account; its usage is filed under the new account only once a reading
+shows that account's own usage windows. The adoption relies on Claude Code's
 behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
 otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
 next task.

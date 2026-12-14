@@ -107,6 +107,53 @@ automatically. It also refuses to push staged deletions under another host's
 subtree unless `SUTANDO_FORCE_SYNC=1` is explicitly set, so a stale carrier
 rule cannot silently erase peer state.
 
+### Large files and SQLite databases
+
+GitHub refuses any file over 100 MB, and a live SQLite file copied mid-write is corrupt. So the sync never commits:
+
+- **A new or changed file over `SUTANDO_SYNC_MAX_FILE_MB`** (default 50). If an already-synced file grows past the cap, the vault keeps its last version, and you get one alert naming the file.
+- **A new SQLite file** (`*.sqlite`, `*.sqlite3`, `*.db`, and their `-wal`, `-shm` and `-journal` files, in any letter case).
+
+The files themselves stay on disk. A SQLite file the vault already tracks keeps syncing. To back up a database on purpose, sync a consistent copy instead of the live file: `sqlite3 live.db ".backup notes/snapshot.db"`, then set `SUTANDO_SYNC_ALLOW_SQLITE=1` for the sync job.
+
+#### A stuck vault
+
+Local commits made before this guard existed may still hold a file over the cap. The vault would refuse them, so the sync stops pushing. It never rewrites your history by itself. Instead the owner gets one alert asking them to run this once:
+
+```bash
+bash <repo>/scripts/sync-workspace.sh --recover-oversize
+```
+
+It rebuilds the unpushed work as one new commit on top of what the vault already has:
+
+- It replays only this host's own commits, change by change, onto the vault's version. Files over the cap, and SQLite files the vault never had, are left out and stay on disk.
+- Peer changes merged while the vault was stuck are not copied in. The next sync merges them again, so a peer's newer edit wins as usual, even in a file both hosts edited.
+- The new commit is built before anything in the workspace changes. If a run stops part way, run it again to finish; until then a normal sync refuses to run.
+- It stops and changes nothing when something is staged but not committed, when one of this host's changes does not apply cleanly to the vault's version, when the vault's branch is not in local history, or when it cannot reach the vault. `--dry-run` only says what it would do.
+
+A normal sync also never commits a credential-shaped file, including in the commit it makes before each pull; it alerts once per file. If the vault already has such a file (it got in before this guard), an edit to it is not synced: the vault keeps its version, other hosts keep their copies, and the owner is alerted once. An edit kept back like this (or a size-capped edit to a file the vault already has) never blocks another host's changes: during the pull it waits in `<workspace>/.git/sutando-held-back/<run>/` and goes back on disk afterwards. If the other host changed or removed that file, its version wins on disk (by design: a file kept out of the vault can't be merged), your version stays in that folder, and you get an alert naming it. Copies there are kept until you delete them, so delete the folder once you have redone the change. An interrupted sync finishes this on its next run, and never writes over a file you changed in between. A pull that cannot merge a host's changes at all reports failure and alerts once. The default sync then exits with code 4 (pushed, pull incomplete), which a graceful restart treats as a warning; any other nonzero code is a real failure. A held-back edit that cannot be copied back yet (a full disk, say) stays safe in its folder, and the next sync tries again. Until it is back, the default sync and `--push-only` exit with code 4, and you are alerted once, naming the folder. To take it out of the vault on purpose, first move it out of the workspace (or add it to `vault.sync.exclude`) on every host, then `git -C <workspace> rm --cached -- <file>` and sync: that removal reaches the other hosts too.
+
+**When recovery stops on a credential file.** Recovery publishes commits that never reached the vault, so it checks every file it would add or change. If one is credential-shaped (`.env`, `credentials*.json`, `token.json` and similar), it stops, changes nothing, and names the file. First move the file out of the workspace, or add it to `vault.sync.exclude`, so no later sync picks it up. Then untrack it, commit, and run recovery again:
+
+```bash
+git -C <workspace> rm -q --cached -- <file> && git -C <workspace> commit -qm 'untrack credentials'
+```
+
+**When recovery stops on files another host created.** If this host edited or deleted a file that another host created while the vault was stuck, or one of its changes conflicts with the vault's version, replaying that change could hide the other host's later edits. So recovery stops, changes nothing, and names those files (in the terminal and in an alert). To continue:
+
+```bash
+bash <repo>/scripts/sync-workspace.sh --recover-oversize --set-aside
+bash <repo>/scripts/sync-workspace.sh
+```
+
+The first command recovers as usual, but it leaves the named files out. It copies this host's versions of them to a new folder for that run, `<workspace>/.git/sutando-set-aside/<date>T<time>-<pid>/` (a stopped run that is run again keeps using its own folder). Only after checking each copy does it put the vault's version of the file on disk, or remove the file when the vault has none. It stops, changing nothing, if one of those files has uncommitted changes: run a normal sync once to commit them, then run it again. The normal sync then brings back the other host's current versions, including its later edits. Then redo this host's changes to those files by hand, from the copies. The run ends by listing each file as "edit again" (with the path of its copy) or "delete again".
+
+The old commits stay in `git reflog`. The check can also flag a file that was pushed long ago, deleted, and then re-added in an unpushed commit; `--recover-oversize` handles that the same way.
+
+If the stuck check itself cannot scan the unpushed commits, nothing is pushed, and that tick counts as a failed push.
+
+After `SUTANDO_SYNC_PUSH_FAIL_ALERT` (default 3) failed pushes in a row, the owner gets one alert. A successful push resets the count.
+
 ## Conflict model
 
 Concurrent writes from two machines land on different branches (`host/<host-A>/<wsId>` and `host/<host-B>/<wsId>`); the merge happens locally on each host's next sync tick via git's standard 3-way merge. Same-file edits within the same minute on two hosts produce a normal git merge conflict that gets surfaced via stderr — `sync-workspace.sh` doesn't silently pick a winner.

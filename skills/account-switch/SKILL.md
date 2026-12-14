@@ -1,6 +1,6 @@
 ---
 name: account-switch
-description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code never travels as a chat message."
+description: "The core's account card in the owner's DM: which account the core (Codex or Claude) is signed in to, a switch to an account saved on this Mac (Codex core: restarts the core and confirms; self-run Claude core: through this Mac's Keychain, no restart), and adding another (self-run Claude core: a sign-in from the card, its code only in an encrypted box, or an Anthropic API key pasted into an encrypted box and used with no restart; Codex core: an OpenAI API key pasted into the same encrypted box, used through Codex's own login and a restart; elsewhere a pointer to Settings). Owner-only, DM-only; a sign-in code or API key never travels as a chat message."
 user-invocable: true
 ---
 
@@ -27,9 +27,11 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
-Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code or
-token in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
-encrypted box (a self-run Claude core) or in Settings, in the app's own box.
+Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
+token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
+encrypted box (a self-run Claude core, or a Codex core for an API key) or in Settings, in the app's own box. An API
+key pasted in chat is in the room's history: tell them to delete it (Anthropic Console or OpenAI dashboard) and add
+a new key with "Add API key…".
 
 ## The card
 
@@ -49,7 +51,7 @@ encrypted box (a self-run Claude core) or in Settings, in the app's own box.
   A file an earlier engine filed under the workspace id alone is read too and listed once under the
   account's current key. A button made before then never switches (that file was shared by everyone in
   the workspace, so it may hold another person now): it asks for a fresh card.
-- **Add another account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
+- **Add account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
   Anywhere else it answers with where to sign in: Settings → Connections → the Sutando (on this
   computer) row → "Switch account". The app's sign-in terminal shows the link and takes the code in its
   own box. Then the owner asks for the card again.
@@ -75,8 +77,35 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   (written whole). A failure puts the previous item back; a settings write that failed is read back
   first: the switch is told as made only when the new identity is in place and the Keychain item reads
   back as the new sign-in (by fingerprint); otherwise both stores are put back and read back, and the
-  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions move on their next request, within about a
-  minute." Running sessions re-read the item within about 30 s; the core is not restarted.
+  answer says "Nothing changed." only when they were, else what it could not confirm. Answer: "Switched to <label>. Sessions follow on their next request." Running sessions re-read the item within about 30 s; the core is not restarted.
+- **Only a working sign-in is switched to.** Before the write, a saved sign-in expiring within 5 minutes
+  is refreshed with its refresh token at Claude Code's token endpoint; the renewed one is saved back to
+  its item and used. Refused by the endpoint with `invalid_grant` (400/401/403): "<label>'s saved sign-in has expired, so I kept
+  the account in use. Tap "Add account" to sign <label> in again." No answer, another status, a refusal
+  without `invalid_grant` (a proxy's 403), or an
+  answer without a token and an expiry more than 5 minutes away is "I couldn't check …", never taken as working. Either way the folder is untouched.
+  When the folder is already on <label> with a sign-in no saved copy knows (a terminal `/login`),
+  "Use <label>" changes nothing, whatever the saved copy's state: it answers "You're already on <label>…"
+  with a fresh card whose "Replace saved sign-in" is the only way to keep the one in use; it never writes
+  the saved copy over it or sends the owner to "Add account". If that card can't be posted, the answer
+  says nothing changed and to open the account card again.
+  When the sign-in being left was not saved, the answer names that account, not the one switched to.
+- **Each saved sign-in is its own row.** A saved sign-in is keyed by its account id, organisation id and
+  email together, so two under one email never share a copy. When two saved sign-ins share an email, each
+  label names its organisation, the personal one included ("<email> · <email>'s Organization"); a
+  personal organisation is otherwise left out. Labels that still read alike get " #1", " #2".
+- **A sign-in known not to refresh is not offered as a switch.** When the token endpoint refuses a saved
+  sign-in's refresh token (`invalid_grant`), the list notes it (no secret). The card then shows that
+  account as "<label> (sign in again)", whose tap is the ordinary "Add account" (its words say so), and
+  says "<label> can't be switched to: its saved sign-in no longer works. Pick it in the menu to add an
+  account, and sign in to that same account and organisation: the sign-in is saved for whichever one you
+  choose on the sign-in page." The new sign-in is saved under the account it turns out to be, never
+  under the entry tapped. A check that
+  could not be made (no answer, a proxy's refusal, another status) never marks it. Saving that account's
+  sign-in again clears the note.
+- **Leaving an unsaved sign-in asks first.** While the card says the sign-in in use isn't saved, each
+  "Use" asks: "The sign-in in use isn't saved, so going back to it may need a new sign-in. To keep it,
+  cancel and tap "Replace saved sign-in" first. Switch anyway?" The switch is never refused.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists
@@ -86,11 +115,21 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
 - **Whose sign-in is in the folder** is told by the token, never by `.claude.json` or by time: the index
   keeps a fingerprint (16 hex of a hash) of each refresh token saved. A token saved under K means the
   folder is on K: the card marks K as current, K's copy is refreshed, and `.claude.json` is put back to K
-  if something rewrote it. A token new to this computer is saved only as a new entry, for an account
-  `.claude.json` names that has no saved copy yet. It never overwrites a saved copy: a late refresh
-  write-back of the previous account, a refresh that rotated the token (Claude Code stores the refresh
-  token a refresh answers with) and a sign-in made elsewhere look the same, and no non-secret fact tells
-  them apart. The card then says "The sign-in in use isn't saved: …" and offers **Replace saved
+  if something rewrote it. A token new to this computer is saved as a new entry, for an account
+  `.claude.json` names that has no saved copy yet. Over a saved copy it is saved only with proof: a late
+  refresh write-back of the previous account, a refresh that rotated the token (Claude Code stores the
+  refresh token a refresh answers with) and a sign-in made elsewhere look the same on this computer, so
+  on each card and before each switch the token's access token is asked about at Anthropic's profile
+  endpoint (`GET https://api.anthropic.com/api/oauth/profile`, the request Claude Code itself makes; the
+  token travels only as that request's bearer, a redirect is not followed). Only an answer naming the
+  same account id, organisation id and email as the account `.claude.json` names saves it over that
+  account's copy and records its fingerprint, so a sign-in whose token was rotated while in use is still
+  there to switch back to. The item is read again after the answer: if Claude Code refreshed it meanwhile,
+  nothing is saved. A switch reads the item once more just before it replaces it, whatever the checks
+  before it answered (this one, or the refresh of the saved sign-in): if it is no longer the item the
+  switch started from, it answers "The sign-in in use changed while I was checking, so I didn't switch to
+  <label>. Nothing changed. Tap it again." No answer, a refusal, a partial answer or another account's saves nothing:
+  the card then says "This sign-in isn't saved yet. …" and offers **Replace saved
   sign-in** with a confirm ("Keep this as the saved sign-in for <label>? I can't tell whose it is: choose
   this only if you signed in to <label> again or it was refreshed, not if you just switched away from
   another account."). The tap acts only
@@ -112,7 +151,9 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   `CLAUDE_CONFIG_DIR` a new folder `<workspace>/state/claude-add/home` (0700), `BROWSER=/usr/bin/true`, stdin a
   private FIFO, and no `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_OAUTH_*`, `ANTHROPIC_BASE_URL`,
   `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. A card ("Add account", its own id) shows "Open sign-in page", a
-  code box sealed to a public key made for this sign-in (`card_seal`), "Submit code" and "Cancel". The client
+  code box sealed to a public key made for this sign-in (`card_seal`), "Submit code" and "Cancel". The buttons of
+  this box and of the API key boxes carry the command kind `account-input`, not `account`, so a client that runs
+  account picks itself sends them to the core; a box posted earlier with `account` works until it expires. The client
   encrypts the pasted `code#state`; the gateway keeps only that ciphertext (`card_input`, `card_click.input_ref`);
   the card opens it once and writes it to the sign-in's stdin. A value that is missing or not sealed for this
   sign-in is dropped unread and ends it. On exit 0, `claude auth status --json` in that folder must say
@@ -132,19 +173,84 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   intent, and that card says so once. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
   `.credentials.json` are never read or written by an add.
+- **Sign in again on a self-run Claude core** (`claude_add.begin(renew=True)`). The signed-out card (`post
+  --signed-out`) leads with a "Sign in again" button (`card:account:core:signin`) on a self-run Claude core whose
+  folder keeps its sign-in in the Keychain. It is the Add account sign-in above, card titled "Sign in again",
+  with two differences: the account the core is already on is signed in too (its saved copy is replaced by the
+  new sign-in, never by the expired one), and on success `claude_signins.put_in_use` writes the new sign-in into
+  the core's folder item in place of the one there (the rest of the item kept, read back), `.claude.json` takes
+  its identity when it names another account, and the account left is saved as a switch saves it. Answer:
+  "Signed in again as <label>. Sessions follow on their next request." Nothing restarts. The core folder's item is
+  marked (a 16-hex hash, never the item) when the tap starts the sign-in; if the item differs from that mark at
+  the end (a switch made while the sign-in page was open), or the saved copy changed meanwhile, the new sign-in
+  is not put in use, and the card says it is saved. The mark is bound to the folder's item name, so the same
+  item copied to another folder does not pass. No Sign in again while the core signs its requests with an API
+  key (an `apiKeyHelper`, ours or another): the button is not offered, and a sign-in that finds one is saved,
+  not put in use, and the card says so. While the core
+  is signed out, the task watcher runs these taps itself (below).
+- **Add API key… on a self-run Claude core** (`scripts/claude_api_keys.py`). A card ("Add API key", its own id)
+  shows a box sealed to a key pair made for that one box (`card_seal`), "Save key" and "Cancel"; the owner pastes
+  an Anthropic key (`sk-ant-…`), optionally followed by a space and a name. The gateway keeps only ciphertext
+  (`card_input`); a value missing, unsealed or sealed for another box is dropped unread, and the answer says an
+  unencrypted key may have travelled in the clear. The key becomes a generic-password item of service
+  `Sutando saved Anthropic API key`, account its id (16 hex of a hash of the key), written with `security -i`;
+  `<workspace>/state/claude-api-keys.json` (0600) keeps only its last four characters and the name. Its label is
+  "API key · <last 4>" (then " · <name>"). Saving never switches. The box closes after 600 s.
+- **Use on an API key.** Claude Code (checked on 2.1.333) signs requests with the key its `apiKeyHelper` setting
+  prints whenever one is set, and leaves the folder's claude.ai sign-in unused meanwhile; it watches the folder's
+  `settings.json` and clears its cached key on a change. So "Use" sets `<folder>/settings.json` `apiKeyHelper`
+  to `/usr/bin/security find-generic-password -s 'Sutando saved Anthropic API key' -a <id> -w` (the rest of the
+  file kept, read back). The core and every worker sharing the folder move on their next request; nothing
+  restarts and the folder's Keychain item and `.claude.json` are untouched. "Use" on a subscription account takes
+  the setting out again, after switching the folder's sign-in when it is another account (a failed switch leaves
+  the key in use). An `apiKeyHelper` this card did not set is never changed: both kinds of "Use" are refused
+  while it is there. "Forget" deletes a key not in use (it still works until revoked in the Console).
+- **Add API key… on a Codex core** (`scripts/codex_api_keys.py`). The same sealed box, index and Keychain code
+  (`claude_api_keys.Kind`), its own card id (`core-account-add-openai-key`): an OpenAI key (`sk-…`, never
+  `sk-ant-…`), kept as service `Sutando saved OpenAI API key`, indexed in `state/codex-api-keys.json` (0600, last
+  four and name only). "Use" on it is a Codex switch (below): the key is read from the Keychain and given to
+  `codex login --with-api-key` on its stdin under the core's `CODEX_HOME`, so Codex's own `auth.json` is the only
+  file that holds it; then the core restarts. After the restart the login is checked in place (that file holds
+  the key's id), never through a Codex lookup, which would copy `auth.json` to a scratch home (`codex_account.snapshot`: the bytes checked are the bytes copied). A "Saved" row forgets a key the core's `auth.json` does not hold,
+  and keeps it when that file can't be read. An API-key `auth.json` whose key is one of these counts as saved, so
+  the core can switch from it to a ChatGPT account; any other API key is still never replaced.
+- **Quota on an API key.** No 5-hour or 7-day window applies, so `quota_availability` treats the core as having
+  no record while its folder names an `apiKeyHelper`: the sidebar block, the dashboard and `read-quota.py` show
+  no numbers (not 0%), and no limit hold binds.
 - **The choices are two rows** any client draws (the desktop, the web, a phone), each a `menu` row action
   of `reply` items (agent_panel v1; no client needs v2 for it). Saved accounts are not repeated as buttons; "Add another
   account" is also a button, for a client that draws no row menus. On the quota card (`--retry`) the
   "Account" row says "Not signed in" only for a refused login, never from the probe at the limit:
   - "Account" (its value the account in use): the account in use, marked " (current)" and disabled; each
-    other saved account (`card:account:core:<key>`, words "Use <account>"); "Add account…"
-    (`card:account:core:add`). At most 8 items: the others by label as many as fit, and the card's text
+    other saved account or API key (`card:account:core:<key>` / `card:account:core:apikey-<id>`, words
+    "Use <account>"); "Add account…" (`card:account:core:add`); on a self-run Claude core or a Codex core "Add API key…"
+    (`card:account:core:apikey-add`). At most 8 items: the others by label as many as fit, and the card's text
     says how many more are saved. A signed-out card lists no account in use.
   - "Runs on" (its value the runtime in use): Claude Code / Codex, the one in use marked and disabled,
     with the core runtime card's own words and commands (`card:runtime:core:<claude|codex>`).
   The card keeps `account_controls`, by which the desktop on the core's computer draws its own controls.
 
 ## The workers on the same sign-in
+
+A pool worker asked for its account in the owner's DM with it (`/account`, "switch account") posts a card of
+its own there, as itself (`worker-account-switch`). When it signs in from the core's folder, on a self-run
+Claude core, the card says so and lists the core's saved sign-ins. A "Use" there (`switch-ask.<key>`, a verb no
+client acts on itself, with no client-side question) never switches: the worker
+posts a confirmation card (`worker-account-switch-confirm`) that says it switches the core and every worker
+that shares its sign-in to that account, with "Switch the core and every worker" and "Keep the account in
+use". The confirm button carries a nonce the engine keeps (`switch-confirm.<nonce>`, in
+`state/account-card-keys.json`, one open confirmation per worker). Only the owner's tap on that button, in that
+DM, on that card, within 5 minutes and once, runs the same switch as the core's card on that shared folder.
+Cancel, a second tap, an older confirmation, a nonce issued in another DM, for another owner or for another
+account, a newer account card or a newer confirmation: nothing changes and the answer says so. The
+confirmation card is the one question the owner is asked.
+A tap on a worker's card is answered only as that worker, on its own connection. When the worker cannot be
+told (the lookup fails or finds none, two workers claim the DM, the worker has no connection of its own, the
+card was posted on another connection) or the card's ledger cannot be read, the tap is refused in one line and
+nothing changes: it is never handed to the core's handlers, and no card of the core's is posted.
+Adding an account or an API key stays on the core's card. A worker on a folder of its own, or one whose folder
+cannot be told, gets one line and no picks. Only the owner's click on that card, in that DM, acts; the
+worker's watcher runs it only for a card posted on a worker's own connection.
 
 Claude Code sessions that share one Claude folder pick up a sign-in made there by themselves, on
 their next request, unless the folder holds a stored sign-in file (`.credentials.json`). When the
@@ -160,6 +266,44 @@ their own Claude folder are not part of it. No sign-in is copied or stored for t
 sign-in file is only checked for, never opened: a core with no desktop store moves its workers onto
 whatever account the folder is signed in to.
 
+## A usage limit switches by itself
+
+On a self-run Claude core, a usage limit no longer waits for a tap. The monitor that sees the limit
+(the core's, or a pool worker's whose session signs in from the core's folder) runs
+`account_card.py auto-switch` before any card, and `scripts/limit_switch.py` decides:
+
+- **What it does.** Switches the core's folder to the next saved account through the same switch a
+  "Use" tap makes, starts the same worker move, and posts one line in the owner's DM, for example
+  "A hit its usage limit (resets 5:50 PM), so I switched to B." No card and no question. The core is
+  sent its one "continue" by the monitor, as after a tap.
+- **Which account.** `ACCOUNT_SWITCH_AUTO_ORDER` (comma-separated starts of account labels) first,
+  then the account whose usage window resets soonest, so quota about to expire is spent first: its
+  weekly reset as the quota record last kept it for that login, else its 5-hour one, and only a
+  reset still ahead. An account with no known reset comes after those with one; ties go to the most
+  recently used. Never the account in use, one marked "(sign in again)", one whose own limit is
+  remembered as still standing, or one the quota record shows refused or used up until a reset still
+  ahead. Nothing is checked beforehand: a saved sign-in the token
+  service refuses is found by the switch, skipped, and named in that one line.
+  A switch that fails without confirming
+  that nothing changed stops there: no other account is tried, and the account card follows.
+- **When it does not.** No other usable account, every other one at its own limit (the card's words
+  then name the earliest reset), a second limit within `ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN` minutes
+  (default 10) of the last automatic switch, a switch from the card under way, or the core's
+  "continue" from an earlier switch still unconfirmed: the account card follows as before. It also
+  stays out where a tap would not switch in place (a core the desktop switches, an API key in use, a
+  stored sign-in file, a worker on a folder of its own). Nor for one model's own limit (it, or the
+  refusal just above a limit menu, names the model in use) while the runtime offers another model:
+  that is the model switch's (`src/limit_auto_switch.py` `model_only`), and the card says only that
+  model is at its limit. An account whose limit reset is never switched back to by itself.
+- **Once.** Every monitor asks the one command, which holds one lock and keeps
+  `<workspace>/state/account-limit-switch.json` (which accounts hit a limit and until when, and the
+  last automatic switch). A limit shown by a session that is not yet on the folder's account is the
+  account already left, so a second session reporting the same limit changes nothing. If the session
+  still shows its limit three minutes after a switch, the account card follows after all.
+- **The setting.** `ACCOUNT_SWITCH_AUTO_ON_LIMIT` in this skill's `manifest.json` `config`, on by
+  default; it belongs to the core agent, and only the owner (the host's environment or `.env`)
+  changes it. `off` is the behaviour before this: the card, and a wait for the tap.
+
 ## A tap
 
 `src/agent_card.py click` routes a tap to `account_card.py reply` (the recorded handler). A "Runs on"
@@ -167,11 +311,21 @@ pick is handed as it is to `skills/runtime-switch/scripts/runtime_card.py`'s own
 owner's tap, in the DM the card was posted in, on a card this agent posted, acts
 (`agent_card.click_verdict`). A "Use" tap acts only for a key that card offered and the store still
 holds; a tap on the account already in use changes nothing; a second switch while one is under way is
-refused. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
+refused. A tap on a card a newer account card replaced (the card posted again, or the fresh card a switch
+posts) acts when the newer card offers the same choice; otherwise nothing acts: a "Use" of the account
+already in use answers "You're already on X.", anything else answers that the card was out of date, with
+the current card. The tap is the same from any client the owner uses (the desktop app, the web, a phone): it
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
-on a self-run Claude core (above).
+on a self-run Claude core (above). While the core cannot answer (out of usage, signed out, held at a limit),
+the task watcher acts on a tap itself (`src/switch_card_intercept.py`), the quota card's Retry goes to the
+limit hold, and a tap is never answered with a new card, which would replace the one tapped. The watcher
+claims such a tap before it runs the handler (`src/card_tap_outcome.py`): whoever reaches the task later, the
+watcher's retry or the core, answers from that record and never runs the tap again; an outcome that was never
+read (a timeout, lost output) is told as unconfirmed. A claim whose run can still finish holds the task for
+any other watcher, and the task's one result has one writer at a time (a publishing lease, reclaimed
+once its holder died or ran out, with the same recorded answer).
 
 A "Use" tap answers at once ("Switching the core to X. It restarts once this turn has finished…") and
 starts `account_card.py switch` detached, in its own session, because the core restarts. `switch`:
@@ -183,8 +337,12 @@ starts `account_card.py switch` detached, in its own session, because the core r
    shares the core's login and is not another holder. The owner signs in to that account with "Add another
    account" instead, which gives the core a login of its own;
 2. refuses, changing nothing, when the current `auth.json` exists but cannot be read or cannot be saved
-   to switch back to (an API key, a broken file); otherwise keeps it in memory and saves it in the store;
-3. writes the saved one as the core's `<CODEX_HOME>/auth.json` (0600);
+   to switch back to (an API key not saved by "Add API key…", a broken file); otherwise keeps it in memory and
+   saves it in the store;
+3. writes the saved one as the core's `<CODEX_HOME>/auth.json` (0600), or, for a saved API key, runs
+   `codex login --with-api-key` there with the key on stdin and reads the file back;
+   if that write fails and the previous sign-in can't be put back, it says "I can't confirm your previous
+   sign-in is back" (card "Not confirmed", audit `switch_account_outcome:<key>` `unknown`) and does not restart;
 4. runs `src/agent/graceful-restart.sh` (it waits for the core's turn to end, then
    `start-cli.sh --restart`; a seat core is replaced as a seat);
 5. waits for a fresh heartbeat from the core session (its session and tmux socket), asks Codex's own
