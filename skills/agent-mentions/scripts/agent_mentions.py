@@ -81,20 +81,11 @@ def prose(text: str) -> str:
     return _MXID.sub(" ", _URL.sub(" ", out))
 
 
-_SENTENCE_START = re.compile(r"(?:^|\n|[.!?][ \t]+)[ \t>*_-]*$")
-_VOCATIVE = re.compile(r"^[ \t]?[,:](?!\w)")
 
 
 def _pattern(tokens: tuple) -> "re.Pattern":
     body = r"[ \t._-]*".join(re.escape(t) for t in tokens)
     return re.compile(r"(?<![\w.-])(?P<at>@)?(?P<name>" + body + r")(?![\w@]|[-.:]\w)", re.I)
-
-
-def _addressed(scan: str, m: "re.Match") -> bool:
-    """A direct address: `@Name`, or `Name,` / `Name:` opening a line or sentence."""
-    if m.group("at"):
-        return True
-    return bool(_SENTENCE_START.search(scan[:m.start()]) and _VOCATIVE.match(scan[m.end():]))
 
 
 def _has_mxid(text: str, mxid: str) -> bool:
@@ -118,15 +109,15 @@ def mention_text(text: str) -> str:
     return _INLINE.sub(" ", "\n".join(kept))
 
 
-def unmentioned(text: str, table: dict) -> "list[tuple[str, str, bool]]":
-    """[(name as written, mxid, addressed)] for each agent named in prose without a real mention."""
+def unmentioned(text: str, table: dict) -> "list[tuple[str, str]]":
+    """[(name as written, mxid)] for each agent named in prose, not as `~Name`, without a real mention."""
     names = enforceable(table)
     scan, found = prose(text), {}
     for tokens in sorted(names, key=lambda t: -len("".join(t))):
         for m in _pattern(tokens).finditer(scan):
-            hit = _addressed(scan, m)
+            tilde = scan[:m.start()].endswith("~")
             scan = scan[:m.start()] + " " * (m.end() - m.start()) + scan[m.end():]
-            name, was = found.get(names[tokens], (m.group("name"), False))
-            found[names[tokens]] = (name, was or hit)
+            if not tilde:
+                found.setdefault(names[tokens], m.group("name"))
     live = mention_text(text)
-    return [(name, mxid, hit) for mxid, (name, hit) in found.items() if not _has_mxid(live, mxid)]
+    return [(name, mxid) for mxid, name in found.items() if not _has_mxid(live, mxid)]

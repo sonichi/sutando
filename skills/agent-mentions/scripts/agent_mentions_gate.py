@@ -98,9 +98,10 @@ def check(path, text: str) -> Tuple[str, str]:
         _note(f"cannot read the task or roster ({type(exc).__name__}: {exc})")
         return "", text
     confirmed = {m.lower() for m in members}
-    for name, mxid, hit in missing:
-        if not (hit and mxid.lower() in confirmed):
+    for name, mxid in missing:
+        if mxid.lower() not in confirmed:
             print(f'agent-mentions: "{name}" is named in prose without a mention; consider {mxid}',
                   file=sys.stderr)
-    lines = "; ".join(f'"{name}" is named without a mention: add {mxid}' for name, mxid, hit in missing if hit and mxid.lower() in confirmed)
+    lines = "; ".join(f'"{name}" is named without a mention: add {mxid}, or write ~{name} if it should not notify'
+                      for name, mxid in missing if mxid.lower() in confirmed)
     return (f"{lines}. A name in plain text notifies no one" if lines else ""), text

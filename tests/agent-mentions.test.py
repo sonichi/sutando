@@ -46,7 +46,7 @@ class Matcher(unittest.TestCase):
     TABLE = am.aliases([DOT, PRODEV, MUSE, DUET, DUET2, BLUE])
 
     def names(self, text, table=None):
-        return [(n, m) for n, m, _ in am.unmentioned(text, table or self.TABLE)]
+        return am.unmentioned(text, table or self.TABLE)
 
     def test_aliases_come_from_the_localpart_and_a_shared_prefix(self):
         self.assertIn(("dot",), self.TABLE[DOT])
@@ -61,15 +61,10 @@ class Matcher(unittest.TestCase):
         self.assertEqual(self.names(f"Ask Dot ({DOT}) to review."), [])
         self.assertEqual(self.names(f"Ask [Dot](https://matrix.to/#/{DOT}) to review."), [])
 
-    def addressed(self, text):
-        return [(n, a) for n, _, a in am.unmentioned(text, self.TABLE)]
-
-    def test_only_a_direct_address_blocks(self):
-        for text in ("Dot, please review.", "Looks fine.\nDot: can you look?", "@Dot take this", "Done. Dot, over to you."):
-            self.assertTrue(self.addressed(text) and all(a for _, a in self.addressed(text)), text)
-        for text in ("ask Dot to look", "Dot already reviewed it; no action needed.", "We won\u2019t ask Dot",
-                     "The plan was for Dot to review; it is already done.", "cc Dot", "waiting on Dot", "please Dot"):
-            self.assertTrue(self.addressed(text) and not any(a for _, a in self.addressed(text)), text)
+    def test_a_tilde_opts_one_mention_out(self):
+        self.assertEqual(self.names("~Pro-dev takes over; ~Dot's two blockers"), [])
+        self.assertEqual(self.names("~Dot said so, but Dot agrees"), [("Dot", DOT)])
+        self.assertEqual(self.names("Dot's two blockers"), [("Dot", DOT)])
 
     def test_the_mxid_must_be_a_token(self):
         ask = "Ask Dot to look "
@@ -158,22 +153,28 @@ class Gate(_Ws):
         self.assertIn(MUSE, why)
         self.assertNotIn(PRODEV, why)
 
-    def test_a_status_report_publishes_with_an_advisory(self):
-        why, err = self.refusal(self.task("task-1"), "Dot already reviewed it; no action needed.\n")
-        self.assertEqual(why, "")
-        self.assertIn(f'agent-mentions: "Dot" is named in prose without a mention; consider {DOT}', err)
+    CHI = "1. Pro-dev takes over #7247: clears Dot's two blockers; John's challenge follows.\n"
 
-    def test_each_direct_address_is_refused_with_the_mxid(self):
-        for body in ("Dot, please review", "Dot: can you look?", "@Dot take it", "Done. Dot, over to you."):
+    def test_prose_naming_agents_as_the_actor_is_refused_listing_both(self):
+        why, _ = self.refusal(self.task("task-1"), self.CHI)
+        self.assertIn(f'"Pro-dev" is named without a mention: add {PRODEV}, or write ~Pro-dev', why)
+        self.assertIn(f'"Dot" is named without a mention: add {DOT}', why)
+
+    def test_tagged_or_opted_out_publishes_and_one_tagged_refuses_the_other(self):
+        tagged = f"1. {PRODEV} takes over #7247: clears {DOT}'s two blockers.\n"
+        opted = "1. ~Pro-dev takes over #7247: clears ~Dot's two blockers.\n"
+        self.assertEqual(self.refusal(self.task("task-1"), tagged), ("", ""))
+        self.assertEqual(self.refusal(self.task("task-2"), opted), ("", ""))
+        why, _ = self.refusal(self.task("task-3"), f"{PRODEV} takes over; clears Dot's blockers.\n")
+        self.assertIn(DOT, why)
+        self.assertNotIn(PRODEV, why)
+
+    def test_every_untagged_mention_is_refused_not_only_a_direct_address(self):
+        for body in ("Dot already reviewed it; no action needed.", "ask Dot to look", "We won\u2019t ask Dot",
+                     "The plan was for Dot to review; it is already done.", "waiting on Dot", "cc Dot", "@Dot take it",
+                     "Dot, please review"):
             why, _ = self.refusal(self.task("task-1"), body + "\n")
             self.assertIn(f"add {DOT}", why, body)
-
-    def test_ask_dot_to_look_and_other_prose_is_advisory_only(self):
-        for body in ("ask Dot to look", "We won\u2019t ask Dot", "The plan was for Dot to review; it is already done.",
-                     "We're waiting on Dot's review.", "cc Dot", "please Dot"):
-            why, err = self.refusal(self.task("task-1"), body + "\n")
-            self.assertEqual(why, "", body)
-            self.assertIn(f"consider {DOT}", err, body)
 
     def test_a_quoted_or_fenced_mxid_is_not_a_mention(self):
         for body in (f"> {DOT}\nDot, look.", f"```\n{DOT}\n```\nDot, look.", f"Dot, {DOT}.evil.example"):
@@ -285,11 +286,13 @@ class PublishThroughTheGate(_Ws):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(path.read_text(), f"Ask {DOT} to look.\n")
 
-    def test_a_status_report_publishes_with_an_advisory(self):
+    def test_a_status_report_is_refused_until_tagged(self):
         path = self.task("task-12")
         proc = self.publish(path, "Dot already reviewed it; no action needed.\ncommitment: none\n")
+        self.assertEqual(proc.returncode, result_publish.EXIT_RESULT_GATE_REFUSED, proc.stderr)
+        self.assertIn("or write ~Dot if it should not notify", proc.stderr)
+        proc = self.publish(path, "~Dot already reviewed it.\ncommitment: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(f"consider {DOT}", proc.stderr)
 
     def test_a_dm_result_publishes(self):
         path = self.task("task-11", kind="dm")

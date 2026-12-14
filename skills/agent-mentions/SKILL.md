@@ -16,20 +16,18 @@ A result is refused (exit 4, nothing published) when all of these hold:
 - its task's attested header `channel_kind` is set and is not `dm` (read with
   `task_envelope.attested_task_headers`, so headers after the `task:` line count only when signed);
 - the body does not lead with a skip marker (`[no-send]`, `[REPLIED]`; grammar from `src/result_markers.py`);
-- outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent as a whole word
-  in an addressee position, and the body lacks that agent's full mxid as a token.
+- outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent in the task's
+  `room_members` as a whole word (a possessive such as "Dot's" counts), and the body lacks that
+  agent's full mxid as a token. No phrase or intent detection: every untagged name is refused.
 
-Only a direct address to an agent confirmed in the task's `room_members` blocks (a roster-only agent, with the list cut or absent, is advisory too); only a direct address blocks, by syntax: a bare `@Name` (no mxid), or `Name,` / `Name:` opening a line
-or sentence. Any other mention ("ask Dot to look", "Dot already reviewed it", "we won't ask Dot")
-is not refused: stderr gets `agent-mentions: "Dot" is named in prose without a mention; consider
-@<mxid>` and the result publishes unchanged. Verb-phrase and negation detection was left out as too
-fragile.
+To name an agent without notifying it, write `~Name` (a tilde directly before the name, `~Dot's`
+included); that mention is not counted. The mxid counts as a token: not inside a quoted line or code,
+and not as a prefix of a longer localpart or server name; trailing `.` or `,` and markdown link text
+or target are fine. A roster-only agent (the `room_members` list cut by `(+N more)` or absent) is
+advisory only: a stderr note, and the result publishes.
 
-The mxid counts as a token: not inside a quoted line or code, and not as a prefix of a longer
-localpart or server name (`...:s.space.evil.example`, `...:s.space-other`); trailing `.` or `,` and
-markdown link text or target are fine.
-
-The refusal lists each agent: `"Dot" is named without a mention: add @<mxid>`. Add the mxid and publish again.
+The refusal lists each agent: `"Dot" is named without a mention: add @<mxid>, or write ~Dot if it
+should not notify`.
 
 ## Roster
 
