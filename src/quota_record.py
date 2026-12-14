@@ -16,11 +16,18 @@ A session still on its launch account after its folder signs in to another files
 one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
+
+Usage report: `record_usage_report` files the plan rows of Claude Code's `/usage` report (SDKUsageReport,
+an experimental type), fetched by a fresh CLI on the session's folder, under that folder's sign-in, as the
+entry's `usage_report` block, which a status line write carries across; never while the session runs on
+another account than its folder. Unknown row kinds are ignored; a report with no row list writes nothing.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -101,6 +108,62 @@ def _carry(prev: dict, state: dict) -> None:
     if isinstance(prev.get("credential_state"), str):
         for k in ("credential_state", "credential_state_detail", "credential_state_at"):
             state[k] = prev.get(k)
+    if isinstance(prev.get(USAGE_REPORT), dict):
+        state[USAGE_REPORT] = prev[USAGE_REPORT]
+
+
+USAGE_REPORT = "usage_report"
+MAX_SCOPED_LANES = 4
+
+
+def _row_window(row: dict) -> Optional[dict]:
+    """The row's window; a percent over 100 is a limit reached (100), a negative or non-finite one no window."""
+    used = _number(row.get("percent"))
+    if used is None or not math.isfinite(used) or used < 0:
+        return None
+    reset = _parse_iso(row.get("resets_at"))
+    return {"used_pct": round(min(used, 100.0), 1), "resets_at": iso(reset) if reset is not None else None}
+
+
+def lanes_from_usage_report(report: Any) -> Optional[dict]:
+    """{"weekly_scoped": [{model, used_pct, resets_at}], "weekly_all"?, "session"?} from a usage
+    report's `rate_limits.limits`; None when no row is usable. Unknown kinds and malformed rows are skipped."""
+    limits = report.get("rate_limits") if isinstance(report, dict) else None
+    rows = limits.get("limits") if isinstance(limits, dict) else None
+    if not isinstance(rows, list):
+        return None
+    out: dict = {"weekly_scoped": []}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("kind"), str):
+            continue
+        win = _row_window(row)
+        if win is None:
+            continue
+        kind = row["kind"]
+        if kind == "weekly_scoped":
+            scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+            model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+            name = model.get("display_name")
+            name = " ".join(re.sub(r"[^A-Za-z0-9 .\-]", "", name).split())[:40] if isinstance(name, str) else ""
+            if name and len(out["weekly_scoped"]) < MAX_SCOPED_LANES:
+                out["weekly_scoped"].append({"model": name, **win})
+        elif kind in ("weekly_all", "session") and kind not in out:
+            out[kind] = win
+    return out if out["weekly_scoped"] or len(out) > 1 else None
+
+
+def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_after_s: float) -> Optional[dict]:
+    """The entry with its `usage_report` block replaced by `lanes`, read at `observed_at`; None (no
+    write) when the entry already holds a later report. Every other field is left as it is."""
+    prev = prev if isinstance(prev, dict) else {}
+    held = prev.get(USAGE_REPORT) if isinstance(prev.get(USAGE_REPORT), dict) else {}
+    before = _parse_iso(held.get("read_at"))
+    if before is not None and observed_at < before:
+        return None
+    state = {**prev, USAGE_REPORT: {**lanes, "read_at": iso(observed_at),
+                                    "stale_after_s": int(stale_after_s)}}
+    state.setdefault("source", SOURCE)
+    return state
 
 
 def _model(status: Any) -> str:
@@ -403,6 +466,30 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     return _update(workspace, lambda prev: route(
         prev, key, is_core,
         lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
+
+
+def session_off_its_folder(workspace) -> bool:
+    """Whether this session makes its requests on another account than its folder's sign-in (held,
+    pending or likely): a fresh CLI on that folder then reports an account the session is not on."""
+    return _account_change(workspace) is not None
+
+
+def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optional[float] = None,
+                        config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                        probed: Optional[str] = None) -> bool:
+    """Record one usage report, which a fresh CLI on `config_dir` fetched, under that folder's sign-in;
+    True when written. Nothing is written for a report with no row list, while the session is on
+    another account than its folder, or when the folder's sign-in is no longer `probed` (its account key)."""
+    lanes = lanes_from_usage_report(report)
+    if lanes is None or session_off_its_folder(workspace):
+        return False
+    at = time.time() if now is None else now
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, None)
+    if not bound or (probed is not None and key != probed):  # the key it is filed under is the one probed
+        return False
+    return _update(workspace, lambda prev: route(
+        prev, key, is_core, lambda e: record_from_usage_report(e, lanes, at, stale_after_s),
+        bound, identity), LOCK_WAIT_S)
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",

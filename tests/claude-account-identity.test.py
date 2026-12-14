@@ -119,6 +119,9 @@ class Display(unittest.TestCase):
 
 class Workspace(unittest.TestCase):
     def setUp(self):
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})  # no real `claude` spawned
+        off.start()
+        self.addCleanup(off.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name)

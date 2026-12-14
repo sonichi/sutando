@@ -296,7 +296,7 @@ class CardButtons(Base):
         self.assertEqual(ids, ["retry_now", "refresh_options", "open_terminal"],
                          "a seat shares the core's config dir: no model switch, no core action, no purchase")
         self.assertIn(SEAT, req.title)
-        self.assertIn(recovery.SEAT_MODEL_LOCKED, req.message, "the card says what the notice says")
+        self.assertIn(recovery.SEAT_MODEL_SWITCH, req.message, "the card says what the notice says")
 
     def test_live_seat_rate_limit_menu_card_offers_only_the_wait_choices(self):
         req = self.card(kind="selection", prompt=LIMIT_MENU, seat=SEAT)
@@ -408,7 +408,7 @@ class Executor(Base):
         run, owed = Run(), []
         [receipt] = self.run_pending(run, seat=SEAT, owed=owed)
         self.assertEqual((receipt["outcome"], run.calls, owed), ("refused", [], []))
-        self.assertIn(recovery.SEAT_MODEL_LOCKED, receipt["reason"], "refused by the seat guard, not the list")
+        self.assertIn(recovery.SEAT_MODEL_SWITCH, receipt["reason"], "refused by the seat guard, not the list")
 
     def test_seat_retry_resends_the_refused_turn(self):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)

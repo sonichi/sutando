@@ -12,7 +12,9 @@ Lookup order (read_cloud_auth):
      workspace, legacy Electron location.
   2. The desktop host's Keychain session. The Tauri host stores the sutk_ ONLY
      there, under a key bound to the origin it was minted against
-     (cloud_session.rs origin_key_suffix — mirrored byte-for-byte below).
+     (cloud_session.rs origin_key_suffix — mirrored byte-for-byte below): the
+     Cloud of the homeserver it signed in to, which resolve_cloud_origin finds
+     through the install's primary connection.
      Under the desktop host (SUTANDO_APP_SUPPORT in the core's environment, or
      SUTANDO_PACKAGED=1 on the sidecar) the Keychain is the ONLY record
      consulted: it is the session the app is signed into, the host writes no
@@ -101,9 +103,24 @@ def origin_vault_key(origin: str) -> str:
     return f"AG2_CLOUD_TOKEN_{slug}_{fnv1a64(origin):016X}"
 
 
-def resolve_cloud_origin() -> str:
-    """The env override, with a retired production origin read as the current one."""
-    return normalize_base(os.environ.get("AG2_CLOUD_ORIGIN", ""))
+def resolve_cloud_origin(workspace: Path | None = None) -> str:
+    """The env override, with a retired production origin read as the current one; unset, the Cloud
+    of this install's DotSpace, whose server the primary connection in `workspace` names when no
+    identity variable does (the desktop host sets neither, and keys its session by that Cloud)."""
+    override = os.environ.get("AG2_CLOUD_ORIGIN", "")
+    if override.strip():
+        return normalize_base(override)
+    return normalize_base(dotspace.default_cloud_origin(primary_server=_primary_server(workspace)))
+
+
+def _primary_server(workspace: Path | None) -> str:
+    """The primary connection's server; "" where the record cannot be read, which leaves the
+    identity variables and the legacy entry to decide, as before the record existed."""
+    try:
+        import connections
+        return connections.primary_server(workspace)
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def keychain_get(key: str) -> str | None:
@@ -124,10 +141,13 @@ def keychain_get(key: str) -> str | None:
 
 
 def keychain_candidates(get: Callable[[str], str | None] | None = None, *,
-                        signed_out_is_terminal: bool = False) -> Iterator[tuple[str, str]]:
-    """Every (apiBase, token) the Keychain holds, in read_keychain_auth's order."""
+                        signed_out_is_terminal: bool = False,
+                        workspace: Path | None = None,
+                        origin: str | None = None) -> Iterator[tuple[str, str]]:
+    """Every (apiBase, token) the Keychain holds, in read_keychain_auth's order; `origin` names
+    the Cloud to look up instead of this install's."""
     get = get or keychain_get  # resolved at call time, so a patched reader is honoured
-    origin = resolve_cloud_origin()
+    origin = normalize_base(origin) if origin else resolve_cloud_origin(workspace)
     if signed_out_is_terminal and get(origin_vault_key(origin)) == SIGNED_OUT_SENTINEL:
         return
     # (origin the credential belongs to, key it is stored under): a token is only ever paired
@@ -239,7 +259,7 @@ def _candidates(ws: Path, keychain_auth: Callable[[], tuple] | None,
         if tok:
             yield base, tok
     else:
-        yield from keychain_candidates(keychain_get, signed_out_is_terminal=host)
+        yield from keychain_candidates(keychain_get, signed_out_is_terminal=host, workspace=ws)
     base, tok = _metering_env_auth()
     if tok:
         yield base, tok

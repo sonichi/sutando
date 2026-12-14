@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code status line command: records the input's `rate_limits` into
 state/quota-state.json (src/quota_record.py) and, in the core's own session, its model
-(src/core_session_model.py), then prints the passthrough status
+(src/core_session_model.py), starts a due usage report fetch for a subscriber's account
+(usage_report.py, detached), then prints the passthrough status
 line's output unchanged, or a short line of its own. Never fails, never waits long.
 """
 from __future__ import annotations
@@ -29,10 +30,25 @@ def _short_line(status) -> str:
         used = win.get("used_percentage") if isinstance(win, dict) else None
         if isinstance(used, (int, float)) and not isinstance(used, bool):
             parts.append(f"{label} {used:g}%")
+    parts += [f"{lane['model']} {lane['used_pct']:g}%" for lane in _scoped_lanes()]
     who = _account_label()
     if who:
         parts.append(who)
     return " · ".join(parts)
+
+
+def _scoped_lanes() -> list:
+    """This session's account's fresh model-scoped weekly lanes from the quota record; [] if none."""
+    try:
+        import quota_record
+        import quota_status
+        import statusline_config as cfg
+        from claude_account import account_key
+        rec = quota_record.read(quota_record.quota_path(cfg.workspace()))
+        held = rec.get("accounts") if isinstance(rec.get("accounts"), dict) else {}
+        return quota_status.scoped_lanes(held.get(account_key(os.environ.get("CLAUDE_CONFIG_DIR"))))
+    except Exception:  # noqa: BLE001
+        return []
 
 
 PREVIOUS = "previous account"
@@ -97,6 +113,13 @@ def main() -> None:
     try:
         import core_session_model
         core_session_model.record_statusline(cfg.workspace(), status)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import quota_record
+        import usage_report
+        if quota_record.windows_from_statusline(status) is not None:  # a subscriber's session
+            usage_report.maybe_spawn(cfg.workspace(), os.environ.get("CLAUDE_CONFIG_DIR"))
     except Exception:  # noqa: BLE001
         pass
     try:

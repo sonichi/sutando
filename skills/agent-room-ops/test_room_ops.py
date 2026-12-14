@@ -365,19 +365,136 @@ class MediaTests(EnvCase):
         open(big, "wb").write(b"x" * (md.MAX_BYTES + 1))
         self.assertIn("exceeds", md.send_media(ROOM, big, HS, gate=None)["reason"])
 
+    def _action_upload(self, placed=None, answered=True):
+        calls = []
+
+        def fake(verb, room_id, action, arguments, **kw):
+            calls.append((verb, room_id, action, arguments, kw))
+            result = {"mxc": "mxc://hs/m", "event_id": "$up"}
+            if answered:
+                result["thread_root"] = placed
+            return {"ok": True, "state": "done", "operation_id": "ro-1", "result": result}
+        return calls, mock.patch.object(md._action, "run", side_effect=fake)
+
     def test_send_success(self):
-        os.environ["RELAY_URL"] = "https://r"
-        cap = {}
-
-        def fake(method, url, headers=None, data=None):
-            cap["data"] = data
-            return 200, b"{}", {}
-
-        with mock.patch.object(md, "http_request", side_effect=fake):
+        calls, patched = self._action_upload()
+        with patched, mock.patch.object(md, "http_request", side_effect=AssertionError("media route")):
             res = md.send_media(ROOM, self.f, HS, gate=None, caption="c")
         self.assertTrue(res["ok"])
-        sent = json.loads(cap["data"])
-        self.assertEqual(base64.b64decode(sent["content_b64"]), b"IMG")
+        verb, room_id, action, sent, kw = calls[0]
+        self.assertEqual((verb, room_id, action), ("execute", ROOM, "room.media.upload"))
+        self.assertEqual(base64.b64decode(sent["data_b64"]), b"IMG")
+        self.assertEqual((sent["mime"], sent["filename"], sent["post"], sent["caption"]),
+                         ("image/png", "ok.png", True, "c"))
+        self.assertNotIn("thread_root", sent)   # no flag -> main timeline, as before
+        self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, None))
+        self.assertEqual((res["via"], res["thread_root"], res["placement"], res["event_id"]),
+                         ("action", None, "top_level", "$up"))
+
+    def test_send_forwards_thread_root_and_reports_the_placement(self):
+        calls, patched = self._action_upload(placed=EV)
+        out = io.StringIO()
+        with patched, contextlib.redirect_stdout(out):
+            rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0][3]["thread_root"], EV)
+        printed = json.loads(out.getvalue())
+        self.assertEqual((printed["ok"], printed["via"], printed["thread_root"], printed["placement"]),
+                         (True, "action", EV, "thread"))
+
+    def test_send_task_file_and_operation_id_reach_the_action_without_asked_by(self):
+        task = os.path.join(self.tmp, "task-1.txt")
+        open(task, "w").write("source: voice\ntask: post the chart\n")   # names no room sender
+        calls, patched = self._action_upload()
+        with patched, contextlib.redirect_stdout(io.StringIO()):
+            rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--task-file", task,
+                                 "--operation-id", "op-7"])
+        self.assertEqual(rc, 0)
+        kw = calls[0][4]
+        self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, "op-7"))
+
+    def test_send_into_a_thread_the_action_does_not_confirm_is_not_ok(self):
+        for placed, answered, state, placement in ((None, True, "placement_mismatch", "top_level"),
+                                                   (None, False, "uncertain", "unknown")):
+            calls, patched = self._action_upload(placed=placed, answered=answered)
+            out = io.StringIO()
+            with self.subTest(state=state), patched, contextlib.redirect_stdout(out):
+                rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
+            printed = json.loads(out.getvalue())
+            self.assertEqual(len(calls), 1)   # posted once, never retried
+            self.assertEqual((rc, printed["ok"], printed["state"], printed["placement"]),
+                             (1, False, state, placement))
+            self.assertIn("do NOT send it again", printed["reason"])
+
+    def test_send_reports_a_held_or_refused_upload_as_not_ok(self):
+        with mock.patch.object(md._action, "run", return_value={
+                "ok": False, "state": "held", "operation_id": "ro-2", "reason": "waiting for its approval"}):
+            res = md.send_media(ROOM, self.f, HS, gate=None, thread_root=EV)
+        self.assertEqual((res["ok"], res["state"], res["thread_root"], res["placement"]),
+                         (False, "held", None, "unknown"))
+        self.assertIn("approval", res["reason"])
+
+    def test_send_over_the_action_cap_without_the_flag_leaves_the_payload_unthreaded(self):
+        os.environ["RELAY_URL"] = "https://r"
+        for body in (b"", b"ok"):
+            cap = {}
+
+            def fake(method, url, headers=None, data=None):
+                cap["url"], cap["data"] = url, data
+                return 200, body, {}
+
+            with self.subTest(body=body), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action over the cap")), \
+                    mock.patch.object(md, "http_request", side_effect=fake):
+                res = md.send_media(ROOM, self.f, HS, gate=None)
+            self.assertTrue(cap["url"].endswith("/media"))
+            sent = json.loads(cap["data"])
+            self.assertEqual(base64.b64decode(sent["content_b64"]), b"IMG")
+            self.assertNotIn("thread_root", sent)
+            # The answer names no placement: the upload is ok, where it landed is not claimed.
+            self.assertEqual((res["ok"], res["via"], res["thread_root"], res["placement"]),
+                             (True, "media_route", None, "unknown"))
+
+    def test_send_over_the_action_cap_refuses_a_thread_or_operation_id_before_any_upload(self):
+        os.environ["RELAY_URL"] = "https://r"
+        for flags, said in ((["--thread-root", EV], "into a thread is not supported yet"),
+                            (["--operation-id", "op-7"], "cannot honour --operation-id")):
+            out = io.StringIO()
+            with self.subTest(flags=flags), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                    contextlib.redirect_stdout(out), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action called")), \
+                    mock.patch.object(md, "http_request", side_effect=AssertionError("media route called")):
+                rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, *flags])
+            printed = json.loads(out.getvalue())
+            self.assertEqual((rc, printed["ok"]), (1, False))
+            self.assertIn("too large for the room.media.upload Action", printed["reason"])
+            self.assertIn(said, printed["reason"])
+
+    def test_send_over_the_action_cap_with_no_gateway_posts_nothing(self):
+        with mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                mock.patch.object(md, "http_request", side_effect=AssertionError("posted")):
+            res = md.send_media(ROOM, self.f, HS, gate=None)
+        self.assertEqual((res["ok"], res["reason"]), (False, "no gateway configured"))
+
+    def test_send_refuses_an_empty_thread_root_before_either_upload_path(self):
+        for value in ("", "  "):
+            out = io.StringIO()
+            with self.subTest(value=value), contextlib.redirect_stdout(out), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action called")), \
+                    mock.patch.object(md, "http_request", side_effect=AssertionError("media route called")):
+                rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--thread-root", value])
+            self.assertEqual(rc, 0)
+            printed = json.loads(out.getvalue())
+            self.assertFalse(printed["ok"])
+            self.assertIn("--thread-root was given empty", printed["reason"])
+
+    def test_send_refuses_a_malformed_thread_root_before_any_network_call(self):
+        os.environ["RELAY_URL"] = "https://r"
+        with mock.patch.object(md, "http_request", side_effect=AssertionError("posted unthreaded")), \
+                mock.patch.object(md._action, "run", side_effect=AssertionError("posted unthreaded")):
+            res = md.send_media(ROOM, self.f, HS, gate=None, thread_root="abc")
+        self.assertFalse(res["ok"])
+        self.assertIn("thread_root must be a Matrix event id", res["reason"])
 
 
 # ----- react ----- #

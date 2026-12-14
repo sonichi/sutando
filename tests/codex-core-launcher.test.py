@@ -122,6 +122,8 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/agent/tmux-socket-guard.sh",
             "src/agent/core-runtime-record.sh",
             "src/agent/core-window.sh",
+            "src/agent/core-monitor.sh",
+            "src/core_monitor_reload.py",
             "src/agent/launch-path.sh",
             "src/claude_config_dir.sh",
             "src/local_services.sh",
@@ -145,6 +147,8 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/delivery/__init__.py",
             "src/delivery/worker-stage.sh",
             "src/delivery/pane_gate.py",
+            # pane_gate and hitl/tui_gate read the limit wording from here.
+            "src/limit_wording.py",
             # pane_gate reads whether a sign-in followed the last limit banner.
             "src/worker_auth_state.py",
             # pane_gate consults the proxy's quota record through this authority.

@@ -4,6 +4,8 @@
 Two readers consult reviewer-stands.json — lookup.py and notify_reviewers.py.
 A store whose readers disagree about what a collision MEANS is worse than one
 with no union at all, so the policy lives here and neither reader restates it.
+Which sources it merges is collab_map.roster_sources' call: the shared Commons map
+when configured, these host files only as its fallback.
 """
 from __future__ import annotations
 
@@ -272,7 +274,7 @@ def _rows_equal(a, b) -> bool:
 
 
 def roster_union(paths, kinds=None) -> dict:
-    """(host, path) pairs, NEAREST FIRST -> merged rows.
+    """(host, path or already-read roster dict) pairs, NEAREST FIRST -> merged rows.
 
     LOCAL WINS a key collision; the differing peer row is KEPT under
     `<key>@<host>` rather than dropped, because a lost row and a row nobody
@@ -287,7 +289,7 @@ def roster_union(paths, kinds=None) -> dict:
     """
     merged: dict = {}
     for host, p in paths:
-        data = json.loads(Path(p).read_text())
+        data = p if isinstance(p, dict) else json.loads(Path(p).read_text())
         if not isinstance(data, dict):
             raise SystemExit(f"roster at {p} is not an object")
         for key, row in data.items():

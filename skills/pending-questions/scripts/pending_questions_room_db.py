@@ -17,8 +17,9 @@ its held entry; a held entry with no row waits (not yet in the room), or is done
 locally; a local close naming neither is `pending_close`. `unavailable: True` and `done: None`
 when the room cannot be read — never a zero. `reconcile_pass(workspace)` is the explicit pass
 (outbox replay, local closes, stale marks, the transitional legacy ingest, the history
-backfill); `ask_owner` queues and holds its new question before room work, then reconciles after
-its row is confirmed, and writes no row when
+backfill, retiring the unclicked card of a row closed without `resolve`); `ask_owner` queues
+and holds its new question before room work, then reconciles after its row is confirmed, and
+writes no row when
 the outbox could not hold the question; a confirmed row commits the history marker BEFORE
 its outbox entry is deleted, and keeps the entry when that commit fails. `resolve` closes
 the row (committing the history marker first when the row is in view and the marker is not;
@@ -42,6 +43,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +54,8 @@ for _p in (REPO / "src", HERE):
         sys.path.insert(0, str(_p))
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
+import pending_questions_room_question as room_q
+from pending_questions_outbox import RoomAnswers, RoomAsks
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
 from pending_questions_store import (DB_SCHEMA, INCOMPLETE, TERMINAL, GuardFailed, Outbox, Question,
@@ -73,6 +77,12 @@ ROOM_KEY = "PENDING_QUESTIONS_ROOM"
 URL_KEY = "PENDING_QUESTIONS_COLLAB_URL"
 # `resolve`'s answer when the room saw the row and refused the close (closed already, no such row).
 REFUSED_PREFIX = "room database: not changed"
+# The journal's only proof that an Action was not applied.
+JOURNAL_FAILED = frozenset({"failed"})
+# What an ask's own record must carry before any question is bound to it.
+ASK_FACTS = ("room", "owner", "prompt", "operation_id")
+# The platform's longest question expiry, plus a day: past it no record of an ask is needed.
+ROOM_ASK_KEEP_SEC = 8 * 86400
 
 
 def skill_scripts(workspace: Path) -> Optional[Path]:
@@ -159,17 +169,52 @@ def _held_snapshot(ws: Path) -> tuple:
     return {e["ask_id"] for e in HeldRecords(ws).entries()}, {it["ask_id"]: it for it in outbox_items(ws)}
 
 
-def reconcile_pass(workspace: Path, environ=None) -> dict:
-    """The explicit pass: {"flushed", "closed", "moved", "errors"}; without a store, one error."""
+def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
+    """The explicit pass: {"flushed", "closed", "moved", "retired", "errors"}; without a store, one error."""
     from util_paths import host_label
     ws = Path(workspace)
     store, where = room_store(ws, environ)
     if store is None:
-        return {"flushed": [], "closed": [], "moved": [], "errors": [f"room database: not used ({where})"]}
+        return _room_question_pass(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
+                                        "errors": [f"room database: not used ({where})"]})
     try:
-        return reconcile_pending(store, ws, host_label())
+        out = reconcile_pending(store, ws, host_label())
     except Exception as e:  # noqa: BLE001
-        return {"flushed": [], "closed": [], "moved": [], "errors": [f"{type(e).__name__}: {e}"]}
+        return _room_question_pass(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
+                                        "errors": [f"{type(e).__name__}: {e}"]})
+    out["retired"] = []
+    try:
+        _retire_closed_cards(ws, store, manager, out["retired"])
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"decision cards: {type(e).__name__}: {e}")
+    return _room_question_pass(ws, out)
+
+
+def _room_question_pass(ws: Path, out: dict) -> dict:
+    """The pass's room-question part: requested questions never linked are looked up, and confirmed
+    answers still held are applied. `out["room_questions"]` lists what changed; a failure is an error."""
+    try:
+        out["room_questions"] = [f"{a}: {msg}" for a, verdict, msg in reconcile_room_asks(ws) if verdict != "waiting"]
+        out["room_questions"] += [f"{r['ask_id']}: {r['message']}" for r in apply_room_answers(ws)]
+    except Exception as e:  # noqa: BLE001
+        out.setdefault("room_questions", [])
+        out["errors"].append(f"room questions: {type(e).__name__}: {e}")
+    return out
+
+
+def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:
+    """Retire each unclicked card whose row was closed without `resolve` (in the database), appending
+    to `gone` as it goes; a clicked card is left to `clicks`, which settles it stale."""
+    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
+    manager = manager or cards.manager_for(ws)
+    live = [r for r in manager.active() if r.runtime == cards.CARD_RUNTIME and r.status == STATUS_PENDING]
+    if not live:
+        return
+    status = {e["ask_id"]: e["status"] for e in store.entries()}  # one room read, before any cancel
+    for req in live:
+        ask_id = (req.subject or {}).get("ask_id") or req.guard
+        if ask_id and status.get(ask_id) in TERMINAL and cards.cancel_if_pending(manager, req.id):
+            gone.append(req.id)
 
 
 def gather(workspace: Path, environ=None) -> dict:
@@ -422,6 +467,236 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
     if urgency == "live":
         out["macos"], out["macos_fix"] = core_ask.notify_macos(f"Question: {question}")
     return out
+
+
+def _reconcile_now(ws: Path, out: dict) -> None:
+    """Apply a re-held question to its row now; a failure leaves it held for the next reconcile."""
+    from util_paths import host_label
+    store, where = room_store(ws)
+    if store is None:
+        out["db_error"] = f"room database: not used ({where}); held in the outbox"
+        return
+    try:
+        with getattr(store, "operation", nullcontext)():
+            out["reconcile"] = reconcile_pending(store, ws, host_label())
+            if out["ask_id"] in out["reconcile"].get("flushed", []):
+                out["outbox"], out["record"] = None, store.where(out["ask_id"])
+    except Exception as e:  # noqa: BLE001
+        out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
+
+
+def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
+    """The question this ask's own operation posted, by the platform's records: (FOUND, {question_id,
+    operation, created_by}), (ABSENT, None) when the platform holds no such operation and this
+    host's journal shows no ask of the task that may have posted, else (UNKNOWN, None). Looked up
+    by the stored operation id and by each ask the journal ties to the task; a question counts
+    only when its room, target, prompt and choices are the ask's and its creator is the agent the
+    operation is bound to. `only` narrows it to one question id."""
+    room, tid = rec.get("room"), str(rec.get("task_id") or "")
+    if not all(isinstance(rec.get(k), str) and rec[k] for k in ASK_FACTS) or not isinstance(rec.get("options"), list):
+        return room_q.UNKNOWN, None             # an ask record that cannot bind a question binds none
+    journal = room_q.asks_in_journal(ws, tid) if tid else {}
+    absent = journal is not None
+    for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):
+        if (journal or {}).get(op) in JOURNAL_FAILED:
+            continue
+        state, found, _ = room_q.lookup_operation(ws, room, op)
+        if state == room_q.FOUND:
+            if only is not None and found["question_id"] != only:
+                absent = False                  # it posted a question, and not the one named
+                continue
+            seen, rcpt, _ = room_q.inspect_question(ws, room, found["question_id"])
+            if seen != room_q.FOUND:
+                absent = False                  # posted, and its record cannot be read
+            elif not room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt"),
+                                       options=rec["options"], creator=found["actor"]):
+                return room_q.FOUND, {"question_id": found["question_id"], "operation": op,
+                                      "created_by": rcpt.get("created_by")}
+            continue                            # else another question of the same task
+        if state != room_q.ABSENT or op in (journal or {}):
+            absent = False                      # an ask the journal dispatched may have posted
+    return (room_q.ABSENT if absent else room_q.UNKNOWN), None
+
+
+def _link(ws: Path, ask_id: str, found: dict) -> dict:
+    out = core_ask.room_question_linked(ws, ask_id, found["question_id"], operation=found["operation"],
+                                        created_by=found["created_by"])
+    _reconcile_now(ws, out)
+    return out
+
+
+def _ask_as_text(ws: Path, ask_id: str, why: str) -> dict:
+    out = core_ask.room_question_failed(ws, ask_id, why)
+    _reconcile_now(ws, out)
+    return out
+
+
+WAITING = ("whether it was posted cannot be told yet; it stays the ask, with no text beside it, until a "
+           "posted question would have expired")
+
+
+def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict:
+    """The asker says it posted the room question: its row names the question id only once the
+    platform shows that this ask's own operation posted that question, with the ask's room, target,
+    prompt and choices. ValueError otherwise, with nothing changed."""
+    ws = Path(workspace)
+    if not core_ask.QUESTION_ID_RE.match(question_id or ""):
+        raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
+    rec = core_ask.held_room_ask(ws, ask_id)
+    if rec.get("question_id"):
+        return core_ask.room_question_linked(ws, ask_id, question_id)
+    state, found = _posted_question(ws, rec, only=question_id)
+    if state != room_q.FOUND:
+        raise ValueError(f"{question_id} is not shown to be the question {ask_id}'s own operation posted"
+                         + ("" if state == room_q.ABSENT else " (its records could not all be read; a later "
+                                                              "reconcile pass links it once they can)"))
+    return _link(ws, ask_id, found)
+
+
+def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
+    """The asker says it could not post it. Text goes out only once the platform holds no such
+    question; a posted one is linked, and an outcome that cannot be told is left held. The result
+    carries `verdict` (text | linked | waiting) and `message`."""
+    ws = Path(workspace)
+    rec = core_ask.held_room_ask(ws, ask_id)
+    if rec.get("question_id"):
+        raise ValueError(f"{ask_id} was posted as room question {rec['question_id']}; it is not asked again as text")
+    verdict, msg, out = _reconcile_ask(ws, ask_id, rec, why=why)
+    return {**(out or {"ask_id": ask_id}), "verdict": verdict, "message": msg}
+
+
+def _epoch(stamp) -> float:
+    try:
+        return datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str = "") -> tuple:
+    """(linked | text | waiting, message, the link's or the text's own result) for one requested
+    question never linked. Text only when the platform holds no such question (`_posted_question`),
+    and never with `text` off (a task just woken by an answer may be this very question's)."""
+    state, found = _posted_question(ws, rec)
+    if state == room_q.FOUND:
+        out = _link(ws, ask_id, found)
+        return "linked", f"it was posted as room question {found['question_id']}; its row names it now", out
+    if state != room_q.ABSENT or not text:
+        return "waiting", WAITING, None
+    reason = "the platform holds no such question" + (f"; {why}" if why else "")
+    return "text", "the platform holds no such question; asked as text in the same DM instead", \
+        _ask_as_text(ws, ask_id, reason)
+
+
+def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: Optional[str] = None,
+                        min_age: float = core_ask.ROOM_QUESTION_LINK_GRACE_SEC, text: bool = True) -> list:
+    """[(ask id, linked | text | waiting, message)] for each requested room question not linked
+    `min_age` after it was recorded, or after its last look-up; `task_id` narrows it to one task's.
+    A record older than any question could stay open is dropped."""
+    ws = Path(workspace)
+    now = time.time() if now is None else now
+    asks, out = RoomAsks(ws), []
+    for ask_id, rec in asks.entries():
+        saved = _epoch(rec.get("saved_at"))
+        if now - saved > ROOM_ASK_KEEP_SEC:
+            asks.delete(ask_id)
+            continue
+        if rec.get("question_id") or (task_id is not None and rec.get("task_id") != task_id):
+            continue
+        if now - max(saved, _epoch(rec.get("checked_at") or "")) < min_age:
+            continue
+        verdict, msg, _ = _reconcile_ask(ws, ask_id, rec, text)
+        if verdict == "waiting":
+            asks.checked(ask_id, now)
+        out.append((ask_id, verdict, msg))
+    return out
+
+
+def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
+    """Close the row a confirmed answer names. The answer is dropped only once the row is closed,
+    a local close record stands in for it, or the room refuses the close; else it is kept."""
+    try:
+        ok, msg = resolve(ws, ask_id, "Answered")
+    except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
+        ok, msg = False, f"not closed ({type(e).__name__}: {e})"
+    if ok or msg.startswith(REFUSED_PREFIX):
+        RoomAnswers(ws).delete(ask_id)
+        RoomAsks(ws).delete(ask_id)
+    else:
+        msg += "; the confirmed answer is kept and applied on the next pass"
+    return {"ask_id": ask_id, "question_id": rcpt.get("question_id"), "receipt": rcpt, "closed": ok, "message": msg}
+
+
+def apply_room_answers(workspace: Path) -> list:
+    """Apply each confirmed answer still held; one result per answer, as `room_question_answered`."""
+    ws = Path(workspace)
+    return [_apply_answer(ws, ask_id, rec.get("receipt") or {}) for ask_id, rec in RoomAnswers(ws).entries()]
+
+
+def room_question_answered(workspace: Path, task: dict) -> list:
+    """Close the row of each room question this task asked that the platform's own record shows
+    answered by the person it was asked of: [{ask_id, question_id, receipt, closed, message}].
+    `task` is the woken task's attested facts ({task_id, room, owner}); nothing is read from its
+    text. A confirmed answer is held before the row is touched, so a store that is down loses none."""
+    ws = Path(workspace)
+    tid = str((task or {}).get("task_id") or "")
+    out = apply_room_answers(ws)
+    if not tid:
+        return out
+    reconcile_room_asks(ws, task_id=tid, min_age=0, text=False)
+    for ask_id, rec in RoomAsks(ws).entries():
+        if rec.get("task_id") != tid:
+            continue
+        qid, base = rec.get("question_id"), {"ask_id": ask_id, "question_id": rec.get("question_id"),
+                                             "receipt": None, "closed": False}
+        if any(task.get(k) and task[k] != rec.get(k) for k in ("room", "owner")):
+            out.append({**base, "message": "left open: this task is not from the room and person it was asked of"})
+            continue
+        if not qid:
+            out.append({**base, "message": "left open: whether it was posted cannot be told yet"})
+            continue
+        state, rcpt, why = room_q.inspect_question(ws, rec["room"], qid)
+        if state != room_q.FOUND:
+            out.append({**base, "message": f"left open: its record could not be read ({why}); run this again"})
+            continue
+        if rcpt["status"] != "answered":
+            out.append({**base, "receipt": rcpt, "message": f"left open: the question is {rcpt['status']}; "
+                                                            "the reminder re-raises it"})
+            continue
+        lacks = [k for k in (*ASK_FACTS, "created_by", "linked_operation")
+                 if not isinstance(rec.get(k), str) or not rec[k]]
+        if lacks or not isinstance(rec.get("options"), list):
+            out.append({**base, "receipt": rcpt, "message": "left open: the ask's own record is incomplete (no "
+                                                            f"{', '.join(lacks) or 'options'}), so nothing binds "
+                                                            "this question to it"})
+            continue
+        bad = room_q.refusals(rcpt, owner=rec["owner"], room=rec["room"], prompt=rec["prompt"],
+                              options=rec["options"], creator=rec["created_by"])
+        if bad:
+            out.append({**base, "receipt": rcpt, "message": "left open: " + "; ".join(bad)})
+            continue
+        RoomAnswers(ws).save(ask_id, rcpt)
+        out.append(_apply_answer(ws, ask_id, rcpt))
+    return out
+
+
+def room_question_receipt(workspace: Path, question_id: str, room: Optional[str] = None,
+                          expect_option: Optional[str] = None) -> dict:
+    """Read-only: {"ok", "room", "receipt", "refusals"} for one room question, from the platform's
+    record alone. ok only when it is answered by one of its target members (and, when given, with
+    `expect_option`). The room is the one given, else the ask's own, else the owner's DM."""
+    ws = Path(workspace)
+    if not core_ask.QUESTION_ID_RE.match(question_id or ""):
+        return {"ok": False, "room": room, "receipt": None, "refusals": ["that is not a question id"]}
+    held = next((r for _, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), None)
+    room = room or (held or {}).get("room") or owner_dm(owner_routing(ws))
+    if not room:
+        return {"ok": False, "room": None, "receipt": None, "refusals": ["no room given and no owner DM is known"]}
+    state, rcpt, why = room_q.inspect_question(ws, room, question_id)
+    if state != room_q.FOUND:
+        return {"ok": False, "room": room, "receipt": None,
+                "refusals": [f"the platform's record could not be read ({why})"]}
+    bad = room_q.refusals(rcpt, room=room, option=expect_option)
+    return {"ok": not bad, "room": room, "receipt": rcpt, "refusals": bad}
 
 
 def report_lines(out: dict) -> list:

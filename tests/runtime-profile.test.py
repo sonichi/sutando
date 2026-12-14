@@ -22,6 +22,7 @@ from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ
 
+IN_CI = bool(os.environ.get("CI"))  # read before the environment is isolated
 isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
@@ -38,14 +39,14 @@ import runtime_profile as rp
 CONTRACTS = REPO / "contracts" / "runtime_profile.v1"
 # The consumers (ag2-space/ag2space-backend, ag2-space/cinny-webclient) pin their own copies.
 CONTRACT_HASHES = {
-    "README.md": "a7d23c53bad3936ab5a231f989ba0f312944ec5885bd241e7defa201f1e393eb",
+    "README.md": "329aa15e6432ed886ae9c20381182fe57c9e909a1fc4dd82432498662c3cecbd",
     "heartbeat.claude.json": "d3b956b77bf0e0b92769d87b6ca82182072acacad133827fb4117f4055c1dce8",
     "heartbeat.codex.json": "f6d3adcda95fcd74ffa7acdd29910a83f3750833cf69afa8b8272fd46aaf806d",
     "heartbeat.limited.json": "22c78f0f95501624a8e4b3f7253fcbbdcbf901c0dc1c806c75789b998c5bdeb9",
     "response.claude.json": "97838535dbcf8ed3a9ff18cccfcda37c038e8b3dc67635661890c919f4af3060",
     "response.codex.json": "8142afabcc390e42dfd8b931f8550281d8ec830ada2f638e1d1893e38ef78866",
     "response.limited.json": "57cc952524e593d832a958825f37f09d8151843fbfef7d58b0df874083d15f60",
-    "schema.json": "c9f525fbb242b1121f576ada52c47f175af389280327ab704acbae1405a8b797",
+    "schema.json": "09c70a511085c8ea41ccb1dc79de53b6249c42f933e34881bd015d954dbecb02",
 }
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 DIGEST = "3f9a2b" + "0" * 10  # core_limit_hold.account_fingerprint's shape: 16 hex
@@ -80,6 +81,17 @@ def keys_of(value):
     return set()
 
 
+def schema_validator(test):
+    """The checked-in schema's validator; without jsonschema a local run skips and a CI run fails."""
+    try:
+        import jsonschema
+    except ImportError:
+        if IN_CI:
+            test.fail("jsonschema is not installed in CI: the contract's schema checks would not run")
+        test.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
+    return jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+
+
 def claude(now, model="opus", **kw):
     args = dict(runtime="claude", model=rp.claude_model(model, [], "claude-opus-5-5"), offered=[],
                 plan_name="Claude Max", account_digest=DIGEST, now=now)
@@ -100,13 +112,9 @@ class Contract(unittest.TestCase):
             self.assertLessEqual(len(json.dumps(body["runtime_profile"])), rp.MAX_BYTES)
 
     def test_the_schema_accepts_what_the_builder_sends(self):
-        try:
-            import jsonschema
-        except ImportError:
-            self.skipTest("jsonschema is not installed; coerce() carries the same shape checks")
-        schema = json.loads((CONTRACTS / "schema.json").read_text())
-        jsonschema.Draft202012Validator(schema).validate(claude(1789999995))
-        jsonschema.Draft202012Validator(schema).validate(claude(1789999995, signed_in=WHO))
+        validator = schema_validator(self)
+        validator.validate(claude(1789999995))
+        validator.validate(claude(1789999995, signed_in=WHO))
 
     def test_no_contract_file_carries_usage_or_limit_state(self):
         schema = json.loads((CONTRACTS / "schema.json").read_text())
@@ -141,11 +149,7 @@ class Contract(unittest.TestCase):
                {"email": "a@" + "b" * 260 + ".co"}, {"email": "a\x1b[31m@b.co"}, {"email": "a\u202e@b.co"}]
         for who in bad:
             self.assertIsNone(rp.coerce(dict(good, identity=who)), who)
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator = schema_validator(self)
         validator.validate(good)
         for who in ({}, {"email": "owner@example.com", "uuid": "u-1"}, {"email": "not an email"},
                     {"organization": "x" * 121}):
@@ -371,6 +375,14 @@ class Gather(unittest.TestCase):
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
 
+    def test_a_team_seat_with_no_plan_display_name_reports_its_org_type(self):
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationType": "claude_team"}}))
+        self.assertEqual(rp.read(self.ws)["plan"]["name"], "Team")
+        (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "u-1", "emailAddress": "someone@example.com", "organizationType": "claude_unknown"}}))
+        self.assertIsNone(rp.read(self.ws)["plan"], "an org type with no known plan stays unreported")
+
     def test_the_identity_is_the_signed_in_accounts_and_absent_when_it_names_none(self):
         self.model_list()
         (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {
@@ -587,11 +599,8 @@ class SelfRunCore(unittest.TestCase):
         text = json.dumps(got)
         for private in ("someone@example.com", "u-1", str(self.cfg), str(self.ws)):
             self.assertNotIn(private, text)
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+        validator = schema_validator(self)
+        validator.validate(got)
 
     def test_the_sessions_model_wins_over_settings_and_the_switch_record(self):
         """Settings were rewritten by another session's switch; the record is older still."""
@@ -727,18 +736,16 @@ class PoolWorker(unittest.TestCase):
         self.assertEqual((got["switch_options"], got["workers"]), ([], []))
         self.assertEqual(rp.coerce(got), got)
         self.assertEqual(keys_of(got) & QUOTA_KEYS, set())
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text())).validate(got)
+        validator = schema_validator(self)
+        validator.validate(got)
 
-    def test_a_worker_on_its_own_folder_reports_its_own_launched_account_unmarked(self):
+    def test_a_worker_on_its_own_folder_reports_its_own_launched_account_marked_not_shared(self):
         self.has_own = True
         self.launched(self.own, "claude-sonnet-5")
         got = self.read()
         self.assertEqual(got["model"]["id"], "claude-sonnet-5")
-        self.assertNotIn("shared_with_core", got)
+        self.assertIs(got["shared_with_core"], False, "a worker says it is not shared, never leaves it unknown")
+        self.assertEqual(rp.coerce(got, worker=True), got)
         self.assertEqual((got["plan"]["name"], got["identity"]), ("Claude Pro", {"email": "worker@example.com"}))
         self.assertEqual(got["plan"]["account"],
                          core_recovery_state.account_label(core_limit_hold.account_fingerprint(str(self.own))))
@@ -766,7 +773,7 @@ class PoolWorker(unittest.TestCase):
         got = self.read()
         self.assertEqual(got["model"], {"id": "sonnet", "display_name": "Claude Sonnet", "runtime": "claude"},
                          "own account: the alias by its family, never the core's version")
-        self.assertNotIn("shared_with_core", got)
+        self.assertIs(got["shared_with_core"], False)
         self.launched(self.own, "opus[1m]")
         self.assertEqual(self.read()["model"]["id"], "opus[1m]")
         self.launched(self.own, "claude-haiku-5")
@@ -774,6 +781,30 @@ class PoolWorker(unittest.TestCase):
         for bad in ("default", "gpt-5.5", "sonnet; rm"):
             self.launched(self.own, bad)
             self.assertIsNone(self.read(), bad)
+
+    def test_a_shared_worker_on_an_alias_nothing_versions_reports_it_by_family(self):
+        """The core runs another family and lists no models: the alias still names the worker's model."""
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.launched(self.cfg, "fable[1m]")
+        got = self.read()
+        self.assertEqual(got["model"], {"id": "fable[1m]", "display_name": "Claude Fable", "runtime": "claude"})
+        self.assertIs(got["shared_with_core"], True)
+        self.assertEqual(got["plan"]["name"], "Claude Max")
+        self.assertEqual(rp.coerce(got), got)
+
+    def test_a_worker_switched_in_place_reports_the_model_it_switched_to(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        self.launched(self.cfg, "fable[1m]")
+        switch = {"model": "opus[1m]", "accepted": True,
+                  "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))}
+        (self.ws / "state" / "workers" / "w1" / "model-switch.json").write_text(json.dumps(switch))
+        got = self.read()
+        self.assertEqual(got["model"]["id"], "claude-opus-5-5[1m]", "the switched-to model, versioned by the core's")
+        self.assertIs(got["shared_with_core"], True)
+        self.launched(self.cfg, "fable[1m]", run="i1")
+        (self.ws / "state" / "workers" / "w1" / "model-switch.json").write_text(json.dumps(
+            dict(switch, ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)))))
+        self.assertEqual(self.read()["model"]["id"], "fable[1m]", "a switch older than the run's launch: the launch")
 
     def test_an_own_folder_worker_whose_quota_account_is_unknown_sends_no_plan_or_identity(self):
         self.has_own = True
@@ -798,17 +829,13 @@ class PoolWorker(unittest.TestCase):
         self.assertEqual(self.read(), got, "a record of this run on the core's folder with no model: the same")
         self.launched(self.cfg, "claude-sonnet-5")
         self.assertEqual(self.read()["model"]["id"], "claude-sonnet-5", "a recorded model is named")
-        try:
-            import jsonschema
-        except ImportError:
-            return
-        validator = jsonschema.Draft202012Validator(json.loads((CONTRACTS / "schema.json").read_text()))
+        validator = schema_validator(self)
         validator.validate(got)
         self.assertFalse(validator.is_valid({k: v for k, v in got.items() if k != "shared_with_core"}),
                          "a null model only with the shared marker")
 
     def test_a_null_model_is_refused_unless_the_block_is_a_shared_workers(self):
-        good = block("heartbeat.claude.json")
+        good = dict(block("heartbeat.claude.json"), switch_options=[], workers=[])
         self.assertIsNone(rp.coerce(dict(good, model=None)))
         self.assertIsNotNone(rp.coerce(dict(good, model=None, shared_with_core=True)))
 
@@ -829,11 +856,11 @@ class PoolWorker(unittest.TestCase):
                                               seat=self.SEAT, config_dir=str(self.own), run="i1")
         self.assertIsNone(self.read(), "its own folder recorded with no model: nothing either")
 
-    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_nothing(self):
+    def test_no_run_a_codex_worker_or_an_unrecorded_model_sends_no_version(self):
         core_limit_hold.record_launch_account(self.ws, None, seat=self.SEAT, config_dir=str(self.cfg), run="i1")
         self.assertIsNone(self.read(), "no recorded model, and the core's own model unknown")
         self.launched(self.cfg, "opus")
-        self.assertIsNone(self.read(), "a bare alias with nothing to version it is unknown")
+        self.assertEqual(self.read()["model"]["id"], "opus", "a bare alias nothing versions: named by family")
         self.launched(self.cfg, "claude-opus-5-5", run="i0")
         self.assertIsNone(self.read(), "another run's record never speaks for this one")
         self.run_record("i2", runtime="codex")
@@ -856,11 +883,76 @@ class PoolWorker(unittest.TestCase):
         with mock.patch.object(core_limit_hold, "seat_launch_run", boom):
             self.assertIsNone(rp.read_worker(self.ws, "w1", self.now, own_folder=lambda w: False))
 
-    def test_the_marker_is_exactly_true_or_absent(self):
-        good = block("heartbeat.claude.json")
-        self.assertEqual(rp.coerce(dict(good, shared_with_core=True))["shared_with_core"], True)
-        for bad in (False, 1, "true", None):
-            self.assertIsNone(rp.coerce(dict(good, shared_with_core=bad)), bad)
+    def test_the_marker_is_a_boolean_on_a_worker_block_and_absent_on_the_cores(self):
+        listed = block("heartbeat.claude.json")
+        good = dict(listed, switch_options=[], workers=[])
+        for flag in (True, False):
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag, switch_options=listed["switch_options"])),
+                              "a worker block lists no switches")
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag, workers=listed["workers"])),
+                              "a worker block lists no workers")
+            self.assertIs(rp.coerce(dict(good, shared_with_core=flag), worker=True)["shared_with_core"], flag)
+            self.assertIsNone(rp.coerce(dict(good, shared_with_core=flag), worker=False), "never on the core's block")
+        self.assertIsNone(rp.coerce(good, worker=True), "a worker block without the flag")
+        self.assertEqual(rp.coerce(good, worker=False), good)
+        for bad in (1, 0, "true", "false", None):
+            for lane in (None, True):
+                self.assertIsNone(rp.coerce(dict(good, shared_with_core=bad), worker=lane), bad)
+        self.assertIsNone(rp.coerce(dict(good, model=None, shared_with_core=False), worker=True),
+                          "a null model only on a shared worker's block")
+
+    def test_coerce_and_the_checked_in_schema_agree_on_every_marker_shape(self):
+        validator = schema_validator(self)
+        listed = block("heartbeat.claude.json")
+        absent = object()
+        shapes = 0
+        for flag in (absent, True, False, "true", 1, 0, None):
+            for model in (listed["model"], None):
+                for options in ([], listed["switch_options"]):
+                    for workers in ([], listed["workers"]):
+                        b = dict(listed, model=model, switch_options=options, workers=workers)
+                        if flag is not absent:
+                            b["shared_with_core"] = flag
+                        self.assertEqual(rp.coerce(b) is not None, validator.is_valid(b), b)
+                        shapes += 1
+        self.assertEqual(shapes, 56)
+
+    def test_the_cores_own_block_never_carries_the_marker(self):
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        got = rp.read(self.ws, self.now)
+        self.assertIsNotNone(got)
+        self.assertNotIn("shared_with_core", got)
+
+    def test_the_checked_in_schema_accepts_every_lanes_real_report_and_refuses_a_misplaced_marker(self):
+        validator = schema_validator(self)
+        core_session_model.record_statusline(self.ws, status_line("claude-opus-5-5"), env=CORE_ENV, now=self.now - 30)
+        core = rp.read(self.ws, self.now)
+        legacy_shared = self.read()
+        self.launched(self.cfg, "claude-sonnet-5")
+        shared = self.read()
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        own = self.read()
+        reports = {"core": core, "shared, model null": legacy_shared, "shared": shared, "own account": own}
+        self.assertEqual([r.get("shared_with_core") for r in reports.values()], [None, True, True, False])
+        self.assertIsNone(legacy_shared["model"])
+        for lane, got in reports.items():
+            validator.validate(got)
+        listed = block("heartbeat.claude.json")
+        for flag in (True, False):
+            self.assertFalse(validator.is_valid(dict(listed, shared_with_core=flag)), "a core block listing options")
+        for bad in ("true", 1, None):
+            self.assertFalse(validator.is_valid(dict(own, shared_with_core=bad)), bad)
+        self.assertFalse(validator.is_valid(dict(legacy_shared, shared_with_core=False)), "null model needs true")
+
+    def test_a_worker_block_with_the_marker_stays_within_max_bytes(self):
+        self.has_own = True
+        self.launched(self.own, "claude-sonnet-5")
+        got = self.read()
+        self.assertIs(got["shared_with_core"], False)
+        self.assertLessEqual(len(json.dumps(got)), rp.MAX_BYTES)
+        with mock.patch.object(rp, "MAX_BYTES", len(json.dumps(got)) - 1):
+            self.assertIsNone(self.read(), "an oversized worker block is never sent")
 
 
 if __name__ == "__main__":

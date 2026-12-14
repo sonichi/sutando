@@ -336,7 +336,7 @@ class QuotaRecord:
         return self.age_s is not None and 0 <= self.age_s <= fresh_sec
 
 
-def _parse_when(value) -> Optional[float]:
+def parse_when(value) -> Optional[float]:
     """An ISO-8601 timestamp (the proxy writes `...Z`) as epoch seconds, else None."""
     if not isinstance(value, str) or not value:
         return None
@@ -355,6 +355,9 @@ def _parse_when(value) -> Optional[float]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
+
+
+_parse_when = parse_when  # the name the authority's own callers used
 
 
 def read_quota_record(workspace, now: Optional[float] = None) -> Optional[QuotaRecord]:

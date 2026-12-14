@@ -14,6 +14,9 @@ core instead.
       prints the worker's own Claude folder, then the id and the pid of the pane a send to S on that
       socket reaches (one per line), when that pane's processes run in that folder; exit 15 otherwise (the
       core's folder, another one, a linked folder, or an environment that cannot be read).
+  worker_target.py shared --core-folder DIR --worker ID --session S --socket PATH
+      the same three lines, the folder being the core's, only when that pane's processes run in the
+      core's folder; exit 15 otherwise. The caller then owes the core's saved default back.
 """
 from __future__ import annotations
 
@@ -156,6 +159,33 @@ def own_folder(core_folder: str, worker: str, session: str, socket: str, run=_ru
     restart = (f"give worker {worker} a Claude folder of its own "
                f"(skills/worker-pool/scripts/worker_claude_folder.py ensure <core folder> {worker}) "
                "and restart it so its session runs there")
+    running, pane_id, pane_pid = running_folder(session, socket, restart, run, ps_runner)
+    if running == os.path.realpath(core_folder):
+        raise Refused(f"worker {worker}'s running session uses the core's Claude folder, so /model there "
+                      f"would change the core's default and every other worker's; {restart}")
+    own = private_slot(core_folder, worker)
+    if running != os.path.realpath(own):
+        raise Refused(f"worker {worker}'s running session uses a Claude folder that is not its own; {restart}")
+    settings = own / "settings.json"
+    if settings.is_symlink() or not settings.is_file():
+        raise Refused(f"worker {worker}'s folder has no settings file of its own; {restart}")
+    return own, pane_id, pane_pid
+
+
+def shared_folder(core_folder: str, worker: str, session: str, socket: str, run=_run, ps_runner=None) -> tuple:
+    """(the core's Claude folder, the receiving pane's id, its pid), only when the processes of the pane
+    `session` has on `socket` run in the core's folder: the one case a switch saves into the core's default."""
+    running, pane_id, pane_pid = running_folder(session, socket, "nothing was sent", run, ps_runner)
+    if running != os.path.realpath(core_folder):
+        raise Refused(f"worker {worker}'s running session does not use the core's Claude folder")
+    settings = Path(core_folder) / "settings.json"
+    if settings.is_symlink() or not settings.is_file():
+        raise Refused("the core's Claude folder has no settings file to keep its default in")
+    return Path(core_folder), pane_id, pane_pid
+
+
+def running_folder(session: str, socket: str, restart: str, run=_run, ps_runner=None) -> tuple:
+    """(the one Claude folder the pane's processes run in, resolved, pane id, pane pid)."""
     pane_id, pane_pid = receiving_pane(socket, session, run)
     live = set()
     for pid in pane_processes(pane_pid, run):
@@ -170,17 +200,7 @@ def own_folder(core_folder: str, worker: str, session: str, socket: str, run=_ru
         live.add(os.path.realpath(folder))
     if len(live) != 1:
         raise Refused(f"session '{session}' has processes in more than one Claude folder; {restart}")
-    running = live.pop()
-    if running == os.path.realpath(core_folder):
-        raise Refused(f"worker {worker}'s running session uses the core's Claude folder, so /model there "
-                      f"would change the core's default and every other worker's; {restart}")
-    own = private_slot(core_folder, worker)
-    if running != os.path.realpath(own):
-        raise Refused(f"worker {worker}'s running session uses a Claude folder that is not its own; {restart}")
-    settings = own / "settings.json"
-    if settings.is_symlink() or not settings.is_file():
-        raise Refused(f"worker {worker}'s folder has no settings file of its own; {restart}")
-    return own, pane_id, pane_pid
+    return live.pop(), pane_id, pane_pid
 
 
 def main(argv=None) -> int:
@@ -191,11 +211,12 @@ def main(argv=None) -> int:
     r.add_argument("--session-source", choices=("flag", "env", "descriptor"), required=True)
     r.add_argument("--target", default="")
     r.add_argument("--caller-worker", default="")
-    f = sub.add_parser("folder")
-    f.add_argument("--core-folder", required=True)
-    f.add_argument("--worker", required=True)
-    f.add_argument("--session", required=True)
-    f.add_argument("--socket", required=True)
+    for name in ("folder", "shared"):
+        f = sub.add_parser(name)
+        f.add_argument("--core-folder", required=True)
+        f.add_argument("--worker", required=True)
+        f.add_argument("--session", required=True)
+        f.add_argument("--socket", required=True)
     a = ap.parse_args(argv)
     try:
         if a.cmd == "resolve":
@@ -203,7 +224,8 @@ def main(argv=None) -> int:
                 raise Refused(f"--target is core or worker, not '{a.target}'")
             print(" ".join(resolve(a.session, a.session_source, a.target, a.caller_worker)).strip())
             return 0
-        print(*own_folder(a.core_folder, a.worker, a.session, a.socket), sep="\n")
+        check = shared_folder if a.cmd == "shared" else own_folder
+        print(*check(a.core_folder, a.worker, a.session, a.socket), sep="\n")
         return 0
     except Refused as e:
         print(str(e), file=sys.stderr)

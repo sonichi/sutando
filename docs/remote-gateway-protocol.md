@@ -132,8 +132,11 @@ trusted pre-body headers. The core runs `skills/<playbook>/SKILL.md` only for an
 allowed playbook (a skill whose `manifest.json` sets `"playbook": true`; a
 registry id needs the same opt-in), else the registry default for the event under
 that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
-`commons.app_request` → `app-request`; `email.received` → `email`; `room.mention` → `reply`, today's answer),
-else handles the task
+`commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
+`onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
+else, for a room message whose mention facts say it addresses neither the agent nor its owner
+(`mentions_you: false`, as a watched room delivers), the `room-watch` playbook under the same
+opt-in (`resolve --task-file`), else handles the task
 as a message that follows its body. An event type with no registry entry has no
 default, so it resolves to none; a playbook string is never trusted to pick a
 skill. An event body may quote member-written text; the agent treats that text as
@@ -142,6 +145,9 @@ the inviter in `user_id` (its `access_tier` is the inviter's) and has no
 `source_message_id`, so its result posts top level. A broker that sends no
 `event_type` keeps today's task: the self-describing body still reads as a
 system event.
+An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
+`onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
+body only when `run_id` is a non-empty string, else dropped whole.
 
 **`replaces_event_id` (an edited message).** When a sender edits a message whose
 task this agent already took, the broker serves the edit as a second task: its
@@ -450,7 +456,8 @@ pool worker's own lane sends its worker's block for the worker's own agent (`rea
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
 signed in to the account the worker's quota is read for; on the core's folder those are the core's
-and the block carries `shared_with_core: true`. Only such a worker versions a bare alias from the
+and the block carries `shared_with_core: true`; on its own account it carries `shared_with_core: false`,
+so a worker's block always says which (the core's own block never carries the key). Only such a worker versions a bare alias from the
 core's model list and session; one on its own account sends the alias by its family alone
 (`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
 model (started before models were recorded) sends the core's plan and identity, marked shared,
@@ -473,14 +480,19 @@ model the row runs, and the plan name must be a few plain words. `plan.account` 
 hex digits of the signed-in account's digest, never a name or address. Between beats the block is
 re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
-a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
-only if that beat is refused too are `health.recovery` and `health.quota` dropped.
+a beat gets the same beat again at once with one optional part fewer, in this order, and beats
+without that part for the next hour: `health.quota`'s `weekly_scoped` lanes (the rest of the quota
+block stays), then the profile, and only if that beat is refused too `health.recovery` and
+`health.quota`. After the hour the part is sent again.
 
 `health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
 the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
 the core's when the worker shares the core's Claude folder, else the account its current run was
 launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
-block and no capability.
+block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the default), the block may also carry
+`weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
+report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
+`contracts/quota_status.v1/heartbeat-scoped.json`.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

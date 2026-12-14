@@ -1,0 +1,47 @@
+{
+  "contract": "card_commands.v1",
+  "grammar": "card:<kind>:<target>:<verb>[:confirmed]",
+  "part": "^[A-Za-z0-9._@!$=+-]{1,200}$",
+  "otherwise": "pass",
+  "never_in_place_with": ["uses_input", "confirm"],
+  "substitute_account_block": {
+    "requires": "account_controls",
+    "never_with": ["input", "uses_input", "in_place_confirm"],
+    "replaces": "in_place",
+    "keeps": "pass"
+  },
+  "kinds": {
+    "account": {
+      "targets": ["core", "agent"],
+      "in_place": [
+        {"action": "add", "verbs": ["add", "switch", "sign-in", "signin", "login"]},
+        {"action": "key", "verbs": ["key", "api-key", "api_key", "apikey"]},
+        {"action": "use", "pattern": "^[0-9a-f]{16}$"}
+      ],
+      "pass": [
+        {"verbs": ["apikey-add", "here", "use", "discard", "signout", "keep", "unkey"]},
+        {"pattern": "^apikey-[0-9a-f]{16}$"},
+        {"pattern": "^forget-(apikey-)?[0-9a-f]{16}$"},
+        {"pattern": "^replace-[0-9a-f]{16}$"},
+        {"pattern": "^(code|cancel)\\.[0-9a-f]{16}$"},
+        {"pattern": "^apikey-(save|cancel)\\.[0-9a-f]{16}$"},
+        {"pattern": "^switch-(ask|confirm|cancel)\\.[0-9a-f]{16}$"},
+        {"pattern": "^all-[A-Za-z0-9._@!$=+-]{1,196}$"}
+      ]
+    },
+    "model": {
+      "targets": ["core", "agent"],
+      "in_place": [
+        {"action": "model", "pattern": "^[A-Za-z0-9._@!$=+-]{1,200}$", "offered": true}
+      ],
+      "pass": []
+    },
+    "runtime": {
+      "targets": ["core"],
+      "in_place": [
+        {"action": "runtime", "verbs": ["claude", "codex"]}
+      ],
+      "pass": []
+    }
+  }
+}
