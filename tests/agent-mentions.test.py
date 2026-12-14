@@ -205,6 +205,13 @@ class Gate(_Ws):
     def test_with_the_mxid_it_passes(self):
         self.assertEqual(self.refusal(self.task("task-1"), f"{DOT} should look at this.\n"), ("", ""))
 
+    def test_a_task_that_cannot_be_read_says_so_and_publishes(self):
+        path = self.task("task-1")
+        with mock.patch.object(gate, "_members", side_effect=ValueError("boom")):
+            why, err = self.refusal(path, "Dot, look.\n")
+        self.assertEqual(why, "")
+        self.assertIn("task unreadable (ValueError: boom)", err)
+
     def test_the_replying_agent_may_name_itself(self):
         self.assertEqual(self.refusal(self.task("task-1", me=DOT), "Dot, check.\n"), ("", ""))
         why, _ = self.refusal(self.task("task-2", me=MUSE), "Dot, check.\n")
@@ -257,7 +264,7 @@ class Gate(_Ws):
         self.roster.unlink()
         why, err = self.refusal(path, "Dot, look.\n")
         self.assertEqual(why, "")
-        self.assertIn("no roster", err)
+        self.assertIn("roster unreadable", err)
 
     def test_a_roster_only_agent_blocks_only_when_confirmed_in_the_room(self):
         rost = f"@owner-grok.agent:{SRV}"
@@ -272,6 +279,20 @@ class Gate(_Ws):
         self.assertEqual(self.refusal(self.task("task-3", members=""), body)[0], "")
         self.assertIn(rost, self.refusal(self.task("task-4", members=f"@alice:{SRV}, {DOT}, {rost}"), body)[0])
         self.assertEqual(self.refusal(self.task("task-5", members=f"@alice:{SRV}, {DOT}"), body)[0], "")
+
+    def test_meta_keys_and_one_malformed_entry_do_not_disable_the_gate(self):
+        ok = {"stand": f"@owner-dot.agent:{SRV}", "room": "!r:example.invalid"}
+        ok2 = {"stand": f"@owner-pro-dev.agent:{SRV}", "room": "!r:example.invalid", "stand_label": "Pro-dev"}
+        self.set_roster({"_merge_log": [{"host": "a"}], "_meta": {"v": 1}, "dot": ok, "prodev": ok2,
+                         "broken": "just a string", "nostand": {"room": "!r:example.invalid"},
+                         "weird": {"stand": f"@owner-weird.agent:{SRV}", "stand_label": ["x"]}, "nul": None})
+        body = "1. Pro-dev takes over #7247: clears Dot's two blockers; John's challenge follows.\n"
+        path = self.task("task-1", members=f"{DOT}, {PRODEV}")
+        why, err = self.refusal(path, body)
+        self.assertIn(DOT, why)
+        self.assertIn(PRODEV, why)
+        self.assertIn("roster entry 'broken' skipped", err)
+        self.assertNotIn("_merge_log", err)
 
     def test_the_roster_stand_label_is_an_alias(self):
         self.set_roster({"rv": {"stand": f"@reviewer-bot:{SRV}", "room": "!r:example.invalid",

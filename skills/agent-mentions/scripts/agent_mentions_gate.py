@@ -25,7 +25,7 @@ import agent_mentions as am  # noqa: E402
 
 
 def _note(msg: str) -> None:
-    print(f"agent-mentions: {msg}; not checked", file=sys.stderr)
+    print(f"agent-mentions: {msg}", file=sys.stderr)
 
 
 def _headers(path: Path) -> "tuple[Optional[dict], bool]":
@@ -58,20 +58,29 @@ def _skipped(text: str) -> bool:
 
 
 def _roster() -> dict:
-    """{stand mxid: label} from the collaboration-intelligence loader; {} when it cannot be read."""
+    """{stand mxid: label} from the collaboration-intelligence loader; {} when it cannot be read.
+
+    A `_`-prefixed key is meta, and one malformed entry is skipped (noted) without dropping the rest."""
     try:
         spec = importlib.util.spec_from_file_location("_notify_reviewers_roster", ROSTER_SCRIPT)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         rows = mod.load_roster()
+        items = list(rows.items())
     except (SystemExit, Exception) as exc:  # noqa: BLE001 — a missing roster is not a reason to hold a result
-        _note(f"no roster ({exc})")
+        _note(f"roster unreadable ({type(exc).__name__}: {exc}); roster agents not checked")
         return {}
     out = {}
-    for entry in rows.values():
-        stand = str(entry.get("stand") or "").strip()
-        if stand and ":" in stand:
-            out[stand if stand.startswith("@") else "@" + stand] = str(entry.get("stand_label") or "")
+    for key, entry in items:
+        if str(key).startswith("_"):
+            continue
+        try:
+            stand = str(entry.get("stand") or "").strip()
+            label = entry.get("stand_label")
+            if stand and ":" in stand:
+                out[stand if stand.startswith("@") else "@" + stand] = label if isinstance(label, str) else ""
+        except Exception as exc:  # noqa: BLE001 — one bad entry must not disable the gate
+            _note(f"roster entry {str(key)!r} skipped ({type(exc).__name__}: {exc})")
     return out
 
 
@@ -91,6 +100,10 @@ def check(path, text: str) -> Tuple[str, str]:
         if not kind or kind == "dm" or not _enabled_for(headers) or _skipped(text):
             return "", text
         members, cut = _members(headers.get("room_members"))
+    except Exception as exc:  # noqa: BLE001
+        _note(f"task unreadable ({type(exc).__name__}: {exc}); not checked")
+        return "", text
+    try:
         roster = _roster()
         known = {m for m in members if am.is_agent_mxid(m)}
         if members and not cut:
@@ -102,7 +115,7 @@ def check(path, text: str) -> Tuple[str, str]:
         table = am.aliases(sorted(known), roster)
         missing = am.unmentioned(text, table)
     except Exception as exc:  # noqa: BLE001
-        _note(f"cannot read the task or roster ({type(exc).__name__}: {exc})")
+        _note(f"matching failed ({type(exc).__name__}: {exc}); not checked")
         return "", text
     confirmed = {m.lower() for m in members}
     for name, mxid in missing:
