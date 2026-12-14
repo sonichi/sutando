@@ -264,5 +264,72 @@ class SubjectGates(_Harness):
         self.assertEqual(self.sent, [])
 
 
+MIXED = "Owner/Repo"
+A_MIXED = f"https://github.com/{MIXED}/pull/101"
+
+
+class RepoCase(_Harness):
+    """GitHub matches owner/repo case-insensitively, so every comparison here does too."""
+
+    def seed(self, repo, pr, minutes_ago=90):
+        ts = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(self.ledger, "a") as fh:
+            for name in ROSTER:
+                fh.write(json.dumps({"repo": repo, "pr": pr, "reviewer": name, "ts": ts,
+                                     "channel": "room"}) + "\n")
+
+    def test_flag_spelled_differently_from_the_body_is_the_same_pr(self):
+        rc, out, err = self.run_main(ONE_LINK, prs=[A_MIXED])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("does not link", err)
+        self.assertEqual(len(self.sent), 2, err)
+        self.assertEqual(self.ledger_prs(), [101], err)
+
+    def test_flag_keeps_its_own_spelling(self):
+        rc, out, err = self.run_main(ONE_LINK, prs=[A_MIXED])
+        self.assertEqual(rc, 0, err)
+        rows = [json.loads(x) for x in self.ledger.read_text().splitlines() if x.strip()]
+        self.assertEqual({r["repo"] for r in rows}, {MIXED}, err)
+
+    def test_both_spellings_without_a_flag_are_one_pr(self):
+        rc, out, err = self.run_main(f"Please review {A} (also {A_MIXED}).")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("links 2 PRs", err)
+        self.assertEqual(len(self.sent), 2, err)
+        rows = [json.loads(x) for x in self.ledger.read_text().splitlines() if x.strip()]
+        self.assertEqual(len(rows), len(ROSTER), "one row per reviewer, not per spelling")
+
+    def test_control_a_different_pr_still_refuses(self):
+        rc, out, err = self.run_main(ONE_LINK, prs=[f"https://github.com/{MIXED}/pull/103"])
+        self.assertEqual(rc, 7, err)
+        self.assertIn("does not link", err)
+        self.assertEqual(self.sent, [])
+
+    def test_mixed_case_ledger_row_still_blocks_a_repeat_ask(self):
+        self.seed(MIXED, 101)
+        rc, out, err = self.run_main(ONE_LINK, prs=[A], real_stale=True)
+        self.assertEqual(rc, 6, err)
+        self.assertEqual(self.sent, [])
+
+    def test_ledger_row_with_no_repo_still_blocks(self):
+        self.seed(None, 101)
+        rc, out, err = self.run_main(ONE_LINK, prs=[A], real_stale=True)
+        self.assertEqual(rc, 6, err)
+        self.assertEqual(self.sent, [])
+
+    def test_control_another_repos_row_does_not_block(self):
+        self.seed(OTHER_R, 101)
+        rc, out, err = self.run_main(ONE_LINK, prs=[A], real_stale=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.sent), 2, err)
+
+    def test_shorthand_spelled_differently_from_its_url_is_recordable(self):
+        self.assertEqual(self.mod.unrecordable_pr_refs(f"{A} (that is {MIXED}#101)"), [])
+
+    def test_control_shorthand_for_another_number_is_still_unrecordable(self):
+        self.assertEqual(len(self.mod.unrecordable_pr_refs(f"{A} and {MIXED}#109")), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

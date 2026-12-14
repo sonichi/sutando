@@ -590,20 +590,25 @@ _PR_SHORTHAND = re.compile(
     r"(?:(?P<repo>[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#|(?<![\w/#])#)(?P<num>[0-9]{2,})")
 
 
+def _repo_key(repo: str) -> str:
+    """GitHub resolves owner/repo case-insensitively, so matching here does too."""
+    return repo.lower()
+
+
 def unrecordable_pr_refs(message: str) -> list:
     """Shorthand PR references record_asks() will not log: (token, form that works).
 
     Absence is never reported — an ask need not concern a PR. Only shorthand is,
     because that is the case that reads as a PR reference and records nothing.
     """
-    pairs = set(_PR_URL.findall(message))
+    pairs = {(_repo_key(r), num) for r, num in _PR_URL.findall(message)}
     nums = {num for _, num in pairs}
     out = []
     for m in _PR_SHORTHAND.finditer(message):
         repo, num = m.group("repo"), m.group("num")
         # Pair-keyed when the repo is known: a URL to one repo must not suppress
         # another repo's same-numbered shorthand. Bare `#n` can only match a number.
-        if (repo, num) in pairs if repo is not None else num in nums:
+        if (_repo_key(repo), num) in pairs if repo is not None else num in nums:
             continue
         out.append((m.group(0), f"https://github.com/{repo or '<owner>/<repo>'}/pull/{num}"))
     return out
@@ -620,21 +625,26 @@ def _full_pr_ref(u: str):
 def ask_subjects(message: str, prs) -> "tuple[set, str]":
     """(the PRs an ask is FOR, refusal). Only these get ledger rows: a PR linked for
     context was not asked. `--pr` names them; else a body linking one PR is for it."""
-    linked = {(r, int(n)) for r, n in _PR_URL.findall(message or "")}
+    # Keyed case-insensitively; each value keeps the first spelling seen, for display.
+    linked = {}
+    for r, n in _PR_URL.findall(message or ""):
+        linked.setdefault((_repo_key(r), int(n)), (r, int(n)))
     if prs:
-        named = {_full_pr_ref(u) for u in prs}
         bad = [u for u in prs if _full_pr_ref(u) is None]
         if bad:
             return set(), f"not a full github.com/<owner>/<repo>/pull/<n> URL: {', '.join(bad)}"
-        unlinked = sorted(named - linked)
+        named = {}
+        for r, n in map(_full_pr_ref, prs):
+            named.setdefault((_repo_key(r), n), (r, n))
+        unlinked = sorted(v for k, v in named.items() if k not in linked)
         if unlinked:
             return set(), ("--pr names a PR the body does not link: "
                            + ", ".join(f"{r}#{n}" for r, n in unlinked))
-        return named, ""
+        return set(named.values()), ""
     if len(linked) <= 1:
-        return linked, ""
+        return set(linked.values()), ""
     return set(), (f"the body links {len(linked)} PRs ("
-                   + ", ".join(f"{r}#{n}" for r, n in sorted(linked))
+                   + ", ".join(f"{r}#{n}" for r, n in sorted(linked.values()))
                    + "). Pass --pr <url> once for each PR this ask is FOR: a PR linked only "
                    "for context must not be recorded as asked.")
 
@@ -775,7 +785,9 @@ def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30, subjects
                 d = _j.loads(line)
             except ValueError:
                 continue
-            if str(d.get("pr")) != str(num) or d.get("repo") not in (repo, None):
+            row_repo = d.get("repo")
+            if str(d.get("pr")) != str(num) or (
+                    row_repo is not None and _repo_key(str(row_repo)) != _repo_key(repo)):
                 continue
             prior.add(d.get("reviewer"))
             ts = d.get("ts") or ""
