@@ -282,3 +282,13 @@ nothing in the tree sets it after a detected bounce, so no message may claim one
 verbatim by `notify_reviewers.resolve()`. Required whenever a blank `stand`/`room` is
 DELIBERATE: without it the refusal reads as missing data and the obvious repair —
 populating the fields — silently overrides it (#3468). `refusal_basis` wins over `note`.
+
+## Shared map rows
+
+The Room Commons "Collaboration map" (SKILL.md, "The shared map") is a flat projection of the
+Entity record above, one row per entity, columns matched by name. `scripts/collab_map.py
+to_roster()` turns a row into the roster shape the readers load: Notify via → `stand` (or
+`refusal_basis` after `do not route:`), Reachable in → `room`, Matrix ID → `human` for a person,
+GitHub → `gh`, Mentions `works`/`bounced` → `allowlisted` true/false, Caveat → `identity_caveat`,
+and each extra Key → an alias row with `same_actor_as` the primary key. Kind is set only from a
+verified task's `room_agent_members`; a complete `room_members` list is what makes someone a person.

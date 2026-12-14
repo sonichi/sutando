@@ -45,35 +45,23 @@ READ_TIMEOUT_SEC = 60.0
 REQUIRED = ("prompt", "status", "created_by")
 
 
+def _roots(workspace) -> tuple:
+    return (Path(workspace) / "skills", REPO / "skills")
+
+
 def room_ops_cli(workspace) -> Optional[Path]:
     """The installed room-ops command: the workspace's skills first, then this checkout's."""
-    for base in (Path(workspace) / "skills", REPO / "skills"):
-        for name in CAPABILITY_SKILLS:
-            p = base / name / CLI_MODULE
-            if p.is_file():
-                return p
-    return None
+    from room_action_cli import locate  # noqa: PLC0415
+    return locate(_roots(workspace), CAPABILITY_SKILLS, CLI_MODULE)
 
 
 def platform_read(workspace, verb: str, room: str, name: str, arguments: Optional[dict] = None,
                   runner=subprocess.run, timeout: float = READ_TIMEOUT_SEC) -> dict:
     """One read as this session's agent: the command's own {ok, state, result | code, reason};
     {ok: False, state: "unavailable", reason} when it could not be run or said nothing readable."""
-    cli = room_ops_cli(workspace)
-    if cli is None:
-        return {"ok": False, "state": "unavailable", "reason": "no room Action capability installed "
-                                                               f"({' or '.join(CAPABILITY_SKILLS)})"}
-    argv = [sys.executable, str(cli), "action", verb, room, name]
-    if arguments is not None:
-        argv += ["--args", json.dumps(arguments)]
-    try:
-        done = runner(argv, capture_output=True, text=True, timeout=timeout)
-        out = json.loads(done.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError) as e:
-        return {"ok": False, "state": "unavailable", "reason": f"{verb} {name}: {type(e).__name__}"}
-    if not isinstance(out, dict):
-        return {"ok": False, "state": "unavailable", "reason": f"{verb} {name}: not a JSON object"}
-    return out
+    from room_action_cli import call  # noqa: PLC0415
+    return call(room_ops_cli(workspace), CAPABILITY_SKILLS, verb, room, name, arguments,
+                runner=runner, timeout=timeout)
 
 
 def receipt(result) -> Optional[dict]:
