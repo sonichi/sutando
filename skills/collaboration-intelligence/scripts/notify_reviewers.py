@@ -662,6 +662,8 @@ def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction
     `refs` are the PRs the ask is for (see ask_subjects); else every PR in `message`."""
     if refs is None:
         refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
+    # One stored identity per PR, whatever spelling the ask used: readers match on it.
+    refs = {(_repo_key(r), n) for r, n in refs}
     if not refs:
         return 0
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

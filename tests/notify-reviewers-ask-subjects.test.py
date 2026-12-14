@@ -33,6 +33,17 @@ def _load():
     return mod
 
 
+OWN_PRS = (Path(__file__).resolve().parent.parent / "skills"
+           / "own-pr-shepherd" / "scripts" / "own_prs.py")
+
+
+def _load_own_prs():
+    spec = importlib.util.spec_from_file_location("_own_prs_reader", OWN_PRS)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 R = "owner/repo"
 A = f"https://github.com/{R}/pull/101"
 B = f"https://github.com/{R}/pull/102"
@@ -286,11 +297,27 @@ class RepoCase(_Harness):
         self.assertEqual(len(self.sent), 2, err)
         self.assertEqual(self.ledger_prs(), [101], err)
 
-    def test_flag_keeps_its_own_spelling(self):
+    def test_the_ledger_stores_one_identity_per_repo(self):
         rc, out, err = self.run_main(ONE_LINK, prs=[A_MIXED])
         self.assertEqual(rc, 0, err)
         rows = [json.loads(x) for x in self.ledger.read_text().splitlines() if x.strip()]
-        self.assertEqual({r["repo"] for r in rows}, {MIXED}, err)
+        self.assertEqual({r["repo"] for r in rows}, {R}, err)
+
+    def test_a_refusal_shows_the_spelling_it_was_given(self):
+        rc, out, err = self.run_main(ONE_LINK, prs=[f"https://github.com/{MIXED}/pull/103"])
+        self.assertEqual(rc, 7, err)
+        self.assertIn(f"{MIXED}#103", err)
+
+    def test_the_shepherd_reads_what_this_writer_wrote(self):
+        """Writer to reader: an ask sent with either spelling covers the PR in own_prs."""
+        rc, out, err = self.run_main(ONE_LINK, prs=[A_MIXED])
+        self.assertEqual(rc, 0, err)
+        op = _load_own_prs()
+        asks = op.load_asks(self.ledger)
+        pr = {"commits": {"nodes": [{"commit": {"committedDate": "2000-01-01T00:00:00Z",
+                                                "parents": {"totalCount": 1}}}]}}
+        for key in (f"{R}#101", f"{MIXED}#101"):
+            self.assertTrue(op.asked_since_content(asks, key, "needs_reviewer", pr), (key, asks))
 
     def test_both_spellings_without_a_flag_are_one_pr(self):
         rc, out, err = self.run_main(f"Please review {A} (also {A_MIXED}).")

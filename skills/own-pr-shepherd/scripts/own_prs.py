@@ -287,7 +287,8 @@ def _ledger_path() -> Optional[Path]:
 
 
 def load_asks(path: Optional[Path]) -> dict:
-    """{"o/r#N": latest ask ts} from the shared review-asks ledger."""
+    """{"o/r#N": latest ask ts} from the shared review-asks ledger, keyed lowercase
+    because GitHub resolves owner/repo case-insensitively and older rows keep any spelling."""
     out: dict = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines() if path else []
@@ -296,7 +297,7 @@ def load_asks(path: Optional[Path]) -> dict:
     for line in lines:
         try:
             row = json.loads(line)
-            key, ts = f"{row['repo']}#{int(row['pr'])}", str(row.get("ts") or "")
+            key, ts = f"{str(row['repo']).lower()}#{int(row['pr'])}", str(row.get("ts") or "")
         except (ValueError, KeyError, TypeError):
             continue
         out[key] = max(out.get(key, ""), ts)
@@ -306,7 +307,7 @@ def load_asks(path: Optional[Path]) -> dict:
 def asked_since_content(asks: dict, key: str, cls: str, pr: dict) -> bool:
     """A reviewer ask any path logged after the last non-merge commit covers its ask class."""
     committed = content_commit(pr).get("committedDate") or ""
-    return cls in ASK_CLASSES and bool(committed) and asks.get(key, "") >= committed
+    return cls in ASK_CLASSES and bool(committed) and asks.get(key.lower(), "") >= committed
 
 
 # --- CLI ------------------------------------------------------------------------------------
