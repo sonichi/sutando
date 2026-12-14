@@ -78,7 +78,8 @@ class Platform:
             "created_at": "2026-12-13T00:00:00Z", "expires_at": "2026-12-14T00:00:00Z", "accepted_answer": None}}
         op = op or call["operation_id"]
         self.operations[op] = {"operation_id": op, "action": "room.question.ask", "room_id": call["room_id"],
-                               "status": "succeeded", "result": {"question_id": qid}}
+                               "status": "succeeded", "result": {"question_id": qid},
+                               "binding": {"actor": AGENT}}
 
     def answer(self, qid, option="approve", by=OWNER, status="answered"):
         q = self.questions[qid]["question"]
@@ -296,7 +297,10 @@ class RowAndLink(_Ws):
 
     def test_asked_links_the_question_id_into_the_row(self):
         out = self.ask(self.task())
+        self.platform.post(out["room_question"], "rq_42")
         linked = room_db.room_question_linked(self.ws, out["ask_id"], "rq_42")
+        rec = pqa.RoomAsks(self.ws).get(out["ask_id"])
+        self.assertEqual((rec["linked_operation"], rec["created_by"]), (f"pq-{out['ask_id']}", AGENT))
         self.assertIn(out["ask_id"], linked["reconcile"]["flushed"])
         body = self.row()["body"]
         self.assertRegex(body, r"\*\*Sent:\*\* room question rq_42 for ag2space !owner-dm")
@@ -312,6 +316,11 @@ class RowAndLink(_Ws):
         self.assertEqual(self.proactive(), [], "a posted question is never asked again as text")
         with self.assertRaises(LookupError):
             pqa.RoomAsks(self.ws).link("ask-unknown", "rq_1")
+        for call in (lambda: pqa.room_question_linked(self.ws, out["ask_id"], "rq 1"),
+                     lambda: pqa.room_question_linked(self.ws, out["ask_id"], "rq_43"),
+                     lambda: pqa.room_question_failed(self.ws, out["ask_id"], "late")):
+            with self.assertRaises(ValueError):
+                call()
 
     def test_a_bad_question_id_changes_nothing(self):
         out = self.ask(self.task())
@@ -322,12 +331,14 @@ class RowAndLink(_Ws):
     def test_not_asked_asks_it_as_text_in_the_same_dm(self):
         out = self.ask(self.task())
         failed = room_db.room_question_failed(self.ws, out["ask_id"], "ACTION_DENIED")
+        self.assertEqual(failed["verdict"], "text")
         [name] = self.proactive()
         text = (self.ws / "results" / name).read_text()
         self.assertTrue(text.startswith(f"[channel: {DM}]"), text)
         self.assertIn("- Approve: merge it", text)
         self.assertIn(name, self.row()["body"], "the row names the text it was asked by")
-        self.assertIn("room question not asked (ACTION_DENIED)", "\n".join(room_db.report_lines(failed)))
+        self.assertIn("room question not asked (the platform holds no such question; ACTION_DENIED)",
+                      "\n".join(room_db.report_lines(failed)))
 
 
 class Answered(_Ws):
@@ -693,7 +704,9 @@ class Cli(_Ws):
         return rc, out.getvalue(), err.getvalue()
 
     def test_asked_and_not_asked(self):
-        a = self.ask(self.task())["ask_id"]
+        asked = self.ask(self.task())
+        a = asked["ask_id"]
+        self.platform.post(asked["room_question"], "rq_1")
         rc, out, _ = self.run_cli("--asked", a, "--question-id", "rq_1")
         self.assertEqual(rc, 0, out)
         self.assertIn("is room question rq_1", out)
@@ -707,6 +720,89 @@ class Cli(_Ws):
         rc, _, err = self.run_cli("--not-asked", a, "--why", "late")
         self.assertEqual(rc, 1)
         self.assertIn("was posted as room question rq_1; it is not asked again as text; nothing changed", err)
+
+
+class ManualCommands(Cli):
+    """`--asked` and `--not-asked` take the same proof as the automatic pass."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.ask(self.task())
+        self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
+
+    def test_not_asked_is_refused_while_delivery_is_unconfirmed(self):
+        for label, arrange in (("the platform is unreachable", lambda: setattr(self.platform, "down", True)),
+                               ("the journal shows the ask dispatched", lambda: self.journal(
+                                   {"record_type": "dispatch_intent", "task_id": TID, "action": "room.question.ask",
+                                    "operation_id": "op_unseen"}))):
+            with self.subTest(label):
+                self.platform.down = False
+                arrange()
+                rc, _, err = self.run_cli("--not-asked", self.ask_id, "--why", "the tool call timed out")
+                self.assertEqual(rc, 1)
+                self.assertIn("not asked as text: whether it was posted cannot be told yet", err)
+                self.assertEqual(self.proactive(), [], "the owner is never asked the same thing twice")
+                self.assertIn("requested", self.row()["body"])
+                self.assertIsNotNone(pqa.RoomAsks(self.ws).get(self.ask_id), "left held")
+
+    def test_not_asked_for_a_question_that_did_post_links_it_and_sends_no_text(self):
+        self.platform.post(self.call, "rq_1")
+        rc, out, _ = self.run_cli("--not-asked", self.ask_id, "--why", "the reply was lost")
+        self.assertEqual(rc, 0)
+        self.assertIn("not asked as text: it was posted as room question rq_1", out)
+        self.assertEqual(self.proactive(), [])
+        self.assertIn("room question rq_1 for ag2space", self.row()["body"])
+
+    def test_asked_is_refused_for_a_question_this_asks_operation_did_not_post(self):
+        other = self.ask(self.task(name="task-2.txt"))
+        self.platform.post(other["room_question"], "rq_theirs")
+        self.platform.post(self.call, "rq_mine")
+        cases = {"rq_theirs": "another ask's question", "rq_nowhere": "a question the platform does not hold"}
+        for qid, label in cases.items():
+            with self.subTest(label):
+                rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", qid)
+                self.assertEqual(rc, 1)
+                self.assertIn(f"{qid} is not shown to be the question {self.ask_id}'s own operation posted", err)
+                self.assertIn("requested", self.db.data[next(iter(self.db.data))]["body"])
+                self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
+        del self.platform.operations[self.call["operation_id"]]
+        self.platform.down = True
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_mine")
+        self.assertEqual(rc, 1)
+        self.assertIn("its records could not all be read", err)
+
+    def test_asked_is_refused_when_the_questions_choices_or_creator_are_not_the_asks(self):
+        self.platform.post(self.call, "rq_1")
+        q = self.platform.questions["rq_1"]["question"]
+        asked = list(q["options"])
+        for label, change in (("choices", {"options": [{"id": "approve", "label": "Approve: wire the money"}]}),
+                              ("creator", {"created_by": "@other-agent:alpha-fixture.test"})):
+            with self.subTest(label):
+                q.update(options=asked, created_by=AGENT)
+                q.update(change)
+                rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+                self.assertEqual(rc, 1, err)
+                self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
+
+    def test_a_close_is_refused_when_the_linked_questions_operation_or_choices_do_not_match(self):
+        self.platform.post(self.call, "rq_1")
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        self.platform.answer("rq_1")
+        q = self.platform.questions["rq_1"]["question"]
+        asked = list(q["options"])
+        q["options"] = [{"id": "approve", "label": "Approve: wire the money"}]
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertIn("left open: the question's choices are not the ones that were asked", got["message"])
+        q["options"] = asked
+        q["created_by"] = "@other-agent:alpha-fixture.test"
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertIn("was not created by the agent whose operation asked it", got["message"])
+        q["created_by"] = AGENT
+        pqa.RoomAsks(self.ws).link(self.ask_id, "rq_1")
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertIn("its link names no operation of this ask that posted it", got["message"])
+        self.assertEqual(self.store.status_of(self.ask_id), "Open")
+        self.assertEqual(room_db.RoomAnswers(self.ws).entries(), [])
 
 
 class Edges(_Ws):
@@ -735,6 +831,7 @@ class Edges(_Ws):
         for label, store in (("no store", (None, "not configured")), ("unreachable", None)):
             with self.subTest(label):
                 out = self.ask(self.task(name=f"{label}.txt"))
+                self.platform.post(out["room_question"], "rq_x")
                 patch = (mock.patch.object(room_db, "room_store", return_value=store) if store else
                          mock.patch.object(room_db, "reconcile_pending", side_effect=OSError("offline")))
                 with patch:
@@ -802,7 +899,9 @@ class Edges(_Ws):
         rc, out = self.run_cli("--asked", "a", "--question-id", "q", adapter=(None, "none installed"))
         self.assertEqual(rc, 1)
         self.assertIn("not recorded — none installed", out)
-        a = self.ask(self.task())["ask_id"]
+        asked = self.ask(self.task())
+        a = asked["ask_id"]
+        self.platform.post(asked["room_question"], "rq_1")
         with mock.patch.object(room_db, "reconcile_pending", side_effect=OSError("offline")):
             rc, out = self.run_cli("--asked", a, "--question-id", "rq_1")
         self.assertEqual(rc, 0)

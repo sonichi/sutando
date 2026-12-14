@@ -101,17 +101,24 @@ is a room question, for the core and every pool worker alike:
   that DM, Approve first then the options, targeted at the owner, answerable by targets, placed on
   the asking message). The asking agent makes it through its own MCP tool, so its turn journal
   records the task waiting and the answer wakes that same task, whichever agent it is.
-- **Link.** `ask-owner.py --asked <ask id> --question-id <id>` re-holds the question naming the id
-  (`**Sent:** room question <id> for …`) and reconciles, so the row carries it.
-  `--not-asked <ask id> --why <error>` asks it as text in the same DM instead (`card_to_text`); a
-  question already linked is never asked again as text. The ask's own record (the room, the owner
-  it was asked of, the task, the exact prompt, the operation id, and the question id once linked)
-  is kept under `state/pending-questions-outbox/room-asks/` until the ask is closed.
+- **Link.** `ask-owner.py --asked <ask id> --question-id <id>` links that id only once the
+  platform shows that the ask's own operation posted that question, created by the agent the
+  operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
+  question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
+  it. Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
+  same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
+  such question; a question that did post is linked instead; an outcome that cannot be told leaves
+  the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the
+  reconcile pass share one check (`_posted_question`). The ask's own record (the room, the owner
+  it was asked of, the task, the exact prompt and choices, the operation id, and once linked the
+  question id, the operation that posted it and its creator) is kept under
+  `state/pending-questions-outbox/room-asks/` until the ask is closed.
 - **Answer.** On the woken task, `src/pending_questions_reader.py answered --task-file <task>` takes
   the task id, room and owner from the task's attested headers, finds the asks that task made, and
   reads each question with `room.question.inspect`. A row is closed Answered only when that record
   says the question is answered, by the owner it was asked of, who is its only target member, in
-  the room and with the prompt that were asked. The line the relay appends to the task is room
+  the room and with the prompt and choices that were asked, created by the agent recorded at the
+  link, and the link names the operation that posted it. The line the relay appends to the task is room
   text: it is printed, marked as such, and decides nothing. A pending, expired or cancelled
   question, or a record that cannot be read, leaves the row open.
 - **Interrupted orderings.** An answer that arrives before `--asked` is linked first, from the

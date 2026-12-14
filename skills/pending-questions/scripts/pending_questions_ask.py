@@ -689,7 +689,7 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
         out["question"]["asked_by"] = asked_by(ws, name)
         RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now,
                           owner=dest.question["owner"], task_id=call["task_id"],
-                          prompt=call["arguments"]["prompt"])
+                          prompt=call["arguments"]["prompt"], options=call["arguments"]["options"])
     except Exception as e:  # noqa: BLE001 — asked as a card or text instead
         out["question_error"] = f"{type(e).__name__}: {e}"
         return False
@@ -714,10 +714,12 @@ def _held_room_ask(ws: Path, ask_id: str) -> dict:
     return rec
 
 
-def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional[float] = None) -> dict:
+def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional[float] = None,
+                         operation: Optional[str] = None, created_by: Optional[str] = None) -> dict:
     """The asker posted it: hold the question again naming its id, flagged `redeliver`, so its row
     takes this record (the caller's reconcile, or the next one), and name the id on the ask's own
-    record, which is kept for the answer. Raises on an unknown ask or id, or one linked to another."""
+    record, which is kept for the answer, with the operation that posted it and its creator (the
+    caller's proof). Raises on an unknown ask or id, or one linked to another."""
     ws = Path(workspace)
     if not isinstance(question_id, str) or not QUESTION_ID_RE.match(question_id):
         raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
@@ -730,7 +732,7 @@ def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional
            "where": f"{CARD_BRIDGE} {rec['room']} (room question)", "outbox": None, "outbox_error": None}
     if rec.get("question_id") is None:
         out["outbox"] = str(Outbox(ws).save(rec["question"], sent, redeliver=True))
-        RoomAsks(ws).link(ask_id, question_id)
+        RoomAsks(ws).link(ask_id, question_id, operation, created_by)
     return out
 
 
@@ -883,7 +885,8 @@ def report_lines(out: dict) -> list:
                      f"MCP tool room.action.execute with exactly {call}")
         lines.append(f"then: python3 scripts/ask-owner.py --asked {out['ask_id']} --question-id <its question_id>; "
                      f"if the call is refused or the tool is unavailable: python3 scripts/ask-owner.py "
-                     f"--not-asked {out['ask_id']} --why '<the error>' (asks it as text in the same DM)")
+                     f"--not-asked {out['ask_id']} --why '<the error>' (asks it as text in the same DM, once "
+                     "the platform shows no question was posted)")
         lines.append("after asking: this task waits for the answer; write its result file with a one-line note "
                      "and the marker lines every result for the owner carries (it is not posted while the "
                      "question is open). The answer comes back as a new turn of this task: run `python3 "

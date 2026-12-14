@@ -209,6 +209,10 @@ def follow_up(ap, args) -> int:
     except (LookupError, ValueError) as e:
         print(f"ask-owner: {e}; nothing changed", file=sys.stderr)
         return 1
+    if args.not_asked and out["verdict"] != "text":
+        print(f"ask-owner: [{args.not_asked}] not asked as text: {out['message']}",
+              file=sys.stdout if out["verdict"] == "linked" else sys.stderr)
+        return 0 if out["verdict"] == "linked" else 1
     if args.asked:
         print(f"linked: [{args.asked}] is room question {args.question_id} in {out['where']}; its answer comes "
               "back as a new turn of the task: run `python3 src/pending_questions_reader.py answered "

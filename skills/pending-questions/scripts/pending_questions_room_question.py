@@ -97,10 +97,19 @@ def receipt(result) -> Optional[dict]:
     }
 
 
+def choices(options) -> list:
+    """(id, label) per option, in order: the form two option sets are compared in."""
+    return [(o.get("id"), o.get("label")) for o in options or [] if isinstance(o, dict)]
+
+
 def mismatches(rcpt: dict, *, owner: Optional[str] = None, room: Optional[str] = None,
-               prompt: Optional[str] = None) -> list:
+               prompt: Optional[str] = None, options=None, creator: Optional[str] = None) -> list:
     """Why this is not the question a stored ask made, by each fact given; [] when it is."""
     why = []
+    if options is not None and choices(rcpt.get("options")) != choices(options):
+        why.append("the question's choices are not the ones that were asked")
+    if creator is not None and rcpt.get("created_by") != creator:
+        why.append("the question was not created by the agent whose operation asked it")
     if owner is not None and rcpt.get("target_members") != [owner]:
         why.append("the question's target members are not exactly the person it was asked of")
     if room is not None and rcpt.get("room_id") != room:
@@ -111,7 +120,8 @@ def mismatches(rcpt: dict, *, owner: Optional[str] = None, room: Optional[str] =
 
 
 def refusals(rcpt: dict, *, owner: Optional[str] = None, room: Optional[str] = None,
-             option: Optional[str] = None, prompt: Optional[str] = None) -> list:
+             option: Optional[str] = None, prompt: Optional[str] = None, options=None,
+             creator: Optional[str] = None) -> list:
     """Why this receipt is not the expected answer; [] when it is. Always: answered, with a
     respondent who is one of the target members. Each expectation given is checked too."""
     why = []
@@ -124,7 +134,7 @@ def refusals(rcpt: dict, *, owner: Optional[str] = None, room: Optional[str] = N
         why.append(f"the respondent {who} is not one of the question's target members")
     if owner is not None and who and who != owner:
         why.append(f"the respondent {who} is not the person the question was asked of")
-    why += mismatches(rcpt, owner=owner, room=room, prompt=prompt)
+    why += mismatches(rcpt, owner=owner, room=room, prompt=prompt, options=options, creator=creator)
     if option is not None and rcpt.get("option_id") != option:
         why.append(f"the selected option is {rcpt.get('option_id')!r}, not {option!r}")
     return why
@@ -144,8 +154,8 @@ def inspect_question(workspace, room: str, question_id: str, read=None) -> tuple
 
 
 def lookup_operation(workspace, room: str, operation_id: str, read=None) -> tuple:
-    """What became of a `room.question.ask` sent under this operation id: (FOUND, question id, "")
-    when it posted one, (ABSENT, None, why) when the server holds no such operation or it was
+    """What became of a `room.question.ask` sent under this operation id: (FOUND, {"question_id",
+    "actor"}, "") when it posted one (the actor is the agent the server bound it to, or None), (ABSENT, None, why) when the server holds no such operation or it was
     never applied, else (UNKNOWN, None, why)."""
     out = (read or platform_read)(workspace, "operation", room, operation_id)
     if not out.get("ok"):
@@ -159,7 +169,8 @@ def lookup_operation(workspace, room: str, operation_id: str, read=None) -> tupl
     result = op.get("result") if isinstance(op.get("result"), dict) else {}
     qid = result.get("question_id")
     if isinstance(qid, str) and qid:
-        return FOUND, qid, ""
+        binding = op.get("binding") if isinstance(op.get("binding"), dict) else {}
+        return FOUND, {"question_id": qid, "actor": binding.get("actor")}, ""
     if op.get("status") in NOT_APPLIED:
         return ABSENT, None, f"the operation {op.get('status')}"
     return UNKNOWN, None, f"the operation is {op.get('status') or 'in no known state'}"

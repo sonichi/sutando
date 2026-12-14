@@ -483,20 +483,89 @@ def _reconcile_now(ws: Path, out: dict) -> None:
         out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
 
 
-def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict:
-    """The asker posted the room question: its row names the question id from now on."""
-    ws = Path(workspace)
-    out = core_ask.room_question_linked(ws, ask_id, question_id)
+def _held_ask(ws: Path, ask_id: str) -> dict:
+    rec = RoomAsks(ws).get(ask_id)
+    if rec is None:
+        raise LookupError(f"no room question {ask_id} is waiting to be linked here")
+    return rec
+
+
+def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
+    """The question this ask's own operation posted, by the platform's records: (FOUND, {question_id,
+    operation, created_by}), (ABSENT, None) when the platform holds no such operation and this
+    host's journal shows no ask of the task that may have posted, else (UNKNOWN, None). Looked up
+    by the stored operation id and by each ask the journal ties to the task; a question counts
+    only when its room, target, prompt and choices are the ask's and its creator is the agent the
+    operation is bound to. `only` narrows it to one question id."""
+    room, tid = rec["room"], str(rec.get("task_id") or "")
+    journal = room_q.asks_in_journal(ws, tid) if tid else {}
+    absent = journal is not None
+    for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):
+        if (journal or {}).get(op) in JOURNAL_FAILED:
+            continue
+        state, found, _ = room_q.lookup_operation(ws, room, op)
+        if state == room_q.FOUND:
+            if only is not None and found["question_id"] != only:
+                absent = False                  # it posted a question, and not the one named
+                continue
+            seen, rcpt, _ = room_q.inspect_question(ws, room, found["question_id"])
+            if seen != room_q.FOUND:
+                absent = False                  # posted, and its record cannot be read
+            elif not room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt"),
+                                       options=rec.get("options"), creator=found.get("actor")):
+                return room_q.FOUND, {"question_id": found["question_id"], "operation": op,
+                                      "created_by": rcpt.get("created_by")}
+            continue                            # else another question of the same task
+        if state != room_q.ABSENT or op in (journal or {}):
+            absent = False                      # an ask the journal dispatched may have posted
+    return (room_q.ABSENT if absent else room_q.UNKNOWN), None
+
+
+def _link(ws: Path, ask_id: str, found: dict) -> dict:
+    out = core_ask.room_question_linked(ws, ask_id, found["question_id"], operation=found["operation"],
+                                        created_by=found["created_by"])
     _reconcile_now(ws, out)
     return out
 
 
-def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
-    """The asker could not post it: asked as text in the same DM; its row names that file."""
-    ws = Path(workspace)
+def _ask_as_text(ws: Path, ask_id: str, why: str) -> dict:
     out = core_ask.room_question_failed(ws, ask_id, why)
     _reconcile_now(ws, out)
     return out
+
+
+WAITING = ("whether it was posted cannot be told yet; it stays the ask, with no text beside it, until a "
+           "posted question would have expired")
+
+
+def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict:
+    """The asker says it posted the room question: its row names the question id only once the
+    platform shows that this ask's own operation posted that question, with the ask's room, target,
+    prompt and choices. ValueError otherwise, with nothing changed."""
+    ws = Path(workspace)
+    if not core_ask.QUESTION_ID_RE.match(question_id or ""):
+        raise ValueError(f"question id {question_id!r} is not [A-Za-z0-9._:-]{{1,128}}")
+    rec = _held_ask(ws, ask_id)
+    if rec.get("question_id"):
+        return core_ask.room_question_linked(ws, ask_id, question_id)
+    state, found = _posted_question(ws, rec, only=question_id)
+    if state != room_q.FOUND:
+        raise ValueError(f"{question_id} is not shown to be the question {ask_id}'s own operation posted"
+                         + ("" if state == room_q.ABSENT else " (its records could not all be read; a later "
+                                                              "reconcile pass links it once they can)"))
+    return _link(ws, ask_id, found)
+
+
+def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
+    """The asker says it could not post it. Text goes out only once the platform holds no such
+    question; a posted one is linked, and an outcome that cannot be told is left held. The result
+    carries `verdict` (text | linked | waiting) and `message`."""
+    ws = Path(workspace)
+    rec = _held_ask(ws, ask_id)
+    if rec.get("question_id"):
+        raise ValueError(f"{ask_id} was posted as room question {rec['question_id']}; it is not asked again as text")
+    verdict, msg, out = _reconcile_ask(ws, ask_id, rec, why=why)
+    return {**(out or {"ask_id": ask_id}), "verdict": verdict, "message": msg}
 
 
 def _epoch(stamp) -> float:
@@ -506,33 +575,19 @@ def _epoch(stamp) -> float:
         return 0.0
 
 
-def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True) -> tuple:
-    """(linked | text | waiting, message) for one requested question never linked: look it up by
-    its stored operation id, and by each ask this host's journal ties to its task. Text only when
-    the platform holds no such operation and the journal shows no ask that may have posted, and
-    never with `text` off (a task just woken by an answer may be this very question's)."""
-    room, tid = rec["room"], str(rec.get("task_id") or "")
-    journal = room_q.asks_in_journal(ws, tid) if tid else {}
-    absent = journal is not None
-    for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):
-        if (journal or {}).get(op) in JOURNAL_FAILED:
-            continue
-        state, qid, _ = room_q.lookup_operation(ws, room, op)
-        if state == room_q.FOUND:
-            seen, rcpt, _ = room_q.inspect_question(ws, room, qid)
-            if seen != room_q.FOUND:
-                absent = False                  # posted, and its record cannot be read
-            elif not room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt")):
-                room_question_linked(ws, ask_id, qid)
-                return "linked", f"it was posted as room question {qid}; its row names it now"
-            continue                            # else another question of the same task
-        if state != room_q.ABSENT or op in (journal or {}):
-            absent = False                      # an ask the journal dispatched may have posted
-    if not absent or not text:
-        return "waiting", ("whether it was posted cannot be told yet; it stays the ask, with no text "
-                           "beside it, until a posted question would have expired")
-    room_question_failed(ws, ask_id, "the platform holds no such question")
-    return "text", "the platform holds no such question; asked as text in the same DM instead"
+def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str = "") -> tuple:
+    """(linked | text | waiting, message, the link's or the text's own result) for one requested
+    question never linked. Text only when the platform holds no such question (`_posted_question`),
+    and never with `text` off (a task just woken by an answer may be this very question's)."""
+    state, found = _posted_question(ws, rec)
+    if state == room_q.FOUND:
+        out = _link(ws, ask_id, found)
+        return "linked", f"it was posted as room question {found['question_id']}; its row names it now", out
+    if state != room_q.ABSENT or not text:
+        return "waiting", WAITING, None
+    reason = "the platform holds no such question" + (f"; {why}" if why else "")
+    return "text", "the platform holds no such question; asked as text in the same DM instead", \
+        _ask_as_text(ws, ask_id, reason)
 
 
 def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: Optional[str] = None,
@@ -552,7 +607,7 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
             continue
         if now - max(saved, _epoch(rec.get("checked_at") or "")) < min_age:
             continue
-        verdict, msg = _reconcile_ask(ws, ask_id, rec, text)
+        verdict, msg, _ = _reconcile_ask(ws, ask_id, rec, text)
         if verdict == "waiting":
             asks.checked(ask_id, now)
         out.append((ask_id, verdict, msg))
@@ -610,7 +665,10 @@ def room_question_answered(workspace: Path, task: dict) -> list:
             out.append({**base, "receipt": rcpt, "message": f"left open: the question is {rcpt['status']}; "
                                                             "the reminder re-raises it"})
             continue
-        bad = room_q.refusals(rcpt, owner=rec.get("owner"), room=rec["room"], prompt=rec.get("prompt"))
+        bad = room_q.refusals(rcpt, owner=rec.get("owner"), room=rec["room"], prompt=rec.get("prompt"),
+                              options=rec.get("options"), creator=rec.get("created_by") or "")
+        if not rec.get("linked_operation"):
+            bad.append("its link names no operation of this ask that posted it")
         if bad:
             out.append({**base, "receipt": rcpt, "message": "left open: " + "; ".join(bad)})
             continue
