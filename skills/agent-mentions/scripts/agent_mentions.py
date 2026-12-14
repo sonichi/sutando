@@ -84,10 +84,17 @@ def _regions(text: str) -> "list[tuple[int, str, bool]]":
     return out
 
 
+def _scrub(line: str, repl) -> str:
+    """`line` with inline code, URLs and mxids replaced by `repl(match)`: one line at a time, so no
+    span reaches over a line separator, whichever one the body uses."""
+    for pattern in (_INLINE, _URL, _MXID):
+        line = pattern.sub(repl, line)
+    return line
+
+
 def prose(text: str) -> str:
     """The body without quoted lines, fenced code, inline code, URLs and mxids."""
-    out = _INLINE.sub(" ", "\n".join(line for _, line, held in _regions(text) if not held))
-    return _MXID.sub(" ", _URL.sub(" ", out))
+    return "\n".join(_scrub(line, lambda m: " ") for _, line, held in _regions(text) if not held)
 
 
 def _pattern(tokens: tuple) -> "re.Pattern":
@@ -135,10 +142,8 @@ def _mask(text: str) -> str:
     """`text` with the held-back lines, inline code, URLs and mxids blanked, same length and offsets."""
     chars = list(text)
     for offset, line, held in _regions(text):
-        if held:
-            chars[offset:offset + len(line)] = " " * len(line)
-    blank = lambda m: " " * len(m.group(0))  # noqa: E731
-    return _MXID.sub(blank, _URL.sub(blank, _INLINE.sub(blank, "".join(chars))))
+        chars[offset:offset + len(line)] = " " * len(line) if held else _scrub(line, lambda m: " " * len(m.group(0)))
+    return "".join(chars)
 
 
 def strip_optouts(text: str, table: dict) -> str:

@@ -93,6 +93,15 @@ class Matcher(unittest.TestCase):
                 self.assertEqual(self.names(quoted), [])
                 self.assertEqual(self.names(f"> Dot quoted{sep}Dot is named"), [("Dot", DOT)])
 
+    def test_inline_code_never_reaches_over_a_line_separator_in_either_scan(self):
+        for sep in ("\n", "\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                open_span = f"intro `x{sep}~Dot y` end"
+                self.assertEqual(am.strip_optouts(open_span, self.TABLE), f"intro `x{sep}Dot y` end")
+                self.assertEqual(self.names(open_span), [])
+                closed = f"intro `~Dot` and ~Muse{sep}more"
+                self.assertEqual(am.strip_optouts(closed, self.TABLE), f"intro `~Dot` and Muse{sep}more")
+
     def test_strip_optouts_matches_what_unmentioned_treats_as_an_opt_out(self):
         text = "~Dot reviewed. Later Dot agreed. ~Muse is out."
         stripped = am.strip_optouts(text, self.TABLE)
