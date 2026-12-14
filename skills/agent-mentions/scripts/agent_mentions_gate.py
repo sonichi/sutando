@@ -41,8 +41,12 @@ def _headers(path: Path) -> "tuple[Optional[dict], bool]":
     if found is None:
         return None, False
     text = found.read_text(encoding="utf-8")
-    verified = task_envelope.verify_text(text, ws).get("verdict") == "verified"
-    return task_envelope.attested_task_headers(text, ws).headers, verified
+    key_ws = ws
+    if not task_envelope.key_path(ws).is_file():
+        import workspace_default  # noqa: PLC0415
+        key_ws = Path(workspace_default.resolve_workspace(migrate=False))
+    verified = task_envelope.verify_text(text, key_ws).get("verdict") == "verified"
+    return task_envelope.attested_task_headers(text, key_ws).headers, verified
 
 
 def _enabled_for(headers: dict) -> bool:
@@ -92,6 +96,24 @@ def _members(field: object) -> "tuple[set, bool]":
     return {m.strip() for m in items if m.strip().startswith("@") and ":" in m}, cut
 
 
+def _agent_members(headers: dict) -> "tuple[set, str, set]":
+    """(agent mxids to check, a note when the check is partial, the visible room_members).
+
+    `room_agent_members` is the whole agent list: an empty one means the room has no agents, so
+    nothing is checked. Absent or unparseable, it falls back to `room_members` (agent-shaped
+    localparts, partial when cut); the global roster never adds candidates."""
+    raw = headers.get("room_agent_members")
+    if raw is not None and (not str(raw).strip() or _members(raw)[0]):
+        return _members(raw)[0], "", set()
+    members, cut = _members(headers.get("room_members"))
+    more = re.search(r"\(\+\d+ more\)", str(headers.get("room_members") or ""))
+    note = ("" if members and not cut else
+            f"partial check: room_members is truncated {more.group(0)} and no room_agent_members header; "
+            "agents beyond the visible list are not checked" if members else
+            "partial check: no room_members or room_agent_members header; no agent is checked")
+    return {m for m in members if am.is_agent_mxid(m)}, note, members
+
+
 def check(path, text: str) -> Tuple[str, str]:
     """(refusal or "", the body to publish); the body is never changed."""
     try:
@@ -99,29 +121,21 @@ def check(path, text: str) -> Tuple[str, str]:
         kind = (headers or {}).get("channel_kind", "").strip().lower()
         if not kind or kind == "dm" or not _enabled_for(headers) or _skipped(text):
             return "", text
-        members, cut = _members(headers.get("room_members"))
     except Exception as exc:  # noqa: BLE001
         _note(f"task unreadable ({type(exc).__name__}: {exc}); not checked")
         return "", text
     try:
         roster = _roster()
-        known = {m for m in members if am.is_agent_mxid(m)}
-        if members and not cut:
-            known |= {m for m in roster if m in members}
-        else:
-            known |= set(roster)
+        known, partial, visible = _agent_members(headers)
+        known |= {m for m in roster if m in visible}
+        if partial:
+            _note(partial)
         me = (headers.get("receiving_instance") or "").strip().lower() if verified else ""
-        known = {m for m in known if m.lower() != me}
-        table = am.aliases(sorted(known), roster)
+        table = {m: forms for m, forms in am.aliases(sorted(known), roster).items() if m.lower() != me}
         missing = am.unmentioned(text, table)
     except Exception as exc:  # noqa: BLE001
         _note(f"matching failed ({type(exc).__name__}: {exc}); not checked")
         return "", text
-    confirmed = {m.lower() for m in members}
-    for name, mxid in missing:
-        if mxid.lower() not in confirmed:
-            print(f'agent-mentions: "{name}" is named in prose without a mention; consider {mxid}',
-                  file=sys.stderr)
     lines = "; ".join(f'"{name}" is named without a mention: add {mxid}, or write ~{name} if it should not notify'
-                      for name, mxid in missing if mxid.lower() in confirmed)
+                      for name, mxid in missing)
     return (f"{lines}. A name in plain text notifies no one" if lines else ""), text
