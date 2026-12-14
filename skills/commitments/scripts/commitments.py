@@ -55,6 +55,7 @@ REMINDER = ("This skill only reminds. Before doing a due action, the holder chec
             "receipt, check the actual outcome before repeating the action.")
 LEASE_SEC = 900
 SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
+SELF = "self"  # the holder is this agent: nothing is posted, the row is only surfaced here
 
 
 def describe(rec: dict) -> str:
@@ -62,7 +63,17 @@ def describe(rec: dict) -> str:
     return rec.get("summary") or "details are on the recording host (`commitments.py list --all`)"
 
 
+def _self_mxid() -> str:
+    try:
+        from agent_display_name import agent_mxid  # noqa: PLC0415
+        return agent_mxid()
+    except Exception:  # noqa: BLE001 — unknown identity means mention as before
+        return ""
+
+
 def _notify_holder(rec: dict, room: Optional[str]) -> str:
+    if rec["holder"] == _self_mxid():
+        return SELF
     if not room:
         return NOT_SENT
     if rec.get("room_row"):
@@ -143,7 +154,9 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=stor
     def _apply(records):
         for r in records:
             if r.get("id") == cid and (r.get(key) or {}).get("id") == token:
-                if outcome == SENT:
+                if outcome == SELF:
+                    store.touch(r, **{done: store.now_iso(), key: None, done + "_local": True})
+                elif outcome == SENT:
                     store.touch(r, **{done: store.now_iso(), key: None})
                 elif outcome == NOT_SENT:
                     store.touch(r, **{key: None})
@@ -160,7 +173,9 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
         return
     outcome = send()
     _settle(ws, rec["id"], done, token, outcome, mutate)
-    if outcome == SENT:
+    if outcome == SELF:
+        out["self_due"].append(rec["id"])
+    elif outcome == SENT:
         out[ok].append(rec["id"])
     else:
         out["errors"].append(f"{rec['id']}: {what} {outcome}"
@@ -169,7 +184,8 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
 
 def due(ws: Path, hooks: Hooks) -> dict:
     """{"due": [records], "fired", "notified", "surfaced", "filed": [ids], "errors": [str]}."""
-    out = {"fired": [], "notified": [], "surfaced": [], "filed": [], "errors": [], "shared_due": []}
+    out = {"fired": [], "notified": [], "surfaced": [], "filed": [], "errors": [], "shared_due": [],
+           "self_due": []}
     pilot = hooks.shared()
     client, room, pilot_client, rows = None, None, None, None
     local_shared = False
@@ -296,6 +312,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 print(f"{r['id']}\t{r['holder']}\t{r['action']}")
             for rid in out["shared_due"]:
                 print(f"Shared commitment {rid} is due; see the room table.")
+            for rid in out.get("self_due", ()):
+                print(f"Commitment {rid} is due and held by this agent itself; no room mention was sent.")
             if out["due"]:
                 print(REMINDER)
             for e in out["errors"]:

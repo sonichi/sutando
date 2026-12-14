@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Shared-room pilot regressions using the real local claim lock and fake room actions."""
-import copy
 import importlib
 import io
 import json
@@ -12,6 +11,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
+
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+import copy  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "commitments" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -302,6 +307,75 @@ class SharedBranches(_Base):
         self.assertIn("row r1 is due", calls[0][-2])
         self.assertIn("not authorization", calls[0][-2])
         self.assertIn("row r1 is overdue", calls[1][2])
+
+
+class SelfHolder(_Base):
+    """A row held by the scanning agent itself is surfaced locally and never mentioned in the room."""
+
+    def run_scan(self, holder, me):
+        self.pilot = shared.Pilot(ROOM, "core", frozenset({holder}), frozenset({"org/public"}))
+        self.table.add("r1", holder=holder)
+        calls = []
+        self.h.notify_holder = cli._notify_holder
+        with mock.patch.object(cli, "_self_mxid", lambda: me), \
+                mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            out = self.due()
+        return out, calls
+
+    def test_own_row_posts_nothing_and_is_listed_once(self):
+        out, calls = self.run_scan(HOLDER, HOLDER)
+        self.assertEqual(calls, [])
+        self.assertEqual(out["self_due"], [f"{ROOM}/r1"])
+        self.assertEqual(out["notified"], [])
+        rec = next(r for r in store.mutate_shared(self.ws, list) if r["id"] == f"{ROOM}/r1")
+        self.assertTrue(rec["notified_at"] and rec["notified_at_local"])
+        self.assertEqual(self.due()["self_due"], [])
+
+    def test_own_row_line_is_printed_by_the_cli(self):
+        buf = io.StringIO()
+        with mock.patch.object(cli, "due", return_value={"due": [], "shared_due": [], "errors": [],
+                                                           "self_due": ["row-c"]}), redirect_stdout(buf):
+            cli.main(["due"], self.ws, self.h)
+        self.assertIn("row-c is due and held by this agent itself; no room mention", buf.getvalue())
+
+    def test_another_holders_row_is_mentioned_as_before(self):
+        out, calls = self.run_scan(HOLDER, "@scanner:example.invalid")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2:4], ["mention", HOLDER])
+        self.assertEqual(out["self_due"], [])
+        self.assertEqual(out["notified"], [f"{ROOM}/r1"])
+
+    def test_own_row_needs_no_room_to_surface(self):
+        with mock.patch.object(cli, "_self_mxid", lambda: HOLDER):
+            self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER}, None), cli.SELF)
+        with mock.patch.object(cli, "_self_mxid", lambda: "@other:example.invalid"):
+            self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER}, None), cli.NOT_SENT)
+
+    def test_unreadable_own_identity_still_mentions_the_holder(self):
+        import agent_display_name
+        calls = []
+        for failing in (mock.Mock(return_value=""), mock.Mock(side_effect=RuntimeError("no identity"))):
+            with mock.patch.object(agent_display_name, "agent_mxid", failing), \
+                    mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+                self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER, "action": "a"}, ROOM), cli.SENT)
+        self.assertEqual(len(calls), 2)
+
+    def test_a_local_row_held_by_this_agent_is_listed_not_mentioned(self):
+        self.pilot = None
+        rec = store.add(self.ws, asked_by="owner", quote="q", holder=HOLDER, trigger=WHEN,
+                        action="do it", from_task="t-1")
+        calls = []
+        self.h.shared = lambda: None
+        self.h.notify_holder = cli._notify_holder
+        with mock.patch.object(cli, "_self_mxid", lambda: HOLDER), \
+                mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            out = self.due()
+        self.assertEqual((calls, out["self_due"]), ([], [rec["id"]]))
+
+    def test_a_row_closed_before_the_send_is_not_notified_either_way(self):
+        self.table.before_guard = lambda: self.table.data["r1"]["cells"].update(status="done")
+        out, calls = self.run_scan(HOLDER, HOLDER)
+        self.assertEqual((calls, out["self_due"], out["notified"]), ([], [], []))
 
 
 class SharedSync(_Base):
