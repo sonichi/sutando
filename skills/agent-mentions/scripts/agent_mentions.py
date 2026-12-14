@@ -63,24 +63,31 @@ def enforceable(table: dict) -> dict:
             if len(owners["".join(f)]) == 1}
 
 
-def prose(text: str) -> str:
-    """The body without quoted lines, fenced code, inline code, URLs and mxids."""
-    kept, fence = [], None
-    for line in text.splitlines():
+def _regions(text: str) -> "list[tuple[int, str, bool]]":
+    """(offset, line without its terminator, held back) for every `splitlines()` line: fenced code
+    with its fences and quoted lines are held back. `prose` and `strip_optouts` both read this, so
+    they agree on every line boundary."""
+    out, fence, offset = [], None, 0
+    for raw in text.splitlines(keepends=True):
+        line = raw.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
         m = _FENCE.match(line)
         if fence:
+            held = True
             if m and m.group(1) == fence:
                 fence = None
-            continue
-        if m:
-            fence = m.group(1)
-            continue
-        if not line.lstrip().startswith(">"):
-            kept.append(line)
-    out = _INLINE.sub(" ", "\n".join(kept))
+        elif m:
+            fence, held = m.group(1), True
+        else:
+            held = line.lstrip().startswith(">")
+        out.append((offset, line, held))
+        offset += len(raw)
+    return out
+
+
+def prose(text: str) -> str:
+    """The body without quoted lines, fenced code, inline code, URLs and mxids."""
+    out = _INLINE.sub(" ", "\n".join(line for _, line, held in _regions(text) if not held))
     return _MXID.sub(" ", _URL.sub(" ", out))
-
-
 
 
 def _pattern(tokens: tuple) -> "re.Pattern":
@@ -125,21 +132,13 @@ def unmentioned(text: str, table: dict) -> "list[tuple[str, str]]":
 
 
 def _mask(text: str) -> str:
-    """`text` with quoted lines, fenced code, inline code, URLs and mxids blanked, same length."""
-    kept, fence = [], None
-    for line in text.split("\n"):
-        m = _FENCE.match(line)
-        if fence:
-            kept.append(" " * len(line))
-            if m and m.group(1) == fence:
-                fence = None
-        elif m:
-            fence = m.group(1)
-            kept.append(" " * len(line))
-        else:
-            kept.append(" " * len(line) if line.lstrip().startswith(">") else line)
+    """`text` with the held-back lines, inline code, URLs and mxids blanked, same length and offsets."""
+    chars = list(text)
+    for offset, line, held in _regions(text):
+        if held:
+            chars[offset:offset + len(line)] = " " * len(line)
     blank = lambda m: " " * len(m.group(0))  # noqa: E731
-    return _MXID.sub(blank, _URL.sub(blank, _INLINE.sub(blank, "\n".join(kept))))
+    return _MXID.sub(blank, _URL.sub(blank, _INLINE.sub(blank, "".join(chars))))
 
 
 def strip_optouts(text: str, table: dict) -> str:

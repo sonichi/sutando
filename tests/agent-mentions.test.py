@@ -81,6 +81,18 @@ class Matcher(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(strip(text), text)
 
+    def test_strip_optouts_and_the_check_agree_on_every_line_boundary(self):
+        for sep in ("\n", "\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                quoted = f"intro{sep}> ~Dot quoted{sep}~Muse is out{sep}"
+                self.assertEqual(am.strip_optouts(quoted, self.TABLE),
+                                 f"intro{sep}> ~Dot quoted{sep}Muse is out{sep}")
+                fenced = f"intro{sep}```{sep}~Dot in code{sep}```{sep}~Muse is out"
+                self.assertEqual(am.strip_optouts(fenced, self.TABLE),
+                                 f"intro{sep}```{sep}~Dot in code{sep}```{sep}Muse is out")
+                self.assertEqual(self.names(quoted), [])
+                self.assertEqual(self.names(f"> Dot quoted{sep}Dot is named"), [("Dot", DOT)])
+
     def test_strip_optouts_matches_what_unmentioned_treats_as_an_opt_out(self):
         text = "~Dot reviewed. Later Dot agreed. ~Muse is out."
         stripped = am.strip_optouts(text, self.TABLE)
