@@ -72,10 +72,10 @@ def _self_mxid() -> str:
 
 
 def _notify_holder(rec: dict, room: Optional[str]) -> str:
-    if not room:
-        return NOT_SENT
     if rec["holder"] == _self_mxid():
         return SELF
+    if not room:
+        return NOT_SENT
     if rec.get("room_row"):
         text = (f"Commitments table row {rec['room_row']} is due. Check the row in this room; "
                 "this reminder is not authorization to act. Close the row in the table when done.")

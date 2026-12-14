@@ -340,6 +340,33 @@ class SelfHolder(_Base):
         self.assertEqual(out["self_due"], [])
         self.assertEqual(out["notified"], [f"{ROOM}/r1"])
 
+    def test_own_row_needs_no_room_to_surface(self):
+        with mock.patch.object(cli, "_self_mxid", lambda: HOLDER):
+            self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER}, None), cli.SELF)
+        with mock.patch.object(cli, "_self_mxid", lambda: "@other:example.invalid"):
+            self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER}, None), cli.NOT_SENT)
+
+    def test_unreadable_own_identity_still_mentions_the_holder(self):
+        import agent_display_name
+        calls = []
+        for failing in (mock.Mock(return_value=""), mock.Mock(side_effect=RuntimeError("no identity"))):
+            with mock.patch.object(agent_display_name, "agent_mxid", failing), \
+                    mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+                self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER, "action": "a"}, ROOM), cli.SENT)
+        self.assertEqual(len(calls), 2)
+
+    def test_a_local_row_held_by_this_agent_is_listed_not_mentioned(self):
+        self.pilot = None
+        rec = store.add(self.ws, asked_by="owner", quote="q", holder=HOLDER, trigger=WHEN,
+                        action="do it", from_task="t-1")
+        calls = []
+        self.h.shared = lambda: None
+        self.h.notify_holder = cli._notify_holder
+        with mock.patch.object(cli, "_self_mxid", lambda: HOLDER), \
+                mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            out = self.due()
+        self.assertEqual((calls, out["self_due"]), ([], [rec["id"]]))
+
     def test_a_row_closed_before_the_send_is_not_notified_either_way(self):
         self.table.before_guard = lambda: self.table.data["r1"]["cells"].update(status="done")
         out, calls = self.run_scan(HOLDER, HOLDER)
