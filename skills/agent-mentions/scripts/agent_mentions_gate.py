@@ -88,13 +88,15 @@ def check(path, text: str) -> Tuple[str, str]:
         else:
             known |= set(roster)
         me = (headers.get("receiving_instance") or "").strip().lower()
-        known = {m for m in known if me not in (m.lower(), am.localpart(m).lower())} if me else known
+        known = {m for m in known if m.lower() != me}
         table = am.aliases(sorted(known), roster)
         missing = am.unmentioned(text, table)
     except Exception as exc:  # noqa: BLE001
         _note(f"cannot read the task or roster ({type(exc).__name__}: {exc})")
         return "", text
-    if not missing:
-        return "", text
-    lines = "; ".join(f'"{name}" is named without a mention: add {mxid}' for name, mxid in missing)
-    return f"{lines}. A name in plain text notifies no one", text
+    for name, mxid, hit in missing:
+        if not hit:
+            print(f'agent-mentions: "{name}" is named in prose without a mention; consider {mxid}',
+                  file=sys.stderr)
+    lines = "; ".join(f'"{name}" is named without a mention: add {mxid}' for name, mxid, hit in missing if hit)
+    return (f"{lines}. A name in plain text notifies no one" if lines else ""), text

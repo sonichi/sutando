@@ -17,7 +17,17 @@ A result is refused (exit 4, nothing published) when all of these hold:
   `task_envelope.attested_task_headers`, so headers after the `task:` line count only when signed);
 - the body does not lead with a skip marker (`[no-send]`, `[REPLIED]`; grammar from `src/result_markers.py`);
 - outside quoted lines (`> `), fenced code, inline code and URLs, it names an agent as a whole word
-  and does not contain that agent's full mxid anywhere (a markdown link counts).
+  in an addressee position, and the body lacks that agent's full mxid as a token.
+
+Addressee positions are syntactic, never inferred: `@Name` (no mxid); `Name,` or `Name:` opening a
+line or sentence; or the name right after one of `ADDRESS_PHRASES` (ask, ping, tell, over to,
+hand to, handing to, handed to, needs, please) or in `for Name to`. A name elsewhere ("Dot
+already reviewed it", "waiting on Dot", "cc Dot") is not refused: stderr gets `agent-mentions: "Dot" is named in prose without a
+mention; consider @<mxid>` and the result publishes unchanged.
+
+The mxid counts as a token: not inside a quoted line or code, and not as a prefix of a longer
+localpart or server name (`...:s.space.evil.example`, `...:s.space-other`); trailing `.` or `,` and
+markdown link text or target are fine.
 
 The refusal lists each agent: `"Dot" is named without a mention: add @<mxid>`. Add the mxid and publish again.
 
@@ -33,7 +43,7 @@ more candidates removed; `chi-pro-dev.agent` gives `Pro-dev`, `Pro Dev`, `ProDev
 roster's `stand_label`. Never enforced: an alias shared by two mxids, an alias under 3 letters or in
 the stopword list, and a lone fragment of a multi-word name (`Pro`, `Blue`).
 
-The replying agent (the task's attested `receiving_instance`) is dropped from the candidates, so it may name itself; an unsigned or absent header gives no exemption.
+The replying agent (the task's attested `receiving_instance`) is dropped from the candidates, so it may name itself; an unsigned or absent header gives no exemption, and only the exact mxid matches (never a localpart or display name).
 
 ## Fails open
 
