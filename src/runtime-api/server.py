@@ -492,14 +492,39 @@ def build_runtime_server(provider_factories=(), *, state_dir=None,
 def main(provider_factories=()) -> None:
     srv = build_runtime_server(provider_factories)
     import signal
+    term_requested = False
 
-    def _term(_sig, _frm):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, _term)
+    def _latch_term(_sig, _frm):
+        nonlocal term_requested
+        term_requested = True
+
+    signal.signal(signal.SIGTERM, _latch_term)
+
+    async def _run_server():
+        nonlocal term_requested
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        assert task is not None
+
+        def _cancel_once():
+            nonlocal term_requested
+            if term_requested:
+                return
+            term_requested = True
+            task.cancel()
+
+        loop.add_signal_handler(signal.SIGTERM, _cancel_once)
+        if term_requested:
+            return
+        await srv.serve()
+
     try:
-        asyncio.run(srv.serve())
+        asyncio.run(_run_server())
     except KeyboardInterrupt:
         pass
+    except asyncio.CancelledError:
+        if not term_requested:
+            raise
     finally:
         # Clean shutdown only — a crash never reaches this, leaving
         # status "running" + dead socket = the stale_or_crashed signal.
