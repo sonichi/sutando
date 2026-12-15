@@ -167,6 +167,11 @@ def row_id(ask_id: str) -> str:
     return "qh-" + hashlib.sha256(ask_id.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def host_suffix(host: str) -> str:
+    """What a host's row key carries after `~`, so two hosts' rows for one ask are two rows."""
+    return hashlib.sha256(host.encode()).hexdigest()[:12]
+
+
 def _page_text(text: str) -> str:
     """Neutralized, with no line able to open a page heading of its own."""
     return "\n".join("\\" + ln if ln.lstrip().startswith("#") else ln
@@ -341,7 +346,7 @@ class RoomDbStore:
                 c = r.get("cells") or {}
                 if c.get("ask_id") and c.get("host") == self.host:
                     self._keys.setdefault(c["ask_id"], r["id"])
-        return self._keys.get(ask_id) or f"{row_id(ask_id)}~{hashlib.sha256(self.host.encode()).hexdigest()[:12]}"
+        return self._keys.get(ask_id) or f"{row_id(ask_id)}~{host_suffix(self.host)}"
 
     def where(self, ask_id: str) -> str:
         return f"{DB_SCHEMA['name']} database in {self.label}, row {self._rid(ask_id)}"
@@ -423,6 +428,14 @@ class RoomDbStore:
     def clear(self, ask_id: str, props: list) -> None:
         """Remove stale code marks from this host's row; Status is not touched."""
         self._guarded(ask_id, {p: None for p in props}, {})
+
+    def row_key(self, ask_id: str) -> str:
+        """This host's row key for `ask_id` (its existing row's, else the key a new row takes)."""
+        return self._rid(ask_id)
+
+    def row_by_key(self, key: str) -> Optional[dict]:
+        """One row by its key, whichever host owns it; read-only."""
+        return self.client.row(DB_SCHEMA, key)
 
     def status_of(self, ask_id: str) -> Optional[str]:
         r = self.client.row(DB_SCHEMA, self._rid(ask_id))

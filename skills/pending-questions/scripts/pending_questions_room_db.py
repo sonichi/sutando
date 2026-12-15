@@ -62,6 +62,7 @@ from pending_questions_store import (DB_SCHEMA, INCOMPLETE, TERMINAL, GuardFaile
                                      RoomDbStore, ScriptDbClient, StoreError, outbox_items, reconcile_pending,
                                      safe_body, waiting_item, write_question)
 from ag2space_links import database_link
+from local_record import iso
 from workspace_default import status_path
 from owner_room_access import agent_identity, capability_scripts, channel_credentials, owner_dm, owner_routing
 from owner_room_access import resolve_credentials as _credentials
@@ -685,6 +686,8 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
     record alone. ok only when it is answered by one of its target members (and, when given, with
     `expect_option`). The room is the one given, else the ask's own, else the owner's DM."""
     ws = Path(workspace)
+    if is_ask_or_row_id(question_id):
+        return {"ok": False, "room": room, "receipt": None, "refusals": [NOT_A_QUESTION_ID]}
     if not core_ask.QUESTION_ID_RE.match(question_id or ""):
         return {"ok": False, "room": room, "receipt": None, "refusals": ["that is not a question id"]}
     held = next((r for _, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), None)
@@ -697,6 +700,68 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
                 "refusals": [f"the platform's record could not be read ({why})"]}
     bad = room_q.refusals(rcpt, room=room, option=expect_option)
     return {"ok": not bad, "room": room, "receipt": rcpt, "refusals": bad}
+
+
+ROW_PREFIX = "q-"
+NOT_A_QUESTION_ID = "that is a row or ask id, not a room question id; use `status <ask-id>`"
+
+
+def is_ask_or_row_id(value: str) -> bool:
+    """The ask and row id shapes this skill mints (`ask-…`, `q-ask-…`, `qh-…`, a `~` host suffix)."""
+    return (value or "").startswith(("ask-", ROW_PREFIX + "ask-", "qh-")) or "~" in (value or "")
+
+
+def _card_state(manager, req) -> dict:
+    """A card's state; `answered_at` is when its row was closed for the tap, else when it was tapped."""
+    from hitl.schema import STATUS_IN_PROGRESS, STATUS_RESOLVED  # noqa: PLC0415
+    chosen = req.chosen_action
+    label = next((a.label for a in req.actions if a.id == chosen), chosen) if chosen else None
+    at = ((req.subject or {}).get("claim") or {}).get("handed_at") or (req.updated_at if chosen else None)
+    return {"hitl_id": req.id, "status": req.status, "chosen_action": chosen, "label": label,
+            "answered": bool(chosen) and req.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED),
+            "answered_at": iso(at) if isinstance(at, (int, float)) else None,
+            "archived": not (manager.store.root / f"{req.id}.json").exists()}
+
+
+def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
+    """Read-only facts for one question, by `ask-…`, `q-ask-…` or `q-ask-…~<host hash>`: its row
+    (any host's, by the key given, else this host's) and its decision card from the shared HITL
+    store, archive included. Never carries the click token itself."""
+    from pending_questions_store import DB_SCHEMA as SCHEMA, click_token, effective_status, host_suffix  # noqa: PLC0415
+    ws, given = Path(workspace), (ask_id or "").strip()
+    key = given if given.startswith(("q-", "qh-")) else None
+    ask = given
+    if key is not None:
+        ask = key.split("~", 1)[0]
+        ask = ask[len(ROW_PREFIX):] if ask.startswith(ROW_PREFIX) else ask
+    out = {"query": given, "ask_id": ask, "row": None, "row_error": None, "card": None, "cards": 0}
+    store, where = room_store(ws, environ)
+    if store is None:
+        out["row_error"] = f"room database not used ({where})"
+    else:
+        try:
+            with getattr(store, "operation", nullcontext)():
+                if key is None or (key.startswith(ROW_PREFIX) and "~" not in key):
+                    key = store.row_key(ask)
+                elif "~" not in key and store.host:  # a digest key: this host's suffix
+                    key += "~" + host_suffix(store.host)
+                r = store.row_by_key(key)
+        except Exception as e:  # noqa: BLE001
+            out["row_error"] = f"{type(e).__name__}: {e}"
+        else:
+            if r is not None:
+                cells = r.get("cells") or {}
+                names = {o["id"]: o["name"] for o in SCHEMA["props"][1]["options"]}
+                out["ask_id"] = cells.get("ask_id") or ask
+                out["row"] = {"key": key, "status": names.get(cells.get("status"), cells.get("status")),
+                              "closed": str(cells.get("closed") or "").partition("@")[0] or None,
+                              "effective": effective_status(cells), "click_token": bool(click_token(cells))}
+    manager = manager or cards.manager_for(ws)
+    found = cards.cards_of(manager, out["ask_id"])
+    out["cards"] = len(found)
+    if found:
+        out["card"] = _card_state(manager, next((c for c in reversed(found) if c.chosen_action), found[-1]))
+    return out
 
 
 def report_lines(out: dict) -> list:

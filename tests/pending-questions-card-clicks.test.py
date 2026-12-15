@@ -939,5 +939,76 @@ class CoreEntries(_Room):
         self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"])[0])
 
 
+class StatusForAnyAgent(_Room):
+    """`status <ask-id>`: another process on the host reads the row and the card, archive included."""
+
+    def status(self, ident, *extra, stdout_only=False):
+        r = subprocess.run([sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "status", ident,
+                            "--workspace", str(self.ws), "--store-adapter", ADAPTER, *extra],
+                           env=self.env, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout if stdout_only else r.stdout + r.stderr
+
+    def forms(self):
+        key = self.store.row_key(self.ask_id)
+        self.assertTrue(key.startswith(f"q-{self.ask_id}~"), key)
+        return (self.ask_id, key.split("~")[0], key)
+
+    def test_an_open_card_exits_3_in_every_id_form(self):
+        for ident in self.forms():
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 3, out)
+            self.assertIn("owner Status Open", out)
+            self.assertIn("click token absent", out)
+            self.assertIn(f"card {self.card} (live): pending, no action chosen", out)
+
+    def test_an_answered_archived_card_exits_0_with_its_chosen_action(self):
+        click(self.m, self.card, "option-1")
+        [c] = self.run_clicks()
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        self.assertTrue(self.m.store.archive(self.card))
+        self.assertEqual(reader.gather(self.ws, ADAPTER)["waiting"], [], "hidden from the open view")
+        for ident in self.forms():
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Closed Answered, reads as Answered, click token present", out)
+            self.assertIn(f"card {self.card} (archived): resolved, chose option-1 'Hold' at ", out)
+            self.assertNotIn(c["token"], out, "the token is never printed")
+        rc, out = self.status(self.ask_id, "--json", stdout_only=True)
+        got = json.loads(out)
+        self.assertEqual((rc, got["exit"], got["card"]["chosen_action"], got["card"]["label"], got["card"]["archived"]),
+                         (0, 0, "option-1", "Hold", True))
+        self.assertTrue(got["card"]["answered_at"])
+        self.assertNotIn(c["token"], out)
+
+    def test_another_hosts_row_is_read_by_its_own_key(self):
+        with mock.patch.dict("os.environ", {"SUTANDO_HOST_LABEL": "other-host"}):
+            other, _ = room_db.room_store(self.ws)
+            ask = room_db.ask_owner("Ship it?", urgency="durable", workspace=self.ws, host="other-host",
+                                    store=other)["ask_id"]
+            key = other.row_key(ask)
+        rc, out = self.status(key)
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"row {key}: owner Status Open", out)
+        rc, out = self.status(ask)
+        self.assertIn("row: none found", out, "a bare ask id reads this host's row")
+
+    def test_an_unknown_id_exits_1(self):
+        for ident in ("ask-0-0-000000", "q-ask-0-0-000000", "q-ask-0-0-000000~0123456789ab"):
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("not found", out)
+
+    def test_verify_given_an_ask_or_row_id_points_at_status(self):
+        for ident in self.forms():
+            got = room_db.room_question_receipt(self.ws, ident)
+            self.assertEqual(got["refusals"], ["that is a row or ask id, not a room question id; use `status <ask-id>`"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = reader.main(["verify", "--question-id", ident, "--workspace", str(self.ws),
+                                  "--store-adapter", ADAPTER])
+            self.assertEqual(rc, 1)
+            self.assertIn("use `status <ask-id>`", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

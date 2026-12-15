@@ -240,6 +240,12 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   a new lease, so a consumer that died after the handoff does not strand the choice. After that
   single re-offer an unacked claim is listed as "NEEDS ATTENTION — handed out twice, never
   acknowledged" and never offered again; `clicks --due` (and so the health check) surfaces it.
+- To confirm an owner's tap on a card another agent filed: `python3 src/pending_questions_reader.py
+  status <ask-id> [--json]` (also `q-<ask-id>` or `q-<ask-id>~<host hash>`, another host's row).
+  Read-only: the row's owner Status, Closed mark and whether a click token is there (never the
+  token), and the card from the shared HITL store, archive included: its status, chosen action and
+  label, and when. Exit 0 when the card shows a chosen action, 3 when not, 1 when nothing is found.
+  `verify` takes room question ids only and says so when given an ask or row id.
 - **The lease** (`scripts/pending_questions_lease.py`) counts elapsed time, not wall-clock
   deadlines. Invariant: it expires exactly when the time credited to it reaches its window
   (`HANDED_LEASE_SEC`, 600 s); each pass credits `clamp(now - observed_at, 0, max_step)` and then
