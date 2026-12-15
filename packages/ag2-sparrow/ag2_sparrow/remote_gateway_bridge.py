@@ -371,6 +371,7 @@ from .send_allowlist import is_path_sendable
 from .workspace_lock import acquire as _ws_acquire, heartbeat as _ws_heartbeat, release as _ws_release
 from .workspace_lock import DEFAULT_STALE_SECONDS as _WS_STALE_SECONDS
 from .workspace_lock import retain as _ws_retain
+from .workspace_lock import held_by_another as _ws_held_by_another
 from . import workspace_lock
 from . import identity_lock
 from .workspace_lock import _host_label as _stable_host_label
@@ -12048,10 +12049,30 @@ def _lock_heartbeat_loop() -> None:
                 _log(f"singleton: main loop has made no progress for {idle:.0f}s "
                      f"(bound {_LOCK_PASS_MAX_S:.0f}s) — letting the lock go stale "
                      "so a successor can take over")
+            if _successor_holds_lock():
+                _end_reaped_holder()
+                return
             continue
         stalled = False
         if not _heartbeat_singleton():
             return
+
+
+def _successor_holds_lock() -> bool:
+    try:
+        return bool(_ws_held_by_another(_LOCK_ROLE, _LOCK_WS))
+    except Exception:  # noqa: BLE001 — fail-open, as the heartbeat is
+        return False
+
+
+def _end_reaped_holder() -> None:
+    """A stuck pass never reaches the loop's lost-lock exit, so this thread ends the process;
+    the loop keeps the grace to exit its own way if it wakes."""
+    _LOCK_LOST.set()
+    _log("singleton: another process holds the poller lock while the main loop is stuck — "
+         f"ending this process in {_EXIT_HOOKS_BOUND_S:.0f}s unless the loop exits first")
+    if not _OWNERSHIP_RELINQUISHED.wait(_EXIT_HOOKS_BOUND_S):
+        os._exit(LOCK_LOST_EXIT_CODE)
 
 
 def _start_lock_heartbeat() -> None:
