@@ -20,5 +20,5 @@
     "WORKER_POOL_ACT_AS_CORE": "0",
     "WORKER_POOL_OWN_MCP_WORKERS": ""
   },
-  "local_only_config": ["WORKER_POOL_ACT_AS_CORE"]
+  "local_only_config": ["WORKER_POOL_ACT_AS_CORE", "WORKER_POOL_HANDOFF_ROOM_CLI"]
 }

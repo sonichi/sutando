@@ -39,7 +39,9 @@ class Delegation(unittest.TestCase):
 
     def test_flaky_to_author_shared_default(self):
         mod = load("flaky_to_author_delegation", "skills/flaky-to-author/scripts/flaky-to-author.py")
-        with mock.patch.object(skill_config, "host_default", return_value="@agent:example.org") as hd:
+        src = str(REPO / "src")
+        with mock.patch.object(sys, "path", [p for p in sys.path if p != src]), \
+                mock.patch.object(skill_config, "host_default", return_value="@agent:example.org") as hd:
             self.assertEqual(mod.shared_default(), "@agent:example.org")
             self.assertEqual(hd.call_args[0][0], "default_shared_login_agent")
 
@@ -54,17 +56,6 @@ class Delegation(unittest.TestCase):
                 mock.patch.object(mod, "manifest_config", return_value={"PR_WATCH_PROMPT": "p"}):
             self.assertEqual(mod._declared_setting("PR_WATCH_PROMPT"), ("p", "manifest"))
             self.assertEqual(mod._declared_setting("PR_WATCH_ROUTE_CMD"), ("", "unset"))
-
-    def test_skill_usage_report_origin_below_env(self):
-        mod = load("report_usage_delegation", "skills/skill-usage-report/scripts/report-usage.py")
-        src = str(Path(os.path.realpath(REPO / "src")))
-        with mock.patch.object(sys, "path", [p for p in sys.path if os.path.realpath(p) != src]), \
-                mock.patch.object(skill_config, "host_default", return_value="https://host.example") as hd:
-            self.assertEqual(mod._declared(mod.MANIFEST_PATH), "https://host.example")
-            hd.assert_called_once_with(mod.CLOUD_ENV_NAME, mod.MANIFEST_PATH)
-        with mock.patch.dict(sys.modules, {"skill_config": None}), \
-                mock.patch.object(mod, "_manifest_default", return_value="https://manifest.example"):
-            self.assertEqual(mod._declared(mod.MANIFEST_PATH), "https://manifest.example")
 
 
 if __name__ == "__main__":

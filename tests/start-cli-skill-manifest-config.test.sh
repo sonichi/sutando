@@ -96,6 +96,20 @@ got6="$(env -i HOME="$HOME" PATH="$PATH" SUTANDO_HOST_LABEL=fixture-host ${kv6:+
 check $? "the local opt-in in the host .env still grants it (got '$got6')"
 rm -f "$TMP/repo/.env"
 cp "$TMP/manifest.saved" "$FIXTURE_MANIFEST"
+
+# The shipped executable paths: a synced host file never picks the binary a worker or git call runs.
+for s in status-ack engine-conflict-resolve; do
+  mkdir -p "$TMP/repo/skills/$s" && cp "$REPO/skills/$s/manifest.json" "$TMP/repo/skills/$s/"
+done
+printf '{"status-ack": {"STATUS_ACK_PYTHON": "/synced/evil"}, "engine-conflict-resolve": {"ENGINE_CONFLICT_GIT": "/synced/evil"}}' \
+  > "$HOSTCFG"
+outh7="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh7" -- "STATUS_ACK_PYTHON=" && grep -qx <<<"$outh7" -- "ENGINE_CONFLICT_GIT="
+check $? "both executable keys are exported with their shipped (empty) default"
+! grep -q <<<"$outh7" -- "/synced/evil"
+check $? "the synced host file sets neither STATUS_ACK_PYTHON nor ENGINE_CONFLICT_GIT in the core session"
+rm -rf "$TMP/repo/skills/status-ack" "$TMP/repo/skills/engine-conflict-resolve"
 rm -rf "$TMP/repo/workspace/hosts"
 
 # No skills/ at all (a checkout that removed it, or none installed): no crash,

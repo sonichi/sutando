@@ -172,6 +172,13 @@ class HostSkillConfigTier(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.value("FIXTURE_ROOM"), "from-manifest")
 
+    def test_an_unreadable_manifest_reads_as_every_key_local_only_and_declares_nothing(self):
+        self.assertIsNone(skill_config.local_only_keys(self.tmp / "absent.json"))
+        self.manifest.write_text("{not json")
+        self.assertIsNone(skill_config.local_only_keys(self.manifest))
+        self.assertEqual(skill_config.host_overrides(self.manifest, workspace=self.ws, host=HOST), {})
+        self.assertEqual(skill_config.host_overrides(self.tmp / "absent.json", declared={}), {})
+
     def test_without_a_manifest_path_the_host_file_is_not_consulted(self):
         self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-host"}}))
         self.assertEqual(skill_config.config_value("FIXTURE_ROOM", environ={}, workspace=self.ws, host=HOST,

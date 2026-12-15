@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-RAW_READ = re.compile(r"""\.get\(\s*["']config["']|\[\s*["']config["']\s*\]""")
+RAW_READ = re.compile(r"""\.get\(\s*["']config["']|\[\s*["']config["']\s*\]|\b(?:manifest|parsed|data)\.config\b""")
 SOURCE_SUFFIXES = (".py", ".sh", ".ts", ".mjs", ".js", ".swift")
 SKIP_DIRS = {"node_modules", "__pycache__", ".build", "tests"}
 
@@ -29,7 +29,10 @@ RAW_ALLOWED = {
     "skills/owner-agent-consult/scripts/consult_policy.py": "feeds manifest_cfg into skill_config.config_value",
     "skills/trusted-capabilities/scripts/catalog.py": "a trust allowlist: the shipped manifest only, by design",
     "skills/learning-window/scripts/dispatch_collection.py": "structured (non-string) config given by --config",
-    "skills/skill-usage-report/scripts/report-usage.py": "fallback without the core tree, or an injected environ",
+    "src/inline-tools.ts": "the voice loader; applies the block through src/skill-host-config.ts",
+    "skills/x-twitter/manifest-config.mjs": "readManifestConfig, the fallback when skill_config.py cannot run",
+    "skills/skill-usage-report/scripts/report-usage.py": "AG2_CLOUD_ORIGIN is local-only and, like cloud_auth, "
+                                                         "reads env then the shipped manifest",
 }
 
 # Readers of declared keys that resolve them through skill_config (or its CLI) or the TS helper.
@@ -52,7 +55,7 @@ ROUTED = (
     "skills/proactive-loop/scripts/self-development-enabled.py",
     "skills/process-hygiene/scripts/reap_orphans.py", "skills/quota-tracker/scripts/statusline_config.py",
     "skills/quota-tracker/scripts/usage_report.py", "skills/schedule-crons/scripts/crons_table.py",
-    "skills/skill-usage-report/scripts/report-usage.py", "skills/status-ack/scripts/status_ack.py",
+    "skills/status-ack/scripts/status_ack.py",
     "skills/task-progress/scripts/notify.py", "skills/worker-pool/scripts/pool_ask.py",
     "skills/worker-pool/scripts/pool_delivery.py", "skills/worker-pool/scripts/pool_handoff.py",
     "skills/worker-pool/scripts/pool_identity_request.py", "skills/worker-pool/scripts/worker-mcp-credential.sh",

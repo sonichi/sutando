@@ -27,5 +27,6 @@
   },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
-  }
+  },
+  "local_only_config": ["IMAGE_ROOM_OPS"]
 }

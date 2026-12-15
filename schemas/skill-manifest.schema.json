@@ -152,6 +152,12 @@
       "description": "Manifest-loaded skills: env defaults exported at startup, only if the var is not already set (user override wins).",
       "additionalProperties": { "type": "string" }
     },
+    "local_only_config": {
+      "type": "array",
+      "description": "Config keys the workspace-synced host skill-config.json never sets (an authority grant, an executable or command, a credential's destination): env and the host .env only.",
+      "items": { "type": "string" },
+      "uniqueItems": true
+    },
     "hooks": {
       "type": "array",
       "description": "Claude Code hooks this skill declares, registered by src/install-claude-hooks.sh through src/skill_hooks.py discovery; `command` is relative to the skill directory and must resolve inside it.",

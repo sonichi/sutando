@@ -81,8 +81,8 @@ def _skill_worker_specs() -> "tuple[list, list[str]]":
             continue
         key = interp["config"]
         import skill_config
-        py = skill_config.config_value(key, manifest, manifest_cfg=data.get("config")
-                                       if isinstance(data.get("config"), dict) else {})
+        # An interpreter is executed: env, the host .env or the manifest, never the synced host file.
+        py = skill_config.config_value(key, manifest_cfg=data.get("config") if isinstance(data.get("config"), dict) else {})
         if not py:
             needs = interp.get("needs")
             specs_needs = f" (it needs {needs})" if isinstance(needs, str) and needs else ""

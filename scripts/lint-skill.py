@@ -172,6 +172,9 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
             elif interp["config"] not in (m.get("config") or {}):
                 warn(f"supervised_worker.interpreter.config '{interp['config']}' "
                      "is not declared in the config block")
+            elif interp["config"] not in (m.get("local_only_config") or []):
+                err(f"supervised_worker.interpreter.config '{interp['config']}' names an executable, "
+                    "so it must be listed in local_only_config")
 
     # Script fields core discovers by name (src/skill_roots.py): each must be a relative script
     # that resolves inside the skill, symlinks followed, the containment discovery applies.

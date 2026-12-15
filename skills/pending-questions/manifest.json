@@ -22,5 +22,6 @@
   "config": {
     "PENDING_QUESTIONS_ROOM": "",
     "PENDING_QUESTIONS_COLLAB_URL": ""
-  }
+  },
+  "local_only_config": ["PENDING_QUESTIONS_COLLAB_URL"]
 }

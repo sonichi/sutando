@@ -38,7 +38,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="lint-sw-"))
     n = [0]
 
-    def lint_worker(worker, config=None, script_body="# a worker\n"):
+    def lint_worker(worker, config=None, script_body="# a worker\n", local_only=("SW_PYTHON",)):
         """A minimal valid skill carrying this supervised_worker block."""
         n[0] += 1
         d = tmp / f"sw{n[0]}"
@@ -49,6 +49,7 @@ def main() -> int:
             "name": f"sw{n[0]}", "version": "1.0.0", "owner": "m", "stability": "stable",
             "config": {"SW_PYTHON": ""} if config is None else config,
             "supervised_worker": worker,
+            **({"local_only_config": list(local_only)} if local_only is not None else {}),
         }), encoding="utf-8")
         return lint._lint_manifest(d)
 
@@ -57,6 +58,18 @@ def main() -> int:
 
     e, w = lint_worker(good)
     check("a well-formed declaration is accepted", e == [] and w == [], f"{e} {w}")
+
+    e, _ = lint_worker(good, local_only=None)
+    check("an interpreter key not listed in local_only_config is an error",
+          any("must be listed in local_only_config" in x for x in e), str(e))
+
+    e, _ = lint_worker(good, local_only=("SW_PYTHON", 7))
+    check("a local_only_config that is not a list of key names is an error",
+          any("must be a list of config key names" in x for x in e), str(e))
+
+    e, _ = lint_worker(good, local_only=("SW_PYTHON", "NOT_DECLARED"))
+    check("a local_only_config key that config does not declare is an error",
+          any("'NOT_DECLARED', which config does not declare" in x for x in e), str(e))
 
     e, _ = lint_worker("a string")
     check("a declaration that is not an object is an error",

@@ -45,5 +45,6 @@
     "PHASE_MODEL_ID": "gemini-3.5-flash-lite",
     "SUTANDO_STOP_INTERRUPT": ""
   },
-  "on_stop_requested": "scripts/stop_interrupt.py"
+  "on_stop_requested": "scripts/stop_interrupt.py",
+  "local_only_config": ["AGENT_DISPLAY_NAME"]
 }
