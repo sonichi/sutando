@@ -181,6 +181,19 @@ class ServeProcess(unittest.TestCase):
         self.assertIn("no service URL", reply["error"])
         self.assertFalse(self.seen.exists())
 
+    def test_a_capability_with_only_the_current_module_names_is_served(self):
+        # The room-commons skill ships room_commons.py and room_commons_client.py, and no
+        # room_collab* module; the store must use it, not report it as missing.
+        cur = self.tmp / "skills" / "room-commons" / "scripts"
+        cur.mkdir(parents=True)
+        (cur / "room_commons.py").write_text(FAKE_CAP)
+        (cur / "room_commons_client.py").write_text(
+            FAKE_CLIENT.replace("async def open_room_collab(", "async def open_room_commons("))
+        self.scripts = cur
+        reply, p = self.serve(REMOTE_TASK_URL="https://env.test.invalid", REMOTE_TASK_TOKEN="env-token")
+        self.assertEqual(reply, {"ok": True, "result": []}, p.stderr)
+        self.assertEqual(self.opened()["url"], "https://env.test.invalid")
+
     def test_nothing_anywhere_is_still_the_capabilitys_own_error(self):
         reply, _ = self.serve()
         self.assertEqual(reply["ok"], False)

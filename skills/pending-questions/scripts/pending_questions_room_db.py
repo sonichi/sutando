@@ -37,6 +37,7 @@ shapes through the client's own put_database / put_row_body.
 from __future__ import annotations
 
 import argparse
+import importlib
 from contextlib import nullcontext
 import asyncio
 import json
@@ -63,13 +64,16 @@ from pending_questions_store import (DB_SCHEMA, INCOMPLETE, TERMINAL, GuardFaile
                                      safe_body, waiting_item, write_question)
 from ag2space_links import database_link
 from workspace_default import status_path
-from owner_room_access import agent_identity, capability_scripts, channel_credentials, owner_dm, owner_routing
+from owner_room_access import agent_identity, channel_credentials, owner_dm, owner_routing
 from owner_room_access import resolve_credentials as _credentials
 
 # The skill directories that provide the room capability, canonical name first.
 CAPABILITY_SKILLS = ("room-commons", "room-collab")
-CLIENT_MODULE = "room_collab_client.py"
-CLI_MODULE = "room_collab.py"
+# (CLI module, client module) a capability directory ships: the current names first; a skill from
+# before the rename (and the room-collab alias) ships only the second pair.
+MODULE_LAYOUTS = (("room_commons", "room_commons_client"), ("room_collab", "room_collab_client"))
+# The client's open function under the same two names.
+OPENERS = ("open_room_commons", "open_room_collab")
 GAP = 1024
 SETTLE_SEC = 1.0
 ROOM_KEY = "PENDING_QUESTIONS_ROOM"
@@ -85,9 +89,21 @@ ASK_FACTS = ("room", "owner", "prompt", "operation_id")
 ROOM_ASK_KEEP_SEC = 8 * 86400
 
 
+def module_layout(scripts) -> Optional[tuple]:
+    """The (CLI, client) module names `scripts` holds both of, current names first; None for neither."""
+    d = Path(scripts)
+    return next((pair for pair in MODULE_LAYOUTS if all((d / f"{m}.py").is_file() for m in pair)), None)
+
+
 def skill_scripts(workspace: Path) -> Optional[Path]:
-    return capability_scripts((Path(workspace) / "skills", REPO / "skills"), CAPABILITY_SKILLS,
-                              (CLIENT_MODULE, CLI_MODULE))
+    """The first capability scripts directory holding either module layout: the workspace's
+    skills, then the repo's; within each, the canonical skill name before its alias."""
+    for base in (Path(workspace) / "skills", REPO / "skills"):
+        for name in CAPABILITY_SKILLS:
+            d = base / name / "scripts"
+            if module_layout(d) is not None:
+                return d
+    return None
 
 
 def manifest_config(key: str) -> str:
@@ -143,8 +159,10 @@ def room_store(workspace: Path, environ=None, timeout: float = 90.0, collab_url:
     if not user:
         return None, "no agent identity to sign database writes with"
     url_override = (collab_url or "").strip() or configured(URL_KEY, env)
+    # --workspace lets the capability's client find the workspace venv when it re-runs this
+    # command under an interpreter with its dependencies (the env var may be unset).
     argv = [sys.executable, str(Path(__file__).resolve()), "serve", "--room", room,
-            "--user-id", user, "--skill-scripts", str(scripts)]
+            "--user-id", user, "--skill-scripts", str(scripts), "--workspace", str(Path(workspace).resolve())]
     if url_override:
         argv += ["--collab-url", url_override]
     return RoomDbStore(ScriptDbClient(argv, timeout), label=f"the owner's {'room' if shared else 'DM room'} {room}",
@@ -840,19 +858,31 @@ async def apply(doc, req: dict, by: str, now_ms: int, link: Optional[str] = None
 def _load_capability(scripts: str):
     """Import the injected capability. Its client may re-exec this process onto an interpreter
     that has its dependencies, so this runs before stdin is read: a re-exec reads it afresh."""
+    layout = module_layout(scripts)
+    if layout is None:
+        raise ImportError(f"{scripts} holds neither " + " nor ".join(f"{a}.py+{b}.py" for a, b in MODULE_LAYOUTS))
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
-    import room_collab  # noqa: PLC0415 — the injected capability
-    import room_collab_client  # noqa: PLC0415, F401
-    return room_collab
+    cap = importlib.import_module(layout[0])  # the injected capability
+    importlib.import_module(layout[1])
+    return cap
+
+
+def _opener(scripts: str):
+    """The loaded client's open function, by its current name or the one before the rename."""
+    client = sys.modules[module_layout(scripts)[1]]
+    found = next((getattr(client, n) for n in OPENERS if callable(getattr(client, n, None))), None)
+    if found is None:
+        raise ImportError(f"{client.__name__} exports none of {', '.join(OPENERS)}")
+    return found
 
 
 async def _serve(args, req: dict) -> object:
     cap = _load_capability(args.skill_scripts)
-    from room_collab_client import open_room_collab  # noqa: PLC0415
+    open_room = _opener(args.skill_scripts)
     url, token = _credentials(cap, args.collab_url or None, args.room)
     link = db_link(args.room, req["schema"]["id"])
-    async with open_room_collab(url, args.room, token, kind="db") as doc:
+    async with open_room(url, args.room, token, kind="db") as doc:
         result = await apply(doc, req, args.user_id, int(time.time() * 1000), link)
         await doc.settle(SETTLE_SEC)
         return result
@@ -865,6 +895,8 @@ def main(argv=None) -> int:
     ap.add_argument("--user-id", required=True)
     ap.add_argument("--skill-scripts", required=True)
     ap.add_argument("--collab-url", default=None)
+    # Read by the capability's client when it re-runs this command under the workspace's venv.
+    ap.add_argument("--workspace", default=None)
     args = ap.parse_args(argv)
     try:
         _load_capability(args.skill_scripts)
