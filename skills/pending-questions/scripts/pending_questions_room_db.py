@@ -735,6 +735,8 @@ def _tap_verdict(ask_id: str, card: Optional[dict], req, cells: Optional[dict], 
     """(verdict, why) for one card, judged as `clicks` judges it: accepted only once a `clicks`
     pass handed the choice over, or when the row carries this claim's own close."""
     from hitl.schema import STATUS_CANCELLED, STATUS_IN_PROGRESS, STATUS_RESOLVED  # noqa: PLC0415
+    if card is None and row_error:
+        return "not_verified", f"no card found and the row cannot be read ({row_error})"
     if card is None or not card["chosen_action"]:
         return "open", "no tap on its card"
     if card["status"] == STATUS_CANCELLED:
@@ -792,6 +794,9 @@ def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
         out["ask_id"] = ask
     if cell_ask and cell_ask != ask:
         out["verdict"], out["why"] = "refused", f"the row's ask id {cell_ask!r} is not the one queried"
+        return out
+    if ask is None and out["row_error"]:
+        out["verdict"], out["why"] = "not_verified", f"the row cannot be read ({out['row_error']})"
         return out
     if ask is None:
         out["verdict"] = "not_found"

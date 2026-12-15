@@ -1011,6 +1011,37 @@ class StatusForAnyAgent(_Room):
         self.assertIn("this read claims nothing", out)
         self.assertEqual(self.m.get(self.card).subject["claim"]["token"], c["token"], "status takes no claim")
 
+    def test_an_unreadable_row_with_no_card_to_settle_it_is_not_verified(self):
+        digest = room_db.row_id("ask needs hashing")
+        self.assertTrue(digest.startswith("qh-"), digest)
+        broken = mock.MagicMock(host="h", row_key=mock.Mock(side_effect=OSError("down")),
+                                row_by_key=mock.Mock(side_effect=OSError("down")))
+        for store in ((None, "room unreachable"), (broken, "r")):
+            with mock.patch.object(room_db, "room_store", return_value=store):
+                for ident in (digest, digest + "~0123456789ab", "ask-0-0-000000"):
+                    rc, out = self.direct(ident)
+                    self.assertEqual(rc, 2, f"{ident}: {out}")
+                    self.assertIn("the row cannot be read", out)
+
+    def test_a_hashed_row_key_resolves_to_its_ask(self):
+        ask = "ask needs hashing"
+        self.store.insert_raw(ask, "Hash it?", "body")
+        card = make_card(self.m, ask)
+        click(self.m, card, "approve")
+        [c] = [x for x in self.run_clicks() if x["ask_id"] == ask]
+        key = self.store.row_key(ask)
+        self.assertTrue(key.startswith(room_db.row_id(ask) + "~"), key)
+        for ident in (ask, key, key.split("~")[0]):
+            got = room_db.row_state(self.ws, ident, manager=self.m)
+            self.assertEqual((got["ask_id"], got["verdict"], got["card"]["hitl_id"]), (ask, "accepted", card), ident)
+
+    def test_a_usage_error_exits_64_not_2(self):
+        for argv in (["status"], ["status", "a", "--bogus"], ["ack", "a"]):
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ex:
+                reader.main([*argv, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+            self.assertEqual(ex.exception.code, reader.EXIT_USAGE, err.getvalue())
+            self.assertIn("error:", err.getvalue())
+
     def test_a_row_closed_by_this_claim_whose_handoff_was_never_saved_is_accepted(self):
         click(self.m, self.card, "approve")
         cards.stamp_claim(self.m, self.card, {"token": "t1", "state": cards.CLAIMING})

@@ -247,7 +247,8 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   label, and when. It judges the tap as `clicks` does: exit 0 only once a `clicks` pass handed the
   choice over or the row carries that claim's close; 2 not verified (row unreadable, or no `clicks`
   pass yet); 4 refused (ruled stale, Status set by the owner first, or the row's ask id is another
-  question's); 3 no tap; 1 nothing found. A card record that will not load is skipped and named.
+  question's); 3 no tap; 1 nothing found; 64 a usage error, so a caller retrying on 2 never retries a
+  malformed call. Whenever the row cannot be read and no card settles it, the exit is 2. A card record that will not load is skipped and named.
   `status` claims nothing: only the consumer holding the `clicks` token acts on the choice and
   `ack`s it within the lease; anyone else re-checks current state before acting.
   `verify` takes room question ids only and says so when given an ask or row id.

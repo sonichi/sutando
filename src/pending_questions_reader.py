@@ -47,7 +47,8 @@ by one of its target members (and with the expected option, when given); and
 `status <ask-id> [--json]`, read-only, which prints one question's row and decision card from the
 shared stores, so any agent can confirm an owner's tap on a card another agent filed: exit 0 only
 when `clicks` accepted the tap, 1 nothing found, 2 not verified (row unreadable, or no `clicks` pass
-yet), 3 no tap, 4 refused (tap ruled stale or overridden, or the row names another ask). It claims
+yet), 3 no tap, 4 refused (tap ruled stale or overridden, or the row names another ask), 64 a usage
+error (every command; argparse's own 2 would read as "not verified"). It claims
 nothing: only the holder of the `clicks` token acts on the choice and `ack`s it.
 `--store-adapter <path>` injects an adapter file in place of the declared one.
 
@@ -386,6 +387,7 @@ def row_state(workspace, ask_id: str, adapter=None) -> dict:
 
 
 STATUS_ACCEPTED, STATUS_NOT_FOUND, STATUS_NOT_VERIFIED, STATUS_OPEN, STATUS_REFUSED = 0, 1, 2, 3, 4
+EXIT_USAGE = 64  # EX_USAGE
 _VERDICT_EXIT = {"accepted": STATUS_ACCEPTED, "not_found": STATUS_NOT_FOUND, "not_verified": STATUS_NOT_VERIFIED,
                  "open": STATUS_OPEN, "refused": STATUS_REFUSED}
 NOT_A_CLAIM = ("this read claims nothing: only the consumer holding the `clicks` token acts on the choice "
@@ -496,16 +498,25 @@ def unknown_line(g: dict) -> str:
     return f"pending questions: UNKNOWN — room unreachable ({g['reason']}); {len(g['waiting'])} held locally"
 
 
-def main(argv=None) -> int:
+def _usage_parser():
     import argparse  # noqa: PLC0415
-    ap = argparse.ArgumentParser(description="List or count the owner's pending questions (read-only), "
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            self.print_usage(sys.stderr)
+            self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+    return Parser
+
+
+def main(argv=None) -> int:
+    ap = _usage_parser()(description="List or count the owner's pending questions (read-only), "
                                  "or resolve one, or take card clicks, through the declared store.")
     ap.add_argument("command", choices=("list", "count", "summary", "resolve", "clicks", "ack", "answered", "verify",
                                         "status"))
     ap.add_argument("ask_id", nargs="?", default=None,
                     help="resolve / ack / status: the question's ask id. status is read-only and claims nothing "
                     "(only the `clicks` token holder acts and acks); exit 0 accepted, 1 not found, 2 not verified, "
-                    "3 no tap, 4 refused")
+                    "3 no tap, 4 refused; any command exits 64 on a usage error")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--answered", action="store_true", help="resolve: mark it Answered, not Resolved")
     ap.add_argument("--token", default=None, help="ack: the token `clicks` printed with the choice")
