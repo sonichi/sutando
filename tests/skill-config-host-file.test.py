@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -78,6 +79,22 @@ class HostSkillConfigTier(unittest.TestCase):
     def test_the_skill_key_falls_back_to_the_directory_name(self):
         self.manifest.write_text(json.dumps({"config": {"FIXTURE_ROOM": "m"}}))
         self.assertEqual(skill_config.manifest_skill_name(self.manifest), "fixture-skill")
+
+    def test_an_unreadable_manifest_names_its_directory(self):
+        self.manifest.write_text("{not json")
+        self.assertEqual(skill_config.manifest_skill_name(self.manifest), "fixture-skill")
+
+    def test_the_host_label_is_resolved_only_when_some_host_has_the_file(self):
+        with mock.patch("util_paths.host_label", return_value=HOST) as label:
+            self.assertIsNone(skill_config.host_config_path(self.ws))
+            label.assert_not_called()
+            self.write_host("{}")
+            self.assertEqual(skill_config.host_config_path(self.ws),
+                             self.ws / "hosts" / HOST / "skill-config.json")
+            label.assert_called_once()
+        with mock.patch("util_paths.host_label", side_effect=RuntimeError("no host")):
+            self.assertIsNone(skill_config.host_config_path(self.ws))
+            self.assertEqual(skill_config.host_skill_config("fixture-skill", self.ws), {})
 
     def test_the_path_is_per_host_under_the_workspace(self):
         self.assertEqual(skill_config.host_config_path(self.ws, HOST),
