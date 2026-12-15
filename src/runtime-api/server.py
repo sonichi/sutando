@@ -493,27 +493,24 @@ def main(provider_factories=()) -> None:
     srv = build_runtime_server(provider_factories)
     import signal
     term_requested = False
+    loop = None
+    task = None
 
-    def _latch_term(_sig, _frm):
+    def _term(_sig, _frm):
         nonlocal term_requested
+        if term_requested:
+            return
         term_requested = True
+        if loop is not None and task is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(task.cancel)
 
-    signal.signal(signal.SIGTERM, _latch_term)
+    signal.signal(signal.SIGTERM, _term)
 
     async def _run_server():
-        nonlocal term_requested
+        nonlocal loop, task
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
         assert task is not None
-
-        def _cancel_once():
-            nonlocal term_requested
-            if term_requested:
-                return
-            term_requested = True
-            task.cancel()
-
-        loop.add_signal_handler(signal.SIGTERM, _cancel_once)
         if term_requested:
             return
         await srv.serve()

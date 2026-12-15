@@ -15,7 +15,7 @@ Run: python3 tests/runtime-api-server.test.py   (stdlib only)
 """
 from __future__ import annotations
 
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -107,6 +107,8 @@ def _sigterm_mid_callback_child() -> int:
 
         def mark_stopped(self):
             note("marked-stopped")
+            os.kill(os.getpid(), signal.SIGTERM)
+            note("marked-stopped-after-signal")
 
     events.Handle._run = handle_run
     rt.build_runtime_server = lambda *_a, **_k: FakeRuntime()
@@ -643,7 +645,7 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
 
     child = subprocess.Popen(
         [*PYTHON, str(Path(__file__).resolve()), "--sigterm-mid-callback-child"],
-        cwd=REPO, env=os.environ.copy(), text=True,
+        cwd=REPO, env=isolated_child_env(), text=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     forced = False
     try:
@@ -656,7 +658,8 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
              for line in output.splitlines()
              if line.startswith(SIGTERM_PROBE)]
     required = ["serve-start", "handle-enter", "handle-after-signal",
-                "serve-cancelled", "serve-finally", "marked-stopped"]
+                "serve-resumed", "serve-cancelled", "serve-finally",
+                "marked-stopped", "marked-stopped-after-signal"]
     positions = [trace.index(item) for item in required if item in trace]
     check(not forced, "SIGTERM cooperatively stops an active event-loop task")
     check(child.returncode == 0, f"SIGTERM shutdown exits zero: {output}")
