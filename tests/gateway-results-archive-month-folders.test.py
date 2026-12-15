@@ -185,6 +185,31 @@ class Partition(unittest.TestCase):
         self.assertTrue((self.root / "link.txt").is_symlink())
 
 
+    def test_a_file_that_cannot_be_linked_stays_flat_and_is_logged(self):
+        self.flat("task-g.txt", _ts(2026, 3))
+        with patch.object(os, "link", side_effect=PermissionError("denied")):
+            self.assertEqual(self.ta.partition_flat_archive(self.root, self.log.append), 0)
+        self.assertTrue((self.root / "task-g.txt").is_file())
+        self.assertTrue(any("task-g.txt left in place" in line for line in self.log))
+
+    def test_an_unreadable_month_copy_is_kept_flat(self):
+        (self.root / "2026-03").mkdir()
+        (self.root / "2026-03" / "task-h.txt").write_text("kept")
+        self.flat("task-h.txt", _ts(2026, 3), "other")
+        with patch.object(os.path, "samefile", side_effect=OSError("gone")):
+            self.assertEqual(self.ta.partition_flat_archive(self.root, self.log.append), 0)
+        self.assertEqual((self.root / "task-h.txt").read_text(), "other")
+
+    def test_a_flat_file_removed_by_a_concurrent_run_still_counts_as_moved(self):
+        self.flat("task-i.txt", _ts(2026, 3))
+        real = os.unlink
+        def gone(path, *a, **k):
+            real(path, *a, **k)
+            raise FileNotFoundError(path)
+        with patch.object(os, "unlink", side_effect=gone):
+            self.assertEqual(self.ta.partition_flat_archive(self.root, self.log.append), 1)
+        self.assertTrue((self.root / "2026-03" / "task-i.txt").is_file())
+
 class PackagePartition(Partition):
     ta = pkg_task_archive
 
