@@ -268,14 +268,15 @@ def test_write_task_shell_quotes_channel_id_in_skill_instructions():
         t = _task("task-1784500000020")
         t["channel_id"] = malicious_chan
         # A standalone install injects no script; this case is the host that does.
-        m.ROOM_READ_SCRIPT, m.CHANNEL_ENV_SCRIPT = "/opt/host dir/room_ops.py", "/opt/host dir/channel-env.sh"
+        m.ROOM_READ_SCRIPT, m.CHANNEL_ENV_SCRIPT = "/opt/host dir/read_room.py", "/opt/host dir/lane-env.sh"
         tid, _ = m._write_task(t)
         body = (m.TASKS_DIR / f"{tid}.txt").read_text()
-        context_line = next(ln for ln in body.splitlines() if "room_ops.py' read" in ln)
+        context_line = next(ln for ln in body.splitlines() if "read_room.py' read" in ln)
         context_cmd = context_line.split("`python3 ", 1)[1].split("`", 1)[0]
         context_args = shlex.split("python3 " + context_cmd)
         assert malicious_chan in context_args
-        assert context_args[1] == "/opt/host dir/room_ops.py", context_args
+        assert context_args[1] == "/opt/host dir/read_room.py", context_args
+        assert "\"$(bash '/opt/host dir/lane-env.sh' " in context_line, context_line
         # AG2 Space has no NOTIFY step; CONTEXT-FIRST is the only step
         # embedding channel_id in a shell command.
         assert not any("--channel-id" in ln for ln in body.splitlines())
@@ -290,7 +291,7 @@ def test_write_task_names_no_host_script_on_a_standalone_install():
         tid, _ = m._write_task(_task("task-1784500000024"))
         body = (m.TASKS_DIR / f"{tid}.txt").read_text()
         assert "CONTEXT-FIRST (unconditional)" in body
-        assert "room_ops.py" not in body and "channel-env.sh" not in body, body
+        assert "python3 " not in body and "bash " not in body and "channel-env" not in body, body
         assert "answering without room history" in body
         print("PASS test_write_task_names_no_host_script_on_a_standalone_install")
 

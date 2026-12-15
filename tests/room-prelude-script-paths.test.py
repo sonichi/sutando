@@ -14,6 +14,11 @@ import sys
 import unittest
 from pathlib import Path
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
 ROOM, LANE, TID = "!room:s.space", "ag2space", "task-1"
 REL_READ, REL_ENV = "skills/agent-room-ops/room_ops.py", "scripts/channel-env.sh"

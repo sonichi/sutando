@@ -57,6 +57,8 @@ def _load(tmp: Path):
     # Every envelope renders one message; intake dedupe would fold the copies (gateway-lane-dedupe pins it).
     mod.TASK_INTAKE_GATE = None
     mod.LOCAL_TIER = "owner"
+    # The loader injects its checkout's absolute script paths: environment, so pinned to fixed ones.
+    mod.ROOM_READ_SCRIPT, mod.CHANNEL_ENV_SCRIPT = "skills/agent-room-ops/room_ops.py", "scripts/channel-env.sh"
     mod._load_tier_map = lambda: {}
     mod._reenroll_identity = lambda: "@agent-under-test:ag2.space"
     # The envelope HMAC is keyed per host (src/task_envelope.py at the adapter
