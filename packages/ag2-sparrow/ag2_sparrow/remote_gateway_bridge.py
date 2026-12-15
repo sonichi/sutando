@@ -11336,7 +11336,9 @@ def _post_ready_results(inflight: set[str]) -> None:
         reply_room = _reply_room(tid, rfile, rooms)
         if reply_room and (reply_room in held or _room_busy(reply_room)):
             held.add(reply_room)
+            _note_room_wait(tid)
             continue                            # an earlier reply in its room is not out yet
+        _ROOM_WAITS.pop(tid, None)
         try:
             changed |= _offer_result(tid, rfile, inflight, rooms, queued, started)
         finally:
@@ -11344,9 +11346,25 @@ def _post_ready_results(inflight: set[str]) -> None:
                     and _holds_room(tid, rfile, inflight)):
                 held.add(reply_room)
     started += [_start_delivery(items, inflight, room) for room, items in queued.items()]
+    for tid in [t for t in _ROOM_WAITS if t not in inflight]:
+        _ROOM_WAITS.pop(tid, None)
     _await_deliveries(started)
     if changed:
         _save_inflight(inflight)
+
+
+# tid -> [monotonic start of its wait behind its room, passes waited, logged]
+_ROOM_WAITS: "dict[str, list]" = {}
+
+
+def _note_room_wait(tid: str) -> None:
+    """One line per wait, from its second pass on: a ready reply held behind an earlier one in its room."""
+    wait = _ROOM_WAITS.setdefault(tid, [time.monotonic(), 0, False])
+    wait[1] += 1
+    if wait[1] >= 2 and not wait[2]:
+        wait[2] = True
+        _log(f"room order: {tid} is ready but has waited {time.monotonic() - wait[0]:.0f}s "
+             f"({wait[1]} passes) for an earlier reply in its room to go out")
 
 
 def _offer_result(tid: str, rfile: Path, inflight: "set[str]", rooms: "dict[str, str]",
