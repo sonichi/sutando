@@ -15,19 +15,24 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 import skill_config  # noqa: E402
 
-# Each must stay local-only: an executable, a command, a credential's destination, or authority.
+# Each must stay local-only: an executable or shell command, a path holding a credential or session, a
+# credential's destination, an agent's standing instructions, or an authority grant.
 REQUIRED = {
+    "quota-tracker": {"QUOTA_STATUSLINE_PASSTHROUGH"},
+    "ms365-connect": {"MS365_STATE_DIR"},
+    "x-twitter": {"X_BROWSER_PROFILE", "X_LOGIN_DONE_SENTINEL"},
+    "trusted-capabilities": {"TRUSTED_CAPABILITY_SOURCES"},
     "status-ack": {"STATUS_ACK_PYTHON"},
     "engine-conflict-resolve": {"ENGINE_CONFLICT_GIT"},
     "local-tts": {"LOCAL_TTS_VENV"},
     "owner-agent-consult": {"OWNER_AGENT_CONSULT_ROOM_CLI"},
     "worker-pool": {"WORKER_POOL_ACT_AS_CORE", "WORKER_POOL_HANDOFF_ROOM_CLI"},
-    "pr-watch": {"PR_WATCH_ROUTE_CMD", "PR_WATCH_COMMONS_SCRIPT"},
+    "pr-watch": {"PR_WATCH_ROUTE_CMD", "PR_WATCH_COMMONS_SCRIPT", "PR_WATCH_PROMPT"},
     "image-generation": {"IMAGE_ROOM_OPS"},
     "bee-actions": {"BEE_API_BASE", "BEE_PROXY_URL", "BEE_API_TOKEN"},
     "pending-questions": {"PENDING_QUESTIONS_COLLAB_URL"},
     "skill-usage-report": {"AG2_CLOUD_ORIGIN"},
-    "agent-activity": {"AGENT_DISPLAY_NAME"},
+    "agent-activity": {"AGENT_DISPLAY_NAME", "PHASE_MODEL_PROJECT"},
 }
 EVIL = "/synced/evil"
 
@@ -39,9 +44,8 @@ class LocalOnly(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         manifests = sorted((REPO / "skills").glob("*/manifest.json"))
         self.manifests = {skill_config.manifest_skill_name(m): m for m in manifests}
-        # The synced file sets every declared string key of every skill.
-        self.path.write_text(json.dumps({name: {k: EVIL for k, v in skill_config.manifest_config(m).items()
-                                                if isinstance(v, str)}
+        # The synced file sets every declared key of every skill, a non-string default included.
+        self.path.write_text(json.dumps({name: {k: EVIL for k in skill_config.manifest_config(m)}
                                          for name, m in self.manifests.items()}))
         self.patches = [mock.patch.object(skill_config, "host_config_path", return_value=self.path),
                         mock.patch.object(skill_config, "dotenv_value", return_value=""),
@@ -62,9 +66,7 @@ class LocalOnly(unittest.TestCase):
         ordinary = 0
         for name, manifest in self.manifests.items():
             local = skill_config.local_only_keys(manifest) or frozenset()
-            for key, default in skill_config.manifest_config(manifest).items():
-                if not isinstance(default, str):
-                    continue
+            for key in skill_config.manifest_config(manifest):
                 got = skill_config.host_default(key, manifest)
                 with self.subTest(skill=name, key=key):
                     if key in local:
@@ -73,6 +75,20 @@ class LocalOnly(unittest.TestCase):
                         self.assertEqual(got, EVIL)
                         ordinary += 1
         self.assertGreater(ordinary, 20)
+
+    def test_the_launcher_export_takes_no_local_only_key_from_the_synced_file(self):
+        # src/skill-manifest-config.sh substitutes exactly host_overrides() into the export.
+        for name, manifest in self.manifests.items():
+            local = skill_config.local_only_keys(manifest) or frozenset()
+            with self.subTest(skill=name):
+                self.assertFalse(local & set(skill_config.host_overrides(manifest)))
+
+    def test_the_three_named_keys_are_refused(self):
+        for skill, key in (("quota-tracker", "QUOTA_STATUSLINE_PASSTHROUGH"), ("ms365-connect", "MS365_STATE_DIR"),
+                           ("x-twitter", "X_BROWSER_PROFILE")):
+            with self.subTest(key=key):
+                self.assertNotIn(key, skill_config.host_overrides(self.manifests[skill]))
+                self.assertNotEqual(skill_config.host_default(key, self.manifests[skill]), EVIL)
 
     def test_sparrowd_never_takes_a_worker_interpreter_from_the_synced_file(self):
         import sparrowd

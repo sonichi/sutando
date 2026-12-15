@@ -18,5 +18,6 @@
     "QUOTA_USAGE_REPORT_ENABLED": "true",
     "QUOTA_USAGE_REPORT_INTERVAL_S": "600",
     "QUOTA_SCOPED_WEEKLY_PUBLISH": "true"
-  }
+  },
+  "local_only_config": ["QUOTA_STATUSLINE_PASSTHROUGH"]
 }

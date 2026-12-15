@@ -48,7 +48,7 @@ Tools that need an instant response (sub-second round-trip) live in `src/inline-
 | `startup` | optional | Relative path to a script that boots the server (manual or via an orchestrator) |
 | `playbook` | optional | `true` lets an AgentTrigger task's `playbook` header name this skill (`src/agent_triggers.py`); without it the header is refused and the event's default playbook runs |
 | `config` | optional | Each entry is exported into `process.env` at agent startup, but only if the env var is not already set (so a user override wins over a manifest default). A host's `skill-config.json` (below) replaces the declared default |
-| `local_only_config` | optional | List of `config` keys a synced file must not choose: an authority grant (a worker acting as the core), an executable, script or command, or where a credential is sent (an API base, a proxy, a cloud origin). They are read from env and the host's own `.env` only: the synced host `skill-config.json` (below) never sets them. A `supervised_worker.interpreter.config` key must be listed (`scripts/lint-skill.py` enforces it) |
+| `local_only_config` | optional | List of `config` keys a synced file must not choose: an authority grant (a worker acting as the core), an executable, script or shell command, a path holding a credential or a logged-in session, where a credential is sent (an API base, a proxy, a cloud origin or project), or an agent's standing instructions. They are read from env and the host's own `.env` only: the synced host `skill-config.json` (below) never sets them. A `supervised_worker.interpreter.config` key must be listed (`scripts/lint-skill.py` enforces it) |
 
 ## Loader behavior
 

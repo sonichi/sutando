@@ -46,5 +46,5 @@
     "SUTANDO_STOP_INTERRUPT": ""
   },
   "on_stop_requested": "scripts/stop_interrupt.py",
-  "local_only_config": ["AGENT_DISPLAY_NAME"]
+  "local_only_config": ["AGENT_DISPLAY_NAME", "PHASE_MODEL_PROJECT"]
 }

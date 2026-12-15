@@ -22,5 +22,5 @@
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   },
-  "local_only_config": ["PR_WATCH_ROUTE_CMD", "PR_WATCH_COMMONS_SCRIPT"]
+  "local_only_config": ["PR_WATCH_ROUTE_CMD", "PR_WATCH_COMMONS_SCRIPT", "PR_WATCH_PROMPT"]
 }
