@@ -643,6 +643,58 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
         for k in ("SUTANDO_RUNTIME_SOCKET", "SUTANDO_RUNTIME_DB", "SUTANDO_HA_DIR"):
             os.environ.pop(k, None)
 
+    class LifecycleRuntime:
+        def __init__(self):
+            self.served = False
+            self.stopped = False
+
+        async def serve(self):
+            self.served = True
+
+        def mark_stopped(self):
+            self.stopped = True
+
+    real_build = rt.build_runtime_server
+    real_signal_install = signal.signal
+    installed_handlers = {}
+
+    def capture_signal(sig, handler):
+        installed_handlers[sig] = handler
+
+    signal.signal = capture_signal
+    try:
+        early = LifecycleRuntime()
+        rt.build_runtime_server = lambda *_a, **_k: early
+
+        def signal_before_run(coro):
+            installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return real_run2(coro)
+
+        rt.asyncio.run = signal_before_run
+        rt.main()
+        check(not early.served and early.stopped,
+              "main(): pre-loop SIGTERM skips serve and marks stopped")
+
+        cancelled = LifecycleRuntime()
+        rt.build_runtime_server = lambda *_a, **_k: cancelled
+
+        def cancel_without_signal(coro):
+            coro.close()
+            raise asyncio.CancelledError
+
+        rt.asyncio.run = cancel_without_signal
+        propagated = False
+        try:
+            rt.main()
+        except asyncio.CancelledError:
+            propagated = True
+        check(propagated and cancelled.stopped,
+              "main(): unrelated cancellation propagates after marking stopped")
+    finally:
+        rt.asyncio.run = real_run2
+        rt.build_runtime_server = real_build
+        signal.signal = real_signal_install
+
     child = subprocess.Popen(
         [*PYTHON, str(Path(__file__).resolve()), "--sigterm-mid-callback-child"],
         cwd=REPO, env=isolated_child_env(), text=True,
