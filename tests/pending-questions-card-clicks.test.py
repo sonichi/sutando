@@ -940,13 +940,51 @@ class CoreEntries(_Room):
 
 
 class StatusForAnyAgent(_Room):
-    """`status <ask-id>`: another process on the host reads the row and the card, archive included."""
+    """`status <ask-id>`: any reader on the host reads the row and the card, archive included."""
 
     def status(self, ident, *extra, stdout_only=False):
-        r = subprocess.run([sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "status", ident,
-                            "--workspace", str(self.ws), "--store-adapter", ADAPTER, *extra],
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = reader.main(["status", ident, "--workspace", str(self.ws), "--store-adapter", ADAPTER, *extra])
+        return rc, buf.getvalue()
+
+    def test_another_process_confirms_the_tap(self):
+        click(self.m, self.card, "approve")
+        [c] = self.run_clicks()
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        self.assertTrue(self.m.store.archive(self.card))
+        r = subprocess.run([sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "status",
+                            self.ask_id, "--workspace", str(self.ws), "--store-adapter", ADAPTER],
                            env=self.env, capture_output=True, text=True, timeout=120)
-        return r.returncode, r.stdout if stdout_only else r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-1500:])
+        self.assertIn("chose approve 'Approve'", r.stdout)
+
+    def test_a_digest_row_key_takes_this_hosts_suffix(self):
+        got = room_db.row_state(self.ws, "qh-" + "0" * 64, manager=self.m)
+        self.assertEqual((got["row"], got["card"], got["row_error"]), (None, None, None))
+        self.assertEqual(reader.status_exit(got), 1)
+
+    def test_an_unreachable_room_still_reads_the_card(self):
+        with mock.patch.object(room_db, "room_store", return_value=(None, "no room")):
+            got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
+        self.assertEqual(got["row_error"], "room database not used (no room)")
+        self.assertIn("row: not read (room database not used (no room))", "\n".join(reader.status_lines(got)))
+        self.assertEqual(reader.status_exit(got), 3, "the card is found")
+        broken = mock.MagicMock(host="h", row_key=mock.Mock(side_effect=OSError("down")))
+        with mock.patch.object(room_db, "room_store", return_value=(broken, "r")):
+            got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
+        self.assertEqual(got["row_error"], "OSError: down")
+
+    def test_the_reader_reports_a_store_it_cannot_ask(self):
+        with mock.patch.object(reader, "_adapter", return_value=(None, "none here")):
+            got = reader.row_state(self.ws, "ask-1")
+        self.assertEqual(got, {"error": "no store: none here"})
+        self.assertEqual((reader.status_exit(got), reader.status_lines(got)), (1, ["status: not read — no store: none here"]))
+        with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
+            self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter p reads no question state"})
+        boom = mock.Mock(row_state=mock.Mock(side_effect=OSError("x")))
+        with mock.patch.object(reader, "_adapter", return_value=(boom, "p")):
+            self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter failed (OSError: x)"})
 
     def forms(self):
         key = self.store.row_key(self.ask_id)
