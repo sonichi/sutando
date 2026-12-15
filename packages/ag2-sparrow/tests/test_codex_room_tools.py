@@ -260,9 +260,24 @@ class RoomToolsTest(World, unittest.TestCase):
         codex.chmod(0o700)
         proxy = root / "proxy fixture.py"
         proxy.write_text(FAKE_SERVER, encoding="utf-8")
-        with mock.patch.object(holder_lock, "_home", return_value=str(root)), mock.patch.object(
-            holder_lock, "start_time", return_value="2026-12-15T00:00:00Z",
-        ):
+        app_servers = []
+
+        def clean_up_server(rpc):
+            rpc.p.kill()
+            rpc.p.wait(timeout=5)
+            rpc.p.stdin.close()
+            rpc.p.stdout.close()
+            rpc.err.close()
+
+        class TrackedRpc(cc.Rpc):
+            def __init__(rpc, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                app_servers.append(rpc.p)
+                self.addCleanup(clean_up_server, rpc)
+
+        with mock.patch.object(cc, "Rpc", TrackedRpc), mock.patch.object(
+            holder_lock, "_home", return_value=str(root),
+        ), mock.patch.object(holder_lock, "start_time", return_value="2026-12-15T00:00:00Z"):
             err = self.serve(
                 1, "--server", "stdio", "--codex", str(codex),
                 proxy=shlex.join([sys.executable, str(proxy), json.dumps(["room.list"]), str(calls)]),
@@ -273,6 +288,9 @@ class RoomToolsTest(World, unittest.TestCase):
         self.assertEqual(body.strip(), "MCP returned room.list", fixture_errors)
         first, retry = [json.loads(line) for line in trace.read_text().splitlines()]
         self.assertNotEqual(first[0], retry[0], "the replacement is a new app-server process")
+        self.assertEqual([p.pid for p in app_servers], [first[0], retry[0]])
+        for process in app_servers:
+            self.assertIsNotNone(process.returncode, f"connector did not reap app-server {process.pid}")
         self.assertEqual((first[1], retry[1], self.owner_thread()), ("own-0001",) * 3)
         self.assertNotEqual(first[2], retry[2], "a resumed thread needs a fresh MCP launch")
         self.assertEqual([grant["launch"] for grant in self.grants], [first[2], retry[2]])
