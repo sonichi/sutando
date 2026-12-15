@@ -17,7 +17,11 @@ from typing import Mapping, Optional
 
 TRUE = ("1", "true", "yes", "on")
 HOST_CONFIG_FILE = "skill-config.json"
+# Manifest field naming config keys that grant authority: env and the host's own .env only, never the
+# workspace-synced host file. A malformed field refuses the host file for the whole skill.
+LOCAL_ONLY_FIELD = "local_only_config"
 _warned_bad_host_config: set = set()
+_warned_local_only: set = set()
 
 
 def manifest_config(manifest: Path) -> dict:
@@ -37,6 +41,40 @@ def manifest_skill_name(manifest: Path) -> str:
     except (OSError, ValueError, AttributeError):
         name = None
     return name if isinstance(name, str) and name.strip() else Path(manifest).resolve().parent.name
+
+
+def local_only_keys(manifest: Path) -> Optional[frozenset]:
+    """The manifest's `local_only_config` keys; None (every key local-only) when unreadable or malformed."""
+    try:
+        data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = data.get(LOCAL_ONLY_FIELD, []) if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not all(isinstance(k, str) for k in raw):
+        return None
+    return frozenset(raw)
+
+
+def host_overrides(manifest: Path, declared: Optional[Mapping] = None, skill: Optional[str] = None,
+                   workspace: Optional[Path] = None, host: Optional[str] = None) -> dict:
+    """The host file's non-empty values for keys `manifest` declares, minus its local-only keys."""
+    declared = manifest_config(manifest) if declared is None else declared
+    if not declared:
+        return {}
+    local_only = local_only_keys(manifest)
+    values = host_skill_config(skill or manifest_skill_name(manifest), workspace, host)
+    out = {}
+    for k, v in values.items():
+        if k not in declared or not v.strip():
+            continue
+        if local_only is None or k in local_only:
+            if (str(manifest), k) not in _warned_local_only:
+                _warned_local_only.add((str(manifest), k))
+                print(f"skill_config: ignoring {k} from {HOST_CONFIG_FILE}: it is local-only "
+                      "(set it in the environment or the host .env)", file=sys.stderr)
+            continue
+        out[k] = v.strip()
+    return out
 
 
 def host_config_path(workspace: Optional[Path] = None, host: Optional[str] = None) -> Optional[Path]:
@@ -108,7 +146,8 @@ def config_value(key: str, manifest: Optional[Path] = None, cli=None,
                  repo_root: Optional[Path] = None, skill: Optional[str] = None,
                  workspace: Optional[Path] = None, host: Optional[str] = None) -> str:
     """CLI > env > host .env (of `repo_root`, else this checkout) > host skill-config.json > manifest
-    config; empty counts as unset. The host file only overrides a key the manifest declares."""
+    config; empty counts as unset. The host file only overrides a key `manifest` declares and does not
+    list in `local_only_config`; without a manifest path it is not consulted."""
     if cli is not None and str(cli).strip():
         return str(cli).strip()
     env = os.environ if environ is None else environ
@@ -138,9 +177,8 @@ def _below_env(key, manifest, manifest_cfg, repo_root, skill, workspace, host,
     if dotenv and (val := dotenv_value(key, repo_root)):
         return val, ".env"
     cfg = (manifest_config(manifest) if manifest is not None else {}) if manifest_cfg is None else manifest_cfg
-    skill = skill or (manifest_skill_name(manifest) if manifest is not None else None)
-    if host_file and key in cfg and skill:
-        if (val := str(host_skill_config(skill, workspace, host).get(key) or "").strip()):
+    if host_file and key in cfg and manifest is not None:
+        if (val := host_overrides(manifest, cfg, skill, workspace, host).get(key)):
             return val, HOST_CONFIG_FILE
     val = str(cfg.get(key) or "").strip()
     return (val, "manifest") if val else ("", "unset")

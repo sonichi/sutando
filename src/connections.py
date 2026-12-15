@@ -2922,14 +2922,13 @@ def _declaring_manifest(key: str, manifest: Optional[Path]) -> "tuple[Optional[P
 
 def pool_act_as_core_configured(environ: Optional[Mapping[str, str]] = None, manifest: Optional[Path] = None) -> bool:
     """Whether a worker seat launched now carries the opt-in (`WORKER_ACT_AS_CORE_ENV`): the one parser both
-    launchers and health-check use, read CLI > env > the host's .env > its skill-config.json > `manifest` (else
-    the one manifest that declares the key; raises AmbiguousSetting for several). A running seat keeps its launch
-    value until reseated."""
+    launchers and health-check use, read CLI > env > the host's .env > `manifest` (else the one manifest that
+    declares the key; raises AmbiguousSetting for several). The manifest lists the key in `local_only_config`, so
+    the synced host skill-config.json never grants it. A running seat keeps its launch value until reseated."""
     import skill_config
     path, cfg = _declaring_manifest(POOL_ACT_AS_CORE_KEY, manifest)
-    skill = skill_config.manifest_skill_name(path) if path is not None else None
     # Exactly the values the launchers have always accepted, case included: widening an authority opt-in is its own change.
-    value = skill_config.config_value(POOL_ACT_AS_CORE_KEY, environ=environ, manifest_cfg=cfg, skill=skill)
+    value = skill_config.config_value(POOL_ACT_AS_CORE_KEY, path, environ=environ, manifest_cfg=cfg)
     return value in ("1", "true", "yes", "on")
 
 

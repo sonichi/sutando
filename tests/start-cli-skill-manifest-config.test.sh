@@ -73,6 +73,29 @@ got4="$(env -i HOME="$HOME" PATH="$PATH" SUTANDO_HOST_LABEL=fixture-host ${kv4:+
 [ "$got4" = "from-dotenv" ]
 check $? "in the launched env a reader takes .env over the host skill-config.json (got '$got4')"
 rm -f "$TMP/repo/.env"
+
+# A local_only_config key (an authority grant) set only in the synced host file grants nothing.
+FIXTURE_MANIFEST="$TMP/repo/skills/fixture-skill/manifest.json"
+cp "$FIXTURE_MANIFEST" "$TMP/manifest.saved"
+printf '{"config": {"SUTANDO_FIXTURE_CONFIG_VAR": "from-manifest", "SUTANDO_FIXTURE_GRANT": "0"}, "local_only_config": ["SUTANDO_FIXTURE_GRANT"]}' \
+  > "$FIXTURE_MANIFEST"
+printf '{"fixture-skill": {"SUTANDO_FIXTURE_GRANT": "1", "SUTANDO_FIXTURE_CONFIG_VAR": "from-host-file"}}' > "$HOSTCFG"
+outh5="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh5" -- "SUTANDO_FIXTURE_GRANT=0"
+check $? "a local-only key set only in the host skill-config.json is exported as the manifest default"
+grep -qx <<<"$outh5" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-host-file"
+check $? "an ordinary key of the same skill still takes the host skill-config.json value"
+printf 'SUTANDO_FIXTURE_GRANT=1\n' > "$TMP/repo/.env"
+outh6="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+kv6="$(grep '^SUTANDO_FIXTURE_GRANT=' <<<"$outh6")"
+got6="$(env -i HOME="$HOME" PATH="$PATH" SUTANDO_HOST_LABEL=fixture-host ${kv6:+"$kv6"} \
+  python3 "$TMP/repo/src/skill_config.py" value SUTANDO_FIXTURE_GRANT "$FIXTURE_MANIFEST" "$TMP/repo" 2>/dev/null)"
+[ "$got6" = "1" ]
+check $? "the local opt-in in the host .env still grants it (got '$got6')"
+rm -f "$TMP/repo/.env"
+cp "$TMP/manifest.saved" "$FIXTURE_MANIFEST"
 rm -rf "$TMP/repo/workspace/hosts"
 
 # No skills/ at all (a checkout that removed it, or none installed): no crash,

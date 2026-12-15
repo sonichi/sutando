@@ -136,22 +136,46 @@ class HostSkillConfigTier(unittest.TestCase):
                              cwd=str(REPO / "src"), env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(json.loads(out.stdout), {"FIXTURE_ROOM": "from-host", "FIXTURE_OTHER": "d"}, out.stderr)
 
-    def test_the_pool_act_as_core_opt_in_reads_the_host_file_of_its_declaring_skill(self):
+    def test_the_pool_act_as_core_grant_is_never_taken_from_the_synced_host_file(self):
         import connections
+        shipped = REPO / "skills" / "worker-pool" / "manifest.json"
+        self.assertIn(connections.POOL_ACT_AS_CORE_KEY, skill_config.local_only_keys(shipped))
         pool = self.tmp / "skills" / "worker-pool"
         pool.mkdir(parents=True)
-        (pool / "manifest.json").write_text(json.dumps({"name": "worker-pool",
-                                                         "config": {connections.POOL_ACT_AS_CORE_KEY: "0"}}))
+        (pool / "manifest.json").write_text(shipped.read_text())
+        self.write_host(json.dumps({"worker-pool": {connections.POOL_ACT_AS_CORE_KEY: "1",
+                                                    "WORKER_POOL_DELIVERY_EXPIRY": "drop"}}))
+        err = io.StringIO()
         with mock.patch.object(skill_config, "host_config_path",
                                return_value=self.ws / "hosts" / HOST / "skill-config.json"), \
-                mock.patch.object(skill_config, "dotenv_value", return_value=""), \
-                mock.patch.dict("os.environ", {}, clear=False):
+                mock.patch.dict("os.environ", {}, clear=False), contextlib.redirect_stderr(err):
             os.environ.pop(connections.POOL_ACT_AS_CORE_KEY, None)
-            self.assertFalse(connections.pool_act_as_core_configured(manifest=pool / "manifest.json"))
-            self.write_host(json.dumps({"worker-pool": {connections.POOL_ACT_AS_CORE_KEY: "1"}}))
+            with mock.patch.object(skill_config, "dotenv_value", return_value=""):
+                self.assertFalse(connections.pool_act_as_core_configured(manifest=pool / "manifest.json"))
+                self.assertEqual(skill_config.host_default(connections.POOL_ACT_AS_CORE_KEY, pool / "manifest.json"),
+                                 "0")
+                # An ordinary setting of the same skill still comes from the host file.
+                self.assertEqual(skill_config.host_default("WORKER_POOL_DELIVERY_EXPIRY", pool / "manifest.json"),
+                                 "drop")
+            with mock.patch.object(skill_config, "dotenv_value",
+                                   side_effect=lambda k, root=None: "1" if k == connections.POOL_ACT_AS_CORE_KEY else ""):
+                self.assertTrue(connections.pool_act_as_core_configured(manifest=pool / "manifest.json"))
+            os.environ[connections.POOL_ACT_AS_CORE_KEY] = "1"
             self.assertTrue(connections.pool_act_as_core_configured(manifest=pool / "manifest.json"))
-            self.assertFalse(connections.pool_act_as_core_configured(
-                environ={connections.POOL_ACT_AS_CORE_KEY: "0"}, manifest=pool / "manifest.json"))
+        self.assertIn("local-only", err.getvalue())
+
+    def test_a_malformed_local_only_list_refuses_the_host_file_for_the_whole_skill(self):
+        self.manifest.write_text(json.dumps({"name": "fixture-skill", "local_only_config": "FIXTURE_ROOM",
+                                             "config": {"FIXTURE_ROOM": "from-manifest"}}))
+        self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-host"}}))
+        self.assertIsNone(skill_config.local_only_keys(self.manifest))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.value("FIXTURE_ROOM"), "from-manifest")
+
+    def test_without_a_manifest_path_the_host_file_is_not_consulted(self):
+        self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-host"}}))
+        self.assertEqual(skill_config.config_value("FIXTURE_ROOM", environ={}, workspace=self.ws, host=HOST,
+                                                   manifest_cfg={"FIXTURE_ROOM": "m"}, skill="fixture-skill"), "m")
 
     def test_an_unreadable_manifest_names_its_directory(self):
         self.manifest.write_text("{not json")

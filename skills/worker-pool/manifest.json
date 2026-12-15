@@ -19,5 +19,6 @@
     "WORKER_POOL_DELIVERY_EXPIRY": "warn",
     "WORKER_POOL_ACT_AS_CORE": "0",
     "WORKER_POOL_OWN_MCP_WORKERS": ""
-  }
+  },
+  "local_only_config": ["WORKER_POOL_ACT_AS_CORE"]
 }

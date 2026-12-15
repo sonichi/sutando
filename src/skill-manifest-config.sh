@@ -34,9 +34,9 @@ if cfg:  # A key the host .env sets is not exported (readers take .env above the
     try:  # otherwise the host skill-config.json replaces the declared default (src/skill_config.py).
         from pathlib import Path
         sys.path.insert(0, sys.argv[2] + "/src")
-        from skill_config import dotenv_value, host_skill_config, manifest_skill_name
-        host = host_skill_config(manifest_skill_name(sys.argv[1]))
-        cfg = {k: (host[k] if str(host.get(k) or "").strip() else v) for k, v in cfg.items()
+        from skill_config import dotenv_value, host_overrides
+        host = host_overrides(Path(sys.argv[1]), cfg)  # never a local_only_config key
+        cfg = {k: host.get(k, v) for k, v in cfg.items()
                if not (isinstance(k, str) and dotenv_value(k, Path(sys.argv[2])))}
     except Exception:
         pass

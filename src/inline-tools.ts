@@ -1400,7 +1400,7 @@ async function loadSkillManifestTools(): Promise<{ owner: ToolDefinition[]; anyC
 		for (const dirName of dirs) {
 			const manifestPath = join(skillsDir, dirName, 'manifest.json');
 			if (!existsSync(manifestPath)) continue;
-			let manifest: { enabled?: boolean; tools?: string; config?: Record<string, string>; name?: string; access_tier?: string };
+			let manifest: { enabled?: boolean; tools?: string; config?: Record<string, string>; local_only_config?: unknown; name?: string; access_tier?: string };
 			try {
 				manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 			} catch (err) {
@@ -1408,7 +1408,7 @@ async function loadSkillManifestTools(): Promise<{ owner: ToolDefinition[]; anyC
 				continue;
 			}
 			if (!manifest.enabled) continue;
-			applySkillConfig(manifest.config, hostConfig[manifest.name || dirName]);
+			applySkillConfig(manifest.config, hostConfig[manifest.name || dirName], manifest.local_only_config);
 			if (!manifest.tools) continue;
 			const toolsPath = join(skillsDir, dirName, manifest.tools.replace(/^\.\//, ''));
 			const tier = manifest.access_tier === 'any_caller' ? 'any_caller' : 'owner';

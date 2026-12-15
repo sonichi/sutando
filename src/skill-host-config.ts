@@ -43,14 +43,23 @@ export function readHostSkillConfig(workspace: string, host?: string): HostSkill
 	return out;
 }
 
-/** The manifest's declared defaults, each replaced by a non-empty host value for the same key. */
+/** A manifest's `local_only_config`: keys the synced host file may not set. Malformed refuses them all. */
+export function localOnlyKeys(raw: unknown): Set<string> | 'all' {
+	if (raw === undefined) return new Set();
+	if (!Array.isArray(raw) || !raw.every((k) => typeof k === 'string')) return 'all';
+	return new Set(raw as string[]);
+}
+
+/** The manifest's declared defaults, each replaced by a non-empty host value for a key not local-only. */
 export function skillConfigDefaults(
 	declared: Record<string, string> | undefined,
 	host: Record<string, string> | undefined,
+	localOnly: unknown = undefined,
 ): Record<string, string> {
+	const refused = localOnlyKeys(localOnly);
 	const out: Record<string, string> = {};
 	for (const [k, v] of Object.entries(declared || {})) {
-		const hv = host?.[k]?.trim();
+		const hv = refused === 'all' || refused.has(k) ? '' : host?.[k]?.trim();
 		out[k] = hv ? hv : v;
 	}
 	return out;
@@ -60,9 +69,10 @@ export function skillConfigDefaults(
 export function applySkillConfig(
 	declared: Record<string, string> | undefined,
 	host: Record<string, string> | undefined,
+	localOnly: unknown = undefined,
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
-	for (const [k, v] of Object.entries(skillConfigDefaults(declared, host))) {
+	for (const [k, v] of Object.entries(skillConfigDefaults(declared, host, localOnly))) {
 		if (env[k] === undefined) env[k] = v;
 	}
 }
