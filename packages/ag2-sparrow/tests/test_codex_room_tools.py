@@ -34,10 +34,13 @@ isolate_os_environ()
 PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ag2_sparrow import mcp_auth, mcp_name_shim as shim, mcp_stdio, task_io  # noqa: E402
+from ag2_sparrow import holder_lock, mcp_auth, mcp_name_shim as shim, mcp_stdio, task_io  # noqa: E402
 from ag2_sparrow.adapters.codex import codex_connector as cc  # noqa: E402
 
-from test_codex_connector import FakeRpc, gateway_mid_task, result, run_connector, write_task, write_text  # noqa: E402
+from test_codex_connector import (  # noqa: E402
+    FakeRpc, gateway_mid_task, metrics, result, run_connector, write_task, write_text,
+)
+from test_mcp_name_shim import FAKE_SERVER  # noqa: E402
 
 SECRET = "relay-secret-do-not-leak"
 AGENT = "@cx:s.space"
@@ -96,7 +99,7 @@ class World:
         with mock.patch.object(mcp_stdio, "stdio_entry", entry), mock.patch.object(cc.Connector, "run_turn", spy), \
                 mock.patch("ag2_sparrow.connect_bridge.credential_env", lambda tf, aid: ({"AG2_DEVICE_ENV": tf}, "")), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(run_connector(self.work, once, flags), 0)
+            self.assertEqual(run_connector(self.work, once, flags), 0, err.getvalue())
         return err.getvalue()
 
     def state(self):
@@ -241,6 +244,49 @@ class RoomToolsTest(World, unittest.TestCase):
         self.assertEqual(cfg, self.expected_server(cfg))
         self.assertEqual(self.owner_thread(), "own-0001")
         self.assertEqual(len(self.runs), 2, "one exchange per thread opened on a server, none per turn on a live one")
+
+    @unittest.skipUnless(os.name == "posix", "requires stdio pipe readiness and a shell launcher")
+    def test_owner_dm_retries_on_a_fresh_mcp_launch_after_app_server_exit(self):
+        self.save_owner("own-0001")
+        tid = "task-chat-recovery"
+        write_task(self.work, tid, "List my rooms", **DM)
+        root = Path(self.tmp.name)
+        trace, calls = root / "attempts.jsonl", root / "proxy.jsonl"
+        app_server = Path(__file__).with_name("fixtures") / "codex_mcp_recovery_app_server.py"
+        codex = root / "codex fixture"
+        codex.write_text("#!/bin/sh\nexec " + shlex.join(
+            [sys.executable, str(app_server), str(trace), shim.LAUNCH_ENV]
+        ) + "\n", encoding="utf-8")
+        codex.chmod(0o700)
+        proxy = root / "proxy fixture.py"
+        proxy.write_text(FAKE_SERVER, encoding="utf-8")
+        with mock.patch.object(holder_lock, "_home", return_value=str(root)), mock.patch.object(
+            holder_lock, "start_time", return_value="2026-12-15T00:00:00Z",
+        ):
+            err = self.serve(
+                1, "--server", "stdio", "--codex", str(codex),
+                proxy=shlex.join([sys.executable, str(proxy), json.dumps(["room.list"]), str(calls)]),
+            )
+
+        fixture_errors = (self.work / "state" / "app-server-stdio.stderr").read_text()
+        body = result(self.work, tid)
+        self.assertEqual(body.strip(), "MCP returned room.list", fixture_errors)
+        first, retry = [json.loads(line) for line in trace.read_text().splitlines()]
+        self.assertNotEqual(first[0], retry[0], "the replacement is a new app-server process")
+        self.assertEqual((first[1], retry[1], self.owner_thread()), ("own-0001",) * 3)
+        self.assertNotEqual(first[2], retry[2], "a resumed thread needs a fresh MCP launch")
+        self.assertEqual([grant["launch"] for grant in self.grants], [first[2], retry[2]])
+        self.assertEqual(len(self.prompts), 2)
+        self.assertTrue(all("List my rooms" in prompt for prompt in self.prompts))
+        self.assertEqual(
+            [(call["method"], call["params"].get("name")) for call in map(json.loads, calls.read_text().splitlines())],
+            [("tools/list", None), ("tools/list", None), ("tools/call", "room.list")],
+        )
+        self.assertEqual([(m["task"], m["status"]) for m in metrics(self.work)], [(tid, "completed")])
+        self.assertEqual([p.name for p in (self.work / "results").iterdir()], [tid + ".txt"])
+        self.assertFalse((self.work / "state" / mcp_stdio.GRANT_NAME).exists())
+        self.assertFalse((self.work / "state" / cc.SHARED_THREAD).exists())
+        self.assert_no_secret(body, err, fixture_errors, trace.read_text(), calls.read_text())
 
     def test_a_resume_refused_with_the_tools_keeps_the_same_conversation_without_them(self):
         self.save_owner("nomcp-0001")      # the stub refuses this resume only when the config adds mcp_servers
