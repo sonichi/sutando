@@ -30,12 +30,14 @@ except Exception:
     cfg = {}
 if not isinstance(cfg, dict):
     cfg = {}
-if cfg:  # the host skill-config.json replaces a declared default (src/skill_config.py)
-    try:
+if cfg:  # A key the host .env sets is not exported (readers take .env above the host file);
+    try:  # otherwise the host skill-config.json replaces the declared default (src/skill_config.py).
+        from pathlib import Path
         sys.path.insert(0, sys.argv[2] + "/src")
-        from skill_config import host_skill_config, manifest_skill_name
+        from skill_config import dotenv_value, host_skill_config, manifest_skill_name
         host = host_skill_config(manifest_skill_name(sys.argv[1]))
-        cfg = {k: (host[k] if str(host.get(k) or "").strip() else v) for k, v in cfg.items()}
+        cfg = {k: (host[k] if str(host.get(k) or "").strip() else v) for k, v in cfg.items()
+               if not (isinstance(k, str) and dotenv_value(k, Path(sys.argv[2])))}
     except Exception:
         pass
 for k, v in cfg.items():

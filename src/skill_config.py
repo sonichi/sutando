@@ -114,8 +114,8 @@ def config_value(key: str, manifest: Optional[Path] = None, cli=None,
     env = os.environ if environ is None else environ
     if str(env.get(key) or "").strip():
         return str(env[key]).strip()
-    if environ is None and (host := dotenv_value(key, repo_root)):
-        return host
+    if environ is None and (dotenv := dotenv_value(key, repo_root)):
+        return dotenv
     cfg = (manifest_config(manifest) if manifest is not None else {}) if manifest_cfg is None else manifest_cfg
     skill = skill or (manifest_skill_name(manifest) if manifest is not None else None)
     # An injected environ keeps the lookup pure unless the caller names a workspace too.

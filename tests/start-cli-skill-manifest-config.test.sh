@@ -59,6 +59,20 @@ outh3="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
   bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
 grep -qx <<<"$outh3" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
 check $? "an invalid host skill-config.json falls back to the manifest default"
+# .env and the host file both set the key: nothing above .env is exported, so its readers take .env.
+printf '{"fixture-skill": {"SUTANDO_FIXTURE_CONFIG_VAR": "from-host-file"}}' > "$HOSTCFG"
+printf 'SUTANDO_FIXTURE_CONFIG_VAR=from-dotenv\n' > "$TMP/repo/.env"
+outh4="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+! grep -qE <<<"$outh4" -- "^SUTANDO_FIXTURE_CONFIG_VAR=from-(host-file|manifest)$"
+check $? "a key the host .env sets is not exported from the host file or the manifest"
+kv4="$(grep '^SUTANDO_FIXTURE_CONFIG_VAR=' <<<"$outh4")"
+got4="$(env -i HOME="$HOME" PATH="$PATH" SUTANDO_HOST_LABEL=fixture-host ${kv4:+"$kv4"} \
+  python3 "$TMP/repo/src/skill_config.py" value SUTANDO_FIXTURE_CONFIG_VAR \
+  "$TMP/repo/skills/fixture-skill/manifest.json" "$TMP/repo" 2>/dev/null)"
+[ "$got4" = "from-dotenv" ]
+check $? "in the launched env a reader takes .env over the host skill-config.json (got '$got4')"
+rm -f "$TMP/repo/.env"
 rm -rf "$TMP/repo/workspace/hosts"
 
 # No skills/ at all (a checkout that removed it, or none installed): no crash,

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,18 @@ class HostSkillConfigTier(unittest.TestCase):
     def test_the_skill_key_falls_back_to_the_directory_name(self):
         self.manifest.write_text(json.dumps({"config": {"FIXTURE_ROOM": "m"}}))
         self.assertEqual(skill_config.manifest_skill_name(self.manifest), "fixture-skill")
+
+    def test_an_explicit_host_survives_a_normal_env_lookup_without_a_dotenv_value(self):
+        self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-explicit-host"}}))
+        other = self.ws / "hosts" / "this-machine" / "skill-config.json"
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-this-machine"}}))
+        with mock.patch.dict("os.environ", {}, clear=False), \
+                mock.patch("util_paths.host_label", return_value="this-machine"), \
+                mock.patch.object(skill_config, "dotenv_value", return_value=""):
+            os.environ.pop("FIXTURE_ROOM", None)
+            self.assertEqual(skill_config.config_value("FIXTURE_ROOM", self.manifest, workspace=self.ws,
+                                                       host=HOST, repo_root=self.tmp), "from-explicit-host")
 
     def test_an_unreadable_manifest_names_its_directory(self):
         self.manifest.write_text("{not json")
