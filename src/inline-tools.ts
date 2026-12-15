@@ -25,6 +25,7 @@ import { resolveWorkspace, statusPath, statusReadPath } from './workspace_defaul
 import { isMacOS, isWindows, activateWindowsApp, clipboardRead, clipboardWrite, macOSOnlyError, openWithDefault } from './platform.js';
 import { PLAYBACK_PATH } from './tmp-paths.js';
 import { presenterModeActive } from './presenter-mode.js';
+import { applySkillConfig, readHostSkillConfig } from './skill-host-config.js';
 import { buildVoiceTaskHeader, getVoiceSessionOrigin, _rememberTaskOrigin, voiceTaskState, latestOpenVoiceTask, findVoiceTask, noteVoiceTaskCancelled, voiceTaskStore, isVoiceSubmittedTask, voiceTaskRows, type VoiceTaskRow } from './task-bridge.js';
 
 // Tasks/, results/, state/, dynamic-content.json are per-user runtime state
@@ -1336,7 +1337,8 @@ function assertUniqueToolNames(tools: ToolDefinition[]): ToolDefinition[] {
 //     "tools": "./tools.ts", "config": { "ENV_VAR": "value" } }
 // - "enabled": false (or missing) → skill skipped
 // - "tools" path → dynamic-imported, expects `export const tools: ToolDefinition[]`
-// - "config" entries → surfaced to process.env (only set if not already defined)
+// - "config" entries → surfaced to process.env (only set if not already defined); a value in
+//   <workspace>/hosts/<host>/skill-config.json replaces the manifest default
 // Originally added 2026-04-20, accidentally stripped by PR #505 (dup-name guard
 // commit). Restored 2026-04-25 after the iclr-highlight skill went silent on
 // the autonav cue — voice-agent had no way to call highlight_slide because the
@@ -1386,6 +1388,7 @@ async function loadSkillManifestTools(): Promise<{ owner: ToolDefinition[]; anyC
 	// skill scanned from two roots must attach its handler ONCE, last-write-wins.
 	const setups = new Map<string, SkillSetup>();
 	const voiceSurfaces = new Map<string, VoiceSurfaceHook>();
+	const hostConfig = readHostSkillConfig(WORKSPACE_DIR);
 	for (const skillsDir of dirsToScan) {
 		if (!existsSync(skillsDir)) continue;
 		let dirs: string[];
@@ -1405,9 +1408,7 @@ async function loadSkillManifestTools(): Promise<{ owner: ToolDefinition[]; anyC
 				continue;
 			}
 			if (!manifest.enabled) continue;
-			for (const [k, v] of Object.entries(manifest.config || {})) {
-				if (process.env[k] === undefined) process.env[k] = v;
-			}
+			applySkillConfig(manifest.config, hostConfig[manifest.name || dirName]);
 			if (!manifest.tools) continue;
 			const toolsPath = join(skillsDir, dirName, manifest.tools.replace(/^\.\//, ''));
 			const tier = manifest.access_tier === 'any_caller' ? 'any_caller' : 'owner';

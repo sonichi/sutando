@@ -30,6 +30,14 @@ except Exception:
     cfg = {}
 if not isinstance(cfg, dict):
     cfg = {}
+if cfg:  # the host skill-config.json replaces a declared default (src/skill_config.py)
+    try:
+        sys.path.insert(0, sys.argv[2] + "/src")
+        from skill_config import host_skill_config, manifest_skill_name
+        host = host_skill_config(manifest_skill_name(sys.argv[1]))
+        cfg = {k: (host[k] if str(host.get(k) or "").strip() else v) for k, v in cfg.items()}
+    except Exception:
+        pass
 for k, v in cfg.items():
     if not isinstance(k, str) or not isinstance(v, str):
         continue
@@ -49,7 +57,7 @@ for k, v in cfg.items():
               file=sys.stderr)
         continue
     sys.stdout.write(f"{k}={v}\0")
-' "$m"
+' "$m" "$repo"
   done
 }
 

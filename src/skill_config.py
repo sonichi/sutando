@@ -1,5 +1,6 @@
-"""A skill's config value, read CLI > env > the host's `.env` > the skill's manifest `config` block
-(skills/MANIFEST.md). The `.env` counts as env: launchers and hooks do not source it themselves.
+"""A skill's config value, read CLI > env > the host's `.env` > the host's workspace
+`hosts/<host>/skill-config.json` > the skill's manifest `config` block (skills/MANIFEST.md).
+The `.env` counts as env: launchers and hooks do not source it themselves.
 
 Dependency-light, so a caller can ask whether an optional feature is on before importing any of
 its code. The caller names the manifest; this module names no skill. `enabled()` never raises:
@@ -10,10 +11,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Mapping, Optional
 
 TRUE = ("1", "true", "yes", "on")
+HOST_CONFIG_FILE = "skill-config.json"
+_warned_bad_host_config: set = set()
 
 
 def manifest_config(manifest: Path) -> dict:
@@ -24,6 +28,47 @@ def manifest_config(manifest: Path) -> dict:
         return {}
     cfg = data.get("config") if isinstance(data, dict) else None
     return cfg if isinstance(cfg, dict) else {}
+
+
+def manifest_skill_name(manifest: Path) -> str:
+    """The manifest's `name`, else its directory's name: the key a host config file uses."""
+    try:
+        name = json.loads(Path(manifest).read_text(encoding="utf-8")).get("name")
+    except (OSError, ValueError, AttributeError):
+        name = None
+    return name if isinstance(name, str) and name.strip() else Path(manifest).resolve().parent.name
+
+
+def host_config_path(workspace: Optional[Path] = None, host: Optional[str] = None) -> Optional[Path]:
+    """`<workspace>/hosts/<host>/skill-config.json`, or None when either cannot be resolved."""
+    try:
+        if workspace is None:
+            from workspace_default import resolve_workspace
+            workspace = resolve_workspace(migrate=False)
+        if not host:
+            from util_paths import host_label
+            host = host_label()
+    except Exception:  # noqa: BLE001 - no workspace or host means no host file
+        return None
+    return Path(workspace) / "hosts" / host / HOST_CONFIG_FILE
+
+
+def host_skill_config(skill: str, workspace: Optional[Path] = None, host: Optional[str] = None) -> dict:
+    """This host's `{"KEY": "value"}` for `skill` from its skill-config.json, or {} (never raises)."""
+    path = host_config_path(workspace, host)
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    except ValueError as err:
+        if str(path) not in _warned_bad_host_config:
+            _warned_bad_host_config.add(str(path))
+            print(f"skill_config: ignoring {path}: invalid JSON ({err})", file=sys.stderr)
+        return {}
+    entry = data.get(skill) if isinstance(data, dict) else None
+    return {k: v for k, v in entry.items() if isinstance(v, str)} if isinstance(entry, dict) else {}
 
 
 def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
@@ -57,8 +102,10 @@ def _dotenv_scalar(val: str) -> str:
 
 def config_value(key: str, manifest: Optional[Path] = None, cli=None,
                  environ: Optional[Mapping[str, str]] = None, manifest_cfg: Optional[Mapping] = None,
-                 repo_root: Optional[Path] = None) -> str:
-    """CLI > env > host .env (of `repo_root`, else this checkout) > manifest config; empty counts as unset."""
+                 repo_root: Optional[Path] = None, skill: Optional[str] = None,
+                 workspace: Optional[Path] = None, host: Optional[str] = None) -> str:
+    """CLI > env > host .env (of `repo_root`, else this checkout) > host skill-config.json > manifest
+    config; empty counts as unset. The host file only overrides a key the manifest declares."""
     if cli is not None and str(cli).strip():
         return str(cli).strip()
     env = os.environ if environ is None else environ
@@ -67,6 +114,11 @@ def config_value(key: str, manifest: Optional[Path] = None, cli=None,
     if environ is None and (host := dotenv_value(key, repo_root)):
         return host
     cfg = (manifest_config(manifest) if manifest is not None else {}) if manifest_cfg is None else manifest_cfg
+    skill = skill or (manifest_skill_name(manifest) if manifest is not None else None)
+    # An injected environ keeps the lookup pure unless the caller names a workspace too.
+    if key in cfg and skill and (environ is None or workspace is not None):
+        if (val := str(host_skill_config(skill, workspace, host).get(key) or "").strip()):
+            return val
     return str(cfg.get(key) or "").strip()
 
 

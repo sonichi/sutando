@@ -47,7 +47,7 @@ Tools that need an instant response (sub-second round-trip) live in `src/inline-
 | `server` | optional | Relative path to a long-running server script. Not auto-started — referenced for ops |
 | `startup` | optional | Relative path to a script that boots the server (manual or via an orchestrator) |
 | `playbook` | optional | `true` lets an AgentTrigger task's `playbook` header name this skill (`src/agent_triggers.py`); without it the header is refused and the event's default playbook runs |
-| `config` | optional | Each entry is exported into `process.env` at agent startup, but only if the env var is not already set (so a user override wins over a manifest default) |
+| `config` | optional | Each entry is exported into `process.env` at agent startup, but only if the env var is not already set (so a user override wins over a manifest default). A host's `skill-config.json` (below) replaces the declared default |
 
 ## Loader behavior
 
@@ -62,7 +62,8 @@ Tools that need an instant response (sub-second round-trip) live in `src/inline-
 2. For each dir, read each subdirectory:
    - If no manifest.json, skip.
    - If manifest.enabled is false/missing, skip.
-   - Apply manifest.config -> process.env (setdefault semantics).
+   - Apply manifest.config -> process.env (setdefault semantics), each default
+     replaced by this host's skill-config.json value for the skill, if set.
    - If manifest.tools is unset, skip (config-only skill).
    - Dynamic-import the tools file. If it exports an array `tools`, append.
 3. The skill tools are deduped by tool name, last-write-wins in scan order.
@@ -115,10 +116,18 @@ Precedent: `skills/wire-monitor/manifest.json` (`WIRE_REPORT_CHANNEL`) and `skil
 How a **pipeline script** (a Python/bash stage that runs *outside* the voice-agent process, so it doesn't inherit the loader's `process.env`) reads a declared value, most specific first:
 
 ```
-CLI arg  >  env override  >  the host's .env  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
+CLI arg  >  env override  >  the host's .env  >  the host's skill-config.json  >  manifest.json config[key]  >  another config file (e.g. sources.yaml)  >  a per-host state/<key> file
 ```
 
 `src/skill_config.py` (`dotenv_value`, and `skill_config.py dotenv KEY` for shell) owns the `.env` tier, so a host can override a manifest default without editing the checkout, which an update replaces.
+
+**Per-host skill config.** Repo skills are installed as symlinks, so editing a manifest edits the checkout. To set a declared key on one host only, write `<workspace>/hosts/<host-label>/skill-config.json` (`bash scripts/sutando-config.sh host-label` prints the label), keyed by the manifest's `name`:
+
+```json
+{"collaboration-intelligence": {"COLLAB_MAP_ROOM": "!roomid:example.org"}}
+```
+
+It lives under the workspace, so it is never committed. It only overrides keys the manifest declares, and an empty value counts as unset. A missing file is ignored; invalid JSON logs one warning and is ignored. `src/skill_config.py` (`host_skill_config`, and inside `config_value`) owns this tier. The voice-agent loader (`src/skill-host-config.ts`) and the core launcher's export (`src/skill-manifest-config.sh`) apply the same value as the default they set, so an env value still wins.
 
 Read the manifest directly when needed — e.g. `publish-wire-episode.py:manifest_config()` reads `skills/wire-newsroom/manifest.json` `config[key]`; `wire-monitor` uses `${ENV:-$(cat state/wire-report-channel)}`. Never wire a bare invented `os.environ[...]` as the *primary* source.
 

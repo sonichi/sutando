@@ -42,6 +42,25 @@ check $? "a caller-set value is forwarded unchanged"
 ! grep -q <<<"$out2" "from-manifest"
 check $? "the manifest value never overrides a caller-set value"
 
+# This host's workspace skill-config.json replaces the manifest default, still below env.
+HOSTCFG="$TMP/repo/workspace/hosts/fixture-host/skill-config.json"
+mkdir -p "$(dirname "$HOSTCFG")"
+printf '{"fixture-skill": {"SUTANDO_FIXTURE_CONFIG_VAR": "from-host-file"}}' > "$HOSTCFG"
+outh="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-host-file"
+check $? "the host skill-config.json value replaces the manifest default"
+outh2="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  SUTANDO_FIXTURE_CONFIG_VAR=from-caller bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh2" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-caller"
+check $? "a caller-set value still outranks the host skill-config.json"
+printf '{not json' > "$HOSTCFG"
+outh3="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh3" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
+check $? "an invalid host skill-config.json falls back to the manifest default"
+rm -rf "$TMP/repo/workspace/hosts"
+
 # No skills/ at all (a checkout that removed it, or none installed): no crash,
 # nothing forwarded that wasn't already there.
 rm -rf "$TMP/repo/skills"
