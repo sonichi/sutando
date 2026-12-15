@@ -80,10 +80,9 @@ def _skill_worker_specs() -> "tuple[list, list[str]]":
             skipped.append(f"{name}: supervised_worker.interpreter.config is missing")
             continue
         key = interp["config"]
-        py = os.environ.get(key) or ""
-        if not py:
-            cfg = data.get("config")
-            py = (cfg.get(key) or "") if isinstance(cfg, dict) else ""
+        import skill_config
+        py = skill_config.config_value(key, manifest, manifest_cfg=data.get("config")
+                                       if isinstance(data.get("config"), dict) else {})
         if not py:
             needs = interp.get("needs")
             specs_needs = f" (it needs {needs})" if isinstance(needs, str) and needs else ""

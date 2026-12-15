@@ -214,11 +214,10 @@ def codex_home() -> Path:
 
 
 def _raw_choices(manifest: Optional[Path]):
-    from skill_config import manifest_config
-    cfg = manifest_config(manifest or MANIFEST)
+    from skill_config import config_value
     if WORKER or core_runtime() != "codex":
-        return cfg.get(CHOICES_KEY)
-    raw = cfg.get(CODEX_CHOICES_KEY)
+        return config_value(CHOICES_KEY, manifest or MANIFEST)
+    raw = config_value(CODEX_CHOICES_KEY, manifest or MANIFEST)
     if isinstance(raw, str) and raw.strip():
         return raw
     return ";".join(f"{slug}={title}" for slug, title in codex_core_model.choices(codex_home()))

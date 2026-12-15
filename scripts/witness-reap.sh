@@ -34,13 +34,11 @@ if [ -f "$REPO/scripts/python-binary.sh" ]; then
   [ -n "$PY" ] || skip "no runnable python3 (resolve_python printed nothing)"
 fi
 
-# CLI > env > manifest, per skills/MANIFEST.md.
+# CLI > env > host .env > skill-config.json > manifest, per skills/MANIFEST.md.
 opt="$cli"
 [ -n "$opt" ] || opt="${PROCESS_HYGIENE_WITNESS_REAP:-}"
 if [ -z "$opt" ]; then
-  opt="$("$PY" -c 'import json,sys
-try: print(json.load(open(sys.argv[1])).get("config", {}).get(sys.argv[2], ""))
-except Exception: print("")' "$skill/manifest.json" "$KEY" 2>/dev/null)"
+  opt="$("$PY" "$REPO/src/skill_config.py" default "$KEY" "$skill/manifest.json" "$REPO" 2>/dev/null)"
 fi
 args=(--spotlight)
 [ "$opt" = "1" ] && args=(--reap --spotlight)

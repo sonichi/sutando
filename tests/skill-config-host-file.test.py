@@ -93,6 +93,66 @@ class HostSkillConfigTier(unittest.TestCase):
             self.assertEqual(skill_config.config_value("FIXTURE_ROOM", self.manifest, workspace=self.ws,
                                                        host=HOST, repo_root=self.tmp), "from-explicit-host")
 
+    def test_host_default_reports_the_tier_below_env(self):
+        with mock.patch.object(skill_config, "host_config_path",
+                               return_value=self.ws / "hosts" / HOST / "skill-config.json"), \
+                mock.patch.object(skill_config, "dotenv_value", return_value=""):
+            self.assertEqual(skill_config.host_default_source("FIXTURE_ROOM", self.manifest),
+                             ("from-manifest", "manifest"))
+            self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-host"}}))
+            self.assertEqual(skill_config.host_default_source("FIXTURE_ROOM", self.manifest),
+                             ("from-host", "skill-config.json"))
+            self.assertEqual(skill_config.host_default_source("UNDECLARED", self.manifest), ("", "unset"))
+            with mock.patch.dict("os.environ", {"FIXTURE_ROOM": "from-env"}):
+                self.assertEqual(skill_config.host_default("FIXTURE_ROOM", self.manifest), "from-host")
+                self.assertEqual(skill_config.config_value("FIXTURE_ROOM", self.manifest), "from-env")
+        with mock.patch.object(skill_config, "dotenv_value", return_value="from-dotenv"):
+            self.assertEqual(skill_config.host_default_source("FIXTURE_ROOM", self.manifest),
+                             ("from-dotenv", ".env"))
+
+    def test_passing_os_environ_itself_reads_the_host_tiers(self):
+        self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-host"}}))
+        with mock.patch.object(skill_config, "host_config_path",
+                               return_value=self.ws / "hosts" / HOST / "skill-config.json"), \
+                mock.patch.object(skill_config, "dotenv_value", return_value=""), \
+                mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("FIXTURE_ROOM", None)
+            self.assertEqual(skill_config.config_value("FIXTURE_ROOM", self.manifest, environ=os.environ),
+                             "from-host")
+            self.assertEqual(skill_config.config_value("FIXTURE_ROOM", self.manifest, environ=dict(os.environ)),
+                             "from-manifest")
+
+    def test_the_defaults_cli_prints_every_declared_key_below_env(self):
+        self.write_host(json.dumps({"fixture-skill": {"FIXTURE_ROOM": "from-host"}}))
+        import subprocess
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
+               "SUTANDO_HOST_LABEL": HOST, "FIXTURE_ROOM": "from-env-not-shown"}
+        script = str(REPO / "src" / "skill_config.py")
+        code = ("import sys, runpy, workspace_default as w; "
+                f"w.resolve_workspace = lambda migrate=True: {str(self.ws)!r}; "
+                f"sys.argv = [{script!r}, 'defaults', sys.argv[1], sys.argv[2]]; "
+                f"runpy.run_path({script!r}, run_name='__main__')")
+        out = subprocess.run([sys.executable, "-c", code, str(self.manifest), str(self.tmp)],
+                             cwd=str(REPO / "src"), env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(out.stdout), {"FIXTURE_ROOM": "from-host", "FIXTURE_OTHER": "d"}, out.stderr)
+
+    def test_the_pool_act_as_core_opt_in_reads_the_host_file_of_its_declaring_skill(self):
+        import connections
+        pool = self.tmp / "skills" / "worker-pool"
+        pool.mkdir(parents=True)
+        (pool / "manifest.json").write_text(json.dumps({"name": "worker-pool",
+                                                         "config": {connections.POOL_ACT_AS_CORE_KEY: "0"}}))
+        with mock.patch.object(skill_config, "host_config_path",
+                               return_value=self.ws / "hosts" / HOST / "skill-config.json"), \
+                mock.patch.object(skill_config, "dotenv_value", return_value=""), \
+                mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(connections.POOL_ACT_AS_CORE_KEY, None)
+            self.assertFalse(connections.pool_act_as_core_configured(manifest=pool / "manifest.json"))
+            self.write_host(json.dumps({"worker-pool": {connections.POOL_ACT_AS_CORE_KEY: "1"}}))
+            self.assertTrue(connections.pool_act_as_core_configured(manifest=pool / "manifest.json"))
+            self.assertFalse(connections.pool_act_as_core_configured(
+                environ={connections.POOL_ACT_AS_CORE_KEY: "0"}, manifest=pool / "manifest.json"))
+
     def test_an_unreadable_manifest_names_its_directory(self):
         self.manifest.write_text("{not json")
         self.assertEqual(skill_config.manifest_skill_name(self.manifest), "fixture-skill")

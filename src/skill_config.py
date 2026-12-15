@@ -114,15 +114,36 @@ def config_value(key: str, manifest: Optional[Path] = None, cli=None,
     env = os.environ if environ is None else environ
     if str(env.get(key) or "").strip():
         return str(env[key]).strip()
-    if environ is None and (dotenv := dotenv_value(key, repo_root)):
-        return dotenv
+    # An injected environ keeps the lookup pure (manifest only) unless the caller names a workspace too.
+    real = environ is None or environ is os.environ
+    return _below_env(key, manifest, manifest_cfg, repo_root, skill, workspace, host,
+                      dotenv=real, host_file=real or workspace is not None)[0]
+
+
+def host_default(key: str, manifest: Optional[Path] = None, manifest_cfg: Optional[Mapping] = None,
+                 repo_root: Optional[Path] = None, skill: Optional[str] = None) -> str:
+    """The tiers below env: host .env > host skill-config.json > manifest config; for a reader that
+    keeps its own CLI and env handling (e.g. set-ness rather than emptiness)."""
+    return host_default_source(key, manifest, manifest_cfg, repo_root, skill)[0]
+
+
+def host_default_source(key: str, manifest: Optional[Path] = None, manifest_cfg: Optional[Mapping] = None,
+                        repo_root: Optional[Path] = None, skill: Optional[str] = None) -> "tuple[str, str]":
+    """`host_default` and the tier it came from: ".env", "skill-config.json", "manifest", or "unset"."""
+    return _below_env(key, manifest, manifest_cfg, repo_root, skill, None, None, dotenv=True, host_file=True)
+
+
+def _below_env(key, manifest, manifest_cfg, repo_root, skill, workspace, host,
+               dotenv: bool, host_file: bool) -> "tuple[str, str]":
+    if dotenv and (val := dotenv_value(key, repo_root)):
+        return val, ".env"
     cfg = (manifest_config(manifest) if manifest is not None else {}) if manifest_cfg is None else manifest_cfg
     skill = skill or (manifest_skill_name(manifest) if manifest is not None else None)
-    # An injected environ keeps the lookup pure unless the caller names a workspace too.
-    if key in cfg and skill and (environ is None or workspace is not None):
+    if host_file and key in cfg and skill:
         if (val := str(host_skill_config(skill, workspace, host).get(key) or "").strip()):
-            return val
-    return str(cfg.get(key) or "").strip()
+            return val, HOST_CONFIG_FILE
+    val = str(cfg.get(key) or "").strip()
+    return (val, "manifest") if val else ("", "unset")
 
 
 def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = None) -> bool:
@@ -133,11 +154,16 @@ def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = Non
         return False
 
 
-if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]`: the shell scripts' lookups
-    import sys
+if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value|default KEY MANIFEST [REPO]`: shell lookups
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     if len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
         sys.stdout.write(dotenv_value(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None))
-    elif len(sys.argv) >= 4 and sys.argv[1] == "value":
-        sys.stdout.write(config_value(sys.argv[2], Path(sys.argv[3]),
-                                      repo_root=Path(sys.argv[4]) if len(sys.argv) > 4 else None))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "defaults":  # `defaults MANIFEST [REPO]`: JSON, every declared key
+        manifest_path = Path(sys.argv[2])
+        root = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+        sys.stdout.write(json.dumps({k: host_default(k, manifest_path, repo_root=root)
+                                     for k in manifest_config(manifest_path)}))
+    elif len(sys.argv) >= 4 and sys.argv[1] in ("value", "default"):
+        lookup = config_value if sys.argv[1] == "value" else host_default
+        sys.stdout.write(lookup(sys.argv[2], Path(sys.argv[3]),
+                                repo_root=Path(sys.argv[4]) if len(sys.argv) > 4 else None))

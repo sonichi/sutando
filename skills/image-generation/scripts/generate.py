@@ -319,7 +319,7 @@ def generate_image(args, key: str, opener=None, source: str = "") -> int:
         parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}})
         log(f"Input: {path} ({mime}, {len(data)} bytes)")
     parts.append({"text": args.prompt})
-    model = args.model or os.environ.get("IMAGE_MODEL") or manifest_config("IMAGE_MODEL") or DEFAULT_IMAGE_MODEL
+    model = setting("IMAGE_MODEL", args.model) or DEFAULT_IMAGE_MODEL
     log(f"Model: {model}")
     log(f"Prompt: {args.prompt[:100]}{'...' if len(args.prompt) > 100 else ''}")
     try:
@@ -386,7 +386,7 @@ def generate_video(args, key: str) -> int:
     except ImportError:
         return fail("sdk_missing", "Video generation needs the google-genai package, which is not installed")
     client = genai.Client(api_key=key)
-    model = args.model or os.environ.get("VIDEO_MODEL") or manifest_config("VIDEO_MODEL") or DEFAULT_VIDEO_MODEL
+    model = setting("VIDEO_MODEL", args.model) or DEFAULT_VIDEO_MODEL
     aspect = args.aspect or "16:9"
     out = output_path(args.output, ".mp4")
     out.parent.mkdir(parents=True, exist_ok=True)

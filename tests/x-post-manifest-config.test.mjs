@@ -19,7 +19,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readManifestConfig, resolveSetting } from '../skills/x-twitter/manifest-config.mjs';
+import { readHostResolvedConfig, readManifestConfig, resolveSetting } from '../skills/x-twitter/manifest-config.mjs';
 
 let failures = 0;
 const check = (name, cond, detail = '') => {
@@ -107,6 +107,25 @@ check('no bare process.env read bypasses the contract', bare.length === 0, `${ba
 const SECRETS = ['X_API_KEY', 'X_API_SECRET', 'X_ACCESS_TOKEN', 'X_ACCESS_TOKEN_SECRET', 'X_BEARER_TOKEN'];
 check('no OAuth1 secret is declared in the committed manifest',
 	SECRETS.every((s) => !(s in real)));
+
+// The host tiers come from src/skill_config.py; without it, the manifest alone.
+const manifestText = JSON.stringify({ config: { X_BROWSER_PROFILE: '', X_PROFILE_GRACE_MS: '5000' } });
+let ran = null;
+const resolved = readHostResolvedConfig({
+	manifestPath: '/m.json', repoRoot: '/repo', readFile: () => manifestText,
+	run: (cmd, args) => { ran = [cmd, ...args]; return '{"X_BROWSER_PROFILE": "/from/host", "X_PROFILE_GRACE_MS": "5000"}'; },
+});
+check('the host-resolved value replaces the manifest default', resolved.X_BROWSER_PROFILE === '/from/host');
+check('it asks skill_config.py for every declared key below env',
+	JSON.stringify(ran) === JSON.stringify(['python3', '/repo/src/skill_config.py', 'defaults', '/m.json', '/repo']));
+const fallback = readHostResolvedConfig({
+	manifestPath: '/m.json', repoRoot: '/repo', readFile: () => manifestText,
+	run: () => { throw new Error('no python'); },
+});
+check('without the core tree it falls back to the manifest', fallback.X_PROFILE_GRACE_MS === '5000');
+check('a non-object answer falls back to the manifest', readHostResolvedConfig({
+	manifestPath: '/m.json', repoRoot: '/repo', readFile: () => manifestText, run: () => '[]',
+}).X_PROFILE_GRACE_MS === '5000');
 
 console.log(failures ? `\n${failures} failure(s)` : '\nall passed');
 process.exit(failures ? 1 : 0);

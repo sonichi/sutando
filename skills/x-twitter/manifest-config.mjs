@@ -22,6 +22,7 @@
  * Deps are injected for the same reason as profile-dir.mjs: the precedence is the part
  * with the bugs in it, and it should be exercisable without a real filesystem.
  */
+import { join } from 'node:path';
 
 /**
  * Parse the `config` block out of a manifest. NEVER throws.
@@ -60,4 +61,19 @@ export function resolveSetting(key, { env, config, fallback }) {
 		return { value: String(fromManifest), source: 'manifest' };
 	}
 	return { value: fallback, source: 'default' };
+}
+
+/**
+ * The declared settings with the host tiers applied (host .env > skill-config.json > manifest),
+ * from src/skill_config.py, which owns that order. Without a core tree, the manifest alone.
+ *
+ * @returns {Record<string, unknown>}
+ */
+export function readHostResolvedConfig({ manifestPath, repoRoot, readFile, run }) {
+	try {
+		const out = run('python3', [join(repoRoot, 'src', 'skill_config.py'), 'defaults', manifestPath, repoRoot]);
+		const parsed = JSON.parse(String(out));
+		if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+	} catch { /* no python or no core tree: the manifest alone */ }
+	return readManifestConfig({ manifestPath, readFile });
 }

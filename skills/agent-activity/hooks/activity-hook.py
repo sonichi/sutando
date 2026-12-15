@@ -237,12 +237,14 @@ def task_header(ws: Path, task_id: str) -> tuple[dict, str | None] | None:
 
 
 def manifest_config(key: str) -> str:
-    """This skill's declared setting (manifest.json `config`), the source below an env override."""
+    """This skill's declared setting below an env override: host .env, skill-config.json, manifest."""
     try:
-        data = json.loads((Path(__file__).resolve().parents[1] / "manifest.json").read_text())
-        val = (data.get("config") or {}).get(key)
-        return val if isinstance(val, str) else ""
-    except (OSError, ValueError):
+        import skill_config
+        manifest = Path(__file__).resolve().parents[1] / "manifest.json"
+        cfg = skill_config.manifest_config(manifest)
+        cfg = cfg if isinstance(cfg.get(key, ""), str) else {**cfg, key: ""}  # a non-string is not a setting
+        return skill_config.host_default(key, manifest, manifest_cfg=cfg)
+    except Exception:  # noqa: BLE001 - a hook never fails on config
         return ""
 
 

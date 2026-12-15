@@ -73,24 +73,12 @@ sys.path.insert(0, str(_REPO / "shared"))
 _MANIFEST = Path(__file__).resolve().parents[1] / "manifest.json"
 
 
-def _manifest_config() -> dict:
-    """The skill's manifest `config` block; {} when absent/unreadable."""
-    try:
-        cfg = json.loads(_MANIFEST.read_text()).get("config", {})
-        return cfg if isinstance(cfg, dict) else {}
-    except Exception:
-        return {}
-
-
 def _cfg(args, attr: str, key: str) -> str:
-    """One setting under the skills/MANIFEST.md precedence the SKILL.md
-    documents: CLI > env > manifest (state stays each caller's last resort).
-    Empty strings are unset at every tier."""
-    for val in (getattr(args, attr, None), os.environ.get(key),
-                _manifest_config().get(key)):
-        if val and str(val).strip():
-            return str(val).strip()
-    return ""
+    """One setting under the skills/MANIFEST.md precedence (src/skill_config.py):
+    CLI > env > host .env > host skill-config.json > manifest (state stays each
+    caller's last resort). Empty strings are unset at every tier."""
+    import skill_config
+    return skill_config.config_value(key, _MANIFEST, cli=getattr(args, attr, None))
 
 
 def _gateway_creds(room: "str | None" = None) -> "tuple[str, dict] | None":

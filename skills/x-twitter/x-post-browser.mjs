@@ -49,7 +49,7 @@ import { attachCookieForensics } from './cookie-forensics.mjs';
 import { waitForProfileExit } from './profile-lock-wait.mjs';
 import { readLanding, landingExit } from './landing-check.mjs';
 import { resolveProfileDir } from './profile-dir.mjs';
-import { readManifestConfig, resolveSetting } from './manifest-config.mjs';
+import { readHostResolvedConfig, resolveSetting } from './manifest-config.mjs';
 
 async function readComposer(page) {
   return await page.$eval('[data-testid="tweetTextarea_0"]', (el) => el.innerText ?? el.textContent ?? '');
@@ -137,9 +137,11 @@ const LEGACY_PROFILE_DIR = join(homedir(), '.sutando', 'x-browser-profile');
 /** The `config` block this skill DECLARES. Read here because this script runs as
  *  its own node process and so inherits nothing from the voice-agent loader's
  *  process.env — see ./manifest-config.mjs for why that distinction matters. */
-const MANIFEST_CONFIG = readManifestConfig({
+const MANIFEST_CONFIG = readHostResolvedConfig({
   manifestPath: join(dirname(fileURLToPath(import.meta.url)), 'manifest.json'),
+  repoRoot: resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'),
   readFile: readFileSync,
+  run: (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] }),
 });
 
 /** env override > manifest config > built-in default, per skills/MANIFEST.md. */

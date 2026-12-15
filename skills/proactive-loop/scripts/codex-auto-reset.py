@@ -71,7 +71,11 @@ def enabled(environ: Mapping[str, str] | None = None,
             manifest_path: Path = MANIFEST_PATH) -> bool:
     env = os.environ if environ is None else environ
     raw = env.get(ENABLE_ENV)
-    if raw is None:
+    if raw is None and environ is None:  # the real environment: host .env > skill-config.json > manifest
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+        import skill_config
+        raw = skill_config.host_default(ENABLE_ENV, manifest_path)
+    elif raw is None:
         try:
             config = json.loads(manifest_path.read_text(encoding="utf-8")).get("config")
             raw = config.get(ENABLE_ENV) if isinstance(config, dict) else None

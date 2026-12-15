@@ -202,8 +202,21 @@ def manifest_config() -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
+def _declared_setting(name: str) -> Tuple[str, str]:
+    """(value, layer) below env: host .env > skill-config.json > manifest (src/skill_config.py).
+    The state-dir copy runs without a checkout, so it reads only the manifest copied beside it."""
+    if not _is_state_copy(Path(__file__).resolve().parent):
+        if str(REPO_ROOT / "src") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "src"))
+        import skill_config
+        return skill_config.host_default_source(name, MANIFEST, repo_root=REPO_ROOT)
+    declared = manifest_config().get(name)
+    return (declared, "manifest") if isinstance(declared, str) and declared else ("", "unset")
+
+
 def setting_source(name: str, cli: Optional[str] = None, st: Optional[State] = None) -> Tuple[str, str]:
-    """(value, layer) for a setting, most specific first: CLI > env > manifest > config.json.
+    """(value, layer) for a setting, most specific first: CLI > env > host .env > skill-config.json > manifest
+    > config.json.
 
     An empty value at any layer counts as unset, so the manifest's empty default falls through."""
     if name not in SETTINGS:
@@ -212,9 +225,9 @@ def setting_source(name: str, cli: Optional[str] = None, st: Optional[State] = N
         return cli, "cli"
     if os.environ.get(name):
         return os.environ[name], "env"
-    declared = manifest_config().get(name)
-    if isinstance(declared, str) and declared:
-        return declared, "manifest"
+    declared, layer = _declared_setting(name)
+    if declared:
+        return declared, layer
     if st is not None:
         stored = (read_json(st.config, {}).get("settings") or {}).get(name)
         if isinstance(stored, str) and stored:

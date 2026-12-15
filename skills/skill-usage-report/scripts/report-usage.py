@@ -88,7 +88,7 @@ def resolve_cloud_origin(
 ) -> str:
     """Resolve the cloud origin per the skill-config precedence.
 
-    env override > manifest `config` default > this install's DotSpace cloud.
+    env override > host .env > skill-config.json > manifest `config` default > this install's DotSpace cloud.
 
     An env var set to the empty string is treated as UNSET rather than as an
     override to "" — an empty origin would build a garbage URL, and the shell
@@ -98,10 +98,22 @@ def resolve_cloud_origin(
     override = env.get(CLOUD_ENV_NAME)
     if override:
         return _normalize_origin(override)
-    declared = _manifest_default(CLOUD_ENV_NAME, manifest_path)
+    declared = _declared(manifest_path) if environ is None else _manifest_default(CLOUD_ENV_NAME, manifest_path)
     if declared:
         return _normalize_origin(declared)
     return CLOUD_FALLBACK
+
+
+def _declared(manifest_path: Path) -> "str | None":
+    """Below env: host .env > skill-config.json > manifest (src/skill_config.py); manifest only without core."""
+    src = Path(os.path.realpath(__file__)).parents[3] / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    try:
+        import skill_config  # type: ignore
+    except ImportError:
+        return _manifest_default(CLOUD_ENV_NAME, manifest_path)
+    return skill_config.host_default(CLOUD_ENV_NAME, manifest_path) or None
 
 
 def _normalize_origin(origin: str) -> str:
