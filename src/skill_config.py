@@ -45,6 +45,9 @@ def host_config_path(workspace: Optional[Path] = None, host: Optional[str] = Non
         if workspace is None:
             from workspace_default import resolve_workspace
             workspace = resolve_workspace(migrate=False)
+        # The host label can shell out (scutil); skip it when no host has the file.
+        if not host and not any(Path(workspace).glob(f"hosts/*/{HOST_CONFIG_FILE}")):
+            return None
         if not host:
             from util_paths import host_label
             host = host_label()
