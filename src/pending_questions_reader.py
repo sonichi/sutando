@@ -45,8 +45,10 @@ and `verify --question-id <id> [--room <room>] [--expect-option <id>] [--json]`,
 prints one room question's receipt from the platform's record and exits 0 only when it is answered
 by one of its target members (and with the expected option, when given); and
 `status <ask-id> [--json]`, read-only, which prints one question's row and decision card from the
-shared stores, so any agent can confirm an owner's tap on a card another agent filed: exit 0 when
-its card shows a chosen action, 3 when it shows none, 1 when nothing is found.
+shared stores, so any agent can confirm an owner's tap on a card another agent filed: exit 0 only
+when `clicks` accepted the tap, 1 nothing found, 2 not verified (row unreadable, or no `clicks` pass
+yet), 3 no tap, 4 refused (tap ruled stale or overridden, or the row names another ask). It claims
+nothing: only the holder of the `clicks` token acts on the choice and `ack`s it.
 `--store-adapter <path>` injects an adapter file in place of the declared one.
 
 `wake_task(text, workspace)` gives the woken task's own facts from its attested headers.
@@ -383,13 +385,15 @@ def row_state(workspace, ask_id: str, adapter=None) -> dict:
         return {"error": f"adapter failed ({type(e).__name__}: {e})"}
 
 
-STATUS_TAPPED, STATUS_OPEN, STATUS_NOT_FOUND = 0, 3, 1
+STATUS_ACCEPTED, STATUS_NOT_FOUND, STATUS_NOT_VERIFIED, STATUS_OPEN, STATUS_REFUSED = 0, 1, 2, 3, 4
+_VERDICT_EXIT = {"accepted": STATUS_ACCEPTED, "not_found": STATUS_NOT_FOUND, "not_verified": STATUS_NOT_VERIFIED,
+                 "open": STATUS_OPEN, "refused": STATUS_REFUSED}
+NOT_A_CLAIM = ("this read claims nothing: only the consumer holding the `clicks` token acts on the choice "
+               "and `ack`s it; anyone else re-checks current state first")
 
 
 def status_exit(st: dict) -> int:
-    if st.get("error") or (not st.get("row") and not st.get("card")):
-        return STATUS_NOT_FOUND
-    return STATUS_TAPPED if (st.get("card") or {}).get("answered") else STATUS_OPEN
+    return STATUS_NOT_VERIFIED if st.get("error") else _VERDICT_EXIT.get(st.get("verdict"), STATUS_NOT_VERIFIED)
 
 
 def status_lines(st: dict) -> list:
@@ -409,10 +413,15 @@ def status_lines(st: dict) -> list:
         out.append(f"card {card['hitl_id']} ({where}): {card['status']}, {chose}")
     else:
         out.append("card: none found")
-    code = status_exit(st)
-    out.append({STATUS_TAPPED: "answered: the owner's tap on its card is recorded",
-                STATUS_OPEN: "NOT answered by a tap on its card",
-                STATUS_NOT_FOUND: "not found: no row and no card for that id"}[code])
+    if st.get("unreadable_cards"):
+        out.append(f"skipped {len(st['unreadable_cards'])} unreadable card record(s): "
+                   + ", ".join(st["unreadable_cards"]))
+    code, why = status_exit(st), f" ({st['why']})" if st.get("why") else ""
+    out.append({STATUS_ACCEPTED: f"answered: the owner's tap was accepted{why}; {NOT_A_CLAIM}",
+                STATUS_NOT_FOUND: "not found: no row and no card for that id",
+                STATUS_NOT_VERIFIED: f"NOT verified{why}",
+                STATUS_OPEN: f"NOT answered by a tap on its card{why}",
+                STATUS_REFUSED: f"NOT answered: refused{why}"}[code])
     return out
 
 
@@ -493,7 +502,10 @@ def main(argv=None) -> int:
                                  "or resolve one, or take card clicks, through the declared store.")
     ap.add_argument("command", choices=("list", "count", "summary", "resolve", "clicks", "ack", "answered", "verify",
                                         "status"))
-    ap.add_argument("ask_id", nargs="?", default=None, help="resolve / ack / status: the question's ask id")
+    ap.add_argument("ask_id", nargs="?", default=None,
+                    help="resolve / ack / status: the question's ask id. status is read-only and claims nothing "
+                    "(only the `clicks` token holder acts and acks); exit 0 accepted, 1 not found, 2 not verified, "
+                    "3 no tap, 4 refused")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--answered", action="store_true", help="resolve: mark it Answered, not Resolved")
     ap.add_argument("--token", default=None, help="ack: the token `clicks` printed with the choice")

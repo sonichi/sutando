@@ -942,7 +942,7 @@ class CoreEntries(_Room):
 class StatusForAnyAgent(_Room):
     """`status <ask-id>`: any reader on the host reads the row and the card, archive included."""
 
-    def status(self, ident, *extra, stdout_only=False):
+    def status(self, ident, *extra):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = reader.main(["status", ident, "--workspace", str(self.ws), "--store-adapter", ADAPTER, *extra])
@@ -975,11 +975,84 @@ class StatusForAnyAgent(_Room):
             got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
         self.assertEqual(got["row_error"], "OSError: down")
 
+    def _owner_sets(self, cells):
+        self.store.client.set_cells(room_db.DB_SCHEMA, self.store.row_key(self.ask_id), cells)
+
+    def direct(self, ident):
+        """In this process, so a patch on room_db applies (the CLI loads its own adapter copy)."""
+        got = room_db.row_state(self.ws, ident, manager=self.m)
+        return reader.status_exit(got), "\n".join(reader.status_lines(got))
+
+    def test_a_tap_after_the_owner_resolved_is_never_0(self):
+        self._owner_sets({"status": "resolved"})
+        click(self.m, self.card, "approve")
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("the owner set Resolved", out)
+        [c] = self.run_clicks()
+        self.assertTrue(c["stale"])
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("its card was cancelled", out)
+
+    def test_an_outage_or_a_tap_no_clicks_pass_has_closed_is_not_verified(self):
+        click(self.m, self.card, "approve")
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no `clicks` pass has closed its row", out)
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            rc, out = self.direct(self.ask_id)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the row cannot be read (room database not used (room unreachable))", out)
+        [c] = self.run_clicks()
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            rc, out = self.direct(self.ask_id)
+        self.assertEqual(rc, 0, "a handed claim was accepted before the outage")
+        self.assertIn("this read claims nothing", out)
+        self.assertEqual(self.m.get(self.card).subject["claim"]["token"], c["token"], "status takes no claim")
+
+    def test_a_row_closed_by_this_claim_whose_handoff_was_never_saved_is_accepted(self):
+        click(self.m, self.card, "approve")
+        cards.stamp_claim(self.m, self.card, {"token": "t1", "state": cards.CLAIMING})
+        self.store.close(self.ask_id, "Answered", require_open=True, token="t1")
+        self.assertEqual(self.status(self.ask_id)[0], 0)
+        cards.stamp_claim(self.m, self.card, {"token": "t2", "state": cards.CLAIMING})
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, "another claim's close")
+        with mock.patch.object(room_db, "refused_click", return_value=(cards.DEFERRED, "x")):
+            self.assertEqual(self.direct(self.ask_id)[0], 2)
+
+    def test_a_row_naming_another_ask_is_refused(self):
+        key = self.store.row_key(self.ask_id)
+        self._owner_sets({"ask_id": "ask-1-1-other"})
+        for ident in (self.ask_id, key):
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 4, out)
+            self.assertIn("the row's ask id 'ask-1-1-other' is not the one queried", out)
+        digest = room_db.row_id(self.ask_id)
+        fake = mock.MagicMock(host="h", row_by_key=mock.Mock(return_value={"cells": {"ask_id": self.ask_id}}))
+        with mock.patch.object(room_db, "room_store", return_value=(fake, "r")):
+            got = room_db.row_state(self.ws, digest, manager=self.m)
+        self.assertEqual((got["ask_id"], got["verdict"], got["card"]["hitl_id"]), (self.ask_id, "open", self.card))
+
+    def test_one_unreadable_card_record_hides_no_other_question(self):
+        (self.m.store.root / "hitl_0000000000000000corrupt.json").write_text("{not json")
+        click(self.m, self.card, "approve")
+        [c] = self.run_clicks()
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("skipped 1 unreadable card record(s): hitl_0000000000000000corrupt", out)
+        other = room_db.ask_owner("Ship it?", urgency="durable", workspace=self.ws, host=RDBT.HOST,
+                                  store=self.store)["ask_id"]
+        rc, out = self.status(other)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("an unreadable record may be its card", out)
+
     def test_the_reader_reports_a_store_it_cannot_ask(self):
         with mock.patch.object(reader, "_adapter", return_value=(None, "none here")):
             got = reader.row_state(self.ws, "ask-1")
         self.assertEqual(got, {"error": "no store: none here"})
-        self.assertEqual((reader.status_exit(got), reader.status_lines(got)), (1, ["status: not read — no store: none here"]))
+        self.assertEqual((reader.status_exit(got), reader.status_lines(got)), (2, ["status: not read — no store: none here"]))
         with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
             self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter p reads no question state"})
         boom = mock.Mock(row_state=mock.Mock(side_effect=OSError("x")))
@@ -1011,7 +1084,7 @@ class StatusForAnyAgent(_Room):
             self.assertIn("Closed Answered, reads as Answered, click token present", out)
             self.assertIn(f"card {self.card} (archived): resolved, chose option-1 'Hold' at ", out)
             self.assertNotIn(c["token"], out, "the token is never printed")
-        rc, out = self.status(self.ask_id, "--json", stdout_only=True)
+        rc, out = self.status(self.ask_id, "--json")
         got = json.loads(out)
         self.assertEqual((rc, got["exit"], got["card"]["chosen_action"], got["card"]["label"], got["card"]["archived"]),
                          (0, 0, "option-1", "Hold", True))

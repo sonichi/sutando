@@ -58,9 +58,10 @@ import pending_questions_room_question as room_q
 from pending_questions_outbox import RoomAnswers, RoomAsks
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
-from pending_questions_store import (DB_SCHEMA, INCOMPLETE, TERMINAL, GuardFailed, Outbox, Question,
-                                     RoomDbStore, ScriptDbClient, StoreError, outbox_items, reconcile_pending,
-                                     safe_body, waiting_item, write_question)
+from pending_questions_store import (DB_SCHEMA, INCOMPLETE, OPEN_RAW, TERMINAL, GuardFailed, Outbox, Question,
+                                     RoomDbStore, ScriptDbClient, StoreError, click_token, effective_status,
+                                     host_suffix, outbox_items, reconcile_pending, row_id, safe_body,
+                                     waiting_item, write_question)
 from ag2space_links import database_link
 from local_record import iso
 from workspace_default import status_path
@@ -378,19 +379,26 @@ def _close_for_click(ws: Path, ask_id: str, token: str) -> tuple:
             store.close(ask_id, "Answered", require_open=True, token=token)
             return cards.CLOSED, f"room database: {ask_id} -> Answered in {store.where(ask_id)}"
     except GuardFailed as g:
-        if g.current.get("status") in TERMINAL:  # the owner's own answer wins, whatever any mark says
-            return cards.STALE, f"{REFUSED_PREFIX} — the owner set {g.current['status']} — {type(g).__name__}: {g}"
-        if not g.current:
-            return cards.DEFERRED, f"deferred: {ask_id} has no row in the room yet"
-        try:
-            ours = store.click_token_of(ask_id) == token
-        except Exception as e:  # noqa: BLE001
-            return cards.DEFERRED, f"deferred: the row's click mark cannot be read ({type(e).__name__}: {e})"
-        if ours:
-            return cards.CLOSED, f"room database: {ask_id} closed earlier by this claim"
-        return cards.STALE, f"{REFUSED_PREFIX} — {type(g).__name__}: {g}"
+        return refused_click(ask_id, g.current, lambda: store.click_token_of(ask_id), token,
+                             f"{type(g).__name__}: {g}")
     except Exception as e:  # noqa: BLE001
         return cards.DEFERRED, f"deferred: room database unreachable ({type(e).__name__}: {e})"
+
+
+def refused_click(ask_id: str, current: dict, row_token, token: Optional[str], why: str) -> tuple:
+    """(closed | stale | deferred, message) for a click claim whose row did not take an open close:
+    `current` is the row's cells by Status name, `row_token()` reads its click mark."""
+    if current.get("status") in TERMINAL:  # the owner's own answer wins, whatever any mark says
+        return cards.STALE, f"{REFUSED_PREFIX} — the owner set {current['status']} — {why}"
+    if not current:
+        return cards.DEFERRED, f"deferred: {ask_id} has no row in the room yet"
+    try:
+        ours = bool(token) and row_token() == token
+    except Exception as e:  # noqa: BLE001
+        return cards.DEFERRED, f"deferred: the row's click mark cannot be read ({type(e).__name__}: {e})"
+    if ours:
+        return cards.CLOSED, f"room database: {ask_id} closed earlier by this claim"
+    return cards.STALE, f"{REFUSED_PREFIX} — {why}"
 
 
 def clicks(workspace: Path, manager=None, now=None) -> list:
@@ -713,28 +721,50 @@ def is_ask_or_row_id(value: str) -> bool:
 
 def _card_state(manager, req) -> dict:
     """A card's state; `answered_at` is when its row was closed for the tap, else when it was tapped."""
-    from hitl.schema import STATUS_IN_PROGRESS, STATUS_RESOLVED  # noqa: PLC0415
     chosen = req.chosen_action
     label = next((a.label for a in req.actions if a.id == chosen), chosen) if chosen else None
-    at = ((req.subject or {}).get("claim") or {}).get("handed_at") or (req.updated_at if chosen else None)
+    claim = (req.subject or {}).get("claim") or {}
+    at = claim.get("handed_at") or (req.updated_at if chosen else None)
     return {"hitl_id": req.id, "status": req.status, "chosen_action": chosen, "label": label,
-            "answered": bool(chosen) and req.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED),
+            "handed": claim.get("state") == cards.HANDED,
             "answered_at": iso(at) if isinstance(at, (int, float)) else None,
             "archived": not (manager.store.root / f"{req.id}.json").exists()}
 
 
+def _tap_verdict(ask_id: str, card: Optional[dict], req, cells: Optional[dict], row_error) -> tuple:
+    """(verdict, why) for one card, judged as `clicks` judges it: accepted only once a `clicks`
+    pass handed the choice over, or when the row carries this claim's own close."""
+    from hitl.schema import STATUS_CANCELLED, STATUS_IN_PROGRESS, STATUS_RESOLVED  # noqa: PLC0415
+    if card is None or not card["chosen_action"]:
+        return "open", "no tap on its card"
+    if card["status"] == STATUS_CANCELLED:
+        return "refused", "its card was cancelled: the tap was ruled stale, or the question was resolved"
+    if card["handed"] and card["status"] in (STATUS_IN_PROGRESS, STATUS_RESOLVED):
+        return "accepted", "a `clicks` pass accepted the tap and handed it over"
+    if row_error:
+        return "not_verified", f"the row cannot be read ({row_error})"
+    if cells is not None and not cells.get("closed") and cells.get("status") in OPEN_RAW:
+        return "not_verified", "tapped; no `clicks` pass has closed its row for the tap yet"
+    names = {o["id"]: o["name"] for o in DB_SCHEMA["props"][1]["options"]}
+    current = {k: names.get(v, v) if k == "status" else v for k, v in (cells or {}).items() if v is not None}
+    token = (((req.subject or {}).get("claim")) or {}).get("token")
+    outcome, why = refused_click(ask_id, current, lambda: click_token(cells or {}), token, "read by status")
+    return {cards.CLOSED: "accepted", cards.STALE: "refused"}.get(outcome, "not_verified"), why
+
+
 def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
     """Read-only facts for one question, by `ask-…`, `q-ask-…` or `q-ask-…~<host hash>`: its row
-    (any host's, by the key given, else this host's) and its decision card from the shared HITL
-    store, archive included. Never carries the click token itself."""
-    from pending_questions_store import DB_SCHEMA as SCHEMA, click_token, effective_status, host_suffix  # noqa: PLC0415
+    (any host's, by the key given, else this host's), its decision card from the shared HITL store,
+    archive included, and `verdict`. Never carries the click token itself, and claims nothing."""
     ws, given = Path(workspace), (ask_id or "").strip()
     key = given if given.startswith(("q-", "qh-")) else None
     ask = given
     if key is not None:
         ask = key.split("~", 1)[0]
-        ask = ask[len(ROW_PREFIX):] if ask.startswith(ROW_PREFIX) else ask
-    out = {"query": given, "ask_id": ask, "row": None, "row_error": None, "card": None, "cards": 0}
+        ask = ask[len(ROW_PREFIX):] if ask.startswith(ROW_PREFIX) else None
+    out = {"query": given, "ask_id": ask, "row": None, "row_error": None, "card": None, "cards": 0,
+           "unreadable_cards": [], "verdict": None, "why": None}
+    cells = None
     store, where = room_store(ws, environ)
     if store is None:
         out["row_error"] = f"room database not used ({where})"
@@ -751,16 +781,32 @@ def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
         else:
             if r is not None:
                 cells = r.get("cells") or {}
-                names = {o["id"]: o["name"] for o in SCHEMA["props"][1]["options"]}
-                out["ask_id"] = cells.get("ask_id") or ask
-                out["row"] = {"key": key, "status": names.get(cells.get("status"), cells.get("status")),
+                names = {o["id"]: o["name"] for o in DB_SCHEMA["props"][1]["options"]}
+                out["row"] = {"key": key, "ask_id": cells.get("ask_id"),
+                              "status": names.get(cells.get("status"), cells.get("status")),
                               "closed": str(cells.get("closed") or "").partition("@")[0] or None,
                               "effective": effective_status(cells), "click_token": bool(click_token(cells))}
+    cell_ask = (out["row"] or {}).get("ask_id")
+    if ask is None:  # a digest key names its ask only by hash
+        ask = cell_ask if cell_ask and given.split("~", 1)[0] == row_id(cell_ask) else None
+        out["ask_id"] = ask
+    if cell_ask and cell_ask != ask:
+        out["verdict"], out["why"] = "refused", f"the row's ask id {cell_ask!r} is not the one queried"
+        return out
+    if ask is None:
+        out["verdict"] = "not_found"
+        return out
     manager = manager or cards.manager_for(ws)
-    found = cards.cards_of(manager, out["ask_id"])
+    found, out["unreadable_cards"] = cards.cards_of(manager, ask)
     out["cards"] = len(found)
-    if found:
-        out["card"] = _card_state(manager, next((c for c in reversed(found) if c.chosen_action), found[-1]))
+    req = next((c for c in reversed(found) if c.chosen_action), found[-1]) if found else None
+    out["card"] = _card_state(manager, req) if req is not None else None
+    if not found and out["unreadable_cards"]:
+        out["verdict"], out["why"] = "not_verified", "no readable card; an unreadable record may be its card"
+    elif not found and cells is None and not out["row_error"]:
+        out["verdict"] = "not_found"
+    else:
+        out["verdict"], out["why"] = _tap_verdict(ask, out["card"], req, cells, out["row_error"])
     return out
 
 
