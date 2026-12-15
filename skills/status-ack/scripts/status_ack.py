@@ -369,13 +369,14 @@ def _pid_alive(pid) -> bool:
 
 def _published(ws: Path, via) -> bool:
     """True when the claim's file is in results/, claimed by the gateway, archived after delivery
-    (`archive/<via>` or the bridge's `archive/<stem>-<ts>.txt`), or has an outbox receipt."""
+    (`archive/<via>` or the bridge's `archive/[<YYYY-MM>/]<stem>-<ts>.txt`), or has an outbox receipt."""
     if not isinstance(via, str) or not via:
         return False
     results, stem = ws / "results", Path(via).stem
     archive = results / "archive"
     return ((results / via).exists() or any(results.glob(f"{stem}.sending*"))
             or (archive / via).exists() or any(archive.glob(f"{stem}-[0-9]*.txt"))
+            or any(archive.glob(f"*/{stem}-[0-9]*.txt"))
             or _receipt(ws, via) is not None)
 
 

@@ -335,8 +335,8 @@ def _result_dirs(results: Path, ts: float) -> list:
     walked whole; a turn cannot predate its own boundary.
     """
     archive = results / "archive"
-    # The archive holds month partitions AND a flat top level; a freshly
-    # delivered result lands flat, so scanning only the partitions misses it.
+    # Month partitions, plus the flat top level an older gateway wrote and the
+    # gateway's start-up partition has not folded in yet.
     dirs = [results, archive]
     # Same calendar as the writer, by its own helper: computing months here in
     # UTC missed the local-month partition either side of a boundary.

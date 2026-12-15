@@ -280,7 +280,8 @@ class BridgeLabels(Dir):
         gw._sweep_orphan_result_labels(time.time())
         self.assertEqual([p.exists() for p in (orphan, live, sending, pinned, young)],
                          [False, True, True, True, True])
-        self.assertEqual(len(list((self.root / 'archive').glob('task-o-*.meta.json'))), 1)
+        self.assertEqual(list((self.root / 'archive').glob('task-o-*.meta.json')), [])
+        self.assertEqual(len(list((self.root / 'archive').glob('*/task-o-*.meta.json'))), 1)
 
     def test_the_sweep_survives_an_unreadable_directory_or_file(self):
         self.aged('task-o.meta.json')

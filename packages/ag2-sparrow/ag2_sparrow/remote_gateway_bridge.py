@@ -325,7 +325,7 @@ socket.getaddrinfo = _getaddrinfo_prefer_v4
 # the path (no repo-walking; the old triple-parent form predated the move into
 from ._dirs import task_dir as _task_dir, result_dir as _result_dir, state_dir as _state_dir
 from .chat_secret_filter import filter_chat_secrets, secret_handling_instruction
-from .task_archive import find_task_file
+from .task_archive import archive_month_dir, find_task_file, partition_flat_archive
 from .local_task_protocol import find_archived_task
 from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
                gateway_credentials, gateway_instance, local_task_protocol, routing_migrations,
@@ -408,6 +408,30 @@ _WITHHELD_DM_CACHE = _STATE / "withheld-review-dm.json"
 _WITHHELD_CONTROL_DIR = _STATE / "withheld-review-control-results"
 _GATEWAY_OWNER_DM_HINT = ""
 ARCHIVE_RESULTS_DIR = RESULTS_DIR / "archive"
+
+
+def _archive_dir() -> Path:
+    """This month's folder of the results archive: every archive write lands in one, never the root."""
+    return archive_month_dir(ARCHIVE_RESULTS_DIR)
+
+
+def _archive_dirs() -> "list[Path]":
+    """The archive root (flat records from before month folders) and each folder in it."""
+    return [ARCHIVE_RESULTS_DIR, *(ARCHIVE_RESULTS_DIR / sub
+                                   for sub in local_task_protocol.archive_subdirs(ARCHIVE_RESULTS_DIR))]
+
+
+def _start_archive_partition() -> None:
+    """Fold a flat results archive into month folders off the main loop; a root of tens of
+    thousands of files made every listing of it slow enough to stall the bridge."""
+    def run() -> None:
+        try:
+            partition_flat_archive(ARCHIVE_RESULTS_DIR, _log)
+        except Exception as e:  # noqa: BLE001 — what is left flat is folded at the next start
+            _log(f"archive partition failed ({diagnostics.describe(e)}) — continuing")
+    threading.Thread(target=run, name="archive-partition", daemon=True).start()
+
+
 # A title/outcome side file with no result this long after it was written is an orphan.
 RESULT_LABELS_ORPHAN_S = 600.0
 # tids THIS process redelivered. Not a file: the collaborator path has full
@@ -1837,7 +1861,7 @@ def _recent_tasks_value(value) -> str:
 def _archive_result_labels(stem: str) -> None:
     """Move `<stem>.meta.json` into the results archive; absent is done."""
     try:
-        result_labels.archive(RESULTS_DIR, stem, ARCHIVE_RESULTS_DIR)
+        result_labels.archive(RESULTS_DIR, stem, _archive_dir())
     except OSError as exc:
         _log(f"result {stem}: its title and outcome file could not be archived "
              f"({diagnostics.describe(exc)}); the next sweep retries")
@@ -9090,7 +9114,7 @@ def _archive_result(path: Path, tid: str, generation) -> bool:
                              f"result {tid}: sent, but its settle intent could not be saved; nothing "
                              "was moved, and the next pass tries again")
         return False
-    done = disposal.retire_generation(RESULTS_DIR, path, generation, _log, ARCHIVE_RESULTS_DIR,
+    done = disposal.retire_generation(RESULTS_DIR, path, generation, _log, _archive_dir(),
                                       _names(f"{tid}-{int(time.time())}"))
     if disposal.pinned(RESULTS_DIR, tid, generation):
         return False                            # its pin still holds the id: retried next pass
@@ -9119,7 +9143,7 @@ def _retire_superseded(tid: str, generation) -> None:
     retired; the task stays with the attempt that holds it now."""
     if generation is not None:
         disposal.retire_generation(RESULTS_DIR, RESULTS_DIR / f"{tid}.txt", generation, _log,
-                                   ARCHIVE_RESULTS_DIR, _names(f"{tid}-{int(time.time())}-superseded"))
+                                   _archive_dir(), _names(f"{tid}-{int(time.time())}-superseded"))
     _log(f"result {tid}: settled for an earlier attempt; the task stays with the attempt that holds it now")
 
 
@@ -9457,7 +9481,7 @@ def _reap_hidden_delivered() -> None:
         if not stamp.isdigit():
             continue
         try:
-            undelivered_quarantine.place_as(h, ARCHIVE_RESULTS_DIR,
+            undelivered_quarantine.place_as(h, _archive_dir(),
                                             (undelivered_quarantine.quarantine_name(stem, int(stamp) + i)
                                              for i in range(64)))
         except OSError as e:
@@ -9830,7 +9854,7 @@ def _post_proactive() -> None:
             # Skip marker ([no-send]/[REPLIED]/[deduped:]) — the protocol says
             # archive silently, deliver nothing. Nothing was delivered, so on
             _log(f"proactive {f.name} carries a skip marker — archiving, no send")
-            _retire_proactive(claim, f, ARCHIVE_RESULTS_DIR)
+            _retire_proactive(claim, f, _archive_dir())
             continue
         attaches = _proactive_attachments(claimed_text)
         body = routed_body.strip() or ("(file attached)" if attaches else "")
@@ -9932,9 +9956,10 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     item = read_item(core.backend.root, item_id) or {}
     status, room = item.get("status"), stored_room or envelope["room_id"]
     if status == "DELIVERED":
-        ARCHIVE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        dest_dir = _archive_dir()
+        dest_dir.mkdir(parents=True, exist_ok=True)
         try:
-            claim.rename(ARCHIVE_RESULTS_DIR / f"{f.stem}-{int(time.time())}.txt")
+            claim.rename(dest_dir / f"{f.stem}-{int(time.time())}.txt")
         except OSError as e:
             # Hidden, never live and never unlinked: no bridge globs it; a later pass archives it.
             _log(f"delivered proactive {f.name} could not be archived ({diagnostics.describe(e)}); kept hidden")
@@ -9969,7 +9994,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         reason = str(item.get("reason") or "")
         if reason.startswith(f"{WITHDRAWN}:"):
             # Nothing is owed: archived like a skip marker; the outbox item says it was not sent.
-            _retire_proactive(claim, f, ARCHIVE_RESULTS_DIR)
+            _retire_proactive(claim, f, _archive_dir())
             _log(f"proactive {f.name} withdrawn before its send: {reason[len(WITHDRAWN) + 1:]} — not sent")
             return
         try:
@@ -10668,7 +10693,7 @@ def _quarantine_unsent(result_file, tid: str, item_id: str, generation=None) -> 
     skip = next((a for a in actions if a.kind == "skip"), None)
     if skip is not None:
         done = disposal.retire_generation(RESULTS_DIR, result_file, generation, _log,
-                                          ARCHIVE_RESULTS_DIR, _names(f"{tid}-{int(time.time())}-suppressed"))
+                                          _archive_dir(), _names(f"{tid}-{int(time.time())}-suppressed"))
         what = (f"withheld by the result guard ({withheld})" if withheld
                 else f"suppressed ([{skip.value}])")
         if done.retired:
@@ -11152,7 +11177,8 @@ def _owner_mention_dm_queued(tid: str) -> bool:
     return ((RESULTS_DIR / f"{name}.txt").exists() or (RESULTS_DIR / f"{name}.sending").exists()
             or any(_delivery_destination.claim_base(p.name) == name
                    for p in RESULTS_DIR.glob(f"{stem}.sending.*"))
-            or any(ARCHIVE_RESULTS_DIR.glob(f"{stem}-*.txt"))
+            or any(n.endswith(".txt") for d in _archive_dirs()
+                   for n in local_task_protocol.archive_names_with_prefix(d, f"{name}-"))
             or any(UNDELIVERABLE_RESULTS_DIR.glob(f"{stem}-*.txt")))
 
 
@@ -11714,7 +11740,9 @@ def _retire_orphan(rfile, directory, base: str, generation) -> bool:
         _log(f"orphan sweep: {stem} could not be moved ({diagnostics.describe(e)}); left in place")
         return False
     if done.outcome is disposal.Retirement.FALLBACK:
-        _log(f"orphan sweep: {stem} was not moved to {Path(directory).name}/: {done.cause}")
+        where = Path(directory).relative_to(RESULTS_DIR) if Path(directory).is_relative_to(RESULTS_DIR) \
+            else Path(directory).name
+        _log(f"orphan sweep: {stem} was not moved to {where}/: {done.cause}")
     elif done.outcome is disposal.Retirement.FAILED:
         _log(f"orphan sweep: {stem} could not be moved ({done.cause}); left in place")
     return done.retired
@@ -11792,7 +11820,7 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
                 continue
             if headers.get("source") == task_attempts.CONTROL_SOURCE:
                 try:
-                    _retire_orphan(rfile, ARCHIVE_RESULTS_DIR, tid, identity_of(rfile)[1])
+                    _retire_orphan(rfile, _archive_dir(), tid, identity_of(rfile)[1])
                 except OSError:
                     pass
                 continue
@@ -11828,7 +11856,7 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
             _root = getattr(_delivery_core().backend, "root", None)
             if _root is not None and delivered_body_differs(_root, _item, raw):
                 _quarantine_unsent(rfile, tid, _item, generation)
-            elif _retire_orphan(rfile, ARCHIVE_RESULTS_DIR, f"{tid}-{int(now)}-late-duplicate",
+            elif _retire_orphan(rfile, _archive_dir(), f"{tid}-{int(now)}-late-duplicate",
                                 generation):
                 _log(f"orphan sweep: {tid} is a post-delivery duplicate — moved aside")
             if _settle_delivered(tid, _item, rfile, inflight):
@@ -12764,6 +12792,7 @@ def main() -> int | None:
         return _serve_once(ONCE_BUDGET_S) or None
     # Heartbeat first: the settle can wait on the connections record lock past the stale window.
     _start_lock_heartbeat()
+    _start_archive_partition()
     card_input.sweep(_STATE)        # a card value a crash or a stop left behind goes at start, too
     _stand_down_if_asked()
     _settle_proactive_room()
