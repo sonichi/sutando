@@ -18,7 +18,9 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import unittest
@@ -86,7 +88,7 @@ class OnePlace(unittest.TestCase):
     def test_the_store_and_the_card_delegate(self):
         self.assertIs(signins.label_of, labels.one)
         scripts = ROOT / "skills" / "account-switch" / "scripts"
-        for name in ("account_card.py", "claude_signins.py", "limit_switch.py", "claude_add.py"):
+        for name in ("account_card.py", "claude_signins.py", "codex_signins.py", "limit_switch.py", "claude_add.py"):
             text = (scripts / name).read_text(encoding="utf-8")
             self.assertIsNone(re.search(r"""f["'][^"'\n]* #\{""", text), f"{name} numbers names itself")
             self.assertNotIn("'s Organization", text, f"{name} decides when an organisation is named")
@@ -245,6 +247,72 @@ class CodexSameEmail(suite.Base):
         self.post()
         self.assertEqual([i["label"] for i in suite.account_menu(self.fake.cards()[-1])],
                          ["alice@example.com (current)", "bob@work.io", "Add account…", "Add API key…"])
+
+
+def cli(module, argv):
+    """(exit code, the one JSON object) of a store's command line, as the desktop app calls it."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = module.main(argv)
+    return rc, json.loads(out.getvalue())
+
+
+class ListForTheDesktop(TwoOrganisations):
+    """`claude_signins.py list`: what the desktop app's account menu reads."""
+
+    def test_two_organisations_under_one_email_are_two_entries_with_their_own_names_and_ids(self):
+        rc, out = cli(signins, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "list"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, {"ok": True, "current": self.ka, "saved": [
+            {"key": self.ka, "label": self.team_name, "current": True, "dead": False},
+            {"key": self.kown, "label": self.own_name, "current": False, "dead": False},
+            {"key": self.kb, "label": "bob@work.io", "current": False, "dead": False}]})
+        self.assertEqual(len({s["label"] for s in out["saved"]}), len({s["key"] for s in out["saved"]}))
+
+
+class ListNumbered(Numbered):
+    def test_sign_ins_no_name_tells_apart_are_numbered_in_the_list_too(self):
+        self.post()
+        rc, out = cli(signins, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "list"])
+        self.assertEqual({s["key"]: s["label"] for s in out["saved"]}, self.name)
+
+
+class CodexStore(suite.Base):
+    """The Codex store keeps an email per sign-in: two workspaces of one email are numbered wherever it names them."""
+
+    def setUp(self):
+        super().setUp()
+        self.xs = acc.codex_signins
+        self.second = suite.auth("alice@example.com", "team", "acct-other", suite.SECRET_C)
+        for text in (suite.A, self.second, suite.B):
+            self.xs.save_current(self.ws, text)
+        self.k1, self.k2 = sorted(self.xs.identity(t)[0] for t in (suite.A, self.second))
+        self.kb = self.xs.identity(suite.B)[0]
+
+    def test_the_list_the_desktop_reads_has_no_two_names_alike(self):
+        self.signed_in(suite.B)
+        rc, out = cli(self.xs, ["--workspace", str(self.ws), "list", "--auth-file", str(self.home / "auth.json")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, {"ok": True, "saved": [
+            {"key": self.k1, "label": "alice@example.com #1", "current": False},
+            {"key": self.k2, "label": "alice@example.com #2", "current": False},
+            {"key": self.kb, "label": "bob@work.io", "current": True}]})
+
+    def test_use_and_forget_say_the_numbered_name_and_act_on_that_id(self):
+        self.signed_in(suite.B)
+        ok, words = self.xs.use_saved(self.ws, self.k2, self.home, homes=[])
+        self.assertEqual((ok, words), (True, "Switched to alice@example.com #2."))
+        self.assertEqual(self.xs.identity(self.live())[0], self.k2)
+        ok, words = self.xs.forget(self.ws, self.k1, current_key=self.k2)
+        self.assertEqual((ok, words), (True, "Forgot alice@example.com #1. It is no longer saved on this computer."))
+        self.assertEqual([s["label"] for s in self.xs.saved(self.ws)], ["alice@example.com", "bob@work.io"])
+        self.assertEqual(self.xs._index(self.ws)[self.k2]["label"], "alice@example.com", "a number is never kept")
+
+    def test_one_saved_per_email_is_listed_as_before(self):
+        self.xs.forget(self.ws, self.k2)
+        self.assertEqual(self.xs.saved(self.ws, self.kb),
+                         [{"key": self.k1, "label": "alice@example.com", "current": False},
+                          {"key": self.kb, "label": "bob@work.io", "current": True}])
 
 
 if __name__ == "__main__":

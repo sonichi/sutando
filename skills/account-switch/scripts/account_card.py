@@ -1942,7 +1942,7 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         want = _saved_auth(store, key) if store else None
         if want is None:
             return "error", "Couldn't switch: that account is no longer saved here. Nothing changed."
-        label = masked_label(identity(want)[1])
+        label = shown_names(saved(store)).get(key) or masked_label(identity(want)[1])
         if held(home, key):
             return "error", (f"Couldn't switch to {label}: another Codex on this computer is signed in with that "
                              "account, and two copies of one sign-in end each other when either refreshes. Sign in "
@@ -1958,7 +1958,8 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         return "error", (f"Couldn't switch to {label}: the core's current sign-in is not one I can save to "
                          "switch back to (an API key I don't keep, or an unreadable file), so I left it in place. "
                          "To keep that key, add it with Add API key… first. Nothing changed.")
-    was = (api_keys.label_of(was_key) if was_key else masked_label(identity(before)[1])) if before else "no account"
+    was = (api_keys.label_of(was_key) if was_key else shown_names(saved(store)).get(identity(before)[0])
+           or masked_label(identity(before)[1])) if before else "no account"
     try:
         save_current(store, before)
         if before is not None and identity(before) and _saved_auth(store, identity(before)[0]) != before:

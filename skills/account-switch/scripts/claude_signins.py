@@ -1007,7 +1007,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             except (KeychainError, OSError) as e:
                 left.append({"key": dkey, "why": f"it could not be saved here ({type(e).__name__})", "retry": True})
                 continue
-            imported.append(label_of(acct))
+            imported.append(key)
             moved.append((dkey, key, fp))
         try:
             from local_record import write_whole
@@ -1015,6 +1015,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
         except OSError:
             pass  # asked about again next time
         retired = _retire_desktop(ws, store, listed, moved, left) if retire else 0
+        imported = [label_for(ws, k, accounts[k]["account"]) for k in imported]
     return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired}
 
 

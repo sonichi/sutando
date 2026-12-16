@@ -43,6 +43,7 @@ _REPO = _HERE.parents[2]
 sys.path[:0] = [p for p in (str(_REPO / "src"), str(_HERE)) if p not in sys.path]
 
 import claude_signins as kc  # noqa: E402 - the Keychain through `security`, as the Claude store uses it
+import signin_labels  # noqa: E402
 
 API = 1
 SAVED_SERVICE = "Sutando saved Codex sign-in"
@@ -223,9 +224,15 @@ def save_current(ws: Path, auth_text: Optional[str]) -> bool:
     return True
 
 
+def names(accounts: dict) -> dict:
+    """{key: name} of the saved sign-ins as a person reads them: the label kept, told apart when two are alike."""
+    return signin_labels.unique({k: v["label"] for k, v in accounts.items()})
+
+
 def saved(ws: Path, current_key: str = "") -> list:
-    """[{key, label, current}] of the saved sign-ins, by label; no Keychain read."""
-    return sorted(({"key": k, "label": v["label"], "current": k == current_key} for k, v in _index(ws).items()),
+    """[{key, label, current}] of the saved sign-ins, by label (no two alike); no Keychain read."""
+    shown = names(_index(ws))
+    return sorted(({"key": k, "label": v, "current": k == current_key} for k, v in shown.items()),
                   key=lambda s: s["label"])
 
 
@@ -252,15 +259,16 @@ def forget(ws: Path, key: str, current_key: str = "") -> tuple:
         entry = accounts.get(key)
         if entry is None:
             return False, "That account is no longer saved here."
+        name = names(accounts)[key]
         if key == current_key:
-            return False, f"{entry['label']} is the account in use, so I kept it."
+            return False, f"{name} is the account in use, so I kept it."
         accounts.pop(key)
         try:
             _write_index(ws, accounts)
         except OSError as e:
             return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
         _drop_parts(key, entry["gen"], entry["parts"])
-    return True, f"Forgot {entry['label']}. It is no longer saved on this computer."
+    return True, f"Forgot {name}. It is no longer saved on this computer."
 
 
 def use_saved(ws: Path, key: str, home: Path, homes=None) -> tuple:
@@ -272,7 +280,7 @@ def use_saved(ws: Path, key: str, home: Path, homes=None) -> tuple:
     want = auth_of(ws, key)
     if want is None:
         return False, "That account is no longer saved here. Nothing changed."
-    label = identity(want)[1]
+    label = names(_index(ws)).get(key) or identity(want)[1]
     path = Path(home) / "auth.json"
     try:
         before = path.read_text(encoding="utf-8")
@@ -396,7 +404,7 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
             try:
                 if entry is None:
                     _put(ws, accounts, key, label, auth, alias)
-                    imported.append(label)
+                    imported.append(key)
                 else:
                     duplicates += 1
                     if alias and file_key not in (entry.get("aliases") or []):
@@ -414,6 +422,8 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
             os.replace(path, dest / path.name)
         except OSError:
             pass  # still read next time, as a duplicate
+    shown = names(_index(ws))
+    imported = [shown[k] for k in imported if k in shown]
     return {"imported": imported, "duplicates": duplicates, "left": left, "retired": len(done)}
 
 
