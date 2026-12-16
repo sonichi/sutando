@@ -114,7 +114,8 @@ def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None, workspa
     if host:
         server = connections.server_of_mxid(mxid)
         every = [r for r in connections.read_rows(workspace) if isinstance(r, dict)]
-        workers = {r.get("token_ref") for r in every if r.get("worker") and r.get("agent_mxid") != mxid}
+        workers = {k for r in every if r.get("worker") and r.get("agent_mxid") != mxid
+                   for k in (r.get("token_ref"), *(r.get("launch_keys") or ()))}
         rows = [r for r in every if not r.get("disabled") and str(r.get("server") or "").lower() == server
                 and r.get("token_ref") not in workers]
 

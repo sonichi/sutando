@@ -438,6 +438,18 @@ class AuthenticatedNameTest(Fixture):
             self.assertEqual(adn.whoami_name(MXID, stalls), "")
             self.assertLess(time.monotonic() - start, 2.0)
 
+    def test_another_workers_launch_key_aliases_are_never_tried(self):
+        srv = self.serve(secret="the-primary-token-is-another-agents")
+        aliases = [f"AG2_REMOTE_TOKEN_WORKER_ALIAS{i}" for i in range(adn.MAX_TOKENS)]
+        worker = {"agent_mxid": "@a-worker.agent:example.invalid", "worker": "w1", "server": "example.invalid",
+                  "token_ref": "AG2_REMOTE_TOKEN_WORKER", "launch_keys": aliases}
+        env_file = self.tmp / "claude" / "channels" / "ag2space" / ".env"
+        env_file.write_text(env_file.read_text() + "".join(f"{k}='{srv.base}|worker-secret'\n" for k in aliases)
+                            + f"AG2_REMOTE_TOKEN_S_DSPACE='{srv.base}|{RELAY_SECRET}'\n")
+        with self.rows(worker):
+            self.assertNotIn(f"{srv.base}|worker-secret", list(adn.relay_tokens(MXID)))
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+
     def test_a_credential_answering_for_another_agent_names_no_one(self):
         srv = self.serve(actor_id="@someone-else.agent:example.invalid")
         with self.rows():
