@@ -754,22 +754,30 @@ def redeem_into_seat(base: str, code_arg, trust_relay_host: str, preflight,
 
 def _device_into_seat(base: str, trust_relay_host: str, local: cm.Shape, agent_id: str,
                       problem: str) -> "tuple[dict | None, str]":
-    """redeem_into_seat's --device path: every refusal that needs no approval comes before the link is made."""
-    problem = problem or cm.endpoint_problem(base, "--base")
+    """redeem_into_seat's --device path: every refusal that needs no approval, the seat's own writability
+    included, comes before the link is made; the approval is kept in the seat until the token is written."""
+    root = ""
+    if not problem:
+        root, problem = cm.canonical_root(str(_dirs.agents_dir() / agent_identity.root_segment(agent_id)), "")
+    seat = bridge_home(root) if root else None
+    problem = problem or cm.endpoint_problem(base, "--base") or cm.seat_problem(seat) or cm.seat_writable_problem(seat)
     if problem:
         return None, f"{problem}; no approval was started"
-    redeemed, problem = cm.device_connect(base, agent_id)
+    redeemed, problem = cm.device_connect(base, agent_id, seat=seat)
     if problem:
         return None, problem
     if redeemed["agent_id"] != agent_id:
+        cm.write_pending(seat, None)
         return None, (f"s.space answered a token for {redeemed['agent_id']}, not {agent_id}; nothing was written: run "
                       "connect --device again")
     problem = cm.relay_problem(base, redeemed["relay_url"], trust_relay_host or "")
-    root, problem = ("", problem) if problem else cm.canonical_root(
-        str(_dirs.agents_dir() / agent_identity.root_segment(agent_id)), "")
     if problem:
+        cm.write_pending(seat, None)
         return None, f"the token was approved but the seat was not written: {problem}; run connect --device again"
-    return _seat_held(local, root, redeemed, DEVICE_WORDS)
+    out, problem = _seat_held(local, root, redeemed, DEVICE_WORDS)
+    if out is not None:
+        cm.write_pending(seat, None)
+    return out, problem
 
 
 def device_agent(local: cm.Shape, given) -> "tuple[str, str]":
@@ -791,12 +799,12 @@ CODE_WORDS = {"busy": "the code is spent and nothing was written: make a new cod
                       "code in s.space once the root is free",
               "failed": "the code is spent but the seat was not written: {problem}; make a new code",
               "written": "connected: {agent}; credentials in {where} (mode 600)"}
-DEVICE_WORDS = {"busy": "the new token was approved but nothing was written: run connect --device again once it "
-                        "is done",
+DEVICE_WORDS = {"busy": "the new token was approved but nothing was written: run connect --device again within 5 "
+                        "minutes, once it is done, to collect the same token",
                 "held": "the new token was approved but nothing was written ({home} is unchanged): run connect "
-                        "--device again once the root is free",
+                        "--device again within 5 minutes, once the root is free, to collect the same token",
                 "failed": "the new token was approved but the seat was not written: {problem}; run connect --device "
-                          "again",
+                          "again within 5 minutes to collect the same token",
                 "written": "connected: {agent}; new token in {where} (mode 600)"}
 TOKEN_WORDS = {"busy": "nothing was written: run the same command once it is done",
                "held": "nothing was written ({home} is unchanged)",

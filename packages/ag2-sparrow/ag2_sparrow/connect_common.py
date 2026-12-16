@@ -2775,17 +2775,156 @@ def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None
             return None, f"s.space refused the approval (HTTP {status}{', ' + reason if reason else ''}); nothing was written"
 
 
-def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, clock=None) -> "tuple[dict | None, str]":
-    """device_start, the approval link shown through `say` (stdout), then device_collect. Only the link and
-    one instruction are ever shown; the device code and the bearer stay in this process."""
-    pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
-    if problem:
-        return None, problem
-    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
-    (say or print)(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
-                   f"  {pending['verify_url']}\n"
-                   "waiting for the approval; the old token stops working once you approve")
-    return device_collect(base, pending, opener=opener, sleep=sleep, clock=clock)
+def _say(text: str) -> None:
+    """stdout, flushed: a runner reading a pipe must see the link while connect still waits."""
+    print(text, flush=True)
+
+
+# The approval in progress, kept in the seat so a run that stops after the approval can collect it again.
+DEVICE_PENDING = ".device-pending"
+# Server holds: an approved rotation for this long after approval, a collected one redelivered for this long.
+DEVICE_HOLD_S, DEVICE_REDELIVER_S = 900, 300
+
+
+def pending_resumable(rec: dict, now: float) -> bool:
+    """Whether the server still answers this approval: a collected one inside its redelivery window, an
+    uncollected one until the approved row's hold after the link's own expiry."""
+    if rec.get("collected_at"):
+        return now < rec["collected_at"] + DEVICE_REDELIVER_S
+    return now < rec["expires_at"] + DEVICE_HOLD_S
+
+
+def _pending_record(raw: "bytes | None", base: str, agent_id: str) -> "dict | None":
+    try:
+        rec = json.loads((raw or b"").decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(rec, dict) or rec.get("base") != base or rec.get("agent_id") != agent_id:
+        return None
+    code = rec.get("device_code")
+    if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and isinstance(rec.get("verify_url"), str)
+            and all(isinstance(rec.get(k), (int, float)) and not isinstance(rec.get(k), bool)
+                    for k in ("expires_at", "interval"))):
+        return None
+    diagnostics.register_secret(code)
+    return rec
+
+
+def _seat_chan_fd(seat, create: bool) -> "tuple[list[int], str]":
+    """The seat's directories opened (created 0700 when `create`), else ([], why); no link followed."""
+    if create:
+        os.makedirs(os.path.dirname(os.fspath(seat)), 0o700, exist_ok=True)
+        return _open_seat_dirs(seat), ""
+    fds = []
+    parent = os.open(os.path.dirname(_seat_dirs(seat)[0]), _DIR_OPEN)
+    try:
+        for path in _seat_dirs(seat):
+            fds.append(os.open(os.path.basename(path), _DIR_OPEN, dir_fd=fds[-1] if fds else parent))
+    except OSError:
+        for fd in fds:
+            os.close(fd)
+        raise
+    finally:
+        os.close(parent)
+    return fds, ""
+
+
+def read_pending(seat, base: str, agent_id: str) -> "tuple[dict | None, bool]":
+    """(the approval kept in `seat` for this base and agent, whether a file was there at all)."""
+    try:
+        fds, _ = _seat_chan_fd(seat, create=False)
+    except OSError:
+        return None, False
+    try:
+        with seat_lock(fds[0]):
+            raw = _read_at(fds[-1], DEVICE_PENDING)
+    except OSError:
+        return None, True
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return (_pending_record(raw, base, agent_id), raw is not None)
+
+
+def write_pending(seat, rec: "dict | None") -> str:
+    """`rec` as the seat's pending approval (0600, temp + fsync + rename), None removes it; '' or why."""
+    try:
+        fds, _ = _seat_chan_fd(seat, create=rec is not None)
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        return f"the seat {seat} could not be opened ({e.strerror or e})"
+    try:
+        with seat_lock(fds[0]):
+            _put_at(fds[-1], DEVICE_PENDING, None if rec is None else json.dumps(rec).encode("utf-8"))
+            os.fsync(fds[-1])
+        return ""
+    except OSError as e:
+        return f"the seat {seat} could not be written ({e.strerror or e})"
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def seat_writable_problem(seat) -> str:
+    """'' when the seat's channel dir exists writable or its nearest existing ancestor lets it be made."""
+    path = _seat_dirs(seat)[-1]
+    while not os.path.lexists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not os.path.isdir(path) or os.path.islink(path) or not os.access(path, os.W_OK | os.X_OK):
+        return f"{path} is not a directory this user can write, so the agent's seat could not be written"
+    for name in (".env", _sources.SEAT_TOKEN_NAME):
+        f = os.path.join(_seat_dirs(seat)[-1], name)
+        if os.path.lexists(f) and (os.path.islink(f) or not os.path.isfile(f)):
+            return f"{f} is not a regular file, so the agent's seat could not be written"
+    return ""
+
+
+def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, clock=None,
+                   seat=None) -> "tuple[dict | None, str]":
+    """device_start, the approval link shown through `say` (stdout, flushed), then device_collect. Only the
+    link and one instruction are ever shown; the device code and the bearer stay in this process and, with
+    `seat`, in its 0600 pending file, written before the first poll and resumed by a later run while the
+    server still answers it. The caller removes it once the seat is written (write_pending(seat, None))."""
+    say, clock = say or _say, clock or time.time
+    rec, found = read_pending(seat, base, agent_id) if seat is not None else (None, False)
+    if rec is not None and pending_resumable(rec, clock()):
+        pending = {k: rec[k] for k in ("device_code", "verify_url", "expires_at", "interval")}
+        if rec.get("collected_at"):
+            say(f"collecting the token already approved for {agent_id}")
+        else:
+            until = time.strftime("%H:%M", time.localtime(rec["expires_at"]))
+            say(f"resuming the approval for {agent_id} started earlier (the link works until {until}):\n"
+                f"  {rec['verify_url']}\nwaiting for the approval")
+    else:
+        if found:
+            write_pending(seat, None)
+            say("an earlier approval for this agent can no longer be collected; if it was approved, the old "
+                "token was retired with it. Starting a new approval")
+        pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
+        if problem:
+            return None, problem
+        rec = dict(pending, base=base, agent_id=agent_id)
+        problem = write_pending(seat, rec) if seat is not None else ""
+        if problem:
+            return None, f"{problem}; no approval link was shown, so the old token still works"
+        until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+        say(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
+            f"  {pending['verify_url']}\n"
+            "waiting for the approval; the old token stops working once you approve")
+    got, problem = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock)
+    if seat is not None:
+        if got is not None:
+            write_pending(seat, dict(rec, collected_at=clock()))
+        else:
+            write_pending(seat, None)
+    if problem and rec.get("collected_at"):
+        problem = ("the token approved earlier can no longer be collected and the old token was retired with it; "
+                   "run connect --device again for a new approval")
+    return got, problem
 
 
 def instance_of(env_text: str) -> str:

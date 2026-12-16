@@ -9,9 +9,13 @@ import functools
 import http.server
 import io
 import json
+import os
+import select
 import stat
+import subprocess
 import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -24,7 +28,7 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from claude_code_fixtures import _Resp, AGENT, AgentRootBase, BASE, cli, cm, LA, RELAY, sm  # noqa: E402
+from claude_code_fixtures import _Resp, AGENT, AgentRootBase, BASE, cli, cm, LA, PKG, RELAY, sm  # noqa: E402
 
 DEVICE_CODE = "rot.device-secret-QQQQ7777"
 NEW_BEARER = "rotated-bearer-RRRR8888"
@@ -62,10 +66,24 @@ class Provision:
 PENDING = (202, {"status": "pending"})
 
 
+class Gated(Provision):
+    """Answers every poll pending until `approved` is set."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.approved = threading.Event()
+
+    def answer(self, path, body):
+        if path.endswith("/connect/poll") and not self.approved.is_set():
+            self.calls.append((path, body))
+            return PENDING
+        return super().answer(path, body)
+
+
 class LocalServer:
     """A real HTTP provision server on 127.0.0.1 serving a Provision."""
 
-    def __init__(self, *polls, start=None):
+    def __init__(self, *polls, start=None, kind=None):
         provision = None
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -84,7 +102,7 @@ class LocalServer:
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.httpd.server_port}/api"
-        provision = self.provision = Provision(self.base, f"http://127.0.0.1:{self.httpd.server_port}/relay",
+        provision = self.provision = (kind or Provision)(self.base, f"http://127.0.0.1:{self.httpd.server_port}/relay",
                                                *polls, start=start)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
@@ -171,6 +189,37 @@ class DeviceFlow(unittest.TestCase):
                 self.assert_no_secret(out, err, why)
 
 
+class FlushedLink(unittest.TestCase):
+    """The link reaches a piped stdout while connect is still waiting (a coding agent's runner reads a pipe)."""
+
+    def test_the_link_is_readable_from_a_pipe_before_the_approval(self):
+        server = LocalServer(kind=Gated)
+        self.addCleanup(server.close)
+        child_code = ("import sys, time; sys.path.insert(0, %r)\n"
+                      "from ag2_sparrow import connect_common as cm\n"
+                      "got, why = cm.device_connect(%r, %r, sleep=lambda s: time.sleep(0.05))\n"
+                      "sys.exit(0 if got else 1)") % (str(PKG), server.base, AGENT)
+        child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=dict(os.environ, PYTHONUNBUFFERED=""))
+        self.addCleanup(lambda: (child.kill(), child.wait()) if child.poll() is None else None)
+        seen, deadline = b"", time.monotonic() + 20
+        while VERIFY.encode() not in seen and time.monotonic() < deadline:
+            ready, _, _ = select.select([child.stdout], [], [], 0.5)
+            if ready:
+                seen += os.read(child.stdout.fileno(), 4096)
+        self.assertIn(VERIFY.encode(), seen, "the link must arrive before the approval")
+        while not any(c[0].endswith("/connect/poll") for c in server.provision.calls) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(any(c[0].endswith("/connect/poll") for c in server.provision.calls))
+        self.assertIsNone(child.poll(), "connect is still polling")
+        server.provision.approved.set()
+        rest, err = child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0, err)
+        for text in (seen + rest, err):
+            self.assertNotIn(NEW_BEARER.encode(), text)
+            self.assertNotIn(DEVICE_CODE.encode(), text)
+
+
 class ConnectDevice(AgentRootBase):
     """`ag2-sparrow-claude-local connect --device`: the approved token lands in the agent's seat, mode 600."""
 
@@ -224,6 +273,71 @@ class ConnectDevice(AgentRootBase):
         rc, _out, err = self.connect(provision, agent=False)
         self.assertEqual(rc, cli.EXIT_UNUSABLE)
         self.assertIn("connect --device needs --agent", err)
+        self.assertEqual(provision.calls, [])
+
+    def pending(self):
+        return self.seat() / cm.DEVICE_PENDING
+
+    def assert_pending_private(self, *texts):
+        self.assertEqual(stat.S_IMODE(self.pending().stat().st_mode), 0o600)
+        self.assertIn(DEVICE_CODE, self.pending().read_text())
+        for text in texts:
+            self.assertNotIn(DEVICE_CODE, text)
+            self.assertNotIn(NEW_BEARER, text)
+
+    def assert_resumed_and_installed(self, rerun):
+        rc, out, err = self.connect(rerun)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("/api/connect/rotate-start", [urllib.request.urlparse(c[0]).path for c in rerun.calls])
+        self.assertEqual({c[0] for c in rerun.calls}, {"/api/connect/poll"}, "the same approval, collected again")
+        self.assertEqual((self.seat() / "token").read_text(), f"{RELAY}|{NEW_BEARER}\n")
+        self.assertFalse(self.pending().exists(), "removed once the seat is written")
+        for text in (out, err):
+            self.assertNotIn(DEVICE_CODE, text)
+            self.assertNotIn(NEW_BEARER, text)
+
+    def test_a_seat_write_that_fails_after_approval_is_collected_again_by_a_rerun(self):
+        with mock.patch.object(cm, "write_seat_held", return_value=("", "disk full")):
+            rc, out, err = self.connect(Provision(BASE, RELAY, PENDING))
+        self.assertEqual(rc, cli.EXIT_UNUSABLE)
+        self.assertIn("within 5 minutes", err)
+        self.assertFalse((self.seat() / "token").exists())
+        self.assert_pending_private(out, err)
+        self.assertIn("collected_at", self.pending().read_text())
+        self.assert_resumed_and_installed(Provision(BASE, RELAY, start=(500, {})))
+
+    def test_a_run_killed_after_approval_is_collected_by_a_rerun(self):
+        class Killed(Provision):
+            def answer(self, path, body):
+                if path.endswith("/connect/poll"):
+                    raise KeyboardInterrupt
+                return super().answer(path, body)
+        with self.assertRaises(KeyboardInterrupt):
+            self.connect(Killed(BASE, RELAY))
+        self.assert_pending_private()
+        self.assertNotIn("collected_at", self.pending().read_text())
+        self.assert_resumed_and_installed(Provision(BASE, RELAY, start=(500, {})))
+
+    def test_a_pending_approval_past_the_servers_window_says_so_and_starts_a_new_one(self):
+        rec = {"device_code": "rot.stale-TTTT0000", "verify_url": "https://backend.example" + VERIFY,
+               "expires_at": time.time() - 3 * 3600, "interval": 3, "base": BASE, "agent_id": AGENT}
+        self.assertEqual(cm.write_pending(self.seat().parent.parent, rec), "")
+        provision = Provision(BASE, RELAY)
+        rc, out, err = self.connect(provision)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("can no longer be collected; if it was approved, the old token was retired", out)
+        paths = [c[0] for c in provision.calls]
+        self.assertEqual(paths[0], "/api/connect/rotate-start", "a new approval")
+        self.assertNotIn({"device_code": "rot.stale-TTTT0000"}, [c[1] for c in provision.calls])
+        self.assertNotIn("rot.stale-TTTT0000", out + err)
+        self.assertFalse(self.pending().exists())
+
+    def test_a_seat_that_cannot_be_written_refuses_before_any_request(self):
+        (self.seat() / ".env").mkdir(parents=True)
+        provision = Provision(BASE, RELAY)
+        rc, _out, err = self.connect(provision)
+        self.assertEqual(rc, cli.EXIT_UNUSABLE)
+        self.assertIn("no approval was started", err)
         self.assertEqual(provision.calls, [])
 
     def test_code_and_device_are_exclusive(self):
