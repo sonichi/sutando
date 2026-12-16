@@ -316,9 +316,24 @@ class AuthenticatedNameTest(Fixture):
 
     def test_the_connection_row_recorded_for_this_agent_supplies_its_credential(self):
         srv = self.serve(secret="the-channel-file-holds-another-token")
+        # A ref no other tier reads, so only the row can supply it.
         row = {"agent_mxid": MXID, "instance": "s_dspace", "server": "example.invalid", "gateway_url": srv.base,
-               "token_ref": "AG2_REMOTE_TOKEN_S_DSPACE"}
-        with self.rows(row), mock.patch.dict(os.environ, {"AG2_REMOTE_TOKEN_S_DSPACE": f"{srv.base}|{RELAY_SECRET}"}):
+               "token_ref": "ROW_ONLY_TOKEN_FIXTURE"}
+        with self.rows(row), mock.patch.dict(os.environ, {"ROW_ONLY_TOKEN_FIXTURE": f"{srv.base}|{RELAY_SECRET}"}):
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+
+    def test_a_file_backed_relay_credential_is_read_as_the_bridge_reads_it(self):
+        srv = self.serve(secret="the-channel-file-holds-another-token")
+        token_file = self.tmp / "token"
+        token_file.write_text(f"{srv.base}|{RELAY_SECRET}\n")
+        with self.rows(), mock.patch.dict(os.environ, {"REMOTE_TASK_TOKEN_FILE": str(token_file)}):
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+
+    def test_a_lane_launch_key_in_the_channel_file_is_this_agents_credential(self):
+        srv = self.serve(secret="the-primary-token-is-another-agents")
+        env_file = self.tmp / "claude" / "channels" / "ag2space" / ".env"
+        env_file.write_text(env_file.read_text() + f"AG2_REMOTE_TOKEN_S_DSPACE='{srv.base}|{RELAY_SECRET}'\n")
+        with self.rows():
             self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
 
     def test_a_credential_answering_for_another_agent_names_no_one(self):

@@ -5,9 +5,10 @@ Every self-introduction (the first-contact reply in the owner's DM, the room-onb
 tutorial's Getting started page, and the voice and phone prompts through src/agent-display-name.ts)
 takes its name from `resolve()`, in this order:
 
-1. `whoami`     - ag2.whoami's `actor.display_name`, asked as the agent itself: its own relay
-                  credential (the connection row recorded for it, else the AG2 Space channel's) is
-                  exchanged for a short-lived MCP token. Only an answer for this same agent counts.
+1. `whoami`     - ag2.whoami's `actor.display_name`, asked as the agent itself: a relay credential
+                  this install holds (the connection row recorded for it first, then its other
+                  connections and the gateway bridge's own) is exchanged for a short-lived MCP token.
+                  Only an answer for this same agent counts.
                   It still answers where the homeserver refuses anonymous profile reads.
 2. `profile`    - the agent's current Matrix profile displayname from its homeserver, read
                   anonymously. Both are the name s.space shows for it, so a rename there is picked
@@ -55,6 +56,7 @@ MXID = re.compile(r"^@([^:\s]+):([A-Za-z0-9.\-]+(?::\d+)?)$")
 WHOAMI_TOOL = "ag2.whoami"
 MCP_PROTOCOL_VERSION = "2025-06-18"
 MCP_REPLY_MAX = 1 << 20
+MAX_TOKENS = 4  # each is a mint on its agent's rate limit
 
 Fetch = Callable[[str], bytes]
 Whoami = Callable[[str], Mapping]  # a relay token (`url|secret`) -> ag2.whoami's answer for its agent
@@ -83,24 +85,38 @@ def is_id_name(name: str, mxid: str) -> bool:
     return clean(name).lower() in {f.lower() for form in forms for f in (form, clean(form))}
 
 
+def bridge_token(environ: Optional[Mapping[str, str]] = None) -> str:
+    """The relay token (`url|secret`) the gateway bridge given `environ` would use, by the shared discovery's
+    order and refusals (environment, REMOTE_TASK_TOKEN_FILE, channel env files); the vault is not read here."""
+    import connections
+    connections._mcp_auth()  # puts this checkout's ag2_sparrow package on the path
+    from ag2_sparrow import gateway_credential_io as io, gateway_credential_sources as sources
+    env = os.environ if environ is None else environ
+    got = sources.discover(env, io.channel_env_files(env), read_token_file=io.read_file)
+    return f"{got.url}|{got.token}" if got.url and got.token and not got.fatal else ""
+
+
 def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None,
                  workspace: Optional[Path] = None) -> list:
-    """The relay tokens (`url|secret`) this agent's bridge authenticates with: those of the connection
-    rows recorded for `mxid`, else the AG2 Space channel's own (environment, else its env file)."""
+    """Relay tokens (`url|secret`) this install holds for its own connections, the row recorded for `mxid`
+    first: the record's rows on `mxid`'s server and the channel's `AG2_REMOTE_TOKEN_<INST>` launch keys (never
+    another worker's), then `bridge_token`. whoami_name drops one that answers for another agent."""
     import connections
     env = os.environ if environ is None else environ
+    server = connections.server_of_mxid(mxid)
+    every = [r for r in connections.read_rows(workspace) if isinstance(r, dict)]
+    workers = {r.get("token_ref") for r in every if r.get("worker") and r.get("agent_mxid") != mxid}
+    rows = [r for r in every if not r.get("disabled") and str(r.get("server") or "").lower() == server
+            and r.get("token_ref") not in workers]
     found = []
-    for row in connections.read_rows(workspace):
-        if isinstance(row, dict) and row.get("agent_mxid") == mxid and not row.get("disabled"):
-            with contextlib.suppress(Exception):
-                found.append(connections.connection_credential(row, env)[1])
-    if not any(map(connections.gateway_url_of, found)):
-        from channel_token import RELAY_TOKEN_VARS  # also puts the shared credential contract on the path
-        from gateway_credential_sources import URL_KEYS, first_env
-        token = first_env(env, RELAY_TOKEN_VARS)[0]
-        found.append(connections.legacy_relay_token(token, first_env(env, URL_KEYS)[0]) if token
-                     else connections.primary_token_from_channel_file(env))
-    return [t for t in dict.fromkeys(found) if connections.gateway_url_of(t)]
+    for row in sorted(rows, key=lambda r: r.get("agent_mxid") != mxid):
+        with contextlib.suppress(Exception):
+            found.append(connections.connection_credential(row, env)[1])
+    with contextlib.suppress(Exception):
+        found.extend(t for k, t in connections.channel_launch_keys(env).items() if k not in workers)
+    with contextlib.suppress(Exception):
+        found.append(bridge_token(env))
+    return [t for t in dict.fromkeys(found) if connections.gateway_url_of(t)][:MAX_TOKENS]
 
 
 def ask_whoami(token: str) -> Mapping:
