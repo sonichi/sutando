@@ -144,11 +144,50 @@ class RefuseUndeliverable(unittest.TestCase):
     def test_a_task_file_that_cannot_be_archived_does_not_fail_the_publish(self):
         tid = "task-cron-hourly-stuck"
         self._task(tid, CRON_TASK)
+        # A file where tasks/archive/ belongs makes the CLI's real move fail.
+        (self.ws / "tasks" / "archive").rmdir()
+        (self.ws / "tasks" / "archive").write_text("", encoding="utf-8")
+        proc, target = self._publish(tid, "[no-send] done\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(target.exists())
+        self.assertEqual([p.read_text(encoding="utf-8") for p in self._archived(tid)], ["[no-send] done\n"])
+        self.assertIn("nothing would retire", proc.stdout)
+        self.assertIn(f"archive_file(tasks, {tid}) failed", proc.stderr)
+        self.assertFalse((self.ws / "tasks" / f"{tid}.txt").exists())
+        self.assertEqual((self.ws / "tasks" / f"{tid}.txt.archive-failed").read_text(encoding="utf-8"),
+                         CRON_TASK.format(tid=tid))
+
+    def test_retire_task_file_returns_false_when_the_task_stays_live(self):
+        tid = "task-cron-hourly-live"
+        self._task(tid, CRON_TASK)
         for mod in MODULES:
             with self.subTest(mod=mod.__name__), mock.patch.dict("os.environ", {
                     "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}), \
                     mock.patch.object(mod._helpers()[2], "archive_file", return_value=False):
                 self.assertFalse(mod.retire_task_file(self.ws / "results" / f"{tid}.txt"))
+                self.assertTrue((self.ws / "tasks" / f"{tid}.txt").exists())
+
+    def test_retire_task_file_returns_false_when_the_task_is_already_archived(self):
+        tid = "task-cron-hourly-gone"
+        self._task(tid, CRON_TASK, archived=True)
+        for mod in MODULES:
+            with self.subTest(mod=mod.__name__), mock.patch.dict("os.environ", {
+                    "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}):
+                self.assertFalse(mod.retire_task_file(self.ws / "results" / f"{tid}.txt"))
+                self.assertEqual([p.name for p in (self.ws / "tasks" / "archive").iterdir()], [f"{tid}.txt"])
+
+    def test_retire_task_file_logs_and_returns_false_when_the_move_raises(self):
+        tid = "task-cron-hourly-oserror"
+        self._task(tid, CRON_TASK)
+        for mod in MODULES:
+            logged = []
+            with self.subTest(mod=mod.__name__), mock.patch.dict("os.environ", {
+                    "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}), \
+                    mock.patch.object(mod._helpers()[2], "archive_file", side_effect=OSError("disk full")):
+                self.assertFalse(mod.retire_task_file(self.ws / "results" / f"{tid}.txt", log=logged.append))
+                self.assertEqual(len(logged), 1)
+                self.assertIn("stays in tasks/", logged[0])
+                self.assertIn("disk full", logged[0])
                 self.assertTrue((self.ws / "tasks" / f"{tid}.txt").exists())
 
     def test_a_routed_task_is_never_moved_by_retire_task_file(self):
