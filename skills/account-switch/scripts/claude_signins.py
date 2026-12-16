@@ -54,6 +54,9 @@ sys.path[:0] = [] if str(_REPO / "src") in sys.path else [str(_REPO / "src")]
 from claude_account import account_digest, account_identity, keychain_service, oauth_account  # noqa: E402
 from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  # noqa: E402
 
+sys.path[:0] = [] if str(Path(__file__).resolve().parent) in sys.path else [str(Path(__file__).resolve().parent)]
+import signin_labels  # noqa: E402
+
 SAVED_SERVICE = "Sutando saved Claude sign-in"
 INDEX = ("state", "claude-signins.json")
 LOCK = ("state", "claude-signins.lock")
@@ -148,14 +151,9 @@ def _index(ws: Path) -> dict:
     kept = {k: v for k, v in accounts.items()
             if KEY_RE.fullmatch(str(k)) and isinstance(v, dict) and isinstance(v.get("label"), str)
             and isinstance(v.get("account"), dict)} if isinstance(accounts, dict) else {}
-    emails = [_email(v["account"]) for v in kept.values()]
     # The label is re-read from the identity kept, so an entry saved before a label change reads as new ones do.
-    return {k: dict(v, label=label_of(v["account"], whole=emails.count(_email(v["account"])) > 1))
-            for k, v in kept.items()}
-
-
-def _email(acct: dict) -> str:
-    return str((account_identity(acct) or {}).get("email") or "").lower()
+    labels = signin_labels.claude({k: v["account"] for k, v in kept.items()})
+    return {k: dict(v, label=labels[k]) for k, v in kept.items()}
 
 
 def _write_index(ws: Path, accounts: dict) -> None:
@@ -175,14 +173,12 @@ def _locked(ws: Path):
     return locked_file(path, create_mode=0o600)
 
 
-def label_of(acct: dict, whole: bool = False) -> str:
-    """"email · organisation" as a person reads it; the email alone without an organisation name (never an id)
-    or with the personal one Anthropic names after the email, which `whole` keeps: it tells two sign-ins
-    under one email apart."""
-    ident = account_identity(acct) or {}
-    email, org = ident.get("email", ""), ident.get("organization", "")
-    parts = [email, "" if org == f"{email}'s Organization" and not whole else org]
-    return SEP.join(p for p in parts if p) or "Claude account"
+label_of = signin_labels.one
+
+
+def label_for(ws: Path, key: Optional[str], acct: Optional[dict]) -> str:
+    """`key`'s name as the saved list has it (told from the others there); the sign-in's own before it is listed."""
+    return (_index(ws).get(key or "") or {}).get("label") or label_of(acct)
 
 
 def _identity(acct: Optional[dict]) -> Optional[dict]:
@@ -265,7 +261,7 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
     oauth = _oauth_of(blob)
     accounts = _index(ws)
     if oauth is None:
-        return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": ""}
+        return {"current": named, "kept": False, "label": label_for(ws, named, acct) if acct else "", "fp": ""}
     fp = _fp(oauth)
     owner = _owner(accounts, fp)
     if owner is not None:
@@ -275,17 +271,17 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
                 _put_identity(cdir, accounts[owner]["account"])  # the token is proven; the settings follow it
             except (OSError, ValueError):
                 pass
-        return {"current": owner, "kept": True, "label": accounts[owner]["label"], "fp": fp}
+        return {"current": owner, "kept": True, "label": label_for(ws, owner, accounts[owner]["account"]), "fp": fp}
     if named and named not in accounts:
         _keep(ws, accounts, named, acct, oauth)
-        return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
+        return {"current": named, "kept": True, "label": label_for(ws, named, acct), "fp": fp}
     if named and _proven(oauth) == named:
         # Claude Code may have refreshed the item during that request: only the token still in place is saved.
         if _holds(keychain_service(str(cdir)), oauth):
             _keep(ws, accounts, named, acct, oauth)
-            return {"current": named, "kept": True, "label": label_of(acct), "fp": fp}
-        return {"current": named, "kept": False, "label": label_of(acct), "fp": fp}
-    return {"current": named, "kept": False, "label": label_of(acct) if acct else "", "fp": fp}
+            return {"current": named, "kept": True, "label": label_for(ws, named, acct), "fp": fp}
+        return {"current": named, "kept": False, "label": label_for(ws, named, acct), "fp": fp}
+    return {"current": named, "kept": False, "label": label_for(ws, named, acct) if acct else "", "fp": fp}
 
 
 # The request Claude Code itself makes to learn whose sign-in an access token is.
@@ -703,11 +699,11 @@ def adopt(ws: Path, staging: Path, cdir: Optional[Path] = None) -> dict:
         except (OSError, KeychainError) as e:
             if not _put_back(key, previous):
                 said = LISTED_LATER if _holds_saved(key, _fp(oauth)) else UNCONFIRMED
-                raise PartialSave(said.format(label=label_of(acct))) from None
+                raise PartialSave(said.format(label=label_for(ws, key, acct))) from None
             _forget_intent(ws, key)
             raise PartialSave(NOT_KEPT if isinstance(e, KeychainError) else NOT_LISTED) from None
         _forget_intent(ws, key)
-    return {"key": key, "label": label_of(acct), "replaced": replaced, "fp": _fp(oauth)}
+    return {"key": key, "label": label_for(ws, key, acct), "replaced": replaced, "fp": _fp(oauth)}
 
 
 RENEWED = "Signed in again as {label}. " + ADOPT
@@ -861,12 +857,12 @@ def reconcile(ws: Path) -> list:
         if oauth is None or _fp(oauth) != intent["fp"]:
             continue
         if intent["fp"] not in (accounts.get(key) or {}).get("fps", []):
-            listed.append(label_of(acct))
+            listed.append(key)
         fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != intent["fp"]][-(FP_KEPT - 1):]
         accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps + [intent["fp"]], "at": int(time.time())}
     _write_index(ws, accounts)
     ws.joinpath(*PENDING).unlink(missing_ok=True)
-    return listed
+    return [label_for(ws, key, accounts[key]["account"]) for key in listed]
 
 
 def drop_staging(staging: Path, cdir: Optional[Path] = None) -> None:
@@ -1011,7 +1007,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             except (KeychainError, OSError) as e:
                 left.append({"key": dkey, "why": f"it could not be saved here ({type(e).__name__})", "retry": True})
                 continue
-            imported.append(label_of(acct))
+            imported.append(key)
             moved.append((dkey, key, fp))
         try:
             from local_record import write_whole
@@ -1019,6 +1015,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
         except OSError:
             pass  # asked about again next time
         retired = _retire_desktop(ws, store, listed, moved, left) if retire else 0
+        imported = [label_for(ws, k, accounts[k]["account"]) for k in imported]
     return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired}
 
 
