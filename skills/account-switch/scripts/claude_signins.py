@@ -1067,7 +1067,10 @@ def _retire_desktop(ws: Path, store: Path, listed: dict, moved: list, left: list
             left.append({"key": dkey, "why": "its copy here could not be read back", "retry": True})
     if not gone:
         return 0
-    before = _desktop_index(store / DESKTOP_RETIRED)[0]
+    _, before, unused = _desktop_index(store / DESKTOP_RETIRED)
+    if unused and not before:
+        left.extend(unused)  # never written over: it may hold the entries retired before
+        return 0
     write_text_whole(store / DESKTOP_RETIRED, json.dumps({**before, **gone}))
     write_text_whole(store / DESKTOP_INDEX, json.dumps({k: v for k, v in listed.items() if k not in gone}))
     return len(gone)

@@ -86,6 +86,17 @@ a Codex folder or file, `key` for the Claude `index.json`); the copies that can 
 run, and `--retire` leaves the unusable one where it is. A caller therefore tries again later instead of
 recording the folder as done (`scripts/desktop_source.py`, the one reader both stores use).
 
+Only a regular file is opened. A folder, pipe, socket or device under a source's name is `malformed` without
+being read, so a pipe cannot hold the import up. A link is followed: to a regular file it reads as that file, to
+a missing target it is `unreadable`, to anything else `malformed`. `--retire` does not write over an
+`index.migrated.json` it cannot read: it retires nothing and reports that file in `left`.
+
+The card does not run the import again on every card for a source that stays unusable. When the only copies
+left to retry are such sources, it records the folder as waiting in `state/<store>-signins-imported.json`
+(`waiting`: the left file names and the mode, size and change times of the folder and of each) and runs the
+import again once the folder or one of those files changes. A copy left over a passing error (a Keychain read,
+a failed save) is still tried on the next card.
+
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \

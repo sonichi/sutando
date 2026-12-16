@@ -101,6 +101,7 @@ import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import codex_api_keys as codex_keys  # noqa: E402
 import codex_signins  # noqa: E402
+import desktop_source  # noqa: E402
 import issued_cards  # noqa: E402
 import signin_labels  # noqa: E402
 from ag2_sparrow.desktop_accounts import DataDirUnsettled, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
@@ -315,18 +316,30 @@ def _desktop_data() -> Optional[Path]:
 
 def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
     """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly. A
-    folder is marked done only when nothing it left could be taken on a later try."""
+    folder is marked done only when nothing it left could be taken on a later try. One left only over a source
+    that cannot be used as it is (a `reason`) waits: it is tried again once that source or the folder changes."""
     mark = ws / "state" / mark_name
-    seen = _read_json(mark).get("stores") or []
-    todo = [d for d in stores if d.is_dir() and str(d) not in seen]
+    record = _read_json(mark)
+    seen = record.get("stores") or []
+    waiting = record.get("waiting") if isinstance(record.get("waiting"), dict) else {}
+
+    def unchanged(d: Path) -> bool:
+        held = waiting.get(str(d))
+        return isinstance(held, dict) and held.get("sig") == desktop_source.signature(d, held.get("names") or [])
+    todo = [d for d in stores if d.is_dir() and str(d) not in seen and not unchanged(d)]
     if not todo:
         return
     try:
         got = importer(todo)
-        if any(x.get("retry") for x in got["left"]):
+        again = [x for x in got["left"] if x.get("retry")]
+        if any(not x.get("reason") for x in again):
             return  # a copy left over a passing error (an unreadable item, a failed save) is tried again
+        names = [str(x.get("file") or x.get("key") or "") for x in again]
+        held = {str(d): {"names": names, "sig": desktop_source.signature(d, names)} for d in todo} if again else {}
+        kept = {k: v for k, v in waiting.items() if k not in map(str, todo)}
+        done = seen if again else sorted({*seen, *map(str, todo)})
         from local_record import write_whole
-        write_whole(mark, {"stores": sorted({*seen, *map(str, todo)}), "left": len(got["left"])})
+        write_whole(mark, {"stores": done, "left": len(got["left"]), **({"waiting": {**kept, **held}} if kept or held else {})})
     except (codex_signins.NotSaved, signins.KeychainError, OSError):
         pass  # tried again on the next card
 
