@@ -315,5 +315,130 @@ class CodexStore(suite.Base):
                           {"key": self.kb, "label": "bob@work.io", "current": True}])
 
 
+ORG_3 = "99999999-aaaa-4aaa-8aaa-999999999999"
+
+
+def token(tag: str, n: int) -> dict:
+    return {"accessToken": f"tok-SECRET-{tag}", "refreshToken": f"tok-SECRET-{tag}-r", "expiresAt": suite.FAR + n,
+            "scopes": ["user:inference"]}
+
+
+class Bracketed(suite.WorkerBase):
+    """Organisations whose own names end in brackets, under one email: each name is shown whole, in every place."""
+
+    def setUp(self):
+        super().setUp()                                                    # on B, A (Acme) saved
+        self.eu = dict(suite.ACCT_A, organizationUuid=ORG_2, organizationName="Acme (EU)")
+        self.us = dict(suite.ACCT_A, organizationUuid=ORG_3, organizationName="Acme (US)")
+        self.sign_in(self.eu, token("eu", 3))
+        self.post()
+        self.sign_in(self.us, token("us", 4))                              # in use: Acme (US)
+        self.auth_follows_folder = True
+        self.keu, self.kus = signins.account_digest(self.eu), signins.account_digest(self.us)
+        self.n_eu, self.n_us = "alice@example.com · Acme (EU)", "alice@example.com · Acme (US)"
+
+    def test_the_core_card_status_and_the_list_show_each_name_whole(self):
+        self.post()
+        card = self.fake.cards()[-1]
+        rows = card["groups"][0]["rows"]
+        self.assertEqual([i["label"] for i in suite.account_menu(card)[:4]],
+                         [self.n_us + " (current)", "alice@example.com · Acme", self.n_eu, "bob@work.io"])
+        self.assertIn(f"I'm using {ac.md_escape(self.n_us)}.", card["text"])
+        self.assertEqual(rows[0]["subtitle"], self.n_us)
+        self.assertEqual([i["label"] for i in rows[2]["actions"][0]["items"]],
+                         ["Forget alice@example.com · Acme", "Forget " + self.n_eu, "Forget bob@work.io"])
+        rc, out = self.run_(["status"])
+        self.assertEqual({s["key"]: s["label"] for s in out["saved"] if s["key"] in (self.keu, self.kus)},
+                         {self.keu: self.n_eu, self.kus: self.n_us})
+        rc, listed = cli(signins, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "list"])
+        self.assertEqual({s["key"]: s["label"] for s in listed["saved"] if s["key"] in (self.keu, self.kus)},
+                         {self.keu: self.n_eu, self.kus: self.n_us})
+        self.assertEqual(signins.label_for(self.ws, self.kus, self.us), self.n_us, "the limit switch's line")
+
+    def test_a_pick_and_its_outcome_name_the_bracketed_organisation(self):
+        self.post()
+        rc, out = suite.SelfRunBase.tap(self, "Use " + self.n_eu, event=f"$card{len(self.fake.calls)}",
+                                        source_message_id="$t1")
+        self.assertEqual((rc, out["say"]), (0, f"Switched to {self.n_eu}. Sessions follow on their next request."))
+        self.assertEqual(self.identity(), self.eu)
+
+    def test_a_workers_card_and_its_confirmation_show_the_same_whole_names(self):
+        self.post()                                                        # the core saves the sign-in in use
+        card, eid = self.card()
+        items = card["groups"][0]["rows"][0]["actions"][0]["items"]
+        self.assertEqual([i["label"] for i in items],
+                         [self.n_us + " (current)", "alice@example.com · Acme", self.n_eu, "bob@work.io"])
+        rc, out = self.tap("Use " + self.n_eu, eid)
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertEqual(out["say"], acc.WORKER_ASK.format(label=self.n_eu))
+        self.assertIn(self.n_eu, self.fake.cards()[-1]["text"])
+
+
+class ThreeAlike(suite.WorkerBase):
+    """Three sign-ins of one email with unnamed organisations, one of them in use: a view that leaves the one
+    in use out still shows the other two under the numbers the whole list gives them."""
+
+    def setUp(self):
+        super().setUp()                                                    # on B (unnamed organisation), A saved
+        self.b2 = dict(suite.ACCT_B, organizationUuid=ORG_2)
+        self.b3 = dict(suite.ACCT_B, organizationUuid=ORG_3)
+        self.sign_in(self.b2, token("b2", 3))
+        self.post()
+        self.sign_in(self.b3, token("b3", 4))
+        self.auth_follows_folder = True
+        self.post()
+        keys = sorted(signins.account_digest(a) for a in (suite.ACCT_B, self.b2, self.b3))
+        self.name = {k: f"bob@work.io #{n}" for n, k in enumerate(keys, 1)}
+        self.mine = signins.account_digest(self.b3)
+        self.rest = [k for k in keys if k != self.mine]
+
+    def test_the_workers_menu_keeps_the_numbers_of_the_whole_list(self):
+        core = self.fake.cards()[-1]
+        self.assertEqual([i["label"] for i in suite.account_menu(core)[:4]],
+                         [self.name[self.mine] + " (current)", "alice@example.com · Acme"]
+                         + [self.name[k] for k in self.rest])
+        card, eid = self.card()
+        items = card["groups"][0]["rows"][0]["actions"][0]["items"]
+        self.assertEqual(items[0]["label"], self.name[self.mine] + " (current)")
+        got = {ac.parse_reply(i["command"]).verb.split(".")[1]: i["label"] for i in items[1:] if i.get("command")}
+        self.assertEqual({k: got[k] for k in self.rest}, {k: self.name[k] for k in self.rest})
+        self.assertEqual({i["reply"] for i in items[2:4]}, {"Use " + self.name[k] for k in self.rest})
+        rc, out = self.tap("Use " + self.name[self.rest[0]], eid)
+        self.assertEqual((rc, out["say"]), (0, acc.WORKER_ASK.format(label=self.name[self.rest[0]])))
+        self.assertEqual(self.open_asks()[suite.WID]["key"], self.rest[0])
+
+    def test_names_are_numbered_over_the_whole_list_not_the_part_shown(self):
+        every = [{"key": k, "label": "a@example.com"} for k in ("a" * 16, "b" * 16, "c" * 16)]
+        names = acc.shown_names(every)
+        cur = {"runtime": "claude", "signed_in": True, "shown": names["a" * 16], "key": "a" * 16}
+        with mock.patch.object(acc, "worker_shares", lambda ws: True), \
+                mock.patch.object(acc, "worker_switches", lambda ws: True):
+            _, card = acc.worker_card(self.ws, cur, every[1:], names=names)
+        items = card["groups"][0]["rows"][0]["actions"][0]["items"]
+        self.assertEqual([i["label"] for i in items],
+                         ["a@example.com #1 (current)", "a@example.com #2", "a@example.com #3"])
+
+
+class CodexThreeAlike(suite.Base):
+    def test_the_two_not_in_use_keep_the_numbers_of_the_whole_list(self):
+        texts = [suite.A, suite.auth("alice@example.com", "team", "acct-two", suite.SECRET_B),
+                 suite.auth("alice@example.com", "team", "acct-three", suite.SECRET_C)]
+        for text in texts:
+            self.keep(text)
+        keys = sorted(acc.identity(t)[0] for t in texts)
+        name = {k: f"alice@example.com #{n}" for n, k in enumerate(keys, 1)}
+        mine = acc.identity(texts[1])[0]
+        self.signed_in(texts[1])
+        rc, out = self.post()
+        self.assertEqual((rc, out["status"]), (0, "posted"))
+        menu = suite.account_menu(self.fake.cards()[-1])
+        self.assertEqual(menu[0]["label"], name[mine] + " (current)")
+        self.assertEqual({ac.parse_reply(i["command"]).verb: i["label"] for i in menu[1:3]},
+                         {k: name[k] for k in keys if k != mine})
+        other = next(k for k in keys if k != mine)
+        rc, out = self.tap("Use " + name[other], event=out["event_id"])
+        self.assertIn(f"Switching the core to {name[other]}.", out["say"])
+
+
 if __name__ == "__main__":
     unittest.main()

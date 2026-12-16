@@ -11,7 +11,12 @@ organisation and email), never its name, so two sign-ins under one email are two
 - with " #1", " #2"… by id order when names are still alike (no organisation name, or the same one):
   an organisation's id is never shown (`unique`).
 
-No two ids of one list share a name. Stdlib and src/claude_account.py only; nothing here reads a store.
+No two ids of one list share a name. A number tells sign-ins apart within one list as it is now: it follows
+id order, so saving or removing one can change another's number. Number once over the whole list and show
+that one map everywhere; numbering a part of the list gives the same sign-in another name.
+
+A name is never parsed: a mark such as "(current)" is added by the view, and nothing is cut off a name,
+since an organisation's own name may end in brackets. Stdlib and src/claude_account.py only; nothing here reads a store.
 """
 from __future__ import annotations
 

@@ -211,7 +211,8 @@ def masked(email: str) -> str:
 
 
 def masked_label(label: str) -> str:
-    """A desktop store label ("me@example.com (plus)") as the owner reads it: the address alone, no plan."""
+    """A desktop-format label ("me@example.com (plus)") as the owner reads it: the address alone, no plan.
+    Never for a saved sign-in's name: an organisation's own name may end in brackets."""
     label = (label or "").strip()
     return re.sub(r"\s*\([^()]*\)$", "", label) if "@" in label else label
 
@@ -341,8 +342,17 @@ def import_desktop_codex(ws: Path) -> None:
 
 
 def shown_names(entries: list) -> dict:
-    """{key: masked label}; labels that mask alike get " #1", " #2"… by saved-key order, so each names one key."""
-    return signin_labels.unique({s["key"]: masked_label(s["label"]) for s in entries})
+    """{key: name} of `entries` as the stores name them, alike ones numbered (signin_labels.unique). Numbers
+    depend on the whole list: build this once from every saved entry and hand it to each view of them."""
+    return signin_labels.unique({s["key"]: s["label"] for s in entries})
+
+
+def saved_names(ws: Path) -> dict:
+    """{key: name} of every saved sign-in and API key of the core's runtime: the one map a tap's answer reads,
+    the same the card that offered it was built from."""
+    if runtime() == "codex":
+        return shown_names(saved(ws) + codex_keys.saved(ws))
+    return shown_names(signins.saved(ws, None, "") + api_keys.saved(ws))
 
 
 def local_codex_homes(user_home: Optional[Path] = None) -> list:
@@ -553,7 +563,7 @@ def account_items(cur: dict, others: list, names: dict, signed_out: bool = False
     items = []
     entries = ([{"key": cur["key"], "label": cur["shown"]}] if in_use else []) + shown
     for i, s in enumerate(entries):
-        name = names.get(s["key"]) or masked_label(s["label"])
+        name = names.get(s["key"]) or s["label"]
         tag = signin_labels.number_of(name)   # the " #N" kept whole when the label is cut
         mine = in_use and i == 0
         if s.get("dead") and not mine:
@@ -612,7 +622,7 @@ def forget_items(others: list, names: dict) -> list:
     """A self-run Claude core's "Forget" menu: each saved account but the one in use, asked to confirm first."""
     items = []
     for s in others:
-        name = names.get(s["key"]) or masked_label(s["label"])
+        name = names.get(s["key"]) or s["label"]
         items.append(ac.button(_fit("Forget " + name, ""), "reply", reply=("Forget " + name)[: ac.LIMITS["reply"]],
                                command=ac.reply(KIND, TARGET, FORGET + s["key"]),
                                confirm=(f"Forget {name}? " + ("Using it again needs the key pasted again."
@@ -662,7 +672,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
         _, _, left = listed(cur, others, signed_out)
         more = (" " + signins.CREDENTIALS_BLOCK) if cur.get("blocked") else (LOCAL_PICK if others else LOCAL_NONE)
         more += f" {cur['note']}" if cur.get("note") else ""
-        dead = [names.get(s["key"]) or masked_label(s["label"]) for s in listed(cur, others, signed_out)[1]
+        dead = [names.get(s["key"]) or s["label"] for s in listed(cur, others, signed_out)[1]
                 if s.get("dead")]
         if dead:
             more += " " + DEAD_NOTE.format(names=ac.md_escape(", ".join(dead)), its="its" if len(dead) == 1 else "their")
@@ -774,7 +784,7 @@ def worker_switches(ws: Path) -> bool:
     return cdir is not None and worker_shares(ws) is True
 
 
-def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
+def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Optional[dict] = None) -> tuple:
     """(body, card) of a worker's own account card: which sign-in it uses and, when that is the core's own
     saved-sign-in folder, a "Use" per saved sign-in that only asks. Adding stays on the core's card."""
     shared = worker_shares(ws)
@@ -787,7 +797,7 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
                      if w)
     if not picks:
         return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words, body=words)
-    cap, names = ac.LIMITS["label"], shown_names(others)
+    cap, names = ac.LIMITS["label"], names if names is not None else shown_names(others)
     items = [ac.button(((cur.get("shown") or "In use") + CURRENT_TAG)[-cap:], "reply", reply="In use", disabled=True)]
     items += [ac.button(_fit(names[s["key"]], signin_labels.number_of(names[s["key"]])), "reply",
                         reply=f"Use {names[s['key']]}"[:ac.LIMITS["reply"]],
@@ -899,7 +909,7 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
                            core=core, execute=execute)
             return _emit({"status": "say", "say": WORKER_KEPT, **_where(posted)}), ""
         return None, key
-    names = shown_names(signins.saved(ws, claude_core_dir()))
+    names = saved_names(ws)
     if verb not in offered_keys(ws, event) or verb not in names:
         audit(ws, headers, verb, "refused:gone", t)
         return _emit({"status": "refused", "say": GONE}, 2), ""
@@ -1062,9 +1072,9 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     cur, every = menu_state(ws, run=run, codex_read=codex_read)
     others = [s for s in every if not s["current"]]
     try:
-        body, card = worker_card(ws, cur, others, args.lead or "") if WORKER else \
-            menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "",
-                      retry=args.retry, names=shown_names(every))
+        names = shown_names(every)   # numbered over every saved entry, the one in use included
+        body, card = worker_card(ws, cur, others, args.lead or "", names=names) if WORKER else \
+            menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "", retry=args.retry, names=names)
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}, 1
     if args.print:
@@ -1341,7 +1351,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if cur.get("credential") == "unknown":
         audit(ws, headers, key, "refused:unknown_credential", t)
         return _emit({"status": "refused", "say": UNKNOWN_CODEX_CREDENTIAL}, 2)
-    label = api_keys.label_of(kentry) if kentry else shown_names(saved(store)).get(verb) or "that account"
+    label = saved_names(ws).get(verb) or (api_keys.label_of(kentry) if kentry else "that account")
     if cur["key"] == verb:
         audit(ws, headers, key, "already_using", t)
         return _emit({"status": "say", "say": already_on(label)})
@@ -1389,8 +1399,7 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     act = next((a for a in (FORGET, REPLACE) if verb.startswith(a)), "")
     key = verb[len(act):]
-    every = (signins.saved(ws, cdir) + api_keys.saved(ws)) if cdir is not None else []
-    names = shown_names(every)
+    names = saved_names(ws) if cdir is not None else {}
     audit_key = key if ENTRY_RE.fullmatch(key) else "-"
     is_key = key.startswith(api_keys.PREFIX)
     if cdir is None or not ENTRY_RE.fullmatch(key) or key not in offered_keys(ws, event) or key not in names \
@@ -1942,7 +1951,7 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         want = _saved_auth(store, key) if store else None
         if want is None:
             return "error", "Couldn't switch: that account is no longer saved here. Nothing changed."
-        label = shown_names(saved(store)).get(key) or masked_label(identity(want)[1])
+        label = saved_names(ws).get(key) or identity(want)[1]
         if held(home, key):
             return "error", (f"Couldn't switch to {label}: another Codex on this computer is signed in with that "
                              "account, and two copies of one sign-in end each other when either refreshes. Sign in "
@@ -1958,8 +1967,8 @@ def do_switch(ws: Path, key: str, *, restart=restart_core, ready=core_ready, liv
         return "error", (f"Couldn't switch to {label}: the core's current sign-in is not one I can save to "
                          "switch back to (an API key I don't keep, or an unreadable file), so I left it in place. "
                          "To keep that key, add it with Add API key… first. Nothing changed.")
-    was = (api_keys.label_of(was_key) if was_key else shown_names(saved(store)).get(identity(before)[0])
-           or masked_label(identity(before)[1])) if before else "no account"
+    was = (api_keys.label_of(was_key) if was_key else saved_names(ws).get(identity(before)[0])
+           or identity(before)[1]) if before else "no account"
     try:
         save_current(store, before)
         if before is not None and identity(before) and _saved_auth(store, identity(before)[0]) != before:
