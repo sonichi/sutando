@@ -190,6 +190,62 @@ class RefuseUndeliverable(unittest.TestCase):
                 self.assertIn("disk full", logged[0])
                 self.assertTrue((self.ws / "tasks" / f"{tid}.txt").exists())
 
+    def test_a_claimed_task_variant_is_not_moved(self):
+        tid = "task-cron-hourly-held"
+        held = self.ws / "tasks" / f"{tid}.claimed-core-1.txt"
+        held.write_text(CRON_TASK.format(tid=tid), encoding="utf-8")
+        proc, target = self._publish(tid, "[no-send] done\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(target.exists())
+        self.assertEqual([p.name for p in self._archived(tid)], [f"{tid}.txt"])
+        self.assertTrue(held.exists(), "a worker-held variant must stay where its holder left it")
+        self.assertEqual(list((self.ws / "tasks" / "archive").iterdir()), [])
+        for mod in MODULES:
+            with self.subTest(mod=mod.__name__), mock.patch.dict("os.environ", {
+                    "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}):
+                self.assertFalse(mod.retire_task_file(target))
+                self.assertTrue(held.exists())
+
+    def test_a_non_oserror_in_the_move_does_not_fail_the_publish(self):
+        tid = "task-cron-hourly-boom"
+        target = self.ws / "results" / f"{tid}.txt"
+        with mock.patch.dict("os.environ", self._env()):
+            for mod in MODULES:
+                self._task(tid, CRON_TASK)
+                with self.subTest(mod=mod.__name__), \
+                        mock.patch.object(mod._helpers()[2], "archive_file", side_effect=RuntimeError("boom")), \
+                        mock.patch.object(mod.sys, "stdin", io.StringIO("[no-send] done\n")), \
+                        mock.patch.object(mod.sys, "stdout", io.StringIO()), \
+                        mock.patch.object(mod.sys, "stderr", io.StringIO()) as err:
+                    self.assertEqual(mod.main(["result_publish.py", str(target)]), 0)
+                    self.assertIn("stays in tasks/", err.getvalue())
+                    self.assertIn("boom", err.getvalue())
+                self.assertFalse(target.exists())
+                self.assertTrue((self.ws / "tasks" / f"{tid}.txt").exists(), "never deleted")
+                for archived in self._archived(tid):
+                    archived.unlink()
+                # Past the helper boundary a non-OSError still quarantines the task, never deletes it.
+                real_move, calls = mod._helpers()[2]._move_without_clobbering, []
+
+                def archive_move_raises(src, dest):
+                    calls.append(dest)
+                    if len(calls) == 1:
+                        raise RuntimeError("boom")
+                    return real_move(src, dest)
+                with self.subTest(mod=mod.__name__, step="quarantine"), \
+                        mock.patch.object(mod._helpers()[2], "_move_without_clobbering",
+                                          side_effect=archive_move_raises), \
+                        mock.patch.object(mod.sys, "stdin", io.StringIO("[no-send] done\n")), \
+                        mock.patch.object(mod.sys, "stdout", io.StringIO()), \
+                        mock.patch.object(mod.sys, "stderr", io.StringIO()):
+                    self.assertEqual(mod.main(["result_publish.py", str(target)]), 0)
+                marker = self.ws / "tasks" / f"{tid}.txt.archive-failed"
+                self.assertEqual(marker.read_text(encoding="utf-8"), CRON_TASK.format(tid=tid))
+                self.assertFalse((self.ws / "tasks" / f"{tid}.txt").exists())
+                marker.unlink()
+                for archived in self._archived(tid):
+                    archived.unlink()
+
     def test_a_routed_task_is_never_moved_by_retire_task_file(self):
         tid = "task-cron-hourly-routed"
         self._task(tid, ROUTED_TASK)
