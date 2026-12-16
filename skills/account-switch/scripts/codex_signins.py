@@ -261,6 +261,8 @@ def forget(ws: Path, key: str, current_key: str = "") -> tuple:
             # Recorded before anything is removed, so a file the desktop app still keeps does not bring it back.
             forgotten_signins.add(forgotten_signins.path_of(ws, "codex"), key)
             _write_index(ws, accounts)
+        except forgotten_signins.Unreadable:
+            return False, forgotten_signins.NOT_REMOVED
         except OSError as e:
             return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
         _drop_parts(key, entry["gen"], entry["parts"])

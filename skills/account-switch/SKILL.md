@@ -68,11 +68,13 @@ card runs it once per data folder (copies only); the desktop runs it with `--ret
 index or folder only what was left, once each moved copy reads back here. No Keychain item is deleted.
 
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
-`<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600, the newest 200).
+`<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
+dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).
 `import-desktop` does not add a desktop copy of a recorded account again: it counts it in `forgotten` and leaves
 the desktop's copy where it is. Saving that account again on purpose (`save-current` with it signed in, `adopt`
-of a new sign-in) takes it off the record. If the record exists but cannot be read, `import-desktop` adds
-nothing new and reports each such copy in `left` with `retry: true`; it never deletes anything.
+of a new sign-in) takes it off the record. If the record exists but cannot be read, it is never written over:
+`import-desktop` adds nothing new and reports each such copy in `left` with `retry: true`, and `forget` is
+refused with nothing removed, until the file is put right by hand (deleting it gives up the earlier removals).
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}

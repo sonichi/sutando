@@ -9,8 +9,9 @@ an account removed from the engine's store was added again from that copy at the
 - Signing in to that account again on purpose (`save-current`, `adopt`) takes it off the record, and a
   later import neither removes it nor adds a second copy.
 - Two organisations under one email are two keys: removing one does not hold back the other.
-- A record that cannot be read adds nothing new (left, `retry`), deletes nothing, and is written afresh by
-  the next `forget`.
+- A record that cannot be read is never written over: an import adds nothing new (left, `retry`) and
+  deletes nothing, and the next `forget` is refused with nothing removed, so no earlier removal is lost.
+- The record has no cap: a key is kept while its account stays removed.
 - The same for a Codex core's store.
 
 The Keychain is the account-card suite's fake `security`; the profile endpoint is a stand-in. No network.
@@ -30,6 +31,7 @@ import json
 import stat
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("one_store_suite", ROOT / "tests" / "account-signins-one-store.test.py")
@@ -137,9 +139,26 @@ class Claude(one.ClaudeBase):
         self.assertEqual(self.saved(), {KA2, KB})
         self.assertEqual({(i["s"], i["a"]) for i in items}, {(i["s"], i["a"]) for i in self.items()}, "nothing deleted")
         self.assertIn("a" * 16, json.loads((self.store / "index.json").read_text()), "left for a later run")
-        ok, _ = cs.forget(self.ws, self.cdir, KB)                       # the next removal writes the record afresh
-        self.assertTrue(ok)
-        self.assertEqual(set(gone.read(self.record)), {KB})
+
+    def test_a_removal_never_writes_over_a_record_it_cannot_read(self):
+        cs.forget(self.ws, self.cdir, KA)
+        self.record.write_text("{not json")
+        items = self.items()
+        rc, out = cli(cs, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "forget", KB])
+        self.assertEqual((rc, out), (1, {"ok": False, "say": gone.NOT_REMOVED}))
+        self.assertEqual(self.record.read_text(), "{not json", "the record is left exactly as it is")
+        self.assertEqual(self.saved(), {KA2, KB}, "nothing was removed")
+        self.assertEqual(items, self.items())
+        for _ in range(2):                                             # the next starts of the desktop app
+            got = cs.import_desktop(self.ws, self.store)
+            self.assertEqual((got["imported"], [x["key"] for x in got["left"]]), ([], ["a" * 16]))
+            self.assertEqual(self.saved(), {KA2, KB}, "the account removed before the damage did not come back")
+        # Put right by hand (here: the record as it was), removals and imports go on, the earlier one still held.
+        self.record.write_text(json.dumps({"v": 1, "keys": {KA: 1}}))
+        self.assertTrue(cs.forget(self.ws, self.cdir, KB)[0])
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((got["imported"], got["forgotten"], got["left"]), ([], 2, []))
+        self.assertEqual(self.saved(), {KA2})
 
     def test_a_removal_that_cannot_be_recorded_removes_nothing(self):
         self.record.parent.joinpath(self.record.name).mkdir()           # a folder where the record goes
@@ -148,15 +167,35 @@ class Claude(one.ClaudeBase):
         self.assertIn(KA, self.saved())
         self.assertTrue([i for i in self.items() if i["s"] == cs.SAVED_SERVICE and i["a"] == KA])
 
-    def test_the_record_keeps_only_the_newest(self):
-        path = self.ws / "state" / "bounded.json"
-        keys = {f"{n:016x}": n for n in range(gone.KEPT + 5)}
-        gone._write(path, keys)
-        kept = gone.read(path)
-        self.assertEqual((len(kept), min(kept.values())), (gone.KEPT, 5))
+    def test_the_oldest_removal_is_still_held_after_many_more(self):
+        cs.forget(self.ws, self.cdir, KA)                               # the oldest, its desktop copy still there
+        cs.forget(self.ws, self.cdir, KB)
+        for n in range(250):                                            # more than any cap this record once had
+            gone.add(self.record, f"{n:016x}")
+        kept = gone.read(self.record)
+        self.assertEqual(len(kept), 252)
+        self.assertLess(self.record.stat().st_size, 252 * 40)
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((got["imported"], got["forgotten"]), ([], 2))
+        self.assertEqual(self.saved(), {KA2})
+
+    def test_what_the_record_reads_as(self):
         self.assertEqual(gone.read(self.ws / "state" / "absent.json"), {})
+        path = self.ws / "state" / "odd.json"
         path.write_text(json.dumps({"v": 1, "keys": []}))
         self.assertIsNone(gone.read(path))
+        with self.assertRaises(gone.Unreadable):
+            gone.add(path, KA)
+        gone.clear(path, KA)
+        self.assertEqual(json.loads(path.read_text()), {"v": 1, "keys": []}, "never written over")
+
+    def test_an_account_saved_again_stays_saved_when_the_record_cannot_be_updated(self):
+        cs.forget(self.ws, self.cdir, KA)
+        self.sign_in(self.cdir, ACCT_A, oauth("a-new"))
+        with mock.patch.object(gone, "_write", side_effect=OSError("read-only")):
+            cs.save_current(self.ws, self.cdir)
+        self.assertIn(KA, self.saved())
+        self.assertEqual(cs.import_desktop(self.ws, self.store)["imported"], [], "a listed account is not consulted")
 
 
 class Codex(one.Keychain):
@@ -192,11 +231,14 @@ class Codex(one.Keychain):
     def test_a_record_that_cannot_be_read_adds_nothing_and_deletes_nothing(self):
         xs.forget(self.ws, self.ka)
         self.record.write_text("[]")
+        rc, out = cli(xs, ["--workspace", str(self.ws), "forget", self.kb])
+        self.assertEqual((rc, out), (1, {"ok": False, "say": gone.NOT_REMOVED}))
+        self.assertEqual(self.record.read_text(), "[]", "the record is left exactly as it is")
         got = xs.import_desktop(self.ws, [self.store], retire=True)
         self.assertEqual((got["imported"], got["forgotten"]), ([], 0))
         self.assertEqual(got["left"], [{"file": f"{self.ka}.json", "why": gone.UNREAD, "retry": True}])
         self.assertTrue((self.store / f"{self.ka}.json").exists())
-        self.assertEqual([s["key"] for s in xs.saved(self.ws)], [self.kb])
+        self.assertEqual([s["key"] for s in xs.saved(self.ws)], [self.kb], "neither removed nor brought back")
 
 
 if __name__ == "__main__":

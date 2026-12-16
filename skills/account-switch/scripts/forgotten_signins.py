@@ -5,11 +5,14 @@
 the store's own 16 hex (a digest of the account's identity), so the file names no account and holds no
 secret. `forget` adds the key before it removes anything; `import-desktop` skips a desktop copy whose
 account is listed and counts it (`forgotten`); saving that account again on purpose (the sign-in in use,
-an added one) takes the key out. The newest KEPT keys are kept.
+an added one) takes the key out. Nothing else ever does: a key is kept for as long as its account stays
+removed, because the copy that could bring it back may still be on this computer. The file grows by about
+40 bytes per removed account (a thousand removals: about 40 kB), so it has no cap.
 
-A file that exists but cannot be read is not the same as none: `read` answers None, and an import then
-adds nothing new (each copy left, to be tried again) rather than risk bringing a removed account back.
-Nothing is ever deleted on its account. The next `forget` or save writes the file afresh.
+A file that exists but cannot be read is not the same as none, and is never written over: `read` answers
+None, an import then adds nothing new (each copy left, to be tried again), and `forget` is refused with
+nothing removed (`Unreadable`), since a fresh file would drop the earlier removals and let those accounts
+back in. It stays so until the file is put right by hand; deleting it gives up the earlier removals.
 
 Call under the store's lock. Stdlib and src/local_record.py only.
 """
@@ -21,9 +24,14 @@ import time
 from pathlib import Path
 from typing import Optional
 
-KEPT = 200
 UNREAD = "my list of removed accounts could not be read"
+NOT_REMOVED = ("I can't read my record of the accounts you removed before, so I didn't remove this one: writing a "
+               "new record could bring those accounts back. It is still saved.")
 _KEY_RE = re.compile(r"[0-9a-f]{16}")
+
+
+class Unreadable(OSError):
+    """The record exists and cannot be read; it is left exactly as it is."""
 
 
 def path_of(ws: Path, store: str) -> Path:
@@ -46,14 +54,17 @@ def read(path: Path) -> Optional[dict]:
 
 def _write(path: Path, keys: dict) -> None:
     from local_record import write_whole
-    newest = sorted(keys.items(), key=lambda kv: (kv[1], kv[0]))[-KEPT:]
-    write_whole(Path(path), {"v": 1, "keys": dict(newest)})
+    write_whole(Path(path), {"v": 1, "keys": dict(sorted(keys.items()))})
     Path(path).chmod(0o600)
 
 
 def add(path: Path, key: str) -> None:
-    """Record `key` as removed by the owner; an unreadable file is started afresh. OSError when it cannot be written."""
-    _write(path, {**(read(path) or {}), key: int(time.time())})
+    """Record `key` as removed by the owner. OSError when it cannot be written; Unreadable, the file untouched,
+    when the record there cannot be read."""
+    keys = read(path)
+    if keys is None:
+        raise Unreadable(str(path))
+    _write(path, {**keys, key: int(time.time())})
 
 
 def clear(path: Path, key: str) -> None:

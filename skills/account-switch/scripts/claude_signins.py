@@ -905,6 +905,8 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
             except OSError as e:
                 return False, (f"I removed {entry['label']}'s saved sign-in, but couldn't update my list "
                                f"({type(e).__name__}), so the card may still show it. Tap Forget again to tidy it.")
+    except forgotten_signins.Unreadable:
+        return False, forgotten_signins.NOT_REMOVED
     except (KeychainError, OSError) as e:
         return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
     return True, f"Forgot {entry['label']}. It is no longer saved on this computer."
