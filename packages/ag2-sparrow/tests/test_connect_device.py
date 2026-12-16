@@ -39,7 +39,7 @@ class Provision:
     """The provision-api's rotate-start and poll: `polls` answered in order (status, body), then the bearer."""
 
     def __init__(self, base: str, relay: str, *polls, start=None):
-        self.base, self.relay, self.polls, self.calls = base, relay, list(polls), []
+        self.base, self.relay, self.polls, self.calls, self.down = base, relay, list(polls), [], False
         host = base.split("/api")[0]
         self.start = start if start is not None else (200, {
             "device_code": DEVICE_CODE, "verify_url": host + VERIFY, "interval": 3, "expires_in": 900,
@@ -50,6 +50,8 @@ class Provision:
         if path.endswith("/connect/rotate-start"):
             return self.start
         if path.endswith("/connect/poll") and body.get("device_code") == DEVICE_CODE:
+            if self.down:
+                return 503, {"error": "unavailable"}
             if self.polls:
                 return self.polls.pop(0)
             return 200, {"relay_url": self.relay, "bearer": NEW_BEARER, "agent_id": AGENT, "intent": "rotate",
@@ -187,6 +189,95 @@ class DeviceFlow(unittest.TestCase):
                 self.assertEqual([c[0] for c in server.provision.calls], ["/api/connect/rotate-start"])
                 self.assertEqual(out, "")
                 self.assert_no_secret(out, err, why)
+
+
+class DeviceEdges(unittest.TestCase):
+    """The answers and seat states a connect --device run meets rarely; each is refused, never a crash."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp(prefix="dv")).resolve()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+        self.seat = self.tmp / "agent.bridge"
+
+    def opener(self, *answers):
+        answers = list(answers)
+
+        def op(req, timeout=None):
+            got = answers.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return _Resp(got[0], json.dumps(got[1]).encode())
+        return op
+
+    def test_bounds_ignore_bools_and_non_numbers(self):
+        self.assertEqual(cm._bounded(True, 7, 1, 10), 7)
+        self.assertEqual(cm._bounded("x", 7, 1, 10), 7)
+        self.assertEqual(cm._bounded(99, 7, 1, 10), 10)
+
+    def test_start_refuses_unreachable_failed_and_unparseable_answers(self):
+        ok = {"device_code": DEVICE_CODE, "interval": 3, "expires_in": 900, "intent": "rotate", "agent_id": AGENT}
+        for answer, words in ((urllib.error.URLError("down"), "could not reach"),
+                              ((500, {"error": "boom"}), "did not start the approval (HTTP 500, boom)"),
+                              ((200, dict(ok, verify_url="https://[bad/x")), "not a safe link")):
+            with self.subTest(words=words):
+                got, why = cm.device_start(BASE, AGENT, opener=self.opener(answer))
+                self.assertIsNone(got)
+                self.assertIn(words, why)
+
+    def test_collect_survives_a_transport_error_and_refuses_an_incomplete_answer(self):
+        pending = {"device_code": DEVICE_CODE, "verify_url": "x", "expires_at": time.time() + 900, "interval": 3}
+        got, why = cm.device_collect(BASE, pending, sleep=lambda s: None, opener=self.opener(
+            urllib.error.URLError("blip"), (200, {"relay_url": RELAY, "agent_id": AGENT})))
+        self.assertIsNone(got)
+        self.assertIn("had no relay_url, bearer or agent_id", why)
+
+    def test_a_pending_record_that_is_not_this_runs_is_ignored(self):
+        rec = {"device_code": DEVICE_CODE, "verify_url": "u", "expires_at": 1.0, "interval": 3, "base": BASE,
+               "agent_id": AGENT}
+        self.assertIsNotNone(cm._pending_record(json.dumps(rec).encode(), BASE, AGENT))
+        self.assertIsNone(cm._pending_record(b"not json", BASE, AGENT))
+        self.assertIsNone(cm._pending_record(json.dumps(rec).encode(), "https://other.example/api", AGENT))
+        self.assertIsNone(cm._pending_record(json.dumps(dict(rec, interval=True)).encode(), BASE, AGENT))
+
+    def test_pending_file_io_on_missing_odd_and_unwritable_seats(self):
+        self.assertEqual(cm.read_pending(self.seat, BASE, AGENT), (None, False), "no seat yet")
+        self.assertEqual(cm.write_pending(self.seat, None), "", "nothing to remove")
+        self.seat.mkdir()
+        (self.seat / "channels").write_text("a file where a dir belongs")
+        self.assertEqual(cm.read_pending(self.seat, BASE, AGENT), (None, False))
+        self.assertIn("could not be opened", cm.write_pending(self.seat, {"a": 1}))
+        (self.seat / "channels").unlink()
+        chan = self.seat / "channels" / "ag2space"
+        (chan / cm.DEVICE_PENDING).mkdir(parents=True)
+        self.assertEqual(cm.read_pending(self.seat, BASE, AGENT), (None, True), "there, but unreadable")
+        (chan / cm.DEVICE_PENDING).rmdir()
+        with mock.patch.object(cm, "_put_at", side_effect=OSError(28, "No space left on device")):
+            self.assertIn("could not be written (No space left on device)", cm.write_pending(self.seat, {"a": 1}))
+
+    def test_a_seat_that_cannot_be_written_is_named(self):
+        self.assertIn("is not a directory this user can write", cm.seat_writable_problem("no-such-relative/seat"))
+        chan = self.seat / "channels" / "ag2space"
+        chan.mkdir(parents=True)
+        (chan / ".env").symlink_to(self.tmp / "elsewhere")
+        self.assertIn(".env is not a regular file", cm.seat_writable_problem(self.seat))
+        (chan / ".env").unlink()
+        self.assertEqual(cm.seat_writable_problem(self.seat), "")
+        chan.chmod(0o500)
+        self.addCleanup(chan.chmod, 0o700)
+        if os.geteuid() != 0:
+            self.assertIn("is not a directory this user can write", cm.seat_writable_problem(self.seat))
+
+    def test_a_pending_file_that_cannot_be_written_shows_no_link_and_retires_nothing(self):
+        out = io.StringIO()
+        with mock.patch.object(cm, "write_pending", return_value="the seat could not be written (full)"), \
+                contextlib.redirect_stdout(out):
+            got, why = cm.device_connect(BASE, AGENT, seat=self.seat, opener=self.opener((200, {
+                "device_code": DEVICE_CODE, "verify_url": VERIFY, "interval": 3, "expires_in": 900,
+                "intent": "rotate", "agent_id": AGENT})))
+        self.assertIsNone(got)
+        self.assertIn("no approval link was shown, so the old token still works", why)
+        self.assertEqual(out.getvalue(), "")
 
 
 class FlushedLink(unittest.TestCase):
@@ -355,16 +446,14 @@ class ConnectDevice(AgentRootBase):
         with mock.patch.object(cm, "device_connect", side_effect=functools.partial(cm.device_connect, clock=clock)):
             return self.connect(provision)
 
-    class Unreachable(Provision):
-        def answer(self, path, body):
-            if path.endswith("/connect/poll"):
-                self.calls.append((path, body))
-                return 503, {"error": "unavailable"}
-            return super().answer(path, body)
+    def unreachable(self):
+        down = Provision(BASE, RELAY, start=(500, {}))
+        down.down = True
+        return down
 
     def test_a_transient_failure_on_resume_past_the_link_keeps_the_record_and_a_rerun_installs(self):
         self.seed_pending(expires_at=time.time() - 120)
-        down = self.Unreachable(BASE, RELAY, start=(500, {}))
+        down = self.unreachable()
         rc, out, err = self.connect_at(down, 10)
         self.assertEqual(rc, cli.EXIT_UNUSABLE)
         self.assertIn("could not reach", err)
@@ -374,25 +463,38 @@ class ConnectDevice(AgentRootBase):
         self.assert_resumed_and_installed(Provision(BASE, RELAY, start=(500, {})))
 
     def test_a_confirmed_gone_on_resume_clears_the_record_and_starts_a_new_approval(self):
-        self.seed_pending(expires_at=time.time() - 120)
-
-        class Gone(Provision):
-            def answer(self, path, body):
-                if path.endswith("/connect/poll") and len([c for c in self.calls if c[0] == path]) == 0:
-                    self.calls.append((path, body))
-                    return 404, {"error": "unknown or expired device_code", "state": "gone"}
-                return super().answer(path, body)
-        provision = Gone(BASE, RELAY)
+        self.seed_pending(expires_at=time.time() - 120, device_code="rot.gone-UUUU1111")
+        provision = Provision(BASE, RELAY)
         rc, out, err = self.connect(provision)
         self.assertEqual(rc, 0, err)
         self.assertIn("can no longer be collected", out)
         self.assertEqual([c[0] for c in provision.calls][:2], ["/api/connect/poll", "/api/connect/rotate-start"])
+        self.assertEqual(provision.calls[0][1], {"device_code": "rot.gone-UUUU1111"})
         self.assertEqual((self.seat() / "token").read_text(), f"{RELAY}|{NEW_BEARER}\n")
         self.assertFalse(self.pending().exists())
+        self.assertNotIn("rot.gone-UUUU1111", out + err)
+
+    def test_an_answer_for_another_agent_or_an_untrusted_relay_writes_nothing(self):
+        for answer, words in (({"agent_id": "@other:ag2.space"}, "answered a token for @other:ag2.space"),
+                              ({"relay_url": "https://evil.example/relay"}, "the seat was not written")):
+            with self.subTest(words=words):
+                provision = Provision(BASE, RELAY)
+                base_answer = provision.answer
+
+                def answer(path, body, extra=answer, real=base_answer):
+                    status, out = real(path, body)
+                    return (status, dict(out, **extra)) if status == 200 and "bearer" in out else (status, out)
+                provision.answer = answer
+                rc, out, err = self.connect(provision)
+                self.assertEqual(rc, cli.EXIT_UNUSABLE)
+                self.assertIn(words, err)
+                self.assertFalse((self.seat() / "token").exists())
+                self.assertFalse(self.pending().exists())
+                self.assertNotIn(NEW_BEARER, out + err)
 
     def test_a_transient_failure_past_the_recovery_deadline_clears_the_record(self):
         self.seed_pending(expires_at=time.time() - 3600, collected_at=time.time() - 250)
-        down = self.Unreachable(BASE, RELAY, start=(500, {}))
+        down = self.unreachable()
         rc, out, err = self.connect_at(down, 30)
         self.assertEqual(rc, cli.EXIT_UNUSABLE)
         self.assertIn("could not reach", err)
@@ -402,6 +504,29 @@ class ConnectDevice(AgentRootBase):
         self.assertFalse(self.pending().exists())
         for text in (out, err):
             self.assertNotIn(DEVICE_CODE, text)
+
+    def test_codex_connect_device_with_no_agent_refuses_before_any_request(self):
+        from ag2_sparrow.adapters.codex import connect_cli as codex
+        provision = Provision(BASE, RELAY)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=provision.urlopen), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = codex.main(["connect", "--experimental-connect", "--device", "--base", BASE])
+        self.assertEqual(rc, cm.EXIT_UNUSABLE)
+        self.assertIn("connect --device needs --agent", err.getvalue())
+        self.assertIn("no approval was started", err.getvalue())
+        self.assertEqual(provision.calls, [])
+
+    def test_the_default_agent_is_the_one_install_here_and_several_refuse(self):
+        jobs = {"a": "@one:ag2.space", "b": "@two:ag2.space", "c": ""}
+        with mock.patch.object(cli.cb.cm, "installed_jobs", return_value=["a", "c"]), \
+                mock.patch.object(cli.cb.cm, "recorded_agent", side_effect=jobs.get):
+            self.assertEqual(cli.cb.device_agent(LA, ""), ("@one:ag2.space", ""))
+            self.assertEqual(cli.cb.device_agent(LA, " @given:ag2.space "), ("@given:ag2.space", ""))
+        with mock.patch.object(cli.cb.cm, "installed_jobs", return_value=["a", "b"]), \
+                mock.patch.object(cli.cb.cm, "recorded_agent", side_effect=jobs.get):
+            agent, why = cli.cb.device_agent(LA, None)
+        self.assertEqual(agent, "")
+        self.assertIn("2 agents are installed here (@one:ag2.space, @two:ag2.space)", why)
 
     def test_code_and_device_are_exclusive(self):
         with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):

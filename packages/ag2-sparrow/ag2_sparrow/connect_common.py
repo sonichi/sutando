@@ -2721,8 +2721,8 @@ def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[di
     if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and len(code) > len(ROTATE_CODE_PREFIX)
             and answer.get("intent") == "rotate" and answer.get("agent_id") == agent_id and isinstance(url, str)):
         return None, f"s.space's answer is not a token rotation for {agent_id}; nothing was changed"
-    url = urllib.parse.urljoin(base.rstrip("/") + "/", url)
     try:
+        url = urllib.parse.urljoin(base.rstrip("/") + "/", url)
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "").lower()
     except ValueError:
@@ -2977,9 +2977,6 @@ def _settled(seat, rec: dict, got, why: str, outcome: str, clock) -> "tuple[dict
         return None, (f"{why}, and the window to collect an approved token has closed; if it was approved, the old "
                       "token was retired with it: run connect --device again for a new approval")
     write_pending(seat, None)
-    if outcome == "gone" and rec.get("collected_at"):
-        why = ("the token approved earlier can no longer be collected and the old token was retired with it; "
-               "run connect --device again for a new approval")
     return None, why
 
 
