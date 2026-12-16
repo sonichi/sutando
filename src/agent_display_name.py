@@ -40,6 +40,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,9 +58,12 @@ WHOAMI_TOOL = "ag2.whoami"
 MCP_PROTOCOL_VERSION = "2025-06-18"
 MCP_REPLY_MAX = 1 << 20
 MAX_TOKENS = 4  # each is a mint on its agent's rate limit
+# The whole whoami tier; with the profile tier's 2 x 5 s it stays inside the voice wrapper's 20 s.
+WHOAMI_BUDGET = 8.0
+ATTEMPT_SETUP_S = 3  # ag2_sparrow.mcp_auth's HTTP_TIMEOUT_S, for each of discovery and the mint
 
 Fetch = Callable[[str], bytes]
-Whoami = Callable[[str], Mapping]  # a relay token (`url|secret`) -> ag2.whoami's answer for its agent
+Whoami = Callable[[str, float], Mapping]  # (relay token `url|secret`, monotonic deadline) -> ag2.whoami's answer
 
 
 def clean(name: object) -> str:
@@ -98,31 +102,43 @@ def bridge_token(environ: Optional[Mapping[str, str]] = None) -> str:
 
 def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None,
                  workspace: Optional[Path] = None) -> list:
-    """Relay tokens (`url|secret`) this install holds for its own connections, the row recorded for `mxid`
-    first: the record's rows on `mxid`'s server and the channel's `AG2_REMOTE_TOKEN_<INST>` launch keys (never
-    another worker's), then `bridge_token`. whoami_name drops one that answers for another agent."""
+    """Relay tokens (`url|secret`) this install holds for its own connections, in order: the row recorded
+    for `mxid`, `bridge_token`, the record's other rows on `mxid`'s server, the channel's
+    `AG2_REMOTE_TOKEN_<INST>` launch keys (never another worker's). A process whose credentials were handed in
+    reads only `bridge_token`. whoami_name drops a token that answers for another agent."""
     import connections
+    from channel_token import credentials_injected  # it also puts the shared credential contract on the path
     env = os.environ if environ is None else environ
+    if credentials_injected(env):
+        return [t for t in (bridge_token(env),) if connections.gateway_url_of(t)]
     server = connections.server_of_mxid(mxid)
     every = [r for r in connections.read_rows(workspace) if isinstance(r, dict)]
     workers = {r.get("token_ref") for r in every if r.get("worker") and r.get("agent_mxid") != mxid}
     rows = [r for r in every if not r.get("disabled") and str(r.get("server") or "").lower() == server
             and r.get("token_ref") not in workers]
+
+    def row_tokens(own: bool) -> list:
+        out = []
+        for row in rows:
+            if (row.get("agent_mxid") == mxid) == own:
+                with contextlib.suppress(Exception):
+                    out.append(connections.connection_credential(row, env)[1])
+        return out
+
+    def launch_keys() -> list:
+        return [t for k, t in connections.channel_launch_keys(env).items() if k not in workers]
+
     found = []
-    for row in sorted(rows, key=lambda r: r.get("agent_mxid") != mxid):
+    for tier in (lambda: row_tokens(True), lambda: [bridge_token(env)], lambda: row_tokens(False), launch_keys):
         with contextlib.suppress(Exception):
-            found.append(connections.connection_credential(row, env)[1])
-    with contextlib.suppress(Exception):
-        found.extend(t for k, t in connections.channel_launch_keys(env).items() if k not in workers)
-    with contextlib.suppress(Exception):
-        found.append(bridge_token(env))
+            found.extend(tier())
     return [t for t in dict.fromkeys(found) if connections.gateway_url_of(t)][:MAX_TOKENS]
 
 
-def ask_whoami(token: str) -> Mapping:
+def ask_whoami(token: str, deadline: float) -> Mapping:
     """ag2.whoami as the agent the relay `token` belongs to. Its relay exchanges the secret for a short-lived
     MCP token (ag2_sparrow.mcp_auth's discovery and mint), sent only to the MCP endpoint the relay names;
-    neither is kept. Raises on any failure."""
+    neither is kept. The call gets what is left until `deadline` (time.monotonic). Raises on any failure."""
     import connections
     auth = connections._mcp_auth()
     secret = connections.secret_of(token)
@@ -134,7 +150,10 @@ def ask_whoami(token: str) -> Mapping:
         "Accept": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "User-Agent": auth.USER_AGENT})
     try:
         # No redirect: urllib would carry the bearer to wherever it points.
-        with urllib.request.build_opener(auth._NoRedirect).open(req, timeout=PROFILE_TIMEOUT) as resp:
+        left = min(PROFILE_TIMEOUT, deadline - time.monotonic())
+        if left <= 0:
+            raise TimeoutError("the whoami tier is out of time")
+        with urllib.request.build_opener(auth._NoRedirect).open(req, timeout=left) as resp:
             result = json.loads(resp.read(MCP_REPLY_MAX)).get("result")
     except urllib.error.HTTPError as e:
         e.close()
@@ -157,9 +176,13 @@ def whoami_name(mxid: str, whoami: Optional[Whoami] = None, environ: Optional[Ma
     agent's answers for `mxid` (another agent's answer is never taken)."""
     if not MXID.match(mxid or ""):
         return ""
+    deadline = time.monotonic() + WHOAMI_BUDGET
     for token in relay_tokens(mxid, environ, workspace):
+        # A try may take discovery and the mint at their full timeout before the call's share.
+        if deadline - time.monotonic() <= 2 * ATTEMPT_SETUP_S:
+            break
         try:
-            actor = (whoami or ask_whoami)(token).get("actor")
+            actor = (whoami or ask_whoami)(token, deadline).get("actor")
         except Exception:  # noqa: BLE001 - a refused or unreachable credential leaves the next one
             continue
         if isinstance(actor, dict) and actor.get("id") == mxid:

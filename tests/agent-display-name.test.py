@@ -336,6 +336,45 @@ class AuthenticatedNameTest(Fixture):
         with self.rows():
             self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
 
+    def test_the_bridge_credential_is_tried_before_unrelated_launch_keys(self):
+        srv = self.serve()
+        env_file = self.tmp / "claude" / "channels" / "ag2space" / ".env"
+        env_file.write_text(env_file.read_text() + "".join(
+            f"AG2_REMOTE_TOKEN_LANE{i}='{srv.base}|another-agents-secret-{i}'\n" for i in range(adn.MAX_TOKENS)))
+        with self.rows():
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+
+    def test_a_process_handed_its_credential_reads_no_host_credential(self):
+        srv = self.serve(secret="the-host-file-holds-another-token")
+        row = {"agent_mxid": MXID, "instance": "s_dspace", "server": "example.invalid", "gateway_url": srv.base,
+               "token_ref": "ROW_ONLY_TOKEN_FIXTURE"}
+        handed = {"GATEWAY_CREDENTIALS_INJECTED": "1", "REMOTE_TASK_TOKEN": f"{srv.base}|{RELAY_SECRET}",
+                  "ROW_ONLY_TOKEN_FIXTURE": f"{srv.base}|host-row-secret"}
+        with self.rows(row), mock.patch.dict(os.environ, handed), \
+                mock.patch("connections.connection_credential", side_effect=AssertionError("host read")) as read:
+            self.assertEqual(adn.relay_tokens(MXID), [f"{srv.base}|{RELAY_SECRET}"])
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+        read.assert_not_called()
+
+    def test_slow_credentials_stop_at_the_tier_budget(self):
+        clock, asked = [1000.0], []
+
+        def whoami(step, answer_for):
+            def ask(token, deadline):
+                asked.append(token)
+                clock[0] += step
+                return {"actor": {"id": answer_for.get(token, ""), "display_name": DISPLAY}}
+            return ask
+        tokens = ["https://a.invalid|one", "https://b.invalid|two"]
+        mine = {tokens[1]: MXID}
+        with mock.patch.object(adn, "relay_tokens", return_value=tokens), \
+                mock.patch.object(adn.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(adn.whoami_name(MXID, whoami(adn.WHOAMI_BUDGET - 1, mine)), "")
+            self.assertEqual(asked, tokens[:1])
+            asked.clear()
+            self.assertEqual(adn.whoami_name(MXID, whoami(0.5, mine)), DISPLAY)
+            self.assertEqual(asked, tokens)
+
     def test_a_credential_answering_for_another_agent_names_no_one(self):
         srv = self.serve(actor_id="@someone-else.agent:example.invalid")
         with self.rows():
