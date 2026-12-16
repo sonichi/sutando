@@ -906,7 +906,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
                 return False, (f"I removed {entry['label']}'s saved sign-in, but couldn't update my list "
                                f"({type(e).__name__}), so the card may still show it. Tap Forget again to tidy it.")
     except forgotten_signins.Unreadable:
-        return False, forgotten_signins.NOT_REMOVED
+        return False, forgotten_signins.not_removed(forgotten_signins.path_of(ws, "claude"))
     except (KeychainError, OSError) as e:
         return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
     return True, f"Forgot {entry['label']}. It is no longer saved on this computer."
@@ -1021,7 +1021,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 seen[dkey] = {"fp": fp, "key": key}
                 continue
             if entry is None and removed is None:
-                left.append({"key": dkey, "why": forgotten_signins.UNREAD, "retry": True})
+                left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.path_of(ws, "claude")), "retry": True})
                 continue
             if entry is None and key in removed:
                 forgotten += 1

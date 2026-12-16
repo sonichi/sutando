@@ -72,9 +72,11 @@ index or folder only what was left, once each moved copy reads back here. No Key
 dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).
 `import-desktop` does not add a desktop copy of a recorded account again: it counts it in `forgotten` and leaves
 the desktop's copy where it is. Saving that account again on purpose (`save-current` with it signed in, `adopt`
-of a new sign-in) takes it off the record. If the record exists but cannot be read, it is never written over:
+of a new sign-in) takes it off the record. If the record exists but is not, as a whole, what this version writes
+(invalid JSON, or valid JSON with any entry out of shape, another `v`, or an unknown field), it is never written over:
 `import-desktop` adds nothing new and reports each such copy in `left` with `retry: true`, and `forget` is
-refused with nothing removed, until the file is put right by hand (deleting it gives up the earlier removals).
+refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
+workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}

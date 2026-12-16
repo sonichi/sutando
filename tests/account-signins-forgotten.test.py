@@ -29,6 +29,7 @@ import importlib.util
 import io
 import json
 import stat
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -135,7 +136,7 @@ class Claude(one.ClaudeBase):
         items = self.items()
         got = cs.import_desktop(self.ws, self.store, retire=True)
         self.assertEqual((got["imported"], got["forgotten"], got["duplicates"], got["retired"]), ([], 0, 2, 2))
-        self.assertEqual(got["left"], [{"key": "a" * 16, "why": gone.UNREAD, "retry": True}])
+        self.assertEqual(got["left"], [{"key": "a" * 16, "why": gone.unread(self.record), "retry": True}])
         self.assertEqual(self.saved(), {KA2, KB})
         self.assertEqual({(i["s"], i["a"]) for i in items}, {(i["s"], i["a"]) for i in self.items()}, "nothing deleted")
         self.assertIn("a" * 16, json.loads((self.store / "index.json").read_text()), "left for a later run")
@@ -145,7 +146,7 @@ class Claude(one.ClaudeBase):
         self.record.write_text("{not json")
         items = self.items()
         rc, out = cli(cs, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "forget", KB])
-        self.assertEqual((rc, out), (1, {"ok": False, "say": gone.NOT_REMOVED}))
+        self.assertEqual((rc, out), (1, {"ok": False, "say": gone.not_removed(self.record)}))
         self.assertEqual(self.record.read_text(), "{not json", "the record is left exactly as it is")
         self.assertEqual(self.saved(), {KA2, KB}, "nothing was removed")
         self.assertEqual(items, self.items())
@@ -159,6 +160,80 @@ class Claude(one.ClaudeBase):
         got = cs.import_desktop(self.ws, self.store)
         self.assertEqual((got["imported"], got["forgotten"], got["left"]), ([], 2, []))
         self.assertEqual(self.saved(), {KA2})
+
+    def shapes(self):
+        """Documents that parse as JSON and are not, as a whole, the record: each holds KA's removal or lost it."""
+        good = {KA: 1700000000}
+        return {
+            "a damaged time on a real key": {"v": 1, "keys": {KA: "soon"}},
+            "a time that is null": {"v": 1, "keys": {KA: None}},
+            "a time that is true": {"v": 1, "keys": {KA: True}},
+            "a time that is a fraction": {"v": 1, "keys": {KA: 1.5}},
+            "a time before zero": {"v": 1, "keys": {KA: -1}},
+            "a key that is not 16 hex": {"v": 1, "keys": {**good, "not-a-key": 1}},
+            "a key in capitals": {"v": 1, "keys": {**good, "A" * 16: 1}},
+            "keys missing": {"v": 1},
+            "keys a list": {"v": 1, "keys": [KA]},
+            "another version": {"v": 2, "keys": good},
+            "a version that is true": {"v": True, "keys": good},
+            "no version": {"keys": good},
+            "a list at the top": [good],
+            "a field this version does not know": {"v": 1, "keys": good, "note": "x"},
+        }
+
+    def test_valid_json_out_of_shape_is_unread_as_a_whole_and_never_written_over(self):
+        cs.forget(self.ws, self.cdir, KA)
+        items = self.items()
+        for name, doc in self.shapes().items():
+            with self.subTest(name):
+                text = json.dumps(doc)
+                self.record.write_text(text)
+                self.assertIsNone(gone.read(self.record))
+                got = cs.import_desktop(self.ws, self.store)
+                self.assertEqual((got["imported"], got["forgotten"], got["left"]),
+                                 ([], 0, [{"key": "a" * 16, "why": gone.unread(self.record), "retry": True}]))
+                self.assertIn("state/claude-signins-forgotten.json", got["left"][0]["why"])
+                rc, out = cli(cs, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "forget", KB])
+                self.assertEqual((rc, out), (1, {"ok": False, "say": gone.not_removed(self.record)}))
+                self.sign_in(self.cdir, ACCT_A2, oauth("a2-again"))       # a save of another account: no rewrite either
+                cs.save_current(self.ws, self.cdir)
+                self.assertEqual(self.record.read_text(), text, "the file is left byte for byte")
+                self.assertEqual(self.saved(), {KA2, KB}, "nothing removed, nothing brought back")
+        self.assertEqual({(i["s"], i["a"]) for i in items if i["s"] == cs.SAVED_SERVICE},
+                         {(i["s"], i["a"]) for i in self.items() if i["s"] == cs.SAVED_SERVICE})
+
+    def fresh(self):
+        """The store's modules loaded anew, as a process started later has them: nothing carried but the disk."""
+        scripts = ROOT / "skills" / "account-switch" / "scripts"
+        mods = {}
+        for name in ("forgotten_signins", "claude_signins"):
+            spec = importlib.util.spec_from_file_location(name, scripts / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, mods):
+            for name, mod in mods.items():
+                mod.__spec__.loader.exec_module(mod)
+        store = mods["claude_signins"]
+        self.assertIsNot(store, cs)
+        self.assertIs(store.forgotten_signins, mods["forgotten_signins"])
+        patch = mock.patch.object(store, "_profile_get", side_effect=self.profile)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return store
+
+    def test_after_a_restart_the_removed_account_is_still_held_back(self):
+        argv = ["--workspace", str(self.ws), "--config-dir", str(self.cdir)]
+        self.assertEqual(cli(self.fresh(), argv + ["forget", KA])[0], 0)
+        text = json.dumps({"v": 1, "keys": {KA: "damaged"}})
+        self.record.write_text(text)
+        self.assertEqual(cli(self.fresh(), argv + ["forget", KB]),
+                         (1, {"ok": False, "say": gone.not_removed(self.record)}))
+        for _ in range(2):
+            rc, got = cli(self.fresh(), argv + ["import-desktop", str(self.store)])
+            self.assertEqual((rc, got["ok"], got["imported"], got["forgotten"]), (0, True, [], 0))
+            self.assertEqual([x["key"] for x in got["left"]], ["a" * 16])
+        rc, listed = cli(self.fresh(), argv + ["list"])
+        self.assertEqual({s["key"] for s in listed["saved"]}, {KA2, KB})
+        self.assertEqual(self.record.read_text(), text)
 
     def test_a_removal_that_cannot_be_recorded_removes_nothing(self):
         self.record.parent.joinpath(self.record.name).mkdir()           # a folder where the record goes
@@ -188,6 +263,8 @@ class Claude(one.ClaudeBase):
             gone.add(path, KA)
         gone.clear(path, KA)
         self.assertEqual(json.loads(path.read_text()), {"v": 1, "keys": []}, "never written over")
+        path.write_text(json.dumps({"v": 1, "keys": {KA: 0, KB: 1700000000}}))
+        self.assertEqual(gone.read(path), {KA: 0, KB: 1700000000})
 
     def test_an_account_saved_again_stays_saved_when_the_record_cannot_be_updated(self):
         cs.forget(self.ws, self.cdir, KA)
@@ -232,11 +309,11 @@ class Codex(one.Keychain):
         xs.forget(self.ws, self.ka)
         self.record.write_text("[]")
         rc, out = cli(xs, ["--workspace", str(self.ws), "forget", self.kb])
-        self.assertEqual((rc, out), (1, {"ok": False, "say": gone.NOT_REMOVED}))
+        self.assertEqual((rc, out), (1, {"ok": False, "say": gone.not_removed(self.record)}))
         self.assertEqual(self.record.read_text(), "[]", "the record is left exactly as it is")
         got = xs.import_desktop(self.ws, [self.store], retire=True)
         self.assertEqual((got["imported"], got["forgotten"]), ([], 0))
-        self.assertEqual(got["left"], [{"file": f"{self.ka}.json", "why": gone.UNREAD, "retry": True}])
+        self.assertEqual(got["left"], [{"file": f"{self.ka}.json", "why": gone.unread(self.record), "retry": True}])
         self.assertTrue((self.store / f"{self.ka}.json").exists())
         self.assertEqual([s["key"] for s in xs.saved(self.ws)], [self.kb], "neither removed nor brought back")
 

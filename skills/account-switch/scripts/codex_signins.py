@@ -262,7 +262,7 @@ def forget(ws: Path, key: str, current_key: str = "") -> tuple:
             forgotten_signins.add(forgotten_signins.path_of(ws, "codex"), key)
             _write_index(ws, accounts)
         except forgotten_signins.Unreadable:
-            return False, forgotten_signins.NOT_REMOVED
+            return False, forgotten_signins.not_removed(forgotten_signins.path_of(ws, "codex"))
         except OSError as e:
             return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
         _drop_parts(key, entry["gen"], entry["parts"])
@@ -402,7 +402,7 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
             alias = () if file_key == key else (file_key,)
             entry = accounts.get(key)
             if entry is None and removed is None:
-                left.append({"file": path.name, "why": forgotten_signins.UNREAD, "retry": True})
+                left.append({"file": path.name, "why": forgotten_signins.unread(forgotten_signins.path_of(ws, "codex")), "retry": True})
                 continue
             if entry is None and key in removed:
                 forgotten += 1
