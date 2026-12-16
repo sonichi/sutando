@@ -100,39 +100,43 @@ def bridge_token(environ: Optional[Mapping[str, str]] = None) -> str:
     return f"{got.url}|{got.token}" if got.url and got.token and not got.fatal else ""
 
 
-def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None,
-                 workspace: Optional[Path] = None) -> list:
-    """Relay tokens (`url|secret`) this install holds for its own connections, in order: the row recorded
-    for `mxid`, `bridge_token`, the record's other rows on `mxid`'s server, the channel's
-    `AG2_REMOTE_TOKEN_<INST>` launch keys (never another worker's). A process whose credentials were handed in
-    reads only `bridge_token`. whoami_name drops a token that answers for another agent."""
+def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None, workspace: Optional[Path] = None):
+    """Yield, lazily and at most MAX_TOKENS, the relay tokens (`url|secret`) this install holds for its own
+    connections: the row recorded for `mxid`, `bridge_token`, the record's other rows on `mxid`'s server, the
+    channel's `AG2_REMOTE_TOKEN_<INST>` launch keys (never another worker's). A seat, or a process whose
+    credentials were handed in, yields only `bridge_token`. whoami_name drops one that answers for another agent."""
     import connections
     from channel_token import credentials_injected  # it also puts the shared credential contract on the path
+    from gateway_credential_sources import is_seat
     env = os.environ if environ is None else environ
-    if credentials_injected(env):
-        return [t for t in (bridge_token(env),) if connections.gateway_url_of(t)]
-    server = connections.server_of_mxid(mxid)
-    every = [r for r in connections.read_rows(workspace) if isinstance(r, dict)]
-    workers = {r.get("token_ref") for r in every if r.get("worker") and r.get("agent_mxid") != mxid}
-    rows = [r for r in every if not r.get("disabled") and str(r.get("server") or "").lower() == server
-            and r.get("token_ref") not in workers]
+    rows, workers, host = [], set(), not (credentials_injected(env) or is_seat(env))
+    if host:
+        server = connections.server_of_mxid(mxid)
+        every = [r for r in connections.read_rows(workspace) if isinstance(r, dict)]
+        workers = {r.get("token_ref") for r in every if r.get("worker") and r.get("agent_mxid") != mxid}
+        rows = [r for r in every if not r.get("disabled") and str(r.get("server") or "").lower() == server
+                and r.get("token_ref") not in workers]
 
-    def row_tokens(own: bool) -> list:
-        out = []
+    def row_tokens(own: bool):
         for row in rows:
             if (row.get("agent_mxid") == mxid) == own:
                 with contextlib.suppress(Exception):
-                    out.append(connections.connection_credential(row, env)[1])
-        return out
+                    yield connections.connection_credential(row, env)[1]
 
-    def launch_keys() -> list:
-        return [t for k, t in connections.channel_launch_keys(env).items() if k not in workers]
+    def launch_keys():
+        return (t for k, t in connections.channel_launch_keys(env).items() if k not in workers) if host else ()
 
-    found = []
+    seen = set()
     for tier in (lambda: row_tokens(True), lambda: [bridge_token(env)], lambda: row_tokens(False), launch_keys):
-        with contextlib.suppress(Exception):
-            found.extend(tier())
-    return [t for t in dict.fromkeys(found) if connections.gateway_url_of(t)][:MAX_TOKENS]
+        try:
+            for token in tier():
+                if token not in seen and connections.gateway_url_of(token):
+                    seen.add(token)
+                    yield token
+                    if len(seen) >= MAX_TOKENS:
+                        return
+        except Exception:  # noqa: BLE001 - an unreadable source leaves the next one
+            continue
 
 
 def ask_whoami(token: str, deadline: float) -> Mapping:
@@ -177,16 +181,25 @@ def whoami_name(mxid: str, whoami: Optional[Whoami] = None, environ: Optional[Ma
     if not MXID.match(mxid or ""):
         return ""
     deadline = time.monotonic() + WHOAMI_BUDGET
-    for token in relay_tokens(mxid, environ, workspace):
+
+    def room() -> bool:
         # A try may take discovery and the mint at their full timeout before the call's share.
-        if deadline - time.monotonic() <= 2 * ATTEMPT_SETUP_S:
-            break
-        try:
-            actor = (whoami or ask_whoami)(token, deadline).get("actor")
-        except Exception:  # noqa: BLE001 - a refused or unreachable credential leaves the next one
-            continue
-        if isinstance(actor, dict) and actor.get("id") == mxid:
-            return clean(actor.get("display_name"))
+        return deadline - time.monotonic() > 2 * ATTEMPT_SETUP_S
+
+    try:
+        tokens = relay_tokens(mxid, environ, workspace)
+        while room():
+            token = next(tokens, None)
+            if token is None or not room():
+                break
+            try:
+                actor = (whoami or ask_whoami)(token, deadline).get("actor")
+            except Exception:  # noqa: BLE001 - a refused or unreachable credential leaves the next one
+                continue
+            if isinstance(actor, dict) and actor.get("id") == mxid:
+                return clean(actor.get("display_name"))
+    except Exception:  # noqa: BLE001 - no readable credential leaves the next tier
+        pass
     return ""
 
 

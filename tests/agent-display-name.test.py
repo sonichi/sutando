@@ -352,7 +352,7 @@ class AuthenticatedNameTest(Fixture):
                   "ROW_ONLY_TOKEN_FIXTURE": f"{srv.base}|host-row-secret"}
         with self.rows(row), mock.patch.dict(os.environ, handed), \
                 mock.patch("connections.connection_credential", side_effect=AssertionError("host read")) as read:
-            self.assertEqual(adn.relay_tokens(MXID), [f"{srv.base}|{RELAY_SECRET}"])
+            self.assertEqual(list(adn.relay_tokens(MXID)), [f"{srv.base}|{RELAY_SECRET}"])
             self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
         read.assert_not_called()
 
@@ -367,13 +367,56 @@ class AuthenticatedNameTest(Fixture):
             return ask
         tokens = ["https://a.invalid|one", "https://b.invalid|two"]
         mine = {tokens[1]: MXID}
-        with mock.patch.object(adn, "relay_tokens", return_value=tokens), \
+        with mock.patch.object(adn, "relay_tokens", side_effect=lambda *a, **k: iter(tokens)), \
                 mock.patch.object(adn.time, "monotonic", lambda: clock[0]):
             self.assertEqual(adn.whoami_name(MXID, whoami(adn.WHOAMI_BUDGET - 1, mine)), "")
             self.assertEqual(asked, tokens[:1])
             asked.clear()
             self.assertEqual(adn.whoami_name(MXID, whoami(0.5, mine)), DISPLAY)
             self.assertEqual(asked, tokens)
+
+    def test_a_seat_reads_its_own_token_file_and_no_host_credential(self):
+        srv = self.serve(secret="the-host-file-holds-another-token")
+        seat_env, token_file = self.tmp / "seat.env", self.tmp / "seat-token"
+        seat_env.write_text(f"AGENT_MXID={MXID}\n")
+        row = {"agent_mxid": MXID, "instance": "s_dspace", "server": "example.invalid", "gateway_url": srv.base,
+               "token_ref": "ROW_ONLY_TOKEN_FIXTURE"}
+        seat = {"REMOTE_TASK_SEAT": "1", "AG2_DEVICE_ENV": str(seat_env), "REMOTE_TASK_TOKEN_FILE": str(token_file),
+                "ROW_ONLY_TOKEN_FIXTURE": f"{srv.base}|host-row-secret",
+                "AG2_REMOTE_TOKEN_S_DSPACE": f"{srv.base}|host-lane-secret"}
+        with self.rows(row), mock.patch.dict(os.environ, seat), \
+                mock.patch("connections.connection_credential", side_effect=AssertionError("host read")) as read:
+            self.assertEqual(list(adn.relay_tokens(MXID)), [])  # its token file is not written yet
+            token_file.write_text(f"{srv.base}|{RELAY_SECRET}\n")
+            self.assertEqual(list(adn.relay_tokens(MXID)), [f"{srv.base}|{RELAY_SECRET}"])
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+        read.assert_not_called()
+
+    def test_slow_credential_reads_count_against_the_budget(self):
+        clock, reads, asked = [1000.0], [], []
+        rows = [{"agent_mxid": MXID if i == 0 else "", "server": "example.invalid", "token_ref": f"REF{i}"}
+                for i in range(4)]
+
+        def read(row, env):
+            reads.append(row["token_ref"])
+            clock[0] += 0.1 if row["agent_mxid"] else 5
+            return "", f"https://r{row['token_ref']}.invalid|s"
+
+        def whoami(answer_for):
+            def ask(token, deadline):
+                asked.append(token)
+                return {"actor": {"id": answer_for, "display_name": DISPLAY}}
+            return ask
+        with self.rows(*rows), mock.patch("connections.connection_credential", side_effect=read), \
+                mock.patch.object(adn, "bridge_token", return_value=""), \
+                mock.patch.object(adn.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(adn.whoami_name(MXID, whoami(MXID)), DISPLAY)
+            self.assertEqual(reads, ["REF0"])
+            reads.clear()
+            start = clock[0]
+            self.assertEqual(adn.whoami_name(MXID, whoami("@someone-else.agent:example.invalid")), "")
+            self.assertEqual(reads, ["REF0", "REF1"])
+            self.assertLessEqual(clock[0] - start, adn.WHOAMI_BUDGET)
 
     def test_a_credential_answering_for_another_agent_names_no_one(self):
         srv = self.serve(actor_id="@someone-else.agent:example.invalid")
