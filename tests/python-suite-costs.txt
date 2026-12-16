@@ -38,6 +38,7 @@
 6 tests/ag2-sparrow-cloud-session-contract.test.py
 23 tests/ag2-sparrow-codex-connector.test.py
 119 tests/ag2-sparrow-codex-local-connect.test.py
+80 tests/ag2-sparrow-connect-device.test.py
 0 tests/ag2-sparrow-drift.test.py
 37 tests/ag2-sparrow-hatch-served-setup.test.py
 0 tests/ag2-sparrow-held-start.test.py
