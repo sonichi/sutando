@@ -40,6 +40,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -177,11 +178,21 @@ def ask_whoami(token: str, deadline: float) -> Mapping:
 def whoami_name(mxid: str, whoami: Optional[Whoami] = None, environ: Optional[Mapping[str, str]] = None,
                 workspace: Optional[Path] = None) -> str:
     """`mxid`'s display name as ag2.whoami gives it to the agent itself; '' when no relay token of this
-    agent's answers for `mxid` (another agent's answer is never taken)."""
+    agent's answers for `mxid` within WHOAMI_BUDGET (another agent's answer is never taken)."""
     if not MXID.match(mxid or ""):
         return ""
     deadline = time.monotonic() + WHOAMI_BUDGET
+    got: list = []
+    # Socket timeouts bound each read, not a slow transfer: the budget is a hard wall-clock bound.
+    worker = threading.Thread(target=lambda: got.append(_whoami_tries(mxid, whoami, environ, workspace, deadline)),
+                              daemon=True)
+    worker.start()
+    worker.join(WHOAMI_BUDGET)
+    return got[0] if got else ""
 
+
+def _whoami_tries(mxid: str, whoami: Optional[Whoami], environ: Optional[Mapping[str, str]],
+                  workspace: Optional[Path], deadline: float) -> str:
     def room() -> bool:
         # A try may take discovery and the mint at their full timeout before the call's share.
         return deadline - time.monotonic() > 2 * ATTEMPT_SETUP_S

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -230,8 +231,11 @@ class _Server(http.server.ThreadingHTTPServer):
 
     def __init__(self, actor_id=MXID):
         super().__init__(("127.0.0.1", 0), _Handler)
-        self.actor_id, self.seen = actor_id, []
+        self.actor_id, self.seen, self.mcp_delay = actor_id, [], 0.0
         self.base = f"http://127.0.0.1:{self.server_address[1]}"
+
+    def handle_error(self, request, client_address):
+        pass  # a client that gave up on a delayed answer
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -260,6 +264,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/v1/mcp/agent-access-tokens" and method == "POST" and auth == f"Bearer {RELAY_SECRET}":
             return self._answer(200, {"access_token": ACCESS, "expires_in": 900})
         if path == "/mcp" and method == "POST" and auth == f"Bearer {ACCESS}":
+            time.sleep(srv.mcp_delay)
             answer = {"actor": {"id": srv.actor_id, "kind": "agent", "display_name": DISPLAY}}
             return self._answer(200, {"jsonrpc": "2.0", "id": 1, "result": {
                 "content": [{"type": "text", "text": json.dumps(answer)}]}})
@@ -417,6 +422,21 @@ class AuthenticatedNameTest(Fixture):
             self.assertEqual(adn.whoami_name(MXID, whoami("@someone-else.agent:example.invalid")), "")
             self.assertEqual(reads, ["REF0", "REF1"])
             self.assertLessEqual(clock[0] - start, adn.WHOAMI_BUDGET)
+
+    def test_a_hanging_whoami_answer_is_cut_at_the_budget(self):
+        srv = self.serve()
+        srv.mcp_delay = 3.0
+        with self.rows(), mock.patch.object(adn, "WHOAMI_BUDGET", 1.0), mock.patch.object(adn, "ATTEMPT_SETUP_S", 0):
+            start = time.monotonic()
+            self.assertEqual(adn.whoami_name(MXID), "")
+            self.assertLess(time.monotonic() - start, 2.0)
+
+            def stalls(token, deadline):
+                time.sleep(3.0)
+                return {"actor": {"id": MXID, "display_name": DISPLAY}}
+            start = time.monotonic()
+            self.assertEqual(adn.whoami_name(MXID, stalls), "")
+            self.assertLess(time.monotonic() - start, 2.0)
 
     def test_a_credential_answering_for_another_agent_names_no_one(self):
         srv = self.serve(actor_id="@someone-else.agent:example.invalid")
