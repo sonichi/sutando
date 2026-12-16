@@ -144,6 +144,12 @@ class DeviceFlow(unittest.TestCase):
         self.assertEqual(len(server.provision.calls), 1 + 3, "start, then polls until past expiry and its grace")
         self.assert_no_secret(out, err, why)
 
+    def test_a_refusal_that_echoes_the_device_code_is_scrubbed(self):
+        _server, (got, why), out, err, _ = self.run_flow((400, {"error": "bad device_code " + DEVICE_CODE}))
+        self.assertIsNone(got)
+        self.assertIn("refused the approval (HTTP 400", why)
+        self.assert_no_secret(out, err, why)
+
     def test_slow_down_lengthens_the_interval(self):
         _server, (got, _), _out, _err, sleeps = self.run_flow((400, {"error": "slow_down"}), PENDING)
         self.assertIsNotNone(got)

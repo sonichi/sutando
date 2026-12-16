@@ -2693,7 +2693,9 @@ def _bounded(value, default: int, low: int, high: int) -> int:
 
 
 def _reason(answer: dict) -> str:
-    return next((answer[k] for k in ("code", "error", "state") if isinstance(answer.get(k), str)), "")
+    """The server's refusal word, scrubbed of every registered secret and bounded: it is shown to the owner."""
+    word = next((answer[k] for k in ("code", "error", "state") if isinstance(answer.get(k), str)), "")
+    return diagnostics.scrub(" ".join(word.split()))[:120]
 
 
 def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[dict | None, str]":
