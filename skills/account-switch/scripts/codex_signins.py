@@ -43,6 +43,7 @@ _REPO = _HERE.parents[2]
 sys.path[:0] = [p for p in (str(_REPO / "src"), str(_HERE)) if p not in sys.path]
 
 import claude_signins as kc  # noqa: E402 - the Keychain through `security`, as the Claude store uses it
+import desktop_source  # noqa: E402
 import forgotten_signins  # noqa: E402
 import signin_labels  # noqa: E402
 
@@ -362,33 +363,36 @@ def held_elsewhere(core_home: Path, key: str, homes=None) -> bool:
 
 # ── one-time move of the desktop app's copies ────────────────────────────────────────────────────
 
-def _desktop_files(store: Path) -> list:
-    """[(path, file key, auth text, label)] of the desktop's `<key>.json` files in `store`, by name."""
-    out = []
-    try:
-        files = sorted(store.iterdir())
-    except OSError:
-        return out
+def _desktop_copy(data: object) -> bool:
+    return isinstance(data, dict) and isinstance(data.get("auth"), str) and isinstance(data.get("label"), str)
+
+
+def _desktop_files(store: Path) -> tuple:
+    """([(path, file key, auth text, label)], left): the desktop's `<key>.json` files in `store`, by name, and
+    an entry for each one (or the folder) that is there and cannot be used (desktop_source)."""
+    out, left = [], []
+    state, files = desktop_source.listing(store)
+    if state not in (desktop_source.OK, desktop_source.ABSENT):
+        left.append(desktop_source.left("file", store, state))
     for path in files:
         key = path.name[:-5] if path.name.endswith(".json") else ""
-        if not KEY_RE.fullmatch(key) or not path.is_file():
+        if not KEY_RE.fullmatch(key):
             continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        auth, label = (data.get("auth"), data.get("label")) if isinstance(data, dict) else (None, None)
-        if isinstance(auth, str) and isinstance(label, str):
-            out.append((path, key, auth, label))
-    return out
+        state, data = desktop_source.read_json(path, _desktop_copy)
+        if state == desktop_source.OK:
+            out.append((path, key, data["auth"], data["label"]))
+        elif state != desktop_source.ABSENT:
+            left.append(desktop_source.left("file", path, state))
+    return out, left
 
 
 def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
     """{imported, duplicates, left, retired, forgotten}: every desktop copy in `stores` added to this store
     unless it already holds that sign-in, or the owner removed that account here (forgotten_signins: counted in
     `forgotten`, its file left where it is; while that list cannot be read nothing new is added). A copy is never dropped: an account this store already keeps under its key keeps
-    its own copy (it is the one the core last saved). A copy that names no account (an API key, an
-    unreadable file) is left where it is and reported. With `retire`, each file whose sign-in this store
+    its own copy (it is the one the core last saved). A copy that names no account (an API key) is left where
+    it is and reported; so is a folder or file that is there and cannot be read or is not a saved copy, with
+    `retry` and a `reason` (desktop_source), the readable ones still added. With `retire`, each file whose sign-in this store
     now holds, read back whole, is moved to `<store>/migrated/`; nothing else is moved."""
     imported, duplicates, left, done, forgotten = [], 0, [], [], 0
     with _locked(ws):
@@ -397,7 +401,9 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
         # The file under the account's own key first, so a copy filed under its earlier key adds only an alias.
         found = []
         for store in stores:
-            for path, file_key, auth, label in _desktop_files(Path(store)):
+            files, unused = _desktop_files(Path(store))
+            left.extend(unused)
+            for path, file_key, auth, label in files:
                 ident = identity(auth)
                 if ident is None:
                     left.append({"file": path.name, "why": "it names no ChatGPT account", "retry": False})

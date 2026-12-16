@@ -78,6 +78,14 @@ of a new sign-in) takes it off the record. If the record exists but is not, as a
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
 workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
+**A source it cannot use is not an empty one.** A desktop folder, file or index that is not there has nothing
+to import. One that is there and cannot be listed or read, or is not what the desktop app writes (invalid JSON, a
+Codex file without a text `auth` and `label`, a Claude index that is not key → label throughout), is reported in
+`left` with `retry: true` and a `reason` of `unreadable` or `malformed`, named by its file name only (`file` for
+a Codex folder or file, `key` for the Claude `index.json`); the copies that can be read are imported in the same
+run, and `--retire` leaves the unusable one where it is. A caller therefore tries again later instead of
+recording the folder as done (`scripts/desktop_source.py`, the one reader both stores use).
+
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \
