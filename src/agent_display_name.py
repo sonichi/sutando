@@ -5,13 +5,18 @@ Every self-introduction (the first-contact reply in the owner's DM, the room-onb
 tutorial's Getting started page, and the voice and phone prompts through src/agent-display-name.ts)
 takes its name from `resolve()`, in this order:
 
-1. `profile`    - the agent's current Matrix profile displayname from its homeserver: the name
-                  s.space shows for it, so a rename there is picked up on the next greeting.
-2. `connection` - the `agent_display_name` the gateway listed for this same agent when the
-                  connection was made (<workspace>/state/connections.json), for when (1) is offline.
-3. `configured` - SUTANDO_DISPLAY_NAME, else AGENT_DISPLAY_NAME (environment, else the AG2 Space
+1. `whoami`     - ag2.whoami's `actor.display_name`, asked as the agent itself: its own relay
+                  credential (the connection row recorded for it, else the AG2 Space channel's) is
+                  exchanged for a short-lived MCP token. Only an answer for this same agent counts.
+                  It still answers where the homeserver refuses anonymous profile reads.
+2. `profile`    - the agent's current Matrix profile displayname from its homeserver, read
+                  anonymously. Both are the name s.space shows for it, so a rename there is picked
+                  up on the next greeting.
+3. `connection` - the `agent_display_name` the gateway listed for this same agent when the
+                  connection was made (<workspace>/state/connections.json), for when (1-2) are offline.
+4. `configured` - SUTANDO_DISPLAY_NAME, else AGENT_DISPLAY_NAME (environment, else the AG2 Space
                   channel env file).
-4. `none`       - no name: the agent states none.
+5. `none`       - no name: the agent states none.
 
 A name is never made from the mxid (`@sky-lark-vm-stand.agent` is not "Sky Lark Vm Stand"),
 and a Stand persona name (stand-identity.json) or a codename is never used: the people greeted know
@@ -21,10 +26,10 @@ the channel env file's, else the launcher-named device file or channels/ag2space
 CLI (what an agent runs before introducing itself):
     python3 src/agent_display_name.py [--room ROOM] [--agent-mxid MXID] [--offline] [--json]
 prints the name (with --json: {"name", "source", "agent_mxid"}). With no name it prints an empty
-line and says on stderr not to state one. It never fails. Stdlib only.
+line and says on stderr not to state one. It never fails, and never prints a credential. Stdlib only.
 With --room, a room whose connection names no identity, or that no connection serves, resolves with
-no mxid (tier 3 only): another server's room never borrows the primary agent's name.
---offline skips tier 1 (no network), for a caller that cannot wait on the homeserver.
+no mxid (tier 4 only): another server's room never borrows the primary agent's name.
+--offline skips tiers 1-2 (no network), for a caller that cannot wait on the homeserver.
 """
 from __future__ import annotations
 
@@ -34,6 +39,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -46,8 +52,12 @@ CONFIGURED_VARS = ("SUTANDO_DISPLAY_NAME", "AGENT_DISPLAY_NAME")
 PROFILE_TIMEOUT = 5
 USER_AGENT = "sutando-agent-name/1"
 MXID = re.compile(r"^@([^:\s]+):([A-Za-z0-9.\-]+(?::\d+)?)$")
+WHOAMI_TOOL = "ag2.whoami"
+MCP_PROTOCOL_VERSION = "2025-06-18"
+MCP_REPLY_MAX = 1 << 20
 
 Fetch = Callable[[str], bytes]
+Whoami = Callable[[str], Mapping]  # a relay token (`url|secret`) -> ag2.whoami's answer for its agent
 
 
 def clean(name: object) -> str:
@@ -71,6 +81,74 @@ def is_id_name(name: str, mxid: str) -> bool:
     forms = (mxid, mxid[1:], local, re.sub(r"\.agent$", "", local))
     # Tiers cap names at NAME_MAX, so a long id echo arrives cut: compare the cut forms too.
     return clean(name).lower() in {f.lower() for form in forms for f in (form, clean(form))}
+
+
+def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None,
+                 workspace: Optional[Path] = None) -> list:
+    """The relay tokens (`url|secret`) this agent's bridge authenticates with: those of the connection
+    rows recorded for `mxid`, else the AG2 Space channel's own (environment, else its env file)."""
+    import connections
+    env = os.environ if environ is None else environ
+    found = []
+    for row in connections.read_rows(workspace):
+        if isinstance(row, dict) and row.get("agent_mxid") == mxid and not row.get("disabled"):
+            with contextlib.suppress(Exception):
+                found.append(connections.connection_credential(row, env)[1])
+    if not any(map(connections.gateway_url_of, found)):
+        from channel_token import RELAY_TOKEN_VARS  # also puts the shared credential contract on the path
+        from gateway_credential_sources import URL_KEYS, first_env
+        token = first_env(env, RELAY_TOKEN_VARS)[0]
+        found.append(connections.legacy_relay_token(token, first_env(env, URL_KEYS)[0]) if token
+                     else connections.primary_token_from_channel_file(env))
+    return [t for t in dict.fromkeys(found) if connections.gateway_url_of(t)]
+
+
+def ask_whoami(token: str) -> Mapping:
+    """ag2.whoami as the agent the relay `token` belongs to. Its relay exchanges the secret for a short-lived
+    MCP token (ag2_sparrow.mcp_auth's discovery and mint), sent only to the MCP endpoint the relay names;
+    neither is kept. Raises on any failure."""
+    import connections
+    auth = connections._mcp_auth()
+    secret = connections.secret_of(token)
+    mint_url, mcp_url = auth.discover(connections.gateway_url_of(token), secret)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": WHOAMI_TOOL, "arguments": {}}}).encode()
+    req = urllib.request.Request(mcp_url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {auth.mint(mint_url, secret)}", "Content-Type": "application/json",
+        "Accept": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "User-Agent": auth.USER_AGENT})
+    try:
+        # No redirect: urllib would carry the bearer to wherever it points.
+        with urllib.request.build_opener(auth._NoRedirect).open(req, timeout=PROFILE_TIMEOUT) as resp:
+            result = json.loads(resp.read(MCP_REPLY_MAX)).get("result")
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise
+    if not isinstance(result, dict) or result.get("isError"):
+        return {}
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    for item in reversed(result.get("content") or []):
+        with contextlib.suppress(Exception):
+            got = json.loads(item.get("text") or "")
+            if isinstance(got, dict):
+                return got
+    return {}
+
+
+def whoami_name(mxid: str, whoami: Optional[Whoami] = None, environ: Optional[Mapping[str, str]] = None,
+                workspace: Optional[Path] = None) -> str:
+    """`mxid`'s display name as ag2.whoami gives it to the agent itself; '' when no relay token of this
+    agent's answers for `mxid` (another agent's answer is never taken)."""
+    if not MXID.match(mxid or ""):
+        return ""
+    for token in relay_tokens(mxid, environ, workspace):
+        try:
+            actor = (whoami or ask_whoami)(token).get("actor")
+        except Exception:  # noqa: BLE001 - a refused or unreachable credential leaves the next one
+            continue
+        if isinstance(actor, dict) and actor.get("id") == mxid:
+            return clean(actor.get("display_name"))
+    return ""
 
 
 def profile_name(mxid: str, fetch: Optional[Fetch] = None) -> str:
@@ -135,18 +213,19 @@ def agent_mxid(environ: Optional[Mapping[str, str]] = None) -> str:
     return next((v for v in (token_from_env_file("AGENT_MXID", f) for f in files if f.is_file()) if v), "")
 
 
-def resolve(mxid: Optional[str] = None, *, fetch: Optional[Fetch] = None,
+def resolve(mxid: Optional[str] = None, *, fetch: Optional[Fetch] = None, whoami: Optional[Whoami] = None,
             environ: Optional[Mapping[str, str]] = None,
             workspace: Optional[Path] = None, offline: bool = False) -> Tuple[str, str]:
     """(name, source) for this agent's self-introduction, in the order the module docstring gives;
-    `offline` skips the live profile tier."""
+    `offline` skips the two live tiers."""
     if mxid is None:
         try:
             mxid = agent_mxid(environ)
         except Exception:  # noqa: BLE001 - no identity leaves the configured tier
             mxid = ""
     mxid = (mxid or "").strip()
-    for source, name in (("profile", lambda: "" if offline else profile_name(mxid, fetch)),
+    for source, name in (("whoami", lambda: "" if offline else whoami_name(mxid, whoami, environ, workspace)),
+                         ("profile", lambda: "" if offline else profile_name(mxid, fetch)),
                          ("connection", lambda: connection_name(mxid, workspace)),
                          ("configured", lambda: configured_name(environ))):
         try:

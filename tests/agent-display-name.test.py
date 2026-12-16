@@ -7,6 +7,7 @@ order applies (connection record, configured name, then none); a name is never m
 from __future__ import annotations
 
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -215,6 +217,125 @@ class GreetingPathsTest(Fixture):
             self.assertIn("agent_display_name.py", text, rel)
         onboard = (REPO / "skills/room-onboard/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("python3 src/agent_display_name.py --room <channel_id>", onboard)
+
+
+RELAY_SECRET = "relay-secret-fake"
+ACCESS = "mcp-access-fake"
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    """A homeserver that refuses anonymous profile reads, as production does, and its relay: MCP discovery and the
+    access-token mint for the agent's relay secret, and ag2.whoami for the minted token only."""
+    daemon_threads = True
+
+    def __init__(self, actor_id=MXID):
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.actor_id, self.seen = actor_id, []
+        self.base = f"http://127.0.0.1:{self.server_address[1]}"
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _answer(self, status, body):
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _route(self, method):
+        srv, auth = self.server, self.headers.get("Authorization", "")
+        if method == "POST":
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        srv.seen.append((method, self.path, auth))
+        path = self.path.split("?")[0]
+        if path.startswith("/_matrix/client/v3/profile/"):
+            return self._answer(401, {"errcode": "M_MISSING_TOKEN"})
+        if path == "/v1/mcp/discovery" and method == "GET" and auth == f"Bearer {RELAY_SECRET}":
+            return self._answer(200, {"mint_url": srv.base + "/api/v1/mcp/agent-access-tokens",
+                                      "mcp_url": srv.base + "/mcp"})
+        if path == "/api/v1/mcp/agent-access-tokens" and method == "POST" and auth == f"Bearer {RELAY_SECRET}":
+            return self._answer(200, {"access_token": ACCESS, "expires_in": 900})
+        if path == "/mcp" and method == "POST" and auth == f"Bearer {ACCESS}":
+            answer = {"actor": {"id": srv.actor_id, "kind": "agent", "display_name": DISPLAY}}
+            return self._answer(200, {"jsonrpc": "2.0", "id": 1, "result": {
+                "content": [{"type": "text", "text": json.dumps(answer)}]}})
+        return self._answer(401 if path != "/.well-known/matrix/client" else 404, {"errcode": "M_UNKNOWN_TOKEN"})
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+
+class AuthenticatedNameTest(Fixture):
+    """A homeserver that refuses anonymous profile reads (production's require_auth_for_profile_requests) still
+    gives the agent its display name: it is read as the agent itself, with the relay credential the desktop
+    keeps in the AG2 Space channel env file. Never another agent's name, and never a secret in the output."""
+
+    def serve(self, actor_id=MXID, secret=RELAY_SECRET):
+        srv = _Server(actor_id)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        channel = self.tmp / "claude" / "channels" / "ag2space"
+        channel.mkdir(parents=True)
+        (channel / ".env").write_text(f"AGENT_MXID={MXID}\nAG2_REMOTE_TOKEN='{srv.base}|{secret}'\n")
+        return srv
+
+    def anonymous(self, srv):
+        """The profile tier's own GET, sent to the fake homeserver as it would go to the agent's server."""
+        get = adn.https_get  # bound now: a test may patch adn.https_get with this fetch
+
+        def fetch(url):
+            return get(url.replace("https://example.invalid", srv.base))
+        return fetch
+
+    def test_a_server_refusing_anonymous_profile_reads_still_names_the_agent(self):
+        srv = self.serve()
+        with self.rows():
+            name, source = adn.resolve(fetch=self.anonymous(srv))
+        self.assertEqual(name, DISPLAY)
+        self.assertEqual(source, "whoami")
+        self.assertNotIn(RELAY_SECRET, [a.removeprefix("Bearer ") for m, p, a in srv.seen if p == "/mcp"])
+        self.assertFalse([p for m, p, a in srv.seen if a == f"Bearer {ACCESS}" and p != "/mcp"])
+
+    def test_the_cli_prints_it_and_no_secret(self):
+        srv = self.serve()
+        out, err = io.StringIO(), io.StringIO()
+        with self.rows(), mock.patch.object(adn, "https_get", self.anonymous(srv)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(adn._main(["--json"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["name"], DISPLAY)
+        for secret in (RELAY_SECRET, ACCESS):
+            self.assertNotIn(secret, out.getvalue() + err.getvalue())
+
+    def test_the_connection_row_recorded_for_this_agent_supplies_its_credential(self):
+        srv = self.serve(secret="the-channel-file-holds-another-token")
+        row = {"agent_mxid": MXID, "instance": "s_dspace", "server": "example.invalid", "gateway_url": srv.base,
+               "token_ref": "AG2_REMOTE_TOKEN_S_DSPACE"}
+        with self.rows(row), mock.patch.dict(os.environ, {"AG2_REMOTE_TOKEN_S_DSPACE": f"{srv.base}|{RELAY_SECRET}"}):
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+
+    def test_a_credential_answering_for_another_agent_names_no_one(self):
+        srv = self.serve(actor_id="@someone-else.agent:example.invalid")
+        with self.rows():
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), ("", "none"))
+
+    def test_a_refused_credential_falls_through_to_the_next_tier(self):
+        srv = self.serve(secret="wrong-secret")
+        with self.rows({"agent_mxid": MXID, "agent_display_name": "Recorded Name"}):
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), ("Recorded Name", "connection"))
+
+    def test_offline_asks_no_one(self):
+        srv = self.serve()
+        with self.rows():
+            self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv), offline=True), ("", "none"))
+        self.assertEqual(srv.seen, [])
 
 
 if __name__ == "__main__":
