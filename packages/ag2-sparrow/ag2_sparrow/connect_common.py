@@ -2737,13 +2737,20 @@ def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[di
                                  DEVICE_INTERVAL_MAX_S)}, ""
 
 
-def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None) -> "tuple[dict | None, str]":
+def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None, deadline=None,
+                   classify: bool = False):
     """Poll until the owner approves: ({relay_url, bearer, agent_id}, '') with the bearer and relay URL
-    registered as secrets, or (None, why) once the link expires or is refused; a why never holds the code."""
+    registered as secrets, or (None, why); a why never holds the code. Polling stops at `deadline` (default:
+    the link's expiry and its grace). `classify` adds the outcome: ok, declined, gone, refused, expired (the
+    server still said pending at the deadline) or transient (it could not be asked at the deadline)."""
     sleep, clock = sleep or time.sleep, clock or time.time
+    deadline = pending["expires_at"] + DEVICE_GRACE_S if deadline is None else deadline
     url = base.rstrip("/") + REDEEM_PATH
     interval = wait = pending["interval"]
     until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+
+    def done(got, why, outcome):
+        return (got, why, outcome) if classify else (got, why)
     while True:
         sleep(wait)
         try:
@@ -2761,18 +2768,25 @@ def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None
                 if isinstance(value, str) and value:
                     diagnostics.register_secret(value)
             if not all(isinstance(v, str) and v.strip() for v in fields.values()):
-                return None, "s.space's answer had no relay_url, bearer or agent_id; run connect --device again"
+                return done(None, "s.space's answer had no relay_url, bearer or agent_id; run connect --device again",
+                            "refused")
             diagnostics.register_gateway_url(fields["relay_url"])
-            return {k: v.strip() for k, v in fields.items()}, ""
+            return done({k: v.strip() for k, v in fields.items()}, "", "ok")
         if reason in DEVICE_DENIED:
-            return None, "the approval was declined in the browser; nothing was written and the old token still works"
-        if status in (404, 410) or clock() > pending["expires_at"] + DEVICE_GRACE_S:
-            return None, (f"the approval link expired at {until} or was declined; nothing was written: run connect "
-                          "--device again for a new link")
-        if reason in ("authorization_pending", "slow_down"):
-            continue
-        if 400 <= status < 500 and status != 429:
-            return None, f"s.space refused the approval (HTTP {status}{', ' + reason if reason else ''}); nothing was written"
+            return done(None, "the approval was declined in the browser; nothing was written and the old token "
+                        "still works", "declined")
+        if status in (404, 410):
+            return done(None, (f"the approval link expired at {until} or was declined; nothing was written: run "
+                               "connect --device again for a new link"), "gone")
+        waiting = status == 202 or reason in ("authorization_pending", "slow_down")
+        if not waiting and 400 <= status < 500 and status != 429:
+            return done(None, f"s.space refused the approval (HTTP {status}{', ' + reason if reason else ''}); "
+                        "nothing was written", "refused")
+        if clock() > deadline:
+            if waiting:
+                return done(None, (f"the approval link expired at {until} without an approval; nothing was "
+                                   "written: run connect --device again for a new link"), "expired")
+            return done(None, f"could not reach {base} ({f'HTTP {status}' if status else 'no answer'})", "transient")
 
 
 def _say(text: str) -> None:
@@ -2883,12 +2897,29 @@ def seat_writable_problem(seat) -> str:
     return ""
 
 
+# How long a resume past the link's own expiry keeps asking before it reports the server unreachable.
+DEVICE_RESUME_TRY_S = 60
+
+
+def recovery_deadline(rec: dict) -> float:
+    """When the server stops answering this approval (pending_resumable's bound)."""
+    if rec.get("collected_at"):
+        return rec["collected_at"] + DEVICE_REDELIVER_S
+    return rec["expires_at"] + DEVICE_HOLD_S
+
+
+def _minutes_left(deadline: float, now: float) -> str:
+    n = max(1, int((deadline - now) // 60))
+    return f"{n} minute{'' if n == 1 else 's'}"
+
+
 def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, clock=None,
                    seat=None) -> "tuple[dict | None, str]":
     """device_start, the approval link shown through `say` (stdout, flushed), then device_collect. Only the
     link and one instruction are ever shown; the device code and the bearer stay in this process and, with
     `seat`, in its 0600 pending file, written before the first poll and resumed by a later run while the
-    server still answers it. The caller removes it once the seat is written (write_pending(seat, None))."""
+    server still answers it. The file is cleared only on a confirmed end (declined, gone, refused, expired
+    unapproved) or past its recovery deadline; the caller clears it once the seat is written."""
     say, clock = say or _say, clock or time.time
     rec, found = read_pending(seat, base, agent_id) if seat is not None else (None, False)
     if rec is not None and pending_resumable(rec, clock()):
@@ -2899,32 +2930,57 @@ def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, 
             until = time.strftime("%H:%M", time.localtime(rec["expires_at"]))
             say(f"resuming the approval for {agent_id} started earlier (the link works until {until}):\n"
                 f"  {rec['verify_url']}\nwaiting for the approval")
-    else:
-        if found:
-            write_pending(seat, None)
-            say("an earlier approval for this agent can no longer be collected; if it was approved, the old "
-                "token was retired with it. Starting a new approval")
-        pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
-        if problem:
-            return None, problem
-        rec = dict(pending, base=base, agent_id=agent_id)
-        problem = write_pending(seat, rec) if seat is not None else ""
-        if problem:
-            return None, f"{problem}; no approval link was shown, so the old token still works"
-        until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
-        say(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
-            f"  {pending['verify_url']}\n"
-            "waiting for the approval; the old token stops working once you approve")
-    got, problem = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock)
-    if seat is not None:
-        if got is not None:
-            write_pending(seat, dict(rec, collected_at=clock()))
-        else:
-            write_pending(seat, None)
-    if problem and rec.get("collected_at"):
-        problem = ("the token approved earlier can no longer be collected and the old token was retired with it; "
-                   "run connect --device again for a new approval")
-    return got, problem
+        now = clock()
+        deadline = (rec["expires_at"] + DEVICE_GRACE_S if not rec.get("collected_at")
+                    and now <= rec["expires_at"] + DEVICE_GRACE_S
+                    else min(recovery_deadline(rec), now + DEVICE_RESUME_TRY_S))
+        got, why, outcome = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock, deadline=deadline,
+                                           classify=True)
+        if outcome != "gone":
+            return _settled(seat, rec, got, why, outcome, clock)
+        write_pending(seat, None)
+        say("an earlier approval for this agent can no longer be collected; if it was approved, the old token "
+            "was retired with it. Starting a new approval")
+    elif found:
+        write_pending(seat, None)
+        say("an earlier approval for this agent can no longer be collected; if it was approved, the old "
+            "token was retired with it. Starting a new approval")
+    pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
+    if problem:
+        return None, problem
+    rec = dict(pending, base=base, agent_id=agent_id)
+    problem = write_pending(seat, rec) if seat is not None else ""
+    if problem:
+        return None, f"{problem}; no approval link was shown, so the old token still works"
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+    say(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
+        f"  {pending['verify_url']}\n"
+        "waiting for the approval; the old token stops working once you approve")
+    got, why, outcome = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock, classify=True)
+    return _settled(seat, rec, got, why, outcome, clock)
+
+
+def _settled(seat, rec: dict, got, why: str, outcome: str, clock) -> "tuple[dict | None, str]":
+    """The pending file after one collection: marked collected, kept on a transient failure inside the
+    recovery deadline, else cleared."""
+    if seat is None:
+        return got, why
+    if got is not None:
+        write_pending(seat, dict(rec, collected_at=clock()))
+        return got, ""
+    now = clock()
+    if outcome == "transient":
+        if now < recovery_deadline(rec):
+            return None, (f"{why}; run connect --device again within {_minutes_left(recovery_deadline(rec), now)} "
+                          "to collect the approved token (the approval is kept in the agent's seat)")
+        write_pending(seat, None)
+        return None, (f"{why}, and the window to collect an approved token has closed; if it was approved, the old "
+                      "token was retired with it: run connect --device again for a new approval")
+    write_pending(seat, None)
+    if outcome == "gone" and rec.get("collected_at"):
+        why = ("the token approved earlier can no longer be collected and the old token was retired with it; "
+               "run connect --device again for a new approval")
+    return None, why
 
 
 def instance_of(env_text: str) -> str:

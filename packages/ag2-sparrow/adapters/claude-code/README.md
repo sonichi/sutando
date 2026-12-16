@@ -540,8 +540,11 @@ Before the first poll, the approval is kept in the seat as `.device-pending`
 failed), running the same `connect --device` again collects that same token
 instead of starting a new approval: the server holds an approved token for 15
 minutes, and hands a collected one out again for 5 minutes. The file is removed
-once the seat is written. Past that window, `connect` says the old token was
-retired and starts a new approval. Without `--agent`, it renews the one agent installed here, and
+once the seat is written, or when the server answers that the approval was
+declined or is gone. If the server cannot be reached (no answer, 5xx, 429), the
+file is kept and `connect` exits non-zero saying how many minutes are left to
+run it again; only once that window has closed is the file removed. Past that
+window, `connect` says the old token was retired and starts a new approval. Without `--agent`, it renews the one agent installed here, and
 refuses when there are none or several. `--device` and `--code` cannot be used together.
 
 **The agent's root and its bridge.** One bridge serves one agent (its relay

@@ -340,6 +340,69 @@ class ConnectDevice(AgentRootBase):
         self.assertIn("no approval was started", err)
         self.assertEqual(provision.calls, [])
 
+    def seed_pending(self, **times):
+        rec = dict({"device_code": DEVICE_CODE, "verify_url": "https://backend.example" + VERIFY, "interval": 3,
+                    "base": BASE, "agent_id": AGENT}, **times)
+        self.assertEqual(cm.write_pending(self.seat().parent.parent, rec), "")
+
+    def connect_at(self, provision, step):
+        """connect with a clock that moves `step` seconds per reading, from now."""
+        now = [time.time()]
+
+        def clock():
+            now[0] += step
+            return now[0]
+        with mock.patch.object(cm, "device_connect", side_effect=functools.partial(cm.device_connect, clock=clock)):
+            return self.connect(provision)
+
+    class Unreachable(Provision):
+        def answer(self, path, body):
+            if path.endswith("/connect/poll"):
+                self.calls.append((path, body))
+                return 503, {"error": "unavailable"}
+            return super().answer(path, body)
+
+    def test_a_transient_failure_on_resume_past_the_link_keeps_the_record_and_a_rerun_installs(self):
+        self.seed_pending(expires_at=time.time() - 120)
+        down = self.Unreachable(BASE, RELAY, start=(500, {}))
+        rc, out, err = self.connect_at(down, 10)
+        self.assertEqual(rc, cli.EXIT_UNUSABLE)
+        self.assertIn("could not reach", err)
+        self.assertRegex(err, r"run connect --device again within \d+ minutes to collect the approved token")
+        self.assertNotIn("/api/connect/rotate-start", [c[0] for c in down.calls])
+        self.assert_pending_private(out, err)
+        self.assert_resumed_and_installed(Provision(BASE, RELAY, start=(500, {})))
+
+    def test_a_confirmed_gone_on_resume_clears_the_record_and_starts_a_new_approval(self):
+        self.seed_pending(expires_at=time.time() - 120)
+
+        class Gone(Provision):
+            def answer(self, path, body):
+                if path.endswith("/connect/poll") and len([c for c in self.calls if c[0] == path]) == 0:
+                    self.calls.append((path, body))
+                    return 404, {"error": "unknown or expired device_code", "state": "gone"}
+                return super().answer(path, body)
+        provision = Gone(BASE, RELAY)
+        rc, out, err = self.connect(provision)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("can no longer be collected", out)
+        self.assertEqual([c[0] for c in provision.calls][:2], ["/api/connect/poll", "/api/connect/rotate-start"])
+        self.assertEqual((self.seat() / "token").read_text(), f"{RELAY}|{NEW_BEARER}\n")
+        self.assertFalse(self.pending().exists())
+
+    def test_a_transient_failure_past_the_recovery_deadline_clears_the_record(self):
+        self.seed_pending(expires_at=time.time() - 3600, collected_at=time.time() - 250)
+        down = self.Unreachable(BASE, RELAY, start=(500, {}))
+        rc, out, err = self.connect_at(down, 30)
+        self.assertEqual(rc, cli.EXIT_UNUSABLE)
+        self.assertIn("could not reach", err)
+        self.assertIn("the window to collect an approved token has closed", err)
+        self.assertIn("the old token was retired", err)
+        self.assertNotIn("/api/connect/rotate-start", [c[0] for c in down.calls])
+        self.assertFalse(self.pending().exists())
+        for text in (out, err):
+            self.assertNotIn(DEVICE_CODE, text)
+
     def test_code_and_device_are_exclusive(self):
         with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
             cli.main(["connect", "--device", "--code", "-", "--base", BASE, "--agent", AGENT])
