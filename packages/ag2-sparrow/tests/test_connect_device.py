@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""`connect --device`: the owner approves a new token in a browser and it goes straight to the agent's seat.
+Only the approval link is shown; the bearer, the device code and the poll never reach stdout, stderr, a return
+value or a log. A local fake provision server drives start -> pending -> approved, declined and expired."""
+from __future__ import annotations
+
+import contextlib
+import functools
+import http.server
+import io
+import json
+import stat
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from claude_code_fixtures import _Resp, AGENT, AgentRootBase, BASE, cli, cm, LA, RELAY, sm  # noqa: E402
+
+DEVICE_CODE = "rot.device-secret-QQQQ7777"
+NEW_BEARER = "rotated-bearer-RRRR8888"
+VERIFY = "/api/connect-page?code=v.verify-SSSS9999"
+
+
+class Provision:
+    """The provision-api's rotate-start and poll: `polls` answered in order (status, body), then the bearer."""
+
+    def __init__(self, base: str, relay: str, *polls, start=None):
+        self.base, self.relay, self.polls, self.calls = base, relay, list(polls), []
+        host = base.split("/api")[0]
+        self.start = start if start is not None else (200, {
+            "device_code": DEVICE_CODE, "verify_url": host + VERIFY, "interval": 3, "expires_in": 900,
+            "intent": "rotate", "agent_id": AGENT})
+
+    def answer(self, path: str, body: dict) -> "tuple[int, dict]":
+        self.calls.append((path, body))
+        if path.endswith("/connect/rotate-start"):
+            return self.start
+        if path.endswith("/connect/poll") and body.get("device_code") == DEVICE_CODE:
+            if self.polls:
+                return self.polls.pop(0)
+            return 200, {"relay_url": self.relay, "bearer": NEW_BEARER, "agent_id": AGENT, "intent": "rotate",
+                         "env_line": f"AG2_REMOTE_TOKEN='{self.relay}|{NEW_BEARER}'"}
+        return 404, {"error": "unknown or expired device_code", "state": "gone"}
+
+    def urlopen(self, req, timeout=None):
+        status, body = self.answer(urllib.request.urlparse(req.full_url).path, json.loads(req.data.decode()))
+        if status >= 400:
+            raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(json.dumps(body).encode()))
+        return _Resp(status, json.dumps(body).encode())
+
+
+PENDING = (202, {"status": "pending"})
+
+
+class LocalServer:
+    """A real HTTP provision server on 127.0.0.1 serving a Provision."""
+
+    def __init__(self, *polls, start=None):
+        provision = None
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                status, out = provision.answer(self.path, body)
+                data = json.dumps(out).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.httpd.server_port}/api"
+        provision = self.provision = Provision(self.base, f"http://127.0.0.1:{self.httpd.server_port}/relay",
+                                               *polls, start=start)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class DeviceFlow(unittest.TestCase):
+    """connect_common.device_connect against a real local HTTP server."""
+
+    def run_flow(self, *polls, start=None, clock=None):
+        server = LocalServer(*polls, start=start)
+        self.addCleanup(server.close)
+        out, err, sleeps = io.StringIO(), io.StringIO(), []
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            got = cm.device_connect(server.base, AGENT, sleep=sleeps.append, clock=clock)
+        return server, got, out.getvalue(), err.getvalue(), sleeps
+
+    def assert_no_secret(self, *texts):
+        for text in texts:
+            for secret in (NEW_BEARER, DEVICE_CODE):
+                self.assertNotIn(secret, text)
+
+    def test_start_pending_approved_returns_the_bearer_and_shows_only_the_link(self):
+        server, (got, why), out, err, sleeps = self.run_flow(PENDING, PENDING)
+        self.assertEqual(why, "")
+        self.assertEqual(got, {"relay_url": server.provision.relay, "bearer": NEW_BEARER, "agent_id": AGENT})
+        self.assertEqual([c[0] for c in server.provision.calls],
+                         ["/api/connect/rotate-start", "/api/connect/poll", "/api/connect/poll", "/api/connect/poll"])
+        self.assertEqual(server.provision.calls[0][1], {"agent_id": AGENT})
+        self.assertEqual(sleeps, [3, 3, 3])
+        self.assertIn(server.base.split("/api")[0] + VERIFY, out)
+        self.assertEqual(err, "")
+        self.assert_no_secret(out, err, why)
+
+    def test_a_declined_approval_and_an_expired_link_say_so_and_return_nothing(self):
+        for polls, words in ((((403, {"error": "access_denied"}),), "declined in the browser"),
+                             ((PENDING, (404, {"error": "unknown or expired device_code", "state": "gone"})),
+                              "expired at")):
+            with self.subTest(words=words):
+                _server, (got, why), out, err, _ = self.run_flow(*polls)
+                self.assertIsNone(got)
+                self.assertIn(words, why)
+                self.assertIn("nothing was written", why)
+                self.assert_no_secret(out, err, why)
+
+    def test_a_link_past_its_expiry_stops_polling(self):
+        now = [0.0]
+
+        def clock():
+            now[0] += 400
+            return now[0]
+        server, (got, why), out, err, _ = self.run_flow(*([PENDING] * 10), clock=clock)
+        self.assertIsNone(got)
+        self.assertIn("expired at", why)
+        self.assertEqual(len(server.provision.calls), 1 + 3, "start, then polls until past expiry and its grace")
+        self.assert_no_secret(out, err, why)
+
+    def test_slow_down_lengthens_the_interval(self):
+        _server, (got, _), _out, _err, sleeps = self.run_flow((400, {"error": "slow_down"}), PENDING)
+        self.assertIsNotNone(got)
+        self.assertEqual(sleeps, [3, 8, 8])
+
+    def test_an_unsafe_start_answer_is_refused_before_any_poll(self):
+        bad = {"device_code": DEVICE_CODE, "interval": 3, "expires_in": 900, "intent": "rotate", "agent_id": AGENT}
+        for case, start in (("other host", (200, dict(bad, verify_url="https://evil.example/connect-page?code=x"))),
+                            ("code in link", (200, dict(bad, verify_url="/api/connect-page?code=" + DEVICE_CODE))),
+                            ("not a rotation", (200, dict(bad, verify_url=VERIFY, intent="connect"))),
+                            ("another agent", (200, dict(bad, verify_url=VERIFY, agent_id="@x:ag2.space"))),
+                            ("old server", (401, {"error": "unauthorized"}))):
+            with self.subTest(case=case):
+                server, (got, why), out, err, _ = self.run_flow(start=start)
+                self.assertIsNone(got)
+                self.assertIn("nothing was changed", why)
+                self.assertEqual([c[0] for c in server.provision.calls], ["/api/connect/rotate-start"])
+                self.assertEqual(out, "")
+                self.assert_no_secret(out, err, why)
+
+
+class ConnectDevice(AgentRootBase):
+    """`ag2-sparrow-claude-local connect --device`: the approved token lands in the agent's seat, mode 600."""
+
+    def connect(self, provision, *extra, agent=True):
+        argv = ["connect", "--device", "--base", BASE, *(("--agent", AGENT) if agent else ()),
+                "--plugin-dir", str(self.plugin), "--claude-config-dir", str(self.home / ".claude-sutando"),
+                "--hmac-key-file", str(self.home / "task-hmac.key"), *extra]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sm, "_run", side_effect=self.bridged()), \
+                mock.patch.object(urllib.request, "urlopen", side_effect=provision.urlopen), \
+                mock.patch.object(cm, "device_collect", side_effect=functools.partial(
+                    cm.device_collect, sleep=lambda s: None)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def seat(self):
+        return cli.bridge_home(self.root) / "channels" / "ag2space"
+
+    def test_the_approved_token_goes_to_the_seat_and_never_to_output(self):
+        self.relay.unlink()
+        provision = Provision(BASE, RELAY, PENDING)
+        rc, out, err = self.connect(provision)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("https://backend.example" + VERIFY, out)
+        seat = self.seat()
+        for name in (".env", "token"):
+            self.assertEqual(stat.S_IMODE((seat / name).stat().st_mode), 0o600, name)
+        self.assertEqual((seat / "token").read_text(), f"{RELAY}|{NEW_BEARER}\n")
+        cfg = self.cfg()
+        self.assertEqual((cfg["TOKEN_ENV_FILE"], cfg["AGENT_ID"]), (str(seat / ".env"), AGENT))
+        for text in (out, err, str(rc), cli.config_path(LA).read_text(), (seat / ".env").read_text(),
+                     cm.service_path(cli.cb.bridge_shape(LA)).read_text()):
+            self.assertNotIn(NEW_BEARER, text)
+            self.assertNotIn(DEVICE_CODE, text)
+
+    def test_declined_and_expired_exit_non_zero_and_write_nothing(self):
+        for polls, words in ((((403, {"error": "access_denied"}),), "declined in the browser"),
+                             (((404, {"error": "unknown or expired device_code"}),), "expired at")):
+            with self.subTest(words=words):
+                rc, out, err = self.connect(Provision(BASE, RELAY, *polls))
+                self.assertEqual(rc, cli.EXIT_UNUSABLE)
+                self.assertIn(words, err)
+                self.assertFalse((self.seat() / "token").exists())
+                self.assertFalse(cli.config_path(LA).exists())
+                for text in (out, err):
+                    self.assertNotIn(DEVICE_CODE, text)
+
+    def test_no_agent_and_none_installed_refuses_before_any_request(self):
+        provision = Provision(BASE, RELAY)
+        rc, _out, err = self.connect(provision, agent=False)
+        self.assertEqual(rc, cli.EXIT_UNUSABLE)
+        self.assertIn("connect --device needs --agent", err)
+        self.assertEqual(provision.calls, [])
+
+    def test_code_and_device_are_exclusive(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            cli.main(["connect", "--device", "--code", "-", "--base", BASE, "--agent", AGENT])
+        self.assertIn("not allowed with argument", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

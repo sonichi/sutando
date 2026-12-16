@@ -516,6 +516,25 @@ as that seat alone. A new code (s.space's Reconnect) rewrites `token` in place.
 On a host whose bridges a supervisor runs (Sutando's), `connect` refuses: the
 worker pool owns the seats there.
 
+**Connect with a browser approval (`--device`).** When the agent already
+exists and a terminal coding agent is setting it up, no code or token has to
+pass through that agent's conversation:
+
+```bash
+ag2-sparrow-claude-local connect --device --base <s.space backend URL> [--agent <the agent's Matrix ID>]
+```
+
+`connect --device` runs the same checks as a code connect, then asks s.space
+for a new token of the agent (`POST <base>/connect/rotate-start`) and prints
+only the approval link and one line of instruction. The owner signs in and
+approves in a browser; `connect` polls (`POST <base>/connect/poll`, honouring
+`slow_down` and the link's expiry) and writes the new token straight to the
+agent's seat, mode 600, then installs as a code connect does. The device code
+and the bearer are never printed, logged or returned. Approving retires the
+agent's old token. A declined approval or an expired link exits non-zero and
+writes nothing. Without `--agent`, it renews the one agent installed here, and
+refuses when there are none or several. `--device` and `--code` cannot be used together.
+
 **The agent's root and its bridge.** One bridge serves one agent (its relay
 token), so each agent gets its own root and its own bridge. With no `--work`,
 install names the agent by the bridge's own identity chain (`AGENT_MXID` /

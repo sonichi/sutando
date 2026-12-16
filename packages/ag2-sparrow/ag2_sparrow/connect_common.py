@@ -2671,6 +2671,121 @@ def redeem_code(base: str, code: str, opener=None, sleep=None) -> "tuple[dict | 
     return None, "unreachable"  # pragma: no cover - the loop always returns
 
 
+# ── connect --device: the owner approves a new token in a browser; it goes straight to the seat ──
+
+ROTATE_START_PATH = "/connect/rotate-start"
+ROTATE_CODE_PREFIX = "rot."
+DEVICE_TTL_S, DEVICE_TTL_MAX_S = 900, 3600
+DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MAX_S = 3, 60
+DEVICE_SLOW_DOWN_S = 5
+# An approval that lands just before expiry is still collected for this long after it.
+DEVICE_GRACE_S = 60
+DEVICE_DENIED = ("access_denied", "denied", "declined", "not_owner")
+
+
+def _bounded(value, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return min(high, max(low, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _reason(answer: dict) -> str:
+    return next((answer[k] for k in ("code", "error", "state") if isinstance(answer.get(k), str)), "")
+
+
+def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[dict | None, str]":
+    """({device_code, verify_url, interval, expires_at}, '') for a new token of `agent_id`, or (None, why).
+    The device code is registered as a secret first; the link must be https on `base`'s host (or under it)
+    and must not carry the device code, which alone collects the bearer."""
+    clock = clock or time.time
+    try:
+        status, raw = _post_json(base.rstrip("/") + ROTATE_START_PATH, {"agent_id": agent_id}, opener)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, f"could not reach {base} ({diagnostics.describe(e)}); nothing was changed, try again"
+    answer = _answer(raw)
+    code = answer.get("device_code")
+    if isinstance(code, str) and code:
+        diagnostics.register_secret(code)
+    if status in (401, 404, 405):
+        return None, (f"{base} does not offer a browser-approved token (HTTP {status}); nothing was changed: "
+                      "connect with a code from s.space instead (--code)")
+    if status != 200:
+        reason = _reason(answer)
+        return None, f"s.space did not start the approval (HTTP {status}{', ' + reason if reason else ''})"
+    url = answer.get("verify_url")
+    if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and len(code) > len(ROTATE_CODE_PREFIX)
+            and answer.get("intent") == "rotate" and answer.get("agent_id") == agent_id and isinstance(url, str)):
+        return None, f"s.space's answer is not a token rotation for {agent_id}; nothing was changed"
+    url = urllib.parse.urljoin(base.rstrip("/") + "/", url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        parts, host = None, ""
+    if (parts is None or not (parts.scheme == "https" or parts.scheme == "http" and host in LOOPBACK_HOSTS)
+            or "@" in parts.netloc or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+            or not _relay_host_ok(host, urllib.parse.urlsplit(base).hostname or "") or code in url):
+        return None, "the approval link s.space returned is not a safe link on its own host; nothing was changed"
+    ttl = _bounded(answer.get("expires_in"), DEVICE_TTL_S, 60, DEVICE_TTL_MAX_S)
+    return {"device_code": code, "verify_url": url, "expires_at": clock() + ttl,
+            "interval": _bounded(answer.get("interval"), DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MIN_S,
+                                 DEVICE_INTERVAL_MAX_S)}, ""
+
+
+def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None) -> "tuple[dict | None, str]":
+    """Poll until the owner approves: ({relay_url, bearer, agent_id}, '') with the bearer and relay URL
+    registered as secrets, or (None, why) once the link expires or is refused; a why never holds the code."""
+    sleep, clock = sleep or time.sleep, clock or time.time
+    url = base.rstrip("/") + REDEEM_PATH
+    interval = wait = pending["interval"]
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+    while True:
+        sleep(wait)
+        try:
+            status, raw = _post_json(url, {"device_code": pending["device_code"]}, opener)
+        except (urllib.error.URLError, OSError, ValueError):
+            status, raw = 0, b""
+        answer = _answer(raw)
+        reason = _reason(answer)
+        if reason == "slow_down":
+            interval = min(DEVICE_INTERVAL_MAX_S, interval + DEVICE_SLOW_DOWN_S)
+        wait = _retry_after(answer, interval) if status in (202, 429) else interval
+        if status == 200:
+            fields = {k: answer.get(k) for k in ("relay_url", "bearer", "agent_id")}
+            for value in (fields["bearer"], fields["relay_url"]):
+                if isinstance(value, str) and value:
+                    diagnostics.register_secret(value)
+            if not all(isinstance(v, str) and v.strip() for v in fields.values()):
+                return None, "s.space's answer had no relay_url, bearer or agent_id; run connect --device again"
+            diagnostics.register_gateway_url(fields["relay_url"])
+            return {k: v.strip() for k, v in fields.items()}, ""
+        if reason in DEVICE_DENIED:
+            return None, "the approval was declined in the browser; nothing was written and the old token still works"
+        if status in (404, 410) or clock() > pending["expires_at"] + DEVICE_GRACE_S:
+            return None, (f"the approval link expired at {until} or was declined; nothing was written: run connect "
+                          "--device again for a new link")
+        if reason in ("authorization_pending", "slow_down"):
+            continue
+        if 400 <= status < 500 and status != 429:
+            return None, f"s.space refused the approval (HTTP {status}{', ' + reason if reason else ''}); nothing was written"
+
+
+def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, clock=None) -> "tuple[dict | None, str]":
+    """device_start, the approval link shown through `say` (stdout), then device_collect. Only the link and
+    one instruction are ever shown; the device code and the bearer stay in this process."""
+    pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
+    if problem:
+        return None, problem
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+    (say or print)(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
+                   f"  {pending['verify_url']}\n"
+                   "waiting for the approval; the old token stops working once you approve")
+    return device_collect(base, pending, opener=opener, sleep=sleep, clock=clock)
+
+
 def instance_of(env_text: str) -> str:
     """The valid GATEWAY_INSTANCE a seat .env's text holds, else a fresh one."""
     kept = _sources.parse_env_text(env_text).get("GATEWAY_INSTANCE", "")
