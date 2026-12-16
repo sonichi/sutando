@@ -110,6 +110,7 @@ import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import codex_api_keys as codex_keys  # noqa: E402
 import issued_cards  # noqa: E402
+import signin_labels  # noqa: E402
 from ag2_sparrow.account_request import consumer_live  # noqa: E402 - the marker's one freshness rule
 from ag2_sparrow.desktop_accounts import DataDirUnsettled, move_lock, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
@@ -454,11 +455,7 @@ def saved(store: Optional[Path], current_key: str = "") -> list:
 
 def shown_names(entries: list) -> dict:
     """{key: masked label}; labels that mask alike get " #1", " #2"… by saved-key order, so each names one key."""
-    groups = {}
-    for s in sorted(entries, key=lambda s: s["key"]):
-        groups.setdefault(masked_label(s["label"]), []).append(s["key"])
-    return {k: name + (f" #{i}" if len(keys) > 1 else "")
-            for name, keys in groups.items() for i, k in enumerate(keys, 1)}
+    return signin_labels.unique({s["key"]: masked_label(s["label"]) for s in entries})
 
 
 def local_codex_homes(user_home: Optional[Path] = None) -> list:
@@ -765,7 +762,7 @@ def account_items(cur: dict, others: list, names: dict, signed_out: bool = False
     entries = ([{"key": cur["key"], "label": cur["shown"]}] if in_use else []) + shown
     for i, s in enumerate(entries):
         name = names.get(s["key"]) or masked_label(s["label"])
-        tag = name[len(masked_label(s["label"])):]   # the " #N" kept whole when the label is cut
+        tag = signin_labels.number_of(name)   # the " #N" kept whole when the label is cut
         mine = in_use and i == 0
         if s.get("dead") and not mine:
             # A sign-in known not to refresh is not offered as a switch: its item is "Add account", so named.
@@ -998,9 +995,10 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "") -> tuple:
                      if w)
     if not picks:
         return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words, body=words)
-    cap = ac.LIMITS["label"]
+    cap, names = ac.LIMITS["label"], shown_names(others)
     items = [ac.button(((cur.get("shown") or "In use") + CURRENT_TAG)[-cap:], "reply", reply="In use", disabled=True)]
-    items += [ac.button(s["label"][:cap], "reply", reply=f"Use {s['label']}"[:ac.LIMITS["reply"]],
+    items += [ac.button(_fit(names[s["key"]], signin_labels.number_of(names[s["key"]])), "reply",
+                        reply=f"Use {names[s['key']]}"[:ac.LIMITS["reply"]],
                         command=ac.reply(KIND, TARGET, f"switch-ask.{s['key']}"))
               for s in picks[:ac.LIMITS["menu_items"] - 1]]
     menu = ac.button("Change", "menu", items=items)
@@ -2522,9 +2520,9 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         cur, every = codex_mode(ws, cur, store)
     else:
         every = saved(store, cur["key"])
+    names = shown_names(every)
     return _emit({**cur, "words": in_use_words(cur),
-                  "saved": [{"key": s["key"], "label": masked_label(s["label"]), "current": s["current"]}
-                            for s in every]})
+                  "saved": [{"key": s["key"], "label": names[s["key"]], "current": s["current"]} for s in every]})
 
 
 if __name__ == "__main__":
