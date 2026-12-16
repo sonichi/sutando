@@ -91,11 +91,19 @@ being read, so a pipe cannot hold the import up. A link is followed: to a regula
 a missing target it is `unreadable`, to anything else `malformed`. `--retire` does not write over an
 `index.migrated.json` it cannot read: it retires nothing and reports that file in `left`.
 
-The card does not run the import again on every card for a source that stays unusable. When the only copies
-left to retry are such sources, it records the folder as waiting in `state/<store>-signins-imported.json`
-(`waiting`: the left file names and the mode, size and change times of the folder and of each) and runs the
-import again once the folder or one of those files changes. A copy left over a passing error (a Keychain read,
-a failed save) is still tried on the next card.
+The card does not run the import again on every card for a source that stays unusable, and never records
+such a folder as done. When the only copies left to retry are such sources, it records the folder as waiting in
+`state/<store>-signins-imported.json` (`waiting`: a digest of the mode, inode, size and change times of the
+folder and everything in it; no name, no content) and runs the import again:
+
+- once anything in the folder changes; and
+- when a source was `unreadable`, also 60 seconds after the last try whatever has changed, since a read can
+  start working with nothing about the file changing (a lock, a passing I/O or permission error).
+
+The digest is taken before and after the import and kept only when the two agree and the newest change is more
+than 2 seconds old, so a repair made while the import ran, or in the same clock tick as the check, is never
+recorded as the broken state: that folder is simply tried on the next card. A copy left over a passing error (a
+Keychain read, a failed save) is still tried on the next card.
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}

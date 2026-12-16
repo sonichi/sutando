@@ -13,7 +13,9 @@ answered like an empty folder, so the accounts in them were never imported.
 - The answer names the source by its file name: no path, no content, no token, on stdout or stderr.
 - Only a regular file is opened: a folder, pipe, socket or device under a source's name is malformed, unread,
   so a pipe cannot hold the import up; a link is followed, and one whose target is missing is unreadable.
-- The card tries a folder again only once the source it could not use, or the folder, has changed.
+- The card tries a folder with a malformed source again only once something in the folder has changed, and one
+  with an unreadable source also after a minute, whatever has changed; a repair made while the import ran, or
+  too soon after a write to tell, is never recorded as the broken state.
 - The same for a Codex core's files and a Claude core's index.
 
 The Keychain is the account-card suite's fake `security`; the profile endpoint is a stand-in. No network.
@@ -32,6 +34,7 @@ import io
 import json
 import os
 import signal
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -82,6 +85,11 @@ class Said:
 
 
 class Sources(one.Keychain):
+    def setUp(self):
+        super().setUp()
+        self.t = time.time() + 10          # the card's clock: past the moment a fresh file's snapshot is kept
+        self.now = lambda: self.t
+
     def locked(self, path):
         """`path` with no permissions, restored at the end so the folder can be removed."""
         mode = path.stat().st_mode
@@ -196,14 +204,17 @@ class Codex(Sources):
             runs.append(todo)
             return xs.import_desktop(self.ws, todo)
         for _ in range(3):                                              # each card
-            acc._import_once(self.ws, mark.name, [self.store], importer)
+            acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
+        self.t += 86400
+        acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
         self.assertEqual(json.loads(mark.read_text())["stores"], [], "not done")
         self.assertEqual(len(runs), 1, "not run again while the file it could not use is as it was")
+        self.assertNotIn(self.ka, mark.read_text(), "the record names no file")
         self.assertEqual([s["key"] for s in xs.saved(self.ws)], [self.kb])
         self.assertNotIn("tok-SECRET-", mark.read_text())
         self.copy(self.ka, suite.A)                                     # repaired
         for _ in range(2):
-            acc._import_once(self.ws, mark.name, [self.store], importer)
+            acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
         self.assertEqual(len(runs), 2)
         self.assertEqual(json.loads(mark.read_text()), {"stores": [str(self.store)], "left": 0})
         self.assertEqual(sorted(s["key"] for s in xs.saved(self.ws)), sorted([self.ka, self.kb]))
@@ -219,19 +230,102 @@ class Codex(Sources):
         def importer(todo):
             runs.append(todo)
             return xs.import_desktop(self.ws, todo)
-        acc._import_once(self.ws, mark.name, [self.store, other], importer)
-        acc._import_once(self.ws, mark.name, [self.store, other], importer)
+        acc._import_once(self.ws, mark.name, [self.store, other], importer, now=self.now)
+        acc._import_once(self.ws, mark.name, [self.store, other], importer, now=self.now)
         self.assertEqual(len(runs), 1)
         self.copy(self.kb, suite.B)                                     # a new copy beside the unusable one
-        acc._import_once(self.ws, mark.name, [self.store, other], importer)
+        acc._import_once(self.ws, mark.name, [self.store, other], importer, now=self.now)
         self.assertEqual((runs[-1], [s["key"] for s in xs.saved(self.ws)]), ([self.store], [self.kb]))
         record = json.loads(mark.read_text())
         self.assertEqual((record["stores"], sorted(record["waiting"])), ([str(self.store)], [str(other)]))
         mark.write_text(json.dumps(dict(record, waiting=[])))            # a record of another shape waits for nothing
         passing = {"left": [{"file": "x.json", "why": "the Keychain refused it", "retry": True},
                             {"file": "y.json", "why": MALFORMED, "retry": True, "reason": "malformed"}]}
-        acc._import_once(self.ws, mark.name, [self.store, other], lambda todo: passing)
+        acc._import_once(self.ws, mark.name, [self.store, other], lambda todo: passing, now=self.now)
         self.assertEqual(json.loads(mark.read_text())["waiting"], [], "a passing error writes nothing")
+
+    def card(self, mark, runs, after=0):
+        """One card `after` seconds on: the count of imports run so far."""
+        self.t += after
+        suite.acc._import_once(self.ws, mark.name, [self.store],
+                               lambda todo: runs.append(todo) or xs.import_desktop(self.ws, todo), now=self.now)
+        return len(runs)
+
+    def test_a_file_that_becomes_readable_with_nothing_changed_is_imported_after_the_wait_not_before(self):
+        wait, src = suite.acc.UNREADABLE_RETRY_S, xs.desktop_source
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        bad = self.copy(self.ka, suite.A)
+        real_open, busy, runs = os.open, [True], []
+
+        def opener(path, *a, **kw):
+            if busy[0] and Path(path) == bad:
+                raise PermissionError(13, "busy")
+            return real_open(path, *a, **kw)
+        with mock.patch.object(src.os, "open", side_effect=opener):
+            self.assertEqual(self.card(mark, runs), 1)
+            self.assertEqual(self.card(mark, runs, wait - 1), 1, "not before the wait is over")
+            self.assertEqual(self.card(mark, runs, 1), 2, "tried again though nothing about the file changed")
+            busy[0] = False                                            # readable now; no metadata changed
+            self.assertEqual(self.card(mark, runs, wait - 1), 2)
+            self.assertEqual(xs.saved(self.ws), [])
+            self.assertEqual(self.card(mark, runs, 1), 3)
+        self.assertEqual([s["key"] for s in xs.saved(self.ws)], [self.ka])
+        self.assertEqual(json.loads(mark.read_text()), {"stores": [str(self.store)], "left": 0})
+
+    def test_a_clock_set_back_or_a_record_out_of_shape_never_holds_a_folder_back(self):
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        (self.store / f"{self.ka}.json").write_text("{")
+        runs = []
+        self.assertEqual((self.card(mark, runs), self.card(mark, runs)), (1, 1))
+        held = json.loads(mark.read_text())["waiting"][str(self.store)]
+        self.assertEqual(sorted(held), ["at", "sig"])
+        shapes = ("x", {"sig": held["sig"]}, {"at": self.t}, {"sig": held["sig"], "at": self.t, "again": "soon"},
+                  {"sig": held["sig"], "at": self.t + 500, "again": self.t + 560})   # written by a clock since set back
+        for n, shape in enumerate(shapes, 2):
+            with self.subTest(shape=shape):
+                mark.write_text(json.dumps({"stores": [], "waiting": {str(self.store): shape}}))
+                self.assertEqual(self.card(mark, runs), n)
+
+    def test_a_repair_made_while_the_import_ran_is_not_recorded_as_the_broken_file(self):
+        acc = suite.acc
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        (self.store / f"{self.ka}.json").write_text("{")
+        runs = []
+
+        def importer(todo):
+            runs.append(todo)
+            got = xs.import_desktop(self.ws, todo)
+            if len(runs) == 1:
+                self.copy(self.ka, suite.A)                             # repaired after the read, before the snapshot
+            return got
+        acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
+        self.assertEqual(xs.saved(self.ws), [])
+        self.assertNotIn("waiting", json.loads(mark.read_text()))
+        acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
+        self.assertEqual(([s["key"] for s in xs.saved(self.ws)], len(runs)), ([self.ka], 2), "imported on the next card")
+
+    def test_a_snapshot_taken_too_soon_after_a_write_is_not_kept(self):
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        (self.store / f"{self.ka}.json").write_text("{")
+        self.t, runs = time.time(), []                                  # the card's clock is the file's: just written
+        self.assertEqual((self.card(mark, runs), self.card(mark, runs)), (1, 2),
+                         "a repair in the same clock tick could not be told apart, so it is tried again")
+
+    @unittest.skipIf(ROOT_USER, "root reads through permissions")
+    def test_a_folder_that_cannot_be_listed_is_tried_again_after_the_wait(self):
+        wait = suite.acc.UNREADABLE_RETRY_S
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        self.copy(self.ka, suite.A)
+        mode = self.store.stat().st_mode
+        self.store.chmod(0)
+        self.addCleanup(self.store.chmod, mode)
+        runs = []
+        self.assertEqual((self.card(mark, runs), self.card(mark, runs, 1), self.card(mark, runs, wait)), (1, 1, 2))
+        mark.write_text(json.dumps({"stores": [], "waiting": {str(self.store): {"at": self.t}}}))
+        self.assertEqual(self.card(mark, runs), 3, "a record with no snapshot and no time to try again holds nothing")
+        self.store.chmod(mode)
+        self.assertEqual(self.card(mark, runs, wait), 4)
+        self.assertEqual([s["key"] for s in xs.saved(self.ws)], [self.ka])
 
     @unittest.skipUnless(PIPES, "no named pipes here")
     def test_a_pipe_under_a_copys_name_is_left_unopened_and_the_others_are_imported(self):
@@ -345,11 +439,11 @@ class Claude(one.ClaudeBase, Sources):
             runs.append(todo)
             return cs.import_desktop(self.ws, todo[0])
         for _ in range(3):                                              # each card
-            acc._import_once(self.ws, mark.name, [self.store], importer)
+            acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
         self.assertEqual((json.loads(mark.read_text())["stores"], len(runs)), ([], 1))
         self.index.write_text(whole)
         for _ in range(2):
-            acc._import_once(self.ws, mark.name, [self.store], importer)
+            acc._import_once(self.ws, mark.name, [self.store], importer, now=self.now)
         self.assertEqual(len(runs), 2)
         self.assertEqual(json.loads(mark.read_text()), {"stores": [str(self.store)], "left": 0})
         self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_A)})
@@ -360,7 +454,7 @@ class Claude(one.ClaudeBase, Sources):
         self.desktop("a" * 16, "alice@example.com", oauth("a1"), meta=ACCT_A, proven=ACCT_A)
         self.index.write_text(json.dumps({**json.loads(self.index.read_text()), "b" * 16: 7}))
         for _ in range(3):
-            acc._import_once(self.ws, mark.name, [self.store], lambda todo: cs.import_desktop(self.ws, todo[0]))
+            acc._import_once(self.ws, mark.name, [self.store], lambda todo: cs.import_desktop(self.ws, todo[0]), now=self.now)
         reads = self.log.read_text().count(cs.DESKTOP_PREFIX + "a" * 16)
         self.assertEqual((reads, len(self.asked)), (1, 1), "the readable copy is read once, not on each card")
         self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_A)})
@@ -457,19 +551,24 @@ class Reader(Sources):
         with within(), mock.patch.object(src, "_kind", return_value=src.OK):   # swapped in after the check
             self.assertEqual(src.read_json(pipe), (src.MALFORMED, None))
 
-    def test_a_signature_changes_with_the_folder_or_a_named_file_and_holds_no_path(self):
+    def test_a_snapshot_changes_with_the_folder_or_anything_in_it_and_holds_no_name(self):
         src, path = self.src, self.app / "k.json"
-        self.assertEqual(src.signature(self.app / "none", ["k.json"]), [None, ["k.json", None]])
+        self.assertEqual(src.snapshot(self.app / "none"), (None, 0))
         path.write_text("{")
-        first = src.signature(self.app, [str(path), "k.json"])
-        self.assertEqual(first, src.signature(self.app, ["k.json"]), "named by file name, once")
-        self.assertEqual(json.loads(json.dumps(first)), first)
-        self.assertNotIn(str(self.app), json.dumps(first))
+        first, newest = src.snapshot(self.app)
+        self.assertEqual((first, newest), src.snapshot(self.app))
+        self.assertEqual((len(first), newest), (32, max(path.stat().st_ctime_ns, self.app.stat().st_ctime_ns)))
+        self.assertNotIn("k.json", first)
         path.write_text("{}")
-        self.assertNotEqual(src.signature(self.app, ["k.json"]), first)
-        second = src.signature(self.app, ["k.json"])
+        second = src.snapshot(self.app)[0]
+        self.assertNotEqual(second, first)
         (self.app / "new.json").write_text("")
-        self.assertNotEqual(src.signature(self.app, ["k.json"])[0], second[0], "a new file changes the folder")
+        third = src.snapshot(self.app)[0]
+        self.assertNotEqual(third, second, "a new file")
+        (self.app / "gone").symlink_to(self.app / "nothing")           # an entry that cannot be read is still counted
+        self.assertNotEqual(src.snapshot(self.app)[0], third)
+        with mock.patch.object(src.os, "stat", side_effect=OSError(5, "io")):
+            self.assertEqual(src.snapshot(self.app), (None, 0))
 
     def test_what_a_folder_lists_as(self):
         src = self.src

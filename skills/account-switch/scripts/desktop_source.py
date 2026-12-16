@@ -18,13 +18,15 @@ An importer reports the last two in `left` with `retry: true` and the state as `
 not take a source it could not read for an empty one and mark the import done. The entry names the source by
 its file name only: never a path, never anything read from it, never an error's own text.
 
-A source left this way stays unusable until it changes, so a caller that runs often compares `signature`
-and tries again only when it differs.
+A MALFORMED source stays so until it changes, so a caller that runs often may compare `snapshot` and try
+again only when it differs. An UNREADABLE one can become readable with nothing about it changing (a lock, a
+passing I/O or permission error), so it is also tried again after a time, whatever the snapshot says.
 
 Stdlib only; nothing here writes.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -104,13 +106,20 @@ def left(field: str, path: Path, reason: str) -> dict:
     return {field: Path(path).name, "why": WHY[reason], "retry": True, "reason": reason}
 
 
-def signature(store: Path, names: list) -> list:
-    """What a caller compares to learn whether `store`, or a source in it that was left, has changed since:
-    mode, size and change times of the folder and of each named file; no content, no path."""
+def snapshot(store: Path) -> tuple:
+    """(digest, newest): what a caller compares to learn whether `store` or anything in it has changed. The
+    digest is of the mode, inode, size and change times of the folder and of each entry (no content, no name
+    kept); None when the folder cannot be listed. `newest` is the latest of those times, in ns."""
     def one(path: Path) -> Optional[list]:
         try:
             st = os.stat(path)
         except OSError:
             return None
-        return [st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-    return [one(store), *([n, one(Path(store) / n)] for n in sorted({Path(str(n)).name for n in names}))]
+        return [st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    state, paths = listing(store)
+    top = one(store)
+    if state != OK or top is None:
+        return None, 0
+    seen = [top, *([p.name, one(p)] for p in paths)]
+    newest = max(max(e[3:]) for e in [top, *(e[1] for e in seen[1:] if e[1])])
+    return hashlib.sha256(json.dumps(seen).encode("utf-8")).hexdigest()[:32], newest
