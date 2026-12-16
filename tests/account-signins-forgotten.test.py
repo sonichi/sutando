@@ -92,6 +92,22 @@ class Claude(one.ClaudeBase):
         self.assertEqual(len(self.asked), 4, "a copy skipped as removed is asked about once, then remembered")
         self.no_secret_in_files("tok-SECRET-")
 
+    def test_the_answers_name_each_organisation_of_one_email_apart(self):
+        own = dict(ACCT_A, organizationUuid="77777777-eeee-4eee-8eee-777777777777",
+                   organizationName="alice@example.com's Organization")
+        self.desktop("d" * 16, "alice@example.com", oauth("a3"), meta=own, proven=own)
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual(got["imported"], ["alice@example.com · alice@example.com's Organization"])
+        rc, out = cli(cs, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "forget", KA])
+        self.assertEqual(out, {"ok": True, "say": "Forgot alice@example.com · Acme. It is no longer saved on this computer."})
+        rc, out = cli(cs, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "forget", cs.account_digest(own)])
+        self.assertEqual(out["say"], "Forgot alice@example.com · alice@example.com's Organization. "
+                                     "It is no longer saved on this computer.")
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((got["imported"], got["forgotten"]), ([], 2))
+        rc, listed = cli(cs, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "list"])
+        self.assertEqual(sorted(s["label"] for s in listed["saved"]), ["alice@example.com · Personal", "bob@work.io"])
+
     def test_retire_leaves_the_removed_accounts_entry_in_the_desktops_index(self):
         cs.forget(self.ws, self.cdir, KA)
         got = cs.import_desktop(self.ws, self.store, retire=True)
@@ -296,6 +312,21 @@ class Codex(one.Keychain):
         self.assertTrue((self.store / f"{self.ka}.json").exists(), "the desktop's file is left where it is")
         rc, got = cli(xs, ["--workspace", str(self.ws), "import-desktop", str(self.store)])
         self.assertEqual(got, {"ok": True, "imported": [], "duplicates": 0, "left": [], "retired": 0, "forgotten": 1})
+
+    def test_two_alike_are_told_apart_in_the_answer_and_the_other_is_still_imported(self):
+        second = suite.auth("alice@example.com", "team", "acct-other", suite.SECRET_C)
+        k2 = xs.identity(second)[0]
+        (self.store / f"{k2}.json").write_text(json.dumps({"label": "x", "auth": second}))
+        first, other = sorted([self.ka, k2])
+        number = {first: 1, other: 2}
+        got = xs.import_desktop(self.ws, [self.store])
+        self.assertEqual(got["imported"], [f"alice@example.com #{number[k2]}"])
+        ok, words = xs.forget(self.ws, self.ka)
+        self.assertEqual((ok, words), (True, f"Forgot alice@example.com #{number[self.ka]}. "
+                                             "It is no longer saved on this computer."))
+        got = xs.import_desktop(self.ws, [self.store])
+        self.assertEqual((got["imported"], got["forgotten"], got["duplicates"]), ([], 1, 2))
+        self.assertEqual(sorted(s["label"] for s in xs.saved(self.ws)), ["alice@example.com", "bob@work.io"])
 
     def test_signing_in_to_it_again_brings_it_back(self):
         xs.forget(self.ws, self.ka)
