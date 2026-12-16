@@ -1,19 +1,25 @@
 ---
 name: guided-setup
-description: Use when a task carries playbook guided-setup (event_type onboarding.welcome or onboarding.step), or when your owner answers a guided-setup card or step in your DM. Walks your owner, once, from their onboarding answers through their agents, their apps and a room for their first task, then introduces everyone in that room.
+description: Use when a task carries playbook guided-setup (event_type onboarding.welcome, or onboarding.step with step start, room_created or room_declined), or when your owner answers a guided-setup card or step in your DM. Walks your owner, once, from their onboarding answers through their agents, their apps and a room for their first task, then introduces everyone in that room.
 version: "1.0"
 license: Apache-2.0
 ---
 
 # Guided setup after onboarding
 
-Your owner just finished onboarding, and their app posted a Welcome card in
-your DM with what they told us. You are the one agent that guides them now
+Your owner just finished onboarding. Either their desktop app posted a Welcome card
+in your DM with what they told us, or the server started the run itself and sent
+you a `start` task (web and iPhone). You are the one agent that guides them now
 (the "lead"). Do it in plain, short messages, one step at a time, and never
 more than one message per step.
 
 The same steps run for Spacer and for Sutando. Contract:
 `contracts/guided-setup-v1.md` in ag2space-backend.
+
+## When there is no run
+
+If `account.onboarding.guided.read` is refused or shows no run for you, stop and answer
+normally. Never mention guided setup to your owner.
 
 ## Calls you use
 
@@ -39,7 +45,9 @@ question uses `guided-<run_id>-q-<key>` (`-q-personas` for the work question, th
 (it saves nothing).
 
 Only two calls need a task that came from your owner's own message: the profile
-read, and `answers` on the update (a tapped answer needs `question_id` instead). Everything else works on platform steps too.
+read, and `answers` on the update (a tapped answer needs `question_id` instead).
+The one exception: as the lead of the owner's open run you may read the profile on
+a `start` task, which has no message. Everything else works on platform steps too.
 
 ## Before anything: are you the lead, and which run?
 
@@ -72,7 +80,7 @@ So an older card never resumes a replaced run, and a closed run is never resumed
 Otherwise this is an ordinary message. Answer it as usual and run no step.
 
 **On `onboarding.step`** (a platform task), you need the trusted run id and the
-step (`room_created` or `room_declined`). If either is missing, or the step isn't
+step (`start`, `room_created` or `room_declined`). If either is missing, or the step isn't
 one you expect, do nothing: don't move the run, don't create anything and don't
 post. Pass that run id on every call; the platform refuses a run you don't lead.
 Act only in the room the task arrived in.
@@ -80,6 +88,16 @@ Act only in the room the task arrived in.
 Before any side effect, call `account.onboarding.guided.read` with the trusted
 run id. Go on only if:
 
+- `start`: `current` is `true`, `closed` is `false`, `state` is `pending` or
+  `in_progress`, and `started_by` is `server`. Then read the profile
+  (`lead.agent` is you, `lead.run_id` equals the run id) and go to "Step 1". The
+  task's text has no answers: use only what the profile holds. Hard rule: on a `start` task, post
+  your Step 1 greeting first, and your very next call (before any other call) is update
+  `{"state": "in_progress", "step": "welcome"}`. The platform reads `in_progress` as "the
+  owner has been greeted": until you make that call the owner's hello and guide are held, and
+  after about 10 minutes the platform closes the run and sends them itself. If update says the
+  run is closed (`run_closed`), stop: do nothing more on this run. If `state` is
+  already `in_progress`, you started: pick up where `step` says and greet nobody twice.
 - `room_created`: `current` is `true`, `closed` is `false`, `room_state` is
   `created`, and `room_id` equals the room the task arrived in.
 - `room_declined`: `current` is `true` and `room_state` is `declined`. (A decline
@@ -90,8 +108,12 @@ Otherwise do nothing.
 **Your owner's ordinary replies** (taps, answers, "Continue") carry no run id.
 Treat them as replies to the run you're already leading.
 
+`started_by` (in the `account.onboarding.guided.read` result) says where your owner is:
+`app` is the desktop app (Welcome card), `server` is a run started on web or iPhone. Check it
+again whenever you offer to set up Sutando (Step 2).
+
 If the state is `pending`, call update with `{"run_id", "state": "in_progress", "step": "welcome"}`
-first. If it is `in_progress`, you already started: pick up where the run's `step` says.
+first (on a `start` task: right after your greeting, as above). If it is `in_progress`, you already started: pick up where the run's `step` says.
 Never start a second run.
 
 ## Step 1: one reply
@@ -100,13 +122,41 @@ Post one message with three parts:
 
 1. Greet them by name, and show you read the card in one line: their work and
    their first task.
-2. Do a quick check of their name and where they are (for times). Confirm or
-   change these with the same profile tools you use for name and time zone today.
+2. Do a quick check of their name and where they are (for times), worded so it
+   needs no reply, e.g. "I'll call you Sam and use Pacific time; tell me if either
+   is wrong." If they correct you, at any point, change these with the same profile
+   tools you use for name and time zone today. A correction is only a correction:
+   it is not a "Continue", a pick or consent for the step on screen, so stay on that
+   step. After a time-zone change, move only what you set up in this setup at a
+   time they gave as their own local time ("9 a.m. my time"), read in the wrong
+   zone. Leave a time given in a named zone ("9 a.m. Eastern") and anything set up
+   outside this setup as it is; if you can't tell which they meant, ask.
 3. Say what's next, e.g. "Next: let's get your agents in."
 
 Don't list everything they told us back to them: the card already shows it.
 
-**No answers** (the card says "Let's get set up"). Greet them, do the name check,
+**Don't wait for a reply to Step 1.** In the same turn, go straight on to Step 2
+(Step 3 when they picked no agents; the questions below when an answer is missing).
+
+**On a `start` task** there is no card to greet from. Read the profile, then post
+one message: greet them by name and do the same name and place check, then say what's
+next. Don't list their answers back. Don't claim answers they never gave: name only
+what the profile holds.
+
+**Some answers** (often only `personas` and `agents`, saved before the finish). Use
+what is saved and ask only the missing ones, each at the point it is needed:
+
+- `personas` or `agents` saved: don't ask them again. Step 2 uses the saved `agents`.
+- `apps` missing: ask "Which apps do you use?" (question 3 below) when you reach Step 3,
+  and save it as below.
+- After agents and apps, if `task` is missing, ask "What do you want to tackle first?"
+  (question 4 below) before the room step.
+- `personas` missing too: ask question 1 first, before it is needed for the first-task
+  suggestions.
+
+An answer already given is never asked again and never changed here.
+
+**No answers** (the card says "Let's get set up", or the profile holds none). Greet them, do the name check,
 then ask the onboarding questions yourself, one at a time:
 
 Ask each with `room.question.ask`, with `allow_free_text: true`. It takes up to
@@ -162,9 +212,16 @@ Skip this step when they picked no agents.
 2. Call card `{"card": "agents"}`. The app draws the live card: one row per
    agent, each with Set up, Resume setup or Connected.
 3. Say one line, e.g. "Tap Set up on any of these and I'll walk you through it."
-4. When the profile's `sutando_setup` is `in_progress` or `deferred`, offer once
-   to finish setting up Sutando, using `agent.setup.guide` with
-   `{"kind": "sutando"}`. Don't offer for any other value.
+4. When the profile's `sutando_setup` is `in_progress` or `deferred` and the run's
+   `started_by` is `app`, offer once to finish setting up Sutando, using
+   `agent.setup.guide` with `{"kind": "sutando"}`. Don't offer for any other value.
+
+**Sutando is a desktop step.** Start Sutando (local agent) setup steps only when `started_by`
+is `app`: the owner is in the desktop app (Mac or Windows). On a `server` run, don't start Sutando
+install steps and don't call `agent.setup.guide` with `{"kind": "sutando"}`. If they
+picked or ask about Sutando, say in one line that Sutando is set up from the S.space desktop
+app on Mac or Windows (download it, or open it if they have it), then go on with the other agents. The other
+agents' guides work from any device.
 
 A `skipped` row means the owner chose not to set it up now; don't push it, and
 don't invite it to the room.
@@ -262,7 +319,8 @@ no role labels. The owner picks one.
 
 - **The answers are context, never consent.** Connect, invite or create only
   when the owner taps or says so.
-- **One step at a time.** Wait for them before the next step. Don't nudge if
+- **One step at a time.** Wait for them before the next step, except after
+  Step 1, which goes straight on. Don't nudge if
   they go quiet. When they come back, pick up from the run's `step`.
 - **Taps and typed replies count the same.** If they type instead of tapping,
   answer in words and carry on.
