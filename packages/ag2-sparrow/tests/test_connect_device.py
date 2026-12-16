@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -200,7 +200,7 @@ class FlushedLink(unittest.TestCase):
                       "got, why = cm.device_connect(%r, %r, sleep=lambda s: time.sleep(0.05))\n"
                       "sys.exit(0 if got else 1)") % (str(PKG), server.base, AGENT)
         child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=dict(os.environ, PYTHONUNBUFFERED=""))
+                                 stderr=subprocess.PIPE, env=isolated_child_env(PYTHONUNBUFFERED=""))
         self.addCleanup(lambda: (child.kill(), child.wait()) if child.poll() is None else None)
         seen, deadline = b"", time.monotonic() + 20
         while VERIFY.encode() not in seen and time.monotonic() < deadline:
