@@ -38,6 +38,8 @@ const HOLD_RECHECK_MS = 60_000
 const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
 // result_publish.py's exit when the file was renamed into place but its directory sync failed: it is visible.
 const PUBLISHED_UNCONFIRMED = 3
+// result_publish.py exits that wrote nothing: failed, refused, a result gate's refusal, a gate that cannot run.
+const DEFINITE_NON_PUBLISH = new Set(['1', '2', '4', '5'])
 // proactive_routing's grammar: argv 3 is the destination ("" lets owner routing pick), argv 4 the pool worker.
 const NOTICE_NAME_PY = 'import sys; sys.path.insert(0, sys.argv[1]); from proactive_routing import proactive_filename; print(proactive_filename(sys.argv[2], sys.argv[3] or None, sys.argv[4] or None))'
 // A pool worker's own lane delivers its notices (proactive_routing.WORKER_LANE_CHANNEL); a core leaves it to routing.
@@ -418,9 +420,9 @@ export class TaskWatch {
       this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)
       return true
     }
-    // Only 1 and 2 are a definite non-publish. No rc line, a signal (>= 128) or any other exit may follow the
-    // rename, and a bridge may already have delivered and removed it: no retry for this hold.
-    if (rc !== '1' && rc !== '2') {
+    // 1, 2, 4 and 5 are a definite non-publish. No rc line, a signal (>= 128) or any other exit may follow
+    // the rename, and a bridge may already have delivered and removed it: no retry for this hold.
+    if (rc === null || !DEFINITE_NON_PUBLISH.has(rc)) {
       this.note('the owner notice about the held task(s) may or may not have gone out (outcome unknown); not retried for this hold')
       await this.host.log('the owner notice about tasks held behind a Stop has an unknown outcome; not retrying it for this hold')
       return true

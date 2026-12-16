@@ -142,6 +142,8 @@ ALLOWLIST = {
     # holder_lock's only "state/" token is a legacy pidfile under a caller-given
     # work root; the module is vendored where src/ (the resolver) is not importable.
     "src/holder_lock.py",
+    # room_action_cli's "state" is the room-ops reply's outcome field; it reads no file.
+    "src/room_action_cli.py",
     # cloud_auth never resolves the workspace — read_cloud_auth(ws) takes the
     # dir from its caller (report-feedback / marketplace resolve it).
     "src/cloud_auth.py",

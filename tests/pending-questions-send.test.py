@@ -63,6 +63,12 @@ GATEWAY_DERIVED_PATHS = ("MEDIA_DIR", "TASKS_DIR", "RESULTS_DIR", "ARCHIVE_RESUL
                          "TOKEN_FILE")
 
 
+def _store_only(script):
+    """declared_script patched for the store field alone; other fields (the question gate) scan as shipped."""
+    real = skill_roots.declared_script
+    return lambda field, roots: script if field == "pending_questions_store" else real(field, roots)
+
+
 def assert_gateway_isolated(rgb, scratch):
     """Raise AssertionError unless every path the gateway module derived AT IMPORT lies
     inside `scratch` and its token/URL are the fakes. Read from the module object, so
@@ -114,7 +120,6 @@ import pending_questions_reader as reader
 import skill_roots
 from proactive_routing import proactive_destination
 from result_markers import parse_markers
-
 HOST = "test-host"
 
 
@@ -140,7 +145,7 @@ class _Workspace(unittest.TestCase):
         self._osascript(0)
         os.environ["SUTANDO_HOST_LABEL"] = HOST
         self.addCleanup(os.environ.pop, "SUTANDO_HOST_LABEL", None)
-        patcher = mock.patch.object(skill_roots, "declared_script", return_value=ADAPTER)
+        patcher = mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(ADAPTER))
         patcher.start()
         self.addCleanup(patcher.stop)
         # The macOS cases below are the owner's opt-in (notifications.macos); default is off.
@@ -693,7 +698,7 @@ class TestNoSkill(_Workspace):
 
     def setUp(self):
         super().setUp()
-        mock.patch.object(skill_roots, "declared_script", return_value=None).start()
+        mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(None)).start()
 
     def test_the_question_is_queued_to_the_dm_and_one_generic_record_is_kept(self):
         r = self._run("which draft?", "--context", "A or B", "--task-file", self._task(
