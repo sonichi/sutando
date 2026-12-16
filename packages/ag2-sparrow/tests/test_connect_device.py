@@ -210,6 +210,19 @@ class DeviceEdges(unittest.TestCase):
             return _Resp(got[0], json.dumps(got[1]).encode())
         return op
 
+    def test_every_request_names_the_client_not_urllib(self):
+        # The edge answers 403 to urllib's default User-Agent; rotate-start and poll carry no bearer.
+        seen = []
+
+        def op(req, timeout=None):
+            seen.append({k.lower(): v for k, v in req.header_items()})
+            return _Resp(200, b"{}")
+        for bearer in ("", "b"):
+            cm._request_json("https://s.example/api/connect/poll", {"device_code": "d"}, op, bearer=bearer)
+        self.assertEqual([h.get("user-agent") for h in seen], ["sutando-gateway-client/1.0"] * 2)
+        self.assertNotIn("authorization", seen[0])
+        self.assertEqual(seen[1]["authorization"], "Bearer b")
+
     def test_bounds_ignore_bools_and_non_numbers(self):
         self.assertEqual(cm._bounded(True, 7, 1, 10), 7)
         self.assertEqual(cm._bounded("x", 7, 1, 10), 7)

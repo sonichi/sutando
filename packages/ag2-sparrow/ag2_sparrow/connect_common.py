@@ -2568,11 +2568,12 @@ def _request_json(url: str, body, opener, bearer: str = "", timeout: float = RED
     """(status, body) of a POST of `body`, or a GET when it is None, with `bearer` as its Authorization;
     a request with a bearer never follows a redirect (its 3xx is the status returned)."""
     with gateway_instance.gateway_call(url):
-        headers = {"Accept": "application/json"}
+        # The edge refuses urllib's default User-Agent (403), bearer or not.
+        headers = {"Accept": "application/json", "User-Agent": "sutando-gateway-client/1.0"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if bearer:
-            headers.update({"Authorization": f"Bearer {bearer}", "User-Agent": "sutando-gateway-client/1.0"})
+            headers["Authorization"] = f"Bearer {bearer}"
         req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode("utf-8"),
                                      method="GET" if body is None else "POST", headers=headers)
         try:
