@@ -43,6 +43,7 @@ _REPO = _HERE.parents[2]
 sys.path[:0] = [p for p in (str(_REPO / "src"), str(_HERE)) if p not in sys.path]
 
 import claude_signins as kc  # noqa: E402 - the Keychain through `security`, as the Claude store uses it
+import forgotten_signins  # noqa: E402
 
 API = 1
 SAVED_SERVICE = "Sutando saved Codex sign-in"
@@ -201,6 +202,7 @@ def _put(ws: Path, accounts: dict, key: str, label: str, auth_text: str, aliases
         else:
             accounts.pop(key, None)
         raise NotSaved(f"the list of saved accounts could not be written ({type(e).__name__})") from None
+    forgotten_signins.clear(forgotten_signins.path_of(ws, "codex"), key)
     if old is not None:
         _drop_parts(key, old["gen"], old["parts"])
 
@@ -256,6 +258,8 @@ def forget(ws: Path, key: str, current_key: str = "") -> tuple:
             return False, f"{entry['label']} is the account in use, so I kept it."
         accounts.pop(key)
         try:
+            # Recorded before anything is removed, so a file the desktop app still keeps does not bring it back.
+            forgotten_signins.add(forgotten_signins.path_of(ws, "codex"), key)
             _write_index(ws, accounts)
         except OSError as e:
             return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
@@ -370,14 +374,16 @@ def _desktop_files(store: Path) -> list:
 
 
 def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
-    """{imported, duplicates, left}: every desktop copy in `stores` added to this store unless it already
-    holds that sign-in. A copy is never dropped: an account this store already keeps under its key keeps
+    """{imported, duplicates, left, retired, forgotten}: every desktop copy in `stores` added to this store
+    unless it already holds that sign-in, or the owner removed that account here (forgotten_signins: counted in
+    `forgotten`, its file left where it is; while that list cannot be read nothing new is added). A copy is never dropped: an account this store already keeps under its key keeps
     its own copy (it is the one the core last saved). A copy that names no account (an API key, an
     unreadable file) is left where it is and reported. With `retire`, each file whose sign-in this store
     now holds, read back whole, is moved to `<store>/migrated/`; nothing else is moved."""
-    imported, duplicates, left, done = [], 0, [], []
+    imported, duplicates, left, done, forgotten = [], 0, [], [], 0
     with _locked(ws):
         accounts = _index(ws)
+        removed = forgotten_signins.read(forgotten_signins.path_of(ws, "codex"))
         # The file under the account's own key first, so a copy filed under its earlier key adds only an alias.
         found = []
         for store in stores:
@@ -393,6 +399,12 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
         for _, path, file_key, auth, (key, label) in sorted(found, key=lambda f: f[0]):
             alias = () if file_key == key else (file_key,)
             entry = accounts.get(key)
+            if entry is None and removed is None:
+                left.append({"file": path.name, "why": forgotten_signins.UNREAD, "retry": True})
+                continue
+            if entry is None and key in removed:
+                forgotten += 1
+                continue
             try:
                 if entry is None:
                     _put(ws, accounts, key, label, auth, alias)
@@ -414,7 +426,7 @@ def import_desktop(ws: Path, stores: list, retire: bool = False) -> dict:
             os.replace(path, dest / path.name)
         except OSError:
             pass  # still read next time, as a duplicate
-    return {"imported": imported, "duplicates": duplicates, "left": left, "retired": len(done)}
+    return {"imported": imported, "duplicates": duplicates, "left": left, "retired": len(done), "forgotten": forgotten}
 
 
 # ── the CLI the desktop app calls ────────────────────────────────────────────────────────────────

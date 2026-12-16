@@ -54,6 +54,9 @@ sys.path[:0] = [] if str(_REPO / "src") in sys.path else [str(_REPO / "src")]
 from claude_account import account_digest, account_identity, keychain_service, oauth_account  # noqa: E402
 from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  # noqa: E402
 
+sys.path[:0] = [] if str(Path(__file__).resolve().parent) in sys.path else [str(Path(__file__).resolve().parent)]
+import forgotten_signins  # noqa: E402
+
 SAVED_SERVICE = "Sutando saved Claude sign-in"
 INDEX = ("state", "claude-signins.json")
 LOCK = ("state", "claude-signins.lock")
@@ -253,6 +256,7 @@ def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict) -> None:
     fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
     accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time())}
     _write_index(ws, accounts)
+    forgotten_signins.clear(forgotten_signins.path_of(ws, "claude"), key)
 
 
 def _settle(ws: Path, cdir: Path, blob: Optional[str]) -> dict:
@@ -892,6 +896,8 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
                 return False, "That account is no longer saved here."
             if key == current_key(cdir):
                 return False, f"{entry['label']} is the account in use, so I kept it."
+            # Recorded before anything is removed, so a copy the desktop app still keeps does not bring it back.
+            forgotten_signins.add(forgotten_signins.path_of(ws, "claude"), key)
             _delete(SAVED_SERVICE, key)
             accounts.pop(key)
             try:
@@ -959,23 +965,26 @@ def _read_desktop_index(path: Path) -> dict:
 
 
 def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
-    """{imported, duplicates, left, retired}: the desktop app kept the core's sign-ins keyed by the email alone,
+    """{imported, duplicates, left, retired, forgotten}: the desktop app kept the core's sign-ins keyed by the email alone,
     so one email in two organisations kept one copy. Every copy in the desktop's store added to this one under the
     account its token is, unless this store already holds that sign-in (same token fingerprint) or a working
     copy of that account (it is the one the core last kept). The account is the one Anthropic's profile names
     for the token; with no answer, the identity the desktop kept beside the copy. A copy that holds no
     sign-in, or whose account cannot be told, is left and reported; `retry` says whether a later run may take
     it (an unreadable item, a failed save, no answer about whose it is). Nothing in the Keychain is deleted.
+    A copy of an account the owner removed here (forgotten_signins) is not added again, and counted in
+    `forgotten`; while that list cannot be read nothing new is added, each such copy left with `retry`.
 
     With `retire`, a desktop entry leaves the desktop's index (for `index.migrated.json`) only once the copy here
     that covers it, imported or already held, is listed and reads back as a usable sign-in now; one that does not
     stays in the desktop's index and is reported as left."""
     store = Path(store)
     listed = _read_desktop_index(store / DESKTOP_INDEX)
-    imported, duplicates, left, moved = [], 0, [], []
+    imported, duplicates, left, moved, forgotten = [], 0, [], [], 0
     with _locked(ws):
         accounts = _index(ws)
         seen = _read_seen(ws)
+        removed = forgotten_signins.read(forgotten_signins.path_of(ws, "claude"))
         for dkey in sorted(listed):
             try:
                 oauth = _oauth_of(_read(DESKTOP_PREFIX + dkey))
@@ -993,6 +1002,9 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 duplicates += 1
                 moved.append((dkey, owner, ""))
                 continue
+            if removed and owner in removed:
+                forgotten += 1
+                continue
             meta, proven = _desktop_meta(store, dkey), _profile_account(oauth)
             # The profile says whose the token is; the desktop's kept identity adds names when it agrees.
             acct = meta if meta and (proven is None or account_digest(meta) == account_digest(proven)) else proven
@@ -1004,6 +1016,13 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if entry is not None and entry.get("dead") is not True:
                 duplicates += 1
                 moved.append((dkey, key, ""))
+                seen[dkey] = {"fp": fp, "key": key}
+                continue
+            if entry is None and removed is None:
+                left.append({"key": dkey, "why": forgotten_signins.UNREAD, "retry": True})
+                continue
+            if entry is None and key in removed:
+                forgotten += 1
                 seen[dkey] = {"fp": fp, "key": key}
                 continue
             try:
@@ -1019,7 +1038,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
         except OSError:
             pass  # asked about again next time
         retired = _retire_desktop(ws, store, listed, moved, left) if retire else 0
-    return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired}
+    return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired, "forgotten": forgotten}
 
 
 def _covered(ws: Path, key: str, fp: str) -> bool:

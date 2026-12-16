@@ -67,6 +67,13 @@ marked expired is replaced; a copy with no sign-in or no account that can be tol
 card runs it once per data folder (copies only); the desktop runs it with `--retire`, which leaves in its own
 index or folder only what was left, once each moved copy reads back here. No Keychain item is deleted.
 
+**Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
+`<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600, the newest 200).
+`import-desktop` does not add a desktop copy of a recorded account again: it counts it in `forgotten` and leaves
+the desktop's copy where it is. Saving that account again on purpose (`save-current` with it signed in, `adopt`
+of a new sign-in) takes it off the record. If the record exists but cannot be read, `import-desktop` adds
+nothing new and reports each such copy in `left` with `retry: true`; it never deletes anything.
+
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \
