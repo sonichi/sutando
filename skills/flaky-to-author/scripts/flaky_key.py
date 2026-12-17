@@ -39,6 +39,8 @@ _DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+[A-Za-z_$][\w$]*" + _G +
 _GOES_ON = re.compile(r"[.(\[`+\-*/%<>=&|^?:,!~]|(?:in|instanceof|as|satisfies)\b")
 _COMPUTED_KEY = re.compile(r"\[" + _G + r"*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1" + _G + r"*\]" + _G + r"*[:(]")
 _SPREAD = re.compile(r"\.\.\." + _G + r"*([A-Za-z_$][\w$]*)" + _G + r"*[,}]")
+_TYPE = r"(?:[\w$\s.,\[\]'\"]|[|&](?![|&]))"  # no `&&`, `||` or `?`: those are a comparison's
+_TYPE_ARGS = re.compile(r"<(?:" + _TYPE + r"|<" + _TYPE + r"*>)*>" + _G + r"*\(")  # `<A, B<C>> (`
 _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
 _CONDITIONS = {"if", "while", "for", "with"}
 _WORD = re.compile(r"[\w$]+")
@@ -426,10 +428,10 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
     plain, quoted or ['quoted'] key or a readable spread (an accessor, an escaped or numeric name, a
     spread or computed key it can't resolve) may override any key before it: those keys are not
     sure, nor is `__proto__`, which may set the prototype. Type arguments or a type assertion in a
-    value (`make<A, B>`, `make <A, B>`, `<T,>(x: T) => x`, `<T>v`) leave unreadable which commas end
+    value (`make<A, B>`, `make <A, B>(`, `<T,>(x: T) => x`, `<T>v`) leave unreadable which commas end
     a key: then no key of the object is sure."""
     found, unread, typed, depth, j, at_key, close = [], False, False, 0, start, False, -1
-    prev, angle, angle_comma = "{", False, False
+    prev = "{"
     while j < len(text):
         if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
             at_key = False
@@ -459,14 +461,13 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
                 close = j
                 break
         elif c == "," and depth == 1:
-            at_key, angle_comma = True, angle
+            at_key = True
         elif c == "<" and depth == 1 and text[j + 1:j + 2] not in ("<", "=") and prev != "<":
             if prev in _REGEX_AFTER or (re.match(r"[\w$]", text[j - 1])
                                         and not re.match(r"[\d+\-!\s]", text[j + 1:j + 2])):
                 typed = True  # `<T>v` or `make<T>(...)`; a digit or operator after "<" makes it a comparison
-            angle = True
-        elif c == ">" and depth == 1 and angle_comma and prev != "=":
-            typed = True  # `make <A, B>(...)`: a "," between "<" and ">"
+            elif _TYPE_ARGS.match(text, j):
+                typed = True  # `make <A, B>(...)`; `count < limit, b: total > floor` has no `(` after a list
         if not c.isspace():
             prev = c
         j += 1

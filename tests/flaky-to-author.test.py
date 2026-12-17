@@ -395,6 +395,16 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("no author can be named", err)
             self.assertFalse(any(c[:2] == ["api", "graphql"] for c in gh.calls), "no blame on a guess")
 
+    def test_a_key_after_two_comparisons_names_its_author(self):
+        src = ("defineSurface('s', {\n  first: count < limit,\n  second: total > floor,\n"
+               "  checkout: run,\n});\n")
+        gh = FakeGh(text=src, ranges=[(1, 3, "bob"), (4, 4, "alice-gh"), (5, 5, "bob")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.tsx", "--scenario", "checkout",
+                            "--run", RUN], gh)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("author: alice-gh (1 of 1 lines", out)
+        self.assertIn("cite: flaky: o/r#77 acceptance/s/page.tsx::checkout", out)
+
     def test_a_title_two_scenarios_share_names_no_author(self):
         dup = 'test("same", () => {\n  a();\n});\ntest.skip("same", () => {});\n'
         with self.assertRaises(fta.AmbiguousScenario) as caught:

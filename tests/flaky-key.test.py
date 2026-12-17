@@ -261,6 +261,14 @@ class Titles(unittest.TestCase):
             src = f"defineSurface('s', {{\n  byCard: {value},\n  byInvoice: run,\n}});\n"
             self.assertEqual(fk.scenarios(src), [("byCard", 1, "key"), ("byInvoice", 2, "key")], value)
 
+    def test_ordinary_comparisons_leave_every_key_sure(self):
+        for first in ("count < limit", "count <\n    limit", "count < limit && total > (floor)", "lo < mid > hi",
+                      "count < limit || total > (floor)", "count < limit ? total > (floor) : 0"):
+            for second in ("total > floor", "total > (floor)", "total >\n    floor"):
+                src = f"defineSurface('s', {{\n  first: {first},\n  second: {second},\n  checkout: run,\n}});\n"
+                found = [(name, kind) for name, _, kind in fk.scenarios(src)]
+                self.assertEqual(found, [("first", "key"), ("second", "key"), ("checkout", "key")], (first, second))
+
     def test_a_typescript_generic_is_not_jsx(self):
         for generic in ("const identity = <T>(x: T) => x;", "const id = <T,>(x: T) => <div>Don't</div>;"):
             src = f"{generic}\ndefineSurface('s', {{ byCard: run, byInvoice: run }});\n"
@@ -280,7 +288,8 @@ class Titles(unittest.TestCase):
         obj = "defineSurface('s', {{\n  a: {value},\n  b: 2,\n}});\n"
         for value, after in (("<T,>(x: T) => x", "// </p>\nfoo(1, c, d)\n"),
                              ("<T,>(x: T) => x", 'const h = "</p>";\nfoo(1, c, d)\n'),
-                             ("<any>v", "// </p>\nfoo(1, c, d)\n")):
+                             ("<any>v", "// </p>\nfoo(1, c, d)\n"), ("<T,>(x: T) => x", "// </p>\n"),
+                             ("<any>v", "const h = '</p>';\n")):
             src = obj.format(value=value) + after
             self.assertEqual({kind for _, _, kind in fk.scenarios(src)}, {"unsure-key"}, src)
 
@@ -306,7 +315,8 @@ class Titles(unittest.TestCase):
 
     def test_spaced_type_arguments_leave_no_key_sure(self):
         for value in ("makeFlow <Context, Extra>({\n    run: () => go(),\n  })",
-                      "makeFlow<\n    Context,\n    Extra,\n  >({ run })", "makeFlow < Context, Extra > ({ run })"):
+                      "makeFlow<\n    Context,\n    Extra,\n  >({ run })", "makeFlow < Context, Extra > ({ run })",
+                      "make <A, Phantom, B>({ run })", "make <A, Array <B> > /* c */ ({ run })"):
             src = f"defineSurface('s', {{\n  byCard: {value},\n  byInvoice: run,\n}});\n"
             self.assertEqual({kind for _, _, kind in fk.scenarios(src)}, {"unsure-key"}, value)
 
