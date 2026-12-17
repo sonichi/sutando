@@ -11,10 +11,11 @@
   classes, quoted test()/it()/describe() titles (.only/.skip and .each table forms), pytest
   parametrize ids, and the top-level keys of a defineSurface('name', {...}) object, also one held
   in a `const` or spread into it (not a computed key, a nested key or a key in a comment, and
-  regex literals do not unbalance it); a call-shaped string counts too, which errs toward refusing.
-  A key whose object the lexer can't be sure of (type arguments or a type assertion in a value, a
-  JSX span past the object's close, no close, a literal that is only part of the initializer) is
-  unsure; a file with no defineSurface call is never lexed, and lexing stays near-linear.
+  regex literals, after `continue` too, do not unbalance it; a comment may sit between any two
+  tokens); a call-shaped string counts too, which errs toward refusing. A key whose object the
+  lexer can't be sure of (type arguments or a type assertion in a value, brackets in the file that
+  do not pair, an object that spreads itself, a literal that is only part of the initializer) is
+  unsure; a file with no defineSurface call is never lexed, and lexing and spreads stay near-linear.
 - cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
   flake; the scenario runs to the end of the line, and only whole lines count.
 """
@@ -310,7 +311,8 @@ class Titles(unittest.TestCase):
 
     def test_a_property_named_define_surface_is_not_a_call(self):
         for call in ("x.defineSurface('s', { a: 1 });", "x?.defineSurface('s', { a: 1 });",
-                     "x.\n  defineSurface('s', { a: 1 });", "const cases = { a: 1 };\nx.defineSurface('s', cases);"):
+                     "x.\n  defineSurface('s', { a: 1 });", "const cases = { a: 1 };\nx.defineSurface('s', cases);",
+                     "x. /* c */ defineSurface('s', { a: 1 });", "x // c\n  .defineSurface('s', { a: 1 });"):
             self.assertEqual(fk.scenario_titles(call), [], call)
 
     def test_of_divides_outside_a_for_header(self):
@@ -318,6 +320,39 @@ class Titles(unittest.TestCase):
         self.assertEqual(fk.scenarios(src), [("a", 0, "key"), ("c", 0, "key"), ("b", 0, "key")])
         loop = "defineSurface('s', {\n  a: () => { for (const x of /[}]/.exec(s)) go(x); },\n  b: run,\n});\n"
         self.assertEqual(fk.scenario_titles(loop), ["a", "b"])
+
+    def test_a_regex_after_break_or_continue_hides_no_key(self):
+        for word in ("continue", "break", "debugger", "continue outer", "break /* c */ outer"):
+            src = ("defineSurface('s', {\n  byCard: () => {\n    outer: for (const text of texts) {\n"
+                   f"      if (!text) {word}\n      /[}}]/.test(text)\n    }}\n  }},\n  byInvoice: run,\n}});\n")
+            self.assertEqual(fk.scenarios(src), [("byCard", 1, "key"), ("byInvoice", 7, "key")], word)
+            self.assertEqual(fk.key_extent(src, "byCard", 1), (2, 7), word)
+        divides = ("defineSurface('s', {\n  byCard: () => {\n    for (;;) {\n      if (done) continue\n      total\n"
+                   "      / (a / 2)\n    }\n  },\n  b: run,\n});\n")  # a name on the next line is no label
+        self.assertEqual(fk.scenarios(divides), [("byCard", 1, "key"), ("b", 8, "key")])
+
+    def test_brackets_that_do_not_pair_leave_no_key_sure(self):
+        for tail in ("  byCard: () => {\n    const n = {} / (a / b)\n  },\n  byInvoice: run,\n});\n",
+                     "  byCard: run,\n});\nfunction later() {\n", "  byCard: run,\n});\n}\n",
+                     "  byCard: run,\n});\nlater([a), (b]);\n"):
+            found = fk.scenarios("defineSurface('s', {\n" + tail)
+            self.assertIn(("byCard", 1, "unsure-key"), found, tail)
+            self.assertNotIn("key", [kind for _, _, kind in found], tail)
+
+    def test_a_comment_inside_an_entry_hides_no_key(self):
+        for entry in ("byInvoice /* platform scenario */: run", "'byInvoice' // the platform\n    : run",
+                      "['byInvoice' /* c */]: run", "async /* c */ byInvoice() {}"):
+            src = f"defineSurface('s', {{\n  byCard: run,\n  {entry},\n}});\n"
+            self.assertEqual(fk.scenarios(src), [("byCard", 1, "key"), ("byInvoice", 2, "key")], entry)
+        spread = ("const shared = { byInvoice: run };\n"
+                  "defineSurface('s', {\n  byCard: run,\n  ... /* c */ shared,\n});\n")
+        self.assertEqual(fk.scenarios(spread), [("byInvoice", 0, "key"), ("byCard", 2, "key")])
+        for src in ("defineSurface( /* c */ 's', // the cases\n  { byCard: run } /* c */);\n",
+                    "const /* c */ cases /* c */ = // c\n  { byCard: run } as /* c */ const;\n"
+                    "defineSurface('s', /* c */ cases /* c */);\n",
+                    "const shared = { byCard: run };\nconst /* c */ cases = /* c */ { ...shared };\n"
+                    "defineSurface('s', cases);\n"):
+            self.assertEqual(fk.scenario_titles(src), ["byCard"], src)
 
     def test_an_object_that_never_closes_leaves_no_key_sure(self):
         self.assertEqual(fk.scenarios("defineSurface('s', {\n  a: run,\n  b: run,\n"),
@@ -350,6 +385,18 @@ class Cost(unittest.TestCase):
         found, took = _timed(lambda: fk.scenarios(src), 20)
         self.assertLess(took, 2)
         self.assertEqual(found, [("a", 2000, "key")])
+
+    def test_chained_spreads_read_each_object_once(self):
+        doubled = "const o0 = { a: run };\n" + "".join(f"const o{i} = {{ ...o{i - 1}, ...o{i - 1} }};\n"
+                                                         for i in range(1, 26))
+        fib = "const o0 = { a: run };\nconst o1 = { ...o0, b: run };\n" + "".join(
+            f"const o{i} = {{ ...o{i - 1}, ...o{i - 2} }};\n" for i in range(2, 31))
+        for src, last in ((doubled, 25), (fib, 30)):
+            found, took = _timed(lambda: fk.scenario_titles(f"{src}defineSurface('s', o{last});\n"), 20)
+            self.assertLess(took, 2)
+            self.assertEqual(sorted(found), ["a"] if src is doubled else ["a", "b"])
+        cycle = "const a = { ...b, x: run };\nconst b = { ...a, y: run };\ndefineSurface('s', a);\n"
+        self.assertEqual(fk.scenarios(cycle), [("x", 0, "unsure-key"), ("y", 1, "unsure-key")])
 
     def test_a_lexer_out_of_budget_leaves_no_key_sure(self):
         src = "".join(f"x{i} = <Foo>{{ a: {i} }};\n" for i in range(2000)) + "defineSurface('s', { a: run });\n"

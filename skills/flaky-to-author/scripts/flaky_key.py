@@ -28,21 +28,23 @@ _TITLE_CALL = re.compile(r"\b(?:test|it|describe|suite|context|specify)(?:\.\w+)
 _PARAM_ID = re.compile(r"\bid\s*=\s*" + _Q)
 _PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
 _STRING = re.compile(_Q)
+_G = r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)"  # a space or a comment: what may stand between two tokens
 # defineSurface('name', {...}) or defineSurface('name', ident), the object then being `const ident = {`.
-_SURFACE_CALL = re.compile(r"(?<![\w$])defineSurface\s*\(\s*" + _Q
-                           + r"\s*,\s*(?:(\{)|([A-Za-z_$][\w$]*)\s*,?\s*\))")
-_AS_CONST = re.compile(r"\s+as\s+const\b")
-_GAP = re.compile(r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*")
+_SURFACE_CALL = re.compile(r"(?<![\w$])defineSurface" + _G + r"*\(" + _G + "*" + _Q + _G + r"*," + _G
+                           + r"*(?:(\{)|([A-Za-z_$][\w$]*)" + _G + r"*,?" + _G + r"*\))")
+_AS_CONST = re.compile(_G + r"*\bas\b" + _G + r"*\bconst\b")
+_GAP = re.compile(_G + "*")
+_INIT = re.compile(_G + r"*=" + _G + r"*\{")
+_DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+[A-Za-z_$][\w$]*" + _G + r"*=" + _G + r"*$")
 _GOES_ON = re.compile(r"[.(\[`+\-*/%<>=&|^?:,!~]|(?:in|instanceof|as|satisfies)\b")
-_PLAIN_STRING = re.compile(r"(['\"])(?:\\.|(?!\1)[^\\\n])*\1?|`(?:\\.|[^\\`])*`?")
-_COMPUTED_KEY = re.compile(r"\[\s*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1\s*\]\s*[:(]")
-_SPREAD = re.compile(r"\.\.\.\s*([A-Za-z_$][\w$]*)\s*[,}]")
+_COMPUTED_KEY = re.compile(r"\[" + _G + r"*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1" + _G + r"*\]" + _G + r"*[:(]")
+_SPREAD = re.compile(r"\.\.\." + _G + r"*([A-Za-z_$][\w$]*)" + _G + r"*[,}]")
 _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
 _CONDITIONS = {"if", "while", "for", "with"}
 _WORD = re.compile(r"[\w$]+")
 _REGEX_KEYWORDS = {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else",
-                   "do", "instanceof", "yield", "await"}
-_OBJECT_KEY = re.compile(r"(?:async\s+)?(?:" + _Q + r"|([A-Za-z_$][\w$]*))\s*[:(,}]")
+                   "do", "instanceof", "yield", "await", "break", "continue", "debugger"}
+_OBJECT_KEY = re.compile(r"(?:async(?![\w$])" + _G + r"*)?(?:" + _Q + r"|([A-Za-z_$][\w$]*))" + _G + r"*[:(,}]")
 _RUN_PATH = re.compile(r"^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?/?$")
 _RUN_IN_TEXT = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+"
                           r"(?:/job/[0-9]+)?[^\s)>\]\"']*")
@@ -125,10 +127,12 @@ def _lexed(text: str) -> "tuple[dict, list, bool]":
 def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: Optional[list] = None,
          jsx: Optional[list] = None) -> int:
     """Lex code forward from text[j], recording literal spans in `spans` when given. A "/" starts a
-    regex after an operator, a keyword like `return` (`of` only in a for header), the start of the
-    code or an if/while/for/with condition's ")"; otherwise it divides. JSX is read only given `jsx`,
-    the budget its failed reads draw on. With `close`, return just past the "}" closing a `${`."""
+    regex after an operator, a keyword like `return` or `continue` (and its label; `of` only in a for
+    header), the start of the code or an if/while/for/with condition's ")"; otherwise it divides. JSX
+    is read only given `jsx`, the budget its failed reads draw on. With `close`, return just past the
+    "}" closing a `${`."""
     prev, word, depth, parens, after_condition, n = "\n", "", 0, [], False, len(text)
+    word_end = 0
     while j < n:
         c = text[j]
         op = c in "/<+-!" and (prev in _REGEX_AFTER or (word in _REGEX_KEYWORDS
@@ -157,9 +161,10 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: O
             continue
         m = _WORD.match(text, j)
         if m:
-            if not (m.group() == "await" and word == "for"):  # `for await (...)` is still a for condition
+            label = word in ("break", "continue") and "\n" not in text[word_end:j]  # `break outer`
+            if not (m.group() == "await" and word == "for") and not label:  # `for await (...)` is still a for condition
                 prev, word = m.group()[-1], "" if prev == "." else m.group()  # `x.return` is a property
-            j = m.end()
+            j = word_end = m.end()
             continue
         if text.startswith(("++", "--"), j):
             if not op:
@@ -265,6 +270,7 @@ def _past_regex(text: str, i: int) -> int:
     return i
 
 
+@functools.lru_cache(maxsize=8)
 def _code_at(text: str) -> "Callable[[int], bool]":
     """A test of whether an offset is code, not inside a string, template, regex or comment."""
     spans = sorted(_literals(text).items())
@@ -276,9 +282,11 @@ def _code_at(text: str) -> "Callable[[int], bool]":
     return is_code
 
 
-def _bracket_pairs(text: str) -> list:
-    """(open, close) offsets of every bracket pair in code, strings, regexes and comments skipped."""
-    pairs, stack, j = [], [], 0
+def _bracket_pairs(text: str) -> "tuple[list, bool]":
+    """(open, close) offsets of every bracket pair in code, strings, regexes and comments skipped, and
+    whether every closer closes an opener of its own kind and none is left open: when one doesn't,
+    a literal was misread (`{} / (a / b)` read as a regex), and no key of the file is sure."""
+    pairs, stack, j, sound = [], [], 0, True
     while j < len(text):
         k = _past_literal(text, j)
         if k != j:
@@ -286,20 +294,34 @@ def _bracket_pairs(text: str) -> list:
             continue
         if text[j] in "([{":
             stack.append(j)
-        elif text[j] in ")]}" and stack:
-            pairs.append((stack.pop(), j))
+        elif text[j] in ")]}":
+            sound = sound and bool(stack) and text[stack[-1]] + text[j] in ("()", "[]", "{}")
+            if stack:
+                pairs.append((stack.pop(), j))
         j += 1
-    return pairs
+    return pairs, sound and not stack
 
 
-def _surface_calls(text: str, is_code: "Callable[[int], bool]") -> list:
+@functools.lru_cache(maxsize=8)
+def _surface_calls(text: str) -> tuple:
     """The defineSurface() calls in the code of text; `x.defineSurface(...)` calls another function."""
-    out = []
-    for call in _SURFACE_CALL.finditer(text):
-        dot = re.search(r"\.\s*$", text[max(0, call.start() - 64):call.start()])
-        if is_code(call.start()) and not (dot and is_code(max(0, call.start() - 64) + dot.start())):
-            out.append(call)
-    return out
+    is_code = _code_at(text)
+    return tuple(call for call in _SURFACE_CALL.finditer(text)
+                 if is_code(call.start()) and not _code_before(text, call.start()).endswith("."))
+
+
+@functools.lru_cache(maxsize=8)
+def _comment_starts(text: str) -> dict:
+    """{end: start} of each top-level comment in text."""
+    return {end: start for start, end in _literals(text).items() if text.startswith(("//", "/*"), start)}
+
+
+def _code_before(text: str, at: int, width: int = 20) -> str:
+    """The last `width` characters before text[at] once the spaces and comments just before it are dropped."""
+    k, comments = at, _comment_starts(text)
+    while k > 0 and (text[k - 1].isspace() or k in comments):
+        k = comments.get(k, k - 1)
+    return text[max(0, k - width):k]
 
 
 def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list) -> int:
@@ -308,16 +330,16 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
     or spread it; else -1. Any other use (a second binding, a parameter, a reassignment, a mutation,
     `{...}.x`) leaves a static read unable to tell which object a reference means, so its keys are
     never guessed."""
-    refs = {call.start(4) for call in _surface_calls(text, is_code) if call.group(4) == name}
+    refs = {call.start(4) for call in _surface_calls(text) if call.group(4) == name}
     holes, found = _lexed(text)[1], -1
     for use in re.finditer(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text):
-        at, before = use.start(), text[max(0, use.start() - 20):use.start()].rstrip()
-        literal = re.compile(r"\s*=\s*\{").match(text, use.end())
+        at, before = use.start(), _code_before(text, use.start())
+        literal = _INIT.match(text, use.end())
         in_hole = any(a <= at < b for a, b in holes)  # code inside a template's ${} or JSX's {}
         if (not is_code(at) and not in_hole) or at in refs:
             continue
         if before.endswith("..."):
-            if _spread_in_literal(text, at, pairs, is_code):
+            if _spread_in_literal(text, at, pairs):
                 continue
             return -1  # a rest binding, `f(...cases)` or a nested spread: not a plain copy of the object
         if before.endswith("."):  # another object's property
@@ -342,7 +364,7 @@ def _whole_literal(text: str, close: int, argument: bool) -> bool:
     return k == len(text) or text[k] in ";," or ("\n" in gap.group() and not _GOES_ON.match(text, k))
 
 
-def _spread_in_literal(text: str, at: int, pairs: list, is_code: "Callable[[int], bool]") -> bool:
+def _spread_in_literal(text: str, at: int, pairs: list) -> bool:
     """Whether the `...name` at text[at] sits directly in a defineSurface('s', {...}) object or a top-level
     `const|let|var x = {...}` one, where it can only copy the object, never bind a new name."""
     around = [(o, c) for o, c in pairs if o < at < c]
@@ -351,13 +373,27 @@ def _spread_in_literal(text: str, at: int, pairs: list, is_code: "Callable[[int]
     o = max(around)[0]
     if text[o] != "{":
         return False
-    if any(call.start(3) == o for call in _surface_calls(text, is_code) if call.group(3)):
+    if any(call.start(3) == o for call in _surface_calls(text) if call.group(3)):
         return True
-    return len(around) == 1 and bool(re.search(r"\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*$", text[:o]))
+    return len(around) == 1 and bool(_DECLARED.search(text, max(0, o - 400), o))
+
+
+def _named_object_keys(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list,
+                       memo: dict) -> "tuple[list, bool]":
+    """(keys, unread) of the object `_declared_object` finds for `name`, each read once per file in
+    `memo`. A name met again while its own object is being read is unread, and sets memo[None]."""
+    if name not in memo:
+        memo[name] = None
+        start = _declared_object(text, name, is_code, pairs)
+        memo[name] = _object_keys(text, start, is_code, pairs, memo)[:2] if start >= 0 else ([], True)
+    elif memo[name] is None:
+        memo[None] = True
+        return [], True
+    return memo[name]
 
 
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
-                 seen: frozenset = frozenset()) -> "tuple[list, bool, int]":
+                 memo: dict) -> "tuple[list, bool, int]":
     """(key, offset, sure) per top-level key of the object literal whose "{" is text[start],
     including the keys of a `...name` spread of an object declared in the same file, whether the
     object has an entry that can't be read, and the offset of its closing "}" (-1 if none). A later
@@ -366,8 +402,7 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
     spread or computed key it can't resolve) may override any key before it: those keys are not
     sure, nor is `__proto__`, which may set the prototype. Type arguments or a type assertion in a
     value (`make<A, B>`, `make <A, B>`, `<T,>(x: T) => x`, `<T>v`) leave unreadable which commas end
-    a key, and a JSX span that closes the object or no close at all leave unreadable where it ends:
-    then no key of the object is sure."""
+    a key: then no key of the object is sure."""
     found, unread, typed, depth, j, at_key, close = [], False, False, 0, start, False, -1
     prev, angle, angle_comma = "{", False, False
     while j < len(text):
@@ -379,16 +414,13 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
             if m and "\\" not in m.group(0):
                 name = m.group(2) or m.group(3)
                 keys, entry_unread = [(name, j, name != "__proto__")], False
-            elif spread and spread.group(1) not in seen:
-                inner = _declared_object(text, spread.group(1), is_code, pairs)
-                if inner >= 0:
-                    keys, entry_unread = _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})[:2]
+            elif spread:
+                keys, entry_unread = _named_object_keys(text, spread.group(1), is_code, pairs, memo)
             if entry_unread:
                 found, unread = [(name, pos, False) for name, pos, _ in found], True
             found += keys
         k = _past_literal(text, j)
         if k != j:
-            typed = typed or (text[j] == "<" and _closes_within(text, j, k, depth))
             prev = prev if text[j:j + 2] in ("//", "/*") else "a"
             j = k
             continue
@@ -413,7 +445,7 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
         if not c.isspace():
             prev = c
         j += 1
-    if typed or close < 0:
+    if typed:
         found, unread = [(name, pos, False) for name, pos, _ in found], True
     last = {}
     for name, pos, sure in found:
@@ -421,42 +453,22 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
     return [(name, *last[name]) for name in dict.fromkeys(name for name, _, _ in found)], unread, close
 
 
-def _closes_within(text: str, a: int, b: int, depth: int) -> bool:
-    """Whether text[a:b], read as code with no JSX, closes more brackets than the `depth` open before it."""
-    j = a
-    while j < b:
-        if text.startswith(("//", "/*"), j):
-            line = text[j + 1] == "/"
-            end = text.find("\n" if line else "*/", j + 2)
-            j = b if end < 0 else end + (1 if line else 2)
-            continue
-        m = _PLAIN_STRING.match(text, j)
-        if m:
-            j = m.end()
-            continue
-        depth += (text[j] in "([{") - (text[j] in ")]}")
-        if depth <= 0:
-            return True
-        j += 1
-    return False
-
-
 def _surface_keys(text: str) -> list:
-    """(key, offset, sure) per top-level key of each object a defineSurface() call registers."""
+    """(key, offset, sure) per top-level key of each object a defineSurface() call registers. No key
+    is sure when JSX was given up on, the file's brackets don't pair or an object spreads itself."""
     if not _SURFACE_CALL.search(text):
         return []  # nothing to read, so the file is never lexed
-    found, is_code, pairs = [], _code_at(text), None
-    for call in _surface_calls(text, is_code):
-        pairs = _bracket_pairs(text) if pairs is None else pairs
+    found, is_code, memo, calls = [], _code_at(text), {}, _surface_calls(text)
+    pairs, sound = _bracket_pairs(text) if calls else ([], True)
+    for call in calls:
         if call.group(3):
-            keys, _, close = _object_keys(text, call.start(3), is_code, pairs)
+            keys, _, close = _object_keys(text, call.start(3), is_code, pairs, memo)
             if close >= 0 and not _whole_literal(text, close, argument=True):
                 continue  # `{...}.x` or `{...} || y`: the literal is only part of the argument
         else:
-            start = _declared_object(text, call.group(4), is_code, pairs)
-            keys = _object_keys(text, start, is_code, pairs)[0] if start >= 0 else []
+            keys = _named_object_keys(text, call.group(4), is_code, pairs, memo)[0]
         found += [k for k in keys if k not in found]
-    if _lexed(text)[2]:
+    if _lexed(text)[2] or not sound or memo.get(None):
         found = [(name, pos, False) for name, pos, _ in found]
     return found
 
